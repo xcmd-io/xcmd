@@ -26,8 +26,9 @@ rename and delete items.
 * **New folder (`F7`):** opens a small window showing the full path of the
   folder it will create in. Type a name and press Enter. Use `/` (or `\` on
   Windows) to create folders inside folders in one go, e.g. `src/util`. If
-  the cursor is on a file, its name (without the extension) is filled in and
-  selected, so you can use it or just type over it. If the folder already
+  the cursor is on a file or folder, its name (a file's without the
+  extension) is filled in and selected, so you can use it or just type over
+  it. If the folder already
   exists, the cursor goes to it.
 
   `F7` in another folder opens another window; in the same folder it brings

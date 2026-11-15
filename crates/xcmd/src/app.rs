@@ -785,10 +785,11 @@ impl XcmdApp {
             return;
         }
         let p = self.panel(self.active);
-        // Like Total Commander: start from the name of the file under the
-        // cursor (without its extension), all selected, so typing replaces it.
+        // Like Total Commander: start from the name of the item under the
+        // cursor (a file's without its extension), all selected, so typing
+        // replaces it.
         let text = match p.item(p.cursor) {
-            Some(Item::Row(r)) if !r.entry.is_dir() => split_ext(&r.entry.name, false).0.to_owned(),
+            Some(Item::Row(r)) => split_ext(&r.entry.name, r.entry.is_dir()).0.to_owned(),
             _ => String::new(),
         };
         let prompt = Prompt::new(
