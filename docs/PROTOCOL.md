@@ -65,6 +65,9 @@ Response:
 ```json
 {"id":0,"type":"hello","name":"Local files","protocol":1,"sep":"\\",
  "home":"C:\\Users\\me",
+ "ops":["mkdir","rename"],
+ "names":{"forbidden":"<>:\"/\\|?*","reserved":["CON","PRN","AUX","NUL","COM1","LPT1"],
+          "no_trailing":". ","max_len":255,"case_sensitive":false},
  "columns":[
    {"key":"name","label":"Name","type":"name"},
    {"key":"ext","label":"Ext","type":"ext","width":56},
@@ -80,6 +83,27 @@ Response:
 | sep      | Path separator                                                  |
 | home     | Path to open first                                              |
 | columns  | The columns, in display order (see below)                      |
+| ops      | Optional operations the plugin implements: `mkdir`, `rename` (none = read-only) |
+| names    | Which names it accepts for new and renamed items (see below)    |
+
+#### Names
+
+xcmd checks names against these rules **as the user types**, so a mistake
+shows up before anything is sent. The plugin still checks every name it
+receives (and may refuse it with `invalid_name`). All members are optional.
+
+| member         | meaning                                                         | default |
+|----------------|-----------------------------------------------------------------|---------|
+| forbidden      | Characters a name may not contain                               | `sep`   |
+| reserved       | Names not allowed, with or without an extension (`CON`, `con.txt`), compared ignoring case | none |
+| no_trailing    | Characters a name may not end with                              | none    |
+| max_len        | Longest name, in characters                                     | none    |
+| case_sensitive | `false`: `a.txt` and `A.TXT` are the same item                  | `true`  |
+
+Empty names, `.`, `..` and control characters (U+0000–U+001F, U+007F) are
+never valid. The local plugin declares the Windows rules above on Windows,
+`/` only and case-insensitive on macOS, and `/` only elsewhere, with 255
+characters at most everywhere.
 
 #### Columns
 
@@ -182,6 +206,43 @@ Has no response of its own. The cancelled request should end soon with
 `{"id":7,"type":"error","code":"cancelled","message":"Cancelled"}` (or `done`
 if it had already finished). xcmd sends this when the user leaves a folder that is still loading.
 
+### `mkdir` — create a folder
+
+```json
+{"id":11,"op":"mkdir","path":"C:\\Projects","name":"src/util"}
+```
+
+Creates folder `name` in folder `path`. `name` may hold several levels,
+separated by the plugin's separator or `/`; missing levels are created, and
+empty parts are ignored (`a//b/` is `a`, `b`). Each level must pass the name
+rules.
+
+Responses: the new item (the first level, if there are several) as one
+`items` message, so xcmd can show it without re-reading the folder, then
+`done` with `name`, the item to put the cursor on:
+
+```json
+{"id":11,"type":"items","items":[{"n":"src","k":"d","v":[null,1731700000]}]}
+{"id":11,"type":"done","parent":null,"name":"src"}
+```
+
+If the whole path already exists the answer is an `exists` error. (xcmd then
+puts the cursor on that folder.) A file in the way of a level is `exists`
+too.
+
+### `rename` — rename an item in its folder
+
+```json
+{"id":12,"op":"rename","path":"C:\\Projects","name":"readme.txt","to":"README.txt"}
+```
+
+Renames `name` to `to` within `path`. It **never replaces** an existing
+item: if `to` is taken, the answer is an `exists` error. A change of letter
+case only must work on a case-insensitive file system too. Responses as for
+`mkdir`: the item under its new name as `items`, then `done` with
+`"name":"README.txt"`. Renaming to the same name succeeds without doing
+anything.
+
 ## Errors
 
 ```json
@@ -198,6 +259,8 @@ optional and lets xcmd react to the kind of failure:
 | `access_denied` | not allowed to read it      | shows the error, keeps cached rows visible       |
 | `invalid_path`  | not a usable path           | clears the list, shows the error                 |
 | `unsupported`   | unknown operation           | shows the error                                  |
+| `exists`        | `mkdir`/`rename`: the name is taken | keeps the dialog or editor open to change the name (`mkdir` of an existing folder: goes to it) |
+| `invalid_name`  | the name breaks the plugin's rules | keeps the dialog or editor open to change the name |
 | *(none/other)*  | anything else               | shows the error, keeps cached rows visible       |
 
 ## How xcmd uses the protocol
@@ -214,6 +277,11 @@ optional and lets xcmd react to the kind of failure:
   at once, so a plugin that finishes the request anyway does no harm.
 * The cache is in memory only, keyed by (plugin, path), limited to 400
   folders and ~128 MB of rows, least recently used first out.
+* After `mkdir` or `rename`, xcmd adds the item from the `items` answer (and
+  removes the old name) in every tab showing that folder, then puts the
+  cursor on it. If that folder is still being read, it is read again, since
+  the read may have started before the change. After renaming a folder, its
+  cached listing and those of its subfolders are dropped.
 * After rows are drawn, xcmd sends `details` for visible files that match a
   lazy column's `exts` and have no value yet. Values stay cached with the row
   until its inline values change.

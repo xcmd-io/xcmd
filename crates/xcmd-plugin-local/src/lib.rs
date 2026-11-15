@@ -18,7 +18,8 @@ use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use xcmd_protocol::{
-    code, ColumnDef, ColumnType, DetailItem, Entry, Kind, PluginInfo, Request, Response, Value, PROTOCOL_VERSION,
+    code, op, ColumnDef, ColumnType, DetailItem, Entry, Kind, NameRules, PluginInfo, Request, Response, Value,
+    PROTOCOL_VERSION,
 };
 
 pub use paths::{normalize, Style};
@@ -68,13 +69,15 @@ pub fn run() {
             }
         };
         match req {
-            Request::Hello { id, .. } => send(&Response::Hello { id, info: info() }),
+            Request::Hello { id, .. } => send(&Response::Hello { id, info: Box::new(info()) }),
             Request::List { id, path, base } => {
                 spawn_job(&jobs, id, move |cancel| list(id, &path, base.as_deref(), cancel))
             }
             Request::Details { id, path, names, columns } => {
                 spawn_job(&jobs, id, move |cancel| details(id, &path, &names, &columns, cancel))
             }
+            Request::Mkdir { id, path, name } => spawn_job(&jobs, id, move |_| mkdir(id, &path, &name)),
+            Request::Rename { id, path, name, to } => spawn_job(&jobs, id, move |_| rename(id, &path, &name, &to)),
             Request::Cancel { target, .. } => {
                 if let Some(flag) = jobs.lock().unwrap().get(&target) {
                     flag.store(true, Ordering::Relaxed);
@@ -112,6 +115,28 @@ pub fn info() -> PluginInfo {
         sep: std::path::MAIN_SEPARATOR.to_string(),
         home: home_dir(),
         columns: columns(),
+        ops: vec![op::MKDIR.into(), op::RENAME.into()],
+        names: name_rules(),
+    }
+}
+
+/// The names this file system accepts. Windows: no `<>:"/\|?*`, no device
+/// names (`CON`, `nul.txt`…), no trailing dot or space; names are
+/// case-insensitive. macOS (APFS/HFS+ by default) is case-insensitive too;
+/// elsewhere only `/` is excluded. 255 characters at most everywhere.
+pub fn name_rules() -> NameRules {
+    if cfg!(windows) {
+        let devices = ["CON", "PRN", "AUX", "NUL"].iter().map(|s| s.to_string());
+        let ports = (1..=9).flat_map(|i| [format!("COM{i}"), format!("LPT{i}")]);
+        NameRules {
+            forbidden: "<>:\"/\\|?*".into(),
+            reserved: devices.chain(ports).collect(),
+            no_trailing: ". ".into(),
+            max_len: Some(255),
+            case_sensitive: false,
+        }
+    } else {
+        NameRules { max_len: Some(255), case_sensitive: !cfg!(target_os = "macos"), ..NameRules::basic("/") }
     }
 }
 
@@ -220,7 +245,7 @@ fn list(id: u64, path: &str, base: Option<&str>, cancel: &AtomicBool) {
                 b.push(Entry { name: d, kind: Kind::Dir, hidden: false, link: false, values: Vec::new() });
             }
             b.flush();
-            send(&Response::Done { id, path: Some(String::new()), parent: None });
+            send(&Response::Done { id, path: Some(String::new()), parent: None, name: None });
             return;
         }
     }
@@ -243,7 +268,7 @@ fn list(id: u64, path: &str, base: Option<&str>, cancel: &AtomicBool) {
         }
     }
     b.flush();
-    send(&Response::Done { id, path: Some(dir), parent });
+    send(&Response::Done { id, path: Some(dir), parent, name: None });
 }
 
 fn entry_from(de: &fs::DirEntry) -> Entry {
@@ -252,6 +277,20 @@ fn entry_from(de: &fs::DirEntry) -> Entry {
     let link = ft.is_some_and(|t| t.is_symlink());
     // For links, describe the target; fall back to the link itself if broken.
     let meta = if link { fs::metadata(de.path()).or_else(|_| de.metadata()) } else { de.metadata() };
+    make_entry(name, link, meta, ft.is_some_and(|t| t.is_dir()))
+}
+
+/// The listing entry for one item, e.g. a folder just created.
+fn entry_at(dir: &Path, name: &str) -> io::Result<Entry> {
+    let path = dir.join(name);
+    let own = fs::symlink_metadata(&path)?;
+    let link = own.file_type().is_symlink();
+    let meta = if link { fs::metadata(&path).or_else(|_| Ok(own.clone())) } else { Ok(own.clone()) };
+    Ok(make_entry(name.to_owned(), link, meta, own.is_dir()))
+}
+
+/// `meta` describes the target for links; `dir_hint` is used if it failed.
+fn make_entry(name: String, link: bool, meta: io::Result<fs::Metadata>, dir_hint: bool) -> Entry {
     let (kind, size, mtime, attr_hidden) = match &meta {
         Ok(m) => (
             if m.is_dir() { Kind::Dir } else { Kind::File },
@@ -259,7 +298,7 @@ fn entry_from(de: &fs::DirEntry) -> Entry {
             m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64),
             is_hidden_attr(m),
         ),
-        Err(_) => (if ft.is_some_and(|t| t.is_dir()) { Kind::Dir } else { Kind::File }, 0, None, false),
+        Err(_) => (if dir_hint { Kind::Dir } else { Kind::File }, 0, None, false),
     };
     let hidden = attr_hidden || (cfg!(unix) && name.starts_with('.'));
     let size = if kind == Kind::Dir { Value::Null } else { Value::Int(size as i64) };
@@ -312,7 +351,103 @@ fn details(id: u64, dir: &str, names: &[String], columns: &[String], cancel: &At
     if !items.is_empty() {
         send(&Response::Details { id, items });
     }
-    send(&Response::Done { id, path: None, parent: None });
+    send(&Response::Done { id, path: None, parent: None, name: None });
+}
+
+/// An error of a `mkdir` or `rename`; `what` names the item for "no longer exists".
+fn op_error(id: u64, e: &io::Error, what: &str) -> Response {
+    match e.kind() {
+        io::ErrorKind::NotFound => Response::error(id, code::NOT_FOUND, format!("“{what}” no longer exists")),
+        io::ErrorKind::PermissionDenied => Response::error(id, code::ACCESS_DENIED, "Access denied"),
+        io::ErrorKind::AlreadyExists => Response::error(id, code::EXISTS, format!("“{what}” already exists")),
+        _ => Response::Error { id, message: e.to_string(), code: None },
+    }
+}
+
+/// Answers a successful `mkdir`/`rename`: the item as it is now (so the
+/// client can show it without re-reading the folder), then `done`.
+fn send_created(id: u64, dir: &Path, name: &str) {
+    if let Ok(e) = entry_at(dir, name) {
+        send(&Response::Items { id, items: vec![e] });
+    }
+    send(&Response::Done { id, path: None, parent: None, name: Some(name.to_owned()) });
+}
+
+/// Creates folder `name` (possibly several levels) in `dir`.
+fn mkdir(id: u64, dir: &str, name: &str) {
+    let parts = match name_rules().components(name, std::path::MAIN_SEPARATOR_STR) {
+        Ok(p) => p,
+        Err(m) => return send(&Response::error(id, code::INVALID_NAME, m)),
+    };
+    let base = Path::new(dir);
+    match fs::metadata(base) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return send(&Response::error(id, code::NOT_FOUND, format!("“{dir}” is not a folder"))),
+        Err(e) => return send(&op_error(id, &e, dir)),
+    }
+    let target = parts.iter().fold(base.to_path_buf(), |p, n| p.join(n));
+    if fs::symlink_metadata(&target).is_ok() {
+        let shown = parts.join(std::path::MAIN_SEPARATOR_STR);
+        return send(&Response::error(id, code::EXISTS, format!("“{shown}” already exists")));
+    }
+    // A file in the way of an intermediate level gives a vague OS error.
+    let mut level = base.to_path_buf();
+    for p in &parts[..parts.len() - 1] {
+        level.push(p);
+        if fs::metadata(&level).is_ok_and(|m| !m.is_dir()) {
+            return send(&Response::error(id, code::EXISTS, format!("“{p}” is a file, not a folder")));
+        }
+    }
+    if let Err(e) = fs::create_dir_all(&target) {
+        return send(&op_error(id, &e, dir));
+    }
+    send_created(id, base, parts[0]);
+}
+
+/// Renames `name` in `dir` to `to`, never replacing another item. A change
+/// of letter case only (`readme` → `README`) works on case-insensitive file
+/// systems too.
+fn rename(id: u64, dir: &str, name: &str, to: &str) {
+    let rules = name_rules();
+    if let Err(m) = rules.check(to) {
+        return send(&Response::error(id, code::INVALID_NAME, m));
+    }
+    let base = Path::new(dir);
+    let (src, dst) = (base.join(name), base.join(to));
+    if let Err(e) = fs::symlink_metadata(&src) {
+        return send(&op_error(id, &e, name));
+    }
+    if name == to {
+        return send_created(id, base, to);
+    }
+    // `fs::rename` replaces an existing file, so look first. (Another
+    // program could still create `to` in between; the window is tiny.)
+    if fs::symlink_metadata(&dst).is_ok() && !(rules.same_name(name, to) && same_file(&src, &dst)) {
+        return send(&Response::error(id, code::EXISTS, format!("“{to}” already exists")));
+    }
+    if let Err(e) = fs::rename(&src, &dst) {
+        return send(&op_error(id, &e, name));
+    }
+    send_created(id, base, to);
+}
+
+/// Are two paths the same item (a case-insensitive file system finding
+/// `README` for `readme`)? When unsure: no.
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
 }
 
 #[cfg(windows)]

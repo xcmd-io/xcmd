@@ -10,15 +10,16 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, pos2, vec2, CursorIcon, Key, Margin, Modifiers, Rect, Sense, Stroke, UiBuilder};
 use xcmd_core::cache::DirCache;
 use xcmd_core::host::{HostEvent, PluginHost, Waker};
-use xcmd_core::listing::{Columns, Listing, LoadState, Row};
+use xcmd_core::listing::{split_ext, Columns, Listing, LoadState, Row};
 use xcmd_core::path;
-use xcmd_protocol::{code, Request, Response};
+use xcmd_protocol::{code, op, Entry, NameRules, Request, Response};
 
 use crate::fmt;
 use crate::palette::{CommandId, DynCommand, Outcome, Palette};
 use crate::tabs::{tab_bar, TabAction, TabInfo};
 use crate::panel::{Item, Move, Panel, PanelAction};
 use crate::placement::{Restorer, WindowGeometry};
+use crate::prompt::{Prompt, PromptOutcome};
 use crate::settings::{Settings, DEFAULT_SPLIT, MAX_SPLIT, MAX_ZOOM, MIN_SPLIT, MIN_ZOOM};
 use crate::status::{Popup, StatusAction, StatusBar, StatusView, TaskId, TaskInfo};
 use crate::theme::{Theme, ThemeMode};
@@ -47,6 +48,23 @@ enum Pending {
     List(u64),
     /// Details for (tab, directory path, names asked for).
     Details(u64, String, Vec<String>),
+    /// `mkdir` from tab `uid` in folder `dir`, with the name as typed.
+    Mkdir { uid: u64, dir: String, typed: String },
+    /// `rename` of `old` in folder `dir`, from tab `uid`.
+    Rename { uid: u64, dir: String, old: String },
+}
+
+/// What the open prompt dialog asks for.
+enum PromptFor {
+    /// The name of a new folder in folder `dir` of tab `uid`.
+    NewFolder { uid: u64, dir: String },
+}
+
+struct OpenPrompt {
+    what: PromptFor,
+    prompt: Prompt,
+    /// The request it sent, while that runs.
+    req: Option<u64>,
 }
 
 /// One side of the window: its tabs and which one is shown.
@@ -85,6 +103,8 @@ pub struct XcmdApp {
     /// When each request in `pending` was sent (for the tasks list).
     started: HashMap<u64, Instant>,
     palette: Palette,
+    /// A modal dialog asking for a name (New folder…).
+    prompt: Option<OpenPrompt>,
     status: StatusBar,
     show_hidden: bool,
     /// Palette for the theme in effect (follows the OS in System mode).
@@ -194,6 +214,7 @@ impl XcmdApp {
             pending: HashMap::new(),
             started: HashMap::new(),
             palette: Palette::new(),
+            prompt: None,
             status: StatusBar::new(),
             show_hidden: settings.show_hidden,
             theme,
@@ -351,6 +372,8 @@ impl XcmdApp {
         }
         self.pending.retain(|_, p| match p {
             Pending::List(u) | Pending::Details(u, ..) => *u != closed.uid,
+            // Still applied to other tabs showing the folder.
+            Pending::Mkdir { .. } | Pending::Rename { .. } => true,
         });
         let path = closed.listing.path.clone();
         if closed.listing.row_count() > 0 || closed.listing.state == LoadState::Complete {
@@ -481,8 +504,16 @@ impl XcmdApp {
                             p.listing.fail("Plugin stopped".into());
                         }
                         p.list_req = None;
+                        if p.rename.as_ref().is_some_and(|r| r.busy) {
+                            p.rename = None;
+                        }
                     }
                     self.pending.clear();
+                    if let Some(o) = &mut self.prompt {
+                        o.req = None;
+                        o.prompt.busy = false;
+                        o.prompt.error = Some("The file system plugin stopped".into());
+                    }
                 }
             }
         }
@@ -500,13 +531,23 @@ impl XcmdApp {
                     self.mark_settings_dirty();
                 }
             }
-            Response::Items { id, items } => {
-                if let Some(&Pending::List(uid)) = self.pending.get(&id) {
+            Response::Items { id, items } => match self.pending.get(&id) {
+                Some(&Pending::List(uid)) => {
                     if let Some(p) = self.tab_by_uid(uid) {
                         p.listing.apply_items(items);
                     }
                 }
-            }
+                // The created or renamed item, as it is now.
+                Some(Pending::Mkdir { uid, dir, .. }) => {
+                    let (uid, dir) = (*uid, dir.clone());
+                    self.update_folder(uid, &dir, &[], items);
+                }
+                Some(Pending::Rename { uid, dir, old }) => {
+                    let (uid, dir, old) = (*uid, dir.clone(), old.clone());
+                    self.update_folder(uid, &dir, &[&old], items);
+                }
+                _ => {}
+            },
             Response::Details { id, items } => {
                 if let Some(Pending::Details(uid, dir, _)) = self.pending.get(&id) {
                     let (uid, dir) = (*uid, dir.clone());
@@ -517,8 +558,10 @@ impl XcmdApp {
                     }
                 }
             }
-            Response::Done { id, path, parent } => {
-                if let Some(Pending::List(uid)) = self.pending.remove(&id) {
+            Response::Done { id, path, parent, name } => match self.pending.remove(&id) {
+                Some(Pending::Mkdir { uid, dir, .. }) => self.mkdir_done(id, uid, &dir, name),
+                Some(Pending::Rename { uid, dir, old }) => self.rename_done(uid, &dir, &old, name),
+                Some(Pending::List(uid)) => {
                     let focused = self.is_focused_tab(uid);
                     let Some(p) = self.tab_by_uid(uid) else { return };
                     p.list_req = None;
@@ -535,9 +578,12 @@ impl XcmdApp {
                         self.announce(msg);
                     }
                 }
-            }
-            Response::Error { id, message, code } => {
-                if let Some(Pending::List(uid)) = self.pending.remove(&id) {
+                _ => {}
+            },
+            Response::Error { id, message, code } => match self.pending.remove(&id) {
+                Some(Pending::Mkdir { uid, dir, typed }) => self.mkdir_failed(id, uid, &dir, &typed, code, message),
+                Some(Pending::Rename { uid, dir, old }) => self.rename_failed(uid, &dir, &old, code, message),
+                Some(Pending::List(uid)) => {
                     if code.as_deref() != Some(code::CANCELLED) && self.is_focused_tab(uid) {
                         self.announcement = format!("Error: {message}");
                     }
@@ -564,7 +610,8 @@ impl XcmdApp {
                         }
                     }
                 }
-            }
+                _ => {}
+            },
             Response::Hello { .. } => {}
         }
     }
@@ -641,6 +688,257 @@ impl XcmdApp {
         }
     }
 
+    // ------------------------------------------------- file operations --
+
+    fn plugin_supports(&self, op: &str) -> bool {
+        self.host.as_ref().is_some_and(|h| h.info.supports(op))
+    }
+
+    /// The plugin's naming rules (checked as the user types).
+    fn name_rules(&self) -> NameRules {
+        match &self.host {
+            Some(h) => h.info.names.clone(),
+            None => NameRules::basic(&self.panel(self.active).sep),
+        }
+    }
+
+    /// Side and position of the tab with this uid.
+    fn tab_index(&self, uid: u64) -> Option<(usize, usize)> {
+        self.sides.iter().enumerate().find_map(|(si, s)| s.tabs.iter().position(|t| t.uid == uid).map(|ti| (si, ti)))
+    }
+
+    /// F7: asks for the name of a new folder in the active panel.
+    fn start_new_folder(&mut self) {
+        if !self.plugin_supports(op::MKDIR) {
+            return self.toast("Folders can't be created here");
+        }
+        let p = self.panel(self.active);
+        if p.listing.path.is_empty() {
+            return self.toast("Open a drive to create a folder on it");
+        }
+        // Like Total Commander: start from the name of the file under the
+        // cursor (without its extension), all selected, so typing replaces it.
+        let text = match p.item(p.cursor) {
+            Some(Item::Row(r)) if !r.entry.is_dir() => split_ext(&r.entry.name, false).0.to_owned(),
+            _ => String::new(),
+        };
+        let hint = if p.sep == "/" {
+            "Use / to create folders inside folders".to_owned()
+        } else {
+            format!("Use {} or / to create folders inside folders", p.sep)
+        };
+        let title = format!("New folder in {}", p.tab_label());
+        let what = PromptFor::NewFolder { uid: p.uid, dir: p.listing.path.clone() };
+        self.palette.close();
+        self.status.close();
+        let prompt = Prompt::new(&title, "Folder name", "Create", "Creating…", hint, text);
+        self.prompt = Some(OpenPrompt { what, prompt, req: None });
+    }
+
+    /// Draws the open prompt dialog and acts on its outcome.
+    fn show_prompt(&mut self, ctx: &egui::Context, theme: &Theme) {
+        let rules = self.name_rules();
+        let sep = self.panel(self.active).sep.clone();
+        let Some(open) = &mut self.prompt else { return };
+        let check = |t: &str| match open.what {
+            PromptFor::NewFolder { .. } => rules.components(t, &sep).map(|_| ()),
+        };
+        match open.prompt.show(ctx, theme, check) {
+            None => {}
+            Some(PromptOutcome::Cancel) => {
+                // A request already sent still finishes; its result shows in the panel.
+                self.prompt = None;
+                self.announce("Cancelled");
+            }
+            Some(PromptOutcome::Submit(text)) => self.submit_prompt(text),
+        }
+    }
+
+    fn submit_prompt(&mut self, text: String) {
+        let (Some(host), Some(open)) = (&self.host, &mut self.prompt) else { return };
+        match &open.what {
+            PromptFor::NewFolder { uid, dir } => {
+                let id = host.next_id();
+                match host.send(&Request::Mkdir { id, path: dir.clone(), name: text.clone() }) {
+                    Ok(()) => {
+                        open.prompt.busy = true;
+                        open.req = Some(id);
+                        self.pending.insert(id, Pending::Mkdir { uid: *uid, dir: dir.clone(), typed: text });
+                    }
+                    Err(e) => open.prompt.error = Some(format!("The plugin is not responding: {e}")),
+                }
+            }
+        }
+    }
+
+    /// Shift+F6 / F2: renames the item under the cursor, in place.
+    fn start_rename(&mut self) {
+        let a = self.active;
+        if !self.plugin_supports(op::RENAME) {
+            return self.toast("Items can't be renamed here");
+        }
+        if self.panel(a).listing.path.is_empty() {
+            return self.toast("Drives can't be renamed");
+        }
+        let rules = self.name_rules();
+        match self.panel_mut(a).start_rename(rules) {
+            Ok(()) => self.announce("Rename. Enter to confirm, Escape to cancel, Shift+F6 to change the selection"),
+            Err(m) => self.toast(m),
+        }
+    }
+
+    /// Enter in the rename editor of side `side`.
+    fn submit_rename(&mut self, side: usize, from: String, to: String) {
+        let rules = self.name_rules();
+        let p = self.panel_mut(side);
+        if to == from {
+            p.rename = None;
+            return;
+        }
+        // Checked here too, so a mistake keeps the editor open with the text.
+        let problem = rules.check(&to).err().or_else(|| {
+            let taken = p.listing.row_by_name(&to).is_some();
+            taken.then(|| format!("“{to}” already exists"))
+        });
+        if let Some(msg) = problem {
+            if let Some(r) = p.rename.as_mut() {
+                r.focus = true;
+            }
+            return self.toast(msg);
+        }
+        let (uid, dir) = (p.uid, p.listing.path.clone());
+        let Some(host) = &self.host else { return };
+        let id = host.next_id();
+        let sent = host.send(&Request::Rename { id, path: dir.clone(), name: from.clone(), to });
+        match sent {
+            Ok(()) => {
+                self.pending.insert(id, Pending::Rename { uid, dir, old: from });
+                if let Some(r) = self.panel_mut(side).rename.as_mut() {
+                    r.busy = true;
+                }
+            }
+            Err(e) => {
+                self.panel_mut(side).rename = None;
+                self.toast(format!("The plugin is not responding: {e}"));
+            }
+        }
+    }
+
+    /// Applies an operation's result to every tab showing folder `dir` (of
+    /// the plugin of tab `uid`): rows `remove` go, `items` are added or
+    /// updated. A cached copy of the folder is dropped.
+    fn update_folder(&mut self, uid: u64, dir: &str, remove: &[&str], items: Vec<Entry>) {
+        let plugin = self.tab_index(uid).map_or(0, |(s, t)| self.sides[s].tabs[t].plugin);
+        for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
+            if p.plugin == plugin && p.listing.path == dir {
+                p.listing.remove_rows(remove);
+                p.listing.apply_items(items.clone());
+            }
+        }
+        self.cache.remove(&(plugin, dir.to_owned()));
+    }
+
+    /// Puts the cursor of tab `uid` on `name` after an operation in `dir`.
+    /// If the folder is still being read (the read could predate the
+    /// change), or the item is not there, it is read again.
+    fn select_after_op(&mut self, uid: u64, dir: &str, name: &str) {
+        let Some((side, tab)) = self.tab_index(uid) else { return };
+        let p = &mut self.sides[side].tabs[tab];
+        if p.listing.path != dir {
+            return; // the user went elsewhere meanwhile
+        }
+        if p.listing.is_loading() || p.listing.row_by_name(name).is_none() {
+            self.navigate_tab(side, tab, dir.to_owned(), Some(name.to_owned()));
+        } else {
+            p.pending_select = Some(name.to_owned());
+            p.refresh();
+        }
+    }
+
+    fn mkdir_done(&mut self, req: u64, uid: u64, dir: &str, name: Option<String>) {
+        if self.prompt.as_ref().is_some_and(|o| o.req == Some(req)) {
+            self.prompt = None;
+        }
+        match name {
+            Some(name) => {
+                self.select_after_op(uid, dir, &name);
+                self.toast(format!("Created folder “{name}”"));
+            }
+            None => self.toast("Folder created"),
+        }
+    }
+
+    fn mkdir_failed(&mut self, req: u64, uid: u64, dir: &str, typed: &str, code: Option<String>, message: String) {
+        // The folder is already there: go to it, as if it had been created.
+        if code.as_deref() == Some(code::EXISTS) {
+            let sep = self.tab_index(uid).map(|(s, t)| self.sides[s].tabs[t].sep.clone()).unwrap_or_default();
+            let parts = self.name_rules().components(typed, &sep).unwrap_or_default();
+            let existing_dir = self.tab_index(uid).is_some_and(|(s, t)| {
+                parts.len() == 1 && self.sides[s].tabs[t].listing.row_by_name(parts[0]).is_some_and(|r| r.entry.is_dir())
+            });
+            if existing_dir {
+                let name = parts[0].to_owned();
+                if self.prompt.as_ref().is_some_and(|o| o.req == Some(req)) {
+                    self.prompt = None;
+                }
+                self.select_after_op(uid, dir, &name);
+                return self.toast(message);
+            }
+        }
+        match self.prompt.as_mut().filter(|o| o.req == Some(req)) {
+            // Shown in the dialog, which stays open to correct the name.
+            Some(o) => {
+                o.req = None;
+                o.prompt.busy = false;
+                o.prompt.error = Some(message);
+            }
+            None => self.toast(message),
+        }
+    }
+
+    fn rename_done(&mut self, uid: u64, dir: &str, old: &str, name: Option<String>) {
+        let new = name.unwrap_or_default();
+        if !new.is_empty() && new != old {
+            self.update_folder(uid, dir, &[old], Vec::new()); // in case no item was sent
+        }
+        let Some((side, tab)) = self.tab_index(uid) else { return };
+        let p = &mut self.sides[side].tabs[tab];
+        if p.rename.as_ref().is_some_and(|r| r.name == old) {
+            p.rename = None;
+        }
+        // A renamed folder's cached contents (and its subfolders') are
+        // cached under the old path.
+        let (plugin, sep) = (p.plugin, p.sep.clone());
+        let old_path = path::join(dir, old, &sep);
+        let below = path::join(&old_path, "", &sep);
+        self.cache.retain(|(pl, k)| *pl != plugin || (k != &old_path && !k.starts_with(&below)));
+        if new.is_empty() {
+            return self.toast("Renamed");
+        }
+        self.select_after_op(uid, dir, &new);
+        self.toast(format!("Renamed “{old}” to “{new}”"));
+    }
+
+    fn rename_failed(&mut self, uid: u64, dir: &str, old: &str, code: Option<String>, message: String) {
+        let gone = code.as_deref() == Some(code::NOT_FOUND);
+        if let Some((side, tab)) = self.tab_index(uid) {
+            let p = &mut self.sides[side].tabs[tab];
+            if let Some(r) = p.rename.as_mut().filter(|r| r.name == old) {
+                if gone {
+                    p.rename = None;
+                } else {
+                    // The editor stays open so the name can be corrected.
+                    r.busy = false;
+                    r.focus = true;
+                }
+            }
+            if gone && p.listing.path == dir {
+                self.navigate_tab(side, tab, dir.to_owned(), None);
+            }
+        }
+        self.toast(message);
+    }
+
     // -------------------------------------------------------- commands --
 
     fn run(&mut self, ctx: &egui::Context, cmd: CommandId) {
@@ -667,6 +965,8 @@ impl XcmdApp {
                 self.palette.open_goto(&self.sides[a].cur().listing.path);
             }
             CommandId::Refresh => self.refresh(a),
+            CommandId::NewFolder => self.start_new_folder(),
+            CommandId::Rename => self.start_rename(),
             CommandId::SwitchPanel => self.active = 1 - a,
             CommandId::SwapPanels => {
                 // Requests are routed by tab uid, so nothing else to fix up.
@@ -736,9 +1036,13 @@ impl XcmdApp {
         self.toast(mode.label());
     }
 
-    /// The palette or a status bar popup has the keyboard.
+    /// The palette, a status bar popup, a dialog or a rename editor has the
+    /// keyboard.
     fn overlay_open(&self) -> bool {
-        self.palette.is_open() || self.status.is_open()
+        self.palette.is_open()
+            || self.status.is_open()
+            || self.prompt.is_some()
+            || self.sides.iter().any(|s| s.cur().is_renaming())
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
@@ -1092,6 +1396,7 @@ impl eframe::App for XcmdApp {
             }
         }
 
+        self.show_prompt(ctx, &theme);
         self.status_bar(ctx);
 
         let mut actions: Vec<(usize, PanelAction)> = Vec::new();
@@ -1190,6 +1495,11 @@ impl eframe::App for XcmdApp {
                     let sort = p.sort.toggled(&key);
                     p.set_sort(sort);
                 }
+                PanelAction::Rename { from, to } => {
+                    self.active = i;
+                    self.submit_rename(i, from, to);
+                }
+                PanelAction::RenameCancelled => self.announce("Rename cancelled"),
             }
         }
 
@@ -1249,7 +1559,10 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
     }
     Some(match key {
         Key::F1 => R(C::ShowPalette),
+        Key::F2 => R(C::Rename),
         Key::F5 => R(C::Refresh),
+        Key::F6 if m.shift => R(C::Rename),
+        Key::F7 => R(C::NewFolder),
         Key::Backspace => R(C::GoUp),
         Key::Enter => R(C::Open),
         Key::Tab => R(C::SwitchPanel),
@@ -1301,5 +1614,10 @@ mod key_tests {
         assert!(matches!(key_action(Key::Tab, none), Some(KeyAction::Run(CommandId::SwitchPanel))));
         assert!(matches!(key_action(Key::Num9, ctrl()), Some(KeyAction::Run(CommandId::GoToTab(9)))));
         assert!(matches!(key_action(Key::Comma, ctrl()), Some(KeyAction::Run(CommandId::OpenSettings))));
+        let shift = Modifiers { shift: true, ..Default::default() };
+        assert!(matches!(key_action(Key::F7, none), Some(KeyAction::Run(CommandId::NewFolder))));
+        assert!(matches!(key_action(Key::F6, shift), Some(KeyAction::Run(CommandId::Rename))));
+        assert!(matches!(key_action(Key::F2, none), Some(KeyAction::Run(CommandId::Rename))));
+        assert!(key_action(Key::F6, none).is_none(), "F6 alone is kept for Move");
     }
 }

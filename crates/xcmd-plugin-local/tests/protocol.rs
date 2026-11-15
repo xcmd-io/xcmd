@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use xcmd_core::host::{HostEvent, PluginHost};
-use xcmd_core::protocol::{code, Request, Response, Value};
+use xcmd_core::protocol::{code, op as code_op, Request, Response, Value};
 
 fn start() -> PluginHost {
     let cmd = Command::new(env!("CARGO_BIN_EXE_xcmd-plugin-local"));
@@ -116,6 +116,114 @@ fn lists_a_directory_in_batches() {
     host.send(&Request::Unknown { id, op: "frobnicate".into() }).unwrap();
     let last = collect(&host, id).pop().unwrap();
     assert_eq!(last.error_code(), Some(code::UNSUPPORTED));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sends a request and returns its responses, ending with `done` or `error`.
+fn ask(host: &PluginHost, make: impl FnOnce(u64) -> Request) -> Vec<Response> {
+    let id = host.next_id();
+    host.send(&make(id)).unwrap();
+    collect(host, id)
+}
+
+/// The `name` of the final `done`, or the error code.
+fn outcome(resps: &[Response]) -> Result<String, String> {
+    match resps.last() {
+        Some(Response::Done { name: Some(n), .. }) => Ok(n.clone()),
+        Some(Response::Error { code, message, .. }) => Err(code.clone().unwrap_or_else(|| message.clone())),
+        other => panic!("unexpected end {other:?}"),
+    }
+}
+
+fn scratch(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("xcmd-it-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn creates_folders() {
+    let dir = scratch("mkdir");
+    let path = dir.to_string_lossy().into_owned();
+    let host = start();
+    assert!(host.info.supports(code_op::MKDIR) && host.info.supports(code_op::RENAME));
+    assert_eq!(host.info.names.max_len, Some(255));
+
+    // One level: the new item comes back, then `done` names it.
+    let resps = ask(&host, |id| Request::Mkdir { id, path: path.clone(), name: "new".into() });
+    assert_eq!(outcome(&resps), Ok("new".into()));
+    assert!(matches!(&resps[0], Response::Items { items, .. } if items[0].name == "new" && items[0].is_dir()));
+    assert!(dir.join("new").is_dir());
+
+    // Nested, with `/` and doubled or trailing separators: the first level is selected.
+    let resps = ask(&host, |id| Request::Mkdir { id, path: path.clone(), name: "a//b/c/".into() });
+    assert_eq!(outcome(&resps), Ok("a".into()));
+    assert!(dir.join("a").join("b").join("c").is_dir());
+    // Partly existing is fine…
+    let resps = ask(&host, |id| Request::Mkdir { id, path: path.clone(), name: "a/b/d".into() });
+    assert_eq!(outcome(&resps), Ok("a".into()));
+    // …completely existing is not.
+    let resps = ask(&host, |id| Request::Mkdir { id, path: path.clone(), name: "new".into() });
+    assert_eq!(outcome(&resps), Err(code::EXISTS.into()));
+
+    // A file where a folder level should be.
+    std::fs::write(dir.join("file"), b"x").unwrap();
+    let resps = ask(&host, |id| Request::Mkdir { id, path: path.clone(), name: "file/sub".into() });
+    assert_eq!(outcome(&resps), Err(code::EXISTS.into()));
+
+    // Names the plugin's rules reject never reach the disk.
+    for bad in ["", "/", "..", "x/../y", "tab\there"] {
+        let resps = ask(&host, |id| Request::Mkdir { id, path: path.clone(), name: bad.into() });
+        assert_eq!(outcome(&resps), Err(code::INVALID_NAME.into()), "{bad:?}");
+    }
+    // In a folder that is gone.
+    let gone = dir.join("gone").to_string_lossy().into_owned();
+    let resps = ask(&host, |id| Request::Mkdir { id, path: gone.clone(), name: "x".into() });
+    assert_eq!(outcome(&resps), Err(code::NOT_FOUND.into()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn renames_without_replacing() {
+    let dir = scratch("rename");
+    let path = dir.to_string_lossy().into_owned();
+    std::fs::write(dir.join("a.txt"), b"aaa").unwrap();
+    std::fs::write(dir.join("b.txt"), b"bbb").unwrap();
+    std::fs::create_dir(dir.join("folder")).unwrap();
+    let host = start();
+    let rename = |name: &str, to: &str| {
+        let (name, to) = (name.to_owned(), to.to_owned());
+        ask(&host, |id| Request::Rename { id, path: path.clone(), name, to })
+    };
+
+    let resps = rename("a.txt", "c.txt");
+    assert_eq!(outcome(&resps), Ok("c.txt".into()));
+    assert!(matches!(&resps[0], Response::Items { items, .. } if items[0].name == "c.txt" && items[0].value(0) == &Value::Int(3)));
+    assert!(!dir.join("a.txt").exists() && dir.join("c.txt").is_file());
+
+    // Never over an existing item.
+    assert_eq!(outcome(&rename("c.txt", "b.txt")), Err(code::EXISTS.into()));
+    assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"bbb");
+    assert_eq!(outcome(&rename("c.txt", "folder")), Err(code::EXISTS.into()));
+
+    // Folders too.
+    assert_eq!(outcome(&rename("folder", "renamed")), Ok("renamed".into()));
+    assert!(dir.join("renamed").is_dir());
+
+    // Only the letter case: works whether or not the file system cares.
+    assert_eq!(outcome(&rename("c.txt", "C.TXT")), Ok("C.TXT".into()));
+    let names: Vec<String> =
+        std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert!(names.contains(&"C.TXT".to_owned()) && !names.contains(&"c.txt".to_owned()), "{names:?}");
+
+    // Same name: nothing to do, still answered.
+    assert_eq!(outcome(&rename("b.txt", "b.txt")), Ok("b.txt".into()));
+    assert_eq!(outcome(&rename("missing", "x")), Err(code::NOT_FOUND.into()));
+    assert_eq!(outcome(&rename("b.txt", "x/y")), Err(code::INVALID_NAME.into()));
+    assert_eq!(outcome(&rename("b.txt", "")), Err(code::INVALID_NAME.into()));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

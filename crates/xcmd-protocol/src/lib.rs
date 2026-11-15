@@ -27,6 +27,19 @@ pub mod code {
     pub const UNSUPPORTED: &str = "unsupported";
     /// The requested path is not a valid path (e.g. relative with no base).
     pub const INVALID_PATH: &str = "invalid_path";
+    /// The item to create (or the new name) is already taken.
+    pub const EXISTS: &str = "exists";
+    /// The name is not allowed by the plugin (see [`NameRules`](super::NameRules)).
+    pub const INVALID_NAME: &str = "invalid_name";
+}
+
+/// Names of the optional operations a plugin can list in `hello`'s `ops`.
+/// xcmd offers a command only when the plugin announces its operation.
+pub mod op {
+    /// Create a folder (`mkdir`).
+    pub const MKDIR: &str = "mkdir";
+    /// Rename an item within its folder (`rename`).
+    pub const RENAME: &str = "rename";
 }
 
 // ---------------------------------------------------------------------------
@@ -317,6 +330,135 @@ impl ColumnDef {
     }
 }
 
+/// Which names a plugin accepts for new folders and renamed items, declared
+/// in `hello` (`names`). xcmd checks names against these while the user
+/// types, so mistakes show up at once; the plugin still has the last word
+/// when the request arrives (and uses the same check).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameRules {
+    /// Characters that may not appear in a name. Control characters
+    /// (U+0000–U+001F, U+007F) are never allowed.
+    pub forbidden: String,
+    /// Names that are reserved, with or without an extension (`CON`,
+    /// `con.txt`), always compared ignoring case.
+    pub reserved: Vec<String>,
+    /// Characters a name may not end with (`". "` on Windows).
+    pub no_trailing: String,
+    /// Longest allowed name, in characters.
+    pub max_len: Option<usize>,
+    /// `false`: `a.txt` and `A.TXT` are the same item.
+    pub case_sensitive: bool,
+}
+
+impl NameRules {
+    /// What is assumed when a plugin declares nothing: anything but the
+    /// separator (and control characters), case-sensitive.
+    pub fn basic(sep: &str) -> Self {
+        NameRules {
+            forbidden: sep.to_owned(),
+            reserved: Vec::new(),
+            no_trailing: String::new(),
+            max_len: None,
+            case_sensitive: true,
+        }
+    }
+
+    /// Checks one name (no separators). The error is a sentence for the user.
+    pub fn check(&self, name: &str) -> Result<(), String> {
+        if name.is_empty() {
+            return Err("Type a name".into());
+        }
+        if name == "." || name == ".." {
+            return Err(format!("“{name}” can't be used as a name"));
+        }
+        if name.chars().any(|c| c.is_control()) {
+            return Err("Names can't contain control characters".into());
+        }
+        if name.chars().any(|c| self.forbidden.contains(c)) {
+            let list: Vec<String> = self.forbidden.chars().map(String::from).collect();
+            return Err(if list.len() == 1 {
+                format!("Names can't contain {}", list[0])
+            } else {
+                format!("Names can't contain any of {}", list.join(" "))
+            });
+        }
+        if name.chars().last().is_some_and(|c| self.no_trailing.contains(c)) {
+            let what = |c: char| match c {
+                '.' => "a dot".to_owned(),
+                ' ' => "a space".to_owned(),
+                c => format!("“{c}”"),
+            };
+            let all: Vec<String> = self.no_trailing.chars().map(what).collect();
+            return Err(format!("Names can't end with {}", all.join(" or ")));
+        }
+        // `CON`, `con.txt`, `Con .log`: the part before the first dot, without
+        // trailing spaces, is what Windows checks.
+        let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+        if let Some(r) = self.reserved.iter().find(|r| r.eq_ignore_ascii_case(stem)) {
+            return Err(format!("“{r}” is a reserved name"));
+        }
+        if let Some(max) = self.max_len {
+            if name.chars().count() > max {
+                return Err(format!("Names can be at most {max} characters long"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Splits a name for `mkdir` into folder names: by the plugin's separator
+    /// and by `/`, ignoring empty parts (`a//b/` is `a`, `b`), and checks
+    /// each one.
+    pub fn components<'a>(&self, name: &'a str, sep: &str) -> Result<Vec<&'a str>, String> {
+        let parts: Vec<&str> =
+            name.split(|c: char| c == '/' || sep.contains(c)).filter(|p| !p.is_empty()).collect();
+        if parts.is_empty() {
+            return Err("Type a name".into());
+        }
+        for p in &parts {
+            self.check(p)?;
+        }
+        Ok(parts)
+    }
+
+    /// Do two names refer to the same item under these rules?
+    pub fn same_name(&self, a: &str, b: &str) -> bool {
+        if self.case_sensitive {
+            a == b
+        } else {
+            a == b || a.to_lowercase() == b.to_lowercase()
+        }
+    }
+
+    fn write_json(&self, out: &mut String) {
+        let mut o = ObjWriter::new(std::mem::take(out));
+        o.str("forbidden", &self.forbidden);
+        if !self.reserved.is_empty() {
+            o.str_array("reserved", &self.reserved);
+        }
+        if !self.no_trailing.is_empty() {
+            o.str("no_trailing", &self.no_trailing);
+        }
+        if let Some(m) = self.max_len {
+            o.int("max_len", m as i64);
+        }
+        o.raw("case_sensitive", if self.case_sensitive { "true" } else { "false" });
+        *out = o.finish();
+    }
+
+    fn from_json(v: Option<&Json>, sep: &str) -> NameRules {
+        let basic = NameRules::basic(sep);
+        let Some(v) = v.filter(|v| v.as_object().is_some()) else { return basic };
+        let s = |k: &str| v.get(k).and_then(Json::as_str).map(str::to_owned);
+        NameRules {
+            forbidden: s("forbidden").unwrap_or(basic.forbidden),
+            reserved: str_array(v.get("reserved")),
+            no_trailing: s("no_trailing").unwrap_or_default(),
+            max_len: v.get("max_len").and_then(Json::as_u64).map(|m| m as usize),
+            case_sensitive: v.get("case_sensitive").and_then(Json::as_bool).unwrap_or(true),
+        }
+    }
+}
+
 /// What a plugin tells about itself in reply to `hello`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginInfo {
@@ -328,9 +470,19 @@ pub struct PluginInfo {
     pub home: String,
     /// The columns, in display order.
     pub columns: Vec<ColumnDef>,
+    /// Optional operations the plugin implements (see [`op`]); empty for a
+    /// read-only plugin.
+    pub ops: Vec<String>,
+    /// Names the plugin accepts for new and renamed items.
+    pub names: NameRules,
 }
 
 impl PluginInfo {
+    /// Does the plugin implement this operation (see [`op`])?
+    pub fn supports(&self, op: &str) -> bool {
+        self.ops.iter().any(|o| o == op)
+    }
+
     /// Index into `Entry::values` for each column (None for derived and lazy ones).
     pub fn value_slots(&self) -> Vec<Option<usize>> {
         let mut next = 0;
@@ -372,6 +524,13 @@ pub enum Request {
     Details { id: u64, path: String, names: Vec<String>, columns: Vec<String> },
     /// `{"id":3,"op":"cancel","target":1}` — no response of its own.
     Cancel { id: u64, target: u64 },
+    /// `{"id":4,"op":"mkdir","path":"/home/me","name":"src/util"}` — creates
+    /// folder `name` in `path`. `name` may hold several levels (separated by
+    /// the plugin's separator or `/`); missing ones are created too.
+    Mkdir { id: u64, path: String, name: String },
+    /// `{"id":5,"op":"rename","path":"/home/me","name":"a.txt","to":"b.txt"}`
+    /// — renames an item within its folder. Never replaces an existing item.
+    Rename { id: u64, path: String, name: String, to: String },
     /// Any op this version does not know; plugins answer with an `error`.
     Unknown { id: u64, op: String },
 }
@@ -383,6 +542,8 @@ impl Request {
             | Request::List { id, .. }
             | Request::Details { id, .. }
             | Request::Cancel { id, .. }
+            | Request::Mkdir { id, .. }
+            | Request::Rename { id, .. }
             | Request::Unknown { id, .. } => id,
         }
     }
@@ -412,6 +573,17 @@ impl Request {
                 o.str("op", "cancel");
                 o.int("target", *target as i64);
             }
+            Request::Mkdir { path, name, .. } => {
+                o.str("op", "mkdir");
+                o.str("path", path);
+                o.str("name", name);
+            }
+            Request::Rename { path, name, to, .. } => {
+                o.str("op", "rename");
+                o.str("path", path);
+                o.str("name", name);
+                o.str("to", to);
+            }
             Request::Unknown { op, .. } => {
                 o.str("op", op);
             }
@@ -440,6 +612,17 @@ impl Request {
                 id,
                 target: v.get("target").and_then(Json::as_u64).ok_or("missing \"target\"")?,
             },
+            "mkdir" => Request::Mkdir {
+                id,
+                path: s("path").ok_or("missing \"path\"")?,
+                name: s("name").ok_or("missing \"name\"")?,
+            },
+            "rename" => Request::Rename {
+                id,
+                path: s("path").ok_or("missing \"path\"")?,
+                name: s("name").ok_or("missing \"name\"")?,
+                to: s("to").ok_or("missing \"to\"")?,
+            },
             other => Request::Unknown { id, op: other.to_owned() },
         })
     }
@@ -452,7 +635,8 @@ impl Request {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Response {
     /// `{"id":0,"type":"hello","name":"Local","protocol":1,"sep":"/","home":"/home/me","columns":[...]}`
-    Hello { id: u64, info: PluginInfo },
+    /// (Boxed: it comes once, and keeps every other response small.)
+    Hello { id: u64, info: Box<PluginInfo> },
     /// `{"id":1,"type":"location","path":"/home/me","parent":"/home"}` — the
     /// normalized form of a `list` request's path, sent once before any
     /// items (and before an `error`, if the path itself could be normalized).
@@ -463,8 +647,10 @@ pub enum Response {
     /// `{"id":2,"type":"details","items":[{"n":"a.dll","v":{"version":"1.2.3.4"}}]}`
     Details { id: u64, items: Vec<DetailItem> },
     /// `{"id":1,"type":"done","path":"/home","parent":"/"}` — ends a request.
-    /// For `list`, `parent` is `null` when `path` is the root.
-    Done { id: u64, path: Option<String>, parent: Option<String> },
+    /// For `list`, `parent` is `null` when `path` is the root. For `mkdir`
+    /// and `rename`, `name` is the item to select afterwards: the new name,
+    /// or the first level of a nested `mkdir`.
+    Done { id: u64, path: Option<String>, parent: Option<String>, name: Option<String> },
     /// `{"id":1,"type":"error","code":"access_denied","message":"Access denied"}`
     /// — ends a request. `code` is optional, see [`code`].
     Error { id: u64, message: String, code: Option<String> },
@@ -509,6 +695,10 @@ impl Response {
                 o.int("protocol", info.protocol);
                 o.str("sep", &info.sep);
                 o.str("home", &info.home);
+                if !info.ops.is_empty() {
+                    o.str_array("ops", &info.ops);
+                }
+                info.names.write_json(o.key("names"));
                 let out = o.key("columns");
                 out.push('[');
                 for (i, c) in info.columns.iter().enumerate() {
@@ -562,7 +752,7 @@ impl Response {
                 }
                 out.push(']');
             }
-            Response::Done { path, parent, .. } => {
+            Response::Done { path, parent, name, .. } => {
                 o.str("type", "done");
                 if let Some(p) = path {
                     o.str("path", p);
@@ -570,6 +760,9 @@ impl Response {
                 match parent {
                     Some(p) => o.str("parent", p),
                     None => o.raw("parent", "null"),
+                }
+                if let Some(n) = name {
+                    o.str("name", n);
                 }
             }
             Response::Error { message, code, .. } => {
@@ -591,11 +784,13 @@ impl Response {
         Ok(match ty {
             "hello" => Response::Hello {
                 id,
-                info: PluginInfo {
+                info: Box::new(PluginInfo {
                     name: s("name").unwrap_or_else(|| "plugin".into()),
                     protocol: v.get("protocol").and_then(Json::as_i64).unwrap_or(PROTOCOL_VERSION),
                     sep: s("sep").unwrap_or_else(|| "/".into()),
                     home: s("home").unwrap_or_default(),
+                    ops: str_array(v.get("ops")),
+                    names: NameRules::from_json(v.get("names"), s("sep").as_deref().unwrap_or("/")),
                     columns: v
                         .get("columns")
                         .and_then(Json::as_array)
@@ -603,7 +798,7 @@ impl Response {
                         .iter()
                         .filter_map(ColumnDef::from_json)
                         .collect(),
-                },
+                }),
             },
             "items" => Response::Items {
                 id,
@@ -636,7 +831,7 @@ impl Response {
                     .collect(),
             },
             "location" => Response::Location { id, path: s("path").ok_or("missing \"path\"")?, parent: s("parent") },
-            "done" => Response::Done { id, path: s("path"), parent: s("parent") },
+            "done" => Response::Done { id, path: s("path"), parent: s("parent"), name: s("name") },
             "error" => Response::Error {
                 id,
                 message: s("message").unwrap_or_else(|| "unknown error".into()),
@@ -730,6 +925,8 @@ mod tests {
             Request::List { id: 1, path: "..\\docs".into(), base: Some("C:\\src".into()) },
             Request::Details { id: 2, path: "/x".into(), names: vec!["a.dll".into()], columns: vec!["version".into()] },
             Request::Cancel { id: 3, target: 1 },
+            Request::Mkdir { id: 4, path: "/home/me".into(), name: "src/util".into() },
+            Request::Rename { id: 5, path: "C:\\x".into(), name: "a \"b\".txt".into(), to: "c.txt".into() },
         ];
         for r in reqs {
             let line = r.to_line();
@@ -743,11 +940,19 @@ mod tests {
         let resps = [
             Response::Hello {
                 id: 0,
-                info: PluginInfo {
+                info: Box::new(PluginInfo {
                     name: "Local".into(),
                     protocol: 1,
                     sep: "\\".into(),
                     home: "C:\\Users".into(),
+                    ops: vec![op::MKDIR.into(), op::RENAME.into()],
+                    names: NameRules {
+                        forbidden: "<>:\"/\\|?*".into(),
+                        reserved: vec!["CON".into(), "NUL".into()],
+                        no_trailing: ". ".into(),
+                        max_len: Some(255),
+                        case_sensitive: false,
+                    },
                     columns: vec![
                         ColumnDef::new("name", "Name", ColumnType::Name),
                         ColumnDef::new("ext", "Ext", ColumnType::Ext),
@@ -760,7 +965,7 @@ mod tests {
                         ColumnDef { visible: false, sortable: false, ..ColumnDef::new("x", "X", ColumnType::Text) },
                         ColumnDef::new("size", "Size", ColumnType::Size),
                     ],
-                },
+                }),
             },
             Response::Items { id: 1, items: vec![entry("a\nb", Kind::File), entry("dir", Kind::Dir)] },
             Response::Details {
@@ -772,8 +977,10 @@ mod tests {
             },
             Response::Location { id: 1, path: "C:\\Users".into(), parent: Some("C:\\".into()) },
             Response::Location { id: 1, path: "/".into(), parent: None },
-            Response::Done { id: 1, path: Some("/".into()), parent: None },
-            Response::Done { id: 1, path: Some("/a".into()), parent: Some("/".into()) },
+            Response::Done { id: 1, path: Some("/".into()), parent: None, name: None },
+            Response::Done { id: 1, path: Some("/a".into()), parent: Some("/".into()), name: None },
+            Response::Done { id: 4, path: None, parent: None, name: Some("src".into()) },
+            Response::Error { id: 4, message: "Already exists".into(), code: Some(code::EXISTS.into()) },
             Response::Error { id: 1, message: "nope".into(), code: None },
             Response::Error { id: 1, message: "Folder not found".into(), code: Some(code::NOT_FOUND.into()) },
         ];
@@ -782,6 +989,66 @@ mod tests {
             assert!(!line.contains('\n'));
             assert_eq!(Response::from_line(&line).unwrap(), r, "{line}");
         }
+    }
+
+    #[test]
+    fn hello_without_ops_or_names_is_read_only_and_basic() {
+        let line = r#"{"id":0,"type":"hello","name":"p","protocol":1,"sep":"\\","home":"C:\\","columns":[]}"#;
+        let Response::Hello { info, .. } = Response::from_line(line).unwrap() else { panic!() };
+        assert!(info.ops.is_empty() && !info.supports(op::MKDIR));
+        assert_eq!(info.names, NameRules::basic("\\"));
+        // Unknown members of `names` are ignored, missing ones get defaults.
+        let line = r#"{"id":0,"type":"hello","sep":"/","ops":["mkdir","fly"],"names":{"case_sensitive":false,"x":1}}"#;
+        let Response::Hello { info, .. } = Response::from_line(line).unwrap() else { panic!() };
+        assert!(info.supports(op::MKDIR) && !info.supports(op::RENAME));
+        assert_eq!(info.names, NameRules { case_sensitive: false, ..NameRules::basic("/") });
+    }
+
+    fn windows_rules() -> NameRules {
+        NameRules {
+            forbidden: "<>:\"/\\|?*".into(),
+            reserved: vec!["CON".into(), "COM1".into()],
+            no_trailing: ". ".into(),
+            max_len: Some(10),
+            case_sensitive: false,
+        }
+    }
+
+    #[test]
+    fn name_rules() {
+        let w = windows_rules();
+        assert_eq!(w.check("report.pdf"), Ok(()));
+        assert_eq!(w.check(".gitignore"), Ok(()));
+        assert_eq!(w.check(" lead"), Ok(()), "leading spaces are allowed");
+        assert_eq!(w.check(""), Err("Type a name".into()));
+        assert!(w.check("..").is_err() && w.check(".").is_err());
+        assert_eq!(w.check("a?b"), Err("Names can't contain any of < > : \" / \\ | ? *".into()));
+        assert_eq!(w.check("tab\there"), Err("Names can't contain control characters".into()));
+        assert_eq!(w.check("end."), Err("Names can't end with a dot or a space".into()));
+        assert!(w.check("end ").is_err());
+        assert_eq!(w.check("con"), Err("“CON” is a reserved name".into()));
+        assert!(w.check("Con.txt").is_err() && w.check("com1 .log").is_err());
+        assert_eq!(w.check("console"), Ok(()));
+        assert_eq!(w.check("12345678901"), Err("Names can be at most 10 characters long".into()));
+        assert_eq!(w.check("čučoriedka"), Ok(()), "length counts characters, not bytes");
+
+        let u = NameRules::basic("/");
+        assert_eq!(u.check("a\\b?.txt "), Ok(()));
+        assert_eq!(u.check("a/b"), Err("Names can't contain /".into()));
+        assert!(u.same_name("a", "a") && !u.same_name("a", "A"));
+        assert!(w.same_name("Čaj", "čaj"));
+    }
+
+    #[test]
+    fn name_components_for_nested_folders() {
+        let w = windows_rules();
+        assert_eq!(w.components("a\\b/c\\", "\\"), Ok(vec!["a", "b", "c"]));
+        assert_eq!(w.components("//a//", "\\"), Ok(vec!["a"]));
+        assert_eq!(w.components("/", "\\"), Err("Type a name".into()));
+        assert!(w.components("a/b./c", "\\").is_err());
+        assert!(w.components("a/../c", "\\").is_err());
+        let u = NameRules::basic("/");
+        assert_eq!(u.components("x\\y/z", "/"), Ok(vec!["x\\y", "z"]), "backslash is a normal character on Unix");
     }
 
     #[test]
@@ -808,6 +1075,8 @@ mod tests {
             protocol: 1,
             sep: "/".into(),
             home: "/".into(),
+            ops: Vec::new(),
+            names: NameRules::basic("/"),
             columns: vec![
                 ColumnDef::new("name", "Name", ColumnType::Name),
                 ColumnDef::new("ext", "Ext", ColumnType::Ext),

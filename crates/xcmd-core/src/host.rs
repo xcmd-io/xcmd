@@ -93,7 +93,7 @@ impl PluginHost {
         stdin.flush()?;
         let info = loop {
             match rx.recv_timeout(HANDSHAKE_TIMEOUT) {
-                Ok(HostEvent::Response(Response::Hello { info, .. })) => break info,
+                Ok(HostEvent::Response(Response::Hello { info, .. })) => break *info,
                 Ok(HostEvent::Response(Response::Error { message, .. })) => {
                     let _ = child.kill();
                     return Err(io::Error::other(format!("plugin refused hello: {message}")));

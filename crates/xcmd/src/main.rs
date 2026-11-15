@@ -6,6 +6,7 @@ mod fmt;
 mod palette;
 mod panel;
 mod placement;
+mod prompt;
 mod settings;
 mod status;
 mod tabs;

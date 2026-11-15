@@ -18,7 +18,26 @@ A modern, cross-platform, open-source dual-pane file manager written in Rust.
 ## Status
 
 First milestone: browse folders in two panels, open folders, go up, sort,
-show or hide hidden files, light and dark themes.
+show or hide hidden files, light and dark themes. Now also: create folders
+and rename items.
+
+## Creating folders and renaming
+
+* **New folder (`F7`):** type a name and press Enter. Use `/` (or `\` on
+  Windows) to create folders inside folders in one go, e.g. `src/util`. If
+  the cursor is on a file, its name (without the extension) is filled in and
+  selected, so you can use it or just type over it. If the folder already
+  exists, the cursor goes to it.
+* **Rename (`Shift+F6` or `F2`):** the name turns into a text field right in
+  the list, with the part before the extension selected. Press `Shift+F6`
+  (or `F2`) again to select the whole name, then just the extension. Enter
+  renames; Escape or clicking elsewhere cancels. An existing item is never
+  replaced.
+
+Names are checked as you type, using the plugin's rules (on Windows: no
+`<>:"/\|?*`, no names like `CON` or `nul.txt`, no trailing dot or space).
+If the plugin still refuses a name, the dialog or text field stays open so
+you can fix it.
 
 ## Columns
 
@@ -143,6 +162,8 @@ XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 | `Tab`                       | Switch panel                   |
 | `Ctrl+L`                    | Go to path (also `~/…` and paths relative to the current folder) |
 | `F5`, `Ctrl+R`              | Refresh                        |
+| `F7`                        | New folder                     |
+| `Shift+F6`, `F2`            | Rename (again: change what's selected) |
 | `Ctrl+H`                    | Show/hide hidden files         |
 | `Ctrl+U`                    | Swap panels                    |
 | `Ctrl+T`                    | New tab (same folder)          |

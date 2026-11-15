@@ -15,6 +15,10 @@ pub enum CommandId {
     GoHome,
     GoTo,
     Refresh,
+    /// Asks for a name and creates a folder in the active panel.
+    NewFolder,
+    /// Renames the item under the cursor, in place.
+    Rename,
     SwitchPanel,
     SwapPanels,
     MirrorPanel,
@@ -69,6 +73,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::GoTo, title: "Go to path…", keys: "Ctrl+L" },
     Command { id: CommandId::GoHome, title: "Go to home folder", keys: "" },
     Command { id: CommandId::Refresh, title: "Refresh", keys: "F5" },
+    Command { id: CommandId::NewFolder, title: "New folder…", keys: "F7" },
+    Command { id: CommandId::Rename, title: "Rename…", keys: "Shift+F6, F2" },
     Command { id: CommandId::SwitchPanel, title: "Switch to other panel", keys: "Tab" },
     Command { id: CommandId::MirrorPanel, title: "Show this folder in other panel", keys: "" },
     Command { id: CommandId::SwapPanels, title: "Swap panels", keys: "Ctrl+U" },

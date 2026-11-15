@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use xcmd_protocol::{ColumnDef, ColumnType, DetailItem, Entry, PluginInfo, Value};
+use xcmd_protocol::{ColumnDef, ColumnType, DetailItem, Entry, NameRules, PluginInfo, Value};
 
 use crate::cache::CachedDir;
 
@@ -24,7 +24,15 @@ pub struct Columns {
 
 impl Columns {
     pub fn new(defs: Vec<ColumnDef>) -> Self {
-        let info = PluginInfo { name: String::new(), protocol: 0, sep: String::new(), home: String::new(), columns: defs };
+        let info = PluginInfo {
+            name: String::new(),
+            protocol: 0,
+            sep: String::new(),
+            home: String::new(),
+            columns: defs,
+            ops: Vec::new(),
+            names: NameRules::basic(""),
+        };
         let slots = info.value_slots();
         Columns { defs: info.columns, slots }
     }
@@ -299,6 +307,19 @@ impl Listing {
         self.parent = parent;
         self.state = LoadState::Complete;
         self.dirty = true;
+    }
+
+    /// Removes rows by name (an item renamed or deleted by an operation).
+    /// Returns how many there were.
+    pub fn remove_rows(&mut self, names: &[&str]) -> usize {
+        let before = self.rows.len();
+        self.rows.retain(|r| !names.contains(&r.entry.name.as_str()));
+        let removed = before - self.rows.len();
+        if removed > 0 {
+            self.rebuild_index();
+            self.dirty = true;
+        }
+        removed
     }
 
     /// The folder does not exist: forget every row, cached or fresh.
@@ -712,6 +733,23 @@ mod tests {
         l.refresh_view();
         assert_eq!(names(&l), ["dir", ".h", "a", "z"]);
         assert_eq!(l.position_of("a"), Some(2));
+    }
+
+    #[test]
+    fn rows_can_be_removed_and_added_by_operations() {
+        let mut l = Listing::new("/".into(), None, Sort::default(), false, cols());
+        l.apply_items(vec![e("a.txt", false, 1), e("b.txt", false, 1)]);
+        l.finish(None);
+        l.refresh_view();
+        // A rename: the old row goes, the plugin's entry for the new name comes.
+        assert_eq!(l.remove_rows(&["a.txt", "nope"]), 1);
+        l.apply_items(vec![e("z.txt", false, 1)]);
+        assert!(l.is_dirty());
+        l.refresh_view();
+        assert_eq!(names(&l), ["b.txt", "z.txt"]);
+        assert_eq!(l.position_of("z.txt"), Some(1));
+        assert_eq!(l.remove_rows(&["missing"]), 0);
+        assert!(!l.is_dirty());
     }
 
     #[test]
