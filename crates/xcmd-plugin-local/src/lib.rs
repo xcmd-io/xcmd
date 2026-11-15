@@ -5,14 +5,17 @@
 //! launch *itself* as the plugin process (`xcmd --plugin local`) when the
 //! standalone `xcmd-plugin-local` executable is not around.
 
+mod delete;
 mod paths;
 mod pe;
+mod trash;
 
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -33,10 +36,12 @@ const BATCH_INTERVAL: Duration = Duration::from_millis(40);
 const VERSION_EXTS: &[&str] = &["dll", "exe", "sys", "ocx", "drv", "cpl", "scr", "efi", "mui", "ax", "node"];
 
 type Jobs = Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>;
+/// Where `answer`s go, by the request that asked.
+type Answers = Arc<Mutex<HashMap<u64, Sender<delete::Answer>>>>;
 
 /// Writes one response line. If the host has gone away there is nobody left
 /// to talk to, so the process exits.
-fn send(resp: &Response) {
+pub(crate) fn send(resp: &Response) {
     let mut line = resp.to_line();
     line.push('\n');
     let mut out = io::stdout().lock();
@@ -48,6 +53,7 @@ fn send(resp: &Response) {
 /// Runs the plugin main loop until stdin is closed.
 pub fn run() {
     let jobs: Jobs = Arc::default();
+    let answers: Answers = Arc::default();
     let stdin = io::stdin();
     let mut line = String::new();
     let mut input = stdin.lock();
@@ -78,6 +84,20 @@ pub fn run() {
             }
             Request::Mkdir { id, path, name } => spawn_job(&jobs, id, move |_| mkdir(id, &path, &name)),
             Request::Rename { id, path, name, to } => spawn_job(&jobs, id, move |_| rename(id, &path, &name, &to)),
+            Request::Delete { id, path, names, trash } => {
+                let (tx, rx) = mpsc::channel();
+                answers.lock().unwrap().insert(id, tx);
+                let answers = answers.clone();
+                spawn_job(&jobs, id, move |cancel| {
+                    delete::run(id, &path, &names, trash, cancel, rx);
+                    answers.lock().unwrap().remove(&id);
+                })
+            }
+            Request::Answer { target, q, choice, all, .. } => {
+                if let Some(tx) = answers.lock().unwrap().get(&target) {
+                    let _ = tx.send((q, choice, all));
+                }
+            }
             Request::Cancel { target, .. } => {
                 if let Some(flag) = jobs.lock().unwrap().get(&target) {
                     flag.store(true, Ordering::Relaxed);
@@ -115,7 +135,7 @@ pub fn info() -> PluginInfo {
         sep: std::path::MAIN_SEPARATOR.to_string(),
         home: home_dir(),
         columns: columns(),
-        ops: vec![op::MKDIR.into(), op::RENAME.into()],
+        ops: [op::MKDIR, op::RENAME, op::DELETE, op::TRASH].map(String::from).to_vec(),
         names: name_rules(),
     }
 }

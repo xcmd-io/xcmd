@@ -33,6 +33,8 @@ pub enum TaskId {
     List(u64),
     /// Reading lazy column values (e.g. Version) for a tab, by its uid.
     Details(u64),
+    /// A file operation (Delete…), by its request id.
+    Job(u64),
 }
 
 /// One running background task, as the status bar shows it.

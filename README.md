@@ -18,10 +18,10 @@ A modern, cross-platform, open-source dual-pane file manager written in Rust.
 ## Status
 
 First milestone: browse folders in two panels, open folders, go up, sort,
-show or hide hidden files, light and dark themes. Now also: create folders
-and rename items.
+show or hide hidden files, light and dark themes. Now also: create folders,
+rename and delete items.
 
-## Creating folders and renaming
+## Creating folders, renaming and deleting
 
 * **New folder (`F7`):** opens a small window showing the full path of the
   folder it will create in. Type a name and press Enter. Use `/` (or `\` on
@@ -40,7 +40,19 @@ and rename items.
   name, then just the extension. Enter renames; Escape cancels. An existing
   item is never replaced.
 
-Both windows work the same way. They don't block xcmd, and each stays tied
+* **Delete (`F8` or `Del`):** moves the item under the cursor to the Recycle
+  Bin (on macOS and Linux, the Trash) after you confirm. **`Shift+F8` or
+  `Shift+Del`** deletes it permanently instead. The window shows the full
+  path and, once you confirm, the progress: how many items and bytes are
+  done, and what is being deleted. You can keep working, or press Stop.
+  If something needs a decision (a read-only file, a file in use, a drive
+  without a Recycle Bin, such as a network or USB drive), the window asks,
+  with "Skip" as the default; tick "Do the same for the rest" to answer once
+  for all. Deleting never follows links or junctions into other folders.
+  Running deletions are also listed with the background tasks in the status
+  bar.
+
+All these windows work the same way. They don't block xcmd, and each stays tied
 to its folder or item, so you can keep browsing. `Tab` moves between the
 name and the buttons. A nested name like `src/util` is spelled out under the
 field before you create it.
@@ -175,6 +187,8 @@ XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 | `F5`, `Ctrl+R`              | Refresh                        |
 | `F7`                        | New folder                     |
 | `Shift+F6`, `F2`            | Rename                         |
+| `F8`, `Del`                 | Delete (to the Recycle Bin / Trash) |
+| `Shift+F8`, `Shift+Del`     | Delete permanently             |
 | `Ctrl+H`                    | Show/hide hidden files         |
 | `Ctrl+U`                    | Swap panels                    |
 | `Ctrl+T`                    | New tab (same folder)          |

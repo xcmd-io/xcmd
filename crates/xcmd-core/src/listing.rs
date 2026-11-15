@@ -310,14 +310,14 @@ impl Listing {
     }
 
     /// Removes rows by name (an item renamed or deleted by an operation).
-    /// Returns how many there were.
+    /// Returns how many there were. The view is rebuilt at once: it holds
+    /// positions in the rows, which would otherwise point past the end.
     pub fn remove_rows(&mut self, names: &[&str]) -> usize {
         let before = self.rows.len();
         self.rows.retain(|r| !names.contains(&r.entry.name.as_str()));
         let removed = before - self.rows.len();
         if removed > 0 {
-            self.rebuild_index();
-            self.dirty = true;
+            self.refresh_view();
         }
         removed
     }
@@ -750,6 +750,11 @@ mod tests {
         assert_eq!(l.position_of("z.txt"), Some(1));
         assert_eq!(l.remove_rows(&["missing"]), 0);
         assert!(!l.is_dirty());
+        // Removing without adding (a deletion): every view position is valid at once.
+        assert_eq!(l.remove_rows(&["z.txt"]), 1);
+        assert_eq!(l.len(), 1);
+        assert_eq!(names(&l), ["b.txt"]);
+        assert!(l.get(1).is_none());
     }
 
     #[test]

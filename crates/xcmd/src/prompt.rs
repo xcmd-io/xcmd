@@ -1,5 +1,5 @@
 //! A small dialog that asks for one line of text, e.g. the name of a new
-//! folder (F7). The app shows it in a window of its own (see `app.rs`);
+//! folder (F7). The app shows it in a window of its own (see `dialog.rs`);
 //! this module draws what goes inside:
 //!
 //! * what the dialog acts on, in full (e.g. the folder a new folder goes in),
@@ -18,13 +18,11 @@
 //! what is selected: the name without the extension, all, the extension.
 
 use eframe::egui::{
-    self, pos2, text::CCursor, text::CCursorRange, vec2, Align, Align2, Color32, FontId, Id, Key, Layout, Margin,
-    Modifiers, Response, RichText, Rounding, Sense, Stroke, Ui,
+    self, pos2, text::CCursor, text::CCursorRange, vec2, Align2, FontId, Id, Key, Margin, Modifiers, Sense, Stroke, Ui,
 };
-
 use xcmd_core::listing::split_ext;
 
-use crate::panel::{file_icon, folder_icon};
+use crate::dialog::{caption, context_box, footer, Button};
 use crate::theme::Theme;
 
 pub enum PromptOutcome {
@@ -83,10 +81,6 @@ pub struct PromptText<'a> {
 /// it will do (shown under the field, e.g. "Creates “a”, with “b” inside
 /// it"), or `Err` with what's wrong.
 pub type Check = Result<Option<String>, String>;
-
-/// Inner margins of a dialog window (the footer reaches the edges).
-const PAD: f32 = 18.0;
-const BUTTON: egui::Vec2 = egui::Vec2::new(96.0, 30.0);
 
 impl Prompt {
     /// The initial `text` is all selected, so typing replaces it.
@@ -148,27 +142,6 @@ impl Prompt {
         self.focus = true;
     }
 
-    /// Fills a window of its own with the dialog. Returns what the user did
-    /// and the height the contents need, in points.
-    pub fn window(
-        &mut self,
-        ctx: &egui::Context,
-        theme: &Theme,
-        check: impl Fn(&str) -> Check,
-    ) -> (Option<PromptOutcome>, f32) {
-        let frame = egui::Frame::none().fill(theme.raised).inner_margin(Margin {
-            left: PAD,
-            right: PAD,
-            top: PAD - 2.0,
-            bottom: 0.0, // the footer has its own
-        });
-        let shown = egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-            let out = self.ui(ui, theme, true, check);
-            (out, ui.min_rect().height() + PAD - 2.0)
-        });
-        shown.inner
-    }
-
     /// Draws the dialog's contents. `check` validates the text (the problem
     /// is shown under the field, and Enter is ignored while there is one).
     ///
@@ -212,26 +185,7 @@ impl Prompt {
 
         // What it acts on, in full: wrapped, selectable so it can be copied.
         caption(ui, theme, &self.context_label);
-        egui::Frame::none()
-            .fill(theme.panel)
-            .stroke(Stroke::new(1.0_f32, theme.border))
-            .rounding(6.0)
-            .inner_margin(Margin::symmetric(10.0, 8.0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_top(|ui| {
-                    let (icon, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
-                    if self.context_is_dir {
-                        folder_icon(ui.painter(), icon.center(), theme.folder, theme.folder_edge);
-                    } else {
-                        file_icon(ui.painter(), icon.center(), theme.file_icon);
-                    }
-                    ui.vertical(|ui| {
-                        let path = RichText::new(&self.context).size(13.5).color(theme.text);
-                        ui.add(egui::Label::new(path).wrap().selectable(true));
-                    });
-                });
-            });
+        context_box(ui, theme, &self.context, self.context_is_dir);
         ui.add_space(14.0);
 
         // The field, in a frame of our own: the accent border shows the focus.
@@ -310,66 +264,18 @@ impl Prompt {
         }
         ui.add_space(14.0);
 
-        // Footer: a band across the whole window (own window), with the
-        // buttons on the right, in Tab order: Cancel, then the action.
-        let top = ui.cursor().top();
-        let band_h = BUTTON.y + 24.0;
-        if own_window {
-            let screen = ctx.screen_rect();
-            let band = egui::Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), top + band_h));
-            let footer = if theme.dark { theme.panel } else { Color32::from_rgb(0xf4, 0xf6, 0xf9) };
-            ui.painter().rect_filled(band, Rounding::ZERO, footer);
-            ui.painter().hline(band.x_range(), top, Stroke::new(1.0_f32, theme.border));
+        let action = if self.busy { &self.busy_action } else { &self.action };
+        let buttons = footer(ui, theme, own_window, &[Button::plain("Cancel"), Button::primary(action).enabled(can_submit)]);
+        self.button_focus = buttons.iter().any(|b| b.has_focus());
+        let outcome = if buttons[0].clicked() {
+            Some(PromptOutcome::Cancel)
+        } else if buttons[1].clicked() {
+            Some(PromptOutcome::Submit(self.text.clone()))
         } else {
-            ui.painter().hline(ui.max_rect().x_range(), top, Stroke::new(1.0_f32, theme.border));
-        }
-        let mut outcome = None;
-        ui.add_space(12.0);
-        let row = vec2(ui.available_width(), BUTTON.y);
-        ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
-            ui.add_space((ui.available_width() - 2.0 * BUTTON.x - 8.0).max(0.0));
-            let cancel = egui::Button::new(RichText::new("Cancel").color(theme.text))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::new(1.0_f32, theme.border))
-                .rounding(6.0)
-                .min_size(BUTTON);
-            let cancel = ui.add(cancel);
-            focus_ring(ui, &cancel, theme);
-            // Dark text on the light dark-theme accent, white on the light
-            // theme's deep blue: both well above 4.5:1.
-            let on_accent = if theme.dark { Color32::from_rgb(0x0b, 0x12, 0x20) } else { Color32::WHITE };
-            let label = if self.busy { &self.busy_action } else { &self.action };
-            let action = egui::Button::new(RichText::new(label).color(on_accent).strong())
-                .fill(theme.accent)
-                .stroke(Stroke::NONE)
-                .rounding(6.0)
-                .min_size(BUTTON);
-            let action = ui.add_enabled(can_submit, action);
-            focus_ring(ui, &action, theme);
-            self.button_focus = cancel.has_focus() || action.has_focus();
-            if cancel.clicked() {
-                outcome = Some(PromptOutcome::Cancel);
-            }
-            if action.clicked() {
-                outcome = Some(PromptOutcome::Submit(self.text.clone()));
-            }
-        });
-        ui.add_space(12.0);
+            None
+        };
         self.has_focus = field.has_focus();
         outcome
-    }
-}
-
-/// The small label above a part of the dialog.
-fn caption(ui: &mut Ui, theme: &Theme, text: &str) {
-    ui.label(RichText::new(text).size(12.0).color(theme.muted));
-    ui.add_space(5.0);
-}
-
-/// A keyboard focus indicator around a button (3:1 against the background).
-fn focus_ring(ui: &Ui, r: &Response, theme: &Theme) {
-    if r.has_focus() {
-        ui.painter().rect_stroke(r.rect.expand(2.5), 8.0, Stroke::new(2.0_f32, theme.accent));
     }
 }
 

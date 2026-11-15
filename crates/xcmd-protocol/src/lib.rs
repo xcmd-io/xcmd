@@ -40,6 +40,39 @@ pub mod op {
     pub const MKDIR: &str = "mkdir";
     /// Rename an item within its folder (`rename`).
     pub const RENAME: &str = "rename";
+    /// Delete items permanently (`delete`).
+    pub const DELETE: &str = "delete";
+    /// Move items to the trash / Recycle Bin (`delete` with `"trash":true`).
+    pub const TRASH: &str = "trash";
+}
+
+/// Kinds of `ask` a plugin can send during a long operation. xcmd shows
+/// unknown kinds with the plugin's message and choices as they are.
+pub mod ask {
+    /// An item could not be processed (in use, access denied…).
+    /// Choices: `retry`, `skip`.
+    pub const ERROR: &str = "error";
+    /// A read-only item is about to be deleted. Choices: `delete`, `skip`.
+    pub const READONLY: &str = "readonly";
+    /// The item's volume has no trash; deleting would be permanent.
+    /// Choices: `delete`, `skip`.
+    pub const NO_TRASH: &str = "no_trash";
+}
+
+/// One answer an `ask` offers. Stopping the whole operation is always
+/// possible (with `cancel`), so it is not among the choices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    /// What is sent back in `answer`, e.g. `skip`.
+    pub key: String,
+    /// Button text, e.g. "Skip".
+    pub label: String,
+}
+
+impl Choice {
+    pub fn new(key: &str, label: &str) -> Self {
+        Choice { key: key.into(), label: label.into() }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -531,6 +564,16 @@ pub enum Request {
     /// `{"id":5,"op":"rename","path":"/home/me","name":"a.txt","to":"b.txt"}`
     /// — renames an item within its folder. Never replaces an existing item.
     Rename { id: u64, path: String, name: String, to: String },
+    /// `{"id":6,"op":"delete","path":"/home/me","names":["a.txt","dir"],"trash":true}`
+    /// — deletes items of folder `path` (folders with everything in them),
+    /// or moves them to the trash. A long operation: see [`Response::Progress`],
+    /// [`Response::Item`] and [`Response::Ask`].
+    Delete { id: u64, path: String, names: Vec<String>, trash: bool },
+    /// `{"id":7,"op":"answer","target":6,"q":1,"choice":"skip","all":true}` —
+    /// the user's answer to `ask` number `q` of request `target`; `all`:
+    /// answer later questions of the same kind the same way. No response of
+    /// its own.
+    Answer { id: u64, target: u64, q: u64, choice: String, all: bool },
     /// Any op this version does not know; plugins answer with an `error`.
     Unknown { id: u64, op: String },
 }
@@ -544,6 +587,8 @@ impl Request {
             | Request::Cancel { id, .. }
             | Request::Mkdir { id, .. }
             | Request::Rename { id, .. }
+            | Request::Delete { id, .. }
+            | Request::Answer { id, .. }
             | Request::Unknown { id, .. } => id,
         }
     }
@@ -584,6 +629,19 @@ impl Request {
                 o.str("name", name);
                 o.str("to", to);
             }
+            Request::Delete { path, names, trash, .. } => {
+                o.str("op", "delete");
+                o.str("path", path);
+                o.str_array("names", names);
+                o.raw("trash", if *trash { "true" } else { "false" });
+            }
+            Request::Answer { target, q, choice, all, .. } => {
+                o.str("op", "answer");
+                o.int("target", *target as i64);
+                o.int("q", *q as i64);
+                o.str("choice", choice);
+                o.raw("all", if *all { "true" } else { "false" });
+            }
             Request::Unknown { op, .. } => {
                 o.str("op", op);
             }
@@ -623,6 +681,19 @@ impl Request {
                 name: s("name").ok_or("missing \"name\"")?,
                 to: s("to").ok_or("missing \"to\"")?,
             },
+            "delete" => Request::Delete {
+                id,
+                path: s("path").ok_or("missing \"path\"")?,
+                names: str_array(v.get("names")),
+                trash: v.get("trash").and_then(Json::as_bool).unwrap_or(false),
+            },
+            "answer" => Request::Answer {
+                id,
+                target: v.get("target").and_then(Json::as_u64).ok_or("missing \"target\"")?,
+                q: v.get("q").and_then(Json::as_u64).ok_or("missing \"q\"")?,
+                choice: s("choice").ok_or("missing \"choice\"")?,
+                all: v.get("all").and_then(Json::as_bool).unwrap_or(false),
+            },
             other => Request::Unknown { id, op: other.to_owned() },
         })
     }
@@ -651,6 +722,27 @@ pub enum Response {
     /// and `rename`, `name` is the item to select afterwards: the new name,
     /// or the first level of a nested `mkdir`.
     Done { id: u64, path: Option<String>, parent: Option<String>, name: Option<String> },
+    /// `{"id":6,"type":"progress","done":3,"total":120,"bytes":4096,"total_bytes":9000,"current":"dir/f.txt","skipped":0}`
+    /// — how far a long operation is. `done` items (files and folders) of
+    /// `total`, and as many bytes; the totals are `null` while the plugin
+    /// is still counting. `current` is the item being worked on, relative to
+    /// the operation's folder.
+    Progress {
+        id: u64,
+        done: u64,
+        total: Option<u64>,
+        bytes: u64,
+        total_bytes: Option<u64>,
+        current: Option<String>,
+        skipped: u64,
+    },
+    /// `{"id":6,"type":"item","name":"a.txt"}` — one of the request's
+    /// `names` is finished (deleted), so xcmd can remove its row at once.
+    Item { id: u64, name: String },
+    /// `{"id":6,"type":"ask","q":1,"kind":"readonly","name":"dir/f.txt","message":"…","choices":[{"key":"delete","label":"Delete"}],"all":true}`
+    /// — the operation waits for an `answer` (see [`ask`]). `all`: the
+    /// answer may be given for all later questions of this kind.
+    Ask { id: u64, q: u64, kind: String, name: String, message: String, choices: Vec<Choice>, all: bool },
     /// `{"id":1,"type":"error","code":"access_denied","message":"Access denied"}`
     /// — ends a request. `code` is optional, see [`code`].
     Error { id: u64, message: String, code: Option<String> },
@@ -677,6 +769,9 @@ impl Response {
             | Response::Items { id, .. }
             | Response::Details { id, .. }
             | Response::Done { id, .. }
+            | Response::Progress { id, .. }
+            | Response::Item { id, .. }
+            | Response::Ask { id, .. }
             | Response::Error { id, .. } => id,
         }
     }
@@ -765,6 +860,42 @@ impl Response {
                     o.str("name", n);
                 }
             }
+            Response::Progress { done, total, bytes, total_bytes, current, skipped, .. } => {
+                o.str("type", "progress");
+                o.int("done", *done as i64);
+                o.raw("total", &total.map_or("null".to_owned(), |t| t.to_string()));
+                o.int("bytes", *bytes as i64);
+                o.raw("total_bytes", &total_bytes.map_or("null".to_owned(), |t| t.to_string()));
+                if let Some(c) = current {
+                    o.str("current", c);
+                }
+                o.int("skipped", *skipped as i64);
+            }
+            Response::Item { name, .. } => {
+                o.str("type", "item");
+                o.str("name", name);
+            }
+            Response::Ask { q, kind, name, message, choices, all, .. } => {
+                o.str("type", "ask");
+                o.int("q", *q as i64);
+                o.str("kind", kind);
+                o.str("name", name);
+                o.str("message", message);
+                let out = o.key("choices");
+                out.push('[');
+                for (i, c) in choices.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str("{\"key\":");
+                    write_string(out, &c.key);
+                    out.push_str(",\"label\":");
+                    write_string(out, &c.label);
+                    out.push('}');
+                }
+                out.push(']');
+                o.raw("all", if *all { "true" } else { "false" });
+            }
             Response::Error { message, code, .. } => {
                 o.str("type", "error");
                 if let Some(c) = code {
@@ -831,6 +962,37 @@ impl Response {
                     .collect(),
             },
             "location" => Response::Location { id, path: s("path").ok_or("missing \"path\"")?, parent: s("parent") },
+            "progress" => {
+                let n = |k: &str| v.get(k).and_then(Json::as_u64);
+                Response::Progress {
+                    id,
+                    done: n("done").unwrap_or(0),
+                    total: n("total"),
+                    bytes: n("bytes").unwrap_or(0),
+                    total_bytes: n("total_bytes"),
+                    current: s("current"),
+                    skipped: n("skipped").unwrap_or(0),
+                }
+            }
+            "item" => Response::Item { id, name: s("name").ok_or("missing \"name\"")? },
+            "ask" => Response::Ask {
+                id,
+                q: v.get("q").and_then(Json::as_u64).ok_or("missing \"q\"")?,
+                kind: s("kind").unwrap_or_default(),
+                name: s("name").unwrap_or_default(),
+                message: s("message").unwrap_or_default(),
+                choices: v
+                    .get("choices")
+                    .and_then(Json::as_array)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|c| {
+                        let key = c.get("key")?.as_str()?;
+                        Some(Choice::new(key, c.get("label").and_then(Json::as_str).unwrap_or(key)))
+                    })
+                    .collect(),
+                all: v.get("all").and_then(Json::as_bool).unwrap_or(false),
+            },
             "done" => Response::Done { id, path: s("path"), parent: s("parent"), name: s("name") },
             "error" => Response::Error {
                 id,
@@ -927,6 +1089,9 @@ mod tests {
             Request::Cancel { id: 3, target: 1 },
             Request::Mkdir { id: 4, path: "/home/me".into(), name: "src/util".into() },
             Request::Rename { id: 5, path: "C:\\x".into(), name: "a \"b\".txt".into(), to: "c.txt".into() },
+            Request::Delete { id: 6, path: "/x".into(), names: vec!["a".into(), "b c".into()], trash: true },
+            Request::Delete { id: 6, path: "/x".into(), names: vec![], trash: false },
+            Request::Answer { id: 7, target: 6, q: 1, choice: "skip".into(), all: true },
         ];
         for r in reqs {
             let line = r.to_line();
@@ -981,6 +1146,26 @@ mod tests {
             Response::Done { id: 1, path: Some("/a".into()), parent: Some("/".into()), name: None },
             Response::Done { id: 4, path: None, parent: None, name: Some("src".into()) },
             Response::Error { id: 4, message: "Already exists".into(), code: Some(code::EXISTS.into()) },
+            Response::Progress {
+                id: 6,
+                done: 3,
+                total: Some(120),
+                bytes: 4096,
+                total_bytes: None,
+                current: Some("dir\\f.txt".into()),
+                skipped: 1,
+            },
+            Response::Progress { id: 6, done: 0, total: None, bytes: 0, total_bytes: None, current: None, skipped: 0 },
+            Response::Item { id: 6, name: "a.txt".into() },
+            Response::Ask {
+                id: 6,
+                q: 2,
+                kind: ask::READONLY.into(),
+                name: "dir/f.txt".into(),
+                message: "“f.txt” is read-only".into(),
+                choices: vec![Choice::new("delete", "Delete"), Choice::new("skip", "Skip")],
+                all: true,
+            },
             Response::Error { id: 1, message: "nope".into(), code: None },
             Response::Error { id: 1, message: "Folder not found".into(), code: Some(code::NOT_FOUND.into()) },
         ];

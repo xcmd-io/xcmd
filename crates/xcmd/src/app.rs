@@ -19,6 +19,8 @@ use crate::palette::{CommandId, DynCommand, Outcome, Palette};
 use crate::tabs::{tab_bar, TabAction, TabInfo};
 use crate::panel::{Item, Move, Panel, PanelAction};
 use crate::placement::{Restorer, WindowGeometry};
+use crate::delete_dlg::{DeleteAction, DeleteDialog, Question, Stage, TRASH};
+use crate::dialog::{DialogWindow, WindowEnv};
 use crate::owner;
 use crate::prompt::{folder_preview, Prompt, PromptOutcome, PromptText};
 use crate::settings::{Settings, DEFAULT_SPLIT, MAX_SPLIT, MAX_ZOOM, MIN_SPLIT, MIN_ZOOM};
@@ -53,6 +55,8 @@ enum Pending {
     Mkdir { uid: u64, dir: String, typed: String },
     /// `rename` of `old` in folder `dir`, from tab `uid`.
     Rename { uid: u64, dir: String, old: String },
+    /// `delete` in folder `dir`, from tab `uid` (its dialog has the details).
+    Delete { uid: u64, dir: String },
 }
 
 /// What the open prompt dialog asks for.
@@ -63,27 +67,29 @@ enum PromptFor {
     Rename { uid: u64, dir: String, old: String },
 }
 
-/// A dialog (New folder…), shown in a window of its own. Dialogs are not
-/// modal: the panels keep working, and several can be open at once.
+/// A dialog asking for a name (New folder, Rename), shown in a window of
+/// its own. Dialogs are not modal: the panels keep working, and several can
+/// be open at once.
 struct OpenPrompt {
     what: PromptFor,
     prompt: Prompt,
     /// The request it sent, while that runs.
     req: Option<u64>,
-    viewport: egui::ViewportId,
-    /// Where it opened: centred over the main window, if known.
-    pos: Option<egui::Pos2>,
-    /// Inner size in points; the height follows the contents.
-    size: egui::Vec2,
-    /// On Windows: made an owned window of the main window yet.
-    owned: bool,
-    /// Drawn inside the main window, because the platform can't open
-    /// another one (then it shares the main window's keyboard).
-    embedded: bool,
+    win: DialogWindow,
 }
 
-/// Width of dialog windows, in points.
-const DIALOG_W: f32 = 460.0;
+/// The Delete dialog of one item: confirmation, then progress.
+struct OpenDelete {
+    /// Tab it was started from, folder and item.
+    uid: u64,
+    dir: String,
+    name: String,
+    dlg: DeleteDialog,
+    win: DialogWindow,
+    /// The `delete` request, once started.
+    req: Option<u64>,
+    started: Instant,
+}
 
 /// One side of the window: its tabs and which one is shown.
 struct Side {
@@ -123,6 +129,8 @@ pub struct XcmdApp {
     palette: Palette,
     /// Open dialogs (New folder…), each in its own window.
     prompts: Vec<OpenPrompt>,
+    /// Open Delete dialogs (and the deletions they run).
+    deletes: Vec<OpenDelete>,
     next_prompt: u64,
     /// Native handle of the main window, for owning dialog windows.
     main_window: Option<isize>,
@@ -239,6 +247,7 @@ impl XcmdApp {
             started: HashMap::new(),
             palette: Palette::new(),
             prompts: Vec::new(),
+            deletes: Vec::new(),
             next_prompt: 0,
             main_window: None,
             focus_viewport: None,
@@ -401,7 +410,7 @@ impl XcmdApp {
         self.pending.retain(|_, p| match p {
             Pending::List(u) | Pending::Details(u, ..) => *u != closed.uid,
             // Still applied to other tabs showing the folder.
-            Pending::Mkdir { .. } | Pending::Rename { .. } => true,
+            Pending::Mkdir { .. } | Pending::Rename { .. } | Pending::Delete { .. } => true,
         });
         let path = closed.listing.path.clone();
         if closed.listing.row_count() > 0 || closed.listing.state == LoadState::Complete {
@@ -538,6 +547,10 @@ impl XcmdApp {
                         o.req = None;
                         o.prompt.refused("The file system plugin stopped".into());
                     }
+                    for o in self.deletes.iter_mut().filter(|o| o.req.is_some()) {
+                        o.req = None;
+                        o.dlg.stage = Stage::Failed("The file system plugin stopped".into());
+                    }
                 }
             }
         }
@@ -585,6 +598,7 @@ impl XcmdApp {
             Response::Done { id, path, parent, name } => match self.pending.remove(&id) {
                 Some(Pending::Mkdir { uid, dir, .. }) => self.mkdir_done(id, uid, &dir, name),
                 Some(Pending::Rename { uid, dir, old }) => self.rename_done(id, uid, &dir, &old, name),
+                Some(Pending::Delete { uid, dir }) => self.delete_finished(id, uid, &dir, None),
                 Some(Pending::List(uid)) => {
                     let focused = self.is_focused_tab(uid);
                     let Some(p) = self.tab_by_uid(uid) else { return };
@@ -607,6 +621,7 @@ impl XcmdApp {
             Response::Error { id, message, code } => match self.pending.remove(&id) {
                 Some(Pending::Mkdir { uid, dir, typed }) => self.mkdir_failed(id, uid, &dir, &typed, code, message),
                 Some(Pending::Rename { uid, dir, .. }) => self.rename_failed(id, uid, &dir, code, message),
+                Some(Pending::Delete { uid, dir }) => self.delete_finished(id, uid, &dir, Some((code, message))),
                 Some(Pending::List(uid)) => {
                     if code.as_deref() != Some(code::CANCELLED) && self.is_focused_tab(uid) {
                         self.announcement = format!("Error: {message}");
@@ -636,6 +651,30 @@ impl XcmdApp {
                 }
                 _ => {}
             },
+            Response::Progress { id, done, total, bytes, total_bytes, current, skipped } => {
+                if let Some(o) = self.deletes.iter_mut().find(|o| o.req == Some(id)) {
+                    let d = &mut o.dlg;
+                    (d.done, d.total, d.bytes, d.total_bytes, d.skipped) = (done, total, bytes, total_bytes, skipped);
+                    if current.is_some() {
+                        d.current = current;
+                    }
+                }
+            }
+            Response::Item { id, name } => {
+                // One of the items is gone: its row goes at once.
+                if let Some(Pending::Delete { uid, dir }) = self.pending.get(&id) {
+                    let (uid, dir) = (*uid, dir.clone());
+                    self.update_folder(uid, &dir, &[&name], Vec::new());
+                    self.forget_below(uid, &dir, &name);
+                }
+            }
+            Response::Ask { id, q, kind, name: _, message, choices, all } => {
+                if let Some(o) = self.deletes.iter_mut().find(|o| o.req == Some(id)) {
+                    o.dlg.ask(Question { q, kind, message, choices, all_allowed: all, for_all: false });
+                    self.focus_viewport = Some(o.win.viewport);
+                    self.announce("A question needs your answer in the Delete window");
+                }
+            }
             Response::Hello { .. } => {}
         }
     }
@@ -769,22 +808,22 @@ impl XcmdApp {
 
     /// Opens a dialog window, centred over the upper part of the main window.
     fn open_prompt(&mut self, ctx: &egui::Context, what: PromptFor, prompt: Prompt) {
-        let size = egui::vec2(DIALOG_W, 236.0);
-        let pos = ctx
-            .input(|i| i.viewport().outer_rect)
-            .map(|r| egui::pos2(r.center().x - size.x / 2.0, r.top() + (r.height() * 0.22).min(180.0)));
+        let win = self.new_window(ctx, prompt.title.clone());
+        self.prompts.push(OpenPrompt { what, prompt, req: None, win });
+    }
+
+    fn new_window(&mut self, ctx: &egui::Context, title: String) -> DialogWindow {
         self.next_prompt += 1;
-        let viewport = egui::ViewportId::from_hash_of(("xcmd-dialog", self.next_prompt));
         self.palette.close();
         self.status.close();
-        self.prompts.push(OpenPrompt { what, prompt, req: None, viewport, pos, size, owned: false, embedded: false });
+        DialogWindow::new(ctx, self.next_prompt, title)
     }
 
     /// Brings the dialog `is_it` finds to the front; false if there is none.
     fn focus_prompt(&mut self, ctx: &egui::Context, is_it: impl Fn(&PromptFor) -> bool) -> bool {
         match self.prompts.iter_mut().find(|o| is_it(&o.what)) {
             Some(o) => {
-                ctx.send_viewport_cmd_to(o.viewport, egui::ViewportCommand::Focus);
+                o.win.focus(ctx);
                 o.prompt.focus_field();
                 true
             }
@@ -820,46 +859,11 @@ impl XcmdApp {
                     Ok(rules.same_name(t, old).then(|| "Only the letter case changes".to_owned()))
                 }
             };
-            let mut builder = egui::ViewportBuilder::default()
-                .with_title(o.prompt.title.clone())
-                .with_icon(self.icon.clone())
-                .with_inner_size(o.size)
-                .with_resizable(false)
-                .with_minimize_button(false)
-                .with_maximize_button(false)
-                .with_taskbar(false);
-            if let Some(pos) = o.pos {
-                builder = builder.with_position(pos);
-            }
+            let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
             let prompt = &mut o.prompt;
-            let (outcome, embedded, height) = ctx.show_viewport_immediate(o.viewport, builder, |ctx, class| {
-                if class == egui::ViewportClass::Embedded {
-                    // No second window on this platform: an egui window
-                    // inside the main one instead.
-                    let shown = egui::Window::new(prompt.title.clone())
-                        .id(egui::Id::new(o.viewport))
-                        .collapsible(false)
-                        .resizable(false)
-                        .default_width(DIALOG_W - 32.0)
-                        .show(ctx, |ui| prompt.ui(ui, theme, false, check));
-                    return (shown.and_then(|r| r.inner).flatten(), true, 0.0);
-                }
-                // The window's own close button cancels.
-                if ctx.input(|i| i.viewport().close_requested()) {
-                    return (Some(PromptOutcome::Cancel), false, 0.0);
-                }
-                let (out, height) = prompt.window(ctx, theme, check);
-                (out, false, height)
-            });
-            o.embedded = embedded;
-            // Grow or shrink to the contents (e.g. a long path or an error).
-            if !embedded && height > 0.0 && (height - o.size.y).abs() > 1.0 {
-                o.size.y = height;
-                ctx.request_repaint();
-            }
-            if !embedded && !o.owned {
-                o.owned = owner::set_owner(&o.prompt.title, self.main_window);
-            }
+            let shown = o.win.show(ctx, &env, |ui, own_window| prompt.ui(ui, theme, own_window, check));
+            // The window's own close button cancels.
+            let outcome = if shown.close_requested { Some(PromptOutcome::Cancel) } else { shown.inner.flatten() };
             if let Some(outcome) = outcome {
                 done.push((k, outcome));
             }
@@ -960,6 +964,8 @@ impl XcmdApp {
             if p.plugin == plugin && p.listing.path == dir {
                 p.listing.remove_rows(remove);
                 p.listing.apply_items(items.clone());
+                // Keeps the cursor on its item, or in place if that one went.
+                p.refresh();
             }
         }
         self.cache.remove(&(plugin, dir.to_owned()));
@@ -1018,8 +1024,7 @@ impl XcmdApp {
                 let o = &mut self.prompts[k];
                 o.req = None;
                 o.prompt.refused(message);
-                let viewport = o.viewport;
-                self.focus_viewport = Some(viewport);
+                self.focus_viewport = Some(o.win.viewport);
             }
             None => self.toast(message),
         }
@@ -1062,7 +1067,7 @@ impl XcmdApp {
                 let o = &mut self.prompts[k];
                 o.req = None;
                 o.prompt.refused(message);
-                self.focus_viewport = Some(o.viewport);
+                self.focus_viewport = Some(o.win.viewport);
             }
             None => self.toast(message),
         }
@@ -1072,6 +1077,159 @@ impl XcmdApp {
                     self.navigate_tab(side, tab, dir.to_owned(), None);
                 }
             }
+        }
+    }
+
+    /// F8 / Delete (to the trash, if the plugin has one), Shift+F8 /
+    /// Shift+Delete (permanently): asks in a dialog window, which then
+    /// shows the progress.
+    fn start_delete(&mut self, ctx: &egui::Context, permanently: bool) {
+        if !self.plugin_supports(op::DELETE) {
+            return self.toast("Items can't be deleted here");
+        }
+        let trash = !permanently && self.plugin_supports(op::TRASH);
+        let p = self.panel(self.active);
+        if p.listing.path.is_empty() {
+            return self.toast("Drives can't be deleted");
+        }
+        let (name, is_dir) = match p.item(p.cursor) {
+            Some(Item::Row(r)) => (r.entry.name.clone(), r.entry.is_dir()),
+            Some(Item::Up) => return self.toast("The parent folder can't be deleted from here"),
+            None => return self.toast("Select an item to delete it"),
+        };
+        let (uid, dir, full) = (p.uid, p.listing.path.clone(), path::join(&p.listing.path, &name, &p.sep));
+        // One dialog per item: again brings it back to the front.
+        if let Some(o) = self.deletes.iter().find(|o| o.dir == dir && o.name == name) {
+            return o.win.focus(ctx);
+        }
+        let title = if trash { format!("Move {name} to the {TRASH}") } else { format!("Delete {name}") };
+        let win = self.new_window(ctx, title);
+        let dlg = DeleteDialog::new(full, is_dir, trash);
+        self.deletes.push(OpenDelete { uid, dir, name, dlg, win, req: None, started: Instant::now() });
+    }
+
+    /// Draws the Delete dialogs and acts on what was done in them.
+    fn show_deletes(&mut self, ctx: &egui::Context, theme: &Theme) {
+        let mut actions = Vec::new();
+        for (k, o) in self.deletes.iter_mut().enumerate() {
+            let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
+            let dlg = &mut o.dlg;
+            let shown = o.win.show(ctx, &env, |ui, own_window| dlg.ui(ui, theme, own_window));
+            let action = if shown.close_requested {
+                // The window's close button: cancel, or stop what runs.
+                Some(match o.dlg.stage {
+                    Stage::Confirm | Stage::Failed(_) => DeleteAction::Close,
+                    _ => DeleteAction::Stop,
+                })
+            } else {
+                shown.inner.flatten()
+            };
+            if let Some(a) = action {
+                actions.push((k, a));
+            }
+        }
+        for (k, action) in actions.into_iter().rev() {
+            self.delete_action(k, action);
+        }
+    }
+
+    fn delete_action(&mut self, k: usize, action: DeleteAction) {
+        let Some(host) = &self.host else { return };
+        let o = &mut self.deletes[k];
+        match action {
+            DeleteAction::Close => {
+                self.deletes.remove(k);
+            }
+            DeleteAction::Start => {
+                let id = host.next_id();
+                let req = Request::Delete { id, path: o.dir.clone(), names: vec![o.name.clone()], trash: o.dlg.trash };
+                match host.send(&req) {
+                    Ok(()) => {
+                        o.req = Some(id);
+                        o.started = Instant::now();
+                        o.dlg.stage = Stage::Running;
+                        self.pending.insert(id, Pending::Delete { uid: o.uid, dir: o.dir.clone() });
+                    }
+                    Err(e) => o.dlg.stage = Stage::Failed(format!("The plugin is not responding: {e}")),
+                }
+            }
+            DeleteAction::Stop => match o.req {
+                Some(req) => {
+                    host.cancel(req);
+                    o.dlg.stage = Stage::Stopping;
+                }
+                None => {
+                    self.deletes.remove(k);
+                }
+            },
+            DeleteAction::Answer { q, choice, all } => {
+                if let Some(target) = o.req {
+                    let _ = host.send(&Request::Answer { id: host.next_id(), target, q, choice, all });
+                    o.dlg.stage = Stage::Running;
+                }
+            }
+        }
+    }
+
+    /// A `delete` ended: done (`error` None), stopped, or failed.
+    fn delete_finished(&mut self, req: u64, uid: u64, dir: &str, error: Option<(Option<String>, String)>) {
+        let Some(k) = self.deletes.iter().position(|o| o.req == Some(req)) else { return };
+        self.deletes[k].req = None;
+        let o = &self.deletes[k];
+        let name = o.name.clone();
+        let (trash, done, skipped, is_dir) = (o.dlg.trash, o.dlg.done, o.dlg.skipped, o.dlg.is_dir);
+        // Whatever happened, the item's contents may have changed.
+        self.forget_below(uid, dir, &name);
+        match error {
+            None => {
+                self.deletes.remove(k);
+                let gone = self.tab_index(uid).is_some_and(|(s, t)| {
+                    let l = &self.sides[s].tabs[t].listing;
+                    l.path != dir || l.row_by_name(&name).is_none()
+                });
+                self.toast(match (gone, trash) {
+                    (true, true) => format!("Moved “{name}” to the {TRASH}"),
+                    (true, false) => format!("Deleted “{name}”"),
+                    (false, _) if is_dir => format!(
+                        "“{name}” was not deleted completely: {} skipped",
+                        fmt::plural(skipped as usize, "item", "items")
+                    ),
+                    (false, _) => format!("“{name}” was skipped"),
+                });
+            }
+            Some((code, _)) if code.as_deref() == Some(code::CANCELLED) => {
+                self.deletes.remove(k);
+                let what = if trash { "moved" } else { "deleted" };
+                self.toast(format!("Stopped. {} {what} before that.", fmt::plural(done as usize, "item was", "items were")));
+            }
+            Some((_, message)) => {
+                let o = &mut self.deletes[k];
+                o.dlg.stage = Stage::Failed(message);
+                self.focus_viewport = Some(o.win.viewport);
+            }
+        }
+    }
+
+    /// Item `name` of folder `dir` was deleted, or partly: drops what is
+    /// cached under it, and re-reads tabs showing a folder inside it.
+    fn forget_below(&mut self, uid: u64, dir: &str, name: &str) {
+        let (plugin, sep) = match self.tab_index(uid) {
+            Some((s, t)) => (self.sides[s].tabs[t].plugin, self.sides[s].tabs[t].sep.clone()),
+            None => (0, std::path::MAIN_SEPARATOR.to_string()),
+        };
+        let item = path::join(dir, name, &sep);
+        let below = path::join(&item, "", &sep);
+        self.cache.retain(|(pl, k)| *pl != plugin || (k != &item && !k.starts_with(&below)));
+        let inside: Vec<(usize, usize, String)> = self
+            .sides
+            .iter()
+            .enumerate()
+            .flat_map(|(si, s)| s.tabs.iter().enumerate().map(move |(ti, t)| (si, ti, t)))
+            .filter(|(_, _, t)| t.plugin == plugin && (t.listing.path == item || t.listing.path.starts_with(&below)))
+            .map(|(si, ti, t)| (si, ti, t.listing.path.clone()))
+            .collect();
+        for (si, ti, path) in inside {
+            self.navigate_tab(si, ti, path, None);
         }
     }
 
@@ -1103,6 +1261,8 @@ impl XcmdApp {
             CommandId::Refresh => self.refresh(a),
             CommandId::NewFolder => self.start_new_folder(ctx),
             CommandId::Rename => self.start_rename(ctx),
+            CommandId::Delete => self.start_delete(ctx, false),
+            CommandId::DeletePermanently => self.start_delete(ctx, true),
             CommandId::SwitchPanel => self.active = 1 - a,
             CommandId::SwapPanels => {
                 // Requests are routed by tab uid, so nothing else to fix up.
@@ -1178,7 +1338,8 @@ impl XcmdApp {
         self.palette.is_open()
             || self.status.is_open()
             // A dialog drawn inside the main window while its field has the keyboard.
-            || self.prompts.iter().any(|o| o.embedded && o.prompt.has_focus)
+            || self.prompts.iter().any(|o| o.win.embedded && o.prompt.has_focus)
+            || self.deletes.iter().any(|o| o.win.embedded && o.dlg.has_focus)
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
@@ -1190,15 +1351,13 @@ impl XcmdApp {
         // Keys we don't handle (zoom, text…) stay for egui.
         let mut actions = Vec::new();
         ctx.input_mut(|i| {
-            i.events.retain(|e| match e {
-                egui::Event::Key { key, pressed: true, modifiers, .. } => match key_action(*key, *modifiers) {
-                    Some(a) => {
-                        actions.push(a);
-                        false
-                    }
-                    None => true,
-                },
-                _ => true,
+            let held = i.modifiers;
+            i.events.retain(|e| match event_action(e, held) {
+                Some(a) => {
+                    actions.push(a);
+                    false
+                }
+                None => true,
             })
         });
         if !actions.is_empty() {
@@ -1434,6 +1593,23 @@ impl XcmdApp {
                 }
             }
         }
+        for o in &self.deletes {
+            if let Some(req) = o.req {
+                let sep = self.sides.iter().flat_map(|s| s.tabs.iter()).find(|t| t.uid == o.uid).map_or_else(
+                    || std::path::MAIN_SEPARATOR.to_string(),
+                    |t| t.sep.clone(),
+                );
+                out.push(TaskInfo {
+                    id: TaskId::Job(req),
+                    title: o.dlg.running_title(),
+                    path: o.dlg.path.clone(),
+                    sep,
+                    place: "Delete window".to_owned(),
+                    progress: o.dlg.progress_text(),
+                    started: o.started,
+                });
+            }
+        }
         out.sort_by_key(|t| t.started);
         out
     }
@@ -1450,6 +1626,11 @@ impl XcmdApp {
                 p.refresh();
                 let msg = format!("Stopped reading {}", p.display_path());
                 self.toast(msg);
+            }
+            TaskId::Job(req) => {
+                if let Some(k) = self.deletes.iter().position(|o| o.req == Some(req)) {
+                    self.delete_action(k, DeleteAction::Stop);
+                }
             }
             TaskId::Details(uid) => {
                 let ids: Vec<u64> = self
@@ -1536,6 +1717,7 @@ impl eframe::App for XcmdApp {
         }
 
         self.show_prompts(ctx, &theme);
+        self.show_deletes(ctx, &theme);
         if let Some(v) = self.focus_viewport.take() {
             ctx.send_viewport_cmd_to(v, egui::ViewportCommand::Focus);
         }
@@ -1653,6 +1835,18 @@ enum KeyAction {
     Run(CommandId),
 }
 
+/// What an input event does: keys through [`key_action`]. On Windows,
+/// egui turns Shift+Delete (the old Cut shortcut) into a Cut event instead of
+/// a key, so a Cut with Shift held (and not Ctrl, which is Ctrl+X) is
+/// Shift+Delete here: there is no text to cut in the panels.
+fn event_action(e: &egui::Event, held: Modifiers) -> Option<KeyAction> {
+    match e {
+        egui::Event::Key { key, pressed: true, modifiers, .. } => key_action(*key, *modifiers),
+        egui::Event::Cut if held.shift && !held.command => key_action(Key::Delete, held),
+        _ => None,
+    }
+}
+
 /// The keyboard map. `command` is Ctrl on Windows/Linux and Cmd on macOS.
 fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
     use CommandId as C;
@@ -1700,6 +1894,8 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
         Key::F5 => R(C::Refresh),
         Key::F6 if m.shift => R(C::Rename),
         Key::F7 => R(C::NewFolder),
+        Key::F8 | Key::Delete if m.shift => R(C::DeletePermanently),
+        Key::F8 | Key::Delete => R(C::Delete),
         Key::Backspace => R(C::GoUp),
         Key::Enter => R(C::Open),
         Key::Tab => R(C::SwitchPanel),
@@ -1756,5 +1952,13 @@ mod key_tests {
         assert!(matches!(key_action(Key::F6, shift), Some(KeyAction::Run(CommandId::Rename))));
         assert!(matches!(key_action(Key::F2, none), Some(KeyAction::Run(CommandId::Rename))));
         assert!(key_action(Key::F6, none).is_none(), "F6 alone is kept for Move");
+        assert!(matches!(key_action(Key::F8, none), Some(KeyAction::Run(CommandId::Delete))));
+        assert!(matches!(key_action(Key::Delete, none), Some(KeyAction::Run(CommandId::Delete))));
+        assert!(matches!(key_action(Key::Delete, shift), Some(KeyAction::Run(CommandId::DeletePermanently))));
+        assert!(matches!(key_action(Key::F8, shift), Some(KeyAction::Run(CommandId::DeletePermanently))));
+        // Windows: Shift+Delete arrives as a Cut event; Ctrl+X too, but isn't ours.
+        assert!(matches!(event_action(&egui::Event::Cut, shift), Some(KeyAction::Run(CommandId::DeletePermanently))));
+        assert!(event_action(&egui::Event::Cut, ctrl()).is_none());
+        assert!(event_action(&egui::Event::Cut, none).is_none(), "a keyboard's own Cut key");
     }
 }

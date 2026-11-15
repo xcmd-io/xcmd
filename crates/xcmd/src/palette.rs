@@ -17,8 +17,12 @@ pub enum CommandId {
     Refresh,
     /// Asks for a name and creates a folder in the active panel.
     NewFolder,
-    /// Renames the item under the cursor, in place.
+    /// Asks for a new name for the item under the cursor.
     Rename,
+    /// Deletes the item under the cursor: to the trash where there is one.
+    Delete,
+    /// Deletes the item under the cursor permanently.
+    DeletePermanently,
     SwitchPanel,
     SwapPanels,
     MirrorPanel,
@@ -75,6 +79,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::Refresh, title: "Refresh", keys: "F5" },
     Command { id: CommandId::NewFolder, title: "New folder…", keys: "F7" },
     Command { id: CommandId::Rename, title: "Rename…", keys: "Shift+F6, F2" },
+    Command { id: CommandId::Delete, title: "Delete (to the Recycle Bin / Trash)…", keys: "F8, Del" },
+    Command { id: CommandId::DeletePermanently, title: "Delete permanently…", keys: "Shift+F8, Shift+Del" },
     Command { id: CommandId::SwitchPanel, title: "Switch to other panel", keys: "Tab" },
     Command { id: CommandId::MirrorPanel, title: "Show this folder in other panel", keys: "" },
     Command { id: CommandId::SwapPanels, title: "Swap panels", keys: "Ctrl+U" },

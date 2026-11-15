@@ -65,7 +65,7 @@ Response:
 ```json
 {"id":0,"type":"hello","name":"Local files","protocol":1,"sep":"\\",
  "home":"C:\\Users\\me",
- "ops":["mkdir","rename"],
+ "ops":["mkdir","rename","delete","trash"],
  "names":{"forbidden":"<>:\"/\\|?*","reserved":["CON","PRN","AUX","NUL","COM1","LPT1"],
           "no_trailing":". ","max_len":255,"case_sensitive":false},
  "columns":[
@@ -83,7 +83,7 @@ Response:
 | sep      | Path separator                                                  |
 | home     | Path to open first                                              |
 | columns  | The columns, in display order (see below)                      |
-| ops      | Optional operations the plugin implements: `mkdir`, `rename` (none = read-only) |
+| ops      | Optional operations the plugin implements: `mkdir`, `rename`, `delete`, and `trash` if `delete` can move items to the trash (none = read-only) |
 | names    | Which names it accepts for new and renamed items (see below)    |
 
 #### Names
@@ -243,6 +243,67 @@ case only must work on a case-insensitive file system too. Responses as for
 `"name":"README.txt"`. Renaming to the same name succeeds without doing
 anything.
 
+### `delete` — delete items, or move them to the trash
+
+```json
+{"id":20,"op":"delete","path":"C:\\Projects","names":["old","notes.txt"],"trash":false}
+```
+
+Deletes the `names` in folder `path`, folders with everything in them, or
+with `"trash":true` moves them to the system's trash (only if the plugin
+announced `trash`). This is a **long operation** (see below): it reports
+`progress`, sends an `item` for each of the `names` once it is gone, may
+`ask` questions, and ends with `done` (or `error`, `cancelled` if stopped).
+
+Deleting **never follows symbolic links or junctions**: a link is removed,
+never what it points to. Before deleting permanently the local plugin counts
+what it will delete, so the progress has totals; while counting, `total` is
+`null` and `done` is the number found so far. Moving to the trash counts the
+`names` only.
+
+The local plugin asks about:
+
+| kind       | when                                              | choices |
+|------------|---------------------------------------------------|---------|
+| `readonly` | a read-only file is about to be deleted           | `delete`, `skip` |
+| `error`    | an item can't be deleted (in use, access denied…)  | `retry`, `skip` |
+| `no_trash` | the item's drive has no trash (network, removable) | `delete` (permanently), `skip` |
+
+A skipped item stays, and so do the folders it is in.
+
+### Long operations: `progress`, `item`, `ask` and `answer`
+
+Operations that can take a while answer with any number of these before
+their final `done` or `error`:
+
+```json
+{"id":20,"type":"progress","done":12,"total":340,"bytes":4096,"total_bytes":9000000,"current":"old\\a.txt","skipped":0}
+{"id":20,"type":"item","name":"notes.txt"}
+{"id":20,"type":"ask","q":1,"kind":"readonly","name":"old\\b.txt",
+ "message":"“b.txt” is read-only. Delete it anyway?",
+ "choices":[{"key":"delete","label":"Delete"},{"key":"skip","label":"Skip"}],"all":true}
+```
+
+* `progress`: items (files and folders) and bytes done so far; `total` and
+  `total_bytes` are `null` while unknown; `current` is the item being worked
+  on, relative to the request's folder. Send it a few times a second at most.
+* `item`: one of the request's `names` is finished, so xcmd can update the
+  panels at once.
+* `ask`: the operation **waits** for an answer. `q` numbers the questions of
+  this request; `message` is shown as is, and each choice becomes a button.
+  Stopping is always possible (with `cancel`), so it is not a choice. With
+  `"all":true` the user may answer for all later questions of the same kind.
+  Unknown kinds are shown like any other.
+
+The answer:
+
+```json
+{"id":21,"op":"answer","target":20,"q":1,"choice":"skip","all":true}
+```
+
+`answer` has no response of its own. A `cancel` while a question is open
+ends the request with `cancelled`.
+
 ## Errors
 
 ```json
@@ -282,6 +343,11 @@ optional and lets xcmd react to the kind of failure:
   cursor on it. If that folder is still being read, it is read again, since
   the read may have started before the change. After renaming a folder, its
   cached listing and those of its subfolders are dropped.
+* `delete` runs in its own window, which first asks for confirmation, then
+  shows `progress` and any `ask`, and closes when done. Each `item` removes
+  that row from every tab showing the folder, and drops what is cached in and
+  below it. Stopping (the window's Stop, Escape, its close button or the
+  background tasks popup) sends `cancel`.
 * After rows are drawn, xcmd sends `details` for visible files that match a
   lazy column's `exts` and have no value yet. Values stay cached with the row
   until its inline values change.
