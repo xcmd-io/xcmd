@@ -3918,6 +3918,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "eframe",
+ "raw-window-handle",
  "winresource",
  "xcmd-core",
  "xcmd-plugin-local",

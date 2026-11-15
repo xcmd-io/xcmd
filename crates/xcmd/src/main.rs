@@ -5,6 +5,7 @@ mod app;
 mod fmt;
 mod palette;
 mod panel;
+mod owner;
 mod placement;
 mod prompt;
 mod settings;

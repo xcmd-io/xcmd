@@ -23,20 +23,31 @@ and rename items.
 
 ## Creating folders and renaming
 
-* **New folder (`F7`):** type a name and press Enter. Use `/` (or `\` on
+* **New folder (`F7`):** opens a small window showing the full path of the
+  folder it will create in. Type a name and press Enter. Use `/` (or `\` on
   Windows) to create folders inside folders in one go, e.g. `src/util`. If
   the cursor is on a file, its name (without the extension) is filled in and
   selected, so you can use it or just type over it. If the folder already
   exists, the cursor goes to it.
-* **Rename (`Shift+F6` or `F2`):** the name turns into a text field right in
-  the list, with the part before the extension selected. Press `Shift+F6`
-  (or `F2`) again to select the whole name, then just the extension. Enter
-  renames; Escape or clicking elsewhere cancels. An existing item is never
-  replaced.
+
+  `F7` in another folder opens another window; in the same folder it brings
+  that folder's window back. On Windows these windows stay in front of xcmd
+  but not of other programs, and are minimized with it. On systems that
+  can't open a second window they appear inside the main window.
+* **Rename (`Shift+F6` or `F2`):** opens a small window showing the full
+  path of the item, with its name ready to edit and the part before the
+  extension selected. Press `F2` (or `Shift+F6`) in it to select the whole
+  name, then just the extension. Enter renames; Escape cancels. An existing
+  item is never replaced.
+
+Both windows work the same way. They don't block xcmd, and each stays tied
+to its folder or item, so you can keep browsing. `Tab` moves between the
+name and the buttons. A nested name like `src/util` is spelled out under the
+field before you create it.
 
 Names are checked as you type, using the plugin's rules (on Windows: no
 `<>:"/\|?*`, no names like `CON` or `nul.txt`, no trailing dot or space).
-If the plugin still refuses a name, the dialog or text field stays open so
+If the plugin still refuses a name, the window stays open so
 you can fix it.
 
 ## Columns
@@ -163,7 +174,7 @@ XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 | `Ctrl+L`                    | Go to path (also `~/…` and paths relative to the current folder) |
 | `F5`, `Ctrl+R`              | Refresh                        |
 | `F7`                        | New folder                     |
-| `Shift+F6`, `F2`            | Rename (again: change what's selected) |
+| `Shift+F6`, `F2`            | Rename                         |
 | `Ctrl+H`                    | Show/hide hidden files         |
 | `Ctrl+U`                    | Swap panels                    |
 | `Ctrl+T`                    | New tab (same folder)          |

@@ -259,8 +259,8 @@ optional and lets xcmd react to the kind of failure:
 | `access_denied` | not allowed to read it      | shows the error, keeps cached rows visible       |
 | `invalid_path`  | not a usable path           | clears the list, shows the error                 |
 | `unsupported`   | unknown operation           | shows the error                                  |
-| `exists`        | `mkdir`/`rename`: the name is taken | keeps the dialog or editor open to change the name (`mkdir` of an existing folder: goes to it) |
-| `invalid_name`  | the name breaks the plugin's rules | keeps the dialog or editor open to change the name |
+| `exists`        | `mkdir`/`rename`: the name is taken | keeps the dialog open to change the name (`mkdir` of an existing folder: goes to it) |
+| `invalid_name`  | the name breaks the plugin's rules | keeps the dialog open to change the name |
 | *(none/other)*  | anything else               | shows the error, keeps cached rows visible       |
 
 ## How xcmd uses the protocol

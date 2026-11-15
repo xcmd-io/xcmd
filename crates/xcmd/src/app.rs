@@ -19,7 +19,8 @@ use crate::palette::{CommandId, DynCommand, Outcome, Palette};
 use crate::tabs::{tab_bar, TabAction, TabInfo};
 use crate::panel::{Item, Move, Panel, PanelAction};
 use crate::placement::{Restorer, WindowGeometry};
-use crate::prompt::{Prompt, PromptOutcome};
+use crate::owner;
+use crate::prompt::{folder_preview, Prompt, PromptOutcome, PromptText};
 use crate::settings::{Settings, DEFAULT_SPLIT, MAX_SPLIT, MAX_ZOOM, MIN_SPLIT, MIN_ZOOM};
 use crate::status::{Popup, StatusAction, StatusBar, StatusView, TaskId, TaskInfo};
 use crate::theme::{Theme, ThemeMode};
@@ -58,14 +59,31 @@ enum Pending {
 enum PromptFor {
     /// The name of a new folder in folder `dir` of tab `uid`.
     NewFolder { uid: u64, dir: String },
+    /// A new name for item `old` in folder `dir`.
+    Rename { uid: u64, dir: String, old: String },
 }
 
+/// A dialog (New folder…), shown in a window of its own. Dialogs are not
+/// modal: the panels keep working, and several can be open at once.
 struct OpenPrompt {
     what: PromptFor,
     prompt: Prompt,
     /// The request it sent, while that runs.
     req: Option<u64>,
+    viewport: egui::ViewportId,
+    /// Where it opened: centred over the main window, if known.
+    pos: Option<egui::Pos2>,
+    /// Inner size in points; the height follows the contents.
+    size: egui::Vec2,
+    /// On Windows: made an owned window of the main window yet.
+    owned: bool,
+    /// Drawn inside the main window, because the platform can't open
+    /// another one (then it shares the main window's keyboard).
+    embedded: bool,
 }
+
+/// Width of dialog windows, in points.
+const DIALOG_W: f32 = 460.0;
 
 /// One side of the window: its tabs and which one is shown.
 struct Side {
@@ -103,8 +121,14 @@ pub struct XcmdApp {
     /// When each request in `pending` was sent (for the tasks list).
     started: HashMap<u64, Instant>,
     palette: Palette,
-    /// A modal dialog asking for a name (New folder…).
-    prompt: Option<OpenPrompt>,
+    /// Open dialogs (New folder…), each in its own window.
+    prompts: Vec<OpenPrompt>,
+    next_prompt: u64,
+    /// Native handle of the main window, for owning dialog windows.
+    main_window: Option<isize>,
+    icon: Arc<egui::IconData>,
+    /// Bring this dialog window to the front (its request was refused).
+    focus_viewport: Option<egui::ViewportId>,
     status: StatusBar,
     show_hidden: bool,
     /// Palette for the theme in effect (follows the OS in System mode).
@@ -214,7 +238,11 @@ impl XcmdApp {
             pending: HashMap::new(),
             started: HashMap::new(),
             palette: Palette::new(),
-            prompt: None,
+            prompts: Vec::new(),
+            next_prompt: 0,
+            main_window: None,
+            focus_viewport: None,
+            icon: Arc::new(crate::app_icon()),
             status: StatusBar::new(),
             show_hidden: settings.show_hidden,
             theme,
@@ -504,15 +532,11 @@ impl XcmdApp {
                             p.listing.fail("Plugin stopped".into());
                         }
                         p.list_req = None;
-                        if p.rename.as_ref().is_some_and(|r| r.busy) {
-                            p.rename = None;
-                        }
                     }
                     self.pending.clear();
-                    if let Some(o) = &mut self.prompt {
+                    for o in &mut self.prompts {
                         o.req = None;
-                        o.prompt.busy = false;
-                        o.prompt.error = Some("The file system plugin stopped".into());
+                        o.prompt.refused("The file system plugin stopped".into());
                     }
                 }
             }
@@ -560,7 +584,7 @@ impl XcmdApp {
             }
             Response::Done { id, path, parent, name } => match self.pending.remove(&id) {
                 Some(Pending::Mkdir { uid, dir, .. }) => self.mkdir_done(id, uid, &dir, name),
-                Some(Pending::Rename { uid, dir, old }) => self.rename_done(uid, &dir, &old, name),
+                Some(Pending::Rename { uid, dir, old }) => self.rename_done(id, uid, &dir, &old, name),
                 Some(Pending::List(uid)) => {
                     let focused = self.is_focused_tab(uid);
                     let Some(p) = self.tab_by_uid(uid) else { return };
@@ -582,7 +606,7 @@ impl XcmdApp {
             },
             Response::Error { id, message, code } => match self.pending.remove(&id) {
                 Some(Pending::Mkdir { uid, dir, typed }) => self.mkdir_failed(id, uid, &dir, &typed, code, message),
-                Some(Pending::Rename { uid, dir, old }) => self.rename_failed(uid, &dir, &old, code, message),
+                Some(Pending::Rename { uid, dir, .. }) => self.rename_failed(id, uid, &dir, code, message),
                 Some(Pending::List(uid)) => {
                     if code.as_deref() != Some(code::CANCELLED) && self.is_focused_tab(uid) {
                         self.announcement = format!("Error: {message}");
@@ -707,56 +731,171 @@ impl XcmdApp {
         self.sides.iter().enumerate().find_map(|(si, s)| s.tabs.iter().position(|t| t.uid == uid).map(|ti| (si, ti)))
     }
 
-    /// F7: asks for the name of a new folder in the active panel.
-    fn start_new_folder(&mut self) {
+    /// F7: asks for the name of a new folder in the active panel's folder,
+    /// in a dialog window of its own.
+    fn start_new_folder(&mut self, ctx: &egui::Context) {
         if !self.plugin_supports(op::MKDIR) {
             return self.toast("Folders can't be created here");
         }
-        let p = self.panel(self.active);
-        if p.listing.path.is_empty() {
+        let (uid, dir) = (self.panel(self.active).uid, self.panel(self.active).listing.path.clone());
+        if dir.is_empty() {
             return self.toast("Open a drive to create a folder on it");
         }
+        // One dialog per folder: F7 again brings it back to the front.
+        if self.focus_prompt(ctx, |w| matches!(w, PromptFor::NewFolder { dir: d, .. } if *d == dir)) {
+            return;
+        }
+        let p = self.panel(self.active);
         // Like Total Commander: start from the name of the file under the
         // cursor (without its extension), all selected, so typing replaces it.
         let text = match p.item(p.cursor) {
             Some(Item::Row(r)) if !r.entry.is_dir() => split_ext(&r.entry.name, false).0.to_owned(),
             _ => String::new(),
         };
-        let hint = if p.sep == "/" {
-            "Use / to create folders inside folders".to_owned()
-        } else {
-            format!("Use {} or / to create folders inside folders", p.sep)
-        };
-        let title = format!("New folder in {}", p.tab_label());
-        let what = PromptFor::NewFolder { uid: p.uid, dir: p.listing.path.clone() };
-        self.palette.close();
-        self.status.close();
-        let prompt = Prompt::new(&title, "Folder name", "Create", "Creating…", hint, text);
-        self.prompt = Some(OpenPrompt { what, prompt, req: None });
+        let prompt = Prompt::new(
+            PromptText {
+                title: format!("New folder in {}", p.tab_label()),
+                context_label: "Create in",
+                context: dir.clone(),
+                context_is_dir: true,
+                label: "Folder name",
+                action: "Create",
+                busy_action: "Creating…",
+            },
+            text,
+        );
+        self.open_prompt(ctx, PromptFor::NewFolder { uid, dir }, prompt);
     }
 
-    /// Draws the open prompt dialog and acts on its outcome.
-    fn show_prompt(&mut self, ctx: &egui::Context, theme: &Theme) {
-        let rules = self.name_rules();
-        let sep = self.panel(self.active).sep.clone();
-        let Some(open) = &mut self.prompt else { return };
-        let check = |t: &str| match open.what {
-            PromptFor::NewFolder { .. } => rules.components(t, &sep).map(|_| ()),
-        };
-        match open.prompt.show(ctx, theme, check) {
-            None => {}
-            Some(PromptOutcome::Cancel) => {
-                // A request already sent still finishes; its result shows in the panel.
-                self.prompt = None;
-                self.announce("Cancelled");
+    /// Opens a dialog window, centred over the upper part of the main window.
+    fn open_prompt(&mut self, ctx: &egui::Context, what: PromptFor, prompt: Prompt) {
+        let size = egui::vec2(DIALOG_W, 236.0);
+        let pos = ctx
+            .input(|i| i.viewport().outer_rect)
+            .map(|r| egui::pos2(r.center().x - size.x / 2.0, r.top() + (r.height() * 0.22).min(180.0)));
+        self.next_prompt += 1;
+        let viewport = egui::ViewportId::from_hash_of(("xcmd-dialog", self.next_prompt));
+        self.palette.close();
+        self.status.close();
+        self.prompts.push(OpenPrompt { what, prompt, req: None, viewport, pos, size, owned: false, embedded: false });
+    }
+
+    /// Brings the dialog `is_it` finds to the front; false if there is none.
+    fn focus_prompt(&mut self, ctx: &egui::Context, is_it: impl Fn(&PromptFor) -> bool) -> bool {
+        match self.prompts.iter_mut().find(|o| is_it(&o.what)) {
+            Some(o) => {
+                ctx.send_viewport_cmd_to(o.viewport, egui::ViewportCommand::Focus);
+                o.prompt.focus_field();
+                true
             }
-            Some(PromptOutcome::Submit(text)) => self.submit_prompt(text),
+            None => false,
         }
     }
 
-    fn submit_prompt(&mut self, text: String) {
-        let (Some(host), Some(open)) = (&self.host, &mut self.prompt) else { return };
+    /// Draws the open dialogs (each in its own window) and acts on what
+    /// was done in them.
+    fn show_prompts(&mut self, ctx: &egui::Context, theme: &Theme) {
+        if self.prompts.is_empty() {
+            return;
+        }
+        let rules = self.name_rules();
+        let mut done = Vec::new();
+        for (k, o) in self.prompts.iter_mut().enumerate() {
+            let (PromptFor::NewFolder { uid, .. } | PromptFor::Rename { uid, .. }) = &o.what;
+            let tab = self.sides.iter().flat_map(|s| s.tabs.iter()).find(|t| t.uid == *uid);
+            let sep = tab.map_or_else(|| std::path::MAIN_SEPARATOR.to_string(), |t| t.sep.clone());
+            let what = &o.what;
+            let check = |t: &str| match what {
+                PromptFor::NewFolder { .. } => rules.components(t, &sep).map(|parts| folder_preview(&parts)),
+                PromptFor::Rename { dir, old, .. } => {
+                    rules.check(t)?;
+                    if t == old {
+                        return Ok(None); // Enter just closes the dialog
+                    }
+                    // Taken in the folder as the tab shows it (the plugin checks too).
+                    let shown = tab.filter(|t| t.listing.path == *dir);
+                    if shown.is_some_and(|tab| tab.listing.row_by_name(t).is_some()) {
+                        return Err(format!("“{t}” already exists"));
+                    }
+                    Ok(rules.same_name(t, old).then(|| "Only the letter case changes".to_owned()))
+                }
+            };
+            let mut builder = egui::ViewportBuilder::default()
+                .with_title(o.prompt.title.clone())
+                .with_icon(self.icon.clone())
+                .with_inner_size(o.size)
+                .with_resizable(false)
+                .with_minimize_button(false)
+                .with_maximize_button(false)
+                .with_taskbar(false);
+            if let Some(pos) = o.pos {
+                builder = builder.with_position(pos);
+            }
+            let prompt = &mut o.prompt;
+            let (outcome, embedded, height) = ctx.show_viewport_immediate(o.viewport, builder, |ctx, class| {
+                if class == egui::ViewportClass::Embedded {
+                    // No second window on this platform: an egui window
+                    // inside the main one instead.
+                    let shown = egui::Window::new(prompt.title.clone())
+                        .id(egui::Id::new(o.viewport))
+                        .collapsible(false)
+                        .resizable(false)
+                        .default_width(DIALOG_W - 32.0)
+                        .show(ctx, |ui| prompt.ui(ui, theme, false, check));
+                    return (shown.and_then(|r| r.inner).flatten(), true, 0.0);
+                }
+                // The window's own close button cancels.
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    return (Some(PromptOutcome::Cancel), false, 0.0);
+                }
+                let (out, height) = prompt.window(ctx, theme, check);
+                (out, false, height)
+            });
+            o.embedded = embedded;
+            // Grow or shrink to the contents (e.g. a long path or an error).
+            if !embedded && height > 0.0 && (height - o.size.y).abs() > 1.0 {
+                o.size.y = height;
+                ctx.request_repaint();
+            }
+            if !embedded && !o.owned {
+                o.owned = owner::set_owner(&o.prompt.title, self.main_window);
+            }
+            if let Some(outcome) = outcome {
+                done.push((k, outcome));
+            }
+        }
+        // Back to front, so indices stay valid while removing.
+        for (k, outcome) in done.into_iter().rev() {
+            match outcome {
+                // A request already sent still finishes; its result shows in the panels.
+                PromptOutcome::Cancel => {
+                    self.prompts.remove(k);
+                    self.announce("Cancelled");
+                }
+                PromptOutcome::Submit(text) => self.submit_prompt(k, text),
+            }
+        }
+    }
+
+    fn submit_prompt(&mut self, k: usize, text: String) {
+        // Renaming to the current name: nothing to do.
+        if matches!(self.prompts.get(k), Some(OpenPrompt { what: PromptFor::Rename { old, .. }, .. }) if *old == text) {
+            self.prompts.remove(k);
+            return;
+        }
+        let (Some(host), Some(open)) = (&self.host, self.prompts.get_mut(k)) else { return };
         match &open.what {
+            PromptFor::Rename { uid, dir, old, .. } => {
+                let id = host.next_id();
+                match host.send(&Request::Rename { id, path: dir.clone(), name: old.clone(), to: text }) {
+                    Ok(()) => {
+                        open.prompt.busy = true;
+                        open.req = Some(id);
+                        self.pending.insert(id, Pending::Rename { uid: *uid, dir: dir.clone(), old: old.clone() });
+                    }
+                    Err(e) => open.prompt.refused(format!("The plugin is not responding: {e}")),
+                }
+            }
             PromptFor::NewFolder { uid, dir } => {
                 let id = host.next_id();
                 match host.send(&Request::Mkdir { id, path: dir.clone(), name: text.clone() }) {
@@ -765,63 +904,51 @@ impl XcmdApp {
                         open.req = Some(id);
                         self.pending.insert(id, Pending::Mkdir { uid: *uid, dir: dir.clone(), typed: text });
                     }
-                    Err(e) => open.prompt.error = Some(format!("The plugin is not responding: {e}")),
+                    Err(e) => open.prompt.refused(format!("The plugin is not responding: {e}")),
                 }
             }
         }
     }
 
-    /// Shift+F6 / F2: renames the item under the cursor, in place.
-    fn start_rename(&mut self) {
-        let a = self.active;
+    /// The dialog that sent request `req`, if it is still open.
+    fn prompt_of(&self, req: u64) -> Option<usize> {
+        self.prompts.iter().position(|o| o.req == Some(req))
+    }
+
+    /// Shift+F6 / F2: asks for a new name for the item under the cursor, in
+    /// a dialog window of its own.
+    fn start_rename(&mut self, ctx: &egui::Context) {
         if !self.plugin_supports(op::RENAME) {
             return self.toast("Items can't be renamed here");
         }
-        if self.panel(a).listing.path.is_empty() {
+        let p = self.panel(self.active);
+        if p.listing.path.is_empty() {
             return self.toast("Drives can't be renamed");
         }
-        let rules = self.name_rules();
-        match self.panel_mut(a).start_rename(rules) {
-            Ok(()) => self.announce("Rename. Enter to confirm, Escape to cancel, Shift+F6 to change the selection"),
-            Err(m) => self.toast(m),
-        }
-    }
-
-    /// Enter in the rename editor of side `side`.
-    fn submit_rename(&mut self, side: usize, from: String, to: String) {
-        let rules = self.name_rules();
-        let p = self.panel_mut(side);
-        if to == from {
-            p.rename = None;
+        let (old, is_dir) = match p.item(p.cursor) {
+            Some(Item::Row(r)) => (r.entry.name.clone(), r.entry.is_dir()),
+            Some(Item::Up) => return self.toast("The parent folder can't be renamed from here"),
+            None => return self.toast("Select an item to rename it"),
+        };
+        let (uid, dir, full) = (p.uid, p.listing.path.clone(), path::join(&p.listing.path, &old, &p.sep));
+        // One dialog per item: Shift+F6 again brings it back to the front.
+        if self.focus_prompt(ctx, |w| matches!(w, PromptFor::Rename { dir: d, old: o, .. } if *d == dir && *o == old)) {
             return;
         }
-        // Checked here too, so a mistake keeps the editor open with the text.
-        let problem = rules.check(&to).err().or_else(|| {
-            let taken = p.listing.row_by_name(&to).is_some();
-            taken.then(|| format!("“{to}” already exists"))
-        });
-        if let Some(msg) = problem {
-            if let Some(r) = p.rename.as_mut() {
-                r.focus = true;
-            }
-            return self.toast(msg);
-        }
-        let (uid, dir) = (p.uid, p.listing.path.clone());
-        let Some(host) = &self.host else { return };
-        let id = host.next_id();
-        let sent = host.send(&Request::Rename { id, path: dir.clone(), name: from.clone(), to });
-        match sent {
-            Ok(()) => {
-                self.pending.insert(id, Pending::Rename { uid, dir, old: from });
-                if let Some(r) = self.panel_mut(side).rename.as_mut() {
-                    r.busy = true;
-                }
-            }
-            Err(e) => {
-                self.panel_mut(side).rename = None;
-                self.toast(format!("The plugin is not responding: {e}"));
-            }
-        }
+        let prompt = Prompt::new(
+            PromptText {
+                title: format!("Rename {old}"),
+                context_label: if is_dir { "Rename folder" } else { "Rename file" },
+                context: full,
+                context_is_dir: is_dir,
+                label: "New name",
+                action: "Rename",
+                busy_action: "Renaming…",
+            },
+            old.clone(),
+        )
+        .for_item_name(is_dir);
+        self.open_prompt(ctx, PromptFor::Rename { uid, dir, old }, prompt);
     }
 
     /// Applies an operation's result to every tab showing folder `dir` (of
@@ -856,13 +983,13 @@ impl XcmdApp {
     }
 
     fn mkdir_done(&mut self, req: u64, uid: u64, dir: &str, name: Option<String>) {
-        if self.prompt.as_ref().is_some_and(|o| o.req == Some(req)) {
-            self.prompt = None;
+        if let Some(k) = self.prompt_of(req) {
+            self.prompts.remove(k);
         }
         match name {
             Some(name) => {
                 self.select_after_op(uid, dir, &name);
-                self.toast(format!("Created folder “{name}”"));
+                self.toast(format!("Created folder “{name}” in {dir}"));
             }
             None => self.toast("Folder created"),
         }
@@ -878,37 +1005,40 @@ impl XcmdApp {
             });
             if existing_dir {
                 let name = parts[0].to_owned();
-                if self.prompt.as_ref().is_some_and(|o| o.req == Some(req)) {
-                    self.prompt = None;
+                if let Some(k) = self.prompt_of(req) {
+                    self.prompts.remove(k);
                 }
                 self.select_after_op(uid, dir, &name);
                 return self.toast(message);
             }
         }
-        match self.prompt.as_mut().filter(|o| o.req == Some(req)) {
+        match self.prompt_of(req) {
             // Shown in the dialog, which stays open to correct the name.
-            Some(o) => {
+            Some(k) => {
+                let o = &mut self.prompts[k];
                 o.req = None;
-                o.prompt.busy = false;
-                o.prompt.error = Some(message);
+                o.prompt.refused(message);
+                let viewport = o.viewport;
+                self.focus_viewport = Some(viewport);
             }
             None => self.toast(message),
         }
     }
 
-    fn rename_done(&mut self, uid: u64, dir: &str, old: &str, name: Option<String>) {
+    fn rename_done(&mut self, req: u64, uid: u64, dir: &str, old: &str, name: Option<String>) {
+        if let Some(k) = self.prompt_of(req) {
+            self.prompts.remove(k);
+        }
         let new = name.unwrap_or_default();
         if !new.is_empty() && new != old {
             self.update_folder(uid, dir, &[old], Vec::new()); // in case no item was sent
         }
-        let Some((side, tab)) = self.tab_index(uid) else { return };
-        let p = &mut self.sides[side].tabs[tab];
-        if p.rename.as_ref().is_some_and(|r| r.name == old) {
-            p.rename = None;
-        }
-        // A renamed folder's cached contents (and its subfolders') are
-        // cached under the old path.
-        let (plugin, sep) = (p.plugin, p.sep.clone());
+        // A renamed folder's contents (and its subfolders') are cached under
+        // the old path.
+        let (plugin, sep) = match self.tab_index(uid) {
+            Some((s, t)) => (self.sides[s].tabs[t].plugin, self.sides[s].tabs[t].sep.clone()),
+            None => (0, std::path::MAIN_SEPARATOR.to_string()),
+        };
         let old_path = path::join(dir, old, &sep);
         let below = path::join(&old_path, "", &sep);
         self.cache.retain(|(pl, k)| *pl != plugin || (k != &old_path && !k.starts_with(&below)));
@@ -919,24 +1049,30 @@ impl XcmdApp {
         self.toast(format!("Renamed “{old}” to “{new}”"));
     }
 
-    fn rename_failed(&mut self, uid: u64, dir: &str, old: &str, code: Option<String>, message: String) {
+    fn rename_failed(&mut self, req: u64, uid: u64, dir: &str, code: Option<String>, message: String) {
         let gone = code.as_deref() == Some(code::NOT_FOUND);
-        if let Some((side, tab)) = self.tab_index(uid) {
-            let p = &mut self.sides[side].tabs[tab];
-            if let Some(r) = p.rename.as_mut().filter(|r| r.name == old) {
-                if gone {
-                    p.rename = None;
-                } else {
-                    // The editor stays open so the name can be corrected.
-                    r.busy = false;
-                    r.focus = true;
+        match self.prompt_of(req) {
+            // The item is gone: nothing left to rename.
+            Some(k) if gone => {
+                self.prompts.remove(k);
+                self.toast(message);
+            }
+            // Shown in the dialog, which stays open to correct the name.
+            Some(k) => {
+                let o = &mut self.prompts[k];
+                o.req = None;
+                o.prompt.refused(message);
+                self.focus_viewport = Some(o.viewport);
+            }
+            None => self.toast(message),
+        }
+        if gone {
+            if let Some((side, tab)) = self.tab_index(uid) {
+                if self.sides[side].tabs[tab].listing.path == dir {
+                    self.navigate_tab(side, tab, dir.to_owned(), None);
                 }
             }
-            if gone && p.listing.path == dir {
-                self.navigate_tab(side, tab, dir.to_owned(), None);
-            }
         }
-        self.toast(message);
     }
 
     // -------------------------------------------------------- commands --
@@ -965,8 +1101,8 @@ impl XcmdApp {
                 self.palette.open_goto(&self.sides[a].cur().listing.path);
             }
             CommandId::Refresh => self.refresh(a),
-            CommandId::NewFolder => self.start_new_folder(),
-            CommandId::Rename => self.start_rename(),
+            CommandId::NewFolder => self.start_new_folder(ctx),
+            CommandId::Rename => self.start_rename(ctx),
             CommandId::SwitchPanel => self.active = 1 - a,
             CommandId::SwapPanels => {
                 // Requests are routed by tab uid, so nothing else to fix up.
@@ -1036,13 +1172,13 @@ impl XcmdApp {
         self.toast(mode.label());
     }
 
-    /// The palette, a status bar popup, a dialog or a rename editor has the
-    /// keyboard.
+    /// The palette, a status bar popup or a dialog drawn inside the main
+    /// window has the keyboard.
     fn overlay_open(&self) -> bool {
         self.palette.is_open()
             || self.status.is_open()
-            || self.prompt.is_some()
-            || self.sides.iter().any(|s| s.cur().is_renaming())
+            // A dialog drawn inside the main window while its field has the keyboard.
+            || self.prompts.iter().any(|o| o.embedded && o.prompt.has_focus)
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
@@ -1356,7 +1492,10 @@ impl XcmdApp {
 }
 
 impl eframe::App for XcmdApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.main_window.is_none() {
+            self.main_window = owner::native_handle(frame);
+        }
         // In System mode the OS can switch between light and dark at any time.
         self.theme = Theme::current(ctx);
         self.process_events();
@@ -1396,7 +1535,10 @@ impl eframe::App for XcmdApp {
             }
         }
 
-        self.show_prompt(ctx, &theme);
+        self.show_prompts(ctx, &theme);
+        if let Some(v) = self.focus_viewport.take() {
+            ctx.send_viewport_cmd_to(v, egui::ViewportCommand::Focus);
+        }
         self.status_bar(ctx);
 
         let mut actions: Vec<(usize, PanelAction)> = Vec::new();
@@ -1495,11 +1637,6 @@ impl eframe::App for XcmdApp {
                     let sort = p.sort.toggled(&key);
                     p.set_sort(sort);
                 }
-                PanelAction::Rename { from, to } => {
-                    self.active = i;
-                    self.submit_rename(i, from, to);
-                }
-                PanelAction::RenameCancelled => self.announce("Rename cancelled"),
             }
         }
 

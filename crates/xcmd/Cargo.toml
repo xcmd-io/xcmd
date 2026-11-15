@@ -16,6 +16,8 @@ xcmd-protocol = { path = "../xcmd-protocol" }
 xcmd-plugin-local = { path = "../xcmd-plugin-local" }
 eframe = "0.29"
 chrono = { version = "0.4.38", default-features = false, features = ["clock", "std"] }
+# The main window's native handle, to keep dialog windows above it (owner.rs).
+raw-window-handle = "0.6"
 
 # Embeds assets/icon.ico into xcmd.exe, so Explorer and shortcuts show it.
 [target.'cfg(windows)'.build-dependencies]

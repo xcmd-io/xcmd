@@ -7,13 +7,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, accesskit, pos2, text::CCursor, text::CCursorRange, text::LayoutJob, text::TextWrapping, vec2, Align2,
-    Color32, CursorIcon, FontId, Galley, Id, Key, LayerId, Modifiers, Order, Painter, PointerButton, Pos2, Rect,
-    RichText, Sense, Shape, Stroke, TextFormat, Ui, UiBuilder,
+    self, accesskit, pos2, text::LayoutJob, text::TextWrapping, vec2, Align2, Color32, CursorIcon, FontId, Galley, Id,
+    LayerId, Order, Painter, PointerButton, Pos2, Rect, Sense, Shape, Stroke, TextFormat, Ui,
 };
 use xcmd_core::listing::{split_ext, Columns, Listing, LoadState, Row, Sort};
 use xcmd_core::path;
-use xcmd_protocol::{ColumnType, NameRules, Value};
+use xcmd_protocol::{ColumnType, Value};
 
 use crate::fmt;
 use crate::theme::Theme;
@@ -63,67 +62,6 @@ pub enum PanelAction {
     OpenInNewTab,
     /// Sort by the column with this key (again: reverse).
     Sort(String),
-    /// Enter in the inline rename editor.
-    Rename { from: String, to: String },
-    /// The rename editor was closed without renaming (Escape, click away).
-    RenameCancelled,
-}
-
-/// The inline editor of Shift+F6 / F2, drawn over the name of the row it
-/// renames.
-pub struct RenameEdit {
-    /// The item's current name.
-    pub name: String,
-    pub text: String,
-    rules: NameRules,
-    is_dir: bool,
-    /// Character range to select next frame.
-    select: Option<(usize, usize)>,
-    /// What pressing Shift+F6 / F2 again selects: the name without the
-    /// extension, all, the extension, then around again.
-    cycle: u8,
-    /// Give the editor the keyboard focus next frame (on start, and when a
-    /// rename was refused so it can be corrected).
-    pub focus: bool,
-    /// The plugin is renaming: the editor is read-only.
-    pub busy: bool,
-}
-
-impl RenameEdit {
-    fn new(name: &str, is_dir: bool, rules: NameRules) -> Self {
-        let mut r = RenameEdit {
-            name: name.to_owned(),
-            text: name.to_owned(),
-            rules,
-            is_dir,
-            select: None,
-            cycle: 0,
-            focus: true,
-            busy: false,
-        };
-        r.select = Some(r.selection(0));
-        r
-    }
-
-    /// Selection number `n` of the cycle, in characters.
-    fn selection(&self, n: u8) -> (usize, usize) {
-        let all = self.text.chars().count();
-        let (stem, ext) = split_ext(&self.text, self.is_dir);
-        let stem = stem.chars().count();
-        if ext.is_empty() {
-            return (0, all); // nothing to cycle through
-        }
-        match n % 3 {
-            0 => (0, stem),
-            1 => (0, all),
-            _ => (stem + 1, all),
-        }
-    }
-
-    fn next_selection(&mut self) {
-        self.cycle = (self.cycle + 1) % 3;
-        self.select = Some(self.selection(self.cycle));
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -177,10 +115,6 @@ pub struct Panel {
     /// The click that ended a sticky autoscroll: its release must not also
     /// select or open a row.
     swallow_click: bool,
-    /// Inline rename in progress.
-    pub rename: Option<RenameEdit>,
-    /// The rename editor was drawn this frame (its row is on screen).
-    rename_drawn: bool,
 }
 
 impl Panel {
@@ -205,8 +139,6 @@ impl Panel {
             last_refresh: Instant::now(),
             autoscroll: None,
             swallow_click: false,
-            rename: None,
-            rename_drawn: false,
         }
     }
 
@@ -221,24 +153,7 @@ impl Panel {
         self.details_requested.clear();
         self.details_paused = false;
         self.visible = 0..0;
-        self.rename = None;
         self.refresh();
-    }
-
-    /// Opens the inline rename editor on the item under the cursor.
-    pub fn start_rename(&mut self, rules: NameRules) -> Result<(), &'static str> {
-        let (name, is_dir) = match self.item(self.cursor) {
-            Some(Item::Row(r)) => (r.entry.name.clone(), r.entry.is_dir()),
-            Some(Item::Up) => return Err("The parent folder can't be renamed here"),
-            None => return Err("Select an item to rename it"),
-        };
-        self.rename = Some(RenameEdit::new(&name, is_dir, rules));
-        self.scroll_to_cursor = true;
-        Ok(())
-    }
-
-    pub fn is_renaming(&self) -> bool {
-        self.rename.is_some()
     }
 
     pub fn has_up(&self) -> bool {
@@ -386,7 +301,6 @@ impl Panel {
         theme: &Theme,
     ) -> Vec<PanelAction> {
         let mut actions = Vec::new();
-        self.rename_drawn = false;
         let outer = ui.available_rect_before_wrap();
         ui.allocate_rect(outer, Sense::hover());
         if !active && ui.rect_contains_pointer(outer) && ui.input(|i| i.pointer.any_pressed()) {
@@ -540,79 +454,8 @@ impl Panel {
             });
         });
         self.autoscroll_after_rows(ui, &actions, theme);
-        // The row being renamed scrolled away or disappeared: give up, or
-        // the editor would hold the keyboard without being visible.
-        if self.rename.as_ref().is_some_and(|r| !r.busy) && !self.rename_drawn {
-            self.rename = None;
-            actions.push(PanelAction::RenameCancelled);
-        }
 
         actions
-    }
-
-    /// The inline rename editor, in `rect` (the name cell of its row).
-    fn rename_ui(&mut self, ui: &mut Ui, rect: Rect, theme: &Theme, actions: &mut Vec<PanelAction>) {
-        self.rename_drawn = true;
-        let uid = self.uid;
-        let Some(r) = self.rename.as_mut() else { return };
-        if !r.busy && ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F6) || i.consume_key(Modifiers::NONE, Key::F2)) {
-            r.next_selection();
-        }
-        let problem = if r.text.is_empty() { None } else { r.rules.check(&r.text).err() };
-        let color = if problem.is_some() { theme.error } else { theme.text };
-        let id = Id::new(("xcmd-rename", uid));
-        let out = ui
-            .allocate_new_ui(UiBuilder::new().max_rect(rect), |ui| {
-                egui::TextEdit::singleline(&mut r.text)
-                    .id(id)
-                    .font(FontId::proportional(13.5))
-                    .text_color(color)
-                    .desired_width(rect.width())
-                    .margin(vec2(4.0, 2.0))
-                    .interactive(!r.busy)
-                    .show(ui)
-            })
-            .inner;
-        let field = out.response;
-        if r.focus && !r.busy {
-            // Asked for until it has it (it takes effect next frame).
-            if field.has_focus() {
-                r.focus = false;
-            } else {
-                field.request_focus();
-            }
-        }
-        if let Some((a, b)) = r.select.take() {
-            let mut state = out.state;
-            state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
-            state.store(ui.ctx(), field.id);
-            ui.ctx().request_repaint();
-        }
-        let label = format!("Rename {}", r.name);
-        ui.ctx().accesskit_node_builder(field.id, |b| b.set_name(label));
-        if let Some(msg) = &problem {
-            egui::Area::new(id.with("problem"))
-                .order(Order::Tooltip)
-                .interactable(false)
-                .fixed_pos(rect.left_bottom() + vec2(0.0, 2.0))
-                .show(ui.ctx(), |ui| {
-                    egui::Frame::popup(ui.style()).fill(theme.raised).show(ui, |ui| {
-                        ui.label(RichText::new(msg).size(12.0).color(theme.error));
-                    });
-                });
-        }
-        // Enter commits; Escape, Tab or a click elsewhere cancels. So does
-        // coming back to an editor that lost the keyboard while it was not
-        // shown (e.g. in another tab): it would block the panel's keys.
-        if r.busy {
-            return;
-        }
-        if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-            actions.push(PanelAction::Rename { from: r.name.clone(), to: r.text.clone() });
-        } else if field.lost_focus() || (!r.focus && !field.has_focus()) {
-            self.rename = None;
-            actions.push(PanelAction::RenameCancelled);
-        }
     }
 
     /// Starts, ends or advances middle-button autoscroll. Returns the scroll
@@ -795,22 +638,8 @@ impl Panel {
         let meta_color = theme.muted;
         let meta_font = FontId::proportional(12.5);
 
-        let editing = name != UP_NAME && self.rename.as_ref().is_some_and(|r| r.name == name);
         for (c, cell) in layout.cells.iter().enumerate() {
             let (x0, x1) = (left + cell.x0, left + cell.x1);
-            if editing && cell.kind == ColumnType::Ext {
-                continue; // the editor shows the full name
-            }
-            if editing && cell.kind == ColumnType::Name {
-                if is_dir {
-                    folder_icon(&painter, pos2(x0 + 7.0, cy), theme.folder, theme.folder_edge);
-                } else {
-                    file_icon(&painter, pos2(x0 + 7.0, cy), theme.file_icon);
-                }
-                let r = Rect::from_min_max(pos2(x0 + 18.0, rect.top() + 1.0), pos2(x1, rect.bottom() - 1.0));
-                self.rename_ui(ui, r, theme, actions);
-                continue;
-            }
             if cell.kind == ColumnType::Name {
                 if is_dir {
                     folder_icon(&painter, pos2(x0 + 7.0, cy), theme.folder, theme.folder_edge);
@@ -1072,7 +901,7 @@ pub fn folder_icon(p: &Painter, c: Pos2, color: Color32, edge: Option<Color32>) 
     }
 }
 
-fn file_icon(p: &Painter, c: Pos2, color: Color32) {
+pub fn file_icon(p: &Painter, c: Pos2, color: Color32) {
     let r = Rect::from_center_size(c, vec2(10.0, 13.0));
     p.rect_stroke(r, 2.0, Stroke::new(1.2_f32, color));
     p.hline(r.left() + 2.5..=r.right() - 2.5, r.top() + 4.5, Stroke::new(1.0_f32, color.gamma_multiply(0.7)));
