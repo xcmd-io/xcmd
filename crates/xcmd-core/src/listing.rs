@@ -1,0 +1,729 @@
+//! The model behind one panel.
+//!
+//! A [`Listing`] starts from the cached rows of a directory (if any), marked
+//! *stale*. As fresh entries stream in from the plugin they replace or extend
+//! the stale rows; when the plugin reports `done`, rows that were not seen
+//! again are dropped. The UI can therefore show a full, usable list at once
+//! and converge to the truth while the plugin is still reading.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use xcmd_protocol::{ColumnDef, ColumnType, DetailItem, Entry, PluginInfo, Value};
+
+use crate::cache::CachedDir;
+
+/// The plugin's columns, with where each one's value lives.
+#[derive(Debug, Clone, Default)]
+pub struct Columns {
+    pub defs: Vec<ColumnDef>,
+    /// Per column: index into `Entry::values` (None for derived and lazy columns).
+    pub slots: Vec<Option<usize>>,
+}
+
+impl Columns {
+    pub fn new(defs: Vec<ColumnDef>) -> Self {
+        let info = PluginInfo { name: String::new(), protocol: 0, sep: String::new(), home: String::new(), columns: defs };
+        let slots = info.value_slots();
+        Columns { defs: info.columns, slots }
+    }
+
+    pub fn find(&self, key: &str) -> Option<usize> {
+        self.defs.iter().position(|c| c.key == key)
+    }
+
+    /// First column of the given type.
+    pub fn of_type(&self, kind: ColumnType) -> Option<usize> {
+        self.defs.iter().position(|c| c.kind == kind)
+    }
+
+    pub fn has_lazy(&self) -> bool {
+        self.defs.iter().any(|c| c.lazy)
+    }
+
+    /// The value of column `col` for a row: from the item, from `details`
+    /// (lazy columns), or `None` for derived columns (name, ext).
+    pub fn value<'a>(&self, row: &'a Row, col: usize) -> Option<&'a Value> {
+        let def = &self.defs[col];
+        if def.lazy {
+            return row.detail(&def.key);
+        }
+        self.slots[col].map(|slot| row.entry.value(slot))
+    }
+}
+
+/// Splits a name into stem and extension: the part after the last dot, not
+/// for folders, not for dot-files (`.gitignore`), not for a trailing dot.
+/// `archive.tar.gz` gives `("archive.tar", "gz")`.
+pub fn split_ext(name: &str, is_dir: bool) -> (&str, &str) {
+    if is_dir {
+        return (name, "");
+    }
+    match name.rfind('.') {
+        Some(i) if i > 0 && i + 1 < name.len() => (&name[..i], &name[i + 1..]),
+        _ => (name, ""),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Row {
+    pub entry: Entry,
+    /// Lower-cased name, used for sorting.
+    pub key: String,
+    /// Values of lazy columns from a `details` request, once it answered.
+    pub details: Option<Vec<(String, Value)>>,
+    /// Confirmed by the current read (false = shown from cache).
+    pub fresh: bool,
+}
+
+impl Row {
+    fn new(entry: Entry, fresh: bool) -> Self {
+        let key = entry.name.to_lowercase();
+        Row { entry, key, details: None, fresh }
+    }
+
+    pub fn detail(&self, key: &str) -> Option<&Value> {
+        self.details.as_ref()?.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    /// Lower-case extension ("" for none and for directories).
+    pub fn ext(&self) -> &str {
+        split_ext(&self.key, self.entry.is_dir()).1
+    }
+}
+
+/// Sort order: a column (by key) and a direction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sort {
+    pub column: String,
+    pub descending: bool,
+}
+
+impl Default for Sort {
+    fn default() -> Self {
+        Sort { column: "name".into(), descending: false }
+    }
+}
+
+impl Sort {
+    /// Clicking the same column again flips the direction.
+    pub fn toggled(&self, column: &str) -> Sort {
+        if self.column == column {
+            Sort { column: column.into(), descending: !self.descending }
+        } else {
+            Sort { column: column.into(), descending: false }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadState {
+    Loading,
+    Complete,
+    /// The user stopped the read; rows read so far (and cached ones) stay.
+    Cancelled,
+    Failed(String),
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Stats {
+    pub dirs: usize,
+    pub files: usize,
+    pub bytes: u64,
+    pub hidden: usize,
+}
+
+pub struct Listing {
+    pub path: String,
+    /// Parent as reported by the plugin (authoritative once known).
+    pub parent: Option<String>,
+    pub state: LoadState,
+    rows: Vec<Row>,
+    index: HashMap<String, usize>,
+    /// Indices into `rows`, sorted and filtered — what the UI shows.
+    view: Vec<usize>,
+    dirty: bool,
+    sort: Sort,
+    columns: Arc<Columns>,
+    show_hidden: bool,
+    stats: Stats,
+    /// Where the initial rows came from: `None` = nothing cached,
+    /// `Some(true)` = a complete earlier read, `Some(false)` = a partial one.
+    pub cached: Option<bool>,
+}
+
+impl Listing {
+    pub fn new(path: String, cached: Option<CachedDir>, sort: Sort, show_hidden: bool, columns: Arc<Columns>) -> Self {
+        let cached_flag = cached.as_ref().map(|c| c.complete);
+        let (rows, parent) = match cached {
+            Some(c) => (
+                c.rows
+                    .into_iter()
+                    .map(|mut r| {
+                        r.fresh = false;
+                        r
+                    })
+                    .collect(),
+                c.parent,
+            ),
+            None => (Vec::new(), None),
+        };
+        let mut l = Listing {
+            path,
+            parent,
+            state: LoadState::Loading,
+            rows,
+            index: HashMap::new(),
+            view: Vec::new(),
+            dirty: true,
+            sort,
+            columns,
+            show_hidden,
+            stats: Stats::default(),
+            cached: cached_flag,
+        };
+        l.refresh_view();
+        l
+    }
+
+    /// A listing that failed before anything could be read.
+    pub fn failed(path: String, message: String) -> Self {
+        let mut l = Listing::new(path, None, Sort::default(), false, Arc::default());
+        l.state = LoadState::Failed(message);
+        l
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.state == LoadState::Loading
+    }
+
+    /// Number of visible rows.
+    pub fn len(&self) -> usize {
+        self.view.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.view.is_empty()
+    }
+
+    /// Total rows, including hidden ones.
+    pub fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Visible row at view position `i`.
+    pub fn get(&self, i: usize) -> Option<&Row> {
+        self.view.get(i).map(|&r| &self.rows[r])
+    }
+
+    /// View position of the row called `name`.
+    pub fn position_of(&self, name: &str) -> Option<usize> {
+        let r = *self.index.get(name)?;
+        self.view.iter().position(|&v| v == r)
+    }
+
+    pub fn row_by_name(&self, name: &str) -> Option<&Row> {
+        self.index.get(name).map(|&i| &self.rows[i])
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn sort(&self) -> &Sort {
+        &self.sort
+    }
+
+    pub fn columns(&self) -> &Arc<Columns> {
+        &self.columns
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    /// The sort column, if it is a lazy one (its values come from `details`).
+    pub fn lazy_sort_column(&self) -> Option<usize> {
+        self.columns.find(&self.sort.column).filter(|&c| self.columns.defs[c].lazy)
+    }
+
+    pub fn set_sort(&mut self, sort: Sort) {
+        if self.sort != sort {
+            self.sort = sort;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_show_hidden(&mut self, show: bool) {
+        if self.show_hidden != show {
+            self.show_hidden = show;
+            self.dirty = true;
+        }
+    }
+
+    /// Merges a batch of fresh entries. The view is not updated until
+    /// [`refresh_view`](Self::refresh_view) so the UI can throttle re-sorting.
+    pub fn apply_items(&mut self, items: Vec<Entry>) {
+        if items.is_empty() {
+            return;
+        }
+        for e in items {
+            match self.index.get(&e.name) {
+                Some(&i) => {
+                    let row = &mut self.rows[i];
+                    // Lazy values (e.g. a DLL's version) stay valid while the item is unchanged.
+                    let same = row.entry.kind == e.kind && row.entry.values == e.values;
+                    if !same {
+                        row.details = None;
+                    }
+                    row.entry = e;
+                    row.fresh = true;
+                }
+                None => {
+                    self.index.insert(e.name.clone(), self.rows.len());
+                    self.rows.push(Row::new(e, true));
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// The plugin finished reading: drop rows that no longer exist.
+    pub fn finish(&mut self, parent: Option<String>) {
+        let before = self.rows.len();
+        self.rows.retain(|r| r.fresh);
+        if self.rows.len() != before {
+            self.rebuild_index();
+        }
+        self.parent = parent;
+        self.state = LoadState::Complete;
+        self.dirty = true;
+    }
+
+    /// The folder does not exist: forget every row, cached or fresh.
+    pub fn clear_rows(&mut self) {
+        self.rows.clear();
+        self.index.clear();
+        self.dirty = true;
+    }
+
+    /// The user cancelled the read; rows already shown stay visible, and the
+    /// listing is cached as partial.
+    pub fn cancel(&mut self) {
+        self.state = LoadState::Cancelled;
+        self.dirty = true;
+    }
+
+    /// Reading failed; rows already shown (cached or fresh) stay visible.
+    pub fn fail(&mut self, message: String) {
+        self.state = LoadState::Failed(message);
+        self.dirty = true;
+    }
+
+    /// Stores lazy values. When sorting by a lazy column the view needs
+    /// re-sorting, so the listing becomes dirty.
+    pub fn apply_details(&mut self, items: Vec<DetailItem>) {
+        let mut changed = false;
+        for it in items {
+            if let Some(&i) = self.index.get(&it.name) {
+                self.rows[i].details = Some(it.values);
+                changed = true;
+            }
+        }
+        if changed && self.lazy_sort_column().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index.clear();
+        self.index.reserve(self.rows.len());
+        for (i, r) in self.rows.iter().enumerate() {
+            self.index.insert(r.entry.name.clone(), i);
+        }
+    }
+
+    /// Sorts, filters and recomputes statistics.
+    pub fn refresh_view(&mut self) {
+        let by = SortBy::resolve(&self.sort, &self.columns);
+        let (columns, descending) = (&self.columns, self.sort.descending);
+        self.rows.sort_unstable_by(|a, b| compare(a, b, &by, columns, descending));
+        let size_slot = columns.of_type(ColumnType::Size).and_then(|c| columns.slots[c]);
+        self.rebuild_index();
+        let mut stats = Stats::default();
+        self.view.clear();
+        self.view.reserve(self.rows.len());
+        for (i, r) in self.rows.iter().enumerate() {
+            if r.entry.hidden && !self.show_hidden {
+                stats.hidden += 1;
+                continue;
+            }
+            if r.entry.is_dir() {
+                stats.dirs += 1;
+            } else {
+                stats.files += 1;
+                if let Some(slot) = size_slot {
+                    stats.bytes += r.entry.value(slot).as_i64().unwrap_or(0).max(0) as u64;
+                }
+            }
+            self.view.push(i);
+        }
+        self.stats = stats;
+        self.dirty = false;
+    }
+
+    /// Copies the rows into a cache entry (used when another panel shows
+    /// the same folder).
+    pub fn to_cached(&self) -> CachedDir {
+        CachedDir { rows: self.rows.clone(), parent: self.parent.clone(), complete: self.state == LoadState::Complete }
+    }
+
+    /// Turns the listing into a cache entry without copying rows.
+    pub fn into_cached(self) -> CachedDir {
+        let complete = self.state == LoadState::Complete;
+        CachedDir { rows: self.rows, parent: self.parent, complete }
+    }
+}
+
+/// What a sort key resolves to for the current columns.
+enum SortBy {
+    Name,
+    Ext,
+    /// Any other column, by index; compared according to its type.
+    Column(usize),
+}
+
+impl SortBy {
+    fn resolve(sort: &Sort, columns: &Columns) -> SortBy {
+        match columns.find(&sort.column) {
+            Some(c) => match columns.defs[c].kind {
+                ColumnType::Name => SortBy::Name,
+                ColumnType::Ext => SortBy::Ext,
+                _ => SortBy::Column(c),
+            },
+            // Unknown key (e.g. another plugin's): by name.
+            None if sort.column == "ext" => SortBy::Ext,
+            None => SortBy::Name,
+        }
+    }
+}
+
+fn compare(a: &Row, b: &Row, by: &SortBy, columns: &Columns, descending: bool) -> Ordering {
+    let (da, db) = (a.entry.is_dir(), b.entry.is_dir());
+    if da != db {
+        // Folders always come first, regardless of direction.
+        return if da { Ordering::Less } else { Ordering::Greater };
+    }
+    // Natural order on the lower-cased full name (with extension); the exact
+    // name breaks ties so the order is total (e.g. "Readme" vs "README").
+    let by_name = || natural_cmp(&a.key, &b.key).then_with(|| a.entry.name.cmp(&b.entry.name));
+    let primary = match *by {
+        SortBy::Name => by_name(),
+        SortBy::Ext => natural_cmp(a.ext(), b.ext()),
+        SortBy::Column(c) => compare_values(columns.value(a, c), columns.value(b, c)),
+    };
+    // The direction applies to the chosen column only: items equal in it
+    // are always listed by name, A to Z.
+    let primary = if descending { primary.reverse() } else { primary };
+    primary.then_with(by_name)
+}
+
+/// Missing values first; numbers by value; text (and versions) naturally,
+/// ignoring case; numbers before text.
+fn compare_values(a: Option<&Value>, b: Option<&Value>) -> Ordering {
+    let a = a.filter(|v| !v.is_null());
+    let b = b.filter(|v| !v.is_null());
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        (Some(x), Some(y)) => match (x.as_f64(), y.as_f64()) {
+            (Some(p), Some(q)) => p.total_cmp(&q),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => {
+                let (p, q) = (x.as_str().unwrap_or(""), y.as_str().unwrap_or(""));
+                natural_cmp(&p.to_lowercase(), &q.to_lowercase())
+            }
+        },
+    }
+}
+
+/// "Natural" string order: runs of digits compare by their numeric value,
+/// so `file2` < `file10` and `v1.9` < `v1.10`. Numbers of any length work
+/// (no overflow). When numbers are equal but written differently, fewer
+/// leading zeros come first (`1` < `01`), decided only if nothing else
+/// differs. Everything else compares by Unicode code point.
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    // Digits are ASCII, so working on bytes keeps UTF-8 sequences intact and
+    // byte order equals code point order.
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    let mut zeros = Ordering::Equal;
+    while i < a.len() && j < b.len() {
+        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            let (si, sj) = (i, j);
+            while i < a.len() && a[i].is_ascii_digit() {
+                i += 1;
+            }
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            let (ra, rb) = (&a[si..i], &b[sj..j]);
+            let (ta, tb) = (trim_zeros(ra), trim_zeros(rb));
+            // Longer number (without leading zeros) is larger; same length:
+            // digit by digit.
+            let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            if zeros == Ordering::Equal {
+                zeros = ra.len().cmp(&rb.len());
+            }
+        } else {
+            let ord = a[i].cmp(&b[j]);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    // A prefix comes first ("file" < "file1").
+    (a.len() - i).cmp(&(b.len() - j)).then(zeros)
+}
+
+fn trim_zeros(digits: &[u8]) -> &[u8] {
+    let start = digits.iter().position(|&d| d != b'0').unwrap_or(digits.len());
+    &digits[start..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sorted(names: &[&str]) -> Vec<String> {
+        let mut v: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+        v.sort_by(|a, b| natural_cmp(a, b));
+        v
+    }
+
+    #[test]
+    fn natural_order() {
+        assert_eq!(
+            sorted(&["file10.txt", "file2.txt", "file1.txt", "file", "file02.txt", "file1a.txt"]),
+            ["file", "file1.txt", "file1a.txt", "file2.txt", "file02.txt", "file10.txt"]
+        );
+        assert_eq!(sorted(&["v1.10", "v1.9", "v1.2.3", "v10"]), ["v1.2.3", "v1.9", "v1.10", "v10"]);
+        assert_eq!(sorted(&["img 10.png", "img 9.png", "img 100.png"]), ["img 9.png", "img 10.png", "img 100.png"]);
+        // Arbitrarily long numbers, no overflow.
+        assert_eq!(
+            natural_cmp("x123456789012345678901234567890", "x99999999999999999999"),
+            Ordering::Greater
+        );
+        assert_eq!(natural_cmp("a0", "a00"), Ordering::Less);
+        assert_eq!(natural_cmp("a000", "a"), Ordering::Greater);
+        assert_eq!(natural_cmp("abc", "abc"), Ordering::Equal);
+        // Non-ASCII text is compared by code point, digits inside still natural.
+        assert_eq!(sorted(&["čaj 10", "čaj 2", "zebra"]), ["zebra", "čaj 2", "čaj 10"]);
+    }
+
+    #[test]
+    fn extension_rule() {
+        assert_eq!(split_ext("report.pdf", false), ("report", "pdf"));
+        assert_eq!(split_ext("archive.tar.gz", false), ("archive.tar", "gz"));
+        assert_eq!(split_ext(".gitignore", false), (".gitignore", ""));
+        assert_eq!(split_ext("README", false), ("README", ""));
+        assert_eq!(split_ext("odd.", false), ("odd.", ""));
+        assert_eq!(split_ext("my.project", true), ("my.project", ""), "folders are not split");
+        assert_eq!(split_ext("čaj.txt", false), ("čaj", "txt"));
+    }
+
+    #[test]
+    fn sorts_by_any_column_by_its_type() {
+        let mut l = Listing::new("/".into(), None, Sort::default(), false, cols());
+        l.apply_items(vec![
+            em("b.txt", false, 10, 300),
+            em("a.zip", false, 2000, 100),
+            em("c.dll", false, 5, 200),
+            em("d.dll", false, 7, 400),
+            em("folder", true, 0, 50),
+        ]);
+        l.apply_details(vec![
+            DetailItem { name: "c.dll".into(), values: vec![("version".into(), Value::Text("10.0.2".into()))] },
+            DetailItem { name: "d.dll".into(), values: vec![("version".into(), Value::Text("9.1".into()))] },
+        ]);
+        let order = |l: &mut Listing, s: Sort| {
+            l.set_sort(s);
+            l.refresh_view();
+            names(l)
+        };
+        assert_eq!(order(&mut l, sort("size", false)), ["folder", "c.dll", "d.dll", "b.txt", "a.zip"]);
+        assert_eq!(order(&mut l, sort("modified", true)), ["folder", "d.dll", "b.txt", "c.dll", "a.zip"]);
+        assert_eq!(order(&mut l, sort("ext", false)), ["folder", "c.dll", "d.dll", "b.txt", "a.zip"]);
+        // Versions compare naturally (9.1 < 10.0.2); items without a value first.
+        assert_eq!(order(&mut l, sort("version", false)), ["folder", "a.zip", "b.txt", "d.dll", "c.dll"]);
+        // Unknown column keys fall back to the name.
+        assert_eq!(order(&mut l, sort("nope", false)), ["folder", "a.zip", "b.txt", "c.dll", "d.dll"]);
+        assert_eq!(l.stats().bytes, 2022, "the size column is summed");
+    }
+
+    #[test]
+    fn ties_are_by_name_ascending_in_both_directions() {
+        let mut l = Listing::new("/".into(), None, Sort::default(), false, cols());
+        l.apply_items(vec![
+            e("b.txt", false, 5),
+            e("a.txt", false, 5),
+            e("a.dll", false, 5),
+            e("big.bin", false, 9),
+            e("Zeta", true, 0),
+            e("alpha", true, 0),
+        ]);
+        let order = |l: &mut Listing, s: Sort| {
+            l.set_sort(s);
+            l.refresh_view();
+            names(l)
+        };
+        assert_eq!(order(&mut l, sort("size", false)), ["alpha", "Zeta", "a.dll", "a.txt", "b.txt", "big.bin"]);
+        assert_eq!(order(&mut l, sort("size", true)), ["alpha", "Zeta", "big.bin", "a.dll", "a.txt", "b.txt"]);
+        assert_eq!(order(&mut l, sort("ext", true)), ["alpha", "Zeta", "a.txt", "b.txt", "a.dll", "big.bin"]);
+        // Sorting by name itself does reverse.
+        assert_eq!(order(&mut l, sort("name", true)), ["Zeta", "alpha", "big.bin", "b.txt", "a.txt", "a.dll"]);
+    }
+
+    #[test]
+    fn natural_cmp_is_a_total_order() {
+        let names = ["a", "a0", "a00", "a1", "a01", "a10", "a2", "b", "1", "01", "001", "10", "2", "x1y2", "x1y10", "x01y2", ""];
+        for x in names {
+            assert_eq!(natural_cmp(x, x), Ordering::Equal);
+            for y in names {
+                assert_eq!(natural_cmp(x, y), natural_cmp(y, x).reverse(), "{x} vs {y}");
+                for z in names {
+                    if natural_cmp(x, y) == Ordering::Less && natural_cmp(y, z) == Ordering::Less {
+                        assert_eq!(natural_cmp(x, z), Ordering::Less, "{x} < {y} < {z}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn details_resort_only_when_sorting_by_a_lazy_column() {
+        let mut l = Listing::new("/".into(), None, Sort::default(), false, cols());
+        l.apply_items(vec![e("a.dll", false, 1), e("b.dll", false, 1)]);
+        l.refresh_view();
+        let detail = |n: &str, v: &str| DetailItem { name: n.into(), values: vec![("version".into(), Value::Text(v.into()))] };
+        l.apply_details(vec![detail("a.dll", "2.0")]);
+        assert!(!l.is_dirty(), "sorted by name: lazy values don't change the order");
+        assert_eq!(l.lazy_sort_column(), None);
+
+        l.set_sort(sort("version", false));
+        assert!(l.lazy_sort_column().is_some());
+        l.refresh_view();
+        l.apply_details(vec![detail("b.dll", "1.0")]);
+        assert!(l.is_dirty(), "sorted by version: the view needs re-sorting");
+        l.refresh_view();
+        assert_eq!(names(&l), ["b.dll", "a.dll"]);
+    }
+
+    #[test]
+    fn listing_uses_natural_order() {
+        let mut l = Listing::new("/".into(), None, Sort::default(), false, cols());
+        l.apply_items(vec![e("Track 10.mp3", false, 1), e("track 9.mp3", false, 1), e("Disc 2", true, 0), e("disc 10", true, 0)]);
+        l.refresh_view();
+        assert_eq!(names(&l), ["Disc 2", "disc 10", "track 9.mp3", "Track 10.mp3"]);
+    }
+
+    use xcmd_protocol::Kind;
+
+    /// Like the local plugin: name, ext, version (lazy), size, modified.
+    fn cols() -> Arc<Columns> {
+        Arc::new(Columns::new(vec![
+            ColumnDef::new("name", "Name", ColumnType::Name),
+            ColumnDef::new("ext", "Ext", ColumnType::Ext),
+            ColumnDef { lazy: true, ..ColumnDef::new("version", "Version", ColumnType::Version) },
+            ColumnDef::new("size", "Size", ColumnType::Size),
+            ColumnDef::new("modified", "Modified", ColumnType::DateTime),
+        ]))
+    }
+
+    fn em(name: &str, dir: bool, size: u64, mtime: i64) -> Entry {
+        Entry {
+            name: name.into(),
+            kind: if dir { Kind::Dir } else { Kind::File },
+            hidden: name.starts_with('.'),
+            link: false,
+            values: vec![if dir { Value::Null } else { Value::Int(size as i64) }, Value::Int(mtime)],
+        }
+    }
+
+    fn e(name: &str, dir: bool, size: u64) -> Entry {
+        em(name, dir, size, 1)
+    }
+
+    fn sort(column: &str, descending: bool) -> Sort {
+        Sort { column: column.into(), descending }
+    }
+
+    fn names(l: &Listing) -> Vec<String> {
+        (0..l.len()).map(|i| l.get(i).unwrap().entry.name.clone()).collect()
+    }
+
+    #[test]
+    fn merges_cache_with_fresh_items() {
+        let mut first = Listing::new("/x".into(), None, Sort::default(), false, cols());
+        first.apply_items(vec![e("b.txt", false, 1), e("A", true, 0), e("gone.txt", false, 1)]);
+        first.finish(Some("/".into()));
+        first.refresh_view();
+        assert_eq!(names(&first), ["A", "b.txt", "gone.txt"]);
+
+        let mut second = Listing::new("/x".into(), Some(first.into_cached()), Sort::default(), false, cols());
+        assert_eq!(second.cached, Some(true));
+        // Cached rows are visible immediately, but stale.
+        assert_eq!(names(&second), ["A", "b.txt", "gone.txt"]);
+        assert!(!second.get(0).unwrap().fresh);
+        assert_eq!(second.parent.as_deref(), Some("/"));
+
+        second.apply_items(vec![e("new.txt", false, 5), e("b.txt", false, 2)]);
+        second.refresh_view();
+        assert_eq!(names(&second), ["A", "b.txt", "gone.txt", "new.txt"]);
+        assert!(second.get(1).unwrap().fresh);
+        assert_eq!(second.get(1).unwrap().entry.value(0), &Value::Int(2));
+
+        second.apply_items(vec![e("A", true, 0)]);
+        second.finish(Some("/".into()));
+        second.refresh_view();
+        assert_eq!(names(&second), ["A", "b.txt", "new.txt"]);
+        assert_eq!(second.state, LoadState::Complete);
+    }
+
+    #[test]
+    fn sorting_and_hidden() {
+        let mut l = Listing::new("/".into(), None, Sort::default(), false, cols());
+        l.apply_items(vec![e("z", false, 1), e(".h", false, 100), e("a", false, 3), e("dir", true, 0)]);
+        l.refresh_view();
+        assert_eq!(names(&l), ["dir", "a", "z"]);
+        assert_eq!(l.stats(), Stats { dirs: 1, files: 2, bytes: 4, hidden: 1 });
+
+        l.set_show_hidden(true);
+        l.set_sort(sort("size", true));
+        assert!(l.is_dirty());
+        l.refresh_view();
+        assert_eq!(names(&l), ["dir", ".h", "a", "z"]);
+        assert_eq!(l.position_of("a"), Some(2));
+    }
+
+    #[test]
+    fn details_are_dropped_when_file_changes() {
+        let mut l = Listing::new("/".into(), None, Sort::default(), false, cols());
+        l.apply_items(vec![e("a.dll", false, 1)]);
+        let v10 = Value::Text("1.0".into());
+        l.apply_details(vec![DetailItem { name: "a.dll".into(), values: vec![("version".into(), v10.clone())] }]);
+        assert_eq!(l.row_by_name("a.dll").unwrap().detail("version"), Some(&v10));
+        l.apply_items(vec![e("a.dll", false, 1)]);
+        assert_eq!(l.row_by_name("a.dll").unwrap().detail("version"), Some(&v10));
+        l.apply_items(vec![e("a.dll", false, 2)]);
+        assert_eq!(l.row_by_name("a.dll").unwrap().detail("version"), None);
+    }
+}

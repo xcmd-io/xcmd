@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Cross Commander</title>
+  <!-- diskette body, with the classic cut corner -->
+  <path d="M 46 18 H 196 L 238 60 V 210 A 28 28 0 0 1 210 238 H 46 A 28 28 0 0 1 18 210 V 46 A 28 28 0 0 1 46 18 Z" fill="#1d5fe6"/>
+  <!-- metal shutter with the read window -->
+  <path d="M 62 18 H 182 V 84 A 8 8 0 0 1 174 92 H 70 A 8 8 0 0 1 62 84 Z" fill="#dfe5ee"/>
+  <rect x="140" y="32" width="24" height="46" rx="5" fill="#1d5fe6"/>
+  <!-- label: amber band, two columns of entries (the two panes) -->
+  <rect x="44" y="118" width="168" height="98" rx="12" fill="#ffffff"/>
+  <path d="M 56 118 H 200 A 12 12 0 0 1 212 130 V 136 H 44 V 130 A 12 12 0 0 1 56 118 Z" fill="#f2b33d"/>
+  <g fill="#c7d5f7">
+    <rect x="58" y="150" width="58" height="10" rx="5"/>
+    <rect x="58" y="170" width="44" height="10" rx="5"/>
+    <rect x="58" y="190" width="52" height="10" rx="5"/>
+    <rect x="140" y="150" width="50" height="10" rx="5"/>
+    <rect x="140" y="170" width="58" height="10" rx="5"/>
+    <rect x="140" y="190" width="40" height="10" rx="5"/>
+  </g>
+  <rect x="126.5" y="146" width="3" height="58" rx="1.5" fill="#dfe5ee"/>
+</svg>

@@ -1,0 +1,216 @@
+# Cross Commander (xcmd)
+
+A modern, cross-platform, open-source dual-pane file manager written in Rust.
+
+* **Plugins are external processes.** Their content comes from plugins: the
+  local file system now, FTP, archives, cloud storage later. A plugin is
+  any executable speaking a small JSON-lines protocol over stdin/stdout, so
+  you can write one in any language ([protocol](docs/PROTOCOL.md),
+  [Python example](examples/plugins/listdir.py)).
+* **Fast by design.** Listings stream in batches. Revisited folders show
+  their cached contents at once while they are re-read, and the fresh items
+  merge in as they arrive. Only the rows on screen are laid out.
+  Expensive per-file information, such as the version of a DLL or EXE, is
+  fetched only for the rows you can see.
+* **Simple UI with a command palette.** Press `Ctrl+Shift+P` (or `F1`) to find
+  any command by typing part of its name. You don't need to learn shortcuts.
+
+## Status
+
+First milestone: browse folders in two panels, open folders, go up, sort,
+show or hide hidden files, light and dark themes.
+
+## Columns
+
+Plugins decide which columns a panel has. They declare them, with a key,
+label and type, in their `hello` reply, and send raw values that xcmd
+formats by type: sizes as "1.2 MB", dates in local time, versions sorted
+part by part. The local plugin's columns are Name, Ext, Version (for
+executables, read only for rows on screen), Size and Modified. Names are
+shown without their extension while the Ext column is visible; folders and
+dot-files are never split. Click a column header to sort by it, or use the
+palette's "Sort by …" commands. When a panel is too narrow, columns are
+dropped from the end and the Name column keeps at least 160 px, showing full
+names again if Ext was dropped. Choosing, reordering and resizing columns
+will come later. See [the protocol](docs/PROTOCOL.md#columns).
+
+## Panel width
+
+Drag the gap between the two panels to make one wider than the other;
+double-click the gap to make them equal again. The width is remembered.
+
+## Tabs
+
+Each panel can have several tabs. Each tab keeps its own folder, cursor,
+sort order and scroll position. The tab strip above each panel is always
+shown. Tabs keep their natural width; when they don't fit, scroll arrows
+appear at both ends of the strip, as in Firefox. Click an arrow to scroll by
+about one tab, or hold it to keep scrolling. The mouse wheel also scrolls
+the strip, and the current tab is kept in view. Click a tab to switch to it, click × or middle-click it to
+close it, and click + (or press `Ctrl+T`) for a new tab. `Ctrl+↑` opens the folder under the cursor in
+a new tab and switches to it. Middle-clicking a folder opens it in a
+background tab, as in a browser. Closing a tab you just opened, before switching to another one,
+takes you back to the tab you opened it from (so `Ctrl+T`, `Ctrl+W` changes nothing). Open tabs are saved and restored on the
+next start; background tabs read their folder only when you first switch
+to them.
+
+## Themes and settings
+
+xcmd has a light and a dark theme. By default it **follows the system**
+setting, including when you switch the OS theme while xcmd is running. Use
+the palette (`Theme: follow system / light / dark` or `Toggle light / dark
+theme`) to pick one.
+The choice, whether hidden files are shown, the zoom level, the panel width, the open tabs and
+the window's size, position and maximized state are saved in `settings.ini`:
+
+* Windows: `%APPDATA%\xcmd\settings.ini`
+* macOS: `~/Library/Application Support/xcmd/settings.ini`
+* Linux: `$XDG_CONFIG_HOME/xcmd/settings.ini` (default `~/.config/xcmd/`)
+
+If the saved window position can't be used, because its monitor was
+unplugged or the resolution dropped, Windows centres the window on the
+primary monitor and shrinks it to fit. On other systems the window manager
+keeps the window on screen. Everywhere, the window is never opened larger
+than the monitor.
+
+## Accessibility
+
+* **Keyboard:** everything works from the keyboard. The command palette
+  lists every command with its shortcut.
+* **Screen readers** (via AccessKit: Narrator/NVDA/JAWS on Windows, VoiceOver
+  on macOS, Orca on Linux):
+  * Each panel is a list box named after its path.
+  * Keyboard focus follows the cursor row, so the reader announces the
+    item: name, type or size, hidden, modified date, version, and
+    "n of m". Column headers say how the list is sorted.
+  * Status changes you can't see (folder loaded, errors, toggles, zoom)
+    are read out through a polite live region. In the palette, the
+    highlighted command is read as you move through the list.
+  * Tab strips are tab lists ("tab n of m", selected state). Tabs, close
+    buttons, + and the scroll arrows can be activated from the screen
+    reader, and switching tabs, however it happens, is announced.
+* **Contrast:** both themes meet WCAG 2.2 AA. Text is at least 4.5:1,
+  including on the selected row and in the tab strip. The focus outline,
+  the active-panel border, the current-tab outline (in both panels) and
+  icons are at least 3:1. The light-theme folder gets a thin darker edge
+  for this.
+* **Not by colour alone:** the cursor row has an outline as well as a fill,
+  hidden files are italic as well as dimmed, and errors start with "Error:".
+* **Text size:** `Ctrl++`, `Ctrl+-`, `Ctrl+0` and `Ctrl`+mouse wheel zoom the whole UI (also in
+  the palette). The zoom level is saved in `settings.ini`.
+
+Known gaps: Windows High Contrast colours aren't picked up yet, and
+animations (loading spinner, tab-strip scrolling) ignore the OS "reduce
+motion" setting.
+
+## Build and run
+
+Requires a recent stable Rust toolchain (1.80+).
+
+```sh
+cargo run --release
+```
+
+`cargo run` builds the app only. The app embeds the local plugin and launches
+it as `xcmd --plugin local` in a separate process. If you build everything
+(`cargo build --workspace`), the standalone `xcmd-plugin-local` executable is
+next to `xcmd`, and xcmd uses that instead.
+
+On Linux, eframe needs the usual X11/Wayland development packages. See
+[eframe](https://github.com/emilk/egui/tree/master/crates/eframe).
+
+Tests (protocol, listing/cache model, end-to-end plugin test):
+
+```sh
+cargo test --workspace
+```
+
+To try a different plugin for local files:
+
+```sh
+XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
+```
+
+## Keys
+
+| Key                         | Action                         |
+|-----------------------------|--------------------------------|
+| `Ctrl+Shift+P`, `Ctrl+P`, `F1` | Command palette             |
+| `↑ ↓ PgUp PgDn Home End`    | Move                           |
+| `Ctrl+Home`, `Ctrl+End`     | First / last item              |
+| `Enter`, `Ctrl+PgDn`, double-click | Open selected folder    |
+| `Backspace`, `Ctrl+PgUp`, `Alt+↑`  | Parent folder           |
+| `Tab`                       | Switch panel                   |
+| `Ctrl+L`                    | Go to path (also `~/…` and paths relative to the current folder) |
+| `F5`, `Ctrl+R`              | Refresh                        |
+| `Ctrl+H`                    | Show/hide hidden files         |
+| `Ctrl+U`                    | Swap panels                    |
+| `Ctrl+T`                    | New tab (same folder)          |
+| `Ctrl+↑`, middle-click folder | Open folder in new tab       |
+| Middle-button drag / middle-click | Autoscroll the list      |
+| Drag / double-click the gap between panels | Resize panels / make them equal |
+| `Ctrl+W`, middle-click tab  | Close tab                      |
+| `Ctrl+Shift+T`              | Reopen closed tab              |
+| `Ctrl+Tab`, `Ctrl+Shift+Tab` | Next / previous tab           |
+| `Ctrl+1` … `Ctrl+8`, `Ctrl+9` | Go to tab n / last tab       |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset      |
+| `Ctrl`+mouse wheel, pinch   | Zoom in / out (10 % per notch) |
+| `Ctrl+,`                    | Settings (also the gear in the status bar) |
+| `Ctrl+Q`                    | Quit                           |
+
+Click a column header to sort; click it again to reverse.
+
+The status bar shows the running background tasks (folder reads, Version
+lookups); click **Tasks** to see them and cancel any of them. A folder whose
+read was cancelled keeps what was read so far; `F5` reads it again.
+
+Hold the mouse wheel button over a list and move the mouse up or down to
+scroll; the further from the starting point, the faster. A middle-click that
+is not on a folder starts autoscroll that keeps going without holding the
+button; any click, key or wheel turn stops it.
+
+## Layout
+
+```
+crates/
+  xcmd-protocol      wire types + tiny dependency-free JSON (shared by host and Rust plugins)
+  xcmd-core          GUI-independent core: plugin host, listing model (merge/sort/filter), LRU dir cache
+  xcmd-plugin-local  local file system plugin (lib + standalone binary); PE version reader
+  xcmd               the egui/eframe application
+docs/PROTOCOL.md     plugin protocol
+assets/              application icon: icon.svg (source), icon-small.svg (16–32 px),
+                     png/ (16–1024 px), icon.ico (Windows), icon.icns (macOS)
+examples/plugins/    plugins in other languages
+```
+
+### Architecture in brief
+
+* `PluginHost` spawns the plugin, writes requests to its stdin, and reads
+  responses on a background thread into a channel. It wakes the UI only
+  when new data arrives after the UI last drained the channel, so the
+  window sleeps while idle.
+* Each panel owns a `Listing`: rows plus a sorted and filtered view. Cached
+  rows start out *stale* and are drawn dimmed. Fresh items replace or extend
+  them. On `done`, stale rows that weren't seen again are dropped. The view
+  is re-sorted at most every 100 ms while loading. The cursor stays on the
+  same item by name, and going up selects the folder you came from.
+* `DirCache` is an in-memory LRU of listings keyed by (plugin, path) and
+  capped at 400 folders and about 128 MB of rows (estimated). Listings move
+  between panel and cache instead of being copied: opening a folder takes its
+  entry, leaving puts the panel's rows back, so a cache hit is free even for
+  huge folders. Leaving a folder that is still loading cancels the request
+  and caches the partial result. A `not_found` error drops the folder and
+  everything cached below it.
+
+## Icon
+
+The icon is a diskette, drawn in `assets/icon.svg`, with a simplified
+`icon-small.svg` for 16–32 px. The window and taskbar icon is set at run
+time on every platform. On Windows, `crates/xcmd/build.rs` also embeds
+`icon.ico` into `xcmd.exe` (via the `winresource` crate) so Explorer and
+shortcuts show it. If the Windows SDK resource compiler is missing, the
+build still succeeds with a warning.
+
+## License
+
+MIT OR Apache-2.0

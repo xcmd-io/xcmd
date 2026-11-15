@@ -1,0 +1,20 @@
+[package]
+name = "xcmd-plugin-local"
+description = "Cross Commander plugin for the local file system"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "xcmd-plugin-local"
+path = "src/main.rs"
+
+[dependencies]
+xcmd-protocol = { path = "../xcmd-protocol" }
+
+[dev-dependencies]
+xcmd-core = { path = "../xcmd-core" }

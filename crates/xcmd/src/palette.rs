@@ -1,0 +1,411 @@
+//! Command palette (Ctrl+Shift+P / F1): fuzzy-searchable list of every
+//! command, plus a "go to path" mode (Ctrl+L).
+
+use eframe::egui::{
+    self, text::LayoutJob, Align2, Color32, FontId, Id, Key, LayerId, Margin, Modifiers, Order, Sense, TextFormat,
+};
+
+use crate::theme::{Theme, ThemeMode};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CommandId {
+    ShowPalette,
+    Open,
+    GoUp,
+    GoHome,
+    GoTo,
+    Refresh,
+    SwitchPanel,
+    SwapPanels,
+    MirrorPanel,
+    NewTab,
+    OpenInNewTab,
+    CloseTab,
+    ReopenTab,
+    NextTab,
+    PrevTab,
+    /// 1–8: that tab; 9: the last tab.
+    GoToTab(u8),
+    ToggleHidden,
+    /// Sort by the active panel's column number n (commands generated from
+    /// the plugin's columns).
+    SortBy(usize),
+    ToggleTheme,
+    SetTheme(ThemeMode),
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    /// Opens the settings popup in the status bar.
+    OpenSettings,
+    /// Opens the background tasks popup in the status bar.
+    ShowTasks,
+    CancelAllTasks,
+    Quit,
+}
+
+pub struct Command {
+    pub id: CommandId,
+    pub title: &'static str,
+    pub keys: &'static str,
+}
+
+/// A command made at run time (e.g. "Sort by version" from a plugin column).
+pub struct DynCommand {
+    pub id: CommandId,
+    pub title: String,
+}
+
+/// A command as listed in the palette: static or generated.
+#[derive(Clone, Copy)]
+struct Entry<'a> {
+    id: CommandId,
+    title: &'a str,
+    keys: &'a str,
+}
+
+pub const COMMANDS: &[Command] = &[
+    Command { id: CommandId::Open, title: "Open selected item", keys: "Enter, Ctrl+PgDn" },
+    Command { id: CommandId::GoUp, title: "Go to parent folder", keys: "Backspace, Ctrl+PgUp" },
+    Command { id: CommandId::GoTo, title: "Go to path…", keys: "Ctrl+L" },
+    Command { id: CommandId::GoHome, title: "Go to home folder", keys: "" },
+    Command { id: CommandId::Refresh, title: "Refresh", keys: "F5" },
+    Command { id: CommandId::SwitchPanel, title: "Switch to other panel", keys: "Tab" },
+    Command { id: CommandId::MirrorPanel, title: "Show this folder in other panel", keys: "" },
+    Command { id: CommandId::SwapPanels, title: "Swap panels", keys: "Ctrl+U" },
+    Command { id: CommandId::NewTab, title: "New tab", keys: "Ctrl+T" },
+    Command { id: CommandId::OpenInNewTab, title: "Open folder in new tab", keys: "Ctrl+↑" },
+    Command { id: CommandId::CloseTab, title: "Close tab", keys: "Ctrl+W" },
+    Command { id: CommandId::ReopenTab, title: "Reopen closed tab", keys: "Ctrl+Shift+T" },
+    Command { id: CommandId::NextTab, title: "Next tab", keys: "Ctrl+Tab" },
+    Command { id: CommandId::PrevTab, title: "Previous tab", keys: "Ctrl+Shift+Tab" },
+    Command { id: CommandId::ToggleHidden, title: "Toggle hidden files", keys: "Ctrl+H" },
+    Command { id: CommandId::ToggleTheme, title: "Toggle light / dark theme", keys: "" },
+    Command { id: CommandId::SetTheme(ThemeMode::System), title: "Theme: follow system", keys: "" },
+    Command { id: CommandId::SetTheme(ThemeMode::Light), title: "Theme: light", keys: "" },
+    Command { id: CommandId::SetTheme(ThemeMode::Dark), title: "Theme: dark", keys: "" },
+    Command { id: CommandId::ZoomIn, title: "Zoom in (larger text)", keys: "Ctrl++, Ctrl+wheel" },
+    Command { id: CommandId::ZoomOut, title: "Zoom out (smaller text)", keys: "Ctrl+-, Ctrl+wheel" },
+    Command { id: CommandId::ZoomReset, title: "Reset zoom", keys: "Ctrl+0" },
+    Command { id: CommandId::OpenSettings, title: "Settings…", keys: "Ctrl+," },
+    Command { id: CommandId::ShowTasks, title: "Show background tasks", keys: "" },
+    Command { id: CommandId::CancelAllTasks, title: "Cancel all background tasks", keys: "" },
+    Command { id: CommandId::Quit, title: "Quit", keys: "Ctrl+Q" },
+];
+
+pub enum Outcome {
+    Run(CommandId),
+    GoTo(String),
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Mode {
+    Commands,
+    GoTo,
+}
+
+pub struct Palette {
+    open: bool,
+    mode: Mode,
+    query: String,
+    selected: usize,
+}
+
+const MAX_SHOWN: usize = 12;
+const ITEM_H: f32 = 32.0;
+
+impl Palette {
+    pub fn new() -> Self {
+        Palette { open: false, mode: Mode::Commands, query: String::new(), selected: 0 }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn open_commands(&mut self) {
+        self.open = true;
+        self.mode = Mode::Commands;
+        self.query.clear();
+        self.selected = 0;
+    }
+
+    pub fn open_goto(&mut self, current: &str) {
+        self.open = true;
+        self.mode = Mode::GoTo;
+        self.query = current.to_owned();
+        self.selected = 0;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, theme: &Theme, extra: &[DynCommand]) -> Option<Outcome> {
+        if !self.open {
+            return None;
+        }
+
+        // Navigation keys are taken before the text field sees them.
+        let (up, down, page_up, page_down, enter, esc) = ctx.input_mut(|i| {
+            (
+                i.count_and_consume_key(Modifiers::NONE, Key::ArrowUp),
+                i.count_and_consume_key(Modifiers::NONE, Key::ArrowDown),
+                i.count_and_consume_key(Modifiers::NONE, Key::PageUp),
+                i.count_and_consume_key(Modifiers::NONE, Key::PageDown),
+                i.consume_key(Modifiers::NONE, Key::Enter),
+                i.consume_key(Modifiers::NONE, Key::Escape),
+            )
+        });
+        if esc {
+            self.close();
+            return None;
+        }
+
+        let all: Vec<Entry<'_>> = COMMANDS
+            .iter()
+            .map(|c| Entry { id: c.id, title: c.title, keys: c.keys })
+            .chain(extra.iter().map(|d| Entry { id: d.id, title: &d.title, keys: "" }))
+            .collect();
+        let matches: Vec<(usize, Vec<usize>)> = match self.mode {
+            Mode::Commands => {
+                let mut m: Vec<(usize, i32, Vec<usize>)> = all
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| fuzzy(&self.query, c.title).map(|(score, pos)| (i, score, pos)))
+                    .collect();
+                m.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                m.into_iter().map(|(i, _, p)| (i, p)).collect()
+            }
+            Mode::GoTo => Vec::new(),
+        };
+        let count = if self.mode == Mode::GoTo { 1 } else { matches.len() };
+        let page = MAX_SHOWN - 1;
+        let before = self.selected;
+        self.selected = (self.selected + down + page_down * page).saturating_sub(up + page_up * page);
+        self.selected = self.selected.min(count.saturating_sub(1));
+        // Keep the highlighted command in view when it moves by keyboard
+        // (mouse-wheel scrolling is left alone otherwise).
+        let follow = self.selected != before || up + down + page_up + page_down > 0;
+
+        if enter {
+            let outcome = match self.mode {
+                Mode::Commands => matches.get(self.selected).map(|(i, _)| Outcome::Run(all[*i].id)),
+                Mode::GoTo => {
+                    let p = self.query.trim();
+                    (!p.is_empty()).then(|| Outcome::GoTo(p.to_owned()))
+                }
+            };
+            self.close();
+            return outcome;
+        }
+
+        // Dim everything behind the palette.
+        let screen = ctx.screen_rect();
+        ctx.layer_painter(LayerId::new(Order::Middle, Id::new("xcmd-palette-backdrop"))).rect_filled(
+            screen,
+            0.0,
+            Color32::from_black_alpha(if theme.dark { 110 } else { 60 }),
+        );
+
+        let width = (screen.width() * 0.55).clamp(360.0, 640.0);
+        let mut outcome = None;
+        let area = egui::Area::new(Id::new("xcmd-palette"))
+            .order(Order::Foreground)
+            .fixed_pos(egui::pos2(screen.center().x - width / 2.0, screen.top() + screen.height().min(900.0) * 0.12))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(theme.raised)
+                    .rounding(10.0)
+                    .inner_margin(Margin::same(8.0))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 16.0);
+                        let hint = match self.mode {
+                            Mode::Commands => "Type a command…",
+                            Mode::GoTo => "Type a path and press Enter",
+                        };
+                        let edit = egui::TextEdit::singleline(&mut self.query)
+                            .hint_text(hint)
+                            .font(FontId::proportional(17.0))
+                            .desired_width(f32::INFINITY)
+                            .frame(false);
+                        let resp = ui.add(edit);
+                        resp.request_focus();
+                        let mut follow = follow;
+                        if resp.changed() {
+                            self.selected = 0;
+                            follow = true;
+                        }
+                        let field_name = match self.mode {
+                            Mode::Commands => "Command palette",
+                            Mode::GoTo => "Go to path",
+                        };
+                        ctx.accesskit_node_builder(resp.id, |b| b.set_name(field_name));
+                        ui.add_space(6.0);
+                        let sep_y = ui.cursor().top();
+                        ui.painter().hline(ui.max_rect().x_range(), sep_y, egui::Stroke::new(1.0_f32, theme.border));
+                        ui.add_space(6.0);
+
+                        // Focus stays in the text field, so the highlighted command
+                        // is announced through a polite live region.
+                        let status = match self.mode {
+                            Mode::Commands => match matches.get(self.selected) {
+                                Some((ci, _)) => {
+                                    let c = all[*ci];
+                                    let keys = if c.keys.is_empty() { String::new() } else { format!(", {}", c.keys) };
+                                    format!("{}{keys}, {} of {}", c.title, self.selected + 1, matches.len())
+                                }
+                                None => "No matching commands".to_owned(),
+                            },
+                            Mode::GoTo => "Press Enter to open the path".to_owned(),
+                        };
+                        ctx.accesskit_node_builder(Id::new("xcmd-palette-status"), |b| {
+                            b.set_role(egui::accesskit::Role::Status);
+                            b.set_live(egui::accesskit::Live::Polite);
+                            b.set_name(status);
+                        });
+
+                        match self.mode {
+                            Mode::Commands => {
+                                if matches.is_empty() {
+                                    ui.label(egui::RichText::new("No matching commands").color(theme.muted));
+                                }
+                                // Shows up to MAX_SHOWN rows (fewer if the window is short);
+                                // the rest scroll (wheel or keys). The height is set
+                                // explicitly: the surrounding Area remembers its size from
+                                // the previous frame, so leaving it to the available space
+                                // would keep the list as small as it once was.
+                                let item_gap = ui.spacing().item_spacing.y;
+                                let room = ((screen.bottom() - ui.cursor().top() - 48.0) / (ITEM_H + item_gap)).floor();
+                                let rows = matches.len().min(MAX_SHOWN).min(room.max(3.0) as usize);
+                                let height = rows as f32 * (ITEM_H + item_gap) - item_gap;
+                                egui::ScrollArea::vertical()
+                                    .id_salt("xcmd-palette-list")
+                                    .min_scrolled_height(height)
+                                    .max_height(height)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        for (row, (ci, positions)) in matches.iter().enumerate() {
+                                            let cmd = all[*ci];
+                                            let selected = row == self.selected;
+                                            let resp = item(ui, theme, selected, cmd.title, positions, cmd.keys);
+                                            if selected && follow {
+                                                resp.scroll_to_me(None);
+                                            }
+                                            if resp.clicked() {
+                                                outcome = Some(Outcome::Run(cmd.id));
+                                            }
+                                        }
+                                    });
+                            }
+                            Mode::GoTo => {
+                                let label = format!("Open  {}", self.query.trim());
+                                if item(ui, theme, true, &label, &[], "Enter").clicked() {
+                                    let p = self.query.trim();
+                                    if !p.is_empty() {
+                                        outcome = Some(Outcome::GoTo(p.to_owned()));
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+
+        // Clicking outside closes the palette.
+        let clicked_outside = ctx.input(|i| {
+            i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p))
+        });
+        if clicked_outside || outcome.is_some() {
+            self.close();
+        }
+        outcome
+    }
+}
+
+/// One palette row.
+fn item(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    selected: bool,
+    title: &str,
+    matched: &[usize],
+    keys: &str,
+) -> egui::Response {
+    let sense = Sense { click: true, drag: false, focusable: false };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), sense);
+    let painter = ui.painter_at(rect);
+    if selected {
+        painter.rect_filled(rect, 6.0, theme.selection);
+    } else if resp.hovered() {
+        painter.rect_filled(rect, 6.0, theme.hover);
+    }
+
+    let font = FontId::proportional(14.0);
+    let mut job = LayoutJob::default();
+    let mut buf = [0u8; 4];
+    for (i, ch) in title.chars().enumerate() {
+        let color = if matched.contains(&i) { theme.accent } else { theme.text };
+        job.append(ch.encode_utf8(&mut buf), 0.0, TextFormat { font_id: font.clone(), color, ..Default::default() });
+    }
+    let galley = ui.fonts(|f| f.layout_job(job));
+    painter.galley(egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley, theme.text);
+
+    if !keys.is_empty() {
+        painter.text(
+            egui::pos2(rect.right() - 10.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            keys,
+            FontId::proportional(12.0),
+            theme.muted,
+        );
+    }
+    resp
+}
+
+/// Subsequence fuzzy match. Returns a score (higher is better) and the
+/// matched character positions, or `None` if `query` does not match.
+pub fn fuzzy(query: &str, text: &str) -> Option<(i32, Vec<usize>)> {
+    let q: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
+    if q.is_empty() {
+        return Some((0, Vec::new()));
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut positions = Vec::with_capacity(q.len());
+    let mut score = 0;
+    let mut qi = 0;
+    let mut prev: Option<usize> = None;
+    for (i, ch) in chars.iter().enumerate() {
+        if qi == q.len() {
+            break;
+        }
+        if ch.to_lowercase().eq(std::iter::once(q[qi])) {
+            score += 10;
+            if i == 0 || !chars[i - 1].is_alphanumeric() {
+                score += 15; // start of a word
+            }
+            if prev == Some(i.wrapping_sub(1)) {
+                score += 8; // consecutive
+            }
+            if let Some(p) = prev {
+                score -= (i - p - 1).min(5) as i32;
+            }
+            positions.push(i);
+            prev = Some(i);
+            qi += 1;
+        }
+    }
+    (qi == q.len()).then_some((score, positions))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fuzzy;
+
+    #[test]
+    fn fuzzy_matching() {
+        assert!(fuzzy("xyz", "Refresh").is_none());
+        let (word_start, _) = fuzzy("th", "Toggle hidden files").unwrap();
+        let (inner, _) = fuzzy("th", "Switch to other panel").unwrap();
+        assert!(word_start > inner);
+        assert_eq!(fuzzy("ref", "Refresh").unwrap().1, vec![0, 1, 2]);
+    }
+}

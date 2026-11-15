@@ -1,0 +1,224 @@
+# Cross Commander plugin protocol (v1)
+
+A plugin is any executable. Cross Commander (xcmd) starts it as a child
+process and talks to it over **stdin/stdout, one JSON object per line**
+(UTF-8, terminated by `\n`, no newlines inside a message). stderr is not
+read by xcmd and can be used for logging.
+
+The design goals are *simple* (any language with a JSON library can implement
+a plugin in ~50 lines, see `examples/plugins/listdir.py`) and *fast* (results
+stream in batches, so the UI can show the first items after a few
+milliseconds while a slow source is still being read).
+
+## Message flow
+
+```
+xcmd  ──request──▶  plugin            every request has a client-chosen "id"
+xcmd  ◀─response──  plugin            0..n partial responses with the same "id",
+xcmd  ◀─response──  plugin            then exactly one final "done" or "error"
+```
+
+* Requests may be sent before earlier ones finish. A plugin may process them
+  concurrently and interleave their responses; xcmd routes them by `id`.
+* Unknown members must be ignored by both sides (forward compatibility).
+* Unknown `op`s must be answered with an `error` (when they carry an `id`).
+* When stdin is closed the plugin should finish (or drop) outstanding work and
+  exit.
+
+### Paths
+
+Paths are opaque strings owned by the plugin, and **the plugin normalizes
+them**. A `list` request may carry a path in any form the user typed:
+relative to an optional `base`, with `.` and `..`, `~`, doubled or trailing
+separators, and on Windows `/` for `\` or the wrong letter case. Before
+anything else, the plugin answers with a `location` response holding the
+normalized path and its parent. xcmd then uses that path everywhere: in the
+path bar, the tab name, the cache key and the saved tabs. Normalizing an
+already normalized path must return it unchanged.
+
+xcmd builds child paths itself, using the separator announced in `hello`:
+
+* the child of `P` named `N` is `P + N` if `P` ends with the separator,
+  otherwise `P + sep + N`; the child of `""` named `N` is `N`;
+* the parent comes from the plugin, in `location` (and `done`).
+
+The local plugin's rules: `.` and `..` are resolved textually, so symbolic
+links and junctions stay as entered, as with a shell's `cd`. `~` expands to
+the home folder, and duplicate and trailing separators are removed. On
+Windows, the drive letter is upper-case, `C:` means `C:\`, `\\?\`
+prefixes are dropped, UNC paths are kept, and every folder name gets its
+real letter case from the disk.
+
+`""` is a virtual top level. The local plugin uses it on Windows for the list
+of drives (`C:\`, `D:\` …), whose parent is `""`.
+
+## Requests
+
+### `hello` — handshake (always first, `id` 0)
+
+```json
+{"id":0,"op":"hello","protocol":1}
+```
+
+Response:
+
+```json
+{"id":0,"type":"hello","name":"Local files","protocol":1,"sep":"\\",
+ "home":"C:\\Users\\me",
+ "columns":[
+   {"key":"name","label":"Name","type":"name"},
+   {"key":"ext","label":"Ext","type":"ext","width":56},
+   {"key":"version","label":"Version","type":"version","width":96,"lazy":true,"exts":["dll","exe","sys"]},
+   {"key":"size","label":"Size","type":"size","width":72},
+   {"key":"modified","label":"Modified","type":"datetime","width":118}]}
+```
+
+| member   | meaning                                                         |
+|----------|-----------------------------------------------------------------|
+| name     | Display name                                                    |
+| protocol | Protocol version the plugin speaks                              |
+| sep      | Path separator                                                  |
+| home     | Path to open first                                              |
+| columns  | The columns, in display order (see below)                      |
+
+#### Columns
+
+**The plugin decides which columns exist.** xcmd knows a column only by its
+`key` (used for sorting and, later, for saved column settings) and its
+`type`, which decides how values are formatted, aligned, sorted and totalled.
+Plugins send **raw values** and xcmd formats them, so every plugin looks the
+same: sizes as "1.2 MB", dates in local time.
+
+| member   | meaning                                                         | default |
+|----------|-----------------------------------------------------------------|---------|
+| key      | Identifier (required)                                           |         |
+| label    | Header text                                                     | key     |
+| type     | see below                                                       | `text`  |
+| width    | Preferred width in points; the name column takes the rest       | by type |
+| visible  | Shown by default                                                | true    |
+| sortable | Can be sorted by                                                | true    |
+| lazy     | Expensive: not sent with items, fetched with `details` for rows on screen | false |
+| exts     | For lazy columns: only files with these (lower-case) extensions | all     |
+
+| type       | value sent                       | shown as / behaviour                          |
+|------------|----------------------------------|-----------------------------------------------|
+| `name`     | none (from the item's `n`)       | icon + name; without the extension while an `ext` column is shown |
+| `ext`      | none (derived from `n`)          | the part after the last dot; not for folders, dot-files (`.gitignore`) or a trailing dot |
+| `text`     | string                           | as is; sorted naturally, ignoring case        |
+| `number`   | number                           | right-aligned, sorted by value                |
+| `size`     | bytes                            | "1.2 MB", right-aligned; summed in the panel footer |
+| `datetime` | seconds since the Unix epoch     | local date and time                           |
+| `version`  | string                           | sorted part by part (`9.1` < `10.0.2`)        |
+
+Unknown types are shown as text. When a panel is too narrow, columns are
+dropped from the end of the list; the name column always stays at least 160
+points wide. If the `ext` column is dropped, names are shown in full again.
+Folders always sort before files.
+
+### `list` — read a directory
+
+```json
+{"id":7,"op":"list","path":"c:/windows/system32/.."}
+{"id":8,"op":"list","path":"..\\Fonts","base":"C:\\Windows\\System32"}
+```
+
+`base` (optional) is the folder a relative `path` is resolved against.
+
+Responses: one `location`, then any number of `items`, then `done`:
+
+```json
+{"id":7,"type":"location","path":"C:\\Windows","parent":"C:\\"}
+{"id":7,"type":"items","items":[{"n":"System32","k":"d","v":[null,1715600000]},
+                                {"n":"notepad.exe","k":"f","v":[201216,1715600000]}]}
+{"id":7,"type":"done","path":"C:\\Windows","parent":"C:\\"}
+```
+
+Item members (short names keep large listings small):
+
+| key | type   | meaning                                         | default |
+|-----|--------|-------------------------------------------------|---------|
+| n   | string | name (required)                                 |         |
+| k   | string | `"d"` directory, `"f"` file                     | `"f"`   |
+| v   | array  | values of the *inline* columns, by position     | all null |
+| h   | bool   | hidden                                          | false   |
+| l   | bool   | symbolic link / junction (`k` describes target) | false   |
+
+The inline columns are those that are neither derived (`name`, `ext`) nor
+`lazy`, in their declared order. For the local plugin that's `[size,
+modified]`. Missing or trailing values may be omitted and are read as
+`null`; a `null` cell is shown empty.
+
+`parent` is `null` when `path` is the top. If the path can't be normalized
+at all (for example a relative path with no `base`), the plugin sends only an
+`error` with code `invalid_path`. If it can be normalized but not read, the
+plugin sends `location` and then `error`. Plugins should send the first batch
+early (the local plugin sends 64 items, then up to 2048 items or every 40 ms).
+
+### `details` — values of lazy columns
+
+```json
+{"id":9,"op":"details","path":"C:\\Windows\\System32","names":["kernel32.dll","user32.dll"],"columns":["version"]}
+```
+
+Responses — any number of `details`, then `done`:
+
+```json
+{"id":9,"type":"details","items":[{"n":"kernel32.dll","v":{"version":"10.0.22621.3958"}},
+                                  {"n":"user32.dll","v":{"version":null}}]}
+{"id":9,"type":"done","parent":null}
+```
+
+Answer every requested name, using `null` for values that don't exist, so
+that xcmd knows not to ask again. xcmd only asks for items that are visible on
+screen, so this can be arbitrarily expensive per item.
+
+### `cancel` — stop a running request
+
+```json
+{"id":10,"op":"cancel","target":7}
+```
+
+Has no response of its own. The cancelled request should end soon with
+`{"id":7,"type":"error","code":"cancelled","message":"Cancelled"}` (or `done`
+if it had already finished). xcmd sends this when the user leaves a folder that is still loading.
+
+## Errors
+
+```json
+{"id":7,"type":"error","code":"access_denied","message":"Access denied"}
+```
+
+`message` is shown to the user as is. An error ends the request. `code` is
+optional and lets xcmd react to the kind of failure:
+
+| code            | meaning                     | what xcmd does                                   |
+|-----------------|-----------------------------|--------------------------------------------------|
+| `cancelled`     | the client cancelled it     | nothing (shown nowhere)                          |
+| `not_found`     | the path does not exist     | clears the list and drops the folder and its subfolders from the cache |
+| `access_denied` | not allowed to read it      | shows the error, keeps cached rows visible       |
+| `invalid_path`  | not a usable path           | clears the list, shows the error                 |
+| `unsupported`   | unknown operation           | shows the error                                  |
+| *(none/other)*  | anything else               | shows the error, keeps cached rows visible       |
+
+## How xcmd uses the protocol
+
+* Navigating shows the **cached** listing of the target folder immediately
+  (dimmed), sends `list`, and merges incoming items into the visible list:
+  known names are updated and confirmed, new names appear. On `done`, names
+  not seen again are removed. The UI re-sorts at most ten times a second while
+  loading.
+* Leaving a folder that is still loading sends `cancel`; the partial result
+  is kept in the cache (and labelled as partial when shown again).
+* The user can also cancel any running `list` or `details` request from the
+  background tasks popup in the status bar. xcmd stops routing its responses
+  at once, so a plugin that finishes the request anyway does no harm.
+* The cache is in memory only, keyed by (plugin, path), limited to 400
+  folders and ~128 MB of rows, least recently used first out.
+* After rows are drawn, xcmd sends `details` for visible files that match a
+  lazy column's `exts` and have no value yet. Values stay cached with the row
+  until its inline values change.
+* When a panel is sorted by a lazy column, xcmd requests that column for every
+  matching file, not just visible ones: on-screen rows first, then the rest in
+  batches of 64 with at most two requests in flight. The view re-sorts as
+  values arrive (at most ten times a second); rows without a value yet sort
+  as missing (first when ascending).

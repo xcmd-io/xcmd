@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <title>Cross Commander</title>
+  <path d="M 5 1 H 25 L 31 7 V 27 A 4 4 0 0 1 27 31 H 5 A 4 4 0 0 1 1 27 V 5 A 4 4 0 0 1 5 1 Z" fill="#1d5fe6"/>
+  <path d="M 8 1 H 23 V 10 A 1 1 0 0 1 22 11 H 9 A 1 1 0 0 1 8 10 Z" fill="#dfe5ee"/>
+  <rect x="17.5" y="3" width="3.5" height="6" rx="0.8" fill="#1d5fe6"/>
+  <rect x="5" y="15" width="22" height="13" rx="2" fill="#ffffff"/>
+  <path d="M 7 15 H 25 A 2 2 0 0 1 27 17 V 18 H 5 V 17 A 2 2 0 0 1 7 15 Z" fill="#f2b33d"/>
+  <rect x="15.5" y="20" width="1" height="6" fill="#c7d5f7"/>
+</svg>

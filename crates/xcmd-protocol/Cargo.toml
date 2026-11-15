@@ -1,0 +1,9 @@
+[package]
+name = "xcmd-protocol"
+description = "Wire protocol between Cross Commander and its plugins (JSON lines over stdio)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

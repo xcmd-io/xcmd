@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xcmd",
+    "crates/xcmd-core",
+    "crates/xcmd-protocol",
+    "crates/xcmd-plugin-local",
+]
+# `cargo run` / `cargo build` at the root build the app (which embeds the
+# local plugin). Use `cargo build --workspace` to also get the standalone
+# plugin executable, and `cargo test --workspace` to run every test.
+default-members = ["crates/xcmd"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.80"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+# Keep debug builds of the GUI snappy: optimise dependencies even in dev.
+[profile.dev.package."*"]
+opt-level = 2

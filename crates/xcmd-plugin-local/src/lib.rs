@@ -1,0 +1,343 @@
+//! Local file system plugin for Cross Commander.
+//!
+//! Runs as a separate process speaking the JSON-lines protocol on
+//! stdin/stdout. It is a library too, so the `xcmd` binary can embed it and
+//! launch *itself* as the plugin process (`xcmd --plugin local`) when the
+//! standalone `xcmd-plugin-local` executable is not around.
+
+mod paths;
+mod pe;
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use xcmd_protocol::{
+    code, ColumnDef, ColumnType, DetailItem, Entry, Kind, PluginInfo, Request, Response, Value, PROTOCOL_VERSION,
+};
+
+pub use paths::{normalize, Style};
+pub use pe::file_version;
+
+/// The first batch is sent early so the UI can paint something immediately.
+const FIRST_BATCH: usize = 64;
+const MAX_BATCH: usize = 2048;
+const BATCH_INTERVAL: Duration = Duration::from_millis(40);
+
+const VERSION_EXTS: &[&str] = &["dll", "exe", "sys", "ocx", "drv", "cpl", "scr", "efi", "mui", "ax", "node"];
+
+type Jobs = Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>;
+
+/// Writes one response line. If the host has gone away there is nobody left
+/// to talk to, so the process exits.
+fn send(resp: &Response) {
+    let mut line = resp.to_line();
+    line.push('\n');
+    let mut out = io::stdout().lock();
+    if out.write_all(line.as_bytes()).and_then(|_| out.flush()).is_err() {
+        std::process::exit(0);
+    }
+}
+
+/// Runs the plugin main loop until stdin is closed.
+pub fn run() {
+    let jobs: Jobs = Arc::default();
+    let stdin = io::stdin();
+    let mut line = String::new();
+    let mut input = stdin.lock();
+    loop {
+        line.clear();
+        match input.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let text = line.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let req = match Request::from_line(text) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("xcmd-plugin-local: bad request ({e}): {text}");
+                continue;
+            }
+        };
+        match req {
+            Request::Hello { id, .. } => send(&Response::Hello { id, info: info() }),
+            Request::List { id, path, base } => {
+                spawn_job(&jobs, id, move |cancel| list(id, &path, base.as_deref(), cancel))
+            }
+            Request::Details { id, path, names, columns } => {
+                spawn_job(&jobs, id, move |cancel| details(id, &path, &names, &columns, cancel))
+            }
+            Request::Cancel { target, .. } => {
+                if let Some(flag) = jobs.lock().unwrap().get(&target) {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }
+            Request::Unknown { id, op } => {
+                send(&Response::error(id, code::UNSUPPORTED, format!("unsupported operation {op:?}")))
+            }
+        }
+    }
+    // stdin closed: let running jobs finish writing their answers.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !jobs.lock().unwrap().is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn spawn_job(jobs: &Jobs, id: u64, f: impl FnOnce(&AtomicBool) + Send + 'static) {
+    let flag = Arc::new(AtomicBool::new(false));
+    jobs.lock().unwrap().insert(id, flag.clone());
+    let jobs = jobs.clone();
+    let spawned = thread::Builder::new().name(format!("job-{id}")).spawn(move || {
+        f(&flag);
+        jobs.lock().unwrap().remove(&id);
+    });
+    if let Err(e) = spawned {
+        send(&Response::Error { id, message: format!("cannot start worker: {e}"), code: None });
+    }
+}
+
+pub fn info() -> PluginInfo {
+    PluginInfo {
+        name: "Local files".into(),
+        protocol: PROTOCOL_VERSION,
+        sep: std::path::MAIN_SEPARATOR.to_string(),
+        home: home_dir(),
+        columns: columns(),
+    }
+}
+
+/// Name, Ext, Version (only for executables, read on demand), Size, Modified.
+/// Items carry the inline ones positionally: `[size, modified]`.
+pub fn columns() -> Vec<ColumnDef> {
+    vec![
+        ColumnDef::new("name", "Name", ColumnType::Name),
+        ColumnDef { width: Some(56.0), ..ColumnDef::new("ext", "Ext", ColumnType::Ext) },
+        ColumnDef {
+            width: Some(96.0),
+            lazy: true,
+            exts: VERSION_EXTS.iter().map(|s| s.to_string()).collect(),
+            ..ColumnDef::new("version", "Version", ColumnType::Version)
+        },
+        ColumnDef { width: Some(72.0), ..ColumnDef::new("size", "Size", ColumnType::Size) },
+        ColumnDef { width: Some(118.0), ..ColumnDef::new("modified", "Modified", ColumnType::DateTime) },
+    ]
+}
+
+fn home_dir() -> String {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    match std::env::var(var) {
+        Ok(h) if !h.is_empty() => h,
+        _ => {
+            if cfg!(windows) {
+                "C:\\".into()
+            } else {
+                "/".into()
+            }
+        }
+    }
+}
+
+/// Parent of `path` in this plugin's path space. On Windows the parent of a
+/// drive root (`C:\`) is `""`, the virtual list of drives.
+pub fn parent_of(path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    match Path::new(path).parent() {
+        Some(p) => Some(p.to_string_lossy().into_owned()),
+        None if cfg!(windows) => Some(String::new()),
+        None => None,
+    }
+}
+
+struct Batcher {
+    id: u64,
+    items: Vec<Entry>,
+    last: Instant,
+    sent_any: bool,
+}
+
+impl Batcher {
+    fn new(id: u64) -> Self {
+        Batcher { id, items: Vec::with_capacity(FIRST_BATCH), last: Instant::now(), sent_any: false }
+    }
+
+    fn push(&mut self, e: Entry) {
+        self.items.push(e);
+        let limit = if self.sent_any { MAX_BATCH } else { FIRST_BATCH };
+        if self.items.len() >= limit || self.last.elapsed() >= BATCH_INTERVAL {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
+        let items = std::mem::replace(&mut self.items, Vec::with_capacity(MAX_BATCH));
+        send(&Response::Items { id: self.id, items });
+        self.sent_any = true;
+        self.last = Instant::now();
+    }
+}
+
+/// The normalized form of a requested path (see [`paths::normalize`]), with
+/// on-disk letter case on Windows.
+pub fn resolve(path: &str, base: Option<&str>) -> Result<String, String> {
+    let style = Style::native();
+    let p = paths::normalize(path, base, &home_dir(), style)?;
+    Ok(paths::fix_case(&p))
+}
+
+fn list(id: u64, path: &str, base: Option<&str>, cancel: &AtomicBool) {
+    let dir = match resolve(path, base) {
+        Ok(d) => d,
+        Err(e) => {
+            send(&Response::error(id, code::INVALID_PATH, e));
+            return;
+        }
+    };
+    // The parent of a normalized path only needs re-normalizing (its letter
+    // case is already right), e.g. `\\server\share\` becomes `\\server\share`.
+    let parent = parent_of(&dir).map(|p| paths::normalize(&p, None, &home_dir(), Style::native()).unwrap_or(p));
+    // Tell the client where it really is before anything else.
+    send(&Response::Location { id, path: dir.clone(), parent: parent.clone() });
+
+    #[cfg(windows)]
+    {
+        if dir.is_empty() {
+            let mut b = Batcher::new(id);
+            for d in windows::drives() {
+                b.push(Entry { name: d, kind: Kind::Dir, hidden: false, link: false, values: Vec::new() });
+            }
+            b.flush();
+            send(&Response::Done { id, path: Some(String::new()), parent: None });
+            return;
+        }
+    }
+
+    let rd = match fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            send(&error_response(id, &e));
+            return;
+        }
+    };
+    let mut b = Batcher::new(id);
+    for de in rd {
+        if cancel.load(Ordering::Relaxed) {
+            send(&Response::error(id, code::CANCELLED, "Cancelled"));
+            return;
+        }
+        if let Ok(de) = de {
+            b.push(entry_from(&de));
+        }
+    }
+    b.flush();
+    send(&Response::Done { id, path: Some(dir), parent });
+}
+
+fn entry_from(de: &fs::DirEntry) -> Entry {
+    let name = de.file_name().to_string_lossy().into_owned();
+    let ft = de.file_type().ok();
+    let link = ft.is_some_and(|t| t.is_symlink());
+    // For links, describe the target; fall back to the link itself if broken.
+    let meta = if link { fs::metadata(de.path()).or_else(|_| de.metadata()) } else { de.metadata() };
+    let (kind, size, mtime, attr_hidden) = match &meta {
+        Ok(m) => (
+            if m.is_dir() { Kind::Dir } else { Kind::File },
+            if m.is_dir() { 0 } else { m.len() },
+            m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64),
+            is_hidden_attr(m),
+        ),
+        Err(_) => (if ft.is_some_and(|t| t.is_dir()) { Kind::Dir } else { Kind::File }, 0, None, false),
+    };
+    let hidden = attr_hidden || (cfg!(unix) && name.starts_with('.'));
+    let size = if kind == Kind::Dir { Value::Null } else { Value::Int(size as i64) };
+    let modified = mtime.map_or(Value::Null, Value::Int);
+    Entry { name, kind, hidden, link, values: vec![size, modified] }
+}
+
+#[cfg(windows)]
+fn is_hidden_attr(m: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    m.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+}
+
+#[cfg(not(windows))]
+fn is_hidden_attr(_: &fs::Metadata) -> bool {
+    false
+}
+
+fn error_response(id: u64, e: &io::Error) -> Response {
+    match e.kind() {
+        io::ErrorKind::NotFound => Response::error(id, code::NOT_FOUND, "Folder not found"),
+        io::ErrorKind::PermissionDenied => Response::error(id, code::ACCESS_DENIED, "Access denied"),
+        _ => Response::Error { id, message: e.to_string(), code: None },
+    }
+}
+
+fn details(id: u64, dir: &str, names: &[String], columns: &[String], cancel: &AtomicBool) {
+    let want_version = columns.iter().any(|f| f == "version");
+    let mut items = Vec::new();
+    let mut last = Instant::now();
+    for name in names {
+        if cancel.load(Ordering::Relaxed) {
+            send(&Response::error(id, code::CANCELLED, "Cancelled"));
+            return;
+        }
+        let path: PathBuf = Path::new(dir).join(name);
+        let mut values = Vec::new();
+        if want_version {
+            // Always answer (null if there is no version), so the client
+            // knows not to ask again.
+            values.push(("version".to_owned(), file_version(&path).map_or(Value::Null, Value::Text)));
+        }
+        items.push(DetailItem { name: name.clone(), values });
+        if items.len() >= 32 || last.elapsed() >= BATCH_INTERVAL {
+            send(&Response::Details { id, items: std::mem::take(&mut items) });
+            last = Instant::now();
+        }
+    }
+    if !items.is_empty() {
+        send(&Response::Details { id, items });
+    }
+    send(&Response::Done { id, path: None, parent: None });
+}
+
+#[cfg(windows)]
+mod windows {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalDrives() -> u32;
+    }
+
+    pub fn drives() -> Vec<String> {
+        // SAFETY: GetLogicalDrives has no preconditions.
+        let mask = unsafe { GetLogicalDrives() };
+        (0..26u8).filter(|i| mask & (1 << i) != 0).map(|i| format!("{}:\\", (b'A' + i) as char)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn parents() {
+        assert_eq!(parent_of("/"), None);
+        assert_eq!(parent_of("/home"), Some("/".into()));
+        assert_eq!(parent_of("/home/me/"), Some("/home".into()));
+    }
+}

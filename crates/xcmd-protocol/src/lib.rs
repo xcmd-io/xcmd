@@ -1,0 +1,831 @@
+//! Cross Commander plugin protocol.
+//!
+//! A plugin is an ordinary executable. Cross Commander starts it with piped
+//! stdin/stdout and exchanges **one JSON object per line** (UTF-8, `\n`
+//! terminated). Requests go to the plugin's stdin, responses come back on its
+//! stdout; stderr is free for logging. Long operations stream several
+//! responses for one request and finish with `done` or `error`. See
+//! `docs/PROTOCOL.md` for the full description.
+
+pub mod json;
+
+use json::{write_string, Json};
+
+/// Version of the protocol described by this crate.
+pub const PROTOCOL_VERSION: i64 = 1;
+
+/// Machine-readable `code` values of `error` responses. Plugins may send
+/// other codes; clients treat unknown codes like a missing one.
+pub mod code {
+    /// The client cancelled the request.
+    pub const CANCELLED: &str = "cancelled";
+    /// The path does not exist (any more).
+    pub const NOT_FOUND: &str = "not_found";
+    /// The plugin may not read the path.
+    pub const ACCESS_DENIED: &str = "access_denied";
+    /// The plugin does not implement the operation.
+    pub const UNSUPPORTED: &str = "unsupported";
+    /// The requested path is not a valid path (e.g. relative with no base).
+    pub const INVALID_PATH: &str = "invalid_path";
+}
+
+// ---------------------------------------------------------------------------
+// Data types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    File,
+    Dir,
+}
+
+/// A column value as sent by a plugin. Numbers carry sizes (bytes), times
+/// (seconds since the Unix epoch) and counts; the app formats them.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Value {
+    #[default]
+    Null,
+    Int(i64),
+    Float(f64),
+    Text(String),
+}
+
+impl Value {
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match *self {
+            Value::Int(i) => Some(i),
+            Value::Float(f) if f.fract() == 0.0 => Some(f as i64),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match *self {
+            Value::Int(i) => Some(i as f64),
+            Value::Float(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Text(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn from_json(v: &Json) -> Value {
+        match v {
+            Json::Int(i) => Value::Int(*i),
+            Json::Float(f) => Value::Float(*f),
+            Json::Str(s) => Value::Text(s.clone()),
+            Json::Bool(b) => Value::Int(i64::from(*b)),
+            _ => Value::Null,
+        }
+    }
+
+    pub fn write_json(&self, out: &mut String) {
+        match self {
+            Value::Null => out.push_str("null"),
+            Value::Int(i) => out.push_str(&i.to_string()),
+            Value::Float(f) => Json::Float(*f).write_to(out),
+            Value::Text(s) => write_string(out, s),
+        }
+    }
+}
+
+/// One item of a directory listing.
+///
+/// Only what the app itself needs is a fixed field (name, folder or file,
+/// hidden, link). Everything shown in columns is in `values`, one per
+/// *inline* column of [`PluginInfo::columns`], in their declared order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    /// Full name (with extension); the item's identity within its folder.
+    pub name: String,
+    pub kind: Kind,
+    pub hidden: bool,
+    /// The item is a symbolic link (or junction); `kind` describes the target.
+    pub link: bool,
+    /// Values of the inline columns, positionally (missing ones are null).
+    pub values: Vec<Value>,
+}
+
+impl Entry {
+    pub fn is_dir(&self) -> bool {
+        self.kind == Kind::Dir
+    }
+
+    /// Value of inline column number `i` (null if absent).
+    pub fn value(&self, i: usize) -> &Value {
+        static NULL: Value = Value::Null;
+        self.values.get(i).unwrap_or(&NULL)
+    }
+
+    /// Writes the compact wire form: `{"n":..,"k":"d"|"f","v":[..],"h":true,"l":true}`.
+    /// Optional members are omitted when they have their default value.
+    pub fn write_json(&self, out: &mut String) {
+        out.push_str("{\"n\":");
+        write_string(out, &self.name);
+        out.push_str(if self.is_dir() { ",\"k\":\"d\"" } else { ",\"k\":\"f\"" });
+        // Trailing nulls need not be sent.
+        let used = self.values.iter().rposition(|v| !v.is_null()).map_or(0, |i| i + 1);
+        if used > 0 {
+            out.push_str(",\"v\":[");
+            for (i, v) in self.values[..used].iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                v.write_json(out);
+            }
+            out.push(']');
+        }
+        if self.hidden {
+            out.push_str(",\"h\":true");
+        }
+        if self.link {
+            out.push_str(",\"l\":true");
+        }
+        out.push('}');
+    }
+
+    pub fn from_json(v: &Json) -> Option<Entry> {
+        Some(Entry {
+            name: v.get("n")?.as_str()?.to_owned(),
+            kind: match v.get("k").and_then(Json::as_str) {
+                Some("d") => Kind::Dir,
+                _ => Kind::File,
+            },
+            hidden: v.get("h").and_then(Json::as_bool).unwrap_or(false),
+            link: v.get("l").and_then(Json::as_bool).unwrap_or(false),
+            values: v.get("v").and_then(Json::as_array).unwrap_or_default().iter().map(Value::from_json).collect(),
+        })
+    }
+}
+
+/// What a column holds, which decides how the app formats, aligns, sorts and
+/// totals it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ColumnType {
+    /// The item's name. Derived by the app from `Entry::name` (no value sent);
+    /// shown without the extension when an `Ext` column is visible.
+    Name,
+    /// The extension, derived by the app from the name (no value sent).
+    Ext,
+    Text,
+    Number,
+    /// Bytes; shown as "1.2 MB", summed in the panel footer.
+    Size,
+    /// Seconds since the Unix epoch; shown in local time.
+    DateTime,
+    /// Text compared part by part ("1.10" > "1.9").
+    Version,
+}
+
+impl ColumnType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ColumnType::Name => "name",
+            ColumnType::Ext => "ext",
+            ColumnType::Text => "text",
+            ColumnType::Number => "number",
+            ColumnType::Size => "size",
+            ColumnType::DateTime => "datetime",
+            ColumnType::Version => "version",
+        }
+    }
+
+    /// Unknown types are shown as text.
+    pub fn parse(s: &str) -> ColumnType {
+        match s {
+            "name" => ColumnType::Name,
+            "ext" => ColumnType::Ext,
+            "number" => ColumnType::Number,
+            "size" => ColumnType::Size,
+            "datetime" => ColumnType::DateTime,
+            "version" => ColumnType::Version,
+            _ => ColumnType::Text,
+        }
+    }
+
+    /// Values computed by the app rather than sent by the plugin.
+    pub fn is_derived(self) -> bool {
+        matches!(self, ColumnType::Name | ColumnType::Ext)
+    }
+
+    pub fn right_aligned(self) -> bool {
+        matches!(self, ColumnType::Number | ColumnType::Size)
+    }
+}
+
+/// A column, declared by the plugin in `hello`. The app knows columns only
+/// by `key` and `kind`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnDef {
+    pub key: String,
+    pub label: String,
+    pub kind: ColumnType,
+    /// Preferred width in points (the name column takes the remaining space).
+    pub width: Option<f32>,
+    /// Shown unless the user hides it (column settings come later).
+    pub visible: bool,
+    pub sortable: bool,
+    /// Expensive: not in `list` items, fetched with `details` for visible rows.
+    pub lazy: bool,
+    /// For lazy columns: lower-case file extensions it applies to; empty = all files.
+    pub exts: Vec<String>,
+}
+
+impl ColumnDef {
+    pub fn new(key: &str, label: &str, kind: ColumnType) -> Self {
+        ColumnDef {
+            key: key.into(),
+            label: label.into(),
+            kind,
+            width: None,
+            visible: true,
+            sortable: true,
+            lazy: false,
+            exts: Vec::new(),
+        }
+    }
+
+    /// Sent with every item (in `Entry::values`).
+    pub fn is_inline(&self) -> bool {
+        !self.lazy && !self.kind.is_derived()
+    }
+
+    /// For lazy columns: does the column apply to this file name?
+    pub fn applies_to(&self, file_name: &str) -> bool {
+        if self.exts.is_empty() {
+            return true;
+        }
+        match file_name.rfind('.') {
+            Some(i) if i > 0 => {
+                let ext = &file_name[i + 1..];
+                self.exts.iter().any(|e| e.eq_ignore_ascii_case(ext))
+            }
+            _ => false,
+        }
+    }
+
+    fn write_json(&self, out: &mut String) {
+        let mut o = ObjWriter::new(std::mem::take(out));
+        o.str("key", &self.key);
+        o.str("label", &self.label);
+        o.str("type", self.kind.as_str());
+        if let Some(w) = self.width {
+            o.raw("width", &Json::Float(w as f64).to_string());
+        }
+        if !self.visible {
+            o.raw("visible", "false");
+        }
+        if !self.sortable {
+            o.raw("sortable", "false");
+        }
+        if self.lazy {
+            o.raw("lazy", "true");
+        }
+        if !self.exts.is_empty() {
+            o.str_array("exts", &self.exts);
+        }
+        *out = o.finish();
+    }
+
+    fn from_json(f: &Json) -> Option<ColumnDef> {
+        let key = f.get("key")?.as_str()?.to_owned();
+        let label = f.get("label").and_then(Json::as_str).unwrap_or(&key).to_owned();
+        let flag = |k: &str, default: bool| f.get(k).and_then(Json::as_bool).unwrap_or(default);
+        Some(ColumnDef {
+            kind: ColumnType::parse(f.get("type").and_then(Json::as_str).unwrap_or("text")),
+            width: f.get("width").and_then(|w| match w {
+                Json::Int(i) => Some(*i as f32),
+                Json::Float(x) => Some(*x as f32),
+                _ => None,
+            }),
+            visible: flag("visible", true),
+            sortable: flag("sortable", true),
+            lazy: flag("lazy", false),
+            exts: str_array(f.get("exts")),
+            key,
+            label,
+        })
+    }
+}
+
+/// What a plugin tells about itself in reply to `hello`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginInfo {
+    pub name: String,
+    pub protocol: i64,
+    /// Path separator used by the plugin's paths (`/` or `\`).
+    pub sep: String,
+    /// Initial path to show.
+    pub home: String,
+    /// The columns, in display order.
+    pub columns: Vec<ColumnDef>,
+}
+
+impl PluginInfo {
+    /// Index into `Entry::values` for each column (None for derived and lazy ones).
+    pub fn value_slots(&self) -> Vec<Option<usize>> {
+        let mut next = 0;
+        self.columns
+            .iter()
+            .map(|c| {
+                c.is_inline().then(|| {
+                    next += 1;
+                    next - 1
+                })
+            })
+            .collect()
+    }
+}
+
+/// Values of lazy columns for one item, answer to a `details` request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DetailItem {
+    pub name: String,
+    pub values: Vec<(String, Value)>,
+}
+
+// ---------------------------------------------------------------------------
+// Requests (xcmd -> plugin)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    /// `{"id":0,"op":"hello","protocol":1}`
+    Hello { id: u64, protocol: i64 },
+    /// `{"id":1,"op":"list","path":"../docs","base":"/home/me/src"}`
+    ///
+    /// `path` may be in any form the user typed; the plugin normalizes it
+    /// (relative to `base` if relative) and reports the result in a
+    /// `location` response before any items.
+    List { id: u64, path: String, base: Option<String> },
+    /// `{"id":2,"op":"details","path":"/x","names":["a.dll"],"columns":["version"]}`
+    /// — values of lazy columns.
+    Details { id: u64, path: String, names: Vec<String>, columns: Vec<String> },
+    /// `{"id":3,"op":"cancel","target":1}` — no response of its own.
+    Cancel { id: u64, target: u64 },
+    /// Any op this version does not know; plugins answer with an `error`.
+    Unknown { id: u64, op: String },
+}
+
+impl Request {
+    pub fn id(&self) -> u64 {
+        match *self {
+            Request::Hello { id, .. }
+            | Request::List { id, .. }
+            | Request::Details { id, .. }
+            | Request::Cancel { id, .. }
+            | Request::Unknown { id, .. } => id,
+        }
+    }
+
+    pub fn to_line(&self) -> String {
+        let mut o = ObjWriter::new(String::with_capacity(96));
+        o.int("id", self.id() as i64);
+        match self {
+            Request::Hello { protocol, .. } => {
+                o.str("op", "hello");
+                o.int("protocol", *protocol);
+            }
+            Request::List { path, base, .. } => {
+                o.str("op", "list");
+                o.str("path", path);
+                if let Some(b) = base {
+                    o.str("base", b);
+                }
+            }
+            Request::Details { path, names, columns, .. } => {
+                o.str("op", "details");
+                o.str("path", path);
+                o.str_array("names", names);
+                o.str_array("columns", columns);
+            }
+            Request::Cancel { target, .. } => {
+                o.str("op", "cancel");
+                o.int("target", *target as i64);
+            }
+            Request::Unknown { op, .. } => {
+                o.str("op", op);
+            }
+        }
+        o.finish()
+    }
+
+    pub fn from_line(line: &str) -> Result<Request, String> {
+        let v = json::parse(line)?;
+        let id = v.get("id").and_then(Json::as_u64).ok_or("missing \"id\"")?;
+        let op = v.get("op").and_then(Json::as_str).ok_or("missing \"op\"")?;
+        let s = |k: &str| v.get(k).and_then(Json::as_str).map(str::to_owned);
+        Ok(match op {
+            "hello" => Request::Hello {
+                id,
+                protocol: v.get("protocol").and_then(Json::as_i64).unwrap_or(PROTOCOL_VERSION),
+            },
+            "list" => Request::List { id, path: s("path").ok_or("missing \"path\"")?, base: s("base") },
+            "details" => Request::Details {
+                id,
+                path: s("path").ok_or("missing \"path\"")?,
+                names: str_array(v.get("names")),
+                columns: str_array(v.get("columns")),
+            },
+            "cancel" => Request::Cancel {
+                id,
+                target: v.get("target").and_then(Json::as_u64).ok_or("missing \"target\"")?,
+            },
+            other => Request::Unknown { id, op: other.to_owned() },
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Responses (plugin -> xcmd)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Response {
+    /// `{"id":0,"type":"hello","name":"Local","protocol":1,"sep":"/","home":"/home/me","columns":[...]}`
+    Hello { id: u64, info: PluginInfo },
+    /// `{"id":1,"type":"location","path":"/home/me","parent":"/home"}` — the
+    /// normalized form of a `list` request's path, sent once before any
+    /// items (and before an `error`, if the path itself could be normalized).
+    /// Clients use this path from then on. `parent` is `null` at the top.
+    Location { id: u64, path: String, parent: Option<String> },
+    /// `{"id":1,"type":"items","items":[{"n":"a.txt","k":"f","s":12,"m":1700000000}]}`
+    Items { id: u64, items: Vec<Entry> },
+    /// `{"id":2,"type":"details","items":[{"n":"a.dll","v":{"version":"1.2.3.4"}}]}`
+    Details { id: u64, items: Vec<DetailItem> },
+    /// `{"id":1,"type":"done","path":"/home","parent":"/"}` — ends a request.
+    /// For `list`, `parent` is `null` when `path` is the root.
+    Done { id: u64, path: Option<String>, parent: Option<String> },
+    /// `{"id":1,"type":"error","code":"access_denied","message":"Access denied"}`
+    /// — ends a request. `code` is optional, see [`code`].
+    Error { id: u64, message: String, code: Option<String> },
+}
+
+impl Response {
+    /// An `error` response with a code.
+    pub fn error(id: u64, code: &str, message: impl Into<String>) -> Response {
+        Response::Error { id, message: message.into(), code: Some(code.to_owned()) }
+    }
+
+    /// The `code` of an `error` response.
+    pub fn error_code(&self) -> Option<&str> {
+        match self {
+            Response::Error { code, .. } => code.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        match *self {
+            Response::Hello { id, .. }
+            | Response::Location { id, .. }
+            | Response::Items { id, .. }
+            | Response::Details { id, .. }
+            | Response::Done { id, .. }
+            | Response::Error { id, .. } => id,
+        }
+    }
+
+    pub fn to_line(&self) -> String {
+        let cap = match self {
+            Response::Items { items, .. } => 64 + items.len() * 72,
+            _ => 128,
+        };
+        let mut o = ObjWriter::new(String::with_capacity(cap));
+        o.int("id", self.id() as i64);
+        match self {
+            Response::Hello { info, .. } => {
+                o.str("type", "hello");
+                o.str("name", &info.name);
+                o.int("protocol", info.protocol);
+                o.str("sep", &info.sep);
+                o.str("home", &info.home);
+                let out = o.key("columns");
+                out.push('[');
+                for (i, c) in info.columns.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    c.write_json(out);
+                }
+                out.push(']');
+            }
+            Response::Location { path, parent, .. } => {
+                o.str("type", "location");
+                o.str("path", path);
+                match parent {
+                    Some(p) => o.str("parent", p),
+                    None => o.raw("parent", "null"),
+                }
+            }
+            Response::Items { items, .. } => {
+                o.str("type", "items");
+                let out = o.key("items");
+                out.push('[');
+                for (i, e) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    e.write_json(out);
+                }
+                out.push(']');
+            }
+            Response::Details { items, .. } => {
+                o.str("type", "details");
+                let out = o.key("items");
+                out.push('[');
+                for (i, d) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str("{\"n\":");
+                    write_string(out, &d.name);
+                    out.push_str(",\"v\":{");
+                    for (j, (k, v)) in d.values.iter().enumerate() {
+                        if j > 0 {
+                            out.push(',');
+                        }
+                        write_string(out, k);
+                        out.push(':');
+                        v.write_json(out);
+                    }
+                    out.push_str("}}");
+                }
+                out.push(']');
+            }
+            Response::Done { path, parent, .. } => {
+                o.str("type", "done");
+                if let Some(p) = path {
+                    o.str("path", p);
+                }
+                match parent {
+                    Some(p) => o.str("parent", p),
+                    None => o.raw("parent", "null"),
+                }
+            }
+            Response::Error { message, code, .. } => {
+                o.str("type", "error");
+                if let Some(c) = code {
+                    o.str("code", c);
+                }
+                o.str("message", message);
+            }
+        }
+        o.finish()
+    }
+
+    pub fn from_line(line: &str) -> Result<Response, String> {
+        let v = json::parse(line)?;
+        let id = v.get("id").and_then(Json::as_u64).ok_or("missing \"id\"")?;
+        let ty = v.get("type").and_then(Json::as_str).ok_or("missing \"type\"")?;
+        let s = |k: &str| v.get(k).and_then(Json::as_str).map(str::to_owned);
+        Ok(match ty {
+            "hello" => Response::Hello {
+                id,
+                info: PluginInfo {
+                    name: s("name").unwrap_or_else(|| "plugin".into()),
+                    protocol: v.get("protocol").and_then(Json::as_i64).unwrap_or(PROTOCOL_VERSION),
+                    sep: s("sep").unwrap_or_else(|| "/".into()),
+                    home: s("home").unwrap_or_default(),
+                    columns: v
+                        .get("columns")
+                        .and_then(Json::as_array)
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(ColumnDef::from_json)
+                        .collect(),
+                },
+            },
+            "items" => Response::Items {
+                id,
+                items: v
+                    .get("items")
+                    .and_then(Json::as_array)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(Entry::from_json)
+                    .collect(),
+            },
+            "details" => Response::Details {
+                id,
+                items: v
+                    .get("items")
+                    .and_then(Json::as_array)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|d| {
+                        let name = d.get("n")?.as_str()?.to_owned();
+                        let values = d
+                            .get("v")
+                            .and_then(Json::as_object)
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|(k, v)| (k.clone(), Value::from_json(v)))
+                            .collect();
+                        Some(DetailItem { name, values })
+                    })
+                    .collect(),
+            },
+            "location" => Response::Location { id, path: s("path").ok_or("missing \"path\"")?, parent: s("parent") },
+            "done" => Response::Done { id, path: s("path"), parent: s("parent") },
+            "error" => Response::Error {
+                id,
+                message: s("message").unwrap_or_else(|| "unknown error".into()),
+                code: s("code"),
+            },
+            other => return Err(format!("unknown response type {other:?}")),
+        })
+    }
+}
+
+fn str_array(v: Option<&Json>) -> Vec<String> {
+    v.and_then(Json::as_array)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|x| x.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Streaming writer for a flat JSON object.
+struct ObjWriter {
+    out: String,
+    first: bool,
+}
+
+impl ObjWriter {
+    fn new(mut out: String) -> Self {
+        out.push('{');
+        ObjWriter { out, first: true }
+    }
+
+    fn key(&mut self, k: &str) -> &mut String {
+        if !self.first {
+            self.out.push(',');
+        }
+        self.first = false;
+        write_string(&mut self.out, k);
+        self.out.push(':');
+        &mut self.out
+    }
+
+    fn str(&mut self, k: &str, v: &str) {
+        self.key(k);
+        write_string(&mut self.out, v);
+    }
+
+    fn int(&mut self, k: &str, v: i64) {
+        self.key(k).push_str(&v.to_string());
+    }
+
+    fn raw(&mut self, k: &str, v: &str) {
+        self.key(k).push_str(v);
+    }
+
+    fn str_array(&mut self, k: &str, items: &[String]) {
+        let out = self.key(k);
+        out.push('[');
+        for (i, s) in items.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            write_string(out, s);
+        }
+        out.push(']');
+    }
+
+    fn finish(mut self) -> String {
+        self.out.push('}');
+        self.out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, kind: Kind) -> Entry {
+        Entry {
+            name: name.into(),
+            kind,
+            hidden: true,
+            link: false,
+            values: vec![Value::Int(42), Value::Null, Value::Text("x\"y".into()), Value::Float(1.5), Value::Int(1_700_000_000)],
+        }
+    }
+
+    #[test]
+    fn request_roundtrip() {
+        let reqs = [
+            Request::Hello { id: 0, protocol: 1 },
+            Request::List { id: 1, path: "C:\\Users\\\"me\"".into(), base: None },
+            Request::List { id: 1, path: "..\\docs".into(), base: Some("C:\\src".into()) },
+            Request::Details { id: 2, path: "/x".into(), names: vec!["a.dll".into()], columns: vec!["version".into()] },
+            Request::Cancel { id: 3, target: 1 },
+        ];
+        for r in reqs {
+            let line = r.to_line();
+            assert!(!line.contains('\n'));
+            assert_eq!(Request::from_line(&line).unwrap(), r, "{line}");
+        }
+    }
+
+    #[test]
+    fn response_roundtrip() {
+        let resps = [
+            Response::Hello {
+                id: 0,
+                info: PluginInfo {
+                    name: "Local".into(),
+                    protocol: 1,
+                    sep: "\\".into(),
+                    home: "C:\\Users".into(),
+                    columns: vec![
+                        ColumnDef::new("name", "Name", ColumnType::Name),
+                        ColumnDef::new("ext", "Ext", ColumnType::Ext),
+                        ColumnDef {
+                            lazy: true,
+                            exts: vec!["dll".into()],
+                            width: Some(96.5),
+                            ..ColumnDef::new("version", "Version", ColumnType::Version)
+                        },
+                        ColumnDef { visible: false, sortable: false, ..ColumnDef::new("x", "X", ColumnType::Text) },
+                        ColumnDef::new("size", "Size", ColumnType::Size),
+                    ],
+                },
+            },
+            Response::Items { id: 1, items: vec![entry("a\nb", Kind::File), entry("dir", Kind::Dir)] },
+            Response::Details {
+                id: 2,
+                items: vec![DetailItem {
+                    name: "a.dll".into(),
+                    values: vec![("version".into(), Value::Text("1.2.3.4".into())), ("n".into(), Value::Int(7))],
+                }],
+            },
+            Response::Location { id: 1, path: "C:\\Users".into(), parent: Some("C:\\".into()) },
+            Response::Location { id: 1, path: "/".into(), parent: None },
+            Response::Done { id: 1, path: Some("/".into()), parent: None },
+            Response::Done { id: 1, path: Some("/a".into()), parent: Some("/".into()) },
+            Response::Error { id: 1, message: "nope".into(), code: None },
+            Response::Error { id: 1, message: "Folder not found".into(), code: Some(code::NOT_FOUND.into()) },
+        ];
+        for r in resps {
+            let line = r.to_line();
+            assert!(!line.contains('\n'));
+            assert_eq!(Response::from_line(&line).unwrap(), r, "{line}");
+        }
+    }
+
+    #[test]
+    fn trailing_nulls_are_not_sent() {
+        let e = Entry {
+            name: "d".into(),
+            kind: Kind::Dir,
+            hidden: false,
+            link: false,
+            values: vec![Value::Null, Value::Int(5), Value::Null],
+        };
+        let mut s = String::new();
+        e.write_json(&mut s);
+        assert_eq!(s, r#"{"n":"d","k":"d","v":[null,5]}"#);
+        let back = Entry::from_json(&json::parse(&s).unwrap()).unwrap();
+        assert_eq!(back.value(1), &Value::Int(5));
+        assert_eq!(back.value(2), &Value::Null, "missing values read as null");
+    }
+
+    #[test]
+    fn value_slots_skip_derived_and_lazy_columns() {
+        let info = PluginInfo {
+            name: "p".into(),
+            protocol: 1,
+            sep: "/".into(),
+            home: "/".into(),
+            columns: vec![
+                ColumnDef::new("name", "Name", ColumnType::Name),
+                ColumnDef::new("ext", "Ext", ColumnType::Ext),
+                ColumnDef { lazy: true, ..ColumnDef::new("version", "Version", ColumnType::Version) },
+                ColumnDef::new("size", "Size", ColumnType::Size),
+                ColumnDef::new("modified", "Modified", ColumnType::DateTime),
+            ],
+        };
+        assert_eq!(info.value_slots(), vec![None, None, None, Some(0), Some(1)]);
+    }
+
+    #[test]
+    fn column_applies() {
+        let f = ColumnDef { lazy: true, exts: vec!["dll".into(), "exe".into()], ..ColumnDef::new("v", "V", ColumnType::Version) };
+        assert!(f.applies_to("KERNEL32.DLL"));
+        assert!(f.applies_to("a.b.exe"));
+        assert!(!f.applies_to("dll"));
+        assert!(!f.applies_to(".dll"));
+        assert!(!f.applies_to("a.txt"));
+    }
+}

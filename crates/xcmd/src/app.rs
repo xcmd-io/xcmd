@@ -1,0 +1,1305 @@
+//! Application state: two sides (left/right), each with one or more tabs;
+//! one plugin, a shared directory cache and the command palette.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, pos2, vec2, CursorIcon, Key, Margin, Modifiers, Rect, Sense, Stroke, UiBuilder};
+use xcmd_core::cache::DirCache;
+use xcmd_core::host::{HostEvent, PluginHost, Waker};
+use xcmd_core::listing::{Columns, Listing, LoadState, Row};
+use xcmd_core::path;
+use xcmd_protocol::{code, Request, Response};
+
+use crate::fmt;
+use crate::palette::{CommandId, DynCommand, Outcome, Palette};
+use crate::tabs::{tab_bar, TabAction, TabInfo};
+use crate::panel::{Item, Move, Panel, PanelAction};
+use crate::placement::{Restorer, WindowGeometry};
+use crate::settings::{Settings, DEFAULT_SPLIT, MAX_SPLIT, MAX_ZOOM, MIN_SPLIT, MIN_ZOOM};
+use crate::status::{Popup, StatusAction, StatusBar, StatusView, TaskId, TaskInfo};
+use crate::theme::{Theme, ThemeMode};
+
+/// Listing cache limits: number of folders and estimated memory of their
+/// rows (roughly 150–250 bytes per item, so ~600k items).
+const CACHE_DIRS: usize = 400;
+const CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Cache key: (plugin index, path in that plugin's path space).
+type CacheKey = (usize, String);
+/// Max names per `details` request.
+const DETAILS_BATCH: usize = 64;
+/// Max `details` requests in flight per panel while fetching a lazy sort
+/// column for rows off screen (keeps the plugin free for other requests).
+const SORT_DETAILS_IN_FLIGHT: usize = 2;
+
+/// How many closed tabs "Reopen closed tab" remembers.
+const CLOSED_TABS: usize = 20;
+/// Panels never get narrower than this by dragging the splitter (unless the
+/// window itself is too narrow).
+const MIN_PANEL_W: f32 = 160.0;
+
+/// Requests in flight, routed back to the tab (by its uid) that made them.
+enum Pending {
+    List(u64),
+    /// Details for (tab, directory path, names asked for).
+    Details(u64, String, Vec<String>),
+}
+
+/// One side of the window: its tabs and which one is shown.
+struct Side {
+    tabs: Vec<Panel>,
+    current: usize,
+    /// (new tab, tab it was opened from), by uid: set when a new tab is
+    /// opened and switched to, cleared when another tab is chosen. Closing
+    /// that new tab then goes back to where you were, as in browsers.
+    opener: Option<(u64, u64)>,
+}
+
+impl Side {
+    fn cur(&self) -> &Panel {
+        &self.tabs[self.current]
+    }
+    fn cur_mut(&mut self) -> &mut Panel {
+        &mut self.tabs[self.current]
+    }
+}
+
+pub struct XcmdApp {
+    host: Option<PluginHost>,
+    plugin_error: Option<String>,
+    /// The plugin's columns (from `hello`).
+    columns: Arc<Columns>,
+    home: String,
+    cache: DirCache<CacheKey>,
+    sides: [Side; 2],
+    /// Side with the keyboard focus (0 = left).
+    active: usize,
+    next_uid: u64,
+    /// Recently closed tabs: (side, path), newest last.
+    closed_tabs: Vec<(usize, String)>,
+    pending: HashMap<u64, Pending>,
+    /// When each request in `pending` was sent (for the tasks list).
+    started: HashMap<u64, Instant>,
+    palette: Palette,
+    status: StatusBar,
+    show_hidden: bool,
+    /// Palette for the theme in effect (follows the OS in System mode).
+    theme: Theme,
+    settings: Settings,
+    toast: Option<(String, Instant)>,
+    /// Latest message for screen readers (exposed as a polite live region).
+    announcement: String,
+    restorer: Restorer,
+    /// Hover highlights are shown only while the mouse is in use: keyboard
+    /// navigation hides them, moving or clicking the mouse brings them back.
+    mouse_mode: bool,
+    /// Ctrl+wheel movement not yet turned into a zoom step (smooth wheels
+    /// and touchpads send many small deltas).
+    zoom_wheel: f32,
+    /// Settings changed at this time and are not saved yet (debounced).
+    settings_dirty: Option<Instant>,
+}
+
+/// Finds the local plugin: the standalone executable next to xcmd if
+/// present, otherwise xcmd itself in plugin mode.
+fn local_plugin_command() -> Option<Command> {
+    // Override for plugin development, e.g. XCMD_LOCAL_PLUGIN="python3 plugin.py"
+    // (split on whitespace, so paths with spaces are not supported here).
+    if let Ok(spec) = std::env::var("XCMD_LOCAL_PLUGIN") {
+        let mut parts = spec.split_whitespace();
+        if let Some(program) = parts.next() {
+            let mut cmd = Command::new(program);
+            cmd.args(parts);
+            return Some(cmd);
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent().map(PathBuf::from).unwrap_or_default();
+    let standalone = dir.join(format!("xcmd-plugin-local{}", std::env::consts::EXE_SUFFIX));
+    if standalone.is_file() {
+        return Some(Command::new(standalone));
+    }
+    let mut cmd = Command::new(exe);
+    cmd.args(["--plugin", "local"]);
+    Some(cmd)
+}
+
+impl XcmdApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings, restorer: Restorer) -> Self {
+        Theme::install(&cc.egui_ctx, settings.theme);
+        cc.egui_ctx.set_zoom_factor(settings.zoom);
+        let theme = Theme::current(&cc.egui_ctx);
+
+        let ctx = cc.egui_ctx.clone();
+        let waker: Waker = Arc::new(move || ctx.request_repaint());
+        let (host, plugin_error) = match local_plugin_command() {
+            Some(cmd) => match PluginHost::spawn(cmd, waker) {
+                Ok(h) => (Some(h), None),
+                Err(e) => (None, Some(format!("Could not start the local file system plugin: {e}"))),
+            },
+            None => (None, Some("Local file system plugin not found".to_owned())),
+        };
+        let sep = host.as_ref().map(|h| h.info.sep.clone()).unwrap_or_else(|| std::path::MAIN_SEPARATOR.to_string());
+        let home = host.as_ref().map(|h| h.info.home.clone()).unwrap_or_default();
+        let columns = Arc::new(Columns::new(host.as_ref().map(|h| h.info.columns.clone()).unwrap_or_default()));
+
+        // Restore the saved tabs (or one tab at home per side).
+        let mut next_uid = 1;
+        let mut sides = [0, 1].map(|side| {
+            let mut paths = settings.tabs[side].clone();
+            if paths.is_empty() {
+                paths.push(home.clone());
+            }
+            let tabs = paths
+                .into_iter()
+                .map(|path| {
+                    let listing = match &plugin_error {
+                        Some(m) => Listing::failed(path, m.clone()),
+                        None => Listing::new(path, None, Default::default(), settings.show_hidden, columns.clone()),
+                    };
+                    next_uid += 1;
+                    let mut p = Panel::new(next_uid, listing, sep.clone());
+                    p.needs_load = plugin_error.is_none();
+                    p
+                })
+                .collect::<Vec<_>>();
+            let current = settings.current_tab[side].min(tabs.len() - 1);
+            Side { tabs, current, opener: None }
+        });
+        let active = settings.active_panel.min(1);
+        // Only the tabs on screen are read now; the rest when first shown.
+        let start: Vec<(usize, String)> = sides
+            .iter_mut()
+            .enumerate()
+            .map(|(i, s)| {
+                s.cur_mut().needs_load = false;
+                (i, s.cur().listing.path.clone())
+            })
+            .collect();
+
+        let mut app = XcmdApp {
+            host,
+            plugin_error,
+            columns,
+            home: home.clone(),
+            cache: DirCache::new(CACHE_DIRS, CACHE_BYTES),
+            sides,
+            active,
+            next_uid: next_uid + 1,
+            closed_tabs: Vec::new(),
+            pending: HashMap::new(),
+            started: HashMap::new(),
+            palette: Palette::new(),
+            status: StatusBar::new(),
+            show_hidden: settings.show_hidden,
+            theme,
+            settings,
+            toast: None,
+            announcement: String::new(),
+            restorer,
+            mouse_mode: true,
+            zoom_wheel: 0.0,
+            settings_dirty: None,
+        };
+        for (side, path) in start {
+            app.navigate(side, path, None);
+        }
+        app
+    }
+
+    fn panel(&self, side: usize) -> &Panel {
+        self.sides[side].cur()
+    }
+
+    fn panel_mut(&mut self, side: usize) -> &mut Panel {
+        self.sides[side].cur_mut()
+    }
+
+    /// The tab with this uid, wherever it is.
+    fn tab_by_uid(&mut self, uid: u64) -> Option<&mut Panel> {
+        self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()).find(|p| p.uid == uid)
+    }
+
+    /// True if the tab is the one shown on the active side.
+    fn is_focused_tab(&self, uid: u64) -> bool {
+        self.panel(self.active).uid == uid
+    }
+
+    fn mark_settings_dirty(&mut self) {
+        self.settings_dirty.get_or_insert_with(Instant::now);
+    }
+
+    fn toast(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.announce(msg.clone());
+        self.toast = Some((msg, Instant::now()));
+    }
+
+    /// Tells screen-reader users about something they cannot see change.
+    fn announce(&mut self, msg: impl Into<String>) {
+        self.announcement = msg.into();
+    }
+
+    // ------------------------------------------------------- navigation --
+
+    /// Shows `path` in the current tab of side `idx`.
+    fn navigate(&mut self, idx: usize, path: String, select: Option<String>) {
+        let tab = self.sides[idx].current;
+        self.navigate_tab(idx, tab, path, select);
+    }
+
+    /// Shows `path` in tab `tab` of side `idx`: cached contents immediately,
+    /// then a fresh read merged in as it streams.
+    fn navigate_tab(&mut self, idx: usize, tab: usize, path: String, select: Option<String>) {
+        self.navigate_full(idx, tab, path, None, select);
+    }
+
+    /// What the user typed in "Go to path": the plugin normalizes it, and
+    /// resolves it against the current folder if it is relative.
+    fn navigate_input(&mut self, idx: usize, input: String) {
+        let tab = self.sides[idx].current;
+        let base = self.panel(idx).listing.path.clone();
+        let base = (!base.is_empty()).then_some(base);
+        self.navigate_full(idx, tab, input, base, None);
+    }
+
+    /// The plugin answers a `list` with a `location` first: the normalized
+    /// path, which replaces `path` everywhere (see `handle_response`).
+    fn navigate_full(&mut self, idx: usize, tab: usize, path: String, base: Option<String>, select: Option<String>) {
+        let Some(host) = &self.host else { return };
+        let [s0, s1] = &mut self.sides;
+        let (side, other_side) = if idx == 0 { (s0, s1) } else { (s1, s0) };
+        let other = other_side.cur();
+        let panel = &mut side.tabs[tab];
+        panel.needs_load = false;
+
+        if let Some(old) = panel.list_req.take() {
+            self.pending.remove(&old);
+            host.cancel(old);
+        }
+
+        // Rows move between panel and cache instead of being copied.
+        let placeholder = Listing::new(path.clone(), None, panel.sort.clone(), self.show_hidden, self.columns.clone());
+        let old = std::mem::replace(&mut panel.listing, placeholder);
+        let worth_keeping = old.row_count() > 0 || old.state == LoadState::Complete;
+        let cached = if old.path == path {
+            // Refresh: start from our own rows.
+            worth_keeping.then(|| old.into_cached())
+        } else {
+            let target = (panel.plugin, path.clone());
+            let cached = if other.plugin == panel.plugin && other.listing.path == path {
+                Some(other.listing.to_cached()) // only copy: the other panel shows it
+            } else {
+                self.cache.take(&target)
+            };
+            // Remember what we had (complete or partial) for next time.
+            if worth_keeping {
+                self.cache.put((panel.plugin, old.path.clone()), old.into_cached());
+            }
+            cached
+        };
+        let listing = Listing::new(path.clone(), cached, panel.sort.clone(), self.show_hidden, self.columns.clone());
+        panel.reset(listing, select);
+
+        let id = host.next_id();
+        match host.send(&Request::List { id, path, base }) {
+            Ok(()) => {
+                panel.list_req = Some(id);
+                self.pending.insert(id, Pending::List(panel.uid));
+                self.started.insert(id, Instant::now());
+            }
+            Err(e) => panel.listing.fail(format!("Plugin is not responding: {e}")),
+        }
+        self.mark_settings_dirty();
+    }
+
+    // ------------------------------------------------------------- tabs --
+
+    /// Opens a new tab on `side` right after the current one.
+    fn new_tab(&mut self, side: usize, path: String, switch_to: bool) {
+        let s = &mut self.sides[side];
+        let (sort, sep) = (s.cur().sort.clone(), s.cur().sep.clone());
+        self.next_uid += 1;
+        let listing = Listing::new(path.clone(), None, sort.clone(), self.show_hidden, self.columns.clone());
+        let mut tab = Panel::new(self.next_uid, listing, sep);
+        tab.sort = sort;
+        let at = s.current + 1;
+        let (new_uid, from_uid) = (tab.uid, s.cur().uid);
+        s.tabs.insert(at, tab);
+        if switch_to {
+            s.current = at;
+            s.opener = Some((new_uid, from_uid));
+        }
+        self.navigate_tab(side, at, path, None);
+        self.announce(format!("New tab, {} of {}", at + 1, self.sides[side].tabs.len()));
+    }
+
+    fn close_tab(&mut self, side: usize, tab: usize) {
+        if self.sides[side].tabs.len() == 1 {
+            self.toast("The last tab can't be closed");
+            return;
+        }
+        let closed = self.sides[side].tabs.remove(tab);
+        if let Some(id) = closed.list_req {
+            if let Some(host) = &self.host {
+                host.cancel(id);
+            }
+        }
+        self.pending.retain(|_, p| match p {
+            Pending::List(u) | Pending::Details(u, ..) => *u != closed.uid,
+        });
+        let path = closed.listing.path.clone();
+        if closed.listing.row_count() > 0 || closed.listing.state == LoadState::Complete {
+            self.cache.put((closed.plugin, path.clone()), closed.listing.into_cached());
+        }
+        self.closed_tabs.push((side, path));
+        if self.closed_tabs.len() > CLOSED_TABS {
+            self.closed_tabs.remove(0);
+        }
+        let s = &mut self.sides[side];
+        let was_current = tab == s.current;
+        let back_to = match s.opener.take() {
+            Some((new, from)) if was_current && new == closed.uid => s.tabs.iter().position(|t| t.uid == from),
+            // Closing some other tab keeps the link.
+            o if !was_current => {
+                s.opener = o;
+                None
+            }
+            _ => None,
+        };
+        if let Some(i) = back_to {
+            // Closed a tab just opened (Ctrl+T, Ctrl+W): back to the one it came from.
+            s.current = i;
+        } else if tab < s.current || s.current >= s.tabs.len() {
+            // Like browsers: closing the current tab shows the one to its right.
+            s.current = s.current.saturating_sub(1);
+        }
+        let label = s.cur().tab_label();
+        self.activate_tab(side, self.sides[side].current);
+        self.announce(format!("Tab closed, now {label}"));
+        self.mark_settings_dirty();
+    }
+
+    fn reopen_tab(&mut self) {
+        match self.closed_tabs.pop() {
+            Some((side, path)) => {
+                self.active = side;
+                self.new_tab(side, path, true);
+            }
+            None => self.toast("No closed tabs to reopen"),
+        }
+    }
+
+    fn activate_tab(&mut self, side: usize, tab: usize) {
+        let s = &mut self.sides[side];
+        if tab >= s.tabs.len() {
+            return;
+        }
+        let changed = s.current != tab;
+        s.current = tab;
+        if changed {
+            s.opener = None;
+            // However the tab was chosen (click, Ctrl+Tab, Ctrl+1…9, screen reader).
+            let n = s.tabs.len();
+            let label = s.cur().tab_label();
+            self.announce(format!("Tab {} of {n}, {label}", tab + 1));
+        }
+        let s = &mut self.sides[side];
+        if s.cur().needs_load {
+            let path = s.cur().listing.path.clone();
+            self.navigate_tab(side, tab, path, None);
+        }
+        self.mark_settings_dirty();
+    }
+
+    /// Ctrl+Up / middle-click: the folder under the cursor in a new tab.
+    fn open_in_new_tab(&mut self, side: usize, switch_to: bool) {
+        let p = self.panel(side);
+        let target = match p.item(p.cursor) {
+            Some(Item::Up) => path::parent(&p.listing.path, &p.sep),
+            Some(Item::Row(r)) if r.entry.is_dir() => Some(path::join(&p.listing.path, &r.entry.name, &p.sep)),
+            _ => None,
+        };
+        match target {
+            Some(path) => self.new_tab(side, path, switch_to),
+            None => self.toast("Select a folder to open it in a new tab"),
+        }
+    }
+
+    fn open_at_cursor(&mut self, idx: usize) {
+        let p = self.panel(idx);
+        let target = match p.item(p.cursor) {
+            Some(Item::Up) => None,
+            Some(Item::Row(r)) if r.entry.is_dir() => Some(path::join(&p.listing.path, &r.entry.name, &p.sep)),
+            Some(Item::Row(r)) => {
+                let name = r.entry.name.clone();
+                self.toast(format!("Opening files is not supported yet ({name})"));
+                return;
+            }
+            None => return,
+        };
+        match target {
+            None => self.go_up(idx),
+            Some(path) => self.navigate(idx, path, None),
+        }
+    }
+
+    fn go_up(&mut self, idx: usize) {
+        let p = self.panel(idx);
+        let cur = p.listing.path.clone();
+        // The plugin's parent (from `location`, available even while the
+        // folder is still loading) wins; the textual one is a fallback.
+        let Some(parent) = p.listing.parent.clone().or_else(|| path::parent(&cur, &p.sep)) else { return };
+        let select = path::file_name(&cur, &p.sep);
+        self.navigate(idx, parent, Some(select));
+    }
+
+    fn refresh(&mut self, idx: usize) {
+        let p = self.panel(idx);
+        let (path, name) = (p.listing.path.clone(), p.cursor_name());
+        self.navigate(idx, path, name);
+    }
+
+    // ---------------------------------------------------------- plugin --
+
+    fn process_events(&mut self) {
+        let events = match &self.host {
+            Some(h) => h.drain(),
+            None => return,
+        };
+        for ev in events {
+            match ev {
+                HostEvent::Response(r) => self.handle_response(r),
+                HostEvent::Exited => {
+                    self.plugin_error = Some("The file system plugin stopped unexpectedly".into());
+                    for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
+                        if p.listing.is_loading() {
+                            p.listing.fail("Plugin stopped".into());
+                        }
+                        p.list_req = None;
+                    }
+                    self.pending.clear();
+                }
+            }
+        }
+    }
+
+    fn handle_response(&mut self, resp: Response) {
+        match resp {
+            Response::Location { id, path, parent } => {
+                // The plugin's normalized form of the requested path.
+                if let Some(&Pending::List(uid)) = self.pending.get(&id) {
+                    if let Some(p) = self.tab_by_uid(uid) {
+                        p.listing.path = path;
+                        p.listing.parent = parent;
+                    }
+                    self.mark_settings_dirty();
+                }
+            }
+            Response::Items { id, items } => {
+                if let Some(&Pending::List(uid)) = self.pending.get(&id) {
+                    if let Some(p) = self.tab_by_uid(uid) {
+                        p.listing.apply_items(items);
+                    }
+                }
+            }
+            Response::Details { id, items } => {
+                if let Some(Pending::Details(uid, dir, _)) = self.pending.get(&id) {
+                    let (uid, dir) = (*uid, dir.clone());
+                    if let Some(p) = self.tab_by_uid(uid) {
+                        if p.listing.path == dir {
+                            p.listing.apply_details(items);
+                        }
+                    }
+                }
+            }
+            Response::Done { id, path, parent } => {
+                if let Some(Pending::List(uid)) = self.pending.remove(&id) {
+                    let focused = self.is_focused_tab(uid);
+                    let Some(p) = self.tab_by_uid(uid) else { return };
+                    p.list_req = None;
+                    if let Some(path) = path {
+                        p.listing.path = path; // plugins without `location`
+                    }
+                    p.listing.finish(parent);
+                    p.refresh();
+                    // The rows stay in the panel; they go to the cache when it leaves.
+                    if focused {
+                        let s = p.listing.stats();
+                        let place = if p.listing.path.is_empty() { "Drives" } else { p.listing.path.as_str() };
+                        let msg = format!("{place}, {} items", s.dirs + s.files);
+                        self.announce(msg);
+                    }
+                }
+            }
+            Response::Error { id, message, code } => {
+                if let Some(Pending::List(uid)) = self.pending.remove(&id) {
+                    if code.as_deref() != Some(code::CANCELLED) && self.is_focused_tab(uid) {
+                        self.announcement = format!("Error: {message}");
+                    }
+                    let Some(p) = self.tab_by_uid(uid) else { return };
+                    p.list_req = None;
+                    match code.as_deref() {
+                        Some(code::CANCELLED) => {}
+                        Some(code::NOT_FOUND) | Some(code::INVALID_PATH) => {
+                            // Gone: drop its rows and everything cached below it.
+                            p.listing.clear_rows();
+                            p.listing.fail(message);
+                            p.refresh();
+                            let (plugin, dir) = (p.plugin, p.listing.path.clone());
+                            let prefix = path::join(&dir, "", &p.sep);
+                            if !prefix.is_empty() {
+                                self.cache
+                                    .retain(|(pl, k)| *pl != plugin || (k != &dir && !k.starts_with(&prefix)));
+                            }
+                        }
+                        _ => {
+                            // Other errors (access denied, network…): keep showing what we had.
+                            p.listing.fail(message);
+                            p.refresh();
+                        }
+                    }
+                }
+            }
+            Response::Hello { .. } => {}
+        }
+    }
+
+    /// Asks the plugin for the lazy columns (e.g. Version) of the rows on
+    /// screen. A panel sorted by a lazy column needs it for every row, so it
+    /// also asks for the rest, a few batches at a time.
+    fn request_details(&mut self) {
+        let Some(host) = &self.host else { return };
+        if !self.columns.has_lazy() {
+            return;
+        }
+        for p in self.sides.iter_mut().map(|s| s.cur_mut()) {
+            let sort_col = p.listing.lazy_sort_column();
+            let columns = p.listing.columns().clone();
+            let lazy: Vec<_> = columns
+                .defs
+                .iter()
+                .enumerate()
+                .filter(|&(i, c)| c.lazy && (c.visible || Some(i) == sort_col))
+                .map(|(_, c)| c)
+                .collect();
+            if lazy.is_empty() {
+                continue;
+            }
+            let wants = |r: &Row, names: &[String]| {
+                let name = &r.entry.name;
+                !r.entry.is_dir()
+                    && r.details.is_none()
+                    && !p.details_requested.contains(name)
+                    && !names.contains(name)
+                    && lazy.iter().any(|c| c.applies_to(name))
+            };
+            let mut names = Vec::new();
+            for i in p.visible.clone() {
+                if names.len() >= DETAILS_BATCH {
+                    break;
+                }
+                if let Some(Item::Row(r)) = p.item(i) {
+                    if wants(r, &names) {
+                        names.push(r.entry.name.clone());
+                    }
+                }
+            }
+            if sort_col.is_some() && !p.details_paused && names.len() < DETAILS_BATCH {
+                let uid = p.uid;
+                let in_flight =
+                    self.pending.values().filter(|x| matches!(x, Pending::Details(u, ..) if *u == uid)).count();
+                if in_flight < SORT_DETAILS_IN_FLIGHT {
+                    for i in 0..p.listing.len() {
+                        if names.len() >= DETAILS_BATCH {
+                            break;
+                        }
+                        if let Some(r) = p.listing.get(i) {
+                            if wants(r, &names) {
+                                names.push(r.entry.name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if names.is_empty() {
+                continue;
+            }
+            p.details_requested.extend(names.iter().cloned());
+            let id = host.next_id();
+            let keys = lazy.iter().map(|c| c.key.clone()).collect();
+            let dir = p.listing.path.clone();
+            let asked = names.clone();
+            if host.send(&Request::Details { id, path: dir.clone(), names, columns: keys }).is_ok() {
+                self.pending.insert(id, Pending::Details(p.uid, dir, asked));
+                self.started.insert(id, Instant::now());
+            }
+        }
+    }
+
+    // -------------------------------------------------------- commands --
+
+    fn run(&mut self, ctx: &egui::Context, cmd: CommandId) {
+        let a = self.active;
+        match cmd {
+            CommandId::ShowPalette => {
+                self.status.close();
+                self.palette.open_commands();
+            }
+            CommandId::OpenSettings => {
+                self.palette.close();
+                self.status.open(Popup::Settings, true);
+            }
+            CommandId::ShowTasks => {
+                self.palette.close();
+                self.status.open(Popup::Tasks, true);
+            }
+            CommandId::CancelAllTasks => self.cancel_all_tasks(),
+            CommandId::Open => self.open_at_cursor(a),
+            CommandId::GoUp => self.go_up(a),
+            CommandId::GoHome => self.navigate(a, self.home.clone(), None),
+            CommandId::GoTo => {
+                self.status.close();
+                self.palette.open_goto(&self.sides[a].cur().listing.path);
+            }
+            CommandId::Refresh => self.refresh(a),
+            CommandId::SwitchPanel => self.active = 1 - a,
+            CommandId::SwapPanels => {
+                // Requests are routed by tab uid, so nothing else to fix up.
+                self.sides.swap(0, 1);
+                self.mark_settings_dirty();
+            }
+            CommandId::MirrorPanel => {
+                let path = self.panel(a).listing.path.clone();
+                self.navigate(1 - a, path, None);
+            }
+            CommandId::NewTab => {
+                let path = self.panel(a).listing.path.clone();
+                self.new_tab(a, path, true);
+            }
+            CommandId::OpenInNewTab => self.open_in_new_tab(a, true),
+            CommandId::CloseTab => {
+                let t = self.sides[a].current;
+                self.close_tab(a, t);
+            }
+            CommandId::ReopenTab => self.reopen_tab(),
+            CommandId::NextTab | CommandId::PrevTab => {
+                let n = self.sides[a].tabs.len();
+                let cur = self.sides[a].current;
+                let t = if cmd == CommandId::NextTab { (cur + 1) % n } else { (cur + n - 1) % n };
+                self.activate_tab(a, t);
+            }
+            CommandId::GoToTab(k) => {
+                // 1–8 pick that tab, 9 the last one (like browsers).
+                let n = self.sides[a].tabs.len();
+                let t = if k >= 9 { n - 1 } else { (k as usize - 1).min(n - 1) };
+                self.activate_tab(a, t);
+            }
+            CommandId::ToggleHidden => {
+                self.show_hidden = !self.show_hidden;
+                for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
+                    p.listing.set_show_hidden(self.show_hidden);
+                    p.refresh();
+                }
+                self.toast(if self.show_hidden { "Showing hidden files" } else { "Hiding hidden files" });
+                self.settings.show_hidden = self.show_hidden;
+                self.settings.save();
+            }
+            CommandId::SortBy(c) => {
+                if let Some(key) = self.columns.defs.get(c).map(|d| d.key.clone()) {
+                    let p = self.panel_mut(a);
+                    let sort = p.sort.toggled(&key);
+                    p.set_sort(sort);
+                }
+            }
+            CommandId::ToggleTheme => {
+                let mode = if self.theme.dark { ThemeMode::Light } else { ThemeMode::Dark };
+                self.set_theme(ctx, mode);
+            }
+            CommandId::SetTheme(mode) => self.set_theme(ctx, mode),
+            CommandId::ZoomIn => egui::gui_zoom::zoom_in(ctx),
+            CommandId::ZoomOut => egui::gui_zoom::zoom_out(ctx),
+            CommandId::ZoomReset => ctx.set_zoom_factor(1.0),
+            CommandId::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+    }
+
+    fn set_theme(&mut self, ctx: &egui::Context, mode: ThemeMode) {
+        Theme::install(ctx, mode);
+        self.theme = Theme::current(ctx);
+        self.settings.theme = mode;
+        self.settings.save();
+        self.toast(mode.label());
+    }
+
+    /// The palette or a status bar popup has the keyboard.
+    fn overlay_open(&self) -> bool {
+        self.palette.is_open() || self.status.is_open()
+    }
+
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        if self.overlay_open() {
+            return;
+        }
+        // Take our keys out of this frame's input, in the order they were
+        // pressed, so e.g. "Down, Down, Enter" typed quickly is not reordered.
+        // Keys we don't handle (zoom, text…) stay for egui.
+        let mut actions = Vec::new();
+        ctx.input_mut(|i| {
+            i.events.retain(|e| match e {
+                egui::Event::Key { key, pressed: true, modifiers, .. } => match key_action(*key, *modifiers) {
+                    Some(a) => {
+                        actions.push(a);
+                        false
+                    }
+                    None => true,
+                },
+                _ => true,
+            })
+        });
+        if !actions.is_empty() {
+            self.mouse_mode = false;
+        }
+        for a in actions {
+            match a {
+                KeyAction::Move(m) => {
+                    let a = self.active;
+                    self.panel_mut(a).move_cursor(m);
+                }
+                KeyAction::Run(c) => self.run(ctx, c),
+            }
+        }
+    }
+
+    /// Keeps egui's keyboard focus on the active panel's cursor row, so
+    /// screen readers (through AccessKit) announce the item under the
+    /// cursor. The focus lock stops egui from moving focus itself on
+    /// arrows/Tab/Escape — those keys are xcmd's.
+    fn keep_focus_on_cursor(&self, ctx: &egui::Context) {
+        if self.overlay_open() {
+            return;
+        }
+        if let Some(id) = self.panel(self.active).cursor_row_id {
+            let filter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
+            ctx.memory_mut(|m| {
+                if m.focused() != Some(id) {
+                    m.request_focus(id);
+                }
+                m.set_focus_lock_filter(id, filter);
+            });
+        }
+    }
+
+    /// Remembers the window's normal geometry and maximized state; saved a
+    /// second after the last change (moving/resizing sends many updates),
+    /// or immediately when the window is closing.
+    fn track_window(&mut self, ctx: &egui::Context) {
+        self.restorer.update(ctx);
+        if !self.restorer.is_done() {
+            return; // don't overwrite the saved geometry with a transient one
+        }
+        let (maximized, minimized, closing) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.maximized, v.minimized, v.close_requested())
+        });
+        let mut changed = false;
+        if let (Some(m), false) = (maximized, minimized == Some(true)) {
+            if m != self.settings.maximized {
+                self.settings.maximized = m;
+                changed = true;
+            }
+        }
+        if let Some(g) = WindowGeometry::current(ctx) {
+            if self.settings.window != Some(g) {
+                self.settings.window = Some(g);
+                changed = true;
+            }
+        }
+        if changed {
+            self.settings_dirty = Some(Instant::now());
+        }
+        self.flush_settings(ctx, closing);
+    }
+
+    /// Copies the open tabs into the settings (saved with the debounce).
+    fn sync_tabs_setting(&mut self) {
+        let tabs = [0, 1].map(|i| self.sides[i].tabs.iter().map(|p| p.listing.path.clone()).collect::<Vec<_>>());
+        let current = [self.sides[0].current, self.sides[1].current];
+        if tabs != self.settings.tabs || current != self.settings.current_tab || self.active != self.settings.active_panel {
+            self.settings.tabs = tabs;
+            self.settings.current_tab = current;
+            self.settings.active_panel = self.active;
+            self.mark_settings_dirty();
+        }
+    }
+
+    /// Writes pending settings a second after the last change, or right away
+    /// when the window is closing.
+    fn flush_settings(&mut self, ctx: &egui::Context, closing: bool) {
+        self.sync_tabs_setting();
+        if let Some(since) = self.settings_dirty {
+            let wait = Duration::from_secs(1).saturating_sub(since.elapsed());
+            if closing || wait.is_zero() {
+                self.settings.save();
+                self.settings_dirty = None;
+            } else {
+                ctx.request_repaint_after(wait);
+            }
+        }
+    }
+
+    /// Ctrl+mouse wheel: one notch = one 10 % step, like Ctrl+Plus/Minus (and
+    /// browsers). Pixel-precise wheels/touchpads step every ~50 px; a touchpad
+    /// pinch zooms smoothly. egui itself already keeps Ctrl+wheel from
+    /// scrolling the lists.
+    fn wheel_zoom(&mut self, ctx: &egui::Context) {
+        let (notches, pinch) = ctx.input(|i| {
+            let (mut notches, mut pinch) = (0.0_f32, 1.0_f32);
+            for e in &i.events {
+                match e {
+                    egui::Event::MouseWheel { unit, delta, modifiers } if modifiers.command || modifiers.ctrl => {
+                        notches += match unit {
+                            egui::MouseWheelUnit::Line => delta.y,
+                            egui::MouseWheelUnit::Page => delta.y * 3.0,
+                            egui::MouseWheelUnit::Point => delta.y / 50.0,
+                        };
+                    }
+                    egui::Event::Zoom(f) => pinch *= f,
+                    _ => {}
+                }
+            }
+            (notches, pinch)
+        });
+        if notches == 0.0 && pinch == 1.0 {
+            return;
+        }
+        // Computed here and set once: egui's zoom value only updates next frame.
+        let mut zoom = ctx.zoom_factor();
+        self.zoom_wheel += notches;
+        let steps = self.zoom_wheel.trunc();
+        if steps != 0.0 {
+            self.zoom_wheel -= steps;
+            zoom = ((zoom + 0.1 * steps) * 10.0).round() / 10.0;
+        }
+        zoom = (zoom * pinch).clamp(MIN_ZOOM, MAX_ZOOM);
+        if (zoom - ctx.zoom_factor()).abs() > 1e-4 {
+            ctx.set_zoom_factor(zoom);
+        }
+    }
+
+    fn save_zoom_if_changed(&mut self, ctx: &egui::Context) {
+        let zoom = ctx.zoom_factor().clamp(MIN_ZOOM, MAX_ZOOM);
+        if (zoom - self.settings.zoom).abs() > 0.001 {
+            self.settings.zoom = zoom;
+            // Saved with the usual 1 s debounce: wheel zooming changes it often.
+            self.mark_settings_dirty();
+            self.toast(format!("Zoom {:.0} %", zoom * 100.0));
+        }
+    }
+
+    fn status_bar(&mut self, ctx: &egui::Context) {
+        let theme = self.theme.clone();
+        let tasks = self.tasks();
+        let message = match (&self.plugin_error, &self.toast) {
+            (Some(err), _) => Some((err.as_str(), theme.error)),
+            (None, Some((msg, _))) => Some((msg.as_str(), theme.text)),
+            _ => None,
+        };
+        let view = StatusView {
+            tasks: &tasks,
+            message,
+            theme_mode: self.settings.theme,
+            show_hidden: self.show_hidden,
+            zoom: ctx.zoom_factor(),
+        };
+        let actions = self.status.show(ctx, &theme, &view);
+        for a in actions {
+            match a {
+                StatusAction::Run(cmd) => self.run(ctx, cmd),
+                StatusAction::Cancel(id) => self.cancel_task(id),
+                StatusAction::CancelAll => self.cancel_all_tasks(),
+                StatusAction::Announce(msg) => self.announce(msg),
+            }
+        }
+
+        let text = self.plugin_error.clone().unwrap_or_else(|| self.announcement.clone());
+        if !text.is_empty() {
+            ctx.accesskit_node_builder(egui::Id::new("xcmd-announce"), |b| {
+                b.set_role(egui::accesskit::Role::Status);
+                b.set_live(egui::accesskit::Live::Polite);
+                b.set_name(text);
+            });
+        }
+    }
+
+    // ----------------------------------------------------------- tasks --
+
+    /// Everything running in the background: folder reads and lazy column
+    /// reads, per tab.
+    fn tasks(&mut self) -> Vec<TaskInfo> {
+        let pending = &self.pending;
+        self.started.retain(|id, _| pending.contains_key(id));
+        let lazy: Vec<&str> = self.columns.defs.iter().filter(|c| c.lazy).map(|c| c.label.as_str()).collect();
+        let details_title = if lazy.is_empty() {
+            "Reading file details".to_owned()
+        } else {
+            format!("Reading {}", lazy.join(", ").to_lowercase())
+        };
+        let mut out = Vec::new();
+        for (si, side) in self.sides.iter().enumerate() {
+            let side_name = if si == 0 { "Left panel" } else { "Right panel" };
+            for (ti, p) in side.tabs.iter().enumerate() {
+                let place =
+                    if side.tabs.len() > 1 { format!("{side_name}, tab {}", ti + 1) } else { side_name.to_owned() };
+                if let Some(req) = p.list_req {
+                    if let Some(&started) = self.started.get(&req) {
+                        let s = p.listing.stats();
+                        out.push(TaskInfo {
+                            id: TaskId::List(req),
+                            title: "Reading folder".to_owned(),
+                            path: p.display_path(),
+                            sep: p.sep.clone(),
+                            place: place.clone(),
+                            progress: fmt::plural(s.dirs + s.files, "item", "items"),
+                            started,
+                        });
+                    }
+                }
+                let mut files = 0;
+                let mut first: Option<Instant> = None;
+                for (id, req) in &self.pending {
+                    if let Pending::Details(uid, _, names) = req {
+                        if *uid == p.uid {
+                            files += names.len();
+                            if let Some(&t) = self.started.get(id) {
+                                first = Some(first.map_or(t, |f| f.min(t)));
+                            }
+                        }
+                    }
+                }
+                if let Some(started) = first {
+                    out.push(TaskInfo {
+                        id: TaskId::Details(p.uid),
+                        title: details_title.clone(),
+                        path: p.display_path(),
+                        sep: p.sep.clone(),
+                        place,
+                        progress: fmt::plural(files, "file", "files"),
+                        started,
+                    });
+                }
+            }
+        }
+        out.sort_by_key(|t| t.started);
+        out
+    }
+
+    fn cancel_task(&mut self, task: TaskId) {
+        let Some(host) = &self.host else { return };
+        match task {
+            TaskId::List(req) => {
+                let Some(Pending::List(uid)) = self.pending.remove(&req) else { return };
+                host.cancel(req);
+                let Some(p) = self.tab_by_uid(uid) else { return };
+                p.list_req = None;
+                p.listing.cancel();
+                p.refresh();
+                let msg = format!("Stopped reading {}", p.display_path());
+                self.toast(msg);
+            }
+            TaskId::Details(uid) => {
+                let ids: Vec<u64> = self
+                    .pending
+                    .iter()
+                    .filter(|(_, p)| matches!(p, Pending::Details(u, ..) if *u == uid))
+                    .map(|(id, _)| *id)
+                    .collect();
+                let mut names = Vec::new();
+                for id in ids {
+                    if let Some(Pending::Details(_, _, n)) = self.pending.remove(&id) {
+                        host.cancel(id);
+                        names.extend(n);
+                    }
+                }
+                if let Some(p) = self.tab_by_uid(uid) {
+                    // Rows on screen are asked for again (they are cheap and
+                    // wanted); the rest of a lazy sort column is not.
+                    p.details_paused = true;
+                    for n in &names {
+                        p.details_requested.remove(n);
+                    }
+                }
+                self.toast("Stopped reading file details");
+            }
+        }
+    }
+
+    fn cancel_all_tasks(&mut self) {
+        let tasks = self.tasks();
+        if tasks.is_empty() {
+            self.toast("No background tasks are running");
+            return;
+        }
+        for t in &tasks {
+            self.cancel_task(t.id);
+        }
+        self.toast(format!("Cancelled {}", fmt::plural(tasks.len(), "task", "tasks")));
+    }
+}
+
+impl eframe::App for XcmdApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // In System mode the OS can switch between light and dark at any time.
+        self.theme = Theme::current(ctx);
+        self.process_events();
+        for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
+            if let Some(wait) = p.tick() {
+                ctx.request_repaint_after(wait);
+            }
+        }
+        if let Some((_, at)) = &self.toast {
+            let left = Duration::from_secs(4).saturating_sub(at.elapsed());
+            if left.is_zero() {
+                self.toast = None;
+            } else {
+                ctx.request_repaint_after(left);
+            }
+        }
+
+        if ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_pressed()) {
+            self.mouse_mode = true;
+        }
+        self.wheel_zoom(ctx);
+        self.handle_keys(ctx);
+        let theme = self.theme.clone();
+        // "Sort by …" for each sortable column of the plugin.
+        let sort_commands: Vec<DynCommand> = self
+            .columns
+            .defs
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.sortable)
+            .map(|(i, c)| DynCommand { id: CommandId::SortBy(i), title: format!("Sort by {}", c.label.to_lowercase()) })
+            .collect();
+        if let Some(outcome) = self.palette.show(ctx, &theme, &sort_commands) {
+            match outcome {
+                Outcome::Run(cmd) => self.run(ctx, cmd),
+                Outcome::GoTo(path) => self.navigate_input(self.active, path),
+            }
+        }
+
+        self.status_bar(ctx);
+
+        let mut actions: Vec<(usize, PanelAction)> = Vec::new();
+        let mut tab_actions: Vec<(usize, TabAction)> = Vec::new();
+        let mut split = self.settings.split;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(theme.bg).inner_margin(Margin::same(8.0)))
+            .show(ctx, |ui| {
+                let active = self.active;
+                let hover = self.mouse_mode;
+                let sides = &mut self.sides;
+                // Two panels with a splitter in the gap between them: drag it
+                // to resize, double-click it to make them equal again.
+                let full = ui.available_rect_before_wrap();
+                let gap = ui.spacing().item_spacing.x;
+                let avail = (full.width() - gap).max(0.0);
+                let min_w = MIN_PANEL_W.min(avail / 2.0);
+                let left_w = (avail * split).clamp(min_w, avail - min_w);
+                let split_rect = Rect::from_min_max(pos2(full.left() + left_w, full.top()), pos2(full.left() + left_w + gap, full.bottom()));
+                let rects = [
+                    Rect::from_min_max(full.min, pos2(split_rect.left(), full.bottom())),
+                    Rect::from_min_max(pos2(split_rect.right(), full.top()), full.max),
+                ];
+                // A little wider than the gap, so it's easy to hit.
+                let grip = ui.interact(split_rect.expand2(vec2(2.0, 0.0)), ui.id().with("xcmd-splitter"), Sense::click_and_drag());
+                if grip.double_clicked() {
+                    split = DEFAULT_SPLIT;
+                } else if grip.dragged() {
+                    if let Some(p) = grip.interact_pointer_pos() {
+                        let w = (p.x - full.left() - gap / 2.0).clamp(min_w, avail - min_w);
+                        if avail > 0.0 {
+                            split = (w / avail).clamp(MIN_SPLIT, MAX_SPLIT);
+                        }
+                    }
+                }
+                if grip.hovered() || grip.dragged() {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                    let x = split_rect.center().x;
+                    // Same colours as the panel borders: inactive on hover, active while dragging.
+                    let color = if grip.dragged() { theme.border_active } else { theme.border };
+                    ui.painter().vline(x, full.top() + 4.0..=full.bottom() - 4.0, Stroke::new(2.0_f32, color));
+                }
+                for (i, rect) in rects.into_iter().enumerate() {
+                    let mut col = ui.new_child(UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                    let col = &mut col;
+                    let side = &mut sides[i];
+                    let n = side.tabs.len();
+                    let infos: Vec<TabInfo> = side
+                        .tabs
+                        .iter()
+                        .map(|t| TabInfo {
+                            drives: t.listing.path.is_empty(),
+                            label: t.tab_label(),
+                            path: t.display_path(),
+                            loading: t.listing.is_loading() && !t.needs_load,
+                        })
+                        .collect();
+                    for a in tab_bar(col, i, &infos, side.current, i == active, hover, &theme) {
+                        tab_actions.push((i, a));
+                    }
+                    let pos = (n > 1).then_some((side.current + 1, n));
+                    for a in side.cur_mut().show(col, i, pos, i == active, hover, &theme) {
+                        actions.push((i, a));
+                    }
+                }
+            });
+        if (split - self.settings.split).abs() > 1e-4 {
+            self.settings.split = split;
+            self.mark_settings_dirty();
+        }
+
+        for (i, a) in tab_actions {
+            self.active = i;
+            match a {
+                TabAction::Activate(t) => self.activate_tab(i, t),
+                TabAction::Close(t) => self.close_tab(i, t),
+                TabAction::New => {
+                    let path = self.panel(i).listing.path.clone();
+                    self.new_tab(i, path, true);
+                }
+            }
+        }
+        for (i, a) in actions {
+            match a {
+                PanelAction::Focus => self.active = i,
+                PanelAction::Activate => {
+                    self.active = i;
+                    self.open_at_cursor(i);
+                }
+                PanelAction::OpenInNewTab => {
+                    self.active = i;
+                    self.open_in_new_tab(i, false); // background, like a browser
+                }
+                PanelAction::Sort(key) => {
+                    let p = self.panel_mut(i);
+                    let sort = p.sort.toggled(&key);
+                    p.set_sort(sort);
+                }
+            }
+        }
+
+        self.keep_focus_on_cursor(ctx);
+        self.save_zoom_if_changed(ctx);
+        self.track_window(ctx);
+        self.request_details();
+        update_title(ctx, &self.panel(self.active).listing.path);
+    }
+}
+
+enum KeyAction {
+    Move(Move),
+    Run(CommandId),
+}
+
+/// The keyboard map. `command` is Ctrl on Windows/Linux and Cmd on macOS.
+fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
+    use CommandId as C;
+    use KeyAction::{Move as M, Run as R};
+    if m.alt {
+        return match key {
+            Key::ArrowUp if !m.command => Some(R(C::GoUp)),
+            _ => None,
+        };
+    }
+    if m.command {
+        return Some(match key {
+            Key::P => R(C::ShowPalette), // Ctrl+P and Ctrl+Shift+P
+            Key::L => R(C::GoTo),
+            Key::R => R(C::Refresh),
+            Key::H => R(C::ToggleHidden),
+            Key::U => R(C::SwapPanels),
+            Key::T if m.shift => R(C::ReopenTab),
+            Key::T => R(C::NewTab),
+            Key::W => R(C::CloseTab),
+            Key::Tab if m.shift => R(C::PrevTab),
+            Key::Tab => R(C::NextTab),
+            Key::ArrowUp => R(C::OpenInNewTab),
+            Key::Num1 => R(C::GoToTab(1)),
+            Key::Num2 => R(C::GoToTab(2)),
+            Key::Num3 => R(C::GoToTab(3)),
+            Key::Num4 => R(C::GoToTab(4)),
+            Key::Num5 => R(C::GoToTab(5)),
+            Key::Num6 => R(C::GoToTab(6)),
+            Key::Num7 => R(C::GoToTab(7)),
+            Key::Num8 => R(C::GoToTab(8)),
+            Key::Num9 => R(C::GoToTab(9)),
+            Key::Q => R(C::Quit),
+            Key::Comma => R(C::OpenSettings),
+            Key::PageUp => R(C::GoUp),
+            Key::PageDown => R(C::Open),
+            Key::Home => M(Move::Home),
+            Key::End => M(Move::End),
+            _ => return None,
+        });
+    }
+    Some(match key {
+        Key::F1 => R(C::ShowPalette),
+        Key::F5 => R(C::Refresh),
+        Key::Backspace => R(C::GoUp),
+        Key::Enter => R(C::Open),
+        Key::Tab => R(C::SwitchPanel),
+        Key::ArrowUp => M(Move::Up),
+        Key::ArrowDown => M(Move::Down),
+        Key::PageUp => M(Move::PageUp),
+        Key::PageDown => M(Move::PageDown),
+        Key::Home => M(Move::Home),
+        Key::End => M(Move::End),
+        _ => return None,
+    })
+}
+
+fn update_title(ctx: &egui::Context, path: &str) {
+    let id = egui::Id::new("xcmd-title");
+    let last: Option<String> = ctx.data(|d| d.get_temp(id));
+    if last.as_deref() != Some(path) {
+        let title = if path.is_empty() { "Cross Commander".to_owned() } else { format!("{path} — Cross Commander") };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        ctx.data_mut(|d| d.insert_temp(id, path.to_owned()));
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    fn ctrl() -> Modifiers {
+        Modifiers { ctrl: true, command: true, ..Default::default() }
+    }
+
+    #[test]
+    fn key_map() {
+        let none = Modifiers::NONE;
+        assert!(matches!(key_action(Key::Home, ctrl()), Some(KeyAction::Move(Move::Home))));
+        assert!(matches!(key_action(Key::End, ctrl()), Some(KeyAction::Move(Move::End))));
+        assert!(matches!(key_action(Key::PageUp, ctrl()), Some(KeyAction::Run(CommandId::GoUp))));
+        assert!(matches!(key_action(Key::PageDown, ctrl()), Some(KeyAction::Run(CommandId::Open))));
+        assert!(matches!(key_action(Key::PageDown, none), Some(KeyAction::Move(Move::PageDown))));
+        let ctrl_shift = Modifiers { shift: true, ..ctrl() };
+        assert!(matches!(key_action(Key::P, ctrl_shift), Some(KeyAction::Run(CommandId::ShowPalette))));
+        assert!(key_action(Key::Plus, ctrl()).is_none(), "zoom keys stay with egui");
+        assert!(key_action(Key::A, none).is_none());
+        assert!(key_action(Key::Enter, Modifiers::ALT).is_none());
+        assert!(matches!(key_action(Key::T, ctrl()), Some(KeyAction::Run(CommandId::NewTab))));
+        assert!(matches!(key_action(Key::T, ctrl_shift), Some(KeyAction::Run(CommandId::ReopenTab))));
+        assert!(matches!(key_action(Key::Tab, ctrl()), Some(KeyAction::Run(CommandId::NextTab))));
+        assert!(matches!(key_action(Key::Tab, ctrl_shift), Some(KeyAction::Run(CommandId::PrevTab))));
+        assert!(matches!(key_action(Key::Tab, none), Some(KeyAction::Run(CommandId::SwitchPanel))));
+        assert!(matches!(key_action(Key::Num9, ctrl()), Some(KeyAction::Run(CommandId::GoToTab(9)))));
+        assert!(matches!(key_action(Key::Comma, ctrl()), Some(KeyAction::Run(CommandId::OpenSettings))));
+    }
+}
