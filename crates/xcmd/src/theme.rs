@@ -82,6 +82,9 @@ pub struct Theme {
     pub accent: Color32,
     pub selection: Color32,
     pub selection_inactive: Color32,
+    /// Names of selected items: the accent, a little lighter (dark) or
+    /// darker (light), so it keeps 4.5:1 also on the cursor's fills.
+    pub selected_text: Color32,
     pub hover: Color32,
     pub folder: Color32,
     /// Optional darker edge around the folder icon. Used in the light theme,
@@ -109,6 +112,7 @@ impl Theme {
             accent: Color32::from_rgb(0x5b, 0x9b, 0xff),
             selection: Color32::from_rgba_unmultiplied(0x5b, 0x9b, 0xff, 0x30),
             selection_inactive: Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 0x12),
+            selected_text: Color32::from_rgb(0x84, 0xb4, 0xff),
             hover: Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 0x0a),
             folder: Color32::from_rgb(0xe8, 0xb3, 0x4b),
             folder_edge: None,
@@ -136,6 +140,7 @@ impl Theme {
             // surfaces (panel, palette), so opaque is equivalent.
             selection: Color32::from_rgb(0xdf, 0xe7, 0xfe),
             selection_inactive: Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x0d),
+            selected_text: Color32::from_rgb(0x0b, 0x56, 0xe1),
             hover: Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x08),
             folder: Color32::from_rgb(0xd9, 0x9a, 0x1e),
             folder_edge: Some(Color32::from_rgb(0xae, 0x7b, 0x18)),

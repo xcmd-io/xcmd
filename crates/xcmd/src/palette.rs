@@ -23,6 +23,13 @@ pub enum CommandId {
     Delete,
     /// Deletes the item under the cursor permanently.
     DeletePermanently,
+    SelectAll,
+    DeselectAll,
+    InvertSelection,
+    /// Asks for a pattern and selects the matching items.
+    SelectPattern,
+    /// Asks for a pattern and deselects the matching items.
+    DeselectPattern,
     SwitchPanel,
     SwapPanels,
     MirrorPanel,
@@ -81,6 +88,11 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::Rename, title: "Rename…", keys: "Shift+F6, F2" },
     Command { id: CommandId::Delete, title: "Delete (to the Recycle Bin / Trash)…", keys: "F8, Del" },
     Command { id: CommandId::DeletePermanently, title: "Delete permanently…", keys: "Shift+F8, Shift+Del" },
+    Command { id: CommandId::SelectAll, title: "Select all", keys: "Ctrl+A" },
+    Command { id: CommandId::DeselectAll, title: "Deselect all", keys: "Ctrl+Shift+A, Esc" },
+    Command { id: CommandId::InvertSelection, title: "Invert selection", keys: "*" },
+    Command { id: CommandId::SelectPattern, title: "Select by pattern…", keys: "+" },
+    Command { id: CommandId::DeselectPattern, title: "Deselect by pattern…", keys: "-" },
     Command { id: CommandId::SwitchPanel, title: "Switch to other panel", keys: "Tab" },
     Command { id: CommandId::MirrorPanel, title: "Show this folder in other panel", keys: "" },
     Command { id: CommandId::SwapPanels, title: "Swap panels", keys: "Ctrl+U" },

@@ -19,7 +19,32 @@ A modern, cross-platform, open-source dual-pane file manager written in Rust.
 
 First milestone: browse folders in two panels, open folders, go up, sort,
 show or hide hidden files, light and dark themes. Now also: create folders,
-rename and delete items.
+rename and delete items, select several items.
+
+## Selecting
+
+Commands that work on items (Delete for now) act on the selected items, or,
+if nothing is selected, on the item under the cursor. Selected items are
+shown in the accent colour on a light band with a bar at the left;
+neighbouring selected items share one band and one bar. The cursor is an
+outline, so the two never look alike, and the bar stays visible when the
+cursor is on a selected item. The footer shows how many items
+are selected and their size.
+
+* `Insert` selects or deselects the item under the cursor and moves down;
+  `Space` does the same without moving.
+* `Shift` with the arrow keys, `PgUp`, `PgDn`, `Home` or `End` selects
+  everything from where you started to the cursor, or deselects it if you
+  started on a selected item. `Shift+click` does the same with the mouse,
+  `Ctrl+click` selects or deselects one item.
+* `Ctrl+A` selects everything, `Ctrl+Shift+A` or `Esc` nothing, `*`
+  swaps selected and unselected.
+* `+` and `-` select and deselect by pattern, in a small window that shows
+  how many items match: `*.txt`, `report-??.pdf`, several separated by `;`
+  (`*.jpg; *.png`). Patterns match files and folders; end one with `/` to
+  match folders only (`build*/`). `*.*` means everything.
+
+Going to another folder clears the selection; refreshing keeps it.
 
 ## Creating folders, renaming and deleting
 
@@ -41,7 +66,8 @@ rename and delete items.
   name, then just the extension. Enter renames; Escape cancels. An existing
   item is never replaced.
 
-* **Delete (`F8` or `Del`):** moves the item under the cursor to the Recycle
+* **Delete (`F8` or `Del`):** moves the selected items (or else the item
+  under the cursor) to the Recycle
   Bin (on macOS and Linux, the Trash) after you confirm. **`Shift+F8` or
   `Shift+Del`** deletes it permanently instead. The window shows the full
   path and, once you confirm, the progress: how many items and bytes are
@@ -188,6 +214,10 @@ XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 | `F5`, `Ctrl+R`              | Refresh                        |
 | `F7`                        | New folder                     |
 | `Shift+F6`, `F2`            | Rename                         |
+| `Insert`, `Space`           | Select / deselect (Insert also moves down) |
+| `Shift`+arrows, `Shift+click`, `Ctrl+click` | Select a range / one item |
+| `Ctrl+A`, `Ctrl+Shift+A`, `Esc` | Select all / nothing      |
+| `+`, `-`, `*`               | Select / deselect by pattern, invert |
 | `F8`, `Del`                 | Delete (to the Recycle Bin / Trash) |
 | `Shift+F8`, `Shift+Del`     | Delete permanently             |
 | `Ctrl+H`                    | Show/hide hidden files         |

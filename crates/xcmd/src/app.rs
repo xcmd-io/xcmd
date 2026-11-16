@@ -12,6 +12,7 @@ use xcmd_core::cache::DirCache;
 use xcmd_core::host::{HostEvent, PluginHost, Waker};
 use xcmd_core::listing::{split_ext, Columns, Listing, LoadState, Row};
 use xcmd_core::path;
+use xcmd_core::select::Pattern;
 use xcmd_protocol::{code, op, Entry, NameRules, Request, Response};
 
 use crate::fmt;
@@ -19,7 +20,7 @@ use crate::palette::{CommandId, DynCommand, Outcome, Palette};
 use crate::tabs::{tab_bar, TabAction, TabInfo};
 use crate::panel::{Item, Move, Panel, PanelAction};
 use crate::placement::{Restorer, WindowGeometry};
-use crate::delete_dlg::{DeleteAction, DeleteDialog, Question, Stage, TRASH};
+use crate::delete_dlg::{DeleteAction, DeleteDialog, Question, Several, Stage, TRASH};
 use crate::dialog::{DialogWindow, WindowEnv};
 use crate::owner;
 use crate::prompt::{folder_preview, Prompt, PromptOutcome, PromptText};
@@ -65,6 +66,8 @@ enum PromptFor {
     NewFolder { uid: u64, dir: String },
     /// A new name for item `old` in folder `dir`.
     Rename { uid: u64, dir: String, old: String },
+    /// A pattern to select (or deselect) items of tab `uid` showing `dir`.
+    Select { uid: u64, dir: String, select: bool },
 }
 
 /// A dialog asking for a name (New folder, Rename), shown in a window of
@@ -78,12 +81,12 @@ struct OpenPrompt {
     win: DialogWindow,
 }
 
-/// The Delete dialog of one item: confirmation, then progress.
+/// The Delete dialog of one item or several: confirmation, then progress.
 struct OpenDelete {
-    /// Tab it was started from, folder and item.
+    /// Tab it was started from, folder and items.
     uid: u64,
     dir: String,
-    name: String,
+    names: Vec<String>,
     dlg: DeleteDialog,
     win: DialogWindow,
     /// The `delete` request, once started.
@@ -132,6 +135,8 @@ pub struct XcmdApp {
     /// Open Delete dialogs (and the deletions they run).
     deletes: Vec<OpenDelete>,
     next_prompt: u64,
+    /// The last pattern used to select items (offered again).
+    last_pattern: String,
     /// Native handle of the main window, for owning dialog windows.
     main_window: Option<isize>,
     icon: Arc<egui::IconData>,
@@ -251,6 +256,7 @@ impl XcmdApp {
             next_prompt: 0,
             main_window: None,
             focus_viewport: None,
+            last_pattern: "*.*".to_owned(),
             icon: Arc::new(crate::app_icon()),
             status: StatusBar::new(),
             show_hidden: settings.show_hidden,
@@ -841,7 +847,8 @@ impl XcmdApp {
         let rules = self.name_rules();
         let mut done = Vec::new();
         for (k, o) in self.prompts.iter_mut().enumerate() {
-            let (PromptFor::NewFolder { uid, .. } | PromptFor::Rename { uid, .. }) = &o.what;
+            let (PromptFor::NewFolder { uid, .. } | PromptFor::Rename { uid, .. } | PromptFor::Select { uid, .. }) =
+                &o.what;
             let tab = self.sides.iter().flat_map(|s| s.tabs.iter()).find(|t| t.uid == *uid);
             let sep = tab.map_or_else(|| std::path::MAIN_SEPARATOR.to_string(), |t| t.sep.clone());
             let what = &o.what;
@@ -858,6 +865,20 @@ impl XcmdApp {
                         return Err(format!("“{t}” already exists"));
                     }
                     Ok(rules.same_name(t, old).then(|| "Only the letter case changes".to_owned()))
+                }
+                PromptFor::Select { dir, .. } => {
+                    let pattern = Pattern::parse(t).ok_or_else(|| "Type a pattern, such as *.txt".to_owned())?;
+                    let (dirs, files) = tab.filter(|t| t.listing.path == *dir).map_or((0, 0), |t| t.matching_counts(&pattern));
+                    Ok(Some(match (dirs, files) {
+                        (0, 0) => "Matches nothing".to_owned(),
+                        (d, 0) => format!("Matches {}", fmt::plural(d, "folder", "folders")),
+                        (0, f) => format!("Matches {}", fmt::plural(f, "file", "files")),
+                        (d, f) => format!(
+                            "Matches {} and {} (end with / for folders only)",
+                            fmt::plural(d, "folder", "folders"),
+                            fmt::plural(f, "file", "files")
+                        ),
+                    }))
                 }
             };
             let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
@@ -883,6 +904,11 @@ impl XcmdApp {
     }
 
     fn submit_prompt(&mut self, k: usize, text: String) {
+        if let Some(OpenPrompt { what: PromptFor::Select { uid, dir, select }, .. }) = self.prompts.get(k) {
+            let (uid, dir, select) = (*uid, dir.clone(), *select);
+            self.prompts.remove(k);
+            return self.select_pattern(uid, &dir, &text, select);
+        }
         // Renaming to the current name: nothing to do.
         if matches!(self.prompts.get(k), Some(OpenPrompt { what: PromptFor::Rename { old, .. }, .. }) if *old == text) {
             self.prompts.remove(k);
@@ -890,6 +916,7 @@ impl XcmdApp {
         }
         let (Some(host), Some(open)) = (&self.host, self.prompts.get_mut(k)) else { return };
         match &open.what {
+            PromptFor::Select { .. } => {}
             PromptFor::Rename { uid, dir, old, .. } => {
                 let id = host.next_id();
                 match host.send(&Request::Rename { id, path: dir.clone(), name: old.clone(), to: text }) {
@@ -1081,6 +1108,58 @@ impl XcmdApp {
         }
     }
 
+    /// `+` / `-`: asks for a pattern, then selects (or deselects) the items
+    /// of the active panel that match.
+    fn start_select(&mut self, ctx: &egui::Context, select: bool) {
+        let p = self.panel(self.active);
+        let (uid, dir, label) = (p.uid, p.listing.path.clone(), p.tab_label());
+        if self.focus_prompt(ctx, |w| matches!(w, PromptFor::Select { uid: u, .. } if *u == uid)) {
+            return;
+        }
+        let verb = if select { "Select" } else { "Deselect" };
+        let place = if dir.is_empty() { "Drives".to_owned() } else { dir.clone() };
+        let prompt = Prompt::new(
+            PromptText {
+                title: format!("{verb} in {label}"),
+                context_label: if select { "Select in" } else { "Deselect in" },
+                context: place,
+                context_is_dir: true,
+                label: "Pattern (several: separate with ;)",
+                action: verb,
+                busy_action: verb,
+            },
+            self.last_pattern.clone(),
+        );
+        self.open_prompt(ctx, PromptFor::Select { uid, dir, select }, prompt);
+    }
+
+    fn select_pattern(&mut self, uid: u64, dir: &str, text: &str, select: bool) {
+        let Some(pattern) = Pattern::parse(text) else { return };
+        self.last_pattern = text.trim().to_owned();
+        let Some((s, t)) = self.tab_index(uid) else { return };
+        let p = &mut self.sides[s].tabs[t];
+        if p.listing.path != dir {
+            return self.toast("That panel shows another folder now");
+        }
+        let names = p.matching(&pattern);
+        let n = names.len();
+        for name in names {
+            if select {
+                p.selected.insert(name);
+            } else {
+                p.selected.remove(&name);
+            }
+        }
+        let total = p.selected.len();
+        let verb = if select { "Selected" } else { "Deselected" };
+        let msg = match (select, total) {
+            (true, t) if t == n => format!("{verb} {}", fmt::plural(n, "item", "items")),
+            (_, 0) => format!("{verb} {}; nothing is selected", fmt::plural(n, "item", "items")),
+            _ => format!("{verb} {}; {total} selected in all", fmt::plural(n, "item", "items")),
+        };
+        self.toast(msg);
+    }
+
     /// F8 / Delete (to the trash, if the plugin has one), Shift+F8 /
     /// Shift+Delete (permanently): asks in a dialog window, which then
     /// shows the progress.
@@ -1093,20 +1172,27 @@ impl XcmdApp {
         if p.listing.path.is_empty() {
             return self.toast("Drives can't be deleted");
         }
-        let (name, is_dir) = match p.item(p.cursor) {
-            Some(Item::Row(r)) => (r.entry.name.clone(), r.entry.is_dir()),
-            Some(Item::Up) => return self.toast("The parent folder can't be deleted from here"),
-            None => return self.toast("Select an item to delete it"),
-        };
-        let (uid, dir, full) = (p.uid, p.listing.path.clone(), path::join(&p.listing.path, &name, &p.sep));
-        // One dialog per item: again brings it back to the front.
-        if let Some(o) = self.deletes.iter().find(|o| o.dir == dir && o.name == name) {
+        // The selection, or else the item under the cursor.
+        let targets = p.targets();
+        if targets.is_empty() {
+            return self.toast("Select an item to delete it");
+        }
+        let (uid, dir) = (p.uid, p.listing.path.clone());
+        let names: Vec<String> = targets.iter().map(|(n, _)| n.clone()).collect();
+        // One dialog per set of items: again brings it back to the front.
+        if let Some(o) = self.deletes.iter().find(|o| o.dir == dir && o.names == names) {
             return o.win.focus(ctx);
         }
-        let title = if trash { format!("Move {name} to the {TRASH}") } else { format!("Delete {name}") };
+        let (title, dlg) = if let [(name, is_dir)] = &targets[..] {
+            let title = if trash { format!("Move {name} to the {TRASH}") } else { format!("Delete {name}") };
+            (title, DeleteDialog::new(path::join(&dir, name, &p.sep), *is_dir, None, trash))
+        } else {
+            let n = targets.len();
+            let title = if trash { format!("Move {n} items to the {TRASH}") } else { format!("Delete {n} items") };
+            (title, DeleteDialog::new(dir.clone(), true, Some(Several::new(&targets)), trash))
+        };
         let win = self.new_window(ctx, title);
-        let dlg = DeleteDialog::new(full, is_dir, trash);
-        self.deletes.push(OpenDelete { uid, dir, name, dlg, win, req: None, started: Instant::now() });
+        self.deletes.push(OpenDelete { uid, dir, names, dlg, win, req: None, started: Instant::now() });
     }
 
     /// Draws the Delete dialogs and acts on what was done in them.
@@ -1143,7 +1229,7 @@ impl XcmdApp {
             }
             DeleteAction::Start => {
                 let id = host.next_id();
-                let req = Request::Delete { id, path: o.dir.clone(), names: vec![o.name.clone()], trash: o.dlg.trash };
+                let req = Request::Delete { id, path: o.dir.clone(), names: o.names.clone(), trash: o.dlg.trash };
                 match host.send(&req) {
                     Ok(()) => {
                         o.req = Some(id);
@@ -1177,25 +1263,40 @@ impl XcmdApp {
         let Some(k) = self.deletes.iter().position(|o| o.req == Some(req)) else { return };
         self.deletes[k].req = None;
         let o = &self.deletes[k];
-        let name = o.name.clone();
+        let names = o.names.clone();
         let (trash, done, skipped, is_dir) = (o.dlg.trash, o.dlg.done, o.dlg.skipped, o.dlg.is_dir);
-        // Whatever happened, the item's contents may have changed.
-        self.forget_below(uid, dir, &name);
+        // Whatever happened, the items' contents may have changed.
+        for name in &names {
+            self.forget_below(uid, dir, name);
+        }
         match error {
             None => {
                 self.deletes.remove(k);
-                let gone = self.tab_index(uid).is_some_and(|(s, t)| {
+                // Rows still there are items (partly) skipped.
+                let left = self.tab_index(uid).map_or(0, |(s, t)| {
                     let l = &self.sides[s].tabs[t].listing;
-                    l.path != dir || l.row_by_name(&name).is_none()
+                    if l.path != dir {
+                        0
+                    } else {
+                        names.iter().filter(|n| l.row_by_name(n).is_some()).count()
+                    }
                 });
-                self.toast(match (gone, trash) {
-                    (true, true) => format!("Moved “{name}” to the {TRASH}"),
-                    (true, false) => format!("Deleted “{name}”"),
-                    (false, _) if is_dir => format!(
+                let gone = names.len() - left;
+                let moved = if trash { format!("Moved to the {TRASH}") } else { "Deleted".to_owned() };
+                self.toast(match (&names[..], left) {
+                    ([name], 0) if trash => format!("Moved “{name}” to the {TRASH}"),
+                    ([name], 0) => format!("Deleted “{name}”"),
+                    ([name], _) if is_dir => format!(
                         "“{name}” was not deleted completely: {} skipped",
                         fmt::plural(skipped as usize, "item", "items")
                     ),
-                    (false, _) => format!("“{name}” was skipped"),
+                    ([name], _) => format!("“{name}” was skipped"),
+                    (_, 0) => format!("{moved}: {}", fmt::plural(gone, "item", "items")),
+                    (_, _) => format!(
+                        "{moved}: {gone} of {}; {} skipped",
+                        fmt::plural(names.len(), "item", "items"),
+                        fmt::plural(skipped as usize, "item", "items")
+                    ),
                 });
             }
             Some((code, _)) if code.as_deref() == Some(code::CANCELLED) => {
@@ -1263,6 +1364,15 @@ impl XcmdApp {
             CommandId::NewFolder => self.start_new_folder(ctx),
             CommandId::Rename => self.start_rename(ctx),
             CommandId::Delete => self.start_delete(ctx, false),
+            CommandId::SelectAll => {
+                self.panel_mut(a).select_all(true);
+            }
+            CommandId::DeselectAll => {
+                self.panel_mut(a).select_all(false);
+            }
+            CommandId::InvertSelection => self.panel_mut(a).invert_selection(),
+            CommandId::SelectPattern => self.start_select(ctx, true),
+            CommandId::DeselectPattern => self.start_select(ctx, false),
             CommandId::DeletePermanently => self.start_delete(ctx, true),
             CommandId::SwitchPanel => self.active = 1 - a,
             CommandId::SwapPanels => {
@@ -1369,6 +1479,14 @@ impl XcmdApp {
                 KeyAction::Move(m) => {
                     let a = self.active;
                     self.panel_mut(a).move_cursor(m);
+                }
+                KeyAction::Extend(m) => {
+                    let a = self.active;
+                    self.panel_mut(a).extend(m);
+                }
+                KeyAction::Toggle(advance) => {
+                    let a = self.active;
+                    self.panel_mut(a).toggle_at_cursor(advance);
                 }
                 KeyAction::Run(c) => self.run(ctx, c),
             }
@@ -1833,6 +1951,10 @@ impl eframe::App for XcmdApp {
 
 enum KeyAction {
     Move(Move),
+    /// Shift+movement: move and select the range.
+    Extend(Move),
+    /// Insert (true: also move down) / Space.
+    Toggle(bool),
     Run(CommandId),
 }
 
@@ -1844,6 +1966,13 @@ fn event_action(e: &egui::Event, held: Modifiers) -> Option<KeyAction> {
     match e {
         egui::Event::Key { key, pressed: true, modifiers, .. } => key_action(*key, *modifiers),
         egui::Event::Cut if held.shift && !held.command => key_action(Key::Delete, held),
+        // Typed `+`, `-`, `*` (also on the numpad), as in Total Commander.
+        egui::Event::Text(t) if !held.command => match t.as_str() {
+            "+" => Some(KeyAction::Run(CommandId::SelectPattern)),
+            "-" => Some(KeyAction::Run(CommandId::DeselectPattern)),
+            "*" => Some(KeyAction::Run(CommandId::InvertSelection)),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1866,6 +1995,8 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
             Key::H => R(C::ToggleHidden),
             Key::U => R(C::SwapPanels),
             Key::T if m.shift => R(C::ReopenTab),
+            Key::A if m.shift => R(C::DeselectAll),
+            Key::A => R(C::SelectAll),
             Key::T => R(C::NewTab),
             Key::W => R(C::CloseTab),
             Key::Tab if m.shift => R(C::PrevTab),
@@ -1889,7 +2020,25 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
             _ => return None,
         });
     }
+    use KeyAction::{Extend as E, Toggle as T};
+    if m.shift {
+        let extend = match key {
+            Key::ArrowUp => Some(Move::Up),
+            Key::ArrowDown => Some(Move::Down),
+            Key::PageUp => Some(Move::PageUp),
+            Key::PageDown => Some(Move::PageDown),
+            Key::Home => Some(Move::Home),
+            Key::End => Some(Move::End),
+            _ => None,
+        };
+        if let Some(mv) = extend {
+            return Some(E(mv));
+        }
+    }
     Some(match key {
+        Key::Insert => T(true),
+        Key::Space => T(false),
+        Key::Escape => R(C::DeselectAll),
         Key::F1 => R(C::ShowPalette),
         Key::F2 => R(C::Rename),
         Key::F5 => R(C::Refresh),
@@ -1961,5 +2110,14 @@ mod key_tests {
         assert!(matches!(event_action(&egui::Event::Cut, shift), Some(KeyAction::Run(CommandId::DeletePermanently))));
         assert!(event_action(&egui::Event::Cut, ctrl()).is_none());
         assert!(event_action(&egui::Event::Cut, none).is_none(), "a keyboard's own Cut key");
+        assert!(matches!(key_action(Key::ArrowDown, shift), Some(KeyAction::Extend(Move::Down))));
+        assert!(matches!(key_action(Key::End, shift), Some(KeyAction::Extend(Move::End))));
+        assert!(matches!(key_action(Key::Insert, none), Some(KeyAction::Toggle(true))));
+        assert!(matches!(key_action(Key::Space, none), Some(KeyAction::Toggle(false))));
+        assert!(matches!(key_action(Key::A, ctrl()), Some(KeyAction::Run(CommandId::SelectAll))));
+        let text = |t: &str| egui::Event::Text(t.into());
+        assert!(matches!(event_action(&text("+"), none), Some(KeyAction::Run(CommandId::SelectPattern))));
+        assert!(matches!(event_action(&text("*"), none), Some(KeyAction::Run(CommandId::InvertSelection))));
+        assert!(event_action(&text("a"), none).is_none());
     }
 }

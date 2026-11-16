@@ -11,7 +11,7 @@
 use eframe::egui::{self, vec2, Id, Key, Margin, Modifiers, RichText, Rounding, Sense, Stroke, Ui};
 use xcmd_protocol::{ask, Choice};
 
-use crate::dialog::{context_box, footer, heading, Button};
+use crate::dialog::{caption, context_box, footer, heading, Button};
 use crate::fmt;
 use crate::theme::Theme;
 
@@ -54,12 +54,45 @@ pub enum DeleteAction {
     Answer { q: u64, choice: String, all: bool },
 }
 
+/// Several items of one folder (else the dialog is about one item).
+pub struct Several {
+    pub dirs: usize,
+    pub files: usize,
+    /// The first few names, e.g. "a.txt, b.txt, docs and 9 more".
+    pub names: String,
+}
+
+impl Several {
+    pub fn new(items: &[(String, bool)]) -> Self {
+        const SHOWN: usize = 4;
+        let dirs = items.iter().filter(|(_, d)| *d).count();
+        let names: Vec<&str> = items.iter().take(SHOWN).map(|(n, _)| n.as_str()).collect();
+        let more = items.len().saturating_sub(SHOWN);
+        let mut text = names.join(", ");
+        if more > 0 {
+            text.push_str(&format!(" and {more} more"));
+        }
+        Several { dirs, files: items.len() - dirs, names: text }
+    }
+
+    /// "3 folders and 9 files", "2 files".
+    pub fn what(&self) -> String {
+        match (self.dirs, self.files) {
+            (0, f) => fmt::plural(f, "file", "files"),
+            (d, 0) => fmt::plural(d, "folder", "folders"),
+            (d, f) => format!("{} and {}", fmt::plural(d, "folder", "folders"), fmt::plural(f, "file", "files")),
+        }
+    }
+}
+
 pub struct DeleteDialog {
     /// Move to the trash (else delete permanently).
     pub trash: bool,
-    /// Full path of the item and whether it's a folder.
+    /// One item: its full path and whether it's a folder. Several: the
+    /// folder they are in.
     pub path: String,
     pub is_dir: bool,
+    pub several: Option<Several>,
     pub stage: Stage,
     pub done: u64,
     pub total: Option<u64>,
@@ -74,11 +107,13 @@ pub struct DeleteDialog {
 }
 
 impl DeleteDialog {
-    pub fn new(path: String, is_dir: bool, trash: bool) -> Self {
+    /// One item at `path`, or `several` items in folder `path`.
+    pub fn new(path: String, is_dir: bool, several: Option<Several>, trash: bool) -> Self {
         DeleteDialog {
             trash,
             path,
-            is_dir,
+            is_dir: is_dir || several.is_some(),
+            several,
             stage: Stage::Confirm,
             done: 0,
             total: None,
@@ -122,7 +157,11 @@ impl DeleteDialog {
 
     pub fn ui(&mut self, ui: &mut Ui, theme: &Theme, own_window: bool) -> Option<DeleteAction> {
         let ctx = ui.ctx().clone();
-        let what = if self.is_dir { "folder" } else { "file" };
+        let what = match &self.several {
+            Some(_) => "items",
+            None if self.is_dir => "folder",
+            None => "file",
+        };
         if (own_window || self.has_focus) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             return Some(match self.stage {
                 Stage::Confirm | Stage::Failed(_) => DeleteAction::Close,
@@ -133,14 +172,18 @@ impl DeleteDialog {
         let mut action = None;
         match &mut self.stage {
             Stage::Confirm => {
-                let everything = if self.is_dir { " and everything in it" } else { "" };
+                let this = match &self.several {
+                    Some(s) => format!("these {}", s.what()),
+                    None if self.is_dir => "this folder and everything in it".to_owned(),
+                    None => "this file".to_owned(),
+                };
                 let title = if self.trash {
-                    format!("Move this {what}{everything} to the {TRASH}?")
+                    format!("Move {this} to the {TRASH}?")
                 } else {
-                    format!("Delete this {what}{everything} permanently?")
+                    format!("Delete {this} permanently?")
                 };
                 heading(ui, theme, &title);
-                context_box(ui, theme, &self.path, self.is_dir);
+                self.target(ui, theme);
                 ui.add_space(10.0);
                 let (note, color) = if self.trash {
                     (format!("You can restore it from the {TRASH}."), theme.muted)
@@ -166,7 +209,7 @@ impl DeleteDialog {
                 let stopping = matches!(self.stage, Stage::Stopping);
                 let title = if stopping { "Stopping…".to_owned() } else { format!("{}…", self.running_title()) };
                 heading(ui, theme, &title);
-                context_box(ui, theme, &self.path, self.is_dir);
+                self.target(ui, theme);
                 ui.add_space(12.0);
                 progress_bar(ui, theme, self.total.map(|t| if t == 0 { 1.0 } else { self.done as f32 / t as f32 }));
                 ui.add_space(6.0);
@@ -217,8 +260,13 @@ impl DeleteDialog {
                 }
             }
             Stage::Failed(message) => {
-                heading(ui, theme, &format!("The {what} could not be deleted"));
-                context_box(ui, theme, &self.path, self.is_dir);
+                let message = message.clone();
+                let title = match &self.several {
+                    Some(_) => "Not everything could be deleted".to_owned(),
+                    None => format!("The {what} could not be deleted"),
+                };
+                heading(ui, theme, &title);
+                self.target(ui, theme);
                 ui.add_space(10.0);
                 ui.add(egui::Label::new(RichText::new(message.as_str()).size(12.5).color(theme.error)).wrap());
                 ui.add_space(16.0);
@@ -234,6 +282,21 @@ impl DeleteDialog {
             }
         }
         action
+    }
+}
+
+impl DeleteDialog {
+    /// What it acts on: the item's full path, or the folder and the names.
+    fn target(&self, ui: &mut Ui, theme: &Theme) {
+        match &self.several {
+            None => context_box(ui, theme, &self.path, self.is_dir),
+            Some(s) => {
+                caption(ui, theme, "In");
+                context_box(ui, theme, &self.path, true);
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new(&s.names).size(12.5).color(theme.muted)).wrap());
+            }
+        }
     }
 }
 

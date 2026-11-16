@@ -64,6 +64,14 @@ pub enum PanelAction {
     Sort(String),
 }
 
+/// Where a Shift range started, what was selected before it, and whether
+/// it selects or deselects.
+struct Anchor {
+    at: usize,
+    base: HashSet<String>,
+    select: bool,
+}
+
 #[derive(Clone, Copy)]
 pub enum Move {
     Up,
@@ -115,6 +123,11 @@ pub struct Panel {
     /// The click that ended a sticky autoscroll: its release must not also
     /// select or open a row.
     swallow_click: bool,
+    /// Selected items, by name (what Delete and other commands act on; the
+    /// cursor item when empty). Kept while the folder is re-read.
+    pub selected: HashSet<String>,
+    /// A Shift+arrow (or Shift+click) range in progress.
+    anchor: Option<Anchor>,
 }
 
 impl Panel {
@@ -139,11 +152,18 @@ impl Panel {
             last_refresh: Instant::now(),
             autoscroll: None,
             swallow_click: false,
+            selected: HashSet::new(),
+            anchor: None,
         }
     }
 
-    /// Replaces the listing (navigation) and positions the cursor.
+    /// Replaces the listing (navigation) and positions the cursor. The
+    /// selection is kept only when it is the same folder again (refresh).
     pub fn reset(&mut self, listing: Listing, select: Option<String>) {
+        if listing.path != self.listing.path {
+            self.selected.clear();
+        }
+        self.anchor = None;
         self.listing = listing;
         self.cursor = 0;
         self.scroll_offset = 0.0;
@@ -219,6 +239,170 @@ impl Panel {
             self.cursor = max;
             self.scroll_to_cursor = true;
         }
+        // Items that are gone (deleted, renamed) can't stay selected; while
+        // the folder is still being read they may just not be back yet.
+        if !self.listing.is_loading() && !self.selected.is_empty() {
+            let listing = &self.listing;
+            self.selected.retain(|n| listing.row_by_name(n).is_some());
+        }
+    }
+
+    // ---------------------------------------------------------- selection --
+
+    /// Name of the item at UI row `i` (not "..").
+    fn name_at(&self, i: usize) -> Option<&str> {
+        match self.item(i)? {
+            Item::Row(r) => Some(r.entry.name.as_str()),
+            Item::Up => None,
+        }
+    }
+
+    /// Insert / Space: selects or deselects the item under the cursor;
+    /// Insert also moves down.
+    pub fn toggle_at_cursor(&mut self, advance: bool) {
+        self.anchor = None;
+        if let Some(name) = self.name_at(self.cursor).map(str::to_owned) {
+            if !self.selected.remove(&name) {
+                self.selected.insert(name);
+            }
+        }
+        if advance {
+            self.move_cursor(Move::Down);
+        }
+    }
+
+    /// Shift+arrows: moves, and selects the range from where the Shift
+    /// movement started to the cursor, or deselects it if that first item
+    /// was selected. Items the range leaves again get their old state back.
+    pub fn extend(&mut self, m: Move) {
+        self.start_range();
+        self.move_cursor_keep_anchor(m);
+        self.apply_range();
+    }
+
+    /// Shift+click on UI row `i`: the same, from the cursor to row `i`.
+    pub fn extend_to(&mut self, i: usize) {
+        self.start_range();
+        self.cursor = i;
+        self.pending_select = None;
+        self.apply_range();
+    }
+
+    fn start_range(&mut self) {
+        if self.anchor.is_none() {
+            // Starting on a selected item deselects; elsewhere (also "..") selects.
+            let on_selected = self.name_at(self.cursor).is_some_and(|n| self.selected.contains(n));
+            self.anchor = Some(Anchor { at: self.cursor, base: self.selected.clone(), select: !on_selected });
+        }
+    }
+
+    fn apply_range(&mut self) {
+        let Some(a) = &self.anchor else { return };
+        let mut sel = a.base.clone();
+        for i in a.at.min(self.cursor)..=a.at.max(self.cursor) {
+            if let Some(n) = self.name_at(i) {
+                if a.select {
+                    sel.insert(n.to_owned());
+                } else {
+                    sel.remove(n);
+                }
+            }
+        }
+        self.selected = sel;
+    }
+
+    /// Ctrl+click on UI row `i`.
+    pub fn toggle_at(&mut self, i: usize) {
+        self.cursor = i;
+        self.pending_select = None;
+        self.toggle_at_cursor(false);
+    }
+
+    /// Selects (or deselects) every visible item; returns how many changed.
+    pub fn select_all(&mut self, select: bool) -> usize {
+        self.anchor = None;
+        let before = self.selected.len();
+        if select {
+            for i in 0..self.listing.len() {
+                if let Some(r) = self.listing.get(i) {
+                    self.selected.insert(r.entry.name.clone());
+                }
+            }
+            self.selected.len() - before
+        } else {
+            self.selected.clear();
+            before
+        }
+    }
+
+    /// `*`: selected items become unselected and the other way round.
+    pub fn invert_selection(&mut self) {
+        self.anchor = None;
+        let mut sel = HashSet::new();
+        for i in 0..self.listing.len() {
+            if let Some(r) = self.listing.get(i) {
+                if !self.selected.contains(&r.entry.name) {
+                    sel.insert(r.entry.name.clone());
+                }
+            }
+        }
+        self.selected = sel;
+    }
+
+    /// The visible items `pattern` matches.
+    pub fn matching(&self, pattern: &xcmd_core::select::Pattern) -> Vec<String> {
+        (0..self.listing.len())
+            .filter_map(|i| self.listing.get(i))
+            .filter(|r| pattern.matches(&r.entry.name, r.entry.is_dir()))
+            .map(|r| r.entry.name.clone())
+            .collect()
+    }
+
+    /// How many folders and files `pattern` matches.
+    pub fn matching_counts(&self, pattern: &xcmd_core::select::Pattern) -> (usize, usize) {
+        (0..self.listing.len()).filter_map(|i| self.listing.get(i)).fold((0, 0), |(d, f), r| {
+            match (pattern.matches(&r.entry.name, r.entry.is_dir()), r.entry.is_dir()) {
+                (false, _) => (d, f),
+                (true, true) => (d + 1, f),
+                (true, false) => (d, f + 1),
+            }
+        })
+    }
+
+    /// What a command acts on: the selected items in list order, or else
+    /// the item under the cursor. Each with whether it's a folder.
+    pub fn targets(&self) -> Vec<(String, bool)> {
+        if self.selected.is_empty() {
+            return match self.item(self.cursor) {
+                Some(Item::Row(r)) => vec![(r.entry.name.clone(), r.entry.is_dir())],
+                _ => Vec::new(),
+            };
+        }
+        (0..self.listing.len())
+            .filter_map(|i| self.listing.get(i))
+            .filter(|r| self.selected.contains(&r.entry.name))
+            .map(|r| (r.entry.name.clone(), r.entry.is_dir()))
+            .collect()
+    }
+
+    /// Folders, files and bytes selected (as the footer shows them).
+    fn selection_stats(&self) -> (usize, usize, u64) {
+        let columns = self.listing.columns();
+        let size_slot = columns.of_type(ColumnType::Size).and_then(|c| columns.slots[c]);
+        let (mut dirs, mut files, mut bytes) = (0, 0, 0u64);
+        for name in &self.selected {
+            if let Some(r) = self.listing.row_by_name(name) {
+                if r.entry.is_dir() {
+                    dirs += 1;
+                } else {
+                    files += 1;
+                    if let Some(slot) = size_slot {
+                        bytes += r.entry.value(slot).as_i64().unwrap_or(0).max(0) as u64;
+                    }
+                }
+            }
+        }
+        (dirs, files, bytes)
     }
 
     /// Applies pending changes, throttled while loading or while lazy values
@@ -245,6 +429,11 @@ impl Panel {
     }
 
     pub fn move_cursor(&mut self, m: Move) {
+        self.anchor = None;
+        self.move_cursor_keep_anchor(m);
+    }
+
+    fn move_cursor_keep_anchor(&mut self, m: Move) {
         let n = self.ui_len();
         if n == 0 {
             return;
@@ -425,6 +614,7 @@ impl Panel {
         let list_id = Id::new(("xcmd-list", idx));
         ctx.accesskit_node_builder(list_id, |b| {
             b.set_role(accesskit::Role::ListBox);
+            b.set_multiselectable();
             b.set_bounds(ak_rect(list_rect));
             let side = if idx == 0 { "Left" } else { "Right" };
             let mut name = format!("{side} panel, {}", self.display_path());
@@ -553,7 +743,20 @@ impl Panel {
             return (format!("Error: {msg}"), theme.error);
         }
         let s = self.listing.stats();
-        let mut parts = vec![fmt::plural(s.dirs, "folder", "folders"), fmt::plural(s.files, "file", "files")];
+        let mut parts = Vec::new();
+        if !self.selected.is_empty() {
+            let (dirs, files, bytes) = self.selection_stats();
+            let mut what = vec![];
+            if dirs > 0 {
+                what.push(fmt::plural(dirs, "folder", "folders"));
+            }
+            if files > 0 {
+                what.push(fmt::plural(files, "file", "files"));
+                what.push(fmt::size(bytes));
+            }
+            parts.push(format!("Selected: {}", what.join(", ")));
+        }
+        parts.extend([fmt::plural(s.dirs, "folder", "folders"), fmt::plural(s.files, "file", "files")]);
         if s.files > 0 {
             parts.push(fmt::size(s.bytes));
         }
@@ -618,6 +821,29 @@ impl Panel {
         }
 
         let row_rect = rect.shrink2(vec2(4.0, 1.0));
+        let marked = name != UP_NAME && self.selected.contains(&name);
+        // The selection's bar, drawn after the cursor (see below).
+        let mut selection_edge = None;
+        if marked {
+            // Adjacent selected rows form one band: a light tint, with a bar
+            // along its left edge (drawn below, after the cursor), rounded only
+            // at the run's ends. Where the run goes on, the band reaches past
+            // this row, so the row's clip hides the seam between them.
+            let is_marked = |j: usize| self.name_at(j).is_some_and(|n| self.selected.contains(n));
+            let (prev, next) = (i > 0 && is_marked(i - 1), is_marked(i + 1));
+            let mut block = row_rect;
+            if prev {
+                block.min.y = rect.top() - 2.0;
+            }
+            if next {
+                block.max.y = rect.bottom() + 2.0;
+            }
+            let (top, bottom) = (if prev { 0.0 } else { 5.0 }, if next { 0.0 } else { 5.0 });
+            let rounding = egui::Rounding { nw: top, ne: top, sw: bottom, se: bottom };
+            // Lighter than the cursor's fill, which then stands out inside a run.
+            painter.rect_filled(block, rounding, theme.accent.gamma_multiply(if theme.dark { 0.12 } else { 0.045 }));
+            selection_edge = Some((block, top, bottom));
+        }
         if is_cursor && active {
             // Fill plus an outline: the outline gives the 3:1 contrast a
             // keyboard focus indicator needs; the fill alone would not.
@@ -628,14 +854,36 @@ impl Panel {
         } else if hover && resp.hovered() {
             painter.rect_filled(row_rect, 5.0, theme.hover);
         }
+        // The selection's bar: a shape, so being selected is not shown by
+        // colour only, and unlike the cursor's outline. Drawn over the cursor,
+        // so a selected item under the cursor still shows it is selected.
+        if let Some((block, top, bottom)) = selection_edge {
+            // 4 px: clearly thicker than the cursor's 1.5 px outline it covers.
+            // It reaches 1 px further out than that outline (and its
+            // anti-aliased edge), with corners one larger so they stay
+            // concentric with the cursor's 5 px ones. It is cut from a wider
+            // rounded shape (a 4 px wide one could only be rounded by 2 px);
+            // the cut starts well left of the bar, because clip rects snap to
+            // whole pixels and must not trim its outer edge.
+            let left = block.left() - 1.0;
+            let shape = Rect::from_min_max(pos2(left, block.top()), pos2(left + 14.0, block.bottom()));
+            let slice = Rect::from_min_max(pos2(left - 3.0, block.top() - 3.0), pos2(left + 5.0, block.bottom() + 3.0));
+            let round = |r: f32| if r > 0.0 { r + 1.0 } else { 0.0 };
+            ui.painter().with_clip_rect(slice.intersect(ui.clip_rect())).rect_filled(
+                shape,
+                egui::Rounding { nw: round(top), sw: round(bottom), ne: 0.0, se: 0.0 },
+                theme.accent,
+            );
+        }
 
         let left = rect.left();
         let cy = rect.center().y;
         // Hidden and not-yet-confirmed rows are dimmed (still AA contrast);
         // hidden ones are also italic so the cue does not rely on colour.
         let dim = hidden || stale;
-        let text_color = if dim { theme.muted } else { theme.text };
-        let meta_color = theme.muted;
+        // Selected: accent text, inside the outlined block drawn above.
+        let text_color = if marked { theme.selected_text } else if dim { theme.muted } else { theme.text };
+        let meta_color = if marked { theme.selected_text } else { theme.muted };
         let meta_font = FontId::proportional(12.5);
 
         for (c, cell) in layout.cells.iter().enumerate() {
@@ -661,7 +909,9 @@ impl Panel {
         ui.ctx().accesskit_node_builder(resp.id, |b| {
             b.set_role(accesskit::Role::ListBoxOption);
             b.set_name(label);
-            b.set_selected(is_cursor);
+            // The cursor is where the keyboard focus is; "selected" is the
+            // multi-selection.
+            b.set_selected(marked);
             b.set_position_in_set(i + 1);
             b.set_size_of_set(count);
             b.set_default_action_verb(accesskit::DefaultActionVerb::Open);
@@ -673,8 +923,16 @@ impl Panel {
             return;
         }
         if resp.clicked() || resp.double_clicked() {
-            self.cursor = i;
-            self.pending_select = None;
+            let m = ui.input(|i| i.modifiers);
+            if m.command {
+                self.toggle_at(i); // Ctrl+click (".." can't be selected)
+            } else if m.shift {
+                self.extend_to(i); // Shift+click
+            } else {
+                self.cursor = i;
+                self.anchor = None;
+                self.pending_select = None;
+            }
             actions.push(PanelAction::Focus);
         }
         if resp.double_clicked() {
