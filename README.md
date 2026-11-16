@@ -78,6 +78,27 @@ Going to another folder clears the selection; refreshing keeps it.
   for all. Deleting never follows links or junctions into other folders.
   Running deletions are also listed with the background tasks in the status
   bar.
+* **Copy (`F5`) and Move (`F6`):** copy or move the selected items (or else
+  the item under the cursor) to the folder shown in the other panel. The
+  window shows what is copied, in full, and the destination folder, which you
+  can change (also to a path relative to the current folder); a single item
+  can be given another name there. Enter starts. If a name is taken, the
+  window shows both items' size and date and asks: Overwrite, Overwrite if
+  older, Keep both (the copy becomes `report (2).pdf`), or Skip (the
+  default); tick "Do the same for the rest" to answer once for all. Folders
+  that exist on both sides are merged. Copying into the same folder makes a
+  copy next to the original, without asking. A folder is never copied into
+  itself.
+
+  Progress is shown in bytes, with the file being copied; Stop works at any
+  time, also inside a large file. A file is written under a temporary name
+  and renamed into place when complete, so an existing file is only ever
+  replaced by a complete copy and nothing half-copied is left behind.
+  Modification times and permissions are kept, and links are copied as
+  links. Moving within a drive just renames; across drives each item is
+  copied and its original deleted only once all of it was copied. When done,
+  the destination panel shows what arrived (a single item under the cursor);
+  moved items leave the source panel as each one finishes.
 
 All these windows work the same way. They don't block xcmd, and each stays tied
 to its folder or item, so you can keep browsing. `Tab` moves between the
@@ -211,7 +232,9 @@ XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 | `Backspace`, `Ctrl+PgUp`, `Alt+↑`  | Parent folder           |
 | `Tab`                       | Switch panel                   |
 | `Ctrl+L`                    | Go to path (also `~/…` and paths relative to the current folder) |
-| `F5`, `Ctrl+R`              | Refresh                        |
+| `Ctrl+R`                    | Refresh                        |
+| `F5`                        | Copy to the other panel        |
+| `F6`                        | Move to the other panel        |
 | `F7`                        | New folder                     |
 | `Shift+F6`, `F2`            | Rename                         |
 | `Insert`, `Space`           | Select / deselect (Insert also moves down) |
@@ -239,7 +262,7 @@ Click a column header to sort; click it again to reverse.
 
 The status bar shows the running background tasks (folder reads, Version
 lookups); click **Tasks** to see them and cancel any of them. A folder whose
-read was cancelled keeps what was read so far; `F5` reads it again.
+read was cancelled keeps what was read so far; `Ctrl+R` reads it again.
 
 Hold the mouse wheel button over a list and move the mouse up or down to
 scroll; the further from the starting point, the faster. A middle-click that

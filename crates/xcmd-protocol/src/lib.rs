@@ -44,6 +44,10 @@ pub mod op {
     pub const DELETE: &str = "delete";
     /// Move items to the trash / Recycle Bin (`delete` with `"trash":true`).
     pub const TRASH: &str = "trash";
+    /// Copy items to another folder of the same plugin (`copy`).
+    pub const COPY: &str = "copy";
+    /// Move items to another folder of the same plugin (`move`).
+    pub const MOVE: &str = "move";
 }
 
 /// Kinds of `ask` a plugin can send during a long operation. xcmd shows
@@ -57,6 +61,44 @@ pub mod ask {
     /// The item's volume has no trash; deleting would be permanent.
     /// Choices: `delete`, `skip`.
     pub const NO_TRASH: &str = "no_trash";
+    /// The destination already has an item of that name. The `ask` carries
+    /// both items' details (`src`, `dst`). Choices: `overwrite`, `skip`,
+    /// `keep_both` (copy under a new name), `overwrite_older`.
+    pub const EXISTS: &str = "exists";
+}
+
+/// Size and date of an item, in an `ask` (e.g. both sides of a name clash).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ItemInfo {
+    pub is_dir: bool,
+    /// Bytes (files).
+    pub size: Option<u64>,
+    /// Seconds since the Unix epoch.
+    pub modified: Option<i64>,
+}
+
+impl ItemInfo {
+    fn write_json(&self, out: &mut String) {
+        let mut o = ObjWriter::new(std::mem::take(out));
+        o.str("k", if self.is_dir { "d" } else { "f" });
+        if let Some(s) = self.size {
+            o.int("size", s as i64);
+        }
+        if let Some(m) = self.modified {
+            o.int("modified", m);
+        }
+        *out = o.finish();
+    }
+
+    fn from_json(v: Option<&Json>) -> Option<ItemInfo> {
+        let v = v?;
+        v.as_object()?;
+        Some(ItemInfo {
+            is_dir: v.get("k").and_then(Json::as_str) == Some("d"),
+            size: v.get("size").and_then(Json::as_u64),
+            modified: v.get("modified").and_then(Json::as_i64),
+        })
+    }
 }
 
 /// One answer an `ask` offers. Stopping the whole operation is always
@@ -569,6 +611,11 @@ pub enum Request {
     /// or moves them to the trash. A long operation: see [`Response::Progress`],
     /// [`Response::Item`] and [`Response::Ask`].
     Delete { id: u64, path: String, names: Vec<String>, trash: bool },
+    /// `{"id":8,"op":"copy","path":"/a","names":["x"],"dst":"/b","as":"y"}` —
+    /// copies (or with `"op":"move"`, moves) items of folder `path` into
+    /// folder `dst` (which may be relative to `path`). `as`: a new name, for
+    /// a single item. A long operation, like `delete`.
+    Copy { id: u64, path: String, names: Vec<String>, dst: String, rename_to: Option<String>, move_items: bool },
     /// `{"id":7,"op":"answer","target":6,"q":1,"choice":"skip","all":true}` —
     /// the user's answer to `ask` number `q` of request `target`; `all`:
     /// answer later questions of the same kind the same way. No response of
@@ -588,6 +635,7 @@ impl Request {
             | Request::Mkdir { id, .. }
             | Request::Rename { id, .. }
             | Request::Delete { id, .. }
+            | Request::Copy { id, .. }
             | Request::Answer { id, .. }
             | Request::Unknown { id, .. } => id,
         }
@@ -634,6 +682,15 @@ impl Request {
                 o.str("path", path);
                 o.str_array("names", names);
                 o.raw("trash", if *trash { "true" } else { "false" });
+            }
+            Request::Copy { path, names, dst, rename_to, move_items, .. } => {
+                o.str("op", if *move_items { "move" } else { "copy" });
+                o.str("path", path);
+                o.str_array("names", names);
+                o.str("dst", dst);
+                if let Some(n) = rename_to {
+                    o.str("as", n);
+                }
             }
             Request::Answer { target, q, choice, all, .. } => {
                 o.str("op", "answer");
@@ -687,6 +744,14 @@ impl Request {
                 names: str_array(v.get("names")),
                 trash: v.get("trash").and_then(Json::as_bool).unwrap_or(false),
             },
+            "copy" | "move" => Request::Copy {
+                id,
+                path: s("path").ok_or("missing \"path\"")?,
+                names: str_array(v.get("names")),
+                dst: s("dst").ok_or("missing \"dst\"")?,
+                rename_to: s("as"),
+                move_items: op == "move",
+            },
             "answer" => Request::Answer {
                 id,
                 target: v.get("target").and_then(Json::as_u64).ok_or("missing \"target\"")?,
@@ -737,12 +802,25 @@ pub enum Response {
         skipped: u64,
     },
     /// `{"id":6,"type":"item","name":"a.txt"}` — one of the request's
-    /// `names` is finished (deleted), so xcmd can remove its row at once.
-    Item { id: u64, name: String },
+    /// `names` is finished (deleted, copied, moved), so xcmd can update the
+    /// panels at once. `to`: the name it got at the destination, if that
+    /// differs (a new name, "keep both").
+    Item { id: u64, name: String, to: Option<String> },
     /// `{"id":6,"type":"ask","q":1,"kind":"readonly","name":"dir/f.txt","message":"…","choices":[{"key":"delete","label":"Delete"}],"all":true}`
     /// — the operation waits for an `answer` (see [`ask`]). `all`: the
     /// answer may be given for all later questions of this kind.
-    Ask { id: u64, q: u64, kind: String, name: String, message: String, choices: Vec<Choice>, all: bool },
+    /// `src` / `dst`: the two items of a name clash (`exists`).
+    Ask {
+        id: u64,
+        q: u64,
+        kind: String,
+        name: String,
+        message: String,
+        choices: Vec<Choice>,
+        all: bool,
+        src: Option<ItemInfo>,
+        dst: Option<ItemInfo>,
+    },
     /// `{"id":1,"type":"error","code":"access_denied","message":"Access denied"}`
     /// — ends a request. `code` is optional, see [`code`].
     Error { id: u64, message: String, code: Option<String> },
@@ -871,11 +949,14 @@ impl Response {
                 }
                 o.int("skipped", *skipped as i64);
             }
-            Response::Item { name, .. } => {
+            Response::Item { name, to, .. } => {
                 o.str("type", "item");
                 o.str("name", name);
+                if let Some(t) = to {
+                    o.str("to", t);
+                }
             }
-            Response::Ask { q, kind, name, message, choices, all, .. } => {
+            Response::Ask { q, kind, name, message, choices, all, src, dst, .. } => {
                 o.str("type", "ask");
                 o.int("q", *q as i64);
                 o.str("kind", kind);
@@ -895,6 +976,12 @@ impl Response {
                 }
                 out.push(']');
                 o.raw("all", if *all { "true" } else { "false" });
+                if let Some(i) = src {
+                    i.write_json(o.key("src"));
+                }
+                if let Some(i) = dst {
+                    i.write_json(o.key("dst"));
+                }
             }
             Response::Error { message, code, .. } => {
                 o.str("type", "error");
@@ -974,7 +1061,7 @@ impl Response {
                     skipped: n("skipped").unwrap_or(0),
                 }
             }
-            "item" => Response::Item { id, name: s("name").ok_or("missing \"name\"")? },
+            "item" => Response::Item { id, name: s("name").ok_or("missing \"name\"")?, to: s("to") },
             "ask" => Response::Ask {
                 id,
                 q: v.get("q").and_then(Json::as_u64).ok_or("missing \"q\"")?,
@@ -992,6 +1079,8 @@ impl Response {
                     })
                     .collect(),
                 all: v.get("all").and_then(Json::as_bool).unwrap_or(false),
+                src: ItemInfo::from_json(v.get("src")),
+                dst: ItemInfo::from_json(v.get("dst")),
             },
             "done" => Response::Done { id, path: s("path"), parent: s("parent"), name: s("name") },
             "error" => Response::Error {
@@ -1092,6 +1181,15 @@ mod tests {
             Request::Delete { id: 6, path: "/x".into(), names: vec!["a".into(), "b c".into()], trash: true },
             Request::Delete { id: 6, path: "/x".into(), names: vec![], trash: false },
             Request::Answer { id: 7, target: 6, q: 1, choice: "skip".into(), all: true },
+            Request::Copy {
+                id: 8,
+                path: "C:\\a".into(),
+                names: vec!["x".into(), "y z".into()],
+                dst: "..\\b".into(),
+                rename_to: None,
+                move_items: false,
+            },
+            Request::Copy { id: 9, path: "/a".into(), names: vec!["x".into()], dst: "/b".into(), rename_to: Some("w".into()), move_items: true },
         ];
         for r in reqs {
             let line = r.to_line();
@@ -1156,7 +1254,19 @@ mod tests {
                 skipped: 1,
             },
             Response::Progress { id: 6, done: 0, total: None, bytes: 0, total_bytes: None, current: None, skipped: 0 },
-            Response::Item { id: 6, name: "a.txt".into() },
+            Response::Item { id: 6, name: "a.txt".into(), to: None },
+            Response::Item { id: 8, name: "a.txt".into(), to: Some("a (2).txt".into()) },
+            Response::Ask {
+                id: 8,
+                q: 1,
+                kind: ask::EXISTS.into(),
+                name: "a.txt".into(),
+                message: "“a.txt” already exists".into(),
+                choices: vec![Choice::new("overwrite", "Overwrite"), Choice::new("skip", "Skip")],
+                all: true,
+                src: Some(ItemInfo { is_dir: false, size: Some(12), modified: Some(1_700_000_000) }),
+                dst: Some(ItemInfo { is_dir: true, size: None, modified: None }),
+            },
             Response::Ask {
                 id: 6,
                 q: 2,
@@ -1165,6 +1275,8 @@ mod tests {
                 message: "“f.txt” is read-only".into(),
                 choices: vec![Choice::new("delete", "Delete"), Choice::new("skip", "Skip")],
                 all: true,
+                src: None,
+                dst: None,
             },
             Response::Error { id: 1, message: "nope".into(), code: None },
             Response::Error { id: 1, message: "Folder not found".into(), code: Some(code::NOT_FOUND.into()) },

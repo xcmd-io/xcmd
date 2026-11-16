@@ -72,6 +72,15 @@ impl DialogWindow {
         }
     }
 
+    /// A wider window (e.g. for more buttons), still centred.
+    pub fn with_width(mut self, width: f32) -> Self {
+        if let Some(pos) = &mut self.pos {
+            pos.x -= (width - self.size.x) / 2.0;
+        }
+        self.size.x = width;
+        self
+    }
+
     /// Brings the window to the front.
     pub fn focus(&self, ctx: &Context) {
         ctx.send_viewport_cmd_to(self.viewport, egui::ViewportCommand::Focus);
@@ -95,6 +104,7 @@ impl DialogWindow {
         }
         let title = self.title.clone();
         let id = Id::new(self.viewport);
+        let width = self.size.x;
         let (shown, embedded, height) = ctx.show_viewport_immediate(self.viewport, builder, |ctx, class| {
             if class == egui::ViewportClass::Embedded {
                 // No second window on this platform: an egui window inside
@@ -103,7 +113,7 @@ impl DialogWindow {
                     .id(id)
                     .collapsible(false)
                     .resizable(false)
-                    .default_width(WIDTH - 32.0)
+                    .default_width(width - 32.0)
                     .show(ctx, |ui| contents(ui, false));
                 let inner = shown.and_then(|r| r.inner);
                 return (Shown { inner, close_requested: false }, true, 0.0);
@@ -230,15 +240,18 @@ pub fn footer(ui: &mut Ui, theme: &Theme, own_window: bool, buttons: &[Button<'_
     ui.add_space(12.0);
     // Widths first, to right-align the row.
     let font = egui::TextStyle::Button.resolve(ui.style());
-    let widths: Vec<f32> = buttons
-        .iter()
-        .map(|b| {
-            let text = ui.fonts(|f| f.layout_no_wrap(b.label.to_owned(), font.clone(), Color32::WHITE).size().x);
-            (text + 28.0).max(BUTTON.x)
-        })
-        .collect();
     let gap = 8.0;
-    let total: f32 = widths.iter().sum::<f32>() + gap * buttons.len().saturating_sub(1) as f32;
+    let gaps = gap * buttons.len().saturating_sub(1) as f32;
+    let text: Vec<f32> = buttons
+        .iter()
+        .map(|b| ui.fonts(|f| f.layout_no_wrap(b.label.to_owned(), font.clone(), Color32::WHITE).size().x) + 28.0)
+        .collect();
+    // The usual width, unless that doesn't fit (many buttons): just the text's.
+    let mut widths: Vec<f32> = text.iter().map(|w| w.max(BUTTON.x)).collect();
+    if widths.iter().sum::<f32>() + gaps > ui.available_width() {
+        widths = text.iter().map(|w| w.max(64.0)).collect();
+    }
+    let total: f32 = widths.iter().sum::<f32>() + gaps;
     let mut out = Vec::with_capacity(buttons.len());
     let row = vec2(ui.available_width(), BUTTON.y);
     ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {

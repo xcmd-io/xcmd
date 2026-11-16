@@ -20,7 +20,7 @@ use crate::palette::{CommandId, DynCommand, Outcome, Palette};
 use crate::tabs::{tab_bar, TabAction, TabInfo};
 use crate::panel::{Item, Move, Panel, PanelAction};
 use crate::placement::{Restorer, WindowGeometry};
-use crate::delete_dlg::{DeleteAction, DeleteDialog, Question, Several, Stage, TRASH};
+use crate::op_dlg::{Destination, Op, OpAction, OpDialog, Question, Several, Stage, TRANSFER_WIDTH, TRASH};
 use crate::dialog::{DialogWindow, WindowEnv};
 use crate::owner;
 use crate::prompt::{folder_preview, Prompt, PromptOutcome, PromptText};
@@ -56,8 +56,9 @@ enum Pending {
     Mkdir { uid: u64, dir: String, typed: String },
     /// `rename` of `old` in folder `dir`, from tab `uid`.
     Rename { uid: u64, dir: String, old: String },
-    /// `delete` in folder `dir`, from tab `uid` (its dialog has the details).
-    Delete { uid: u64, dir: String },
+    /// `delete`, `copy` or `move` of items of folder `dir`, from tab `uid`
+    /// (its dialog has the details).
+    Op { uid: u64, dir: String },
 }
 
 /// What the open prompt dialog asks for.
@@ -81,17 +82,22 @@ struct OpenPrompt {
     win: DialogWindow,
 }
 
-/// The Delete dialog of one item or several: confirmation, then progress.
-struct OpenDelete {
+/// The dialog of a Delete, Copy or Move of one item or several:
+/// confirmation, then progress.
+struct OpenOp {
     /// Tab it was started from, folder and items.
     uid: u64,
     dir: String,
     names: Vec<String>,
-    dlg: DeleteDialog,
+    /// Those of `names` that are folders (a folder can't go into itself).
+    folders: Vec<String>,
+    dlg: OpDialog,
     win: DialogWindow,
-    /// The `delete` request, once started.
+    /// The request, once started.
     req: Option<u64>,
     started: Instant,
+    /// Copy, Move: the names the finished items have at the destination.
+    arrived: Vec<String>,
 }
 
 /// One side of the window: its tabs and which one is shown.
@@ -133,7 +139,7 @@ pub struct XcmdApp {
     /// Open dialogs (New folder…), each in its own window.
     prompts: Vec<OpenPrompt>,
     /// Open Delete dialogs (and the deletions they run).
-    deletes: Vec<OpenDelete>,
+    ops: Vec<OpenOp>,
     next_prompt: u64,
     /// The last pattern used to select items (offered again).
     last_pattern: String,
@@ -252,7 +258,7 @@ impl XcmdApp {
             started: HashMap::new(),
             palette: Palette::new(),
             prompts: Vec::new(),
-            deletes: Vec::new(),
+            ops: Vec::new(),
             next_prompt: 0,
             main_window: None,
             focus_viewport: None,
@@ -416,7 +422,7 @@ impl XcmdApp {
         self.pending.retain(|_, p| match p {
             Pending::List(u) | Pending::Details(u, ..) => *u != closed.uid,
             // Still applied to other tabs showing the folder.
-            Pending::Mkdir { .. } | Pending::Rename { .. } | Pending::Delete { .. } => true,
+            Pending::Mkdir { .. } | Pending::Rename { .. } | Pending::Op { .. } => true,
         });
         let path = closed.listing.path.clone();
         if closed.listing.row_count() > 0 || closed.listing.state == LoadState::Complete {
@@ -553,7 +559,7 @@ impl XcmdApp {
                         o.req = None;
                         o.prompt.refused("The file system plugin stopped".into());
                     }
-                    for o in self.deletes.iter_mut().filter(|o| o.req.is_some()) {
+                    for o in self.ops.iter_mut().filter(|o| o.req.is_some()) {
                         o.req = None;
                         o.dlg.stage = Stage::Failed("The file system plugin stopped".into());
                     }
@@ -604,7 +610,7 @@ impl XcmdApp {
             Response::Done { id, path, parent, name } => match self.pending.remove(&id) {
                 Some(Pending::Mkdir { uid, dir, .. }) => self.mkdir_done(id, uid, &dir, name),
                 Some(Pending::Rename { uid, dir, old }) => self.rename_done(id, uid, &dir, &old, name),
-                Some(Pending::Delete { uid, dir }) => self.delete_finished(id, uid, &dir, None),
+                Some(Pending::Op { uid, dir }) => self.op_finished(id, uid, &dir, path, None),
                 Some(Pending::List(uid)) => {
                     let focused = self.is_focused_tab(uid);
                     let Some(p) = self.tab_by_uid(uid) else { return };
@@ -627,7 +633,7 @@ impl XcmdApp {
             Response::Error { id, message, code } => match self.pending.remove(&id) {
                 Some(Pending::Mkdir { uid, dir, typed }) => self.mkdir_failed(id, uid, &dir, &typed, code, message),
                 Some(Pending::Rename { uid, dir, .. }) => self.rename_failed(id, uid, &dir, code, message),
-                Some(Pending::Delete { uid, dir }) => self.delete_finished(id, uid, &dir, Some((code, message))),
+                Some(Pending::Op { uid, dir }) => self.op_finished(id, uid, &dir, None, Some((code, message))),
                 Some(Pending::List(uid)) => {
                     if code.as_deref() != Some(code::CANCELLED) && self.is_focused_tab(uid) {
                         self.announcement = format!("Error: {message}");
@@ -658,7 +664,7 @@ impl XcmdApp {
                 _ => {}
             },
             Response::Progress { id, done, total, bytes, total_bytes, current, skipped } => {
-                if let Some(o) = self.deletes.iter_mut().find(|o| o.req == Some(id)) {
+                if let Some(o) = self.ops.iter_mut().find(|o| o.req == Some(id)) {
                     let d = &mut o.dlg;
                     (d.done, d.total, d.bytes, d.total_bytes, d.skipped) = (done, total, bytes, total_bytes, skipped);
                     if current.is_some() {
@@ -666,19 +672,34 @@ impl XcmdApp {
                     }
                 }
             }
-            Response::Item { id, name } => {
-                // One of the items is gone: its row goes at once.
-                if let Some(Pending::Delete { uid, dir }) = self.pending.get(&id) {
-                    let (uid, dir) = (*uid, dir.clone());
+            Response::Item { id, name, to } => {
+                let Some(Pending::Op { uid, dir }) = self.pending.get(&id) else { return };
+                let (uid, dir) = (*uid, dir.clone());
+                let Some(o) = self.ops.iter_mut().find(|o| o.req == Some(id)) else { return };
+                let op = o.dlg.op;
+                if op.is_transfer() {
+                    o.arrived.push(to.unwrap_or_else(|| name.clone()));
+                }
+                if op == Op::Copy {
+                    // Done with it: no longer selected.
+                    if let Some((s, t)) = self.tab_index(uid) {
+                        let p = &mut self.sides[s].tabs[t];
+                        if p.listing.path == dir && p.selected.remove(&name) {
+                            p.refresh();
+                        }
+                    }
+                } else {
+                    // Deleted or moved away: its row goes at once.
                     self.update_folder(uid, &dir, &[&name], Vec::new());
                     self.forget_below(uid, &dir, &name);
                 }
             }
-            Response::Ask { id, q, kind, name: _, message, choices, all } => {
-                if let Some(o) = self.deletes.iter_mut().find(|o| o.req == Some(id)) {
-                    o.dlg.ask(Question { q, kind, message, choices, all_allowed: all, for_all: false });
+            Response::Ask { id, q, kind, name: _, message, choices, all, src, dst } => {
+                if let Some(o) = self.ops.iter_mut().find(|o| o.req == Some(id)) {
+                    o.dlg.ask(Question { q, kind, message, choices, all_allowed: all, for_all: false, src, dst });
                     self.focus_viewport = Some(o.win.viewport);
-                    self.announce("A question needs your answer in the Delete window");
+                    let msg = format!("A question needs your answer in the {} window", o.dlg.op.verb());
+                    self.announce(msg);
                 }
             }
             Response::Hello { .. } => {}
@@ -1180,33 +1201,87 @@ impl XcmdApp {
         let (uid, dir) = (p.uid, p.listing.path.clone());
         let names: Vec<String> = targets.iter().map(|(n, _)| n.clone()).collect();
         // One dialog per set of items: again brings it back to the front.
-        if let Some(o) = self.deletes.iter().find(|o| o.dir == dir && o.names == names) {
+        if let Some(o) = self.ops.iter().find(|o| o.dir == dir && o.names == names && !o.dlg.op.is_transfer()) {
             return o.win.focus(ctx);
         }
         let (title, dlg) = if let [(name, is_dir)] = &targets[..] {
             let title = if trash { format!("Move {name} to the {TRASH}") } else { format!("Delete {name}") };
-            (title, DeleteDialog::new(path::join(&dir, name, &p.sep), *is_dir, None, trash))
+            (title, OpDialog::new(Op::Delete { trash }, path::join(&dir, name, &p.sep), *is_dir, None))
         } else {
             let n = targets.len();
             let title = if trash { format!("Move {n} items to the {TRASH}") } else { format!("Delete {n} items") };
-            (title, DeleteDialog::new(dir.clone(), true, Some(Several::new(&targets)), trash))
+            (title, OpDialog::new(Op::Delete { trash }, dir.clone(), true, Some(Several::new(&targets))))
         };
         let win = self.new_window(ctx, title);
-        self.deletes.push(OpenDelete { uid, dir, names, dlg, win, req: None, started: Instant::now() });
+        let folders = targets.iter().filter(|(_, d)| *d).map(|(n, _)| n.clone()).collect();
+        self.ops.push(OpenOp { uid, dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new() });
+    }
+
+    /// F5 (Copy), F6 (Move): the selection, or else the item under the
+    /// cursor, to the other panel's folder. A dialog asks first: the
+    /// destination can be changed, and a single item renamed on the way.
+    fn start_transfer(&mut self, ctx: &egui::Context, which: Op) {
+        let (verb, past) = (which.verb(), which.past());
+        let name_op = if which == Op::Move { op::MOVE } else { op::COPY };
+        if !self.plugin_supports(name_op) {
+            return self.toast(format!("Items can't be {past} here"));
+        }
+        let p = self.panel(self.active);
+        if p.listing.path.is_empty() {
+            return self.toast(format!("Drives can't be {past}; open one to {} what is on it", verb.to_lowercase()));
+        }
+        let targets = p.targets();
+        if targets.is_empty() {
+            return self.toast(format!("Select an item to {} it", verb.to_lowercase()));
+        }
+        let (uid, dir) = (p.uid, p.listing.path.clone());
+        let names: Vec<String> = targets.iter().map(|(n, _)| n.clone()).collect();
+        if let Some(o) = self.ops.iter().find(|o| o.dir == dir && o.names == names && o.dlg.op == which) {
+            return o.win.focus(ctx);
+        }
+        // To the other panel's folder (if it shows one of the same plugin).
+        let other = self.panel(1 - self.active);
+        let to = if other.plugin == p.plugin && !other.listing.path.is_empty() {
+            other.listing.path.clone()
+        } else {
+            String::new()
+        };
+        let (title, dlg) = if let [(name, is_dir)] = &targets[..] {
+            let dlg = OpDialog::new(which, path::join(&dir, name, &p.sep), *is_dir, None)
+                .with_destination(Destination::new(to, Some(name.clone()), *is_dir));
+            (format!("{verb} {name}"), dlg)
+        } else {
+            let dlg = OpDialog::new(which, dir.clone(), true, Some(Several::new(&targets)))
+                .with_destination(Destination::new(to, None, true));
+            (format!("{verb} {} items", targets.len()), dlg)
+        };
+        let win = self.new_window(ctx, title).with_width(TRANSFER_WIDTH);
+        let folders = targets.iter().filter(|(_, d)| *d).map(|(n, _)| n.clone()).collect();
+        self.ops.push(OpenOp { uid, dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new() });
     }
 
     /// Draws the Delete dialogs and acts on what was done in them.
-    fn show_deletes(&mut self, ctx: &egui::Context, theme: &Theme) {
+    fn show_ops(&mut self, ctx: &egui::Context, theme: &Theme) {
+        if self.ops.is_empty() {
+            return;
+        }
+        let rules = self.name_rules();
         let mut actions = Vec::new();
-        for (k, o) in self.deletes.iter_mut().enumerate() {
+        for (k, o) in self.ops.iter_mut().enumerate() {
             let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
+            let sep = self.sides.iter().flat_map(|s| s.tabs.iter()).find(|t| t.uid == o.uid).map_or_else(
+                || std::path::MAIN_SEPARATOR.to_string(),
+                |t| t.sep.clone(),
+            );
+            let (op, dir, names, folders) = (o.dlg.op, &o.dir, &o.names, &o.folders);
+            let check = |to: &str, name: Option<&str>| transfer_check(op, &rules, &sep, dir, names, folders, to, name);
             let dlg = &mut o.dlg;
-            let shown = o.win.show(ctx, &env, |ui, own_window| dlg.ui(ui, theme, own_window));
+            let shown = o.win.show(ctx, &env, |ui, own_window| dlg.ui(ui, theme, own_window, check));
             let action = if shown.close_requested {
                 // The window's close button: cancel, or stop what runs.
                 Some(match o.dlg.stage {
-                    Stage::Confirm | Stage::Failed(_) => DeleteAction::Close,
-                    _ => DeleteAction::Stop,
+                    Stage::Confirm | Stage::Failed(_) => OpAction::Close,
+                    _ => OpAction::Stop,
                 })
             } else {
                 shown.inner.flatten()
@@ -1216,40 +1291,49 @@ impl XcmdApp {
             }
         }
         for (k, action) in actions.into_iter().rev() {
-            self.delete_action(k, action);
+            self.op_action(k, action);
         }
     }
 
-    fn delete_action(&mut self, k: usize, action: DeleteAction) {
+    fn op_action(&mut self, k: usize, action: OpAction) {
         let Some(host) = &self.host else { return };
-        let o = &mut self.deletes[k];
+        let o = &mut self.ops[k];
         match action {
-            DeleteAction::Close => {
-                self.deletes.remove(k);
+            OpAction::Close => {
+                self.ops.remove(k);
             }
-            DeleteAction::Start => {
+            OpAction::Start => {
                 let id = host.next_id();
-                let req = Request::Delete { id, path: o.dir.clone(), names: o.names.clone(), trash: o.dlg.trash };
+                let (path, names) = (o.dir.clone(), o.names.clone());
+                let req = match (o.dlg.op, &o.dlg.dest) {
+                    (Op::Delete { trash }, _) => Request::Delete { id, path, names, trash },
+                    (op, Some(d)) => {
+                        let rename_to = d.name.clone().filter(|n| names.first() != Some(n));
+                        Request::Copy { id, path, names, dst: d.dir.trim().to_owned(), rename_to, move_items: op == Op::Move }
+                    }
+                    (_, None) => unreachable!("Copy and Move have a destination"),
+                };
                 match host.send(&req) {
                     Ok(()) => {
                         o.req = Some(id);
                         o.started = Instant::now();
+                        o.arrived.clear();
                         o.dlg.stage = Stage::Running;
-                        self.pending.insert(id, Pending::Delete { uid: o.uid, dir: o.dir.clone() });
+                        self.pending.insert(id, Pending::Op { uid: o.uid, dir: o.dir.clone() });
                     }
                     Err(e) => o.dlg.stage = Stage::Failed(format!("The plugin is not responding: {e}")),
                 }
             }
-            DeleteAction::Stop => match o.req {
+            OpAction::Stop => match o.req {
                 Some(req) => {
                     host.cancel(req);
                     o.dlg.stage = Stage::Stopping;
                 }
                 None => {
-                    self.deletes.remove(k);
+                    self.ops.remove(k);
                 }
             },
-            DeleteAction::Answer { q, choice, all } => {
+            OpAction::Answer { q, choice, all } => {
                 if let Some(target) = o.req {
                     let _ = host.send(&Request::Answer { id: host.next_id(), target, q, choice, all });
                     o.dlg.stage = Stage::Running;
@@ -1258,20 +1342,31 @@ impl XcmdApp {
         }
     }
 
-    /// A `delete` ended: done (`error` None), stopped, or failed.
-    fn delete_finished(&mut self, req: u64, uid: u64, dir: &str, error: Option<(Option<String>, String)>) {
-        let Some(k) = self.deletes.iter().position(|o| o.req == Some(req)) else { return };
-        self.deletes[k].req = None;
-        let o = &self.deletes[k];
+    /// A `delete`, `copy` or `move` ended: done (`error` None), stopped, or
+    /// failed. `to`: where a copy or move went (from the plugin).
+    fn op_finished(
+        &mut self,
+        req: u64,
+        uid: u64,
+        dir: &str,
+        to: Option<String>,
+        error: Option<(Option<String>, String)>,
+    ) {
+        let Some(k) = self.ops.iter().position(|o| o.req == Some(req)) else { return };
+        self.ops[k].req = None;
+        if self.ops[k].dlg.op.is_transfer() {
+            return self.transfer_finished(k, uid, dir, to, error);
+        }
+        let o = &self.ops[k];
         let names = o.names.clone();
-        let (trash, done, skipped, is_dir) = (o.dlg.trash, o.dlg.done, o.dlg.skipped, o.dlg.is_dir);
+        let (trash, done, skipped, is_dir) = (o.dlg.trash(), o.dlg.done, o.dlg.skipped, o.dlg.is_dir);
         // Whatever happened, the items' contents may have changed.
         for name in &names {
             self.forget_below(uid, dir, name);
         }
         match error {
             None => {
-                self.deletes.remove(k);
+                self.ops.remove(k);
                 // Rows still there are items (partly) skipped.
                 let left = self.tab_index(uid).map_or(0, |(s, t)| {
                     let l = &self.sides[s].tabs[t].listing;
@@ -1300,13 +1395,84 @@ impl XcmdApp {
                 });
             }
             Some((code, _)) if code.as_deref() == Some(code::CANCELLED) => {
-                self.deletes.remove(k);
+                self.ops.remove(k);
                 let what = if trash { "moved" } else { "deleted" };
                 self.toast(format!("Stopped. {} {what} before that.", fmt::plural(done as usize, "item was", "items were")));
             }
             Some((_, message)) => {
-                let o = &mut self.deletes[k];
+                let o = &mut self.ops[k];
                 o.dlg.stage = Stage::Failed(message);
+                self.focus_viewport = Some(o.win.viewport);
+            }
+        }
+    }
+
+    /// A `copy` or `move` (dialog `k`) ended.
+    fn transfer_finished(
+        &mut self,
+        k: usize,
+        uid: u64,
+        dir: &str,
+        to: Option<String>,
+        error: Option<(Option<String>, String)>,
+    ) {
+        let o = &self.ops[k];
+        let op = o.dlg.op;
+        let (names, arrived, done, skipped, is_dir) =
+            (o.names.clone(), o.arrived.clone(), o.dlg.done, o.dlg.skipped, o.dlg.is_dir);
+        let dst = to.or_else(|| o.dlg.dest.as_ref().map(|d| d.dir.trim().to_owned())).unwrap_or_default();
+        let past = op.past();
+        // Show what arrived: re-read the destination wherever it is shown,
+        // with the cursor on the item if it was one.
+        if !dst.is_empty() {
+            let plugin = self.tab_index(uid).map_or(0, |(s, t)| self.sides[s].tabs[t].plugin);
+            self.cache.remove(&(plugin, dst.clone()));
+            let showing: Vec<(usize, usize, Option<String>)> = self
+                .sides
+                .iter()
+                .enumerate()
+                .flat_map(|(si, s)| s.tabs.iter().enumerate().map(move |(ti, t)| (si, ti, t)))
+                .filter(|(_, _, t)| t.plugin == plugin && t.listing.path == dst)
+                .map(|(si, ti, t)| (si, ti, t.cursor_name()))
+                .collect();
+            for (si, ti, cursor) in showing {
+                let select = match &arrived[..] {
+                    [one] if dst != dir => Some(one.clone()),
+                    _ => cursor,
+                };
+                self.navigate_tab(si, ti, dst.clone(), select);
+            }
+        }
+        match error {
+            None => {
+                self.ops.remove(k);
+                let n = names.len();
+                self.toast(match (&names[..], &arrived[..]) {
+                    ([name], [new]) if new != name => format!("{} “{name}” as “{new}”", op.verb_past()),
+                    ([name], [_]) => format!("{} “{name}”", op.verb_past()),
+                    ([name], _) if is_dir => format!(
+                        "“{name}” was not {past} completely: {} skipped",
+                        fmt::plural(skipped as usize, "item", "items")
+                    ),
+                    ([name], _) => format!("“{name}” was skipped"),
+                    (_, a) if a.len() == n => format!("{}: {}", op.verb_past(), fmt::plural(n, "item", "items")),
+                    (_, a) => format!(
+                        "{}: {} of {}; {} skipped",
+                        op.verb_past(),
+                        a.len(),
+                        fmt::plural(n, "item", "items"),
+                        fmt::plural(skipped as usize, "item", "items")
+                    ),
+                });
+            }
+            Some((code, _)) if code.as_deref() == Some(code::CANCELLED) => {
+                self.ops.remove(k);
+                self.toast(format!("Stopped. {} {past} before that.", fmt::plural(done as usize, "item was", "items were")));
+            }
+            Some((_, message)) => {
+                // Refused before starting (no such folder…): back to the form.
+                let o = &mut self.ops[k];
+                o.dlg.refused(message);
                 self.focus_viewport = Some(o.win.viewport);
             }
         }
@@ -1361,6 +1527,8 @@ impl XcmdApp {
                 self.palette.open_goto(&self.sides[a].cur().listing.path);
             }
             CommandId::Refresh => self.refresh(a),
+            CommandId::Copy => self.start_transfer(ctx, Op::Copy),
+            CommandId::Move => self.start_transfer(ctx, Op::Move),
             CommandId::NewFolder => self.start_new_folder(ctx),
             CommandId::Rename => self.start_rename(ctx),
             CommandId::Delete => self.start_delete(ctx, false),
@@ -1450,7 +1618,7 @@ impl XcmdApp {
             || self.status.is_open()
             // A dialog drawn inside the main window while its field has the keyboard.
             || self.prompts.iter().any(|o| o.win.embedded && o.prompt.has_focus)
-            || self.deletes.iter().any(|o| o.win.embedded && o.dlg.has_focus)
+            || self.ops.iter().any(|o| o.win.embedded && o.dlg.has_focus)
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
@@ -1712,7 +1880,7 @@ impl XcmdApp {
                 }
             }
         }
-        for o in &self.deletes {
+        for o in &self.ops {
             if let Some(req) = o.req {
                 let sep = self.sides.iter().flat_map(|s| s.tabs.iter()).find(|t| t.uid == o.uid).map_or_else(
                     || std::path::MAIN_SEPARATOR.to_string(),
@@ -1723,7 +1891,7 @@ impl XcmdApp {
                     title: o.dlg.running_title(),
                     path: o.dlg.path.clone(),
                     sep,
-                    place: "Delete window".to_owned(),
+                    place: format!("{} window", o.dlg.op.verb()),
                     progress: o.dlg.progress_text(),
                     started: o.started,
                 });
@@ -1747,8 +1915,8 @@ impl XcmdApp {
                 self.toast(msg);
             }
             TaskId::Job(req) => {
-                if let Some(k) = self.deletes.iter().position(|o| o.req == Some(req)) {
-                    self.delete_action(k, DeleteAction::Stop);
+                if let Some(k) = self.ops.iter().position(|o| o.req == Some(req)) {
+                    self.op_action(k, OpAction::Stop);
                 }
             }
             TaskId::Details(uid) => {
@@ -1836,7 +2004,7 @@ impl eframe::App for XcmdApp {
         }
 
         self.show_prompts(ctx, &theme);
-        self.show_deletes(ctx, &theme);
+        self.show_ops(ctx, &theme);
         if let Some(v) = self.focus_viewport.take() {
             ctx.send_viewport_cmd_to(v, egui::ViewportCommand::Focus);
         }
@@ -2041,8 +2209,9 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
         Key::Escape => R(C::DeselectAll),
         Key::F1 => R(C::ShowPalette),
         Key::F2 => R(C::Rename),
-        Key::F5 => R(C::Refresh),
+        Key::F5 => R(C::Copy),
         Key::F6 if m.shift => R(C::Rename),
+        Key::F6 => R(C::Move),
         Key::F7 => R(C::NewFolder),
         Key::F8 | Key::Delete if m.shift => R(C::DeletePermanently),
         Key::F8 | Key::Delete => R(C::Delete),
@@ -2066,6 +2235,61 @@ fn update_title(ctx: &egui::Context, path: &str) {
         let title = if path.is_empty() { "Cross Commander".to_owned() } else { format!("{path} — Cross Commander") };
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         ctx.data_mut(|d| d.insert_temp(id, path.to_owned()));
+    }
+}
+
+/// Judges the destination typed in a Copy or Move dialog: `Ok` with a note
+/// on what will happen, or `Err` with what's wrong. The plugin checks again.
+#[allow(clippy::too_many_arguments)]
+fn transfer_check(
+    op: Op,
+    rules: &NameRules,
+    sep: &str,
+    dir: &str,
+    names: &[String],
+    folders: &[String],
+    to: &str,
+    name: Option<&str>,
+) -> crate::prompt::Check {
+    if !op.is_transfer() {
+        return Ok(None);
+    }
+    let to = to.trim();
+    let verb = op.verb().to_lowercase();
+    if to.is_empty() {
+        return Err(format!("Type the folder to {verb} to"));
+    }
+    if let Some(n) = name {
+        rules.check(n)?;
+    }
+    // Compare paths the way the file system does.
+    let norm = |p: &str| {
+        let p = p.trim_end_matches(['/', '\\']);
+        if rules.case_sensitive { p.to_owned() } else { p.to_lowercase() }
+    };
+    let (to_n, dir_n) = (norm(to), norm(dir));
+    for f in folders {
+        let item = norm(&path::join(dir, f, sep));
+        if to_n == item || to_n.starts_with(&format!("{item}{sep}")) {
+            return Err(format!("“{f}” can't be {} into itself", op.past()));
+        }
+    }
+    if to_n != dir_n {
+        return Ok(match (name, names) {
+            (Some(n), [old]) if n != old => Some(format!("It will be named “{n}” there")),
+            _ => None,
+        });
+    }
+    // The same folder.
+    match (op, name, names) {
+        (Op::Move, Some(n), [old]) if n == old => Err(format!("“{old}” is in this folder already")),
+        (Op::Move, Some(_), _) => Ok(Some("It will be renamed".to_owned())),
+        (Op::Move, None, _) => Err("The items are in this folder already".to_owned()),
+        (_, Some(n), [old]) if rules.same_name(n, old) => {
+            Ok(Some("A copy is made next to it, with a number added to its name".to_owned()))
+        }
+        (_, Some(_), _) => Ok(None),
+        _ => Ok(Some("Copies are made next to them, with a number added to their names".to_owned())),
     }
 }
 
@@ -2101,7 +2325,9 @@ mod key_tests {
         assert!(matches!(key_action(Key::F7, none), Some(KeyAction::Run(CommandId::NewFolder))));
         assert!(matches!(key_action(Key::F6, shift), Some(KeyAction::Run(CommandId::Rename))));
         assert!(matches!(key_action(Key::F2, none), Some(KeyAction::Run(CommandId::Rename))));
-        assert!(key_action(Key::F6, none).is_none(), "F6 alone is kept for Move");
+        assert!(matches!(key_action(Key::F6, none), Some(KeyAction::Run(CommandId::Move))));
+        assert!(matches!(key_action(Key::F5, none), Some(KeyAction::Run(CommandId::Copy))));
+        assert!(matches!(key_action(Key::R, ctrl()), Some(KeyAction::Run(CommandId::Refresh))));
         assert!(matches!(key_action(Key::F8, none), Some(KeyAction::Run(CommandId::Delete))));
         assert!(matches!(key_action(Key::Delete, none), Some(KeyAction::Run(CommandId::Delete))));
         assert!(matches!(key_action(Key::Delete, shift), Some(KeyAction::Run(CommandId::DeletePermanently))));
@@ -2120,4 +2346,23 @@ mod key_tests {
         assert!(matches!(event_action(&text("*"), none), Some(KeyAction::Run(CommandId::InvertSelection))));
         assert!(event_action(&text("a"), none).is_none());
     }
+
+    #[test]
+    fn checks_where_to_copy() {
+        let rules = NameRules::basic("/");
+        let names = vec!["docs".to_owned()];
+        let folders = names.clone();
+        let check = |op, to: &str, name: Option<&str>| transfer_check(op, &rules, "/", "/a", &names, &folders, to, name);
+        assert!(check(Op::Copy, "/b", Some("docs")) == Ok(None));
+        assert!(check(Op::Copy, "/b/", Some("new")).unwrap().unwrap().contains("“new”"));
+        assert!(check(Op::Copy, "  ", Some("docs")).is_err());
+        assert!(check(Op::Copy, "/a/docs", Some("docs")).unwrap_err().contains("into itself"));
+        assert!(check(Op::Move, "/a/docs/x", Some("docs")).unwrap_err().contains("into itself"));
+        assert!(check(Op::Copy, "/a/docs2", Some("docs")).is_ok(), "only inside the folder itself");
+        assert!(check(Op::Copy, "/a/", Some("docs")).unwrap().unwrap().contains("next to it"));
+        assert!(check(Op::Move, "/a", Some("docs")).is_err());
+        assert!(check(Op::Move, "/a", Some("papers")).is_ok(), "moving in place renames");
+        assert!(check(Op::Copy, "/b", Some("a/b")).is_err(), "names follow the rules");
+    }
 }
+

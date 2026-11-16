@@ -2,7 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-mod delete_dlg;
+mod op_dlg;
 mod dialog;
 mod fmt;
 mod palette;

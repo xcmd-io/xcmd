@@ -15,6 +15,11 @@ pub enum CommandId {
     GoHome,
     GoTo,
     Refresh,
+    /// Copies the selection (or the item under the cursor) to the other
+    /// panel's folder, after asking where to.
+    Copy,
+    /// Like Copy, but moves.
+    Move,
     /// Asks for a name and creates a folder in the active panel.
     NewFolder,
     /// Asks for a new name for the item under the cursor.
@@ -83,7 +88,9 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::GoUp, title: "Go to parent folder", keys: "Backspace, Ctrl+PgUp" },
     Command { id: CommandId::GoTo, title: "Go to path…", keys: "Ctrl+L" },
     Command { id: CommandId::GoHome, title: "Go to home folder", keys: "" },
-    Command { id: CommandId::Refresh, title: "Refresh", keys: "F5" },
+    Command { id: CommandId::Refresh, title: "Refresh", keys: "Ctrl+R" },
+    Command { id: CommandId::Copy, title: "Copy to other panel…", keys: "F5" },
+    Command { id: CommandId::Move, title: "Move to other panel…", keys: "F6" },
     Command { id: CommandId::NewFolder, title: "New folder…", keys: "F7" },
     Command { id: CommandId::Rename, title: "Rename…", keys: "Shift+F6, F2" },
     Command { id: CommandId::Delete, title: "Delete (to the Recycle Bin / Trash)…", keys: "F8, Del" },

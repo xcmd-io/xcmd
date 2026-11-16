@@ -65,7 +65,7 @@ Response:
 ```json
 {"id":0,"type":"hello","name":"Local files","protocol":1,"sep":"\\",
  "home":"C:\\Users\\me",
- "ops":["mkdir","rename","delete","trash"],
+ "ops":["mkdir","rename","delete","trash","copy","move"],
  "names":{"forbidden":"<>:\"/\\|?*","reserved":["CON","PRN","AUX","NUL","COM1","LPT1"],
           "no_trailing":". ","max_len":255,"case_sensitive":false},
  "columns":[
@@ -83,7 +83,7 @@ Response:
 | sep      | Path separator                                                  |
 | home     | Path to open first                                              |
 | columns  | The columns, in display order (see below)                      |
-| ops      | Optional operations the plugin implements: `mkdir`, `rename`, `delete`, and `trash` if `delete` can move items to the trash (none = read-only) |
+| ops      | Optional operations the plugin implements: `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move` (none = read-only) |
 | names    | Which names it accepts for new and renamed items (see below)    |
 
 #### Names
@@ -271,6 +271,66 @@ The local plugin asks about:
 
 A skipped item stays, and so do the folders it is in.
 
+### `copy` and `move` — copy or move items to another folder
+
+```json
+{"id":30,"op":"copy","path":"C:\\Projects","names":["docs","notes.txt"],"dst":"D:\\Backup"}
+{"id":31,"op":"move","path":"C:\\Projects","names":["notes.txt"],"dst":"..\\Archive","as":"notes-2026.txt"}
+```
+
+Copies (or moves) the `names` of folder `path` into folder `dst`, folders
+with everything in them. `dst` may be relative to `path` and must exist.
+`as`, only with a single name, is the name the item gets there. A **long
+operation** like `delete`: `progress` (with bytes), an `item` for each of
+the `names` once it is completely done, `ask` for decisions, and finally
+`done` with `"path"` set to `dst` as normalized (or `error`). The `item`
+carries `"to"` when the item got another name at the destination:
+
+```json
+{"id":30,"type":"item","name":"notes.txt","to":"notes (2).txt"}
+```
+
+A request that can't start at all ends with an error right away, before any
+`progress`: `not_found` (no such destination), `invalid_path` (e.g. a folder
+into itself), `invalid_name` (a bad `as`).
+
+How the local plugin does it:
+
+* A folder is never copied or moved into itself (links and letter case
+  resolved). Everything is counted first, so progress has totals.
+* A file is copied to a hidden temporary name (`.name.xcmd-part`) next to
+  its target and renamed into place when complete: an existing file is only
+  replaced by a complete copy, and a stopped copy leaves nothing behind.
+  Files under 8 MB use the system's copy; larger ones are copied in 1 MB
+  pieces, so progress moves and `cancel` works inside them. Modification
+  times and permissions are kept. Symbolic links are copied as links.
+* `move` renames where it can (same file system). Across file systems each
+  item is copied, then deleted once all of it was copied; progress counts the
+  copying.
+* Copying an item into its own folder keeps both without asking
+  (`report (2).pdf`, `docs (2)`). Moving an item onto itself does nothing.
+* A folder onto an existing folder merges into it; a file and a folder of
+  the same name can only be kept both or skipped.
+
+| kind     | when                                        | choices |
+|----------|---------------------------------------------|---------|
+| `exists` | the target name is taken                    | `overwrite`, `overwrite_older`, `keep_both`, `skip` |
+| `error`  | an item can't be read, written or linked    | `retry`, `skip` |
+
+An `exists` question describes both items, so they can be compared:
+
+```json
+{"id":30,"type":"ask","q":2,"kind":"exists","name":"notes.txt",
+ "message":"“notes.txt” already exists in the destination.",
+ "choices":[…],"all":true,
+ "src":{"k":"f","size":1200,"modified":1767225600},
+ "dst":{"k":"f","size":800,"modified":1735689600}}
+```
+
+`k` is `d` for a folder, `f` otherwise; `size` and `modified` (Unix seconds)
+are optional. "Overwrite if older" replaces the existing item only if its
+modification time is earlier, and skips it otherwise.
+
 ### Long operations: `progress`, `item`, `ask` and `answer`
 
 Operations that can take a while answer with any number of these before
@@ -288,7 +348,7 @@ their final `done` or `error`:
   `total_bytes` are `null` while unknown; `current` is the item being worked
   on, relative to the request's folder. Send it a few times a second at most.
 * `item`: one of the request's `names` is finished, so xcmd can update the
-  panels at once.
+  panels at once (`to`: its new name, if it got one).
 * `ask`: the operation **waits** for an answer. `q` numbers the questions of
   this request; `message` is shown as is, and each choice becomes a button.
   Stopping is always possible (with `cancel`), so it is not a choice. With
@@ -348,6 +408,13 @@ optional and lets xcmd react to the kind of failure:
   that row from every tab showing the folder, and drops what is cached in and
   below it. Stopping (the window's Stop, Escape, its close button or the
   background tasks popup) sends `cancel`.
+* `copy` and `move` run in the same kind of window, which first asks where
+  to (and, for one item, under what name). An error before anything was done
+  (`not_found`…) is shown in that form, to fix the destination. Each `item`
+  of a `move` removes the row from the source folder; each `item` of a
+  `copy` deselects it. When the request ends, however it ends, every tab
+  showing the destination is read again, with the cursor on the item if
+  there was only one.
 * After rows are drawn, xcmd sends `details` for visible files that match a
   lazy column's `exts` and have no value yet. Values stay cached with the row
   until its inline values change.

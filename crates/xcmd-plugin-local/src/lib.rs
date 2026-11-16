@@ -6,9 +6,11 @@
 //! standalone `xcmd-plugin-local` executable is not around.
 
 mod delete;
+mod job;
 mod paths;
 mod pe;
 mod trash;
+mod transfer;
 
 use std::collections::HashMap;
 use std::fs;
@@ -37,7 +39,7 @@ const VERSION_EXTS: &[&str] = &["dll", "exe", "sys", "ocx", "drv", "cpl", "scr",
 
 type Jobs = Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>;
 /// Where `answer`s go, by the request that asked.
-type Answers = Arc<Mutex<HashMap<u64, Sender<delete::Answer>>>>;
+type Answers = Arc<Mutex<HashMap<u64, Sender<job::Answer>>>>;
 
 /// Writes one response line. If the host has gone away there is nobody left
 /// to talk to, so the process exits.
@@ -93,6 +95,16 @@ pub fn run() {
                     answers.lock().unwrap().remove(&id);
                 })
             }
+            Request::Copy { id, path, names, dst, rename_to, move_items } => {
+                let (tx, rx) = mpsc::channel();
+                answers.lock().unwrap().insert(id, tx);
+                let answers = answers.clone();
+                spawn_job(&jobs, id, move |cancel| {
+                    let req = transfer::Request { dir: &path, names: &names, dst: &dst, rename_to: rename_to.as_deref(), move_items };
+                    transfer::run(id, req, cancel, rx);
+                    answers.lock().unwrap().remove(&id);
+                })
+            }
             Request::Answer { target, q, choice, all, .. } => {
                 if let Some(tx) = answers.lock().unwrap().get(&target) {
                     let _ = tx.send((q, choice, all));
@@ -135,7 +147,7 @@ pub fn info() -> PluginInfo {
         sep: std::path::MAIN_SEPARATOR.to_string(),
         home: home_dir(),
         columns: columns(),
-        ops: [op::MKDIR, op::RENAME, op::DELETE, op::TRASH].map(String::from).to_vec(),
+        ops: [op::MKDIR, op::RENAME, op::DELETE, op::TRASH, op::COPY, op::MOVE].map(String::from).to_vec(),
         names: name_rules(),
     }
 }
@@ -375,7 +387,7 @@ fn details(id: u64, dir: &str, names: &[String], columns: &[String], cancel: &At
 }
 
 /// An error of a `mkdir` or `rename`; `what` names the item for "no longer exists".
-fn op_error(id: u64, e: &io::Error, what: &str) -> Response {
+pub(crate) fn op_error(id: u64, e: &io::Error, what: &str) -> Response {
     match e.kind() {
         io::ErrorKind::NotFound => Response::error(id, code::NOT_FOUND, format!("“{what}” no longer exists")),
         io::ErrorKind::PermissionDenied => Response::error(id, code::ACCESS_DENIED, "Access denied"),

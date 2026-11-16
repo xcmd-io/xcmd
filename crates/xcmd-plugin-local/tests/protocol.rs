@@ -393,3 +393,219 @@ fn moves_to_the_freedesktop_trash() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&data);
 }
+
+fn copy_req(path: &std::path::Path, names: &[&str], dst: &str, move_items: bool) -> impl FnOnce(u64) -> Request {
+    let (path, dst) = (path.to_string_lossy().into_owned(), dst.to_owned());
+    let names = names.iter().map(|n| n.to_string()).collect();
+    move |id| Request::Copy { id, path, names, dst, rename_to: None, move_items }
+}
+
+fn no_questions(a: &Response) -> Option<(&'static str, bool)> {
+    panic!("unexpected question {a:?}")
+}
+
+fn items_to(resps: &[Response]) -> Vec<(String, Option<String>)> {
+    resps.iter().filter_map(|r| if let Response::Item { name, to, .. } = r { Some((name.clone(), to.clone())) } else { None }).collect()
+}
+
+fn mtime(p: &std::path::Path) -> std::time::SystemTime {
+    std::fs::metadata(p).unwrap().modified().unwrap()
+}
+
+#[test]
+fn copies_trees_and_files() {
+    let dir = scratch("copy");
+    std::fs::create_dir_all(dir.join("src/tree/a")).unwrap();
+    std::fs::create_dir_all(dir.join("dst")).unwrap();
+    std::fs::write(dir.join("src/tree/a/f1"), b"12345").unwrap();
+    let big: Vec<u8> = (0..9 * 1024 * 1024 + 17).map(|i| (i % 251) as u8).collect();
+    std::fs::write(dir.join("src/big.bin"), &big).unwrap();
+    let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000);
+    for f in ["src/tree/a/f1", "src/big.bin"] {
+        std::fs::File::options().write(true).open(dir.join(f)).unwrap().set_modified(old).unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("a/f1", dir.join("src/tree/link")).unwrap();
+
+    let host = start();
+    let src = dir.join("src");
+    // The destination may be relative to the source folder.
+    let resps = run_answering(&host, copy_req(&src, &["tree", "big.bin"], "../dst", false), no_questions);
+    assert!(matches!(resps.last(), Some(Response::Done { .. })), "{:?}", resps.last());
+    assert_eq!(items_to(&resps), [("tree".into(), None), ("big.bin".into(), None)]);
+    let Some(Response::Done { path: Some(to), .. }) = resps.last() else { panic!() };
+    assert_eq!(std::path::Path::new(to), dir.join("dst"), "done tells where to, normalized");
+    assert_eq!(std::fs::read(dir.join("dst/tree/a/f1")).unwrap(), b"12345");
+    assert_eq!(std::fs::read(dir.join("dst/big.bin")).unwrap(), big);
+    assert_eq!(mtime(&dir.join("dst/tree/a/f1")), old, "times are kept");
+    assert_eq!(mtime(&dir.join("dst/big.bin")), old, "times are kept (chunked)");
+    #[cfg(unix)]
+    assert_eq!(std::fs::read_link(dir.join("dst/tree/link")).unwrap(), std::path::Path::new("a/f1"), "links stay links");
+    let total = if cfg!(unix) { 5 } else { 4 };
+    assert_eq!(last_progress(&resps), (total, Some(total), 0));
+    let bytes = resps.iter().rev().find_map(|r| if let Response::Progress { bytes, .. } = r { Some(*bytes) } else { None });
+    assert_eq!(bytes, Some(big.len() as u64 + 5 + if cfg!(unix) { 4 } else { 0 }));
+    assert!(std::fs::read_dir(dir.join("dst")).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".xcmd-part")));
+    assert!(dir.join("src/big.bin").exists(), "copying keeps the source");
+
+    // Into the same folder: keep both, without asking.
+    let resps = run_answering(&host, copy_req(&src, &["big.bin", "tree"], ".", false), no_questions);
+    assert_eq!(items_to(&resps), [("big.bin".into(), Some("big (2).bin".into())), ("tree".into(), Some("tree (2)".into()))]);
+    assert!(dir.join("src/big (2).bin").exists() && dir.join("src/tree (2)/a/f1").exists());
+
+    // Never into itself; the destination must exist.
+    let resps = ask(&host, copy_req(&src, &["tree"], "tree/a", false));
+    assert_eq!(outcome(&resps), Err(code::INVALID_PATH.into()));
+    let resps = ask(&host, copy_req(&src, &["tree"], "nowhere", true));
+    assert_eq!(outcome(&resps), Err(code::NOT_FOUND.into()));
+
+    // A new name for a single item.
+    let path = src.to_string_lossy().into_owned();
+    let dst = dir.join("dst").to_string_lossy().into_owned();
+    let resps = ask(&host, |id| Request::Copy {
+        id,
+        path,
+        names: vec!["big.bin".into()],
+        dst,
+        rename_to: Some("renamed.bin".into()),
+        move_items: false,
+    });
+    assert_eq!(items_to(&resps), [("big.bin".into(), Some("renamed.bin".into()))]);
+    assert_eq!(std::fs::metadata(dir.join("dst/renamed.bin")).unwrap().len(), big.len() as u64);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn asks_about_name_clashes() {
+    let dir = scratch("clash");
+    for d in ["src/sub", "dst/sub"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let new = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    let put = |f: &str, text: &str, t| {
+        std::fs::write(dir.join(f), text).unwrap();
+        std::fs::File::options().write(true).open(dir.join(f)).unwrap().set_modified(t).unwrap();
+    };
+    put("src/sub/newer", "src", new);
+    put("dst/sub/newer", "dst", old);
+    put("src/sub/older", "src", old);
+    put("dst/sub/older", "dst", new);
+    put("src/sub/only", "src", old);
+    let host = start();
+    let src = dir.join("src");
+    let dst = dir.join("dst").to_string_lossy().into_owned();
+
+    // Folders merge; "overwrite if older" for all: asked once.
+    let mut asked = Vec::new();
+    let resps = run_answering(&host, copy_req(&src, &["sub"], &dst, false), |a| {
+        let Response::Ask { kind, src, dst, choices, .. } = a else { unreachable!() };
+        assert_eq!(kind, code_ask::EXISTS);
+        assert!(choices.iter().any(|c| c.key == "keep_both"));
+        let (s, d) = (src.as_ref().unwrap(), dst.as_ref().unwrap());
+        assert!(!s.is_dir && s.size == Some(3) && d.size == Some(3) && s.modified.is_some());
+        asked.push(a.clone());
+        Some(("overwrite_older", true))
+    });
+    assert_eq!(asked.len(), 1);
+    assert!(matches!(resps.last(), Some(Response::Done { .. })));
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+    assert_eq!((read("dst/sub/newer"), read("dst/sub/older"), read("dst/sub/only")), ("src".into(), "dst".into(), "src".into()));
+    assert!(items_to(&resps).is_empty(), "one file was skipped, so the folder is not reported as done");
+    assert_eq!(last_progress(&resps).2, 1);
+
+    // Keep both, and skip.
+    let mut answers = vec![("skip", false), ("keep_both", false)];
+    let resps = run_answering(&host, copy_req(&dir.join("src/sub"), &["newer", "older"], &format!("{dst}/sub"), false), |_| answers.pop());
+    assert_eq!(items_to(&resps), [("newer".into(), Some("newer (2)".into()))]);
+    assert_eq!(read("dst/sub/newer (2)"), "src");
+
+    // Cancelling at a question leaves everything as it was.
+    let resps = run_answering(&host, copy_req(&dir.join("src/sub"), &["older"], &format!("{dst}/sub"), true), |_| None);
+    assert_eq!(resps.last().unwrap().error_code(), Some(code::CANCELLED));
+    assert!(dir.join("src/sub/older").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn moves_items() {
+    let dir = scratch("move");
+    std::fs::create_dir_all(dir.join("src/tree/a")).unwrap();
+    std::fs::create_dir_all(dir.join("dst/tree")).unwrap();
+    std::fs::write(dir.join("src/tree/a/f1"), b"1").unwrap();
+    std::fs::write(dir.join("src/tree/f2"), b"22").unwrap();
+    std::fs::write(dir.join("src/file"), b"333").unwrap();
+    std::fs::write(dir.join("dst/tree/f3"), b"x").unwrap();
+    let host = start();
+    let src = dir.join("src");
+
+    // A file is renamed; a folder onto an existing one merges, then goes.
+    let resps = run_answering(&host, copy_req(&src, &["file", "tree"], "../dst", true), no_questions);
+    assert!(matches!(resps.last(), Some(Response::Done { .. })), "{:?}", resps.last());
+    assert_eq!(items_to(&resps), [("file".into(), None), ("tree".into(), None)]);
+    assert!(!src.join("file").exists() && !src.join("tree").exists());
+    for f in ["dst/file", "dst/tree/a/f1", "dst/tree/f2", "dst/tree/f3"] {
+        assert!(dir.join(f).exists(), "{f}");
+    }
+
+    // Onto itself: nothing happens.
+    let resps = run_answering(&host, copy_req(&dir.join("dst"), &["file"], ".", true), no_questions);
+    assert!(matches!(resps.last(), Some(Response::Done { .. })));
+    assert!(items_to(&resps).is_empty() && dir.join("dst/file").exists());
+
+    // Across file systems (when the machine has two): copied, then deleted.
+    let other = std::path::Path::new("/dev/shm");
+    #[cfg(unix)]
+    if other.is_dir() {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::metadata(other).unwrap().dev() != std::fs::metadata(&dir).unwrap().dev() {
+            let target = other.join(format!("xcmd-it-move-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&target);
+            std::fs::create_dir(&target).unwrap();
+            let resps = run_answering(&host, copy_req(&dir.join("dst"), &["tree"], &target.to_string_lossy(), true), no_questions);
+            assert_eq!(items_to(&resps), [("tree".into(), None)]);
+            assert!(!dir.join("dst/tree").exists());
+            assert_eq!(std::fs::read(target.join("tree/f2")).unwrap(), b"22");
+            assert_eq!(last_progress(&resps), (5, Some(5), 0));
+            let _ = std::fs::remove_dir_all(&target);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stops_inside_a_big_file() {
+    let dir = scratch("stop");
+    std::fs::create_dir_all(dir.join("dst")).unwrap();
+    std::fs::write(dir.join("huge"), vec![7u8; 400 << 20]).unwrap();
+    let host = start();
+    let id = host.next_id();
+    host.send(&copy_req(&dir, &["huge"], "dst", false)(id)).unwrap();
+    // Stop as soon as some bytes went across.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut cancelled = false;
+    let last = loop {
+        assert!(Instant::now() < deadline, "timed out");
+        if let Some(HostEvent::Response(r)) = host.wait(Duration::from_millis(100)) {
+            if r.id() != id {
+                continue;
+            }
+            if let Response::Progress { bytes: b, .. } = &r {
+                if *b > 0 && !cancelled {
+                    host.cancel(id);
+                    cancelled = true;
+                }
+            }
+            if matches!(r, Response::Done { .. } | Response::Error { .. }) {
+                break r;
+            }
+        }
+    };
+    assert_eq!(last.error_code(), Some(code::CANCELLED), "{last:?}");
+    let left: Vec<_> = std::fs::read_dir(dir.join("dst")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(left.is_empty(), "nothing half-written stays: {left:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

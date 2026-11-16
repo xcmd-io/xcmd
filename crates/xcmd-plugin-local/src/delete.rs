@@ -10,141 +10,29 @@
 //! volume has no trash, the user is asked before anything is deleted
 //! permanently.
 
-use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Receiver;
 
-use xcmd_protocol::{ask, code, Choice, Response};
+use xcmd_protocol::{ask, Choice, Response};
 
+use crate::job::{display_name, Answer, Cancelled, Job, Outcome};
 use crate::{send, trash};
-
-/// An answer from the client: (question number, choice, for all).
-pub type Answer = (u64, String, bool);
-
-const PROGRESS_EVERY: Duration = Duration::from_millis(100);
-
-/// The operation was cancelled, by the client or because it went away.
-struct Cancelled;
-
-/// What happened to one item.
-#[derive(PartialEq)]
-enum Outcome {
-    Deleted,
-    Skipped,
-}
-
-struct Job<'a> {
-    id: u64,
-    dir: PathBuf,
-    cancel: &'a AtomicBool,
-    answers: Receiver<Answer>,
-    /// Number of the last question asked.
-    q: u64,
-    /// Answers given "for all", by kind of question.
-    always: HashMap<&'static str, String>,
-    done: u64,
-    total: Option<u64>,
-    bytes: u64,
-    total_bytes: Option<u64>,
-    skipped: u64,
-    current: Option<String>,
-    last_progress: Instant,
-}
 
 /// Runs a `delete` request to the end, answering with `progress`, `item`,
 /// `ask` and finally `done` or `error`.
 pub fn run(id: u64, dir: &str, names: &[String], to_trash: bool, cancel: &AtomicBool, answers: Receiver<Answer>) {
-    let mut job = Job {
-        id,
-        dir: PathBuf::from(dir),
-        cancel,
-        answers,
-        q: 0,
-        always: HashMap::new(),
-        done: 0,
-        total: None,
-        bytes: 0,
-        total_bytes: None,
-        skipped: 0,
-        current: None,
-        last_progress: Instant::now() - PROGRESS_EVERY,
-    };
+    let mut job = Job::new(id, dir, cancel, answers);
     let result = if to_trash { job.trash_all(names) } else { job.delete_all(names) };
-    match result {
-        Ok(()) => {
-            job.current = None;
-            job.progress(true);
-            send(&Response::Done { id, path: None, parent: None, name: None });
-        }
-        Err(Cancelled) => send(&Response::error(id, code::CANCELLED, "Cancelled")),
-    }
+    job.finish(result);
 }
 
 impl Job<'_> {
-    fn check_cancel(&self) -> Result<(), Cancelled> {
-        if self.cancel.load(Ordering::Relaxed) {
-            Err(Cancelled)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Sends a `progress` message, at most every 100 ms unless `now`.
-    fn progress(&mut self, now: bool) {
-        if !now && self.last_progress.elapsed() < PROGRESS_EVERY {
-            return;
-        }
-        self.last_progress = Instant::now();
-        send(&Response::Progress {
-            id: self.id,
-            done: self.done,
-            total: self.total,
-            bytes: self.bytes,
-            total_bytes: self.total_bytes,
-            current: self.current.clone(),
-            skipped: self.skipped,
-        });
-    }
-
-    /// Asks the user and waits for the answer (or a cancel). An earlier
-    /// answer "for all" of this kind is used without asking.
-    fn ask(&mut self, kind: &'static str, name: &str, message: String, choices: Vec<Choice>) -> Result<String, Cancelled> {
-        if let Some(c) = self.always.get(kind) {
-            return Ok(c.clone());
-        }
-        self.progress(true); // so the client shows where we are
-        self.q += 1;
-        let q = self.q;
-        send(&Response::Ask { id: self.id, q, kind: kind.into(), name: name.into(), message, choices, all: true });
-        loop {
-            self.check_cancel()?;
-            match self.answers.recv_timeout(Duration::from_millis(50)) {
-                Ok((aq, choice, all)) if aq == q => {
-                    if all {
-                        self.always.insert(kind, choice.clone());
-                    }
-                    return Ok(choice);
-                }
-                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Err(Cancelled),
-            }
-        }
-    }
-
-    /// Asks what to do about an error with `rel`: `true` to try again.
-    fn ask_error(&mut self, rel: &str, what: &str, e: &io::Error) -> Result<bool, Cancelled> {
-        let message = format!("Could not {what} “{}”: {}", display_name(rel), describe(e));
-        let choices = vec![Choice::new("retry", "Try again"), Choice::new("skip", "Skip")];
-        Ok(self.ask(ask::ERROR, rel, message, choices)? == "retry")
-    }
-
     // ------------------------------------------------------ permanently --
 
-    fn delete_all(&mut self, names: &[String]) -> Result<(), Cancelled> {
+    pub(crate) fn delete_all(&mut self, names: &[String]) -> Result<(), Cancelled> {
         // Count first, so progress can be shown as a fraction.
         let (mut items, mut bytes) = (0, 0);
         for name in names {
@@ -157,15 +45,15 @@ impl Job<'_> {
         self.progress(true);
         for name in names {
             let path = self.dir.join(name);
-            if self.delete_tree(&path, name)? == Outcome::Deleted {
-                send(&Response::Item { id: self.id, name: name.clone() });
+            if self.delete_tree(&path, name)? == Outcome::Done {
+                send(&Response::Item { id: self.id, name: name.clone(), to: None });
             }
         }
         Ok(())
     }
 
     /// Counts the items and bytes under `path` (not following links).
-    fn count(&self, path: &Path, items: &mut u64, bytes: &mut u64) -> Result<(), Cancelled> {
+    pub(crate) fn count(&self, path: &Path, items: &mut u64, bytes: &mut u64) -> Result<(), Cancelled> {
         self.check_cancel()?;
         let Ok(meta) = fs::symlink_metadata(path) else { return Ok(()) };
         *items += 1;
@@ -183,13 +71,13 @@ impl Job<'_> {
 
     /// Deletes `path` (`rel` relative to the job's folder) and everything
     /// in it. Links are removed, never followed.
-    fn delete_tree(&mut self, path: &Path, rel: &str) -> Result<Outcome, Cancelled> {
+    pub(crate) fn delete_tree(&mut self, path: &Path, rel: &str) -> Result<Outcome, Cancelled> {
         self.check_cancel()?;
         let meta = loop {
             match fs::symlink_metadata(path) {
                 Ok(m) => break m,
                 // Gone already (deleted by someone else): that's what we wanted.
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Outcome::Deleted),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Outcome::Done),
                 Err(e) => {
                     if !self.ask_error(rel, "read", &e)? {
                         return self.skip();
@@ -253,18 +141,12 @@ impl Job<'_> {
             self.bytes += meta.len();
         }
         self.progress(false);
-        Ok(Outcome::Deleted)
-    }
-
-    fn skip(&mut self) -> Result<Outcome, Cancelled> {
-        self.skipped += 1;
-        self.progress(false);
-        Ok(Outcome::Skipped)
+        Ok(Outcome::Done)
     }
 
     // ------------------------------------------------------------ trash --
 
-    fn trash_all(&mut self, names: &[String]) -> Result<(), Cancelled> {
+    pub(crate) fn trash_all(&mut self, names: &[String]) -> Result<(), Cancelled> {
         self.total = Some(names.len() as u64);
         self.progress(true);
         for name in names {
@@ -274,7 +156,7 @@ impl Job<'_> {
             self.progress(false);
             if fs::symlink_metadata(&path).is_err() {
                 self.done += 1; // gone already
-                send(&Response::Item { id: self.id, name: name.clone() });
+                send(&Response::Item { id: self.id, name: name.clone(), to: None });
                 continue;
             }
             let outcome = if trash::available(&path) {
@@ -291,7 +173,7 @@ impl Job<'_> {
                     let outcome = self.delete_tree(&path, name)?;
                     // Progress stays counted in top-level items.
                     (self.done, self.total) = (done, total);
-                    if outcome == Outcome::Deleted {
+                    if outcome == Outcome::Done {
                         self.done += 1;
                     }
                     outcome
@@ -299,8 +181,8 @@ impl Job<'_> {
                     self.skip()?
                 }
             };
-            if outcome == Outcome::Deleted {
-                send(&Response::Item { id: self.id, name: name.clone() });
+            if outcome == Outcome::Done {
+                send(&Response::Item { id: self.id, name: name.clone(), to: None });
             }
             self.progress(false);
         }
@@ -312,7 +194,7 @@ impl Job<'_> {
             match trash::move_to_trash(path) {
                 Ok(()) => {
                     self.done += 1;
-                    return Ok(Outcome::Deleted);
+                    return Ok(Outcome::Done);
                 }
                 Err(e) => {
                     let what = format!("move to the {}", trash::NAME);
@@ -340,25 +222,4 @@ fn remove_one(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
         }
     }
     fs::remove_file(path)
-}
-
-/// The last part of a relative path, for messages.
-fn display_name(rel: &str) -> &str {
-    rel.rsplit(['/', '\\']).next().unwrap_or(rel)
-}
-
-/// An I/O error as a short sentence fragment.
-fn describe(e: &io::Error) -> String {
-    match e.kind() {
-        io::ErrorKind::PermissionDenied => "access denied".into(),
-        io::ErrorKind::NotFound => "it no longer exists".into(),
-        _ => {
-            // "The process cannot access the file… (os error 32)" → without the code.
-            let s = e.to_string();
-            match s.rfind(" (os error") {
-                Some(i) => s[..i].trim_end_matches('.').to_owned(),
-                None => s,
-            }
-        }
-    }
 }
