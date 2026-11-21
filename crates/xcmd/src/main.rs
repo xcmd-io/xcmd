@@ -11,6 +11,7 @@ mod owner;
 mod placement;
 mod prompt;
 mod settings;
+mod settings_dlg;
 mod status;
 mod tabs;
 mod theme;

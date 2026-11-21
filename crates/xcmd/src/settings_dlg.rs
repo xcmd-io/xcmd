@@ -1,0 +1,706 @@
+//! The Settings window: a window of its own, not modal (the panels keep
+//! working while it is open, and changes apply at once). A sidebar with a
+//! search box and the sections; the chosen section, or what the search
+//! found in all of them, on the right.
+
+use std::path::PathBuf;
+
+use eframe::egui::{
+    self, accesskit, pos2, vec2, Align, Align2, Color32, Context, FontId, Id, Key, Layout, Margin, Modifiers, Rect,
+    Response, RichText, Sense, Stroke, Ui, UiBuilder, Vec2,
+};
+
+use crate::dialog::{focus_ring, DialogWindow, WindowEnv};
+use crate::palette::{CommandId, COMMANDS};
+use crate::theme::{Theme, ThemeMode};
+
+/// Size the window opens at, and the smallest it can be made.
+pub const SIZE: Vec2 = Vec2::new(780.0, 540.0);
+pub const MIN_SIZE: Vec2 = Vec2::new(560.0, 380.0);
+const SIDEBAR_W: f32 = 200.0;
+const SECTION_H: f32 = 30.0;
+const SHORTCUT_H: f32 = 30.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Section {
+    General,
+    Appearance,
+    Panels,
+    Keyboard,
+    Plugins,
+    Updates,
+    About,
+}
+
+impl Section {
+    pub const ALL: [Section; 7] = [
+        Section::General,
+        Section::Appearance,
+        Section::Panels,
+        Section::Keyboard,
+        Section::Plugins,
+        Section::Updates,
+        Section::About,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Section::General => "General",
+            Section::Appearance => "Appearance",
+            Section::Panels => "Panels",
+            Section::Keyboard => "Keyboard",
+            Section::Plugins => "Plugins",
+            Section::Updates => "Updates",
+            Section::About => "About",
+        }
+    }
+
+    fn blurb(self) -> &'static str {
+        match self {
+            Section::General => "Where your settings are kept.",
+            Section::Appearance => "Colours and the size of everything.",
+            Section::Panels => "What the file panels show.",
+            Section::Keyboard => {
+                "The shortcut of every command. All commands are also in the command palette (Ctrl+Shift+P)."
+            }
+            Section::Plugins => "Plugins give the panels their files: each one is a program of its own.",
+            Section::Updates => "Which version this is, and getting new ones.",
+            Section::About => "",
+        }
+    }
+}
+
+/// The plugin, as the Plugins section shows it.
+pub struct PluginView<'a> {
+    pub name: &'a str,
+    pub protocol: i64,
+    pub columns: Vec<&'a str>,
+    pub ops: &'a [String],
+}
+
+/// What the window shows, from the app.
+pub struct SettingsView<'a> {
+    pub theme_mode: ThemeMode,
+    pub show_hidden: bool,
+    pub zoom: f32,
+    pub config_file: Option<PathBuf>,
+    /// None when no plugin is running.
+    pub plugin: Option<PluginView<'a>>,
+    pub plugin_error: Option<&'a str>,
+}
+
+pub enum SettingsAction {
+    Run(CommandId),
+}
+
+/// One thing the search can find.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Item {
+    SettingsFile,
+    Theme,
+    Zoom,
+    Hidden,
+    /// Index into `COMMANDS`.
+    Shortcut(usize),
+    Plugin,
+    Version,
+    About,
+}
+
+struct Entry {
+    item: Item,
+    section: Section,
+    title: &'static str,
+    /// More words it is found by.
+    words: &'static str,
+}
+
+fn entries() -> Vec<Entry> {
+    let mut v = vec![
+        Entry {
+            item: Item::SettingsFile,
+            section: Section::General,
+            title: "Settings file",
+            words: "config ini saved location folder path",
+        },
+        Entry {
+            item: Item::Theme,
+            section: Section::Appearance,
+            title: "Theme",
+            words: "dark light system colour color mode",
+        },
+        Entry {
+            item: Item::Zoom,
+            section: Section::Appearance,
+            title: "Zoom",
+            words: "scale size text font larger smaller",
+        },
+        Entry { item: Item::Hidden, section: Section::Panels, title: "Show hidden files", words: "dot files system" },
+    ];
+    for (k, c) in COMMANDS.iter().enumerate() {
+        if !c.keys.is_empty() {
+            v.push(Entry { item: Item::Shortcut(k), section: Section::Keyboard, title: c.title, words: c.keys });
+        }
+    }
+    v.push(Entry {
+        item: Item::Plugin,
+        section: Section::Plugins,
+        title: "Local file system",
+        words: "plugin columns protocol",
+    });
+    v.push(Entry {
+        item: Item::Version,
+        section: Section::Updates,
+        title: "Version",
+        words: "update check release new",
+    });
+    v.push(Entry {
+        item: Item::About,
+        section: Section::About,
+        title: "Cross Commander",
+        words: "about licence license version",
+    });
+    v
+}
+
+/// Every word of `query` appears in the entry (letter case ignored).
+fn matches(e: &Entry, query: &str) -> bool {
+    let hay = format!("{} {} {}", e.title, e.words, e.section.label()).to_lowercase();
+    query.to_lowercase().split_whitespace().all(|w| hay.contains(w))
+}
+
+pub struct SettingsWindow {
+    pub win: DialogWindow,
+    state: State,
+}
+
+struct State {
+    section: Section,
+    query: String,
+    /// Put the keyboard in the search box on the next frame.
+    focus_search: bool,
+    /// A field of the window has the keyboard (matters when it is drawn
+    /// inside the main window).
+    has_focus: bool,
+    /// The app icon, for About.
+    icon: Option<egui::TextureHandle>,
+}
+
+impl SettingsWindow {
+    pub fn new(win: DialogWindow, section: Section) -> Self {
+        let state = State { section, query: String::new(), focus_search: true, has_focus: false, icon: None };
+        SettingsWindow { win, state }
+    }
+
+    /// Shows `section` (and brings the window to the front).
+    pub fn go_to(&mut self, ctx: &Context, section: Section) {
+        self.state.section = section;
+        self.state.query.clear();
+        self.state.focus_search = true;
+        self.win.focus(ctx);
+    }
+
+    /// A field of the window has the keyboard.
+    pub fn has_focus(&self) -> bool {
+        self.state.has_focus
+    }
+
+    /// Shows the window for this frame. Returns what was changed in it, and
+    /// whether it is to close.
+    pub fn show(&mut self, ctx: &Context, env: &WindowEnv<'_>, v: &SettingsView<'_>) -> (Vec<SettingsAction>, bool) {
+        let theme = env.theme;
+        let mut actions = Vec::new();
+        let mut close = false;
+        let state = &mut self.state;
+        if state.icon.is_none() {
+            let img = egui::ColorImage::from_rgba_unmultiplied(
+                [env.icon.width as usize, env.icon.height as usize],
+                &env.icon.rgba,
+            );
+            state.icon = Some(ctx.load_texture("xcmd-about-icon", img, egui::TextureOptions::LINEAR));
+        }
+        let shown = self.win.show(ctx, env, |ui, own_window| {
+            let size = if own_window { ui.available_size() } else { SIZE - vec2(32.0, 64.0) };
+            let (full, _) = ui.allocate_exact_size(size, Sense::hover());
+            state.contents(ui, theme, v, full, &mut actions, &mut close);
+        });
+        (actions, close || shown.close_requested)
+    }
+}
+
+impl State {
+    fn contents(
+        &mut self,
+        ui: &mut Ui,
+        theme: &Theme,
+        v: &SettingsView<'_>,
+        full: Rect,
+        actions: &mut Vec<SettingsAction>,
+        close: &mut bool,
+    ) {
+        let ctx = ui.ctx().clone();
+        let entries = entries();
+        let query = self.query.trim().to_owned();
+        let found: Vec<&Entry> =
+            if query.is_empty() { Vec::new() } else { entries.iter().filter(|e| matches(e, &query)).collect() };
+
+        // Sidebar.
+        let side = Rect::from_min_max(full.min, pos2(full.left() + SIDEBAR_W, full.bottom()));
+        ui.painter().rect_filled(side, 0.0, theme.panel);
+        ui.painter().vline(side.right(), side.y_range(), Stroke::new(1.0_f32, theme.border));
+        let mut search_focused = false;
+        ui.allocate_new_ui(UiBuilder::new().max_rect(side.shrink2(vec2(10.0, 12.0))), |ui| {
+            let search = ui.add(
+                egui::TextEdit::singleline(&mut self.query)
+                    .hint_text("Search settings")
+                    .desired_width(ui.available_width())
+                    .margin(Margin::symmetric(8.0, 5.0)),
+            );
+            ctx.accesskit_node_builder(search.id, |b| b.set_name("Search settings"));
+            if std::mem::take(&mut self.focus_search) {
+                search.request_focus();
+            }
+            search_focused = search.has_focus();
+            ui.add_space(10.0);
+
+            let list_id = Id::new("xcmd-settings-sections");
+            ctx.accesskit_node_builder(list_id, |b| {
+                b.set_role(accesskit::Role::TabList);
+                b.set_name("Settings sections");
+            });
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ctx.with_accessibility_parent(list_id, || {
+                for (i, s) in Section::ALL.into_iter().enumerate() {
+                    let hits = found.iter().filter(|e| e.section == s).count();
+                    let selected = query.is_empty() && self.section == s;
+                    let dim = !query.is_empty() && hits == 0;
+                    let resp = section_row(
+                        ui,
+                        theme,
+                        s.label(),
+                        selected,
+                        dim,
+                        (!query.is_empty() && hits > 0).then_some(hits),
+                    );
+                    ctx.accesskit_node_builder(resp.id, |b| {
+                        b.set_role(accesskit::Role::Tab);
+                        b.set_name(if query.is_empty() {
+                            s.label().to_owned()
+                        } else {
+                            format!("{}, {}", s.label(), crate::fmt::plural(hits, "result", "results"))
+                        });
+                        b.set_selected(selected);
+                        b.set_position_in_set(i + 1);
+                        b.set_size_of_set(Section::ALL.len());
+                        b.set_default_action_verb(accesskit::DefaultActionVerb::Click);
+                    });
+                    if resp.clicked() {
+                        self.section = s;
+                        self.query.clear();
+                    }
+                }
+            });
+        });
+
+        // Escape clears the search first, then closes the window.
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            if !self.query.is_empty() {
+                self.query.clear();
+                self.focus_search = true;
+            } else {
+                *close = true;
+            }
+        }
+
+        // The section, or the search results.
+        let body = Rect::from_min_max(pos2(side.right() + 1.0, full.top()), full.max);
+        ui.allocate_new_ui(UiBuilder::new().max_rect(body), |ui| {
+            egui::ScrollArea::vertical().id_salt("xcmd-settings-body").auto_shrink([false, false]).show(ui, |ui| {
+                egui::Frame::none().inner_margin(Margin { left: 26.0, right: 26.0, top: 20.0, bottom: 20.0 }).show(
+                    ui,
+                    |ui| {
+                        ui.set_width(ui.available_width());
+                        if query.is_empty() {
+                            let s = self.section;
+                            if s != Section::About {
+                                ui.label(RichText::new(s.label()).size(20.0).strong().color(theme.text));
+                                ui.add_space(2.0);
+                                ui.add(egui::Label::new(RichText::new(s.blurb()).size(12.5).color(theme.muted)).wrap());
+                                ui.add_space(12.0);
+                            }
+                            let items: Vec<&Entry> = entries.iter().filter(|e| e.section == s).collect();
+                            draw_items(ui, theme, v, &items, self.icon.as_ref(), actions);
+                        } else if found.is_empty() {
+                            ui.label(RichText::new(format!("Nothing matches “{query}”")).size(15.0).color(theme.text));
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Try another word, or fewer words.").color(theme.muted));
+                        } else {
+                            let n = crate::fmt::plural(found.len(), "result", "results");
+                            ui.label(RichText::new(format!("{n} for “{query}”")).size(15.0).strong().color(theme.text));
+                            ui.add_space(8.0);
+                            for s in Section::ALL {
+                                let items: Vec<&Entry> = found.iter().copied().filter(|e| e.section == s).collect();
+                                if items.is_empty() {
+                                    continue;
+                                }
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(s.label().to_uppercase()).size(11.0).strong().color(theme.muted),
+                                );
+                                ui.add_space(4.0);
+                                draw_items(ui, theme, v, &items, self.icon.as_ref(), actions);
+                                ui.add_space(8.0);
+                            }
+                        }
+                    },
+                );
+            });
+        });
+        // Something in this window has the keyboard (not, say, the panel's
+        // cursor row when the window is drawn inside the main window).
+        let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id));
+        self.has_focus = search_focused || focused.is_some_and(|r| full.contains(r.rect.center()));
+    }
+}
+
+/// A row of the sidebar.
+fn section_row(ui: &mut Ui, theme: &Theme, label: &str, selected: bool, dim: bool, hits: Option<usize>) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), SECTION_H), Sense::click());
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, 6.0, theme.selection);
+        let bar = Rect::from_min_size(pos2(rect.left(), rect.top() + 7.0), vec2(3.0, rect.height() - 14.0));
+        p.rect_filled(bar, 1.5, theme.accent);
+    } else if resp.hovered() {
+        p.rect_filled(rect, 6.0, theme.hover);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let color = if dim { theme.faint } else { theme.text };
+    p.text(pos2(rect.left() + 12.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(13.5), color);
+    if let Some(n) = hits {
+        p.text(
+            pos2(rect.right() - 10.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            n.to_string(),
+            FontId::proportional(12.0),
+            theme.muted,
+        );
+    }
+    if resp.has_focus() {
+        p.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0_f32, theme.accent));
+    }
+    resp
+}
+
+fn draw_items(
+    ui: &mut Ui,
+    theme: &Theme,
+    v: &SettingsView<'_>,
+    items: &[&Entry],
+    icon: Option<&egui::TextureHandle>,
+    actions: &mut Vec<SettingsAction>,
+) {
+    let mut first = true;
+    for e in items {
+        if let Item::Shortcut(k) = e.item {
+            shortcut_row(ui, theme, &COMMANDS[k], first);
+        } else {
+            item(ui, theme, v, e, first, icon, actions);
+        }
+        first = false;
+    }
+}
+
+/// A setting: its name and what it does on the left, its control on the right.
+fn row(
+    ui: &mut Ui,
+    theme: &Theme,
+    first: bool,
+    title: &str,
+    about: &str,
+    control_w: f32,
+    control: impl FnOnce(&mut Ui),
+) {
+    if !first {
+        let y = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0_f32, theme.border));
+    }
+    ui.add_space(12.0);
+    let w = ui.available_width();
+    // The control takes exactly `control_w` at the right edge.
+    let gap = 16.0;
+    let text_w = (w - control_w - gap).max(160.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.vertical(|ui| {
+            ui.set_width(text_w);
+            ui.label(RichText::new(title).size(13.5).color(theme.text));
+            if !about.is_empty() {
+                ui.add_space(1.0);
+                ui.add(egui::Label::new(RichText::new(about).size(12.0).color(theme.muted)).wrap());
+            }
+        });
+        if control_w > 0.0 {
+            ui.add_space(gap);
+            ui.allocate_ui_with_layout(vec2(control_w, 30.0), Layout::left_to_right(Align::Center), control);
+        }
+    });
+    ui.add_space(12.0);
+}
+
+fn item(
+    ui: &mut Ui,
+    theme: &Theme,
+    v: &SettingsView<'_>,
+    e: &Entry,
+    first: bool,
+    icon: Option<&egui::TextureHandle>,
+    actions: &mut Vec<SettingsAction>,
+) {
+    match e.item {
+        Item::SettingsFile => {
+            let path = v
+                .config_file
+                .as_ref()
+                .map_or_else(|| "Not available on this system".to_owned(), |p| p.display().to_string());
+            row(ui, theme, first, e.title, "Every change is saved there automatically.", 0.0, |_| {});
+            ui.add(
+                egui::Label::new(RichText::new(path).size(12.5).color(theme.text).monospace()).wrap().selectable(true),
+            );
+            ui.add_space(12.0);
+        }
+        Item::Theme => row(
+            ui,
+            theme,
+            first,
+            e.title,
+            "Follow the system, or always light or dark.",
+            3.0 * 66.0 + 2.0 * 4.0,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (mode, name) in
+                    [(ThemeMode::System, "System"), (ThemeMode::Light, "Light"), (ThemeMode::Dark, "Dark")]
+                {
+                    let resp = segment(ui, theme, name, v.theme_mode == mode);
+                    if resp.clicked() && v.theme_mode != mode {
+                        actions.push(SettingsAction::Run(CommandId::SetTheme(mode)));
+                    }
+                }
+            },
+        ),
+        Item::Zoom => row(
+            ui,
+            theme,
+            first,
+            e.title,
+            "Ctrl++ and Ctrl+- or Ctrl+mouse wheel; Ctrl+0 resets.",
+            30.0 + 52.0 + 30.0 + 56.0 + 3.0 * 6.0,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let out = ui.add_enabled(
+                    v.zoom > crate::settings::MIN_ZOOM + 0.001,
+                    egui::Button::new(" − ").min_size(vec2(30.0, 26.0)),
+                );
+                ctx_name(ui, &out, "Zoom out");
+                focus_ring(ui, &out, theme);
+                if out.clicked() {
+                    actions.push(SettingsAction::Run(CommandId::ZoomOut));
+                }
+                let pct = format!("{:.0} %", v.zoom * 100.0);
+                ui.add_sized(vec2(52.0, 26.0), egui::Label::new(RichText::new(pct).color(theme.text)));
+                let inn = ui.add_enabled(
+                    v.zoom < crate::settings::MAX_ZOOM - 0.001,
+                    egui::Button::new(" + ").min_size(vec2(30.0, 26.0)),
+                );
+                ctx_name(ui, &inn, "Zoom in");
+                focus_ring(ui, &inn, theme);
+                if inn.clicked() {
+                    actions.push(SettingsAction::Run(CommandId::ZoomIn));
+                }
+                let reset =
+                    ui.add_enabled((v.zoom - 1.0).abs() > 0.001, egui::Button::new("Reset").min_size(vec2(56.0, 26.0)));
+                focus_ring(ui, &reset, theme);
+                if reset.clicked() {
+                    actions.push(SettingsAction::Run(CommandId::ZoomReset));
+                }
+            },
+        ),
+        Item::Hidden => row(
+            ui,
+            theme,
+            first,
+            e.title,
+            "Also list files and folders marked hidden, such as those whose name starts with a dot. Ctrl+H.",
+            40.0,
+            |ui| {
+                if switch(ui, theme, v.show_hidden, e.title).clicked() {
+                    actions.push(SettingsAction::Run(CommandId::ToggleHidden));
+                }
+            },
+        ),
+        Item::Shortcut(_) => {}
+        Item::Plugin => plugin_card(ui, theme, v),
+        Item::Version => {
+            let version = format!("Cross Commander {}", env!("CARGO_PKG_VERSION"));
+            row(
+                ui,
+                theme,
+                first,
+                &version,
+                "This is a development build: checking for and installing updates comes later.",
+                0.0,
+                |_| {},
+            );
+        }
+        Item::About => {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if let Some(icon) = icon {
+                    ui.add(egui::Image::new((icon.id(), vec2(56.0, 56.0))));
+                }
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Cross Commander").size(22.0).strong().color(theme.text));
+                    ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).color(theme.muted));
+                });
+            });
+            ui.add_space(14.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new("A modern, cross-platform, open-source dual-pane file manager.")
+                        .size(13.5)
+                        .color(theme.text),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("Licence: {}", env!("CARGO_PKG_LICENSE"))).color(theme.muted));
+        }
+    }
+}
+
+/// The accessible name of a button whose text is a symbol.
+fn ctx_name(ui: &Ui, r: &Response, name: &str) {
+    ui.ctx().accesskit_node_builder(r.id, |b| b.set_name(name));
+}
+
+fn plugin_card(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>) {
+    egui::Frame::none()
+        .fill(theme.panel)
+        .stroke(Stroke::new(1.0_f32, theme.border))
+        .rounding(8.0)
+        .inner_margin(Margin::same(14.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let name = v.plugin.as_ref().map_or("Local file system", |p| p.name);
+                ui.label(RichText::new(name).size(14.0).strong().color(theme.text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (text, color) = match (&v.plugin, v.plugin_error) {
+                        (_, Some(_)) => ("Not working", theme.error),
+                        (Some(_), None) => ("Running", theme.accent),
+                        (None, None) => ("Not running", theme.muted),
+                    };
+                    ui.label(RichText::new(text).size(12.0).strong().color(color));
+                });
+            });
+            ui.add_space(4.0);
+            if let Some(err) = v.plugin_error {
+                ui.add(egui::Label::new(RichText::new(err).size(12.5).color(theme.error)).wrap());
+                ui.add_space(4.0);
+            }
+            if let Some(p) = &v.plugin {
+                let line = |ui: &mut Ui, what: &str, text: String| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(what).size(12.5).color(theme.muted));
+                        ui.label(RichText::new(text).size(12.5).color(theme.text));
+                    });
+                };
+                line(ui, "Protocol version", p.protocol.to_string());
+                line(ui, "Columns", p.columns.join(", "));
+                let ops = if p.ops.is_empty() { "none (read only)".to_owned() } else { p.ops.join(", ") };
+                line(ui, "Operations", ops);
+            }
+        });
+    ui.add_space(10.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new("Adding plugins for other places (archives, FTP, cloud storage…) comes later.")
+                .size(12.0)
+                .color(theme.muted),
+        )
+        .wrap(),
+    );
+}
+
+/// A command and its keys, as key caps.
+fn shortcut_row(ui: &mut Ui, theme: &Theme, c: &crate::palette::Command, first: bool) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), SHORTCUT_H), Sense::hover());
+    let p = ui.painter();
+    if !first {
+        p.hline(rect.x_range(), rect.top(), Stroke::new(1.0_f32, theme.border));
+    }
+    p.text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, c.title, FontId::proportional(13.0), theme.text);
+    let font = FontId::proportional(11.5);
+    let mut x = rect.right();
+    for (n, keys) in c.keys.split(", ").collect::<Vec<_>>().into_iter().rev().enumerate() {
+        if n > 0 {
+            let g = ui.fonts(|f| f.layout_no_wrap("or".to_owned(), font.clone(), theme.muted));
+            x -= g.size().x + 6.0;
+            p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, theme.muted);
+            x -= 6.0;
+        }
+        let g = ui.fonts(|f| f.layout_no_wrap(keys.to_owned(), font.clone(), theme.text));
+        let cap =
+            Rect::from_min_size(pos2(x - g.size().x - 12.0, rect.center().y - 10.0), vec2(g.size().x + 12.0, 20.0));
+        p.rect(cap, 4.0, theme.raised, Stroke::new(1.0_f32, theme.border));
+        p.galley(pos2(cap.left() + 6.0, rect.center().y - g.size().y / 2.0), g, theme.text);
+        x = cap.left();
+    }
+    // One readable line for a screen reader.
+    let id = Id::new(("xcmd-shortcut", c.title));
+    ui.ctx().accesskit_node_builder(id, |b| {
+        b.set_role(accesskit::Role::Label);
+        b.set_name(format!("{}: {}", c.title, c.keys.replace(", ", " or ")));
+    });
+}
+
+/// One choice of a segmented control.
+fn segment(ui: &mut Ui, theme: &Theme, label: &str, on: bool) -> Response {
+    let text =
+        if on { RichText::new(label).color(theme.text).strong() } else { RichText::new(label).color(theme.text) };
+    let fill = if on { theme.selection } else { Color32::TRANSPARENT };
+    let stroke = if on { Stroke::new(1.0_f32, theme.accent) } else { Stroke::new(1.0_f32, theme.border) };
+    let r = ui.add(egui::Button::new(text).fill(fill).stroke(stroke).rounding(6.0).min_size(vec2(66.0, 26.0)));
+    ui.ctx().accesskit_node_builder(r.id, |b| {
+        b.set_role(accesskit::Role::RadioButton);
+        b.set_toggled(if on { accesskit::Toggled::True } else { accesskit::Toggled::False });
+    });
+    focus_ring(ui, &r, theme);
+    r
+}
+
+/// An on/off switch.
+fn switch(ui: &mut Ui, theme: &Theme, on: bool, name: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::click());
+    let p = ui.painter();
+    let track = if on { theme.accent } else { theme.border };
+    p.rect_filled(rect, 11.0, track);
+    let t = ui.ctx().animate_bool_with_time(resp.id, on, 0.12);
+    let knob = pos2(egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t), rect.center().y);
+    let knob_fill = if on && theme.dark { Color32::from_rgb(0x0b, 0x12, 0x20) } else { Color32::WHITE };
+    p.circle_filled(knob, 8.0, knob_fill);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.has_focus() {
+        p.rect_stroke(rect.expand(2.5), 13.0, Stroke::new(2.0_f32, theme.accent));
+    }
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(accesskit::Role::Switch);
+        b.set_name(name);
+        b.set_toggled(if on { accesskit::Toggled::True } else { accesskit::Toggled::False });
+        b.set_default_action_verb(accesskit::DefaultActionVerb::Click);
+    });
+    resp
+}

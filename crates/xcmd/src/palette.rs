@@ -20,6 +20,12 @@ pub enum CommandId {
     Copy,
     /// Like Copy, but moves.
     Move,
+    /// Copy, with the item's own folder as the destination (a copy under
+    /// another name).
+    CopyHere,
+    /// Move, with the item's own folder as the destination (a rename that
+    /// can also move it elsewhere).
+    MoveHere,
     /// Asks for a name and creates a folder in the active panel.
     NewFolder,
     /// Asks for a new name for the item under the cursor.
@@ -55,8 +61,10 @@ pub enum CommandId {
     ZoomIn,
     ZoomOut,
     ZoomReset,
-    /// Opens the settings popup in the status bar.
+    /// Opens the Settings window (or brings it to the front).
     OpenSettings,
+    /// Opens the Settings window at the list of keyboard shortcuts.
+    ShowShortcuts,
     /// Opens the background tasks popup in the status bar.
     ShowTasks,
     CancelAllTasks,
@@ -91,8 +99,10 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::Refresh, title: "Refresh", keys: "Ctrl+R" },
     Command { id: CommandId::Copy, title: "Copy to other panel…", keys: "F5" },
     Command { id: CommandId::Move, title: "Move to other panel…", keys: "F6" },
+    Command { id: CommandId::CopyHere, title: "Copy within this folder…", keys: "Shift+F5" },
+    Command { id: CommandId::MoveHere, title: "Move or rename in this folder…", keys: "Shift+F6" },
     Command { id: CommandId::NewFolder, title: "New folder…", keys: "F7" },
-    Command { id: CommandId::Rename, title: "Rename…", keys: "Shift+F6, F2" },
+    Command { id: CommandId::Rename, title: "Rename…", keys: "F2" },
     Command { id: CommandId::Delete, title: "Delete (to the Recycle Bin / Trash)…", keys: "F8, Del" },
     Command { id: CommandId::DeletePermanently, title: "Delete permanently…", keys: "Shift+F8, Shift+Del" },
     Command { id: CommandId::SelectAll, title: "Select all", keys: "Ctrl+A" },
@@ -118,6 +128,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::ZoomOut, title: "Zoom out (smaller text)", keys: "Ctrl+-, Ctrl+wheel" },
     Command { id: CommandId::ZoomReset, title: "Reset zoom", keys: "Ctrl+0" },
     Command { id: CommandId::OpenSettings, title: "Settings…", keys: "Ctrl+," },
+    Command { id: CommandId::ShowShortcuts, title: "Keyboard shortcuts", keys: "" },
     Command { id: CommandId::ShowTasks, title: "Show background tasks", keys: "" },
     Command { id: CommandId::CancelAllTasks, title: "Cancel all background tasks", keys: "" },
     Command { id: CommandId::Quit, title: "Quit", keys: "Ctrl+Q" },

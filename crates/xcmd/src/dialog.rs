@@ -37,6 +37,9 @@ pub struct DialogWindow {
     /// Drawn inside the main window, because the platform can't open
     /// another one (then it shares the main window's keyboard).
     pub embedded: bool,
+    /// A window the user sizes (with this minimum size), filled edge to
+    /// edge by its contents, instead of one that follows their height.
+    resizable: Option<Vec2>,
 }
 
 /// What showing a dialog window needs from the app.
@@ -69,7 +72,17 @@ impl DialogWindow {
             size,
             owned: false,
             embedded: false,
+            resizable: None,
         }
+    }
+
+    /// A window the user can resize, opening at `size` (still centred),
+    /// at least `min`. Its contents get the whole window, with no margin.
+    pub fn resizable(mut self, size: Vec2, min: Vec2) -> Self {
+        self = self.with_width(size.x);
+        self.size = size;
+        self.resizable = Some(min);
+        self
     }
 
     /// A wider window (e.g. for more buttons), still centred.
@@ -95,13 +108,18 @@ impl DialogWindow {
             .with_title(self.title.clone())
             .with_icon(env.icon.clone())
             .with_inner_size(self.size)
-            .with_resizable(false)
+            .with_resizable(self.resizable.is_some())
             .with_minimize_button(false)
             .with_maximize_button(false)
             .with_taskbar(false);
         if let Some(pos) = self.pos {
             builder = builder.with_position(pos);
         }
+        if let Some(min) = self.resizable {
+            builder = builder.with_min_inner_size(min);
+        }
+        let resizable = self.resizable.is_some();
+        let size = self.size;
         let title = self.title.clone();
         let id = Id::new(self.viewport);
         let width = self.size.x;
@@ -109,16 +127,18 @@ impl DialogWindow {
             if class == egui::ViewportClass::Embedded {
                 // No second window on this platform: an egui window inside
                 // the main one instead.
-                let shown = egui::Window::new(title.clone())
-                    .id(id)
-                    .collapsible(false)
-                    .resizable(false)
-                    .default_width(width - 32.0)
-                    .show(ctx, |ui| contents(ui, false));
+                let mut window = egui::Window::new(title.clone()).id(id).collapsible(false).resizable(resizable);
+                window = if resizable { window.default_size(size - vec2(32.0, 64.0)) } else { window.default_width(width - 32.0) };
+                let shown = window.show(ctx, |ui| contents(ui, false));
                 let inner = shown.and_then(|r| r.inner);
                 return (Shown { inner, close_requested: false }, true, 0.0);
             }
             let close_requested = ctx.input(|i| i.viewport().close_requested());
+            if resizable {
+                let frame = egui::Frame::none().fill(theme.raised);
+                let r = egui::CentralPanel::default().frame(frame).show(ctx, |ui| contents(ui, true)).inner;
+                return (Shown { inner: Some(r), close_requested }, false, 0.0);
+            }
             let (r, height) = fill_window(ctx, theme, |ui| contents(ui, true));
             (Shown { inner: Some(r), close_requested }, false, height)
         });

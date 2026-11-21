@@ -14,12 +14,11 @@ use eframe::egui::{
     self, pos2, text::CCursor, text::CCursorRange, vec2, Align2, FontId, Id, Key, Margin, Modifiers, Response, RichText,
     Rounding, Sense, Stroke, Ui,
 };
-use xcmd_core::listing::split_ext;
 use xcmd_protocol::{ask, Choice, ItemInfo};
 
 use crate::dialog::{caption, context_box, footer, heading, Button};
 use crate::fmt;
-use crate::prompt::Check;
+use crate::prompt::{name_selection, Check};
 use crate::theme::Theme;
 
 /// What the system calls its trash.
@@ -152,21 +151,30 @@ pub struct Destination {
     select: [Option<(usize, usize)>; 2],
     /// One of the fields had the keyboard focus last frame.
     field_focus: bool,
+    /// The name field had it.
+    name_focus: bool,
+    /// Where F2 is in the name's selection cycle (part before the
+    /// extension, all, extension).
+    cycle: u8,
     is_dir: bool,
 }
 
 impl Destination {
     /// Into folder `dir`; `name` for a single item (a folder if `is_dir`).
+    /// The name field has the focus, with the part before the extension
+    /// selected; with several items, the folder field, all selected.
     pub fn new(dir: String, name: Option<String>, is_dir: bool) -> Self {
         let all = dir.chars().count();
-        let stem = name.as_deref().map(|n| split_ext(n, is_dir).0.chars().count());
+        let stem = name.as_deref().map(|n| name_selection(n, is_dir, 0));
         Destination {
+            focus: Some(if name.is_some() { 1 } else { 0 }),
             dir,
             name,
             error: None,
-            focus: Some(0),
-            select: [Some((0, all)), stem.map(|s| (0, s))],
+            select: [Some((0, all)), stem],
             field_focus: false,
+            name_focus: false,
+            cycle: 0,
             is_dir,
         }
     }
@@ -449,6 +457,13 @@ impl OpDialog {
         let enter = enter_is_ours && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
 
         let d = self.dest.as_mut().expect("a transfer has a destination");
+        // F2 in the name field: select the whole name, then the extension.
+        if d.name_focus && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
+            if let Some(n) = &d.name {
+                d.cycle = (d.cycle + 1) % 3;
+                d.select[1] = Some(name_selection(n, d.is_dir, d.cycle));
+            }
+        }
         let valid = check(&d.dir, d.name.as_deref());
         if enter && valid.is_ok() {
             return Some(OpAction::Start);
@@ -499,6 +514,7 @@ impl OpDialog {
 
         let b = footer(ui, theme, own_window, &[Button::plain("Cancel"), Button::primary(verb).enabled(valid.is_ok())]);
         d.field_focus = fields.iter().any(|f| f.has_focus());
+        d.name_focus = fields.get(1).is_some_and(|f| f.has_focus());
         self.has_focus = d.field_focus || b.iter().any(|r| r.has_focus());
         if b[0].clicked() {
             Some(OpAction::Close)

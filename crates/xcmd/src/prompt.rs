@@ -14,7 +14,7 @@
 //! Keyboard: the field has the focus when the dialog opens; Tab and
 //! Shift+Tab move between the field and the buttons; Enter in the field runs
 //! the action, Enter or Space on a button presses it; Escape cancels. For
-//! names of existing items (Rename), F2 or Shift+F6 in the field changes
+//! names of existing items (Rename), F2 in the field changes
 //! what is selected: the name without the extension, all, the extension.
 
 use eframe::egui::{
@@ -41,8 +41,8 @@ pub struct Prompt {
     context: String,
     /// The context is a folder (icon).
     context_is_dir: bool,
-    /// The text is the name of an item (`Some(is_dir)`): F2 / Shift+F6
-    /// cycle the selection through name, all, extension.
+    /// The text is the name of an item (`Some(is_dir)`): F2
+    /// cycles the selection through name, all, extension.
     name_of: Option<bool>,
     /// Position in that cycle.
     cycle: u8,
@@ -80,6 +80,22 @@ pub struct PromptText<'a> {
 /// The caller's verdict on the text: `Ok` with an optional preview of what
 /// it will do (shown under the field, e.g. "Creates “a”, with “b” inside
 /// it"), or `Err` with what's wrong.
+/// Selection number `n` of an item name's cycle (the part before the
+/// extension, all, the extension), in characters. F2 moves through it.
+pub fn name_selection(text: &str, is_dir: bool, n: u8) -> (usize, usize) {
+    let all = text.chars().count();
+    let (stem, ext) = split_ext(text, is_dir);
+    if ext.is_empty() {
+        return (0, all); // nothing to cycle through
+    }
+    let stem = stem.chars().count();
+    match n % 3 {
+        0 => (0, stem),
+        1 => (0, all),
+        _ => (stem + 1, all),
+    }
+}
+
 pub type Check = Result<Option<String>, String>;
 
 impl Prompt {
@@ -106,8 +122,8 @@ impl Prompt {
     }
 
     /// The text is the name of an existing item (a folder if `is_dir`):
-    /// only the part before the extension is selected at first, and F2 /
-    /// Shift+F6 change the selection.
+    /// only the part before the extension is selected at first, and F2
+    /// changes the selection.
     pub fn for_item_name(mut self, is_dir: bool) -> Self {
         self.name_of = Some(is_dir);
         self.select = Some(self.selection(0));
@@ -116,17 +132,7 @@ impl Prompt {
 
     /// Selection number `n` of the cycle (name, all, extension), in characters.
     fn selection(&self, n: u8) -> (usize, usize) {
-        let all = self.text.chars().count();
-        let (stem, ext) = split_ext(&self.text, self.name_of.unwrap_or(true));
-        if ext.is_empty() {
-            return (0, all); // nothing to cycle through
-        }
-        let stem = stem.chars().count();
-        match n % 3 {
-            0 => (0, stem),
-            1 => (0, all),
-            _ => (stem + 1, all),
-        }
+        name_selection(&self.text, self.name_of.unwrap_or(true), n)
     }
 
     /// Gives the text field the keyboard focus (e.g. F7 again on a folder
@@ -171,9 +177,7 @@ impl Prompt {
             return Some(PromptOutcome::Submit(self.text.clone()));
         }
         if self.name_of.is_some() && self.has_focus && !self.busy {
-            let next = ctx.input_mut(|i| {
-                i.consume_key(Modifiers::NONE, Key::F2) || i.consume_key(Modifiers::SHIFT, Key::F6)
-            });
+            let next = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2));
             if next {
                 self.cycle = (self.cycle + 1) % 3;
                 self.select = Some(self.selection(self.cycle));

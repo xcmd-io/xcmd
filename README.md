@@ -60,9 +60,9 @@ Going to another folder clears the selection; refreshing keeps it.
   that folder's window back. On Windows these windows stay in front of xcmd
   but not of other programs, and are minimized with it. On systems that
   can't open a second window they appear inside the main window.
-* **Rename (`Shift+F6` or `F2`):** opens a small window showing the full
+* **Rename (`F2`):** opens a small window showing the full
   path of the item, with its name ready to edit and the part before the
-  extension selected. Press `F2` (or `Shift+F6`) in it to select the whole
+  extension selected. Press `F2` in it to select the whole
   name, then just the extension. Enter renames; Escape cancels. An existing
   item is never replaced.
 
@@ -82,13 +82,20 @@ Going to another folder clears the selection; refreshing keeps it.
   the item under the cursor) to the folder shown in the other panel. The
   window shows what is copied, in full, and the destination folder, which you
   can change (also to a path relative to the current folder); a single item
-  can be given another name there. Enter starts. If a name is taken, the
+  can be given another name there: the window opens in that name field,
+  with the part before the extension selected (`F2` selects the whole
+  name, then the extension), and `Shift+Tab` goes to the folder. Enter
+  starts. If a name is taken, the
   window shows both items' size and date and asks: Overwrite, Overwrite if
   older, Keep both (the copy becomes `report (2).pdf`), or Skip (the
   default); tick "Do the same for the rest" to answer once for all. Folders
   that exist on both sides are merged. Copying into the same folder makes a
   copy next to the original, without asking. A folder is never copied into
   itself.
+
+  **`Shift+F5`** and **`Shift+F6`** do the same with the item's own folder
+  as the destination: `Shift+F5` makes a copy under another name, and
+  `Shift+F6` renames (and, if you change the folder too, moves).
 
   Progress is shown in bytes, with the file being copied; Stop works at any
   time, also inside a large file. A file is written under a temporary name
@@ -235,8 +242,10 @@ XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 | `Ctrl+R`                    | Refresh                        |
 | `F5`                        | Copy to the other panel        |
 | `F6`                        | Move to the other panel        |
+| `Shift+F5`                  | Copy within the folder (new name) |
+| `Shift+F6`                  | Rename / move from the item's folder |
 | `F7`                        | New folder                     |
-| `Shift+F6`, `F2`            | Rename                         |
+| `F2`                        | Rename                         |
 | `Insert`, `Space`           | Select / deselect (Insert also moves down) |
 | `Shift`+arrows, `Shift+click`, `Ctrl+click` | Select a range / one item |
 | `Ctrl+A`, `Ctrl+Shift+A`, `Esc` | Select all / nothing      |

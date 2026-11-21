@@ -1,7 +1,8 @@
-//! Status bar at the bottom of the window: key hints on the left; on the
-//! right the latest message, a button listing the background tasks (with a
-//! way to cancel each) and a settings button. Both buttons open a popup
-//! above the bar; Escape or a click outside closes it.
+//! Status bar at the bottom of the window: on the left a gear button with a
+//! small menu (the command palette, keyboard shortcuts, settings) and the
+//! latest message; on the right a button listing the background tasks (with
+//! a way to cancel each). Both buttons open a popup above the bar; Escape
+//! or a click outside closes it.
 
 use std::time::{Duration, Instant};
 
@@ -12,18 +13,23 @@ use eframe::egui::{
 
 use crate::palette::CommandId;
 use crate::panel::{elide_end, elide_start, spinner};
-use crate::theme::{Theme, ThemeMode};
+use crate::theme::Theme;
 
-pub const BAR_H: f32 = 28.0;
+/// Height of the bar. The panels above end 2 pt above it (room for their
+/// border), so 4 pt above the buttons and 6 below centre them between the
+/// panels' bottom border and the window's edge.
+pub const BAR_H: f32 = 32.0;
 const BUTTON_H: f32 = 22.0;
 /// Tasks shorter than this never show up (most folders read in a few ms;
 /// listing them would only make the bar flicker).
 pub const SHOW_AFTER: Duration = Duration::from_millis(400);
 const TASK_ROW_H: f32 = 46.0;
-const SETTINGS_W: f32 = 320.0;
+const MENU_W: f32 = 270.0;
+const MENU_ROW_H: f32 = 30.0;
 const TASKS_W: f32 = 440.0;
 /// Clickable but never takes keyboard focus (keys are handled globally;
-/// the commands "Settings…" and "Show background tasks" open the popups).
+/// the menu's commands have shortcuts, and "Show background tasks" opens
+/// the tasks popup).
 const CLICK: Sense = Sense { click: true, drag: false, focusable: false };
 
 /// Identifies a background task for cancelling.
@@ -57,10 +63,14 @@ pub struct StatusView<'a> {
     pub tasks: &'a [TaskInfo],
     /// Error or toast to show, with its colour.
     pub message: Option<(&'a str, Color32)>,
-    pub theme_mode: ThemeMode,
-    pub show_hidden: bool,
-    pub zoom: f32,
 }
+
+/// The gear menu: what it lists, in order.
+const MENU: &[(CommandId, &str, &str)] = &[
+    (CommandId::ShowPalette, "Command palette", "Ctrl+Shift+P"),
+    (CommandId::ShowShortcuts, "Keyboard shortcuts", ""),
+    (CommandId::OpenSettings, "Settings", "Ctrl+,"),
+];
 
 pub enum StatusAction {
     Run(CommandId),
@@ -71,7 +81,8 @@ pub enum StatusAction {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Popup {
-    Settings,
+    /// The gear button's menu.
+    Menu,
     Tasks,
 }
 
@@ -133,48 +144,54 @@ impl StatusBar {
             self.close();
         }
 
-        let mut settings_btn = Rect::NOTHING;
+        let mut menu_btn = Rect::NOTHING;
         let mut tasks_btn = Rect::NOTHING;
         let bar = egui::TopBottomPanel::bottom("xcmd-status")
             .exact_height(BAR_H)
             .show_separator_line(false)
-            .frame(egui::Frame::none().fill(theme.bg).inner_margin(Margin::symmetric(12.0, 3.0)))
+            .frame(egui::Frame::none().fill(theme.bg).inner_margin(Margin { left: 8.0, right: 8.0, top: 4.0, bottom: 6.0 }))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    let hint = |ui: &mut Ui, keys: &str, what: &str| {
-                        ui.label(RichText::new(keys).size(11.5).color(theme.text).background_color(theme.raised));
-                        ui.label(RichText::new(what).size(11.5).color(theme.muted));
-                        ui.add_space(6.0);
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    // The gear menu (leftmost).
+                    let open = self.open == Some(Popup::Menu);
+                    let (rect, resp) = bar_button(ui, BUTTON_H + 6.0, open, theme);
+                    gear_icon(&ui.painter_at(rect), rect.center(), button_color(&resp, open, theme));
+                    name_button(ctx, &resp, rect, "Settings and commands", open);
+                    if resp.clicked() {
+                        self.toggle(Popup::Menu, false);
+                    }
+                    if !open {
+                        resp.on_hover_text("Settings and commands");
+                    }
+                    menu_btn = rect;
+                    ui.add_space(8.0);
+
+                    // Background tasks (rightmost), measured first so the
+                    // message can take the space up to it.
+                    let label = match tasks.len() {
+                        0 => "Tasks".to_owned(),
+                        1 => "1 task".to_owned(),
+                        n => format!("{n} tasks"),
                     };
-                    hint(ui, " Ctrl+Shift+P ", "Commands");
-                    hint(ui, " Enter ", "Open");
-                    hint(ui, " Backspace ", "Up");
-                    hint(ui, " Tab ", "Switch panel");
-                    hint(ui, " Ctrl+L ", "Go to");
+                    let font = FontId::proportional(12.0);
+                    let text_w = ui.fonts(|f| f.layout_no_wrap(label.clone(), font.clone(), theme.text)).size().x;
+                    let tasks_w = 8.0 + 14.0 + 6.0 + text_w + 10.0;
+
+                    if let Some((msg, color)) = v.message {
+                        let room = ui.available_width() - tasks_w - 16.0;
+                        if room > 24.0 {
+                            let galley = elide_end(ui, msg, FontId::proportional(12.0), color, room);
+                            let resp = ui.label(galley);
+                            if resp.hovered() && ui.fonts(|f| f.layout_no_wrap(msg.to_owned(), FontId::proportional(12.0), color)).size().x > room {
+                                resp.on_hover_text(msg);
+                            }
+                        }
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        // Settings (rightmost).
-                        let open = self.open == Some(Popup::Settings);
-                        let (rect, resp) = bar_button(ui, BUTTON_H + 6.0, open, theme);
-                        gear_icon(&ui.painter_at(rect), rect.center(), button_color(&resp, open, theme));
-                        name_button(ctx, &resp, rect, "Settings", open);
-                        if resp.clicked() {
-                            self.toggle(Popup::Settings, false);
-                        }
-                        resp.on_hover_text("Settings (Ctrl+,)");
-                        settings_btn = rect;
-
-                        // Background tasks.
                         let open = self.open == Some(Popup::Tasks);
-                        let label = match tasks.len() {
-                            0 => "Tasks".to_owned(),
-                            1 => "1 task".to_owned(),
-                            n => format!("{n} tasks"),
-                        };
-                        let font = FontId::proportional(12.0);
-                        let text_w = ui.fonts(|f| f.layout_no_wrap(label.clone(), font.clone(), theme.text)).size().x;
-                        let (rect, resp) = bar_button(ui, 8.0 + 14.0 + 6.0 + text_w + 10.0, open, theme);
+                        let (rect, resp) = bar_button(ui, tasks_w, open, theme);
                         let painter = ui.painter_at(rect);
                         let icon_c = pos2(rect.left() + 15.0, rect.center().y);
                         let color = button_color(&resp, open, theme);
@@ -199,13 +216,10 @@ impl StatusBar {
                         if resp.clicked() {
                             self.toggle(Popup::Tasks, false);
                         }
-                        resp.on_hover_text("Background tasks");
-                        tasks_btn = rect;
-
-                        ui.add_space(10.0);
-                        if let Some((msg, color)) = v.message {
-                            ui.label(RichText::new(msg).size(12.0).color(color));
+                        if !open {
+                            resp.on_hover_text("Background tasks");
                         }
+                        tasks_btn = rect;
                     });
                 });
             });
@@ -222,7 +236,7 @@ impl StatusBar {
                 }
             });
             actions.push(StatusAction::Announce(match popup {
-                Popup::Settings => "Settings".to_owned(),
+                Popup::Menu => "Settings and commands menu".to_owned(),
                 Popup::Tasks => match tasks.len() {
                     0 => "Background tasks, none running".to_owned(),
                     n => format!("Background tasks, {n} running"),
@@ -232,24 +246,37 @@ impl StatusBar {
         let focus_first = just_opened == Some(true);
 
         let screen = ctx.screen_rect();
-        let (anchor, width) = match popup {
-            Popup::Settings => (settings_btn, SETTINGS_W),
-            Popup::Tasks => (tasks_btn, TASKS_W),
+        let x = match popup {
+            // The menu opens from the gear, at the left edge.
+            Popup::Menu => {
+                let left = if menu_btn.is_positive() { menu_btn.left() } else { screen.left() + 8.0 };
+                left.min(screen.right() - MENU_W - 8.0).max(screen.left() + 8.0)
+            }
+            Popup::Tasks => {
+                let width = TASKS_W.min(screen.width() - 16.0);
+                let right = if tasks_btn.is_positive() { tasks_btn.right() } else { screen.right() - 12.0 };
+                (right - width).max(screen.left() + 8.0)
+            }
         };
-        let width = width.min(screen.width() - 16.0);
-        let right = if anchor.is_positive() { anchor.right() } else { screen.right() - 12.0 };
-        let x = (right - width).max(screen.left() + 8.0);
+        let (width, margin) = match popup {
+            Popup::Menu => (MENU_W.min(screen.width() - 16.0), 6.0),
+            Popup::Tasks => (TASKS_W.min(screen.width() - 16.0), 12.0),
+        };
         let area = egui::Area::new(Id::new("xcmd-status-popup"))
             .order(Order::Foreground)
             .pivot(Align2::LEFT_BOTTOM)
             .fixed_pos(pos2(x, bar_top - 4.0))
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).fill(theme.raised).rounding(10.0).inner_margin(Margin::same(12.0)).show(
+                egui::Frame::popup(ui.style()).fill(theme.raised).rounding(10.0).inner_margin(Margin::same(margin)).show(
                     ui,
                     |ui| {
-                        ui.set_width(width - 24.0);
+                        ui.set_width(width - 2.0 * margin);
                         match popup {
-                            Popup::Settings => settings_ui(ui, theme, v, focus_first, &mut actions),
+                            Popup::Menu => {
+                                if let Some(cmd) = menu_ui(ui, theme, focus_first) {
+                                    actions.push(StatusAction::Run(cmd));
+                                }
+                            }
                             Popup::Tasks => tasks_ui(ui, theme, &tasks, focus_first, &mut actions),
                         }
                     },
@@ -260,7 +287,7 @@ impl StatusBar {
         let clicked_outside = ctx.input(|i| {
             i.pointer.any_pressed()
                 && i.pointer.interact_pos().is_some_and(|p| {
-                    !area.response.rect.contains(p) && !settings_btn.contains(p) && !tasks_btn.contains(p)
+                    !area.response.rect.contains(p) && !menu_btn.contains(p) && !tasks_btn.contains(p)
                 })
         });
         if clicked_outside {
@@ -270,51 +297,56 @@ impl StatusBar {
     }
 }
 
-fn settings_ui(ui: &mut Ui, theme: &Theme, v: &StatusView<'_>, focus_first: bool, actions: &mut Vec<StatusAction>) {
-    ui.label(RichText::new("Settings").size(15.0).strong().color(theme.text));
-    ui.add_space(8.0);
-
-    ui.label(RichText::new("Theme").size(12.0).color(theme.muted));
-    ui.horizontal(|ui| {
-        for (mode, name) in [(ThemeMode::System, "System"), (ThemeMode::Light, "Light"), (ThemeMode::Dark, "Dark")] {
-            let resp = ui.selectable_label(v.theme_mode == mode, name);
-            if focus_first && v.theme_mode == mode {
+/// The gear menu. Returns the command chosen; the app closes the menu
+/// when it runs it.
+fn menu_ui(ui: &mut Ui, theme: &Theme, focus_first: bool) -> Option<CommandId> {
+    let ctx = ui.ctx().clone();
+    let menu_id = Id::new("xcmd-gear-menu");
+    ctx.accesskit_node_builder(menu_id, |b| {
+        b.set_role(accesskit::Role::Menu);
+        b.set_name("Settings and commands");
+    });
+    let mut chosen = None;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    ctx.with_accessibility_parent(menu_id, || {
+        for (k, (cmd, label, keys)) in MENU.iter().enumerate() {
+            if k == MENU.len() - 1 {
+                // Settings stands apart from the two lists of commands.
+                ui.add_space(4.0);
+                let y = ui.cursor().top();
+                ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0_f32, theme.border));
+                ui.add_space(4.0);
+            }
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), MENU_ROW_H), Sense::click());
+            let p = ui.painter();
+            let lit = resp.hovered() || resp.has_focus();
+            if lit {
+                p.rect_filled(rect, 6.0, theme.selection);
+            }
+            if resp.has_focus() {
+                p.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0_f32, theme.accent));
+            }
+            p.text(pos2(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, *label, FontId::proportional(13.5), theme.text);
+            if !keys.is_empty() {
+                p.text(pos2(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, *keys, FontId::proportional(12.0), theme.muted);
+            }
+            if focus_first && k == 0 {
                 resp.request_focus();
             }
-            if resp.clicked() && v.theme_mode != mode {
-                actions.push(StatusAction::Run(CommandId::SetTheme(mode)));
+            ctx.accesskit_node_builder(resp.id, |b| {
+                b.set_role(accesskit::Role::MenuItem);
+                b.set_name(*label);
+                if !keys.is_empty() {
+                    b.set_keyboard_shortcut(*keys);
+                }
+                b.set_default_action_verb(accesskit::DefaultActionVerb::Click);
+            });
+            if resp.clicked() {
+                chosen = Some(*cmd);
             }
         }
     });
-    ui.add_space(8.0);
-
-    let mut hidden = v.show_hidden;
-    if ui.checkbox(&mut hidden, "Show hidden files").on_hover_text("Ctrl+H").changed() {
-        actions.push(StatusAction::Run(CommandId::ToggleHidden));
-    }
-    ui.add_space(8.0);
-
-    ui.label(RichText::new("Zoom").size(12.0).color(theme.muted));
-    ui.horizontal(|ui| {
-        if ui.button(" − ").on_hover_text("Zoom out (Ctrl+-)").clicked() {
-            actions.push(StatusAction::Run(CommandId::ZoomOut));
-        }
-        ui.label(RichText::new(format!("{:.0} %", v.zoom * 100.0)).color(theme.text));
-        if ui.button(" + ").on_hover_text("Zoom in (Ctrl++)").clicked() {
-            actions.push(StatusAction::Run(CommandId::ZoomIn));
-        }
-        let reset = ui.add_enabled((v.zoom - 1.0).abs() > 0.001, egui::Button::new("Reset"));
-        if reset.on_hover_text("Ctrl+0").clicked() {
-            actions.push(StatusAction::Run(CommandId::ZoomReset));
-        }
-    });
-
-    if let Some(path) = crate::settings::config_file() {
-        ui.add_space(10.0);
-        let text = format!("Saved automatically to {}", path.display());
-        let galley = elide_end(ui, &text, FontId::proportional(11.5), theme.muted, ui.available_width());
-        ui.label(galley).on_hover_text(path.display().to_string());
-    }
+    chosen
 }
 
 fn tasks_ui(ui: &mut Ui, theme: &Theme, tasks: &[&TaskInfo], focus_first: bool, actions: &mut Vec<StatusAction>) {

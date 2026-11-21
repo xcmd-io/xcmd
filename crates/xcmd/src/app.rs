@@ -24,6 +24,7 @@ use crate::op_dlg::{Destination, Op, OpAction, OpDialog, Question, Several, Stag
 use crate::dialog::{DialogWindow, WindowEnv};
 use crate::owner;
 use crate::prompt::{folder_preview, Prompt, PromptOutcome, PromptText};
+use crate::settings_dlg::{PluginView, Section, SettingsAction, SettingsView, SettingsWindow};
 use crate::settings::{Settings, DEFAULT_SPLIT, MAX_SPLIT, MAX_ZOOM, MIN_SPLIT, MIN_ZOOM};
 use crate::status::{Popup, StatusAction, StatusBar, StatusView, TaskId, TaskInfo};
 use crate::theme::{Theme, ThemeMode};
@@ -140,6 +141,8 @@ pub struct XcmdApp {
     prompts: Vec<OpenPrompt>,
     /// Open Delete dialogs (and the deletions they run).
     ops: Vec<OpenOp>,
+    /// The Settings window, while open (there is at most one).
+    settings_win: Option<SettingsWindow>,
     next_prompt: u64,
     /// The last pattern used to select items (offered again).
     last_pattern: String,
@@ -259,6 +262,7 @@ impl XcmdApp {
             palette: Palette::new(),
             prompts: Vec::new(),
             ops: Vec::new(),
+            settings_win: None,
             next_prompt: 0,
             main_window: None,
             focus_viewport: None,
@@ -968,7 +972,7 @@ impl XcmdApp {
         self.prompts.iter().position(|o| o.req == Some(req))
     }
 
-    /// Shift+F6 / F2: asks for a new name for the item under the cursor, in
+    /// F2: asks for a new name for the item under the cursor, in
     /// a dialog window of its own.
     fn start_rename(&mut self, ctx: &egui::Context) {
         if !self.plugin_supports(op::RENAME) {
@@ -984,7 +988,7 @@ impl XcmdApp {
             None => return self.toast("Select an item to rename it"),
         };
         let (uid, dir, full) = (p.uid, p.listing.path.clone(), path::join(&p.listing.path, &old, &p.sep));
-        // One dialog per item: Shift+F6 again brings it back to the front.
+        // One dialog per item: F2 again brings it back to the front.
         if self.focus_prompt(ctx, |w| matches!(w, PromptFor::Rename { dir: d, old: o, .. } if *d == dir && *o == old)) {
             return;
         }
@@ -1218,9 +1222,10 @@ impl XcmdApp {
     }
 
     /// F5 (Copy), F6 (Move): the selection, or else the item under the
-    /// cursor, to the other panel's folder. A dialog asks first: the
-    /// destination can be changed, and a single item renamed on the way.
-    fn start_transfer(&mut self, ctx: &egui::Context, which: Op) {
+    /// cursor, to the other panel's folder; with Shift (`here`) to its own
+    /// folder. A dialog asks first: the destination can be changed, and a
+    /// single item renamed on the way.
+    fn start_transfer(&mut self, ctx: &egui::Context, which: Op, here: bool) {
         let (verb, past) = (which.verb(), which.past());
         let name_op = if which == Op::Move { op::MOVE } else { op::COPY };
         if !self.plugin_supports(name_op) {
@@ -1241,7 +1246,9 @@ impl XcmdApp {
         }
         // To the other panel's folder (if it shows one of the same plugin).
         let other = self.panel(1 - self.active);
-        let to = if other.plugin == p.plugin && !other.listing.path.is_empty() {
+        let to = if here {
+            dir.clone()
+        } else if other.plugin == p.plugin && !other.listing.path.is_empty() {
             other.listing.path.clone()
         } else {
             String::new()
@@ -1422,6 +1429,7 @@ impl XcmdApp {
             (o.names.clone(), o.arrived.clone(), o.dlg.done, o.dlg.skipped, o.dlg.is_dir);
         let dst = to.or_else(|| o.dlg.dest.as_ref().map(|d| d.dir.trim().to_owned())).unwrap_or_default();
         let past = op.past();
+        let same_dir = dst == dir;
         // Show what arrived: re-read the destination wherever it is shown,
         // with the cursor on the item if it was one.
         if !dst.is_empty() {
@@ -1437,7 +1445,7 @@ impl XcmdApp {
                 .collect();
             for (si, ti, cursor) in showing {
                 let select = match &arrived[..] {
-                    [one] if dst != dir => Some(one.clone()),
+                    [one] => Some(one.clone()),
                     _ => cursor,
                 };
                 self.navigate_tab(si, ti, dst.clone(), select);
@@ -1448,6 +1456,7 @@ impl XcmdApp {
                 self.ops.remove(k);
                 let n = names.len();
                 self.toast(match (&names[..], &arrived[..]) {
+                    ([name], [new]) if new != name && op == Op::Move && same_dir => format!("Renamed “{name}” to “{new}”"),
                     ([name], [new]) if new != name => format!("{} “{name}” as “{new}”", op.verb_past()),
                     ([name], [_]) => format!("{} “{name}”", op.verb_past()),
                     ([name], _) if is_dir => format!(
@@ -1510,10 +1519,8 @@ impl XcmdApp {
                 self.status.close();
                 self.palette.open_commands();
             }
-            CommandId::OpenSettings => {
-                self.palette.close();
-                self.status.open(Popup::Settings, true);
-            }
+            CommandId::OpenSettings => self.open_settings(ctx, None),
+            CommandId::ShowShortcuts => self.open_settings(ctx, Some(Section::Keyboard)),
             CommandId::ShowTasks => {
                 self.palette.close();
                 self.status.open(Popup::Tasks, true);
@@ -1527,8 +1534,10 @@ impl XcmdApp {
                 self.palette.open_goto(&self.sides[a].cur().listing.path);
             }
             CommandId::Refresh => self.refresh(a),
-            CommandId::Copy => self.start_transfer(ctx, Op::Copy),
-            CommandId::Move => self.start_transfer(ctx, Op::Move),
+            CommandId::Copy => self.start_transfer(ctx, Op::Copy, false),
+            CommandId::Move => self.start_transfer(ctx, Op::Move, false),
+            CommandId::CopyHere => self.start_transfer(ctx, Op::Copy, true),
+            CommandId::MoveHere => self.start_transfer(ctx, Op::Move, true),
             CommandId::NewFolder => self.start_new_folder(ctx),
             CommandId::Rename => self.start_rename(ctx),
             CommandId::Delete => self.start_delete(ctx, false),
@@ -1619,6 +1628,7 @@ impl XcmdApp {
             // A dialog drawn inside the main window while its field has the keyboard.
             || self.prompts.iter().any(|o| o.win.embedded && o.prompt.has_focus)
             || self.ops.iter().any(|o| o.win.embedded && o.dlg.has_focus)
+            || self.settings_win.as_ref().is_some_and(|w| w.win.embedded && w.has_focus())
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
@@ -1787,6 +1797,58 @@ impl XcmdApp {
         }
     }
 
+    /// Opens the Settings window, or brings it to the front; at `section`
+    /// if given (else where it was, or General).
+    fn open_settings(&mut self, ctx: &egui::Context, section: Option<Section>) {
+        self.palette.close();
+        self.status.close();
+        match &mut self.settings_win {
+            Some(w) => {
+                if let Some(s) = section {
+                    w.go_to(ctx, s);
+                } else {
+                    w.win.focus(ctx);
+                }
+            }
+            None => {
+                // Its own viewport id: there is only ever one.
+                let win = DialogWindow::new(ctx, u64::MAX, "Settings".to_owned())
+                    .resizable(crate::settings_dlg::SIZE, crate::settings_dlg::MIN_SIZE);
+                self.settings_win = Some(SettingsWindow::new(win, section.unwrap_or(Section::General)));
+            }
+        }
+        self.announce("Settings");
+    }
+
+    /// Draws the Settings window, if open, and applies what was changed in it.
+    fn show_settings(&mut self, ctx: &egui::Context, theme: &Theme) {
+        let Some(w) = &mut self.settings_win else { return };
+        let plugin = self.host.as_ref().map(|h| PluginView {
+            name: &h.info.name,
+            protocol: h.info.protocol,
+            columns: h.info.columns.iter().map(|c| c.label.as_str()).filter(|l| !l.is_empty()).collect(),
+            ops: &h.info.ops,
+        });
+        let view = SettingsView {
+            theme_mode: self.settings.theme,
+            show_hidden: self.show_hidden,
+            zoom: ctx.zoom_factor(),
+            config_file: crate::settings::config_file(),
+            plugin,
+            plugin_error: self.plugin_error.as_deref(),
+        };
+        let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
+        let (actions, close) = w.show(ctx, &env, &view);
+        if close {
+            self.settings_win = None;
+        }
+        for a in actions {
+            match a {
+                SettingsAction::Run(cmd) => self.run(ctx, cmd),
+            }
+        }
+    }
+
     fn status_bar(&mut self, ctx: &egui::Context) {
         let theme = self.theme.clone();
         let tasks = self.tasks();
@@ -1798,9 +1860,6 @@ impl XcmdApp {
         let view = StatusView {
             tasks: &tasks,
             message,
-            theme_mode: self.settings.theme,
-            show_hidden: self.show_hidden,
-            zoom: ctx.zoom_factor(),
         };
         let actions = self.status.show(ctx, &theme, &view);
         for a in actions {
@@ -2005,6 +2064,7 @@ impl eframe::App for XcmdApp {
 
         self.show_prompts(ctx, &theme);
         self.show_ops(ctx, &theme);
+        self.show_settings(ctx, &theme);
         if let Some(v) = self.focus_viewport.take() {
             ctx.send_viewport_cmd_to(v, egui::ViewportCommand::Focus);
         }
@@ -2014,7 +2074,11 @@ impl eframe::App for XcmdApp {
         let mut tab_actions: Vec<(usize, TabAction)> = Vec::new();
         let mut split = self.settings.split;
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(theme.bg).inner_margin(Margin::same(8.0)))
+            .frame(
+                // Little room below: the status bar's own margin is the rest
+                // of the gap (see `status::BAR_H`).
+                egui::Frame::none().fill(theme.bg).inner_margin(Margin { left: 8.0, right: 8.0, top: 8.0, bottom: 2.0 }),
+            )
             .show(ctx, |ui| {
                 let active = self.active;
                 let hover = self.mouse_mode;
@@ -2209,8 +2273,9 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
         Key::Escape => R(C::DeselectAll),
         Key::F1 => R(C::ShowPalette),
         Key::F2 => R(C::Rename),
+        Key::F5 if m.shift => R(C::CopyHere),
         Key::F5 => R(C::Copy),
-        Key::F6 if m.shift => R(C::Rename),
+        Key::F6 if m.shift => R(C::MoveHere),
         Key::F6 => R(C::Move),
         Key::F7 => R(C::NewFolder),
         Key::F8 | Key::Delete if m.shift => R(C::DeletePermanently),
@@ -2323,7 +2388,8 @@ mod key_tests {
         assert!(matches!(key_action(Key::Comma, ctrl()), Some(KeyAction::Run(CommandId::OpenSettings))));
         let shift = Modifiers { shift: true, ..Default::default() };
         assert!(matches!(key_action(Key::F7, none), Some(KeyAction::Run(CommandId::NewFolder))));
-        assert!(matches!(key_action(Key::F6, shift), Some(KeyAction::Run(CommandId::Rename))));
+        assert!(matches!(key_action(Key::F6, shift), Some(KeyAction::Run(CommandId::MoveHere))));
+        assert!(matches!(key_action(Key::F5, shift), Some(KeyAction::Run(CommandId::CopyHere))));
         assert!(matches!(key_action(Key::F2, none), Some(KeyAction::Run(CommandId::Rename))));
         assert!(matches!(key_action(Key::F6, none), Some(KeyAction::Run(CommandId::Move))));
         assert!(matches!(key_action(Key::F5, none), Some(KeyAction::Run(CommandId::Copy))));
