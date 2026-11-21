@@ -16,9 +16,9 @@ use crate::panel::{elide_end, elide_start, spinner};
 use crate::theme::Theme;
 
 /// Height of the bar. The panels above end 2 pt above it (room for their
-/// border), so 4 pt above the buttons and 6 below centre them between the
-/// panels' bottom border and the window's edge.
-pub const BAR_H: f32 = 32.0;
+/// border), so 1 pt above the buttons and 3 below centre them between the
+/// panels' bottom border and the window's edge: a slim bar.
+pub const BAR_H: f32 = 26.0;
 const BUTTON_H: f32 = 22.0;
 /// Tasks shorter than this never show up (most folders read in a few ms;
 /// listing them would only make the bar flicker).
@@ -149,7 +149,7 @@ impl StatusBar {
         let bar = egui::TopBottomPanel::bottom("xcmd-status")
             .exact_height(BAR_H)
             .show_separator_line(false)
-            .frame(egui::Frame::none().fill(theme.bg).inner_margin(Margin { left: 8.0, right: 8.0, top: 4.0, bottom: 6.0 }))
+            .frame(egui::Frame::none().fill(theme.bg).inner_margin(Margin { left: 12.0, right: 8.0, top: 1.0, bottom: 3.0 }))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;

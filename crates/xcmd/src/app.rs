@@ -394,14 +394,20 @@ impl XcmdApp {
     // ------------------------------------------------------------- tabs --
 
     /// Opens a new tab on `side` right after the current one.
+    /// A tab for `path`, next to the current one (Ctrl+T, a folder opened in
+    /// a new tab), or after the last one (`at_end`: the "+" button).
     fn new_tab(&mut self, side: usize, path: String, switch_to: bool) {
+        self.new_tab_at(side, path, switch_to, false);
+    }
+
+    fn new_tab_at(&mut self, side: usize, path: String, switch_to: bool, at_end: bool) {
         let s = &mut self.sides[side];
         let (sort, sep) = (s.cur().sort.clone(), s.cur().sep.clone());
         self.next_uid += 1;
         let listing = Listing::new(path.clone(), None, sort.clone(), self.show_hidden, self.columns.clone());
         let mut tab = Panel::new(self.next_uid, listing, sep);
         tab.sort = sort;
-        let at = s.current + 1;
+        let at = if at_end { s.tabs.len() } else { s.current + 1 };
         let (new_uid, from_uid) = (tab.uid, s.cur().uid);
         s.tabs.insert(at, tab);
         if switch_to {
@@ -2019,6 +2025,13 @@ impl XcmdApp {
 }
 
 impl eframe::App for XcmdApp {
+    /// The window background behind the panels: the theme's, so a seam
+    /// between panels (at fractional display scaling, sizes land between
+    /// pixels) shows nothing instead of eframe's default dark grey.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if self.main_window.is_none() {
             self.main_window = owner::native_handle(frame);
@@ -2129,11 +2142,10 @@ impl eframe::App for XcmdApp {
                             loading: t.listing.is_loading() && !t.needs_load,
                         })
                         .collect();
-                    for a in tab_bar(col, i, &infos, side.current, i == active, hover, &theme) {
-                        tab_actions.push((i, a));
-                    }
+                    let (acts, attached) = tab_bar(col, i, &infos, side.current, i == active, hover, &theme);
+                    tab_actions.extend(acts.into_iter().map(|a| (i, a)));
                     let pos = (n > 1).then_some((side.current + 1, n));
-                    for a in side.cur_mut().show(col, i, pos, i == active, hover, &theme) {
+                    for a in side.cur_mut().show(col, i, pos, attached, i == active, hover, &theme) {
                         actions.push((i, a));
                     }
                 }
@@ -2150,7 +2162,7 @@ impl eframe::App for XcmdApp {
                 TabAction::Close(t) => self.close_tab(i, t),
                 TabAction::New => {
                     let path = self.panel(i).listing.path.clone();
-                    self.new_tab(i, path, true);
+                    self.new_tab_at(i, path, true, true);
                 }
             }
         }

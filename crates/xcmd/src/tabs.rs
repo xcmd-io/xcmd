@@ -1,5 +1,7 @@
 //! The tab strip above each panel. Always shown; tabs keep their natural
-//! width. A "+" button right after the last tab opens a new tab. When the
+//! width. The current tab is attached to its panel: it sits on the panel's
+//! top edge, with no line between them (the panel leaves a gap in its
+//! border under it; see `Panel::show`). A "+" button right after the last tab opens a new tab. When the
 //! tabs don't fit, scroll arrows appear at both ends (like Firefox), the
 //! mouse wheel scrolls the strip, and "+" stays pinned at the right end.
 
@@ -11,10 +13,12 @@ use crate::panel::folder_icon;
 use crate::theme::Theme;
 
 pub const BAR_H: f32 = 28.0;
-/// Space under the tabs, down to the panel. Equal to the window margin above
-/// the tabs (the central area's 8 px), so the tabs sit centred between the
-/// window edge and the panel.
-const GAP_BELOW: f32 = 8.0;
+/// Rounding of the current tab's top corners.
+const TAB_ROUND: f32 = 6.0;
+/// Other tabs' hover highlight and the buttons' are inset this much at the
+/// top and bottom: clear of the panel's edge (only the current tab touches
+/// it), and centred on their contents.
+const INSET: f32 = 3.0;
 /// Width of the scroll arrow buttons.
 const ARROW_W: f32 = 22.0;
 /// A click on an arrow scrolls about one tab.
@@ -41,7 +45,8 @@ struct ScrollMemo {
 const GAP: f32 = 4.0;
 const MIN_W: f32 = 72.0;
 const MAX_W: f32 = 200.0;
-const PAD_L: f32 = 10.0;
+/// Puts the icon at the panel's text column (12 in from its edge).
+const PAD_L: f32 = 12.0;
 /// Icon width plus the gap before the label.
 const ICON: f32 = 14.0 + 7.0;
 const CLOSE: f32 = 16.0;
@@ -63,6 +68,9 @@ pub struct TabInfo {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Draws the strip; returns what the user did and the horizontal extent of
+/// the current tab as shown (None when it is scrolled out of view), where
+/// the panel below leaves its border open.
 pub fn tab_bar(
     ui: &mut Ui,
     side: usize,
@@ -71,11 +79,12 @@ pub fn tab_bar(
     panel_active: bool,
     hover: bool,
     theme: &Theme,
-) -> Vec<TabAction> {
+) -> (Vec<TabAction>, Option<(f32, f32)>) {
     let mut actions = Vec::new();
-    // No extra item spacing: the gap below is exactly GAP_BELOW.
+    let mut attached = None;
+    // No item spacing: the panel starts right under the tabs.
     ui.spacing_mut().item_spacing.y = 0.0;
-    let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_H + GAP_BELOW), Sense::hover());
+    let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_H), Sense::hover());
     // "+" goes right after the last tab; when the tabs overflow it is pinned
     // to the right edge (after the right scroll arrow), so it stays visible.
     let pinned_plus = Rect::from_min_size(pos2(outer.right() - BAR_H, outer.top()), vec2(BAR_H, BAR_H));
@@ -120,9 +129,6 @@ pub fn tab_bar(
     } else {
         (None, strip)
     };
-    // The scroll area also covers the gap below the tabs (tabs sit at its
-    // top), so the panel starts GAP_BELOW under the tabs.
-    let scroll_rect = Rect::from_min_max(scroll_rect.min, pos2(scroll_rect.right(), outer.bottom()));
 
     // Arrow buttons: a press scrolls one step, holding keeps scrolling.
     let memo_id = Id::new(("xcmd-tabs-scroll-memo", side));
@@ -204,6 +210,12 @@ pub fn tab_bar(
                             ui.scroll_to_rect(rect, None);
                         }
                         tab(ui, &ctx, side, i, t, rect, i == current, tabs.len(), panel_active, hover, theme, &mut actions);
+                        if i == current {
+                            let shown = rect.intersect(scroll_rect);
+                            if shown.width() > 2.0 * TAB_ROUND {
+                                attached = Some((shown.left(), shown.right()));
+                            }
+                        }
                     }
                 });
             });
@@ -216,7 +228,7 @@ pub fn tab_bar(
     for (dir, rect, resp, enabled) in arrow_buttons {
         let painter = ui.painter_at(rect);
         if enabled && hover && resp.hovered() {
-            painter.rect_filled(rect, 6.0, theme.hover);
+            painter.rect_filled(lifted(rect), 6.0, theme.hover);
         }
         let color = if !enabled {
             theme.disabled
@@ -246,7 +258,7 @@ pub fn tab_bar(
     let plus = ui.interact(plus_rect, Id::new(("xcmd-tab-new", side)), CLICK);
     let painter = ui.painter_at(plus_rect);
     if hover && plus.hovered() {
-        painter.rect_filled(plus_rect, 6.0, theme.hover);
+        painter.rect_filled(lifted(plus_rect), 6.0, theme.hover);
     }
     let c = plus_rect.center();
     let color = if hover && plus.hovered() { theme.text } else { theme.muted };
@@ -263,9 +275,14 @@ pub fn tab_bar(
         actions.push(TabAction::New);
     }
     if hover && plus.hovered() {
-        plus.on_hover_text("New tab (Ctrl+T)");
+        plus.on_hover_text("New tab");
     }
-    actions
+    (actions, attached)
+}
+
+/// A hover highlight's area within `rect`.
+fn lifted(rect: Rect) -> Rect {
+    rect.shrink2(vec2(0.0, INSET))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -293,12 +310,23 @@ fn tab(
     let painter = ui.painter(); // clipped to the scroll area
 
     if selected {
+        // The panel's surface, rising out of its top edge: rounded top
+        // corners, open at the bottom where it joins the panel.
         let edge = if panel_active { theme.border_active } else { theme.tab_outline };
-        painter.rect(rect.shrink(0.5), 6.0, theme.panel, Stroke::new(1.0_f32, edge));
+        let fill = Rect::from_min_max(rect.min, rect.max + vec2(0.0, 1.0));
+        let round = egui::Rounding { nw: TAB_ROUND, ne: TAB_ROUND, sw: 0.0, se: 0.0 };
+        painter.rect_filled(fill, round, theme.panel);
+        let (l, r, t, b) = (rect.left() + 0.5, rect.right() - 0.5, rect.top() + 0.5, rect.bottom() + 0.5);
+        let mut points = vec![pos2(l, b)];
+        points.extend(crate::panel::arc(pos2(l + TAB_ROUND, t + TAB_ROUND), TAB_ROUND, 180.0, 270.0));
+        points.extend(crate::panel::arc(pos2(r - TAB_ROUND, t + TAB_ROUND), TAB_ROUND, 270.0, 360.0));
+        points.push(pos2(r, b));
+        painter.add(egui::Shape::line(points, Stroke::new(1.0_f32, edge)));
     } else if hovered {
-        painter.rect_filled(rect, 6.0, theme.hover);
+        painter.rect_filled(lifted(rect), 6.0, theme.hover);
     }
 
+    // Everything centred between the window margin and the panel's edge.
     let icon_c = pos2(rect.left() + PAD_L + 7.0, rect.center().y);
     if t.drives {
         drive_icon(painter, icon_c, theme.file_icon);

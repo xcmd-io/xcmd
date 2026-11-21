@@ -485,6 +485,7 @@ impl Panel {
         ui: &mut Ui,
         idx: usize,
         tab_pos: Option<(usize, usize)>,
+        attached: Option<(f32, f32)>,
         active: bool,
         hover: bool,
         theme: &Theme,
@@ -500,7 +501,7 @@ impl Panel {
         // Stroke drawn inside `outer` (egui centres strokes on the edge), so
         // no part of the border can be clipped by the surrounding area.
         let border = if active { theme.border_active } else { theme.border };
-        painter.rect(outer.shrink(0.5), 8.0, theme.panel, Stroke::new(1.0_f32, border));
+        outline(&painter, outer, attached, theme.panel, Stroke::new(1.0_f32, border));
 
         // Header: path + status.
         let header = Rect::from_min_size(outer.min, vec2(outer.width(), HEADER_H));
@@ -1164,4 +1165,48 @@ pub fn file_icon(p: &Painter, c: Pos2, color: Color32) {
     p.rect_stroke(r, 2.0, Stroke::new(1.2_f32, color));
     p.hline(r.left() + 2.5..=r.right() - 2.5, r.top() + 4.5, Stroke::new(1.0_f32, color.gamma_multiply(0.7)));
     p.hline(r.left() + 2.5..=r.right() - 2.5, r.top() + 7.5, Stroke::new(1.0_f32, color.gamma_multiply(0.7)));
+}
+
+/// Rounding of the panel's corners.
+const PANEL_ROUND: f32 = 8.0;
+
+/// Points on a circular arc from `from` to `to` degrees (0 = right, 90 =
+/// down, as on screen), for building outlines.
+pub fn arc(center: Pos2, radius: f32, from: f32, to: f32) -> Vec<Pos2> {
+    const STEPS: usize = 8;
+    (0..=STEPS)
+        .map(|k| {
+            let a = (from + (to - from) * k as f32 / STEPS as f32).to_radians();
+            center + vec2(a.cos(), a.sin()) * radius
+        })
+        .collect()
+}
+
+/// The panel's surface and border. `attached`: the current tab's left and
+/// right edge, where the border stays open so the tab joins the panel; a
+/// tab at the panel's left edge squares that corner.
+fn outline(painter: &egui::Painter, outer: Rect, attached: Option<(f32, f32)>, fill: Color32, stroke: Stroke) {
+    let r = PANEL_ROUND;
+    let square = attached.is_some_and(|(x0, _)| x0 <= outer.left() + 0.5);
+    let nw = if square { 0.0 } else { r };
+    painter.rect_filled(outer, egui::Rounding { nw, ne: r, sw: r, se: r }, fill);
+    // The stroke is drawn inside `outer` (egui centres strokes on the line),
+    // so no part of it can be clipped by the surrounding area.
+    let b = outer.shrink(0.5);
+    let Some((x0, x1)) = attached else {
+        painter.rect_stroke(b, r, stroke);
+        return;
+    };
+    // Clockwise from the tab's right edge round to its left edge.
+    let mut points = vec![pos2((x1 - 0.5).min(b.right() - r), b.top())];
+    points.extend(arc(pos2(b.right() - r, b.top() + r), r, 270.0, 360.0));
+    points.extend(arc(pos2(b.right() - r, b.bottom() - r), r, 0.0, 90.0));
+    points.extend(arc(pos2(b.left() + r, b.bottom() - r), r, 90.0, 180.0));
+    if square {
+        points.push(b.left_top());
+    } else {
+        points.extend(arc(pos2(b.left() + r, b.top() + r), r, 180.0, 270.0));
+        points.push(pos2((x0 + 0.5).max(b.left() + r), b.top()));
+    }
+    painter.add(egui::Shape::line(points, stroke));
 }
