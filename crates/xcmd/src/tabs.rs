@@ -214,9 +214,6 @@ pub fn tab_bar(
     let over_other = ctx.data(|m| m.get_temp::<Rect>(strip_id(1 - side))).is_some_and(|r| near(r));
     // No hover highlights under a dragged tab.
     let hover = hover && live.is_none();
-    if live.is_some() {
-        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-    }
     let drag_here = live.as_ref().is_some_and(|d| if d.side == side { !over_other } else { over_this });
     let gen_id = Id::new(("xcmd-tab-gen", side));
     let mut drop_to: Option<usize> = None;
@@ -417,7 +414,9 @@ pub fn tab_bar(
                         if i == current {
                             attach(rect);
                         }
-                        if live.is_none() && resp.drag_started_by(egui::PointerButton::Primary) {
+                        // A panel's only tab stays put: it can't be reordered,
+                        // nor leave its panel empty.
+                        if live.is_none() && tabs.len() > 1 && resp.drag_started_by(egui::PointerButton::Primary) {
                             start = Some((i, rect));
                         }
                     }

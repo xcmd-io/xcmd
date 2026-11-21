@@ -505,8 +505,8 @@ impl XcmdApp {
             let n = s.tabs.len();
             self.announce(format!("Tab moved, {} of {n}", to + 1));
         } else {
+            // A panel's only tab stays (it would leave the panel empty).
             if self.sides[side].tabs.len() == 1 {
-                self.toast("A panel's last tab can't be moved");
                 return;
             }
             let s = &mut self.sides[side];
