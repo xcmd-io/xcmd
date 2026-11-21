@@ -10,6 +10,8 @@
 
 use std::path::PathBuf;
 
+use xcmd_core::listing::Sort;
+
 use crate::placement::WindowGeometry;
 use crate::theme::ThemeMode;
 
@@ -22,14 +24,43 @@ pub struct Settings {
     /// Last normal (not maximized) window geometry.
     pub window: Option<WindowGeometry>,
     pub maximized: bool,
-    /// Open tabs (folder paths) of the left and right panel.
-    pub tabs: [Vec<String>; 2],
+    /// Open tabs of the left and right panel.
+    pub tabs: [Vec<SavedTab>; 2],
     /// Current tab of each panel.
     pub current_tab: [usize; 2],
     /// Which panel has the focus (0 = left).
     pub active_panel: usize,
     /// Left panel's share of the width between the panels (0.5 = equal).
     pub split: f32,
+}
+
+/// One open tab: its folder and sort order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedTab {
+    pub path: String,
+    pub sort: Sort,
+}
+
+impl SavedTab {
+    pub fn new(path: impl Into<String>, sort: Sort) -> Self {
+        SavedTab { path: path.into(), sort }
+    }
+}
+
+/// `size desc`, `name asc`: the column key and the direction.
+fn sort_to_setting(sort: &Sort) -> String {
+    format!("{} {}", sort.column, if sort.descending { "desc" } else { "asc" })
+}
+
+fn parse_sort(value: &str) -> Option<Sort> {
+    let mut parts = value.split_whitespace();
+    let column = parts.next()?.to_owned();
+    let descending = match parts.next() {
+        None | Some("asc") => false,
+        Some("desc") => true,
+        Some(_) => return None,
+    };
+    parts.next().is_none().then_some(Sort { column, descending })
 }
 
 pub const MIN_ZOOM: f32 = 0.5;
@@ -86,9 +117,16 @@ impl Settings {
                 "show_hidden" => s.show_hidden = matches!(value, "true" | "1" | "yes"),
                 "window" => s.window = WindowGeometry::parse(value),
                 "maximized" => s.maximized = matches!(value, "true" | "1" | "yes"),
-                // One line per tab, in order.
-                "left_tab" => s.tabs[0].push(value.to_owned()),
-                "right_tab" => s.tabs[1].push(value.to_owned()),
+                // One line per tab, in order, each optionally followed by
+                // its sort order.
+                "left_tab" => s.tabs[0].push(SavedTab::new(value, Sort::default())),
+                "right_tab" => s.tabs[1].push(SavedTab::new(value, Sort::default())),
+                "left_tab_sort" | "right_tab_sort" => {
+                    let side = usize::from(key.trim() == "right_tab_sort");
+                    if let (Some(tab), Some(sort)) = (s.tabs[side].last_mut(), parse_sort(value)) {
+                        tab.sort = sort;
+                    }
+                }
                 "left_current_tab" => s.current_tab[0] = value.parse().unwrap_or(0),
                 "right_current_tab" => s.current_tab[1] = value.parse().unwrap_or(0),
                 "active_panel" => s.active_panel = usize::from(value == "right"),
@@ -124,10 +162,11 @@ impl Settings {
             s.push_str(&format!("window = {}\n", w.to_setting()));
         }
         s.push_str(&format!("maximized = {}\n", self.maximized));
-        s.push_str("# tabs: one line per tab, in order\n");
+        s.push_str("# tabs: one line per tab, in order; each tab's sort order (column asc|desc) below it\n");
         for (side, key) in [(0, "left"), (1, "right")] {
             for t in &self.tabs[side] {
-                s.push_str(&format!("{key}_tab = {t}\n"));
+                s.push_str(&format!("{key}_tab = {}\n", t.path));
+                s.push_str(&format!("{key}_tab_sort = {}\n", sort_to_setting(&t.sort)));
             }
             s.push_str(&format!("{key}_current_tab = {}\n", self.current_tab[side]));
         }
@@ -165,7 +204,13 @@ mod tests {
             zoom: 1.25,
             window,
             maximized: true,
-            tabs: [vec!["C:\\Users\\me".into(), "D:\\".into()], vec!["/home/me/my files".into()]],
+            tabs: [
+                vec![
+                    SavedTab::new("C:\\Users\\me", Sort { column: "size".into(), descending: true }),
+                    SavedTab::new("D:\\", Sort::default()),
+                ],
+                vec![SavedTab::new("/home/me/my files", Sort { column: "modified".into(), descending: false })],
+            ],
             current_tab: [1, 0],
             active_panel: 1,
             split: 0.3125,
@@ -181,5 +226,20 @@ mod tests {
         assert_eq!(Settings::parse("split = 2").split, MAX_SPLIT);
         assert_eq!(Settings::parse("split = inf").split, DEFAULT_SPLIT);
         assert_eq!(Settings::parse("theme = purple"), Settings::default());
+    }
+
+    #[test]
+    fn tab_sort_orders() {
+        let s = Settings::parse(
+            "left_tab_sort = size desc\nleft_tab = /a\nleft_tab = /b\nleft_tab_sort = ext desc\n\
+             right_tab = /c\nright_tab_sort = size sideways\nright_tab = /d\nright_tab_sort = version\n",
+        );
+        let sort = |c: &str, d: bool| Sort { column: c.into(), descending: d };
+        // A sort line before any tab is ignored; one belongs to the tab above it.
+        assert_eq!(s.tabs[0], [SavedTab::new("/a", Sort::default()), SavedTab::new("/b", sort("ext", true))]);
+        // Malformed: default; direction left out: ascending.
+        assert_eq!(s.tabs[1], [SavedTab::new("/c", Sort::default()), SavedTab::new("/d", sort("version", false))]);
+        // Files from before sort orders were saved still load.
+        assert_eq!(Settings::parse("left_tab = /x\n").tabs[0], [SavedTab::new("/x", Sort::default())]);
     }
 }

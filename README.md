@@ -147,7 +147,7 @@ the strip, and the current tab is kept in view. Click a tab to switch to it, cli
 close it, and click + (or press `Ctrl+T`) for a new tab. `Ctrl+↑` opens the folder under the cursor in
 a new tab and switches to it. Middle-clicking a folder opens it in a
 background tab, as in a browser. Closing a tab you just opened, before switching to another one,
-takes you back to the tab you opened it from (so `Ctrl+T`, `Ctrl+W` changes nothing). Open tabs are saved and restored on the
+takes you back to the tab you opened it from (so `Ctrl+T`, `Ctrl+W` changes nothing). Open tabs, with their sort order, are saved and restored on the
 next start; background tabs read their folder only when you first switch
 to them.
 

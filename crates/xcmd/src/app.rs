@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, pos2, vec2, CursorIcon, Key, Margin, Modifiers, Rect, Sense, Stroke, UiBuilder};
 use xcmd_core::cache::DirCache;
 use xcmd_core::host::{HostEvent, PluginHost, Waker};
-use xcmd_core::listing::{split_ext, Columns, Listing, LoadState, Row};
+use xcmd_core::listing::{split_ext, Columns, Listing, LoadState, Row, Sort};
 use xcmd_core::path;
 use xcmd_core::select::Pattern;
 use xcmd_protocol::{code, op, Entry, NameRules, Request, Response};
@@ -25,7 +25,7 @@ use crate::dialog::{DialogWindow, WindowEnv};
 use crate::owner;
 use crate::prompt::{folder_preview, Prompt, PromptOutcome, PromptText};
 use crate::settings_dlg::{PluginView, Section, SettingsAction, SettingsView, SettingsWindow};
-use crate::settings::{Settings, DEFAULT_SPLIT, MAX_SPLIT, MAX_ZOOM, MIN_SPLIT, MIN_ZOOM};
+use crate::settings::{SavedTab, Settings, DEFAULT_SPLIT, MAX_SPLIT, MAX_ZOOM, MIN_SPLIT, MIN_ZOOM};
 use crate::status::{Popup, StatusAction, StatusBar, StatusView, TaskId, TaskInfo};
 use crate::theme::{Theme, ThemeMode};
 
@@ -132,7 +132,7 @@ pub struct XcmdApp {
     active: usize,
     next_uid: u64,
     /// Recently closed tabs: (side, path), newest last.
-    closed_tabs: Vec<(usize, String)>,
+    closed_tabs: Vec<(usize, SavedTab)>,
     pending: HashMap<u64, Pending>,
     /// When each request in `pending` was sent (for the tasks list).
     started: HashMap<u64, Instant>,
@@ -216,19 +216,20 @@ impl XcmdApp {
         // Restore the saved tabs (or one tab at home per side).
         let mut next_uid = 1;
         let mut sides = [0, 1].map(|side| {
-            let mut paths = settings.tabs[side].clone();
-            if paths.is_empty() {
-                paths.push(home.clone());
+            let mut saved = settings.tabs[side].clone();
+            if saved.is_empty() {
+                saved.push(SavedTab::new(home.clone(), Sort::default()));
             }
-            let tabs = paths
+            let tabs = saved
                 .into_iter()
-                .map(|path| {
+                .map(|SavedTab { path, sort }| {
                     let listing = match &plugin_error {
                         Some(m) => Listing::failed(path, m.clone()),
-                        None => Listing::new(path, None, Default::default(), settings.show_hidden, columns.clone()),
+                        None => Listing::new(path, None, sort.clone(), settings.show_hidden, columns.clone()),
                     };
                     next_uid += 1;
                     let mut p = Panel::new(next_uid, listing, sep.clone());
+                    p.sort = sort;
                     p.needs_load = plugin_error.is_none();
                     p
                 })
@@ -397,12 +398,14 @@ impl XcmdApp {
     /// A tab for `path`, next to the current one (Ctrl+T, a folder opened in
     /// a new tab), or after the last one (`at_end`: the "+" button).
     fn new_tab(&mut self, side: usize, path: String, switch_to: bool) {
-        self.new_tab_at(side, path, switch_to, false);
+        self.new_tab_at(side, path, None, switch_to, false);
     }
 
-    fn new_tab_at(&mut self, side: usize, path: String, switch_to: bool, at_end: bool) {
+    /// `sort`: the new tab's sort order; `None` = the current tab's.
+    fn new_tab_at(&mut self, side: usize, path: String, sort: Option<Sort>, switch_to: bool, at_end: bool) {
         let s = &mut self.sides[side];
-        let (sort, sep) = (s.cur().sort.clone(), s.cur().sep.clone());
+        let sep = s.cur().sep.clone();
+        let sort = sort.unwrap_or_else(|| s.cur().sort.clone());
         self.next_uid += 1;
         let listing = Listing::new(path.clone(), None, sort.clone(), self.show_hidden, self.columns.clone());
         let mut tab = Panel::new(self.next_uid, listing, sep);
@@ -438,7 +441,7 @@ impl XcmdApp {
         if closed.listing.row_count() > 0 || closed.listing.state == LoadState::Complete {
             self.cache.put((closed.plugin, path.clone()), closed.listing.into_cached());
         }
-        self.closed_tabs.push((side, path));
+        self.closed_tabs.push((side, SavedTab::new(path, closed.sort.clone())));
         if self.closed_tabs.len() > CLOSED_TABS {
             self.closed_tabs.remove(0);
         }
@@ -468,9 +471,10 @@ impl XcmdApp {
 
     fn reopen_tab(&mut self) {
         match self.closed_tabs.pop() {
-            Some((side, path)) => {
+            Some((side, tab)) => {
                 self.active = side;
-                self.new_tab(side, path, true);
+                // With the sort order it had when it was closed.
+                self.new_tab_at(side, tab.path, Some(tab.sort), true, false);
             }
             None => self.toast("No closed tabs to reopen"),
         }
@@ -1729,7 +1733,9 @@ impl XcmdApp {
 
     /// Copies the open tabs into the settings (saved with the debounce).
     fn sync_tabs_setting(&mut self) {
-        let tabs = [0, 1].map(|i| self.sides[i].tabs.iter().map(|p| p.listing.path.clone()).collect::<Vec<_>>());
+        let tabs = [0, 1].map(|i| {
+            self.sides[i].tabs.iter().map(|p| SavedTab::new(p.listing.path.clone(), p.sort.clone())).collect::<Vec<_>>()
+        });
         let current = [self.sides[0].current, self.sides[1].current];
         if tabs != self.settings.tabs || current != self.settings.current_tab || self.active != self.settings.active_panel {
             self.settings.tabs = tabs;
@@ -2162,7 +2168,7 @@ impl eframe::App for XcmdApp {
                 TabAction::Close(t) => self.close_tab(i, t),
                 TabAction::New => {
                     let path = self.panel(i).listing.path.clone();
-                    self.new_tab_at(i, path, true, true);
+                    self.new_tab_at(i, path, None, true, true);
                 }
             }
         }
