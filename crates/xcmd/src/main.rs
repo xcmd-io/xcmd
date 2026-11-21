@@ -3,6 +3,7 @@
 
 mod app;
 mod op_dlg;
+mod os_drag;
 mod dialog;
 mod fmt;
 mod palette;

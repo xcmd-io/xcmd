@@ -151,6 +151,9 @@ pub struct XcmdApp {
     icon: Arc<egui::IconData>,
     /// Bring this dialog window to the front (its request was refused).
     focus_viewport: Option<egui::ViewportId>,
+    /// The current drag already left the window (and was handed to the
+    /// system, where it can be).
+    dragged_out: bool,
     status: StatusBar,
     show_hidden: bool,
     /// Palette for the theme in effect (follows the OS in System mode).
@@ -267,6 +270,7 @@ impl XcmdApp {
             next_prompt: 0,
             main_window: None,
             focus_viewport: None,
+            dragged_out: false,
             last_pattern: "*.*".to_owned(),
             icon: Arc::new(crate::app_icon()),
             status: StatusBar::new(),
@@ -1316,6 +1320,49 @@ impl XcmdApp {
             String::new()
         };
         self.open_transfer(ctx, which, uid, dir, &sep, targets, to);
+    }
+
+    /// Items dragged from a panel left the window: the drag goes on in the
+    /// system (Windows), so they can be dropped into Explorer or any other
+    /// program that takes files. Returns true if it did (the drag is over
+    /// then). The folder they came from is read again afterwards, in case
+    /// they were moved.
+    fn drag_out(&mut self, ctx: &egui::Context, d: &DragItems) -> bool {
+        if self.dragged_out || d.dir.is_empty() {
+            return false;
+        }
+        let ppp = ctx.pixels_per_point();
+        let pos = owner::cursor_pos(self.main_window)
+            .map(|(x, y)| egui::pos2(x / ppp, y / ppp))
+            .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
+        if pos.map_or(true, |p| ctx.screen_rect().contains(p)) {
+            return false;
+        }
+        self.dragged_out = true; // once per drag, also where unsupported
+        let Some((s, t)) = self.tab_index(d.uid) else { return false };
+        let sep = self.sides[s].tabs[t].sep.clone();
+        let paths: Vec<String> = d.items.iter().map(|(n, _)| path::join(&d.dir, n, &sep)).collect();
+        let Some(outcome) = crate::os_drag::drag_out(self.main_window, &paths) else { return false };
+        egui::DragAndDrop::clear_payload(ctx);
+        // Whatever happened, the folder may have changed (a move, or a copy
+        // dropped back into it): read it again wherever it is shown.
+        let plugin = self.sides[s].tabs[t].plugin;
+        self.cache.remove(&(plugin, d.dir.clone()));
+        let showing: Vec<(usize, usize, Option<String>)> = self
+            .sides
+            .iter()
+            .enumerate()
+            .flat_map(|(si, side)| side.tabs.iter().enumerate().map(move |(ti, tab)| (si, ti, tab)))
+            .filter(|(_, _, tab)| tab.plugin == plugin && tab.listing.path == d.dir)
+            .map(|(si, ti, tab)| (si, ti, tab.cursor_name()))
+            .collect();
+        for (si, ti, cursor) in showing {
+            self.navigate_tab(si, ti, d.dir.clone(), cursor);
+        }
+        if outcome == crate::os_drag::Outcome::Moved {
+            self.toast(format!("Moved {}", fmt::plural(d.items.len(), "item", "items")));
+        }
+        true
     }
 
     /// Files dragged in from another program (Explorer…): the panel under
@@ -2384,8 +2431,12 @@ impl eframe::App for XcmdApp {
         }
 
         if let Some(d) = &dragged {
-            drag_label(ctx, d, &theme);
-            drag_cursor(ctx);
+            if !self.drag_out(ctx, d) {
+                drag_label(ctx, d, &theme);
+                drag_cursor(ctx);
+            }
+        } else {
+            self.dragged_out = false;
         }
         self.keep_focus_on_cursor(ctx);
         self.save_zoom_if_changed(ctx);

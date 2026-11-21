@@ -113,8 +113,11 @@ Going to another folder clears the selection; refreshing keeps it.
   Enter starts. The folder it would go into is marked while you drag, and a
   label at the pointer says what will happen. Files dragged in from
   Explorer or another program can be dropped onto a panel to copy them
-  into its folder. (Dragging from xcmd out to other programs is not there
-  yet.)
+  into its folder. On Windows, items dragged out of the xcmd window go on
+  as a normal Windows drag: drop them into Explorer, onto the desktop or
+  into any program that takes files. That copies too, unless you hold
+  `Shift` (a move); the program you drop into does the work and shows its
+  own progress, and xcmd reads the folder again afterwards.
 * **One drive at a time:** copies, moves and deletions that touch the same
   drive run one after another, in the order they were started, as two at
   once would only slow each other down; operations on different drives
