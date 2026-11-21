@@ -312,7 +312,8 @@ fn tab(
     if selected {
         // The panel's surface, rising out of its top edge: rounded top
         // corners, open at the bottom where it joins the panel.
-        let edge = if panel_active { theme.border_active } else { theme.tab_outline };
+        // Same colour as the panel's border, which it continues.
+        let edge = if panel_active { theme.border_active } else { theme.border };
         let fill = Rect::from_min_max(rect.min, rect.max + vec2(0.0, 1.0));
         let round = egui::Rounding { nw: TAB_ROUND, ne: TAB_ROUND, sw: 0.0, se: 0.0 };
         painter.rect_filled(fill, round, theme.panel);

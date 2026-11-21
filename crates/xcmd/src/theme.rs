@@ -70,9 +70,6 @@ pub struct Theme {
     pub raised: Color32,
     pub border: Color32,
     pub border_active: Color32,
-    /// Outline of the current tab in the inactive panel: quieter than
-    /// `border_active` but still 3:1 against the window background.
-    pub tab_outline: Color32,
     /// Icons of disabled controls (WCAG exempts them from contrast rules;
     /// ~2:1 keeps them visible but clearly unavailable).
     pub disabled: Color32,
@@ -104,7 +101,6 @@ impl Theme {
             raised: Color32::from_rgb(0x22, 0x26, 0x2e),
             border: Color32::from_rgb(0x2a, 0x2e, 0x37),
             border_active: Color32::from_rgb(0x42, 0x67, 0xab),
-            tab_outline: Color32::from_rgb(0x59, 0x62, 0x75),
             disabled: Color32::from_rgb(0x4a, 0x4f, 0x5a),
             text: Color32::from_rgb(0xdc, 0xdf, 0xe5),
             muted: Color32::from_rgb(0xa1, 0xa5, 0xaf),
@@ -129,7 +125,6 @@ impl Theme {
             raised: Color32::from_rgb(0xff, 0xff, 0xff),
             border: Color32::from_rgb(0xd6, 0xda, 0xe1),
             border_active: Color32::from_rgb(0x4d, 0x86, 0xe5),
-            tab_outline: Color32::from_rgb(0x7b, 0x88, 0x9f),
             disabled: Color32::from_rgb(0xb4, 0xba, 0xc4),
             text: Color32::from_rgb(0x1f, 0x23, 0x2b),
             muted: Color32::from_rgb(0x5f, 0x66, 0x72),
