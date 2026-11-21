@@ -480,6 +480,61 @@ impl XcmdApp {
         }
     }
 
+    /// Moves a tab within its side (`to_side == side`) or to the other side;
+    /// `to` is its position afterwards. The tab keeps its folder, sort,
+    /// selection and scroll position. Within a side the current tab stays
+    /// current; a tab moved to the other side becomes current there.
+    fn move_tab(&mut self, side: usize, from: usize, to_side: usize, to: usize) {
+        if from >= self.sides[side].tabs.len() {
+            return;
+        }
+        if to_side == side {
+            let s = &mut self.sides[side];
+            let to = to.min(s.tabs.len() - 1);
+            if to == from {
+                return;
+            }
+            let cur_uid = s.cur().uid;
+            let tab = s.tabs.remove(from);
+            s.tabs.insert(to, tab);
+            s.current = s.tabs.iter().position(|t| t.uid == cur_uid).unwrap_or(0);
+            let n = s.tabs.len();
+            self.announce(format!("Tab moved, {} of {n}", to + 1));
+        } else {
+            if self.sides[side].tabs.len() == 1 {
+                self.toast("A panel's last tab can't be moved");
+                return;
+            }
+            let s = &mut self.sides[side];
+            let cur_uid = s.cur().uid;
+            let tab = s.tabs.remove(from);
+            let uid = tab.uid;
+            if s.opener.is_some_and(|(new, old)| new == uid || old == uid) {
+                s.opener = None;
+            }
+            // Moving the current tab away shows the one to its right, as
+            // closing it would.
+            s.current = match s.tabs.iter().position(|t| t.uid == cur_uid) {
+                Some(i) => i,
+                None => from.min(s.tabs.len() - 1),
+            };
+            let d = &mut self.sides[to_side];
+            let to = to.min(d.tabs.len());
+            d.tabs.insert(to, tab);
+            d.current = to;
+            d.opener = None;
+            self.active = to_side;
+            // Either tab may not have been read yet (restored in the background).
+            let c = self.sides[side].current;
+            self.activate_tab(side, c);
+            self.activate_tab(to_side, to);
+            let n = self.sides[to_side].tabs.len();
+            let name = if to_side == 0 { "left" } else { "right" };
+            self.announce(format!("Tab moved to the {name} panel, {} of {n}", to + 1));
+        }
+        self.mark_settings_dirty();
+    }
+
     fn activate_tab(&mut self, side: usize, tab: usize) {
         let s = &mut self.sides[side];
         if tab >= s.tabs.len() {
@@ -1686,6 +1741,19 @@ impl XcmdApp {
                 let t = if cmd == CommandId::NextTab { (cur + 1) % n } else { (cur + n - 1) % n };
                 self.activate_tab(a, t);
             }
+            CommandId::MoveTabLeft | CommandId::MoveTabRight => {
+                let (cur, n) = (self.sides[a].current, self.sides[a].tabs.len());
+                let to = if cmd == CommandId::MoveTabLeft { cur.checked_sub(1) } else { (cur + 1 < n).then_some(cur + 1) };
+                if let Some(to) = to {
+                    self.move_tab(a, cur, a, to);
+                }
+            }
+            CommandId::MoveTabToOtherPanel => {
+                let cur = self.sides[a].current;
+                // After the other panel's current tab, like a new tab.
+                let to = self.sides[1 - a].current + 1;
+                self.move_tab(a, cur, 1 - a, to);
+            }
             CommandId::GoToTab(k) => {
                 // 1–8 pick that tab, 9 the last one (like browsers).
                 let n = self.sides[a].tabs.len();
@@ -1742,6 +1810,14 @@ impl XcmdApp {
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
         if self.overlay_open() {
+            return;
+        }
+        // While a tab is dragged, keys don't act on the panels; Esc puts the
+        // tab back.
+        if crate::tabs::dragging(ctx) {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                crate::tabs::cancel_drag(ctx);
+            }
             return;
         }
         // Take our keys out of this frame's input, in the order they were
@@ -2273,6 +2349,8 @@ impl eframe::App for XcmdApp {
             match a {
                 TabAction::Activate(t) => self.activate_tab(i, t),
                 TabAction::Close(t) => self.close_tab(i, t),
+                TabAction::Move { from, to } => self.move_tab(i, from, i, to),
+                TabAction::MoveToOther { from, to } => self.move_tab(i, from, 1 - i, to),
                 TabAction::New => {
                     let path = self.panel(i).listing.path.clone();
                     self.new_tab_at(i, path, None, true, true);
@@ -2437,6 +2515,9 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
             Key::Num9 => R(C::GoToTab(9)),
             Key::Q => R(C::Quit),
             Key::Comma => R(C::OpenSettings),
+            // Like browsers.
+            Key::PageUp if m.shift => R(C::MoveTabLeft),
+            Key::PageDown if m.shift => R(C::MoveTabRight),
             Key::PageUp => R(C::GoUp),
             Key::PageDown => R(C::Open),
             Key::Home => M(Move::Home),
@@ -2575,6 +2656,9 @@ mod key_tests {
         assert!(matches!(key_action(Key::T, ctrl_shift), Some(KeyAction::Run(CommandId::ReopenTab))));
         assert!(matches!(key_action(Key::Tab, ctrl()), Some(KeyAction::Run(CommandId::NextTab))));
         assert!(matches!(key_action(Key::Tab, ctrl_shift), Some(KeyAction::Run(CommandId::PrevTab))));
+        assert!(matches!(key_action(Key::PageUp, ctrl_shift), Some(KeyAction::Run(CommandId::MoveTabLeft))));
+        assert!(matches!(key_action(Key::PageDown, ctrl_shift), Some(KeyAction::Run(CommandId::MoveTabRight))));
+        assert!(matches!(key_action(Key::PageUp, ctrl()), Some(KeyAction::Run(CommandId::GoUp))));
         assert!(matches!(key_action(Key::Tab, none), Some(KeyAction::Run(CommandId::SwitchPanel))));
         assert!(matches!(key_action(Key::Num9, ctrl()), Some(KeyAction::Run(CommandId::GoToTab(9)))));
         assert!(matches!(key_action(Key::Comma, ctrl()), Some(KeyAction::Run(CommandId::OpenSettings))));

@@ -50,6 +50,10 @@ pub enum CommandId {
     ReopenTab,
     NextTab,
     PrevTab,
+    MoveTabLeft,
+    MoveTabRight,
+    /// The current tab to the other panel, after its current tab.
+    MoveTabToOtherPanel,
     /// 1–8: that tab; 9: the last tab.
     GoToTab(u8),
     ToggleHidden,
@@ -119,6 +123,9 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::ReopenTab, title: "Reopen closed tab", keys: "Ctrl+Shift+T" },
     Command { id: CommandId::NextTab, title: "Next tab", keys: "Ctrl+Tab" },
     Command { id: CommandId::PrevTab, title: "Previous tab", keys: "Ctrl+Shift+Tab" },
+    Command { id: CommandId::MoveTabLeft, title: "Move tab left", keys: "Ctrl+Shift+PgUp" },
+    Command { id: CommandId::MoveTabRight, title: "Move tab right", keys: "Ctrl+Shift+PgDn" },
+    Command { id: CommandId::MoveTabToOtherPanel, title: "Move tab to other panel", keys: "" },
     Command { id: CommandId::ToggleHidden, title: "Toggle hidden files", keys: "Ctrl+H" },
     Command { id: CommandId::ToggleTheme, title: "Toggle light / dark theme", keys: "" },
     Command { id: CommandId::SetTheme(ThemeMode::System), title: "Theme: follow system", keys: "" },

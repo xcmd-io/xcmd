@@ -4,6 +4,7 @@
 //! border under it; see `Panel::show`). A "+" button right after the last tab opens a new tab. When the
 //! tabs don't fit, scroll arrows appear at both ends (like Firefox), the
 //! mouse wheel scrolls the strip, and "+" stays pinned at the right end.
+//! Tabs are dragged to reorder them, also into the other panel's strip.
 
 use std::time::Duration;
 
@@ -52,11 +53,108 @@ const ICON: f32 = 14.0 + 7.0;
 const CLOSE: f32 = 16.0;
 const PAD_R: f32 = 6.0;
 const CLICK: Sense = Sense { click: true, drag: false, focusable: false };
+/// Tabs are also dragged, to reorder them.
+const TAB_SENSE: Sense = Sense { click: true, drag: true, focusable: false };
+/// While a tab is dragged, the others slide aside in this time (seconds).
+const SLIDE_TIME: f32 = 0.12;
+/// A tab dragged this close to the strip's ends scrolls it.
+const DRAG_EDGE: f32 = 28.0;
+
+/// A tab being dragged to another place, in its strip or into the other
+/// panel's. Kept in egui's memory, where both strips see it. Separate from
+/// dragging items (egui's drag-and-drop payload), so neither is mistaken
+/// for the other.
+#[derive(Clone, Debug)]
+struct TabDrag {
+    side: usize,
+    from: usize,
+    /// Pointer x minus the tab's left edge where the drag started.
+    grab_dx: f32,
+    width: f32,
+    label: String,
+    drives: bool,
+    /// Position it would get in the other strip, while over it (that strip
+    /// works it out).
+    over_other: Option<usize>,
+    /// Esc pressed: ignored until the button is released.
+    cancelled: bool,
+}
+
+fn drag_id() -> Id {
+    Id::new("xcmd-tab-drag")
+}
+
+fn strip_id(side: usize) -> Id {
+    Id::new(("xcmd-tab-strip", side))
+}
+
+/// A tab is being dragged (and not cancelled).
+pub fn dragging(ctx: &egui::Context) -> bool {
+    ctx.data(|m| m.get_temp::<TabDrag>(drag_id())).is_some_and(|d| !d.cancelled)
+}
+
+/// Esc: the tab goes back to its place.
+pub fn cancel_drag(ctx: &egui::Context) {
+    ctx.data_mut(|m| {
+        if let Some(mut d) = m.get_temp::<TabDrag>(drag_id()) {
+            d.cancelled = true;
+            m.insert_temp(drag_id(), d);
+        }
+    });
+}
+
+/// Where a dragged tab lands: the position among the other tabs whose place
+/// (where it would sit, `width` wide) has its centre closest to `x`, the
+/// dragged tab's centre measured from the first tab's left edge. Pushed
+/// against either end of the strip it always gets the first or last place,
+/// however wide it is. `from`: the dragged tab's index if it is one of
+/// `widths` (dragged within its strip); None if it comes from the other strip.
+fn drop_index(widths: &[f32], from: Option<usize>, width: f32, x: f32) -> usize {
+    let mut best = (0, f32::INFINITY);
+    let mut left = 0.0;
+    let mut k = 0;
+    let others = widths.iter().enumerate().filter(|&(i, _)| Some(i) != from).map(|(_, w)| *w);
+    for w in others.map(Some).chain(std::iter::once(None)) {
+        let d = (left + width / 2.0 - x).abs();
+        if d < best.1 {
+            best = (k, d);
+        }
+        if let Some(w) = w {
+            left += w + GAP;
+            k += 1;
+        }
+    }
+    best.0
+}
+
+/// How far each tab moves from its place to make room: `from` (the dragged
+/// tab, if it is one of them) leaves its place, and a gap `width` wide
+/// opens at position `to` among the others (none if `to` is None).
+fn shifts(widths: &[f32], from: Option<usize>, to: Option<usize>, width: f32) -> Vec<f32> {
+    let mut out = vec![0.0; widths.len()];
+    let (mut old, mut new, mut k) = (0.0, 0.0, 0);
+    for (i, w) in widths.iter().enumerate() {
+        if Some(i) != from {
+            if Some(k) == to {
+                new += width + GAP;
+            }
+            out[i] = new - old;
+            new += w + GAP;
+            k += 1;
+        }
+        old += w + GAP;
+    }
+    out
+}
 
 pub enum TabAction {
     Activate(usize),
     Close(usize),
     New,
+    /// Dragged to another place in the strip; `to` is its position afterwards.
+    Move { from: usize, to: usize },
+    /// Dragged into the other panel's strip, to position `to` there.
+    MoveToOther { from: usize, to: usize },
     /// Dragged items were dropped onto this tab: into its folder.
     Drop(usize),
 }
@@ -101,6 +199,29 @@ pub fn tab_bar(
     let chrome = PAD_L + ICON + 8.0 + CLOSE + PAD_R;
     let ctx = ui.ctx().clone();
 
+    // Dragging a tab to reorder it (see `TabDrag`).
+    ctx.data_mut(|m| m.insert_temp(strip_id(side), outer));
+    let pointer = ctx.input(|i| i.pointer.latest_pos());
+    let mut drag: Option<TabDrag> = ctx.data(|m| m.get_temp(drag_id()));
+    if drag.as_ref().is_some_and(|d| d.side == side && d.from >= tabs.len()) {
+        // Its tab is gone (closed meanwhile).
+        ctx.data_mut(|m| m.remove::<TabDrag>(drag_id()));
+        drag = None;
+    }
+    let live = drag.clone().filter(|d| !d.cancelled);
+    let near = |r: Rect| pointer.is_some_and(|p| r.expand2(vec2(0.0, BAR_H / 2.0)).contains(p));
+    let over_this = near(outer);
+    let over_other = ctx.data(|m| m.get_temp::<Rect>(strip_id(1 - side))).is_some_and(|r| near(r));
+    // No hover highlights under a dragged tab.
+    let hover = hover && live.is_none();
+    if live.is_some() {
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+    let drag_here = live.as_ref().is_some_and(|d| if d.side == side { !over_other } else { over_this });
+    let gen_id = Id::new(("xcmd-tab-gen", side));
+    let mut drop_to: Option<usize> = None;
+    let mut start: Option<(usize, Rect)> = None;
+
     // Scroll the current tab into view when it changes (new, closed, switched).
     let memo = Id::new(("xcmd-tabs-last", side));
     let state = (current, tabs.len());
@@ -125,10 +246,23 @@ pub fn tab_bar(
     let content_w = widths.iter().sum::<f32>() + GAP * tabs.len().saturating_sub(1) as f32;
     let strip = Rect::from_min_size(strip.min, vec2(strip.width(), BAR_H));
     let overflow = content_w > strip.width();
+    // A new generation after each drop: the tabs are in their new places
+    // then, so their slide starts from zero.
+    let gen: u64 = ctx.data(|m| m.get_temp(gen_id)).unwrap_or(0);
+    // "+" slides along with the tabs while one is dragged: right when a gap
+    // opens for a tab from the other panel, left when this strip's dragged
+    // tab is over the other one.
+    let extra = match live.as_ref() {
+        Some(d) if d.side != side && over_this => d.width + GAP,
+        Some(d) if d.side == side && over_other => -(widths[d.from] + GAP),
+        _ => 0.0,
+    };
+    let extra = ctx.animate_value_with_time(Id::new(("xcmd-tab-plus-shift", side, gen)), extra, SLIDE_TIME);
     let plus_rect = if overflow {
         pinned_plus
     } else {
-        Rect::from_min_size(pos2(strip.left() + content_w + GAP, outer.top()), vec2(BAR_H, BAR_H))
+        let x = (strip.left() + content_w + GAP + extra).min(pinned_plus.left());
+        Rect::from_min_size(pos2(x, outer.top()), vec2(BAR_H, BAR_H))
     };
     let (arrows, scroll_rect) = if overflow {
         let left = Rect::from_min_size(strip.min, vec2(ARROW_W, BAR_H));
@@ -181,6 +315,22 @@ pub fn tab_bar(
             arrow_buttons.push((dir, rect, resp, enabled));
         }
     }
+    // A tab dragged near the ends scrolls the strip.
+    if let (true, true, Some(p)) = (drag_here, overflow, pointer) {
+        let dir = if p.x < scroll_rect.left() + DRAG_EDGE {
+            -1.0
+        } else if p.x > scroll_rect.right() - DRAG_EDGE {
+            1.0
+        } else {
+            0.0
+        };
+        if dir != 0.0 {
+            let dt = ctx.input(|i| i.stable_dt).min(0.1);
+            memo.goal = None;
+            target = Some(memo.offset + dir * HOLD_SPEED * dt);
+            ctx.request_repaint();
+        }
+    }
     // Advance a click glide by one frame.
     if let (None, Some(goal)) = (target, memo.goal) {
         let left = goal - memo.offset;
@@ -212,20 +362,82 @@ pub fn tab_bar(
             ui.spacing_mut().item_spacing = vec2(GAP, 0.0);
             ui.horizontal(|ui| {
                 ctx.with_accessibility_parent(list_id, || {
-                    for (i, (t, w)) in tabs.iter().zip(&widths).enumerate() {
-                        let (rect, _) = ui.allocate_exact_size(vec2(*w, BAR_H), Sense::hover());
-                        if i == current && follow {
-                            ui.scroll_to_rect(rect, None);
+                    // The tabs' places; while a tab is dragged they are drawn
+                    // shifted from them.
+                    let slots: Vec<Rect> =
+                        widths.iter().map(|w| ui.allocate_exact_size(vec2(*w, BAR_H), Sense::hover()).0).collect();
+                    if follow {
+                        if let Some(r) = slots.get(current) {
+                            ui.scroll_to_rect(*r, None);
                         }
-                        let target =
+                    }
+                    let base = slots.first().map_or(scroll_rect.left(), |r| r.left());
+                    let end = slots.last().map_or(base, |r| r.right());
+                    let top = slots.first().map_or(scroll_rect.top(), |r| r.top());
+                    let mut shift = vec![0.0; tabs.len()];
+                    // This strip's dragged tab: following the pointer, or
+                    // not shown while over the other strip.
+                    let mut floating: Option<Rect> = None;
+                    let mut ghost: Option<Rect> = None;
+                    let dragged = live.as_ref().filter(|d| d.side == side).map(|d| d.from);
+                    if let (Some(d), Some(p)) = (live.as_ref(), pointer) {
+                        let left = p.x - d.grab_dx;
+                        if d.side == side && over_other {
+                            shift = shifts(&widths, Some(d.from), None, d.width);
+                        } else if d.side == side {
+                            let l = left.clamp(base, (end - d.width).max(base));
+                            let to = drop_index(&widths, Some(d.from), d.width, l + d.width / 2.0 - base);
+                            shift = shifts(&widths, Some(d.from), Some(to), d.width);
+                            drop_to = Some(to);
+                            floating = Some(Rect::from_min_size(pos2(l, top), vec2(d.width, BAR_H)));
+                        } else if over_this {
+                            // Coming from the other panel: a gap opens for it.
+                            let l = left.clamp(base, end.max(base));
+                            let to = drop_index(&widths, None, d.width, l + d.width / 2.0 - base);
+                            shift = shifts(&widths, None, Some(to), d.width);
+                            drop_to = Some(to);
+                            ghost = Some(Rect::from_min_size(pos2(l, top), vec2(d.width, BAR_H)));
+                        }
+                    }
+                    let mut attach = |rect: Rect| {
+                        let shown = rect.intersect(scroll_rect);
+                        if shown.width() > 2.0 * TAB_ROUND {
+                            attached = Some((shown.left(), shown.right()));
+                        }
+                    };
+                    for (i, t) in tabs.iter().enumerate() {
+                        if Some(i) == dragged {
+                            continue; // drawn last, on top
+                        }
+                        let dx = ctx.animate_value_with_time(Id::new(("xcmd-tab-shift", side, gen, i)), shift[i], SLIDE_TIME);
+                        let rect = slots[i].translate(vec2(dx, 0.0));
+                        let (target, resp) =
                             tab(ui, &ctx, side, i, t, rect, i == current, tabs.len(), panel_active, hover, theme, &mut actions);
                         current_target |= target && i == current;
                         if i == current {
-                            let shown = rect.intersect(scroll_rect);
-                            if shown.width() > 2.0 * TAB_ROUND {
-                                attached = Some((shown.left(), shown.right()));
+                            attach(rect);
+                        }
+                        if live.is_none() && resp.drag_started_by(egui::PointerButton::Primary) {
+                            start = Some((i, rect));
+                        }
+                    }
+                    if let Some(i) = dragged {
+                        match floating {
+                            Some(rect) => {
+                                let _ = tab(ui, &ctx, side, i, &tabs[i], rect, i == current, tabs.len(), panel_active, false, theme, &mut actions);
+                                if i == current {
+                                    attach(rect);
+                                }
+                            }
+                            // Over the other strip, which shows it: only keep
+                            // the drag alive here.
+                            None => {
+                                let _ = ui.interact(slots[i], Id::new(("xcmd-tab", side, i)), TAB_SENSE);
                             }
                         }
+                    }
+                    if let (Some(rect), Some(d)) = (ghost, live.as_ref()) {
+                        draw_ghost(ui, rect, &d.label, d.drives, theme);
                     }
                 });
             });
@@ -234,6 +446,54 @@ pub fn tab_bar(
         memo.max = (out.content_size.x - out.inner_rect.width()).max(0.0);
         ctx.data_mut(|d| d.insert_temp(memo_id, memo));
     });
+
+    // Drag bookkeeping: start, where it would land in this strip, drop.
+    if let (Some((from, rect)), Some(origin)) = (start, ctx.input(|i| i.pointer.press_origin())) {
+        let t = &tabs[from];
+        let d = TabDrag {
+            side,
+            from,
+            grab_dx: origin.x - rect.left(),
+            width: rect.width(),
+            label: t.label.clone(),
+            drives: t.drives,
+            over_other: None,
+            cancelled: false,
+        };
+        ctx.data_mut(|m| m.insert_temp(drag_id(), d));
+    } else if let Some(d) = drag.as_ref() {
+        if d.side != side {
+            // Tell the dragged tab's strip where it would go here.
+            let to = if over_this { drop_to } else { None };
+            ctx.data_mut(|m| {
+                if let Some(mut fresh) = m.get_temp::<TabDrag>(drag_id()) {
+                    if fresh.over_other != to {
+                        fresh.over_other = to;
+                        m.insert_temp(drag_id(), fresh);
+                    }
+                }
+            });
+        } else if !ctx.input(|i| i.pointer.primary_down()) {
+            // Released: dropped (unless cancelled with Esc).
+            let fresh: TabDrag = ctx.data(|m| m.get_temp(drag_id())).unwrap_or_else(|| d.clone());
+            ctx.data_mut(|m| {
+                m.remove::<TabDrag>(drag_id());
+                for s in 0..2 {
+                    let g: u64 = m.get_temp(Id::new(("xcmd-tab-gen", s))).unwrap_or(0);
+                    m.insert_temp(Id::new(("xcmd-tab-gen", s)), g + 1);
+                }
+            });
+            if !fresh.cancelled {
+                if over_other {
+                    if let Some(to) = fresh.over_other {
+                        actions.push(TabAction::MoveToOther { from: fresh.from, to });
+                    }
+                } else if let Some(to) = drop_to.filter(|&to| to != fresh.from) {
+                    actions.push(TabAction::Move { from: fresh.from, to });
+                }
+            }
+        }
+    }
 
     for (dir, rect, resp, enabled) in arrow_buttons {
         let painter = ui.painter_at(rect);
@@ -320,10 +580,10 @@ fn tab(
     hover: bool,
     theme: &Theme,
     actions: &mut Vec<TabAction>,
-) -> bool {
+) -> (bool, egui::Response) {
     let font = FontId::proportional(13.0);
     let chrome = PAD_L + ICON + 8.0 + CLOSE + PAD_R;
-    let resp = ui.interact(rect, Id::new(("xcmd-tab", side, i)), CLICK);
+    let resp = ui.interact(rect, Id::new(("xcmd-tab", side, i)), TAB_SENSE);
     let close_rect =
         Rect::from_center_size(pos2(rect.right() - PAD_R - CLOSE / 2.0, rect.center().y), vec2(CLOSE, CLOSE));
     let close = ui.interact(close_rect, Id::new(("xcmd-tab-close", side, i)), CLICK);
@@ -447,9 +707,31 @@ fn tab(
         actions.push(TabAction::Activate(i));
     }
     if hover && resp.hovered() && !t.path.is_empty() {
-        resp.on_hover_text(&t.path);
+        resp.clone().on_hover_text(&t.path);
     }
-    drop_here
+    (drop_here, resp)
+}
+
+/// A tab dragged in from the other panel: drawn where it would go.
+fn draw_ghost(ui: &Ui, rect: Rect, label: &str, drives: bool, theme: &Theme) {
+    let painter = ui.painter();
+    painter.rect(lifted(rect), 6.0, theme.panel, Stroke::new(1.0_f32, theme.border_active));
+    let icon_c = pos2(rect.left() + PAD_L + 7.0, rect.center().y);
+    if drives {
+        drive_icon(painter, icon_c, theme.file_icon);
+    } else {
+        folder_icon(painter, icon_c, theme.folder, theme.folder_edge);
+    }
+    let chrome = PAD_L + ICON + 8.0 + CLOSE + PAD_R;
+    let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), FontId::proportional(13.0), theme.text);
+    job.wrap = egui::text::TextWrapping {
+        max_width: (rect.width() - chrome).max(8.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.fonts(|f| f.layout_job(job));
+    painter.galley(pos2(rect.left() + PAD_L + ICON, rect.center().y - galley.size().y / 2.0), galley, theme.text);
 }
 
 /// A disk drive: a flat box with a status light.
@@ -462,4 +744,51 @@ fn drive_icon(p: &egui::Painter, c: egui::Pos2, color: egui::Color32) {
 
 fn ak_rect(r: Rect) -> accesskit::Rect {
     accesskit::Rect { x0: r.min.x.into(), y0: r.min.y.into(), x1: r.max.x.into(), y1: r.max.y.into() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const W: [f32; 3] = [100.0, 100.0, 100.0];
+
+    #[test]
+    fn drop_index_picks_the_nearest_place() {
+        // Within the strip; places' centres at 50, 154, 258.
+        assert_eq!(drop_index(&W, Some(0), 100.0, 50.0), 0);
+        assert_eq!(drop_index(&W, Some(0), 100.0, 101.0), 0);
+        assert_eq!(drop_index(&W, Some(0), 100.0, 103.0), 1);
+        assert_eq!(drop_index(&W, Some(0), 100.0, 400.0), 2);
+        assert_eq!(drop_index(&W, Some(2), 100.0, 10.0), 0);
+        assert_eq!(drop_index(&W, Some(2), 100.0, 110.0), 1);
+        // A wide tab pushed against the start (its centre at half its width)
+        // still goes first, past a narrow first tab.
+        let narrow_first = [72.0, 100.0, 200.0];
+        assert_eq!(drop_index(&narrow_first, Some(2), 200.0, 100.0), 0);
+        // ... and a narrow one pushed against the end goes last.
+        let end = 72.0 + 100.0 + 200.0 + 2.0 * GAP;
+        assert_eq!(drop_index(&narrow_first, Some(0), 72.0, end - 36.0), 2);
+        // From the other strip (50 wide): any of 0..=3.
+        assert_eq!(drop_index(&W, None, 50.0, 0.0), 0);
+        assert_eq!(drop_index(&W, None, 50.0, 200.0), 2);
+        assert_eq!(drop_index(&W, None, 50.0, 999.0), 3);
+        assert_eq!(drop_index(&[], None, 50.0, 50.0), 0);
+    }
+
+    #[test]
+    fn shifts_make_room() {
+        let step = 100.0 + GAP;
+        // Nowhere to go: nothing moves.
+        assert_eq!(shifts(&W, Some(1), Some(1), 100.0), [0.0, 0.0, 0.0]);
+        // The first tab dragged to the middle: the second takes its place.
+        assert_eq!(shifts(&W, Some(0), Some(1), 100.0), [0.0, -step, 0.0]);
+        // The last dragged to the front: the others move right.
+        assert_eq!(shifts(&W, Some(2), Some(0), 100.0), [step, step, 0.0]);
+        // Dragged out to the other strip: the gap closes.
+        assert_eq!(shifts(&W, Some(0), None, 100.0), [0.0, -step, -step]);
+        // Coming in from the other strip, 50 wide, before the second tab.
+        assert_eq!(shifts(&W, None, Some(1), 50.0), [0.0, 50.0 + GAP, 50.0 + GAP]);
+        // ... or after the last one: nothing moves.
+        assert_eq!(shifts(&W, None, Some(3), 50.0), [0.0, 0.0, 0.0]);
+    }
 }

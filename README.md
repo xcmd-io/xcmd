@@ -165,6 +165,12 @@ takes you back to the tab you opened it from (so `Ctrl+T`, `Ctrl+W` changes noth
 next start; background tabs read their folder only when you first switch
 to them.
 
+Drag a tab to move it: the other tabs slide aside to show where it will go,
+and dragging near either end of the strip scrolls it. Drop it on the other
+panel's tab strip to move it there, with its folder, sort order and
+selection. `Esc` puts it back. `Ctrl+Shift+PgUp` / `Ctrl+Shift+PgDn` move the
+current tab left / right, and the palette has *Move tab to other panel*.
+
 ## Themes and settings
 
 xcmd has a light and a dark theme. By default it **follows the system**
@@ -275,6 +281,7 @@ XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 | `Ctrl+W`, middle-click tab  | Close tab                      |
 | `Ctrl+Shift+T`              | Reopen closed tab              |
 | `Ctrl+Tab`, `Ctrl+Shift+Tab` | Next / previous tab           |
+| `Ctrl+Shift+PgUp` / `PgDn`, drag tab | Move tab left / right |
 | `Ctrl+1` … `Ctrl+8`, `Ctrl+9` | Go to tab n / last tab       |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset      |
 | `Ctrl`+mouse wheel, pinch   | Zoom in / out (10 % per notch) |
