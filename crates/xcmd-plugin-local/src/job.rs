@@ -47,6 +47,8 @@ pub struct Job<'a> {
     pub current: Option<String>,
     /// The `path` of the final `done` (e.g. where items were copied to).
     pub done_path: Option<String>,
+    /// Waiting for other operations on these drives (see `queue`).
+    pub waiting: Option<String>,
     last_progress: Instant,
 }
 
@@ -66,6 +68,7 @@ impl<'a> Job<'a> {
             skipped: 0,
             current: None,
             done_path: None,
+            waiting: None,
             last_progress: Instant::now() - PROGRESS_EVERY,
         }
     }
@@ -92,6 +95,7 @@ impl<'a> Job<'a> {
             total_bytes: self.total_bytes,
             current: self.current.clone(),
             skipped: self.skipped,
+            waiting: self.waiting.clone(),
         });
     }
 

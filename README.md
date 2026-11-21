@@ -106,6 +106,20 @@ Going to another folder clears the selection; refreshing keeps it.
   copied and its original deleted only once all of it was copied. When done,
   the destination panel shows what arrived (a single item under the cursor);
   moved items leave the source panel as each one finishes.
+* **Drag and drop:** drag an item, or the selection (drag one of the
+  selected items), onto the other panel, onto a folder in either list
+  (`..` included), or onto a tab: the Copy window opens with that folder
+  as the destination, or with `Shift` held at the drop the Move window.
+  Enter starts. The folder it would go into is marked while you drag, and a
+  label at the pointer says what will happen. Files dragged in from
+  Explorer or another program can be dropped onto a panel to copy them
+  into its folder. (Dragging from xcmd out to other programs is not there
+  yet.)
+* **One drive at a time:** copies, moves and deletions that touch the same
+  drive run one after another, in the order they were started, as two at
+  once would only slow each other down; operations on different drives
+  run side by side. One that waits says which drive it waits for, in its
+  window and under Tasks, and can be stopped while it waits.
 
 All these windows work the same way. They don't block xcmd, and each stays tied
 to its folder or item, so you can keep browsing. `Tab` moves between the

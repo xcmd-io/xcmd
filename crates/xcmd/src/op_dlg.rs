@@ -202,6 +202,8 @@ pub struct OpDialog {
     pub total_bytes: Option<u64>,
     pub current: Option<String>,
     pub skipped: u64,
+    /// Not started yet: other operations on these drives go first.
+    pub waiting: Option<String>,
     /// Give the default button the focus next frame.
     focus: bool,
     /// One of our buttons (or fields) had the keyboard focus last frame.
@@ -224,6 +226,7 @@ impl OpDialog {
             total_bytes: None,
             current: None,
             skipped: 0,
+            waiting: None,
             focus: true,
             has_focus: false,
         }
@@ -248,6 +251,7 @@ impl OpDialog {
     pub fn refused(&mut self, message: String) {
         self.stage = Stage::Confirm;
         (self.done, self.total, self.bytes, self.total_bytes, self.current, self.skipped) = (0, None, 0, None, None, 0);
+        self.waiting = None;
         match &mut self.dest {
             Some(d) => d.refused(message),
             None => self.stage = Stage::Failed(message),
@@ -255,6 +259,15 @@ impl OpDialog {
     }
 
     pub fn running_title(&self) -> String {
+        if self.waiting.is_some() {
+            let what = match self.op {
+                Op::Delete { trash: true } => format!("move to the {TRASH}"),
+                Op::Delete { trash: false } => "delete".into(),
+                Op::Copy => "copy".into(),
+                Op::Move => "move".into(),
+            };
+            return format!("Waiting to {what}");
+        }
         match self.op {
             Op::Delete { trash: true } => format!("Moving to the {TRASH}"),
             Op::Delete { trash: false } => "Deleting".into(),
@@ -265,6 +278,9 @@ impl OpDialog {
 
     /// e.g. "12 of 340 items · 1.2 MB of 40 MB", or "Counting… 1 234 items".
     pub fn progress_text(&self) -> String {
+        if let Some(w) = &self.waiting {
+            return format!("Other operations on {w} go first");
+        }
         let mut s = match self.total {
             None => format!("Counting… {}", fmt::plural(self.done as usize, "item", "items")),
             Some(t) => format!("{} of {}", self.done, fmt::plural(t as usize, "item", "items")),
@@ -281,6 +297,9 @@ impl OpDialog {
     /// How far along, 0 to 1: by bytes when there are any (copying), else
     /// by items. None while counting.
     fn fraction(&self) -> Option<f32> {
+        if self.waiting.is_some() {
+            return Some(0.0);
+        }
         let total = self.total?;
         if self.op.is_transfer() {
             if let Some(tb) = self.total_bytes.filter(|&b| b > 0) {

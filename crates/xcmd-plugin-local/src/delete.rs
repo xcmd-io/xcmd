@@ -25,7 +25,14 @@ use crate::{send, trash};
 /// `ask` and finally `done` or `error`.
 pub fn run(id: u64, dir: &str, names: &[String], to_trash: bool, cancel: &AtomicBool, answers: Receiver<Answer>) {
     let mut job = Job::new(id, dir, cancel, answers);
-    let result = if to_trash { job.trash_all(names) } else { job.delete_all(names) };
+    let dir = job.dir.clone();
+    let result = crate::queue::enter(&mut job, &[&dir]).and_then(|_slot| {
+        if to_trash {
+            job.trash_all(names)
+        } else {
+            job.delete_all(names)
+        }
+    });
     job.finish(result);
 }
 

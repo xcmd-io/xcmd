@@ -304,6 +304,7 @@ How the local plugin does it:
   Files under 8 MB use the system's copy; larger ones are copied in 1 MB
   pieces, so progress moves and `cancel` works inside them. Modification
   times and permissions are kept. Symbolic links are copied as links.
+* Operations on the same drive queue up (see below).
 * `move` renames where it can (same file system). Across file systems each
   item is copied, then deleted once all of it was copied; progress counts the
   copying.
@@ -333,6 +334,12 @@ modification time is earlier, and skips it otherwise.
 
 ### Long operations: `progress`, `item`, `ask` and `answer`
 
+The local plugin runs `delete`, `copy` and `move` that touch the same drive
+one after another, in the order they arrived; operations on different
+drives run side by side. (A drive is a file system on Unix, a drive letter
+or network share on Windows.) While one waits it sends `progress` with
+`waiting`; a `cancel` ends the wait.
+
 Operations that can take a while answer with any number of these before
 their final `done` or `error`:
 
@@ -347,6 +354,9 @@ their final `done` or `error`:
 * `progress`: items (files and folders) and bytes done so far; `total` and
   `total_bytes` are `null` while unknown; `current` is the item being worked
   on, relative to the request's folder. Send it a few times a second at most.
+  `waiting` (optional) says the operation has not started yet because others
+  go first, and names what they share (e.g. `"C:\\"`); a later `progress`
+  without it means the wait is over.
 * `item`: one of the request's `names` is finished, so xcmd can update the
   panels at once (`to`: its new name, if it got one).
 * `ask`: the operation **waits** for an answer. `q` numbers the questions of

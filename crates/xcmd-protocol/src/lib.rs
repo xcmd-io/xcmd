@@ -791,7 +791,8 @@ pub enum Response {
     /// — how far a long operation is. `done` items (files and folders) of
     /// `total`, and as many bytes; the totals are `null` while the plugin
     /// is still counting. `current` is the item being worked on, relative to
-    /// the operation's folder.
+    /// the operation's folder. `waiting`: the operation has not started
+    /// because others use the same drives; says which (e.g. `C:\`).
     Progress {
         id: u64,
         done: u64,
@@ -800,6 +801,7 @@ pub enum Response {
         total_bytes: Option<u64>,
         current: Option<String>,
         skipped: u64,
+        waiting: Option<String>,
     },
     /// `{"id":6,"type":"item","name":"a.txt"}` — one of the request's
     /// `names` is finished (deleted, copied, moved), so xcmd can update the
@@ -938,7 +940,7 @@ impl Response {
                     o.str("name", n);
                 }
             }
-            Response::Progress { done, total, bytes, total_bytes, current, skipped, .. } => {
+            Response::Progress { done, total, bytes, total_bytes, current, skipped, waiting, .. } => {
                 o.str("type", "progress");
                 o.int("done", *done as i64);
                 o.raw("total", &total.map_or("null".to_owned(), |t| t.to_string()));
@@ -948,6 +950,9 @@ impl Response {
                     o.str("current", c);
                 }
                 o.int("skipped", *skipped as i64);
+                if let Some(w) = waiting {
+                    o.str("waiting", w);
+                }
             }
             Response::Item { name, to, .. } => {
                 o.str("type", "item");
@@ -1059,6 +1064,7 @@ impl Response {
                     total_bytes: n("total_bytes"),
                     current: s("current"),
                     skipped: n("skipped").unwrap_or(0),
+                    waiting: s("waiting"),
                 }
             }
             "item" => Response::Item { id, name: s("name").ok_or("missing \"name\"")?, to: s("to") },
@@ -1252,8 +1258,18 @@ mod tests {
                 total_bytes: None,
                 current: Some("dir\\f.txt".into()),
                 skipped: 1,
+                waiting: None,
             },
-            Response::Progress { id: 6, done: 0, total: None, bytes: 0, total_bytes: None, current: None, skipped: 0 },
+            Response::Progress {
+                id: 6,
+                done: 0,
+                total: None,
+                bytes: 0,
+                total_bytes: None,
+                current: None,
+                skipped: 0,
+                waiting: Some("C:\\, D:\\".into()),
+            },
             Response::Item { id: 6, name: "a.txt".into(), to: None },
             Response::Item { id: 8, name: "a.txt".into(), to: Some("a (2).txt".into()) },
             Response::Ask {

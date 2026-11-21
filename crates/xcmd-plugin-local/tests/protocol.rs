@@ -609,3 +609,63 @@ fn stops_inside_a_big_file() {
     assert!(left.is_empty(), "nothing half-written stays: {left:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Operations on the same drive run one after another, in order; a waiting
+/// one says so, and can be cancelled while it waits.
+#[test]
+fn queues_operations_per_drive() {
+    let dir = scratch("queue");
+    for d in ["a", "b", "c"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    std::fs::write(dir.join("a/first"), b"1").unwrap();
+    std::fs::write(dir.join("b/first"), b"old").unwrap(); // a clash: the first waits for an answer
+    std::fs::write(dir.join("a/small"), b"s").unwrap();
+    let host = start();
+    let dst = |d: &str| dir.join(d).to_string_lossy().into_owned();
+    let (first, second, third) = (host.next_id(), host.next_id(), host.next_id());
+    host.send(&copy_req(&dir.join("a"), &["first"], &dst("b"), false)(first)).unwrap();
+    let mut asked = None;
+    let mut ended = Vec::new();
+    let mut waited = std::collections::HashSet::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut sent_others = false;
+    while ended.len() < 3 {
+        assert!(Instant::now() < deadline, "timed out: {ended:?} {waited:?}");
+        let Some(HostEvent::Response(r)) = host.wait(Duration::from_millis(50)) else { continue };
+        match &r {
+            Response::Ask { id, q, .. } if *id == first => {
+                // The first holds the drive while it asks: now the others.
+                asked = Some(*q);
+                if !sent_others {
+                    sent_others = true;
+                    host.send(&copy_req(&dir.join("a"), &["small"], &dst("c"), false)(second)).unwrap();
+                    host.send(&copy_req(&dir.join("a"), &["small"], &dst("b"), false)(third)).unwrap();
+                }
+            }
+            Response::Progress { id, waiting: Some(on), .. } => {
+                assert!(!on.is_empty());
+                if waited.insert(*id) && *id == third {
+                    host.cancel(third); // stopped while it waits: it never runs
+                }
+            }
+            Response::Done { id, .. } => ended.push((*id, true)),
+            Response::Error { id, code, .. } => {
+                assert_eq!(code.as_deref(), Some(code::CANCELLED));
+                ended.push((*id, false));
+            }
+            _ => {}
+        }
+        // Once the third is gone, answer the first: then the second runs.
+        if ended.contains(&(third, false)) && waited.contains(&second) {
+            if let Some(q) = asked.take() {
+                host.send(&Request::Answer { id: host.next_id(), target: first, q, choice: "skip".into(), all: false }).unwrap();
+            }
+        }
+    }
+    assert!(waited.contains(&second) && waited.contains(&third), "both waited for the first: {waited:?}");
+    assert!(!waited.contains(&first));
+    assert_eq!(ended, [(third, false), (first, true), (second, true)]);
+    assert!(dir.join("c/small").exists() && !dir.join("b/small").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

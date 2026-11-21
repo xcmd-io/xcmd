@@ -27,7 +27,7 @@ const REFRESH_EVERY: Duration = Duration::from_millis(100);
 const CLICK: Sense = Sense { click: true, drag: false, focusable: false };
 /// Rows can hold keyboard focus: the app keeps it on the cursor row so screen
 /// readers announce the item under the cursor.
-const ROW: Sense = Sense { click: true, drag: false, focusable: true };
+const ROW: Sense = Sense { click: true, drag: true, focusable: true };
 pub const UP_NAME: &str = "..";
 /// Middle-button autoscroll: moving this far from where the button went down
 /// turns a press into a drag (same as egui's click distance, so a drag never
@@ -57,11 +57,42 @@ impl Autoscroll {
 
 pub enum PanelAction {
     Focus,
+    /// Items dragged from a panel were dropped onto folder `dst` (this
+    /// panel's folder, its parent, or a folder in it).
+    Drop { dst: String, items: Arc<DragItems> },
     Activate,
     /// Middle-click on a folder: open it in a new background tab.
     OpenInNewTab,
     /// Sort by the column with this key (again: reverse).
     Sort(String),
+}
+
+/// What is being dragged: items of one folder, from the tab `uid`.
+pub struct DragItems {
+    pub uid: u64,
+    pub plugin: usize,
+    pub dir: String,
+    /// Name and whether it is a folder.
+    pub items: Vec<(String, bool)>,
+}
+
+impl DragItems {
+    /// Can these be dropped into folder `dst` of plugin `plugin`? Not into
+    /// the folder they are in, nor into one of them.
+    pub fn can_drop(&self, plugin: usize, dst: &str, sep: &str) -> bool {
+        plugin == self.plugin
+            && !dst.is_empty()
+            && dst != self.dir
+            && !self.items.iter().any(|(n, d)| {
+                let item = path::join(&self.dir, n, sep);
+                *d && (dst == item || dst.starts_with(&format!("{}{sep}", item.trim_end_matches(sep))))
+            })
+    }
+}
+
+/// The items being dragged, if a drag from a panel is under way.
+pub fn dragged(ctx: &egui::Context) -> Option<Arc<DragItems>> {
+    egui::DragAndDrop::payload::<DragItems>(ctx)
 }
 
 /// Where a Shift range started, what was selected before it, and whether
@@ -123,6 +154,21 @@ pub struct Panel {
     /// The click that ended a sticky autoscroll: its release must not also
     /// select or open a row.
     swallow_click: bool,
+    /// While items are dragged over this panel: the folder row they would
+    /// be dropped into (else the panel's own folder).
+    drop_row: Option<usize>,
+    /// Where the panel was drawn last (for files dropped in from outside).
+    pub last_rect: Rect,
+    /// Where its current tab joins it (see `outline`).
+    attached: Option<(f32, f32)>,
+    /// Files from another program are dragged over the panel: drawn as a
+    /// drop target.
+    pub external_drop: bool,
+    /// The panel was drawn as the drop target (its tab follows suit).
+    pub drop_target: bool,
+    /// Dragged items are over its tab (set before `show`): marked as the
+    /// drop target as when they are over the panel.
+    pub tab_target: bool,
     /// Selected items, by name (what Delete and other commands act on; the
     /// cursor item when empty). Kept while the folder is re-read.
     pub selected: HashSet<String>,
@@ -152,6 +198,12 @@ impl Panel {
             last_refresh: Instant::now(),
             autoscroll: None,
             swallow_click: false,
+            drop_row: None,
+            last_rect: Rect::NOTHING,
+            attached: None,
+            external_drop: false,
+            drop_target: false,
+            tab_target: false,
             selected: HashSet::new(),
             anchor: None,
         }
@@ -371,6 +423,17 @@ impl Panel {
 
     /// What a command acts on: the selected items in list order, or else
     /// the item under the cursor. Each with whether it's a folder.
+    /// The folder a drop onto row `i` goes to (None if it isn't a folder).
+    fn drop_folder(&self, i: usize) -> Option<String> {
+        match self.item(i)? {
+            Item::Up => self.listing.parent.clone().filter(|p| !p.is_empty()),
+            Item::Row(r) if r.entry.is_dir() && !self.listing.path.is_empty() => {
+                Some(path::join(&self.listing.path, &r.entry.name, &self.sep))
+            }
+            Item::Row(_) => None,
+        }
+    }
+
     pub fn targets(&self) -> Vec<(String, bool)> {
         if self.selected.is_empty() {
             return match self.item(self.cursor) {
@@ -492,6 +555,8 @@ impl Panel {
     ) -> Vec<PanelAction> {
         let mut actions = Vec::new();
         let outer = ui.available_rect_before_wrap();
+        self.last_rect = outer;
+        self.attached = attached;
         ui.allocate_rect(outer, Sense::hover());
         if !active && ui.rect_contains_pointer(outer) && ui.input(|i| i.pointer.any_pressed()) {
             actions.push(PanelAction::Focus);
@@ -634,6 +699,7 @@ impl Panel {
                 // `clip_rect_margin` (3 pt), which lets rows spill over the
                 // column header line and the footer line. Keep them inside.
                 ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
+                self.drop_row = None;
                 let out = scroll.show_rows(ui, ROW_H, n, |ui, range| {
                     self.visible = range.clone();
                     for i in range {
@@ -645,8 +711,38 @@ impl Panel {
             });
         });
         self.autoscroll_after_rows(ui, &actions, theme);
+        self.drop_ui(ui, outer, &painter, theme, &mut actions);
 
         actions
+    }
+
+    /// While items are dragged over the panel: shows where they would go (a
+    /// folder row is marked by `row_ui`; the panel's own folder by a thick
+    /// border) and, on release, reports the drop.
+    fn drop_ui(&mut self, ui: &Ui, outer: Rect, painter: &egui::Painter, theme: &Theme, actions: &mut Vec<PanelAction>) {
+        let ctx = ui.ctx();
+        let target = Stroke::new(2.0_f32, theme.accent);
+        self.drop_target = self.external_drop || self.tab_target;
+        if self.drop_target {
+            border(painter, outer, self.attached, target);
+            return; // a drop onto the tab is the tab's
+        }
+        let Some(items) = dragged(ctx) else { return };
+        let over = ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| outer.contains(p) && ui.clip_rect().contains(p));
+        if !over {
+            return;
+        }
+        let dst = self.drop_row.and_then(|i| self.drop_folder(i)).unwrap_or_else(|| self.listing.path.clone());
+        let ok = items.can_drop(self.plugin, &dst, &self.sep);
+        if ok && self.drop_row.is_none() {
+            self.drop_target = true;
+            border(painter, outer, self.attached, target);
+        }
+        ctx.set_cursor_icon(if ok { CursorIcon::Copy } else { CursorIcon::NoDrop });
+        if ok && ctx.input(|i| i.pointer.any_released()) {
+            egui::DragAndDrop::clear_payload(ctx);
+            actions.push(PanelAction::Drop { dst, items });
+        }
     }
 
     /// Starts, ends or advances middle-button autoscroll. Returns the scroll
@@ -854,6 +950,21 @@ impl Panel {
             painter.rect_filled(row_rect, 5.0, theme.selection_inactive);
         } else if hover && resp.hovered() {
             painter.rect_filled(row_rect, 5.0, theme.hover);
+        }
+        // Dragging: the selection if this item is selected, else the item.
+        if name != UP_NAME && !self.listing.path.is_empty() && resp.drag_started_by(PointerButton::Primary) {
+            let items = if marked { self.targets() } else { vec![(name.clone(), is_dir)] };
+            let payload = DragItems { uid: self.uid, plugin: self.plugin, dir: self.listing.path.clone(), items };
+            egui::DragAndDrop::set_payload(ui.ctx(), payload);
+        }
+        // Something dragged over a folder it can go into: marked as the target.
+        if let Some(d) = dragged(ui.ctx()) {
+            let over = ui.input(|inp| inp.pointer.latest_pos()).is_some_and(|p| rect.contains(p) && ui.clip_rect().contains(p));
+            if over && self.drop_folder(i).is_some_and(|dst| d.can_drop(self.plugin, &dst, &self.sep)) {
+                self.drop_row = Some(i);
+                painter.rect_filled(row_rect, 5.0, theme.accent.gamma_multiply(if theme.dark { 0.25 } else { 0.12 }));
+                painter.rect_stroke(row_rect.shrink(1.0), 5.0, Stroke::new(2.0_f32, theme.accent));
+            }
         }
         // The selection's bar: a shape, so being selected is not shown by
         // colour only, and unlike the cursor's outline. Drawn over the cursor,
@@ -1192,7 +1303,15 @@ fn outline(painter: &egui::Painter, outer: Rect, attached: Option<(f32, f32)>, f
     painter.rect_filled(outer, egui::Rounding { nw, ne: r, sw: r, se: r }, fill);
     // The stroke is drawn inside `outer` (egui centres strokes on the line),
     // so no part of it can be clipped by the surrounding area.
-    let b = outer.shrink(0.5);
+    border(painter, outer, attached, stroke);
+}
+
+/// The border of `outer` (stroked half its width inside), open under the
+/// current tab (see `outline`).
+fn border(painter: &egui::Painter, outer: Rect, attached: Option<(f32, f32)>, stroke: Stroke) {
+    let r = PANEL_ROUND;
+    let square = attached.is_some_and(|(x0, _)| x0 <= outer.left() + 0.5);
+    let b = outer.shrink(stroke.width / 2.0);
     let Some((x0, x1)) = attached else {
         painter.rect_stroke(b, r, stroke);
         return;

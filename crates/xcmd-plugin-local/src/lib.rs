@@ -8,6 +8,7 @@
 mod delete;
 mod job;
 mod paths;
+mod queue;
 mod pe;
 mod trash;
 mod transfer;

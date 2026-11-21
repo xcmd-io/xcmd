@@ -57,6 +57,8 @@ pub enum TabAction {
     Activate(usize),
     Close(usize),
     New,
+    /// Dragged items were dropped onto this tab: into its folder.
+    Drop(usize),
 }
 
 pub struct TabInfo {
@@ -65,6 +67,11 @@ pub struct TabInfo {
     pub label: String,
     pub path: String,
     pub loading: bool,
+    /// Items being dragged could be dropped into this tab's folder.
+    pub drop_ok: bool,
+    /// The current tab of a panel marked as the drop target: outlined like
+    /// the panel's border then.
+    pub drop_target: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -79,9 +86,10 @@ pub fn tab_bar(
     panel_active: bool,
     hover: bool,
     theme: &Theme,
-) -> (Vec<TabAction>, Option<(f32, f32)>) {
+) -> TabBar {
     let mut actions = Vec::new();
     let mut attached = None;
+    let mut current_target = false;
     // No item spacing: the panel starts right under the tabs.
     ui.spacing_mut().item_spacing.y = 0.0;
     let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_H), Sense::hover());
@@ -209,7 +217,9 @@ pub fn tab_bar(
                         if i == current && follow {
                             ui.scroll_to_rect(rect, None);
                         }
-                        tab(ui, &ctx, side, i, t, rect, i == current, tabs.len(), panel_active, hover, theme, &mut actions);
+                        let target =
+                            tab(ui, &ctx, side, i, t, rect, i == current, tabs.len(), panel_active, hover, theme, &mut actions);
+                        current_target |= target && i == current;
                         if i == current {
                             let shown = rect.intersect(scroll_rect);
                             if shown.width() > 2.0 * TAB_ROUND {
@@ -277,7 +287,18 @@ pub fn tab_bar(
     if hover && plus.hovered() {
         plus.on_hover_text("New tab");
     }
-    (actions, attached)
+    TabBar { actions, attached, current_target }
+}
+
+/// What `tab_bar` reports.
+pub struct TabBar {
+    pub actions: Vec<TabAction>,
+    /// The horizontal extent of the current tab as shown (None when it is
+    /// scrolled out of view): the panel leaves its border open there.
+    pub attached: Option<(f32, f32)>,
+    /// Dragged items are over the current tab: its panel is marked as the
+    /// drop target, as when they are over the panel.
+    pub current_target: bool,
 }
 
 /// A hover highlight's area within `rect`.
@@ -299,7 +320,7 @@ fn tab(
     hover: bool,
     theme: &Theme,
     actions: &mut Vec<TabAction>,
-) {
+) -> bool {
     let font = FontId::proportional(13.0);
     let chrome = PAD_L + ICON + 8.0 + CLOSE + PAD_R;
     let resp = ui.interact(rect, Id::new(("xcmd-tab", side, i)), CLICK);
@@ -308,23 +329,46 @@ fn tab(
     let close = ui.interact(close_rect, Id::new(("xcmd-tab-close", side, i)), CLICK);
     let hovered = hover && (resp.hovered() || close.hovered());
     let painter = ui.painter(); // clipped to the scroll area
+    // Items dragged over it that can go into its folder.
+    let drop_here = t.drop_ok
+        && ctx.input(|inp| inp.pointer.latest_pos()).is_some_and(|p| rect.contains(p) && painter.clip_rect().contains(p));
 
     if selected {
         // The panel's surface, rising out of its top edge: rounded top
         // corners, open at the bottom where it joins the panel.
-        // Same colour as the panel's border, which it continues.
-        let edge = if panel_active { theme.border_active } else { theme.border };
+        // Same colour (and width) as the panel's border, which it continues.
+        let (edge, width) = if t.drop_target || drop_here {
+            (theme.accent, 2.0)
+        } else if panel_active {
+            (theme.border_active, 1.0)
+        } else {
+            (theme.border, 1.0)
+        };
         let fill = Rect::from_min_max(rect.min, rect.max + vec2(0.0, 1.0));
         let round = egui::Rounding { nw: TAB_ROUND, ne: TAB_ROUND, sw: 0.0, se: 0.0 };
         painter.rect_filled(fill, round, theme.panel);
-        let (l, r, t, b) = (rect.left() + 0.5, rect.right() - 0.5, rect.top() + 0.5, rect.bottom() + 0.5);
+        // Down to where the panel's border line runs (its middle).
+        let half = width / 2.0;
+        let (l, r, top, b) = (rect.left() + half, rect.right() - half, rect.top() + half, rect.bottom() + half);
         let mut points = vec![pos2(l, b)];
-        points.extend(crate::panel::arc(pos2(l + TAB_ROUND, t + TAB_ROUND), TAB_ROUND, 180.0, 270.0));
-        points.extend(crate::panel::arc(pos2(r - TAB_ROUND, t + TAB_ROUND), TAB_ROUND, 270.0, 360.0));
+        points.extend(crate::panel::arc(pos2(l + TAB_ROUND, top + TAB_ROUND), TAB_ROUND, 180.0, 270.0));
+        points.extend(crate::panel::arc(pos2(r - TAB_ROUND, top + TAB_ROUND), TAB_ROUND, 270.0, 360.0));
         points.push(pos2(r, b));
-        painter.add(egui::Shape::line(points, Stroke::new(1.0_f32, edge)));
+        painter.add(egui::Shape::line(points, Stroke::new(width, edge)));
     } else if hovered {
         painter.rect_filled(lifted(rect), 6.0, theme.hover);
+    }
+    // Items dragged over it: marked as the target (the current tab like its
+    // panel, which then is marked too; see `tab_bar`); released: dropped.
+    if drop_here {
+        if !selected {
+            painter.rect_stroke(lifted(rect).shrink(1.0), 6.0, Stroke::new(2.0_f32, theme.accent));
+        }
+        ctx.set_cursor_icon(egui::CursorIcon::Copy);
+        if ctx.input(|inp| inp.pointer.any_released()) {
+            egui::DragAndDrop::clear_payload(ctx);
+            actions.push(TabAction::Drop(i));
+        }
     }
 
     // Everything centred between the window margin and the panel's edge.
@@ -405,6 +449,7 @@ fn tab(
     if hover && resp.hovered() && !t.path.is_empty() {
         resp.on_hover_text(&t.path);
     }
+    drop_here
 }
 
 /// A disk drive: a flat box with a status light.

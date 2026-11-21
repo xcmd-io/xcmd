@@ -104,6 +104,9 @@ fn transfer(job: &mut Job<'_>, req: &Request<'_>) -> Result<(), Stop> {
         }
     }
 
+    // After earlier operations on the same drives.
+    let _slot = crate::queue::enter(job, &[&dir, &dst])?;
+
     // Count first, so progress can be shown as a fraction.
     let (mut items, mut bytes) = (0, 0);
     for name in req.names {

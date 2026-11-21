@@ -18,7 +18,7 @@ use xcmd_protocol::{code, op, Entry, NameRules, Request, Response};
 use crate::fmt;
 use crate::palette::{CommandId, DynCommand, Outcome, Palette};
 use crate::tabs::{tab_bar, TabAction, TabInfo};
-use crate::panel::{Item, Move, Panel, PanelAction};
+use crate::panel::{DragItems, Item, Move, Panel, PanelAction};
 use crate::placement::{Restorer, WindowGeometry};
 use crate::op_dlg::{Destination, Op, OpAction, OpDialog, Question, Several, Stage, TRANSFER_WIDTH, TRASH};
 use crate::dialog::{DialogWindow, WindowEnv};
@@ -677,10 +677,11 @@ impl XcmdApp {
                 }
                 _ => {}
             },
-            Response::Progress { id, done, total, bytes, total_bytes, current, skipped } => {
+            Response::Progress { id, done, total, bytes, total_bytes, current, skipped, waiting } => {
                 if let Some(o) = self.ops.iter_mut().find(|o| o.req == Some(id)) {
                     let d = &mut o.dlg;
                     (d.done, d.total, d.bytes, d.total_bytes, d.skipped) = (done, total, bytes, total_bytes, skipped);
+                    d.waiting = waiting;
                     if current.is_some() {
                         d.current = current;
                     }
@@ -1249,11 +1250,7 @@ impl XcmdApp {
         if targets.is_empty() {
             return self.toast(format!("Select an item to {} it", verb.to_lowercase()));
         }
-        let (uid, dir) = (p.uid, p.listing.path.clone());
-        let names: Vec<String> = targets.iter().map(|(n, _)| n.clone()).collect();
-        if let Some(o) = self.ops.iter().find(|o| o.dir == dir && o.names == names && o.dlg.op == which) {
-            return o.win.focus(ctx);
-        }
+        let (uid, dir, sep) = (p.uid, p.listing.path.clone(), p.sep.clone());
         // To the other panel's folder (if it shows one of the same plugin).
         let other = self.panel(1 - self.active);
         let to = if here {
@@ -1263,8 +1260,110 @@ impl XcmdApp {
         } else {
             String::new()
         };
+        self.open_transfer(ctx, which, uid, dir, &sep, targets, to);
+    }
+
+    /// Files dragged in from another program (Explorer…): the panel under
+    /// the mouse pointer is marked while they are over it, and a drop opens
+    /// the Copy dialog into its folder.
+    fn external_drops(&mut self, ctx: &egui::Context) {
+        let (hovering, dropped) = ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.clone()));
+        for s in 0..2 {
+            self.panel_mut(s).external_drop = false;
+        }
+        if !hovering && dropped.is_empty() {
+            return;
+        }
+        let side = self.side_under_pointer(ctx);
+        if hovering {
+            let p = self.panel_mut(side);
+            p.external_drop = !p.listing.path.is_empty();
+            ctx.request_repaint(); // the pointer moves without telling us
+        }
+        let paths: Vec<std::path::PathBuf> = dropped.into_iter().filter_map(|f| f.path).collect();
+        if !paths.is_empty() {
+            self.drop_files(ctx, side, paths);
+        }
+    }
+
+    /// The side whose panel is under the mouse pointer (else the active one).
+    fn side_under_pointer(&self, ctx: &egui::Context) -> usize {
+        let ppp = ctx.pixels_per_point();
+        let pos = crate::owner::cursor_pos(self.main_window)
+            .map(|(x, y)| egui::pos2(x / ppp, y / ppp))
+            .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
+        pos.and_then(|p| (0..2).find(|&s| self.panel(s).last_rect.contains(p))).unwrap_or(self.active)
+    }
+
+    /// Files from another program were dropped onto side `side`: copy them
+    /// into its folder (one dialog per folder they come from).
+    fn drop_files(&mut self, ctx: &egui::Context, side: usize, paths: Vec<std::path::PathBuf>) {
+        let p = self.panel(side);
+        let (uid, dst) = (p.uid, p.listing.path.clone());
+        if dst.is_empty() {
+            return self.toast("Open a folder to copy the files into");
+        }
+        if !self.plugin_supports(op::COPY) {
+            return self.toast("Files can't be copied here");
+        }
+        let mut groups: Vec<(String, Vec<(String, bool)>)> = Vec::new();
+        for path in paths {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { continue };
+            let parent = parent.to_string_lossy().into_owned();
+            let item = (name.to_string_lossy().into_owned(), path.is_dir());
+            match groups.iter_mut().find(|(d, _)| *d == parent) {
+                Some((_, items)) => items.push(item),
+                None => groups.push((parent, vec![item])),
+            }
+        }
+        self.active = side;
+        let sep = std::path::MAIN_SEPARATOR.to_string();
+        for (dir, items) in groups {
+            self.open_transfer(ctx, Op::Copy, uid, dir, &sep, items, dst.clone());
+        }
+    }
+
+    /// Items dragged from a panel were dropped into folder `dst` (on side
+    /// `side`): the Copy dialog, or with Shift held the Move dialog, opens
+    /// with that destination (Ctrl copies, as without).
+    fn drop_items(&mut self, ctx: &egui::Context, side: usize, dst: String, items: Arc<DragItems>) {
+        let which = drop_op(ctx.input(|i| i.modifiers));
+        let name_op = if which == Op::Move { op::MOVE } else { op::COPY };
+        let Some((s, t)) = self.tab_index(items.uid) else { return };
+        if !self.plugin_supports(name_op) {
+            return self.toast(format!("Items can't be {} here", which.past()));
+        }
+        let sep = self.sides[s].tabs[t].sep.clone();
+        self.active = side;
+        self.open_transfer(ctx, which, items.uid, items.dir.clone(), &sep, items.items.clone(), dst);
+    }
+
+    /// Opens the Copy or Move dialog for `targets` of folder `dir` (in tab
+    /// `uid`), with `to` as the destination; or brings back the one already
+    /// open for them.
+    #[allow(clippy::too_many_arguments)]
+    fn open_transfer(
+        &mut self,
+        ctx: &egui::Context,
+        which: Op,
+        uid: u64,
+        dir: String,
+        sep: &str,
+        targets: Vec<(String, bool)>,
+        to: String,
+    ) {
+        let verb = which.verb();
+        let names: Vec<String> = targets.iter().map(|(n, _)| n.clone()).collect();
+        if let Some(o) = self.ops.iter_mut().find(|o| o.dir == dir && o.names == names && o.dlg.op == which) {
+            // Not started yet: to the new destination.
+            if let (Stage::Confirm, Some(d)) = (&o.dlg.stage, &mut o.dlg.dest) {
+                d.dir = to;
+                d.error = None;
+            }
+            return o.win.focus(ctx);
+        }
         let (title, dlg) = if let [(name, is_dir)] = &targets[..] {
-            let dlg = OpDialog::new(which, path::join(&dir, name, &p.sep), *is_dir, None)
+            let dlg = OpDialog::new(which, path::join(&dir, name, sep), *is_dir, None)
                 .with_destination(Destination::new(to, Some(name.clone()), *is_dir));
             (format!("{verb} {name}"), dlg)
         } else {
@@ -2091,6 +2190,10 @@ impl eframe::App for XcmdApp {
 
         let mut actions: Vec<(usize, PanelAction)> = Vec::new();
         let mut tab_actions: Vec<(usize, TabAction)> = Vec::new();
+        self.external_drops(ctx);
+        // Items dragged from a panel, if any (a drop onto a tab takes them).
+        let dragged = crate::panel::dragged(ctx);
+        let mut dropped = dragged.clone();
         let mut split = self.settings.split;
         egui::CentralPanel::default()
             .frame(
@@ -2146,10 +2249,14 @@ impl eframe::App for XcmdApp {
                             label: t.tab_label(),
                             path: t.display_path(),
                             loading: t.listing.is_loading() && !t.needs_load,
+                            drop_ok: dragged.as_ref().is_some_and(|d| d.can_drop(t.plugin, &t.listing.path, &t.sep)),
+                            drop_target: t.drop_target && (dragged.is_some() || t.external_drop),
                         })
                         .collect();
-                    let (acts, attached) = tab_bar(col, i, &infos, side.current, i == active, hover, &theme);
-                    tab_actions.extend(acts.into_iter().map(|a| (i, a)));
+                    let bar = tab_bar(col, i, &infos, side.current, i == active, hover, &theme);
+                    tab_actions.extend(bar.actions.into_iter().map(|a| (i, a)));
+                    let attached = bar.attached;
+                    side.cur_mut().tab_target = bar.current_target;
                     let pos = (n > 1).then_some((side.current + 1, n));
                     for a in side.cur_mut().show(col, i, pos, attached, i == active, hover, &theme) {
                         actions.push((i, a));
@@ -2170,6 +2277,12 @@ impl eframe::App for XcmdApp {
                     let path = self.panel(i).listing.path.clone();
                     self.new_tab_at(i, path, None, true, true);
                 }
+                TabAction::Drop(t) => {
+                    if let Some(items) = dropped.take() {
+                        let dst = self.sides[i].tabs[t].listing.path.clone();
+                        self.drop_items(ctx, i, dst, items);
+                    }
+                }
             }
         }
         for (i, a) in actions {
@@ -2183,6 +2296,7 @@ impl eframe::App for XcmdApp {
                     self.active = i;
                     self.open_in_new_tab(i, false); // background, like a browser
                 }
+                PanelAction::Drop { dst, items } => self.drop_items(ctx, i, dst, items),
                 PanelAction::Sort(key) => {
                     let p = self.panel_mut(i);
                     let sort = p.sort.toggled(&key);
@@ -2191,12 +2305,72 @@ impl eframe::App for XcmdApp {
             }
         }
 
+        if let Some(d) = &dragged {
+            drag_label(ctx, d, &theme);
+            drag_cursor(ctx);
+        }
         self.keep_focus_on_cursor(ctx);
         self.save_zoom_if_changed(ctx);
         self.track_window(ctx);
         self.request_details();
         update_title(ctx, &self.panel(self.active).listing.path);
     }
+}
+
+/// What a drop does: Copy, or Move with Shift held (Ctrl: copy).
+fn drop_op(m: egui::Modifiers) -> Op {
+    if m.shift && !m.command {
+        Op::Move
+    } else {
+        Op::Copy
+    }
+}
+
+/// While items are dragged: the pointer says whether they can be dropped
+/// here (panels and tabs set the Copy pointer where they can), and whether
+/// that copies or moves. On Windows it is the system's own drag pointer.
+fn drag_cursor(ctx: &egui::Context) {
+    use crate::owner::DragCursor;
+    let droppable = ctx.output(|o| o.cursor_icon) == CursorIcon::Copy;
+    let cursor = match (droppable, drop_op(ctx.input(|i| i.modifiers))) {
+        (false, _) => DragCursor::NoDrop,
+        (true, Op::Move) => DragCursor::Move,
+        (true, _) => DragCursor::Copy,
+    };
+    if owner::set_drag_cursor(cursor) {
+        // Unchanged for egui, so it doesn't set its own pointer over ours.
+        ctx.set_cursor_icon(CursorIcon::Default);
+    } else {
+        ctx.set_cursor_icon(match cursor {
+            DragCursor::Copy => CursorIcon::Copy,
+            DragCursor::Move => CursorIcon::Default,
+            DragCursor::NoDrop => CursorIcon::NoDrop,
+        });
+    }
+}
+
+/// While items are dragged: what and what for, next to the mouse pointer.
+fn drag_label(ctx: &egui::Context, d: &DragItems, theme: &Theme) {
+    let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) else { return };
+    let what = match &d.items[..] {
+        [(name, _)] => format!("“{name}”"),
+        items => fmt::plural(items.len(), "item", "items"),
+    };
+    let verb = drop_op(ctx.input(|i| i.modifiers)).verb();
+    let text = format!("{verb} {what}");
+    let hint = if verb == "Copy" { "Shift: move" } else { "" };
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("xcmd-drag-label")));
+    let font = egui::FontId::proportional(12.5);
+    let main = painter.layout_no_wrap(text, font.clone(), theme.text);
+    let note = painter.layout_no_wrap(hint.to_owned(), font, theme.muted);
+    let gap = if hint.is_empty() { 0.0 } else { 10.0 };
+    let size = egui::vec2(main.size().x + gap + note.size().x + 20.0, 26.0);
+    let rect = egui::Rect::from_min_size(pos + egui::vec2(16.0, 14.0), size);
+    painter.rect(rect, 6.0, theme.raised, egui::Stroke::new(1.0_f32, theme.border));
+    let y = rect.center().y - main.size().y / 2.0;
+    let note_x = rect.left() + 10.0 + main.size().x + gap;
+    painter.galley(egui::pos2(rect.left() + 10.0, y), main, theme.text);
+    painter.galley(egui::pos2(note_x, y), note, theme.muted);
 }
 
 enum KeyAction {
