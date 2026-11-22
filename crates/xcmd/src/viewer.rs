@@ -13,15 +13,18 @@
 //! but not the text. The viewer draws its own scrollbar: egui's scroll
 //! areas measure in `f32` points, which is not enough for large files.
 
+use std::io;
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Key, Modifiers, Rect, Sense, Stroke, Ui, Vec2};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use xcmd_core::view::detect::{Detected, Kind};
-use xcmd_core::view::doc::{Doc, BLOCK};
-use xcmd_core::view::loader::{FileState, FileView, Loader};
-use xcmd_core::view::text::{self, TextPos};
+use xcmd_core::view::doc::{Doc, Missing, BLOCK};
+use xcmd_core::view::encoding::Encoding;
+use xcmd_core::view::loader::{FileState, FileView, Loader, MAX_READ};
+use xcmd_core::view::text::{self, RowLayout, TextPos};
 
 use crate::dialog::{DialogWindow, WindowEnv};
 use crate::fmt;
@@ -37,8 +40,10 @@ const MIN_THUMB: f32 = 24.0;
 /// How long the file before stays on screen while the next one opens, so
 /// moving through files doesn't flash an empty view.
 const KEEP_PREVIOUS: Duration = Duration::from_millis(150);
-/// Columns ← and → scroll by.
-const H_STEP: usize = 8;
+/// Columns kept between the cursor and the view's left or right edge.
+const H_MARGIN: usize = 4;
+/// How long a message ("Copied 1.2 KB") shows in the footer.
+const NOTICE: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -77,6 +82,61 @@ pub struct Look<'a> {
     pub in_window: bool,
     /// Where the side's current tab joins the pane (see `panel::outline`).
     pub attached: Option<(f32, f32)>,
+}
+
+/// Where a key moves the cursor.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Motion {
+    Left,
+    Right,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    /// The start / end of the line (hex: of the row).
+    LineStart,
+    LineEnd,
+    /// The start / end of the file.
+    Start,
+    End,
+}
+
+/// What a key asked for, done when the file's state is at hand (and the
+/// blocks it needs are read).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Op {
+    /// Move the cursor; `true`: extending the selection.
+    Move(Motion, bool),
+    SelectAll,
+    Copy,
+    /// Scroll the view, not the cursor.
+    Lines(i64),
+}
+
+/// A copy being read.
+struct Copying {
+    rx: Receiver<io::Result<Vec<u8>>>,
+    /// As hex digits ("41 42 FF"), else as text.
+    hex: bool,
+    encoding: Encoding,
+    /// Bytes of a byte order mark to leave out.
+    skip: usize,
+    /// More was selected than is copied at once.
+    cut: bool,
+}
+
+/// A line drawn in Text mode, to find what the mouse is on.
+struct TextLine {
+    y: f32,
+    row: u64,
+    /// Index into the drawn rows' layouts.
+    lay: usize,
+    /// Its cells, and the cell at the view's left edge.
+    start: usize,
+    end: usize,
+    left: usize,
+    /// The row goes on on the next line (wrapped).
+    wraps_on: bool,
 }
 
 /// What the scrollbar was asked to do.
@@ -121,6 +181,24 @@ pub struct Viewer {
     bpr: usize,
     /// While the thumb is dragged: where in the thumb it was grabbed.
     grab: Option<f32>,
+    /// The cursor, as a byte offset, and where the selection started: the
+    /// selection is the bytes between them.
+    caret: u64,
+    anchor: u64,
+    /// The column ↑ and ↓ keep to.
+    goal: Option<usize>,
+    /// Scroll so that the cursor can be seen (it was moved by a key).
+    reveal: bool,
+    /// Keys waiting to be done.
+    ops: Vec<Op>,
+    /// Selecting with the mouse; in Hex, from this byte.
+    selecting: Option<u64>,
+    /// Hex: the cursor is in the characters' column (copying copies text).
+    in_chars: bool,
+    copying: Option<Copying>,
+    notice: Option<(String, Instant)>,
+    /// It has the keyboard: the cursor is drawn.
+    focused: bool,
 }
 
 impl Viewer {
@@ -151,6 +229,16 @@ impl Viewer {
             cols: None,
             bpr: 16,
             grab: None,
+            caret: 0,
+            anchor: 0,
+            goal: None,
+            reveal: false,
+            ops: Vec::new(),
+            selecting: None,
+            in_chars: false,
+            copying: None,
+            notice: None,
+            focused: false,
         }
     }
 
@@ -199,6 +287,26 @@ impl Viewer {
         self.asked.clear();
         self.mode_set = false;
         self.grab = None;
+        self.caret = 0;
+        self.anchor = 0;
+        self.goal = None;
+        self.reveal = false;
+        self.ops.clear();
+        self.selecting = None;
+    }
+
+    /// The selected bytes.
+    fn selection(&self) -> (u64, u64) {
+        (self.caret.min(self.anchor), self.caret.max(self.anchor))
+    }
+
+    /// Ctrl+C: copies the selection (as text, or in Hex as hex digits).
+    pub fn copy(&mut self) {
+        self.ops.push(Op::Copy);
+    }
+
+    fn say(&mut self, text: impl Into<String>) {
+        self.notice = Some((text.into(), Instant::now()));
     }
 
     fn set_mode(&mut self, mode: Mode, kind: Option<Kind>) {
@@ -227,46 +335,96 @@ impl Viewer {
 
     /// A key, while the viewer has the keyboard. `None`: not one of its keys.
     pub fn key(&mut self, key: Key, m: Modifiers, in_window: bool) -> Option<Option<Action>> {
-        if m.alt || (m.command && !matches!(key, Key::Home | Key::End)) {
+        if m.alt {
             return None;
         }
-        if m.shift {
-            return match key {
-                Key::F3 if !in_window => Some(Some(Action::Close)),
-                _ => None,
-            };
-        }
-        let page = self.visible.saturating_sub(1).max(1) as i64;
-        match key {
-            Key::ArrowDown => self.pending += 1,
-            Key::ArrowUp => self.pending -= 1,
-            Key::PageDown | Key::Space => self.pending += page,
-            Key::PageUp => self.pending -= page,
-            Key::Home => {
-                self.pending = 0;
-                self.to_end = false;
-                self.jump = None;
-                self.top = TextPos::default();
-                self.hex_top = 0;
-                self.hscroll = 0;
+        let ext = m.shift;
+        let mv = |motion| Some(Op::Move(motion, ext));
+        let op = if m.command {
+            match key {
+                Key::Home => mv(Motion::Start),
+                Key::End => mv(Motion::End),
+                Key::A if !ext => Some(Op::SelectAll),
+                // Scroll without moving the cursor.
+                Key::ArrowUp if !ext => Some(Op::Lines(-1)),
+                Key::ArrowDown if !ext => Some(Op::Lines(1)),
+                _ => return None,
             }
-            Key::End => {
-                self.pending = 0;
-                self.jump = None;
-                self.to_end = true;
+        } else {
+            match key {
+                Key::ArrowLeft => mv(Motion::Left),
+                Key::ArrowRight => mv(Motion::Right),
+                Key::ArrowUp => mv(Motion::Up),
+                Key::ArrowDown => mv(Motion::Down),
+                Key::PageUp => mv(Motion::PageUp),
+                Key::PageDown => mv(Motion::PageDown),
+                Key::Space if !ext => mv(Motion::PageDown),
+                Key::Home => mv(Motion::LineStart),
+                Key::End => mv(Motion::LineEnd),
+                Key::F3 if ext && !in_window => return Some(Some(Action::Close)),
+                _ if ext => return None,
+                Key::Num1 | Key::T => {
+                    self.set_mode(Mode::Text, self.shown_kind());
+                    None
+                }
+                Key::Num2 | Key::H => {
+                    self.set_mode(Mode::Hex, self.shown_kind());
+                    None
+                }
+                Key::W => {
+                    self.toggle_wrap();
+                    None
+                }
+                // Esc drops the selection first.
+                Key::Escape if self.caret != self.anchor => {
+                    self.anchor = self.caret;
+                    None
+                }
+                Key::Escape => return Some(Some(Action::Close)),
+                Key::F3 if in_window => return Some(Some(Action::Close)),
+                Key::F3 => return Some(Some(Action::PopOut)),
+                Key::Tab if !in_window => return Some(Some(Action::ToList)),
+                _ => return None,
             }
-            Key::ArrowLeft => self.hscroll = self.hscroll.saturating_sub(H_STEP),
-            Key::ArrowRight if self.mode == Mode::Text && !self.wrap => self.hscroll += H_STEP,
-            Key::Num1 | Key::T => self.set_mode(Mode::Text, self.shown_kind()),
-            Key::Num2 | Key::H => self.set_mode(Mode::Hex, self.shown_kind()),
-            Key::W => self.toggle_wrap(),
-            Key::Escape => return Some(Some(Action::Close)),
-            Key::F3 if in_window => return Some(Some(Action::Close)),
-            Key::F3 => return Some(Some(Action::PopOut)),
-            Key::Tab if !in_window => return Some(Some(Action::ToList)),
-            _ => return None,
-        }
+        };
+        self.ops.extend(op);
         Some(None)
+    }
+
+    /// A copy that was read goes to the clipboard.
+    fn finish_copy(&mut self, ctx: &egui::Context) {
+        let Some(c) = &self.copying else { return };
+        let result = match c.rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(io::Error::other("the viewer stopped")),
+        };
+        let c = self.copying.take().expect("copying");
+        match result {
+            Ok(bytes) => {
+                let text = if c.hex {
+                    bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
+                } else {
+                    c.encoding.decode(&bytes[c.skip.min(bytes.len())..])
+                };
+                ctx.copy_text(text);
+                let what = fmt::size(bytes.len() as u64);
+                self.say(if c.cut { format!("Copied the first {what}") } else { format!("Copied {what}") });
+            }
+            Err(e) => self.say(format!("Couldn't copy: {e}")),
+        }
+    }
+
+    /// Starts copying the selection.
+    fn start_copy(&mut self, view: &Arc<FileView>, doc: &Doc, detected: &Detected) {
+        let (s, e) = self.selection();
+        if s == e {
+            return self.say("Nothing is selected");
+        }
+        let hex = self.mode == Mode::Hex && !self.in_chars;
+        let skip = if s == 0 && !hex { detected.bom } else { 0 };
+        let rx = self.loader.read(view, s, e);
+        self.copying = Some(Copying { rx, hex, encoding: doc.encoding(), skip, cut: e - s > MAX_READ });
     }
 
     fn toggle_wrap(&mut self) {
@@ -279,7 +437,9 @@ impl Viewer {
     pub fn show(&mut self, ui: &mut Ui, look: Look<'_>) -> Vec<Action> {
         let theme = look.theme;
         let mut actions = Vec::new();
+        self.focused = look.focused;
         self.promote(ui.ctx());
+        self.finish_copy(ui.ctx());
         let outer = ui.available_rect_before_wrap();
         ui.allocate_rect(outer, Sense::hover());
         let over = ui.rect_contains_pointer(outer);
@@ -334,6 +494,13 @@ impl Viewer {
                     (String::new(), String::new())
                 }
             },
+        };
+        let left = match &self.notice {
+            Some((text, at)) if at.elapsed() < NOTICE => {
+                ui.ctx().request_repaint_after(NOTICE.saturating_sub(at.elapsed()));
+                text.clone()
+            }
+            _ => left,
         };
         let font = FontId::proportional(12.0);
         let right_w = painter.text(pos2(footer.right() - 12.0, footer.center().y), Align2::RIGHT_CENTER, right, font.clone(), theme.muted).width();
@@ -456,11 +623,22 @@ impl Viewer {
         self.visible = visible;
         let p = painter.with_clip_rect(body.intersect(painter.clip_rect()));
         let mut want = Vec::new();
+        if self.ops.contains(&Op::Copy) {
+            self.ops.retain(|o| *o != Op::Copy);
+            self.start_copy(view, doc, &detected);
+        }
+        let len = doc.len();
+        self.caret = self.caret.min(len);
+        self.anchor = self.anchor.min(len);
         let position = match self.mode {
             Mode::Text => self.text_body(ui, &p, doc, content, track, char_w, &font, theme, &mut want),
             Mode::Hex => self.hex_body(ui, &p, doc, content, track, char_w, &font, theme, &mut want),
         };
-        let left = describe(&detected, self.mode, doc.len(), error.as_deref());
+        let mut left = describe(&detected, self.mode, doc.len(), error.as_deref());
+        let (s, e) = self.selection();
+        if s < e {
+            left.push_str(&format!("  ·  {} selected", fmt::size(e - s)));
+        }
         drop(state);
         // Repeated requests only when something new is wanted.
         if want != self.asked {
@@ -484,11 +662,13 @@ impl Viewer {
         want: &mut Vec<u64>,
     ) -> String {
         let visible = self.visible;
-        let cols = self.wrap.then(|| ((content.width() / char_w).floor() as usize).max(1));
+        let view_cols = ((content.width() / char_w).floor() as usize).max(1);
+        let cols = self.wrap.then_some(view_cols);
         if cols != self.cols {
             self.top.sub = 0;
             self.cols = cols;
         }
+        self.text_ops(doc, cols, visible, want);
         if let Some(x) = self.jump {
             match doc.row_start(x) {
                 Ok(s) => {
@@ -525,6 +705,9 @@ impl Viewer {
                 }
             }
         }
+        if self.reveal {
+            self.reveal_text(doc, cols, visible, view_cols, want);
+        }
 
         // Scrollbar.
         let total = doc.total_rows();
@@ -556,36 +739,66 @@ impl Viewer {
             None => {}
         }
 
-        // The lines on screen.
-        let max_chars = ((content.width() / char_w).ceil() as usize + 1).max(1);
+        // The lines on screen, with the selection and the cursor.
+        let (sel_from, sel_to) = self.selection();
+        let sel_color = if self.focused { theme.selection } else { theme.selection_inactive };
+        let max_chars = view_cols + 1;
+        let mut lays: Vec<RowLayout> = Vec::new();
+        let mut lines: Vec<TextLine> = Vec::new();
         let mut pos = self.top;
         let mut y = content.top();
         let mut end = self.top.row;
-        let mut drawn = 0;
-        while drawn < visible + 1 {
-            let chars = match text::row_text(doc, pos.row) {
-                Ok(c) => c,
+        'rows: while lines.len() <= visible {
+            let lay = match text::row_layout(doc, pos.row) {
+                Ok(l) => l,
                 Err(m) => {
                     want.push(m.0);
-                    if drawn == 0 {
-                        p.text(content.left_top(), Align2::LEFT_TOP, "Reading…", font.clone(), theme.faint);
+                    if lines.is_empty() {
+                        p.text(pos2(content.left(), content.top() + LINE_H / 2.0), Align2::LEFT_CENTER, "Reading…", font.clone(), theme.faint);
                     }
                     break;
                 }
             };
-            let lines = text::screen_lines(chars.len(), cols);
-            for k in pos.sub..lines {
-                let piece: String = match cols {
-                    Some(c) => chars[(k * c).min(chars.len())..((k + 1) * c).min(chars.len())].iter().collect(),
-                    None => chars.iter().skip(self.hscroll).take(max_chars).collect(),
+            let row = pos.row;
+            let n = lay.cells.len();
+            let count = lay.lines(cols);
+            // Where the selection and the cursor are in this row, in cells.
+            let index = |x: u64| if x <= row { 0 } else { lay.index_of((x - row).min(u64::from(lay.content)) as u32) };
+            let (sa, sb) = (index(sel_from), index(sel_to));
+            let line_end = row + u64::from(lay.content);
+            let end_selected = sel_from <= line_end && sel_to > line_end && lay.len > lay.content;
+            let last_row = row + u64::from(lay.len) >= doc.len();
+            let caret = (self.focused && self.caret >= row && (self.caret < row + u64::from(lay.len) || last_row)).then(|| index(self.caret));
+            for k in pos.sub..count {
+                let (start, stop, left) = match cols {
+                    Some(c) => ((k * c).min(n), ((k + 1) * c).min(n), k * c),
+                    None => (self.hscroll.min(n), (self.hscroll + max_chars).min(n), self.hscroll),
                 };
-                p.text(pos2(content.left(), y), Align2::LEFT_TOP, piece, font.clone(), theme.text);
+                let x_of = |idx: usize| content.left() + (idx as f32 - left as f32) * char_w;
+                let (a, b) = (sa.max(start), sb.min(stop));
+                if a < b {
+                    p.rect_filled(Rect::from_min_max(pos2(x_of(a), y), pos2(x_of(b), y + LINE_H)), 0.0, sel_color);
+                }
+                if end_selected && k + 1 == count {
+                    let x = x_of(n);
+                    p.rect_filled(Rect::from_min_max(pos2(x, y), pos2(x + char_w * 0.6, y + LINE_H)), 0.0, sel_color);
+                }
+                let piece: String = lay.cells[start..stop].iter().map(|c| c.ch).collect();
+                p.text(pos2(content.left(), y + LINE_H / 2.0), Align2::LEFT_CENTER, piece, font.clone(), theme.text);
+                if let Some(c) = caret {
+                    if lay.line_of(c, cols) == k {
+                        let x = x_of(c).max(content.left());
+                        p.rect_filled(Rect::from_min_size(pos2(x - 0.75, y + 1.0), vec2(1.5, LINE_H - 2.0)), 0.0, theme.text);
+                    }
+                }
+                lines.push(TextLine { y, row, lay: lays.len(), start, end: stop, left, wraps_on: k + 1 < count });
                 y += LINE_H;
-                drawn += 1;
-                if drawn > visible {
-                    break;
+                if lines.len() > visible {
+                    lays.push(lay);
+                    break 'rows;
                 }
             }
+            lays.push(lay);
             match doc.next_row(pos.row) {
                 Ok(Some(next)) => {
                     end = next;
@@ -601,6 +814,7 @@ impl Viewer {
                 }
             }
         }
+        self.text_mouse(ui, content, char_w, &lines, &lays);
         // Read ahead: a block before and after what is on screen.
         for b in doc.missing(self.top.row.saturating_sub(BLOCK as u64), end.saturating_add(BLOCK as u64)) {
             if !want.contains(&b) {
@@ -609,14 +823,199 @@ impl Viewer {
         }
 
         let percent = (fraction * 100.0).round();
-        let line = match doc.line_number(self.top.row) {
+        let line = match doc.line_number(self.caret) {
             Some(n) => match doc.line_count() {
                 Some(of) => format!("Line {} of {}", grouped(n), grouped(of)),
                 None => format!("Line {} of ~{}", grouped(n), rough(total)),
             },
-            None => format!("Line ~{} of ~{}", rough(at + 1.0), rough(total)),
+            None => format!("Line ~{} of ~{}", rough(doc.row_pos(self.caret) + 1.0), rough(total)),
         };
-        format!("{line}  ·  {percent}%")
+        let column = match text::place(doc, self.caret, None) {
+            Ok(pl) => format!(", column {}", pl.col + 1),
+            Err(_) => String::new(),
+        };
+        format!("{line}{column}  ·  {percent}%")
+    }
+
+    /// Keys that move the cursor in Text mode. Stops where a block has to
+    /// be read first (the key is done once it is).
+    fn text_ops(&mut self, doc: &mut Doc, cols: Option<usize>, visible: usize, want: &mut Vec<u64>) {
+        let page = visible.saturating_sub(1).max(1) as i64;
+        while let Some(&op) = self.ops.first() {
+            match self.text_op(doc, op, cols, page) {
+                Ok(()) => {
+                    self.ops.remove(0);
+                }
+                Err(m) => {
+                    want.push(m.0);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn text_op(&mut self, doc: &mut Doc, op: Op, cols: Option<usize>, page: i64) -> Result<(), Missing> {
+        let (motion, ext) = match op {
+            Op::Move(m, ext) => (m, ext),
+            Op::Lines(n) => {
+                self.pending += n;
+                return Ok(());
+            }
+            Op::SelectAll => {
+                self.anchor = 0;
+                self.caret = doc.len();
+                return Ok(());
+            }
+            Op::Copy => return Ok(()), // done in `file_body`
+        };
+        let (from, to) = self.selection();
+        let caret = self.caret;
+        let goal = match motion {
+            Motion::Up | Motion::Down | Motion::PageUp | Motion::PageDown => {
+                Some(match self.goal {
+                    Some(g) => g,
+                    None => text::place(doc, caret, cols)?.col,
+                })
+            }
+            _ => None,
+        };
+        let new = match motion {
+            // ← → without Shift end a selection at its start / end.
+            Motion::Left if !ext && from < to => from,
+            Motion::Right if !ext && from < to => to,
+            Motion::Left => text::left(doc, caret)?,
+            Motion::Right => text::right(doc, caret)?,
+            Motion::Up => text::vertical(doc, caret, -1, goal.unwrap_or(0), cols)?,
+            Motion::Down => text::vertical(doc, caret, 1, goal.unwrap_or(0), cols)?,
+            Motion::PageUp => {
+                let n = text::vertical(doc, caret, -page, goal.unwrap_or(0), cols)?;
+                self.pending -= page;
+                n
+            }
+            Motion::PageDown => {
+                let n = text::vertical(doc, caret, page, goal.unwrap_or(0), cols)?;
+                self.pending += page;
+                n
+            }
+            Motion::LineStart => text::line_bounds(doc, caret)?.0,
+            Motion::LineEnd => text::line_bounds(doc, caret)?.1,
+            Motion::Start => {
+                if doc.is_empty() {
+                    0
+                } else {
+                    text::line_bounds(doc, 0)?.0
+                }
+            }
+            Motion::End => text::end_of_text(doc)?,
+        };
+        self.goal = goal;
+        self.caret = new;
+        if !ext {
+            self.anchor = new;
+        }
+        self.reveal = true;
+        Ok(())
+    }
+
+    /// Scrolls so that the cursor is on screen.
+    fn reveal_text(&mut self, doc: &mut Doc, cols: Option<usize>, visible: usize, view_cols: usize, want: &mut Vec<u64>) {
+        if self.pending != 0 || self.jump.is_some() || self.to_end {
+            return; // once the view has got where it is going
+        }
+        let at = match text::place(doc, self.caret, cols) {
+            Ok(p) => p,
+            Err(m) => return want.push(m.0),
+        };
+        if (at.pos.row, at.pos.sub) < (self.top.row, self.top.sub) {
+            self.top = at.pos;
+        } else {
+            let bottom = text::scroll(doc, self.top, visible as i64 - 1, cols);
+            if let Some(m) = bottom.missing {
+                return want.push(m.0);
+            }
+            if (at.pos.row, at.pos.sub) > (bottom.pos.row, bottom.pos.sub) {
+                let s = text::scroll(doc, at.pos, 1 - visible as i64, cols);
+                if let Some(m) = s.missing {
+                    return want.push(m.0);
+                }
+                self.top = s.pos;
+            }
+        }
+        if cols.is_none() {
+            if at.col < self.hscroll + H_MARGIN.min(self.hscroll) {
+                self.hscroll = at.col.saturating_sub(H_MARGIN);
+            } else if at.col + 1 > self.hscroll + view_cols {
+                self.hscroll = at.col + 1 + H_MARGIN - view_cols.min(at.col + 1 + H_MARGIN);
+            }
+        }
+        self.reveal = false;
+    }
+
+    /// Clicking places the cursor (Shift+click: selects to it), dragging
+    /// selects, a double-click selects a word.
+    fn text_mouse(&mut self, ui: &mut Ui, content: Rect, char_w: f32, lines: &[TextLine], lays: &[RowLayout]) {
+        let resp = ui.interact(content, egui::Id::unique(("xcmd-viewer-text", self.uid)), Sense::click_and_drag());
+        if resp.hovered() || self.selecting.is_some() {
+            ui.ctx().set_cursor_icon(CursorIcon::Text);
+        }
+        let (pressed, down, shift, pointer) =
+            ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.modifiers.shift, i.pointer.interact_pos()));
+        // The cursor position under `p` (the nearest line and column).
+        let under = |p: Pos2| -> Option<(u64, usize, usize)> {
+            let line = lines.iter().rev().find(|l| l.y <= p.y).or(lines.first())?;
+            let lay = &lays[line.lay];
+            let col = ((p.x - content.left()) / char_w).round().max(0.0) as usize;
+            let last = if line.wraps_on { line.end.saturating_sub(1) } else { lay.cells.len() };
+            let idx = (line.left + col).clamp(line.start.min(last), last);
+            Some((line.row + u64::from(lay.rel_at(idx)), line.lay, idx))
+        };
+        if pressed && resp.hovered() {
+            if let Some((x, _, _)) = pointer.and_then(under) {
+                self.caret = x;
+                if !shift {
+                    self.anchor = x;
+                }
+                self.goal = None;
+                self.selecting = Some(x);
+            }
+        }
+        if resp.double_clicked() {
+            if let Some((_, li, idx)) = pointer.and_then(under) {
+                let lay = &lays[li];
+                let row = lines.iter().find(|l| l.lay == li).map_or(0, |l| l.row);
+                let word = |c: char| c.is_alphanumeric() || c == '_';
+                if lay.cells.get(idx).is_some_and(|c| word(c.ch)) {
+                    let a = (0..idx).rev().take_while(|&i| word(lay.cells[i].ch)).last().unwrap_or(idx);
+                    let b = (idx..lay.cells.len()).take_while(|&i| word(lay.cells[i].ch)).last().map_or(idx, |i| i + 1);
+                    self.anchor = row + u64::from(lay.rel_at(a));
+                    self.caret = row + u64::from(lay.rel_at(b));
+                }
+            }
+            self.selecting = None;
+        }
+        if self.selecting.is_some() {
+            if !down {
+                self.selecting = None;
+            } else if let Some(p) = pointer {
+                if let Some((x, _, _)) = under(p) {
+                    self.caret = x;
+                }
+                // Out of the view: it scrolls along.
+                if p.y < content.top() {
+                    self.pending -= 1;
+                } else if p.y > content.bottom() {
+                    self.pending += 1;
+                }
+                if !self.wrap {
+                    if p.x > content.right() {
+                        self.hscroll += 1;
+                    } else if p.x < content.left() {
+                        self.hscroll = self.hscroll.saturating_sub(1);
+                    }
+                }
+                ui.ctx().request_repaint();
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -644,6 +1043,7 @@ impl Viewer {
         }
         let rows = len.div_ceil(bpr as u64);
         let max_top = rows.saturating_sub(visible as u64);
+        self.hex_ops(len, bpr as u64, visible);
         if let Some(x) = self.jump.take() {
             self.hex_top = x / bpr as u64;
         }
@@ -653,6 +1053,16 @@ impl Viewer {
         }
         self.hex_top = (self.hex_top as i64 + self.pending).clamp(0, max_top as i64) as u64;
         self.pending = 0;
+        let last = len.saturating_sub(1);
+        if self.reveal {
+            let row = self.caret.min(last) / bpr as u64;
+            if row < self.hex_top {
+                self.hex_top = row;
+            } else if row >= self.hex_top + visible as u64 {
+                self.hex_top = (row + 1).saturating_sub(visible as u64).min(max_top);
+            }
+            self.reveal = false;
+        }
 
         let fraction = if max_top > 0 { self.hex_top as f64 / max_top as f64 } else { 0.0 };
         let thumb = if rows > 0 { (visible as f64 / rows as f64).min(1.0) } else { 1.0 };
@@ -667,15 +1077,34 @@ impl Viewer {
 
         let hex_x = content.left() + (digits + 2) as f32 * char_w;
         let chars_x = hex_x + (bpr * 3 + bpr / 8 + 1) as f32 * char_w;
+        // Where byte `i` of a row is in the hex column, in characters.
+        let hex_col = |i: usize| i * 3 + i / 8;
         let first = self.hex_top * bpr as u64;
+        let (sel_from, sel_to) = self.selection();
+        let sel_color = if self.focused { theme.selection } else { theme.selection_inactive };
+        let caret = (self.focused && len > 0).then_some(self.caret.min(last));
         let mut y = content.top();
         for r in 0..=visible as u64 {
             let off = first + r * bpr as u64;
             if off >= len {
                 break;
             }
-            p.text(pos2(content.left(), y), Align2::LEFT_TOP, format!("{off:0digits$X}"), font.clone(), theme.muted);
-            match doc.bytes(off, (off + bpr as u64).min(len)) {
+            let n = (bpr as u64).min(len - off) as usize;
+            // The selection: behind the hex digits (joined within a group of
+            // 8) and the characters.
+            for i in 0..n {
+                let b = off + i as u64;
+                if b >= sel_from && b < sel_to {
+                    let joined = i + 1 < n && b + 1 < sel_to && (i + 1) % 8 != 0;
+                    let w = if joined { 3.0 } else { 2.0 };
+                    let x = hex_x + hex_col(i) as f32 * char_w;
+                    p.rect_filled(Rect::from_min_size(pos2(x, y), vec2(w * char_w, LINE_H)), 0.0, sel_color);
+                    let x = chars_x + i as f32 * char_w;
+                    p.rect_filled(Rect::from_min_size(pos2(x, y), vec2(char_w, LINE_H)), 0.0, sel_color);
+                }
+            }
+            p.text(pos2(content.left(), y + LINE_H / 2.0), Align2::LEFT_CENTER, format!("{off:0digits$X}"), font.clone(), theme.muted);
+            match doc.bytes(off, off + n as u64) {
                 Ok(bytes) => {
                     let mut hex = String::with_capacity(bpr * 3 + bpr / 8);
                     for (i, b) in bytes.iter().enumerate() {
@@ -685,18 +1114,28 @@ impl Viewer {
                         hex.push_str(&format!("{b:02X} "));
                     }
                     let chars: String = bytes.iter().map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { '.' }).collect();
-                    p.text(pos2(hex_x, y), Align2::LEFT_TOP, hex, font.clone(), theme.text);
-                    p.text(pos2(chars_x, y), Align2::LEFT_TOP, chars, font.clone(), theme.muted);
+                    p.text(pos2(hex_x, y + LINE_H / 2.0), Align2::LEFT_CENTER, hex, font.clone(), theme.text);
+                    p.text(pos2(chars_x, y + LINE_H / 2.0), Align2::LEFT_CENTER, chars, font.clone(), theme.muted);
                 }
                 Err(m) => {
                     if !want.contains(&m.0) {
                         want.push(m.0);
                     }
-                    p.text(pos2(hex_x, y), Align2::LEFT_TOP, "…", font.clone(), theme.faint);
+                    p.text(pos2(hex_x, y + LINE_H / 2.0), Align2::LEFT_CENTER, "…", font.clone(), theme.faint);
                 }
+            }
+            // The cursor: a box round its byte, bolder in the column it is in.
+            if let Some(c) = caret.filter(|&c| c >= off && c < off + n as u64) {
+                let i = (c - off) as usize;
+                let hex_box = Rect::from_min_size(pos2(hex_x + hex_col(i) as f32 * char_w - 1.0, y), vec2(2.0 * char_w + 2.0, LINE_H));
+                let char_box = Rect::from_min_size(pos2(chars_x + i as f32 * char_w, y), vec2(char_w, LINE_H));
+                let (strong, weak) = if self.in_chars { (char_box, hex_box) } else { (hex_box, char_box) };
+                p.rect_stroke(strong, 2.0, Stroke::new(1.5_f32, theme.text), egui::StrokeKind::Inside);
+                p.rect_stroke(weak, 2.0, Stroke::new(1.0_f32, theme.faint), egui::StrokeKind::Inside);
             }
             y += LINE_H;
         }
+        self.hex_mouse(ui, content, char_w, hex_x, chars_x, first, bpr, len);
         let end = first + (visible as u64 + 1) * bpr as u64;
         for b in doc.missing(first.saturating_sub(BLOCK as u64), end.saturating_add(BLOCK as u64).min(len)) {
             if !want.contains(&b) {
@@ -704,7 +1143,115 @@ impl Viewer {
             }
         }
         let percent = (fraction * 100.0).round();
-        format!("Offset {first:X} of {len:X}  ·  {percent}%")
+        let at = self.caret.min(last);
+        format!("Offset {at:X} of {len:X}  ·  {percent}%")
+    }
+
+    /// Keys that move the cursor in Hex mode: a byte at a time (with Shift,
+    /// up to just after the last byte, so it can be selected too).
+    fn hex_ops(&mut self, len: u64, bpr: u64, visible: usize) {
+        let page = visible.saturating_sub(1).max(1) as i64;
+        let last = len.saturating_sub(1);
+        for op in std::mem::take(&mut self.ops) {
+            let (motion, ext) = match op {
+                Op::Move(m, ext) => (m, ext),
+                Op::Lines(n) => {
+                    self.pending += n;
+                    continue;
+                }
+                Op::SelectAll => {
+                    self.anchor = 0;
+                    self.caret = len;
+                    continue;
+                }
+                Op::Copy => continue,
+            };
+            let limit = if ext { len } else { last };
+            let (from, to) = self.selection();
+            let c = self.caret;
+            let row = c - c % bpr;
+            let new = match motion {
+                Motion::Left if !ext && from < to => from,
+                Motion::Right if !ext && from < to => to.min(last),
+                Motion::Left => c.saturating_sub(1),
+                Motion::Right => (c + 1).min(limit),
+                Motion::Up => c.saturating_sub(bpr),
+                Motion::Down => (c + bpr).min(limit),
+                Motion::PageUp => {
+                    self.pending -= page;
+                    c.saturating_sub(bpr * page as u64)
+                }
+                Motion::PageDown => {
+                    self.pending += page;
+                    (c + bpr * page as u64).min(limit)
+                }
+                Motion::LineStart => row,
+                Motion::LineEnd => (row + bpr - u64::from(!ext)).min(limit),
+                Motion::Start => 0,
+                Motion::End => limit,
+            };
+            self.caret = new;
+            if !ext {
+                self.anchor = new;
+            }
+            self.goal = None;
+            self.reveal = true;
+        }
+    }
+
+    /// Clicking a byte (in either column) puts the cursor on it; dragging
+    /// selects the bytes from there to the one under the mouse.
+    #[allow(clippy::too_many_arguments)]
+    fn hex_mouse(&mut self, ui: &mut Ui, content: Rect, char_w: f32, hex_x: f32, chars_x: f32, first: u64, bpr: usize, len: u64) {
+        let resp = ui.interact(content, egui::Id::unique(("xcmd-viewer-hex", self.uid)), Sense::click_and_drag());
+        if len == 0 {
+            return;
+        }
+        let (pressed, down, shift, pointer) =
+            ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.modifiers.shift, i.pointer.interact_pos()));
+        // The byte under `p`, and whether it is in the characters' column.
+        let under = |p: Pos2| -> (u64, bool) {
+            let r = (((p.y - content.top()) / LINE_H).floor().max(0.0)) as u64;
+            let in_chars = p.x >= chars_x - char_w;
+            let i = if in_chars {
+                ((p.x - chars_x) / char_w).floor().max(0.0) as usize
+            } else {
+                let col = (p.x - hex_x) / char_w;
+                (0..bpr).find(|&i| col < (i * 3 + i / 8) as f32 + 2.5).unwrap_or(bpr - 1)
+            };
+            ((first + r * bpr as u64 + i.min(bpr - 1) as u64).min(len - 1), in_chars)
+        };
+        if pressed && resp.hovered() {
+            if let Some(p) = pointer {
+                let (b, in_chars) = under(p);
+                self.in_chars = in_chars;
+                let origin = if shift { self.anchor } else { b };
+                self.selecting = Some(origin);
+                self.caret = b;
+                self.anchor = origin;
+            }
+        }
+        let Some(origin) = self.selecting else { return };
+        if !down {
+            self.selecting = None;
+            return;
+        }
+        let Some(p) = pointer else { return };
+        let (b, _) = under(p);
+        // Both ends selected, whichever way it goes.
+        if b > origin {
+            (self.anchor, self.caret) = (origin, b + 1);
+        } else if b < origin {
+            (self.anchor, self.caret) = ((origin + 1).min(len), b);
+        } else if !shift {
+            (self.anchor, self.caret) = (origin, origin);
+        }
+        if p.y < content.top() {
+            self.pending -= 1;
+        } else if p.y > content.bottom() {
+            self.pending += 1;
+        }
+        ui.ctx().request_repaint();
     }
 
     /// Draws the scrollbar with its thumb `fraction` of the way down and
@@ -900,6 +1447,10 @@ impl ViewerWindow {
                 let mut actions = Vec::new();
                 ui.input_mut(|i| {
                     i.events.retain(|e| match e {
+                        egui::Event::Copy => {
+                            viewer.copy();
+                            false
+                        }
                         egui::Event::Key { key, pressed: true, modifiers, .. } => match viewer.key(*key, *modifiers, true) {
                             Some(a) => {
                                 actions.extend(a);

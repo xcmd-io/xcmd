@@ -2371,6 +2371,11 @@ impl XcmdApp {
             if let Some(pane) = &mut self.pane {
                 ctx.input_mut(|i| {
                     i.events.retain(|e| match e {
+                        // Ctrl+C copies the viewer's selection, not files.
+                        egui::Event::Copy => {
+                            pane.viewer.copy();
+                            false
+                        }
                         egui::Event::Key { key, pressed: true, modifiers, .. } => match pane.viewer.key(*key, *modifiers, false) {
                             Some(a) => {
                                 actions.extend(a);

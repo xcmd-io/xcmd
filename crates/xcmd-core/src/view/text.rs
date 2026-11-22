@@ -10,21 +10,106 @@ use super::doc::{Doc, Missing};
 /// Columns between tab stops.
 pub const TAB: usize = 4;
 
-/// A row's text as shown: tabs expanded, other control characters as `·`.
-pub fn display_text(doc: &Doc, bytes: &[u8]) -> Vec<char> {
-    let mut out = Vec::with_capacity(bytes.len());
-    for c in doc.encoding().decode_line(bytes).chars() {
-        match c {
-            '\t' => {
-                let n = TAB - out.len() % TAB;
-                out.extend(std::iter::repeat_n(' ', n));
-            }
-            '\u{FEFF}' if out.is_empty() => {} // a byte order mark
-            c if c.is_control() => out.push('·'),
-            c => out.push(c),
+/// One column on screen: the character shown there, and where in its row
+/// (in bytes) the character it shows starts. A tab takes several cells
+/// with the same offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cell {
+    pub ch: char,
+    pub at: u32,
+}
+
+/// A row as shown: its cells, and where its line end starts.
+///
+/// The positions a cursor can be at in a row are the offsets of its cells
+/// and the end of its text, `content`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowLayout {
+    pub cells: Vec<Cell>,
+    /// Bytes before the line end (`\n`, `\r\n`): all of them in a row
+    /// that was broken at a block's end.
+    pub content: u32,
+    /// The row's length in bytes, its line end included.
+    pub len: u32,
+}
+
+impl RowLayout {
+    /// The first cell at or after `rel`, or `cells.len()` (the end).
+    pub fn index_of(&self, rel: u32) -> usize {
+        self.cells.partition_point(|c| c.at < rel)
+    }
+
+    /// Where the cursor is when it is before cell `idx`.
+    pub fn rel_at(&self, idx: usize) -> u32 {
+        self.cells.get(idx).map_or(self.content, |c| c.at)
+    }
+
+    /// The cursor position before `rel` in this row.
+    pub fn prev(&self, rel: u32) -> Option<u32> {
+        let i = self.index_of(rel);
+        self.cells[..i].last().map(|c| c.at)
+    }
+
+    /// The cursor position after `rel` in this row.
+    pub fn next(&self, rel: u32) -> Option<u32> {
+        let i = self.cells.partition_point(|c| c.at <= rel);
+        match self.cells.get(i) {
+            Some(c) => Some(c.at),
+            None => (rel < self.content).then_some(self.content),
         }
     }
-    out
+
+    /// The screen lines it takes (`cols`: the wrapping width).
+    pub fn lines(&self, cols: Option<usize>) -> usize {
+        screen_lines(self.cells.len(), cols)
+    }
+
+    /// The screen line the cursor before cell `idx` is on. At the end of a
+    /// row that fills its last line, that is the last line, not one more.
+    pub fn line_of(&self, idx: usize, cols: Option<usize>) -> usize {
+        match cols {
+            Some(c) if c > 0 => (idx / c).min(self.lines(cols) - 1),
+            _ => 0,
+        }
+    }
+}
+
+/// Lays out a row's bytes: tabs expanded to the next multiple of [`TAB`],
+/// other control characters as `·`, a byte order mark not shown.
+pub fn layout(doc: &Doc, bytes: &[u8]) -> RowLayout {
+    let enc = doc.encoding();
+    let unit = enc.unit();
+    let mut content = bytes.len();
+    if content >= unit && enc.prev_newline_end(bytes, content) == Some(content) {
+        content -= unit;
+        let cr: &[u8] = match enc {
+            super::encoding::Encoding::Utf16Le => &[0x0D, 0],
+            super::encoding::Encoding::Utf16Be => &[0, 0x0D],
+            _ => &[0x0D],
+        };
+        if bytes[..content].ends_with(cr) {
+            content -= unit;
+        }
+    }
+    let mut cells = Vec::with_capacity(content);
+    enc.for_each_char(&bytes[..content], |c, at| {
+        let at = at as u32;
+        match c {
+            '\t' => {
+                let n = TAB - cells.len() % TAB;
+                cells.extend(std::iter::repeat_n(Cell { ch: ' ', at }, n));
+            }
+            '\u{FEFF}' if cells.is_empty() => {} // a byte order mark
+            c if c.is_control() => cells.push(Cell { ch: '·', at }),
+            ch => cells.push(Cell { ch, at }),
+        }
+    });
+    RowLayout { cells, content: content as u32, len: bytes.len() as u32 }
+}
+
+/// A row's text as shown (see [`layout`]).
+pub fn display_text(doc: &Doc, bytes: &[u8]) -> Vec<char> {
+    layout(doc, bytes).cells.into_iter().map(|c| c.ch).collect()
 }
 
 /// Screen lines a row of `chars` characters takes (`cols`: wrapping width).
@@ -53,6 +138,12 @@ pub fn row_bytes(doc: &mut Doc, row: u64) -> Result<Vec<u8>, Missing> {
 pub fn row_text(doc: &mut Doc, row: u64) -> Result<Vec<char>, Missing> {
     let bytes = row_bytes(doc, row)?;
     Ok(display_text(doc, &bytes))
+}
+
+/// The layout of the row starting at `row`.
+pub fn row_layout(doc: &mut Doc, row: u64) -> Result<RowLayout, Missing> {
+    let bytes = row_bytes(doc, row)?;
+    Ok(layout(doc, &bytes))
 }
 
 fn row_lines(doc: &mut Doc, row: u64, cols: Option<usize>) -> Result<usize, Missing> {
@@ -137,6 +228,104 @@ pub fn position(doc: &mut Doc, pos: TextPos, cols: Option<usize>) -> f64 {
     }
 }
 
+/// Where a cursor offset is on screen: the row and screen line it is on
+/// (as a view's top would be), and its column in that line.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Place {
+    pub pos: TextPos,
+    pub col: usize,
+}
+
+/// The row `x` is in, its layout, and `x` within it (at most its text's end).
+fn locate(doc: &mut Doc, x: u64) -> Result<(u64, RowLayout, u32), Missing> {
+    let row = doc.row_start(x)?;
+    let lay = row_layout(doc, row)?;
+    let rel = ((x.saturating_sub(row)) as u32).min(lay.content);
+    Ok((row, lay, rel))
+}
+
+/// Where the cursor at offset `x` is shown.
+pub fn place(doc: &mut Doc, x: u64, cols: Option<usize>) -> Result<Place, Missing> {
+    let (row, lay, rel) = locate(doc, x)?;
+    let idx = lay.index_of(rel);
+    let line = lay.line_of(idx, cols);
+    let col = idx - line * cols.unwrap_or(0);
+    Ok(Place { pos: TextPos { row, sub: line }, col })
+}
+
+/// The cursor offset at column `col` of screen line `pos` (the nearest
+/// position on that line).
+pub fn offset_in(doc: &mut Doc, pos: TextPos, col: usize, cols: Option<usize>) -> Result<u64, Missing> {
+    let lay = row_layout(doc, pos.row)?;
+    let n = lay.cells.len();
+    let idx = match cols {
+        Some(c) if c > 0 => {
+            let start = (pos.sub * c).min(n);
+            let end = ((pos.sub + 1) * c).min(n);
+            // On a line that wraps on, its end is the next line's start.
+            let last = if end < n { end - 1 } else { end };
+            (start + col).min(last)
+        }
+        _ => col.min(n),
+    };
+    Ok(pos.row + u64::from(lay.rel_at(idx)))
+}
+
+/// The cursor offset before `x` (on the line before, at the start of a line).
+pub fn left(doc: &mut Doc, x: u64) -> Result<u64, Missing> {
+    let (row, lay, rel) = locate(doc, x)?;
+    if let Some(r) = lay.prev(rel) {
+        return Ok(row + u64::from(r));
+    }
+    let Some(prev) = doc.prev_row(row)? else { return Ok(row + u64::from(lay.rel_at(0))) };
+    let before = row_layout(doc, prev)?;
+    // A row broken at a block's end has no line end: its end is this row's start.
+    let end = if before.content == before.len { before.prev(before.content).unwrap_or(0) } else { before.content };
+    Ok(prev + u64::from(end))
+}
+
+/// The cursor offset after `x` (on the next line, at the end of a line).
+pub fn right(doc: &mut Doc, x: u64) -> Result<u64, Missing> {
+    let (row, lay, rel) = locate(doc, x)?;
+    if let Some(r) = lay.next(rel) {
+        return Ok(row + u64::from(r));
+    }
+    Ok(match doc.next_row(row)? {
+        Some(next) => next + u64::from(row_layout(doc, next)?.rel_at(0)),
+        None => row + u64::from(rel),
+    })
+}
+
+/// The start and the end of the text of the line `x` is in.
+pub fn line_bounds(doc: &mut Doc, x: u64) -> Result<(u64, u64), Missing> {
+    let (row, lay, _) = locate(doc, x)?;
+    Ok((row + u64::from(lay.rel_at(0)), row + u64::from(lay.content)))
+}
+
+/// The cursor offset `lines` screen lines below (above, if negative) `x`, at
+/// column `goal` where the line is long enough.
+pub fn vertical(doc: &mut Doc, x: u64, lines: i64, goal: usize, cols: Option<usize>) -> Result<u64, Missing> {
+    let at = place(doc, x, cols)?;
+    let s = scroll(doc, at.pos, lines, cols);
+    if let Some(m) = s.missing {
+        return Err(m);
+    }
+    // Down from the last line: to its end; up from the first: to its start.
+    if s.pos == at.pos && lines != 0 {
+        let (start, end) = line_bounds(doc, x)?;
+        return Ok(if lines > 0 { end } else { start });
+    }
+    offset_in(doc, s.pos, goal, cols)
+}
+
+/// The end of the text of the file's last line.
+pub fn end_of_text(doc: &mut Doc) -> Result<u64, Missing> {
+    if doc.is_empty() {
+        return Ok(0);
+    }
+    Ok(line_bounds(doc, doc.len() - 1)?.1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::doc::BLOCK;
@@ -161,6 +350,71 @@ mod tests {
         assert_eq!(screen_lines(0, Some(10)), 1);
         assert_eq!(screen_lines(25, Some(10)), 3);
         assert_eq!(screen_lines(25, None), 1);
+    }
+
+    #[test]
+    fn lays_out_rows_with_byte_offsets() {
+        let d = doc_of(b"");
+        let lay = layout(&d, "a\té\r\n".as_bytes());
+        let cells: Vec<(char, u32)> = lay.cells.iter().map(|c| (c.ch, c.at)).collect();
+        assert_eq!(cells, [('a', 0), (' ', 1), (' ', 1), (' ', 1), ('é', 2)]);
+        assert_eq!((lay.content, lay.len), (4, 6));
+        assert_eq!(lay.index_of(1), 1);
+        assert_eq!(lay.index_of(2), 4);
+        assert_eq!(lay.index_of(4), 5);
+        assert_eq!(lay.prev(4), Some(2));
+        assert_eq!(lay.prev(2), Some(1), "over the tab at once");
+        assert_eq!(lay.prev(0), None);
+        assert_eq!(lay.next(1), Some(2));
+        assert_eq!(lay.next(2), Some(4));
+        assert_eq!(lay.next(4), None);
+        let lay = layout(&d, b"\xEF\xBB\xBFhi");
+        assert_eq!(lay.rel_at(0), 3, "the cursor starts after a byte order mark");
+        assert_eq!(lay.line_of(8, Some(4)), 0);
+        let full = layout(&d, b"abcdefgh\n");
+        assert_eq!(full.line_of(8, Some(4)), 1, "the end of a full last line stays on it");
+        assert_eq!(full.line_of(4, Some(4)), 1);
+    }
+
+    #[test]
+    fn moves_the_cursor() {
+        let data = b"one\r\n\ttwo\nthree3333\n";
+        let mut d = doc_of(data);
+        // ← →, across line ends.
+        assert_eq!(right(&mut d, 0), Ok(1));
+        assert_eq!(right(&mut d, 3), Ok(5), "past the line end");
+        assert_eq!(left(&mut d, 5), Ok(3), "back before the line end");
+        assert_eq!(right(&mut d, 5), Ok(6), "over the tab");
+        assert_eq!(left(&mut d, 0), Ok(0));
+        let end = end_of_text(&mut d).unwrap();
+        assert_eq!(end, data.len() as u64 - 1);
+        assert_eq!(right(&mut d, end), Ok(end), "the end stays");
+        assert_eq!(line_bounds(&mut d, 7), Ok((5, 9)));
+        // Where it is shown: the tab is 4 columns.
+        assert_eq!(place(&mut d, 6, None), Ok(Place { pos: TextPos { row: 5, sub: 0 }, col: 4 }));
+        // ↑ ↓ keep the column where they can.
+        assert_eq!(vertical(&mut d, 1, 1, 1, None), Ok(5), "column 1 is in the tab: its start");
+        assert_eq!(vertical(&mut d, 6, 1, 4, None), Ok(14));
+        assert_eq!(vertical(&mut d, 14, -2, 4, None), Ok(3), "a short line: its end");
+        assert_eq!(vertical(&mut d, 14, 1, 4, None), Ok(end), "down from the last line: its end");
+        assert_eq!(vertical(&mut d, 2, -1, 2, None), Ok(0), "up from the first line: its start");
+        // Wrapped at 4 columns, "three3333" takes three lines.
+        let cols = Some(4);
+        assert_eq!(place(&mut d, 14, cols), Ok(Place { pos: TextPos { row: 10, sub: 1 }, col: 0 }));
+        assert_eq!(vertical(&mut d, 11, 1, 1, cols), Ok(15));
+        assert_eq!(vertical(&mut d, 13, 1, 3, cols), Ok(17));
+        assert_eq!(offset_in(&mut d, TextPos { row: 10, sub: 0 }, 9, cols), Ok(13), "the last cell of a line that wraps on");
+    }
+
+    #[test]
+    fn rows_broken_at_a_block_end() {
+        let mut data = vec![b'x'; BLOCK + 10];
+        data.extend_from_slice(b"\nend");
+        let mut d = doc_of(&data);
+        let b = BLOCK as u64;
+        assert_eq!(d.row_start(b + 3), Ok(b), "the second block starts a row");
+        assert_eq!(right(&mut d, b - 1), Ok(b));
+        assert_eq!(left(&mut d, b), Ok(b - 1), "back into the row before, not stuck at its end");
     }
 
     #[test]

@@ -83,10 +83,9 @@ impl Encoding {
         }
     }
 
-    /// Decodes a line (or part of one) for display: invalid sequences become
-    /// U+FFFD; a line end (`\n`, `\r\n`) is dropped.
-    pub fn decode_line(self, bytes: &[u8]) -> String {
-        let mut s = match self {
+    /// Decodes text (to copy it): invalid sequences become U+FFFD.
+    pub fn decode(self, bytes: &[u8]) -> String {
+        match self {
             Encoding::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
             Encoding::Windows1252 => bytes.iter().map(|&b| windows_1252(b)).collect(),
             Encoding::Utf16Le | Encoding::Utf16Be => {
@@ -94,7 +93,13 @@ impl Encoding {
                 let units = bytes.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) });
                 char::decode_utf16(units).map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
             }
-        };
+        }
+    }
+
+    /// Decodes a line (or part of one) for display: invalid sequences become
+    /// U+FFFD; a line end (`\n`, `\r\n`) is dropped.
+    pub fn decode_line(self, bytes: &[u8]) -> String {
+        let mut s = self.decode(bytes);
         if s.ends_with('\n') {
             s.pop();
             if s.ends_with('\r') {
@@ -102,6 +107,47 @@ impl Encoding {
             }
         }
         s
+    }
+}
+
+impl Encoding {
+    /// Calls `f(character, offset)` for each character of `bytes`, with the
+    /// offset of its first byte. Invalid sequences are U+FFFD, a byte (or
+    /// a UTF-16 unit) each.
+    pub fn for_each_char(self, bytes: &[u8], mut f: impl FnMut(char, usize)) {
+        match self {
+            Encoding::Utf8 => {
+                let mut at = 0;
+                for chunk in bytes.utf8_chunks() {
+                    for (i, c) in chunk.valid().char_indices() {
+                        f(c, at + i);
+                    }
+                    at += chunk.valid().len();
+                    for k in 0..chunk.invalid().len() {
+                        f(char::REPLACEMENT_CHARACTER, at + k);
+                    }
+                    at += chunk.invalid().len();
+                }
+            }
+            Encoding::Windows1252 => {
+                for (i, &b) in bytes.iter().enumerate() {
+                    f(windows_1252(b), i);
+                }
+            }
+            Encoding::Utf16Le | Encoding::Utf16Be => {
+                let le = self == Encoding::Utf16Le;
+                let units = bytes.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) });
+                let mut at = 0;
+                for r in char::decode_utf16(units) {
+                    let (c, n) = match r {
+                        Ok(c) => (c, c.len_utf16() * 2),
+                        Err(_) => (char::REPLACEMENT_CHARACTER, 2),
+                    };
+                    f(c, at);
+                    at += n;
+                }
+            }
+        }
     }
 }
 
@@ -156,6 +202,20 @@ mod tests {
         assert_eq!(e.count_newlines(&be), 1);
         assert_eq!(e.next_newline_end(&be, 0), Some(10));
         assert_eq!(e.decode_line(&be[..10]), "a\u{A00}b");
+    }
+
+    #[test]
+    fn characters_with_their_offsets() {
+        let mut got = Vec::new();
+        Encoding::Utf8.for_each_char("aé\u{1F600}".as_bytes(), |c, i| got.push((c, i)));
+        assert_eq!(got, [('a', 0), ('é', 1), ('\u{1F600}', 3)]);
+        got.clear();
+        Encoding::Utf8.for_each_char(b"a\xffb", |c, i| got.push((c, i)));
+        assert_eq!(got, [('a', 0), ('\u{FFFD}', 1), ('b', 2)]);
+        got.clear();
+        let le: Vec<u8> = "x\u{1F600}y".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        Encoding::Utf16Le.for_each_char(&le, |c, i| got.push((c, i)));
+        assert_eq!(got, [('x', 0), ('\u{1F600}', 2), ('y', 6)]);
     }
 
     #[test]

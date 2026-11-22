@@ -59,7 +59,12 @@ enum Msg {
     Open(Arc<FileView>),
     /// Blocks to read for this file, most wanted first.
     Want(Arc<FileView>, Vec<u64>),
+    /// Bytes `from..to` of this file, whole (to copy them).
+    Read(Arc<FileView>, u64, u64, Sender<io::Result<Vec<u8>>>),
 }
+
+/// The most [`Loader::read`] reads at once.
+pub const MAX_READ: u64 = 64 * 1024 * 1024;
 
 pub struct Loader {
     tx: Sender<Msg>,
@@ -82,6 +87,14 @@ impl Loader {
         let view = Arc::new(FileView { path, state: Mutex::new(FileState::Opening) });
         let _ = self.tx.send(Msg::Open(view.clone()));
         view
+    }
+
+    /// Reads bytes `from..to` of `view`'s file (at most [`MAX_READ`]): the
+    /// answer comes on the returned channel.
+    pub fn read(&self, view: &Arc<FileView>, from: u64, to: u64) -> Receiver<io::Result<Vec<u8>>> {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.tx.send(Msg::Read(view.clone(), from, to.min(from.saturating_add(MAX_READ)), tx));
+        rx
     }
 
     /// Asks for blocks of `view`'s file, most wanted first. Replaces what was
@@ -136,7 +149,15 @@ impl Worker {
         }
     }
 
-    fn take(&mut self, msgs: Vec<Msg>) {
+    fn take(&mut self, mut msgs: Vec<Msg>) {
+        // Reads are answered, whatever else came.
+        for m in &msgs {
+            if let Msg::Read(view, from, to, reply) = m {
+                let _ = reply.send(self.read_range(view, *from, *to));
+                (self.waker)();
+            }
+        }
+        msgs.retain(|m| !matches!(m, Msg::Read(..)));
         let newest_open = msgs.iter().rposition(|m| matches!(m, Msg::Open(_)));
         if let Some(i) = newest_open {
             let Msg::Open(view) = &msgs[i] else { unreachable!() };
@@ -176,6 +197,23 @@ impl Worker {
             Err(e) => *view.state() = FileState::Failed(message(&e)),
         }
         (self.waker)();
+    }
+
+    /// Reads `from..to` of the file (the one open, or else opened for this).
+    fn read_range(&mut self, view: &Arc<FileView>, from: u64, to: u64) -> io::Result<Vec<u8>> {
+        let mut own;
+        let src: &mut dyn ByteSource = match self.file.as_mut() {
+            Some((v, src)) if Arc::ptr_eq(v, view) => src.as_mut(),
+            _ => {
+                own = LocalFile::open(&view.path)?;
+                &mut own
+            }
+        };
+        let to = to.min(src.len());
+        let mut buf = vec![0; to.saturating_sub(from) as usize];
+        let n = src.read_at(from, &mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
     }
 
     /// The next block to read for the line count of a small file.
@@ -268,6 +306,9 @@ mod tests {
             assert!(!doc.fully_known(), "big files are not read greedily");
             assert!((doc.total_rows() - 600_000.0).abs() < 600.0, "{}", doc.total_rows());
         }
+
+        let rx = loader.read(&v, 11 * 100_000 + 3, 11 * 100_000 + 14);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap(), b"3456789\n012");
 
         let gone = loader.open(dir.join("missing.txt"));
         wait_for(&gone, |s| matches!(s, FileState::Failed(m) if m == "The file is gone"));

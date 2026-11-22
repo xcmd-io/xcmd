@@ -122,8 +122,18 @@ The viewer shows **Text** (`1` or `T`) or **Hex** (`2` or `H`). Which one is
 chosen from the start of the file: text in UTF-8, UTF-16 (with or without a
 byte order mark) or Windows-1252, and anything else as hex. A mode you pick
 stays for the files of the same kind that follow. `W` wraps long lines.
-`↑ ↓ PgUp PgDn Space Home End`, the wheel and the scrollbar scroll;
-`← →` and `Shift`+wheel scroll lines that aren't wrapped sideways.
+
+The viewer has a cursor. `← → ↑ ↓ PgUp PgDn Home End` move it (`Home` and
+`End`: the start and end of the line; `Ctrl+Home`, `Ctrl+End`: of the
+file), and with `Shift` they select. A click puts the cursor there,
+`Shift+click` selects to it, dragging selects, and a double-click selects a
+word. `Ctrl+A` selects everything and `Ctrl+C` copies the selection, up to
+64 MB, read on the viewer's thread like everything else. In Hex the cursor
+moves a byte at a time; what is copied are the hex digits (`41 42 FF`), or
+the text when the selection was made in the characters' column. `Esc`
+drops the selection, and pressed again closes the viewer. The wheel, the
+scrollbar and `Ctrl+↑ ↓` scroll without moving the cursor; `Shift`+wheel
+scrolls lines that aren't wrapped sideways.
 
 Files are never read whole. The viewer reads 64 KB blocks where you look
 (and one more on each side), on a thread of its own, so a 20 GB log opens
