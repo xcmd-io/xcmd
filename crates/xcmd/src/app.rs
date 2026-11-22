@@ -3105,14 +3105,18 @@ impl eframe::App for XcmdApp {
                             filtered: t.listing.filter().is_some(),
                         })
                         .collect();
-                    let bar = tab_bar(col, i, &infos, side.current, i == active, hover, drives_side == Some(i), &theme);
+                    // Under the quick view no tab is the current one: none is
+                    // drawn joined to the viewer.
+                    let covered = pane.as_ref().is_some_and(|p| p.side == i);
+                    let current = if covered { usize::MAX } else { side.current };
+                    let bar = tab_bar(col, i, &infos, current, i == active, hover, drives_side == Some(i), &theme);
                     tab_actions.extend(bar.actions.into_iter().map(|a| (i, a)));
                     drive_buttons[i] = bar.drives_button;
                     let attached = bar.attached;
                     side.cur_mut().tab_target = bar.current_target;
                     // The quick view covers this side's list.
                     if let Some(pane) = pane.as_mut().filter(|p| p.side == i) {
-                        let look = Look { theme: &theme, focused: viewer_focus, in_window: false, attached };
+                        let look = Look { theme: &theme, focused: viewer_focus, in_window: false, attached: None };
                         pane_actions.extend(pane.viewer.show(col, look));
                         continue;
                     }
