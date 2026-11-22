@@ -13,6 +13,15 @@ pub enum CommandId {
     Open,
     GoUp,
     GoHome,
+    /// The folder the tab showed before (Alt+←) / after (Alt+→).
+    Back,
+    Forward,
+    /// From the other panel: the left (right) panel opens the folder under
+    /// the cursor there (or that panel's folder, with the cursor on a file).
+    /// From this panel: it shows the other panel's folder. As in Total
+    /// Commander.
+    FolderToLeft,
+    FolderToRight,
     GoTo,
     Refresh,
     /// Copies the selection (or the item under the cursor) to the other
@@ -100,6 +109,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::GoUp, title: "Go to parent folder", keys: "Backspace, Ctrl+PgUp" },
     Command { id: CommandId::GoTo, title: "Go to path…", keys: "Ctrl+L" },
     Command { id: CommandId::GoHome, title: "Go to home folder", keys: "" },
+    Command { id: CommandId::Back, title: "Back (previous folder)", keys: "Alt+←, mouse back button" },
+    Command { id: CommandId::Forward, title: "Forward", keys: "Alt+→, mouse forward button" },
     Command { id: CommandId::Refresh, title: "Refresh", keys: "Ctrl+R" },
     Command { id: CommandId::Copy, title: "Copy to other panel…", keys: "F5" },
     Command { id: CommandId::Move, title: "Move to other panel…", keys: "F6" },
@@ -116,6 +127,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::DeselectPattern, title: "Deselect by pattern…", keys: "-" },
     Command { id: CommandId::SwitchPanel, title: "Switch to other panel", keys: "Tab" },
     Command { id: CommandId::MirrorPanel, title: "Show this folder in other panel", keys: "" },
+    Command { id: CommandId::FolderToLeft, title: "Open folder in the left panel", keys: "Ctrl+←" },
+    Command { id: CommandId::FolderToRight, title: "Open folder in the right panel", keys: "Ctrl+→" },
     Command { id: CommandId::SwapPanels, title: "Swap panels", keys: "Ctrl+U" },
     Command { id: CommandId::NewTab, title: "New tab", keys: "Ctrl+T" },
     Command { id: CommandId::OpenInNewTab, title: "Open folder in new tab", keys: "Ctrl+↑" },

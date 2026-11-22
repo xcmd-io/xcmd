@@ -168,6 +168,15 @@ takes you back to the tab you opened it from (so `Ctrl+T`, `Ctrl+W` changes noth
 next start; background tabs read their folder only when you first switch
 to them.
 
+`Ctrl+←` and `Ctrl+→` work as in Total Commander. Pointing at the other
+panel, they open the folder under the cursor there (`..`: the parent
+folder), or the current folder if the cursor is on a file. Pointing at the
+panel you're in, they show the other panel's folder in it.
+
+Each tab remembers the folders it showed: `Alt+←` and `Alt+→` (or the
+mouse's back and forward buttons) go back and forward, with the cursor on
+the item it was on. The history isn't kept after closing xcmd.
+
 Drag a tab to move it: the other tabs slide aside to show where it will go,
 and dragging near either end of the strip scrolls it. Drop it on the other
 panel's tab strip to move it there, with its folder, sort order and
@@ -264,6 +273,7 @@ XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 | `Ctrl+Home`, `Ctrl+End`     | First / last item              |
 | `Enter`, `Ctrl+PgDn`, double-click | Open selected folder    |
 | `Backspace`, `Ctrl+PgUp`, `Alt+↑`  | Parent folder           |
+| `Alt+←` / `Alt+→`, mouse back / forward buttons | Back / forward in the tab's history |
 | `Tab`                       | Switch panel                   |
 | `Ctrl+L`                    | Go to path (also `~/…` and paths relative to the current folder) |
 | `Ctrl+R`                    | Refresh                        |
@@ -281,6 +291,7 @@ XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 | `Shift+F8`, `Shift+Del`     | Delete permanently             |
 | `Ctrl+H`                    | Show/hide hidden files         |
 | `Ctrl+U`                    | Swap panels                    |
+| `Ctrl+←` / `Ctrl+→`         | Open the folder under the cursor in the left / right panel (see below) |
 | `Ctrl+T`                    | New tab (same folder)          |
 | `Ctrl+↑`, middle-click folder | Open folder in new tab       |
 | Middle-button drag / middle-click | Autoscroll the list      |

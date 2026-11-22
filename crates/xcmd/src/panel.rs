@@ -150,6 +150,12 @@ pub struct Panel {
     scroll_offset: f32,
     viewport_h: f32,
     last_refresh: Instant,
+    /// Folders shown before / after this one (Alt+← / Alt+→), with the item
+    /// the cursor was on; the nearest last.
+    pub back: Vec<(String, Option<String>)>,
+    pub forward: Vec<(String, Option<String>)>,
+    /// The next navigation moves through the history: not recorded in it.
+    pub history_nav: bool,
     autoscroll: Option<Autoscroll>,
     /// The click that ended a sticky autoscroll: its release must not also
     /// select or open a row.
@@ -196,6 +202,9 @@ impl Panel {
             scroll_offset: 0.0,
             viewport_h: 0.0,
             last_refresh: Instant::now(),
+            back: Vec::new(),
+            forward: Vec::new(),
+            history_nav: false,
             autoscroll: None,
             swallow_click: false,
             drop_row: None,

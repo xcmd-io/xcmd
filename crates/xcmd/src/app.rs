@@ -42,6 +42,9 @@ const DETAILS_BATCH: usize = 64;
 /// column for rows off screen (keeps the plugin free for other requests).
 const SORT_DETAILS_IN_FLIGHT: usize = 2;
 
+/// How many folders each tab's history (Alt+← / Alt+→) goes back.
+const HISTORY: usize = 100;
+
 /// How many closed tabs "Reopen closed tab" remembers.
 const CLOSED_TABS: usize = 20;
 /// Panels never get narrower than this by dragging the splitter (unless the
@@ -357,6 +360,17 @@ impl XcmdApp {
         let panel = &mut side.tabs[tab];
         panel.needs_load = false;
 
+        // History: leaving a folder for another one (not a refresh, and not
+        // a step back or forward, which moves the entries itself).
+        if !std::mem::take(&mut panel.history_nav) && panel.listing.path != path {
+            let entry = (panel.listing.path.clone(), panel.cursor_name());
+            panel.back.push(entry);
+            if panel.back.len() > HISTORY {
+                panel.back.remove(0);
+            }
+            panel.forward.clear();
+        }
+
         if let Some(old) = panel.list_req.take() {
             self.pending.remove(&old);
             host.cancel(old);
@@ -602,6 +616,19 @@ impl XcmdApp {
         let Some(parent) = p.listing.parent.clone().or_else(|| path::parent(&cur, &p.sep)) else { return };
         let select = path::file_name(&cur, &p.sep);
         self.navigate(idx, parent, Some(select));
+    }
+
+    /// Alt+← / Alt+→: the folder this tab showed before / after, with the
+    /// cursor on the item it was on then.
+    fn go_history(&mut self, idx: usize, back: bool) {
+        let p = self.panel_mut(idx);
+        let here = (p.listing.path.clone(), p.cursor_name());
+        let (from, to) = if back { (&mut p.back, &mut p.forward) } else { (&mut p.forward, &mut p.back) };
+        // Entries for the folder shown now (left and come back to) are skipped.
+        let Some((path, select)) = std::iter::from_fn(|| from.pop()).find(|(p, _)| *p != here.0) else { return };
+        to.push(here);
+        p.history_nav = true;
+        self.navigate(idx, path, select);
     }
 
     fn refresh(&mut self, idx: usize) {
@@ -1769,6 +1796,30 @@ impl XcmdApp {
                 self.sides.swap(0, 1);
                 self.mark_settings_dirty();
             }
+            CommandId::Back => self.go_history(a, true),
+            CommandId::Forward => self.go_history(a, false),
+            CommandId::FolderToLeft | CommandId::FolderToRight => {
+                // As in Total Commander. Towards the other panel: it opens
+                // the folder under the cursor ([..]: the parent), or this
+                // folder if the cursor is on a file. Towards this panel: it
+                // shows the other panel's folder.
+                let to = usize::from(cmd == CommandId::FolderToRight);
+                let src = self.panel(1 - to);
+                let under_cursor = match src.item(src.cursor) {
+                    _ if to == a => None,
+                    Some(Item::Up) => src.listing.parent.clone().or_else(|| path::parent(&src.listing.path, &src.sep)),
+                    Some(Item::Row(r)) if r.entry.is_dir() => Some(path::join(&src.listing.path, &r.entry.name, &src.sep)),
+                    _ => None,
+                };
+                // The folder itself: with the cursor on the same item as there.
+                let (path, select) = match under_cursor {
+                    Some(p) => (p, None),
+                    None => (src.listing.path.clone(), src.cursor_name()),
+                };
+                if self.panel(to).listing.path != path {
+                    self.navigate(to, path, select);
+                }
+            }
             CommandId::MirrorPanel => {
                 let path = self.panel(a).listing.path.clone();
                 self.navigate(1 - a, path, None);
@@ -2441,6 +2492,15 @@ impl eframe::App for XcmdApp {
         } else {
             self.dragged_out = false;
         }
+        // The mouse's back / forward buttons, in the panel they were pressed
+        // over (a press there makes it the active one).
+        let (back, fwd) = ctx.input(|i| {
+            (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2))
+        });
+        if (back || fwd) && !self.overlay_open() {
+            self.go_history(self.active, back);
+        }
+
         self.keep_focus_on_cursor(ctx);
         self.save_zoom_if_changed(ctx);
         self.track_window(ctx);
@@ -2540,6 +2600,8 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
     if m.alt {
         return match key {
             Key::ArrowUp if !m.command => Some(R(C::GoUp)),
+            Key::ArrowLeft if !m.command => Some(R(C::Back)),
+            Key::ArrowRight if !m.command => Some(R(C::Forward)),
             _ => None,
         };
     }
@@ -2558,6 +2620,8 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
             Key::Tab if m.shift => R(C::PrevTab),
             Key::Tab => R(C::NextTab),
             Key::ArrowUp => R(C::OpenInNewTab),
+            Key::ArrowLeft => R(C::FolderToLeft),
+            Key::ArrowRight => R(C::FolderToRight),
             Key::Num1 => R(C::GoToTab(1)),
             Key::Num2 => R(C::GoToTab(2)),
             Key::Num3 => R(C::GoToTab(3)),
@@ -2713,6 +2777,11 @@ mod key_tests {
         assert!(matches!(key_action(Key::PageUp, ctrl_shift), Some(KeyAction::Run(CommandId::MoveTabLeft))));
         assert!(matches!(key_action(Key::PageDown, ctrl_shift), Some(KeyAction::Run(CommandId::MoveTabRight))));
         assert!(matches!(key_action(Key::PageUp, ctrl()), Some(KeyAction::Run(CommandId::GoUp))));
+        let alt = Modifiers { alt: true, ..Default::default() };
+        assert!(matches!(key_action(Key::ArrowLeft, alt), Some(KeyAction::Run(CommandId::Back))));
+        assert!(matches!(key_action(Key::ArrowRight, alt), Some(KeyAction::Run(CommandId::Forward))));
+        assert!(matches!(key_action(Key::ArrowLeft, ctrl()), Some(KeyAction::Run(CommandId::FolderToLeft))));
+        assert!(matches!(key_action(Key::ArrowRight, ctrl()), Some(KeyAction::Run(CommandId::FolderToRight))));
         assert!(matches!(key_action(Key::Tab, none), Some(KeyAction::Run(CommandId::SwitchPanel))));
         assert!(matches!(key_action(Key::Num9, ctrl()), Some(KeyAction::Run(CommandId::GoToTab(9)))));
         assert!(matches!(key_action(Key::Comma, ctrl()), Some(KeyAction::Run(CommandId::OpenSettings))));
