@@ -2209,6 +2209,12 @@ impl XcmdApp {
             }
             CommandId::InvertSelection => self.panel_mut(a).invert_selection(),
             CommandId::RegexSearch => self.panel_mut(a).start_search("/"),
+            CommandId::Search => {
+                let p = self.panel_mut(a);
+                if p.search.is_none() {
+                    p.start_search("");
+                }
+            }
             CommandId::Filter => self.panel_mut(a).open_filter(),
             CommandId::ClearFilter => self.panel_mut(a).clear_filter(),
             CommandId::SelectPattern => self.start_select(ctx, true),
@@ -2513,8 +2519,19 @@ impl XcmdApp {
                         p.close_search();
                         None
                     }
+                    // One key per mode: Ctrl+F filters, Ctrl+S searches (the
+                    // filter goes, the text stays). Already in that mode,
+                    // nothing to do.
                     Some(BoxInput::Filter) => {
-                        p.toggle_filter_mode();
+                        if !filtering {
+                            p.toggle_filter_mode();
+                        }
+                        None
+                    }
+                    Some(BoxInput::Search) => {
+                        if filtering {
+                            p.toggle_filter_mode();
+                        }
                         None
                     }
                     // Searching, Enter opens the item; any other key closes
@@ -3301,6 +3318,8 @@ enum BoxInput {
     Escape,
     /// Ctrl+F.
     Filter,
+    /// Ctrl+S.
+    Search,
     /// A key whose text follows as a Text event (letters, digits, Space,
     /// AltGr combinations), or a paste shortcut: nothing to do.
     Swallow,
@@ -3334,6 +3353,7 @@ fn box_key(key: Key, m: Modifiers) -> BoxInput {
     if m.command {
         return match key {
             Key::F if !m.shift => Filter,
+            Key::S if !m.shift => Search,
             Key::A if !m.shift => SelectAll,
             // These arrive as Paste, Copy and Cut events.
             Key::V | Key::C | Key::X | Key::Insert => Swallow,
@@ -3466,6 +3486,7 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
             Key::Q => R(C::Quit),
             Key::Comma => R(C::OpenSettings),
             Key::F if !m.shift => R(C::Filter),
+            Key::S if !m.shift => R(C::Search),
             // Like browsers.
             Key::PageUp if m.shift => R(C::MoveTabLeft),
             Key::PageDown if m.shift => R(C::MoveTabRight),
@@ -3681,6 +3702,8 @@ mod key_tests {
         assert_eq!(box_key(Key::ArrowDown, none), BoxInput::Next);
         assert_eq!(box_key(Key::ArrowUp, none), BoxInput::Prev);
         assert_eq!(box_key(Key::Insert, none), BoxInput::Toggle);
+        assert_eq!(box_key(Key::S, ctrl()), BoxInput::Search);
+        assert!(matches!(key_action(Key::S, ctrl()), Some(KeyAction::Run(CommandId::Search))));
         assert_eq!(box_key(Key::F, ctrl()), BoxInput::Filter);
         // Anything else ends typing and does its usual job.
         assert_eq!(box_key(Key::ArrowLeft, none), BoxInput::Edit(EditKey::Left, false));

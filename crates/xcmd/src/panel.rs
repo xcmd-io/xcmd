@@ -400,8 +400,9 @@ impl Panel {
         self.search.as_ref().is_some_and(|s| s.filtering)
     }
 
-    /// Ctrl+F in the box (or a click on its label): Search becomes Filter,
-    /// with the same text, or Filter becomes Search and the filter goes.
+    /// Search becomes Filter, with the same text, or Filter becomes Search
+    /// and the filter goes: a click on the box's label; in the box, Ctrl+F
+    /// to filter and Ctrl+S to search.
     pub fn toggle_filter_mode(&mut self) {
         let Some(s) = &mut self.search else { return };
         s.filtering = !s.filtering;

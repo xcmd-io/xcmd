@@ -24,13 +24,14 @@ search and filter.
 
 ## Search and filter
 
-In a list, just start typing a name: a box opens over the footer, in
-**Search** mode, and the cursor jumps to the first item that matches.
+In a list, just start typing a name (or press `Ctrl+S` first): a box opens
+over the footer, in **Search** mode, and the cursor jumps to the first item
+that matches.
 Press `Ctrl+F` (or click the mode label at the left of the box) for
 **Filter** mode: the same text, but now the list shows only the items
-that match, and the box says how many (`12 of 340 shown`). `Ctrl+F` again
-goes back to searching, and the filter goes. `Ctrl+F` in the list opens
-the box in Filter mode straight away.
+that match, and the box says how many (`12 of 340 shown`). `Ctrl+S` (or
+a click on the label) goes back to searching, and the filter goes. `Ctrl+F`
+in the list opens the box in Filter mode straight away.
 
 **What matches** is the same in both modes:
 
@@ -444,9 +445,9 @@ XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 | `Alt+Shift+Enter`           | Calculate folder sizes (selected, or all) |
 | `Shift`+arrows, `Shift+click`, `Ctrl+click` | Select a range / one item |
 | `Ctrl+A`, `Ctrl+Shift+A`, `Esc` | Select all / nothing (`Esc` with nothing selected: clear the filter) |
-| Letters, digits…            | Search (see above)             |
+| Letters, digits…, `Ctrl+S`  | Search (see above)             |
 | `/`                         | Search with a regular expression |
-| `Ctrl+F`                    | Filter the list; in the box: switch Search / Filter |
+| `Ctrl+F`                    | Filter the list (also from the search box) |
 | `+`, `-`, `*`               | Select / deselect by pattern, invert |
 | `Ctrl+C`, `Ctrl+X`, `Ctrl+V` | Copy / cut to the clipboard, paste (Windows) |
 | `F8`, `Del`                 | Delete (to the Recycle Bin / Trash) |

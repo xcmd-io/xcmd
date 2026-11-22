@@ -63,6 +63,9 @@ pub enum CommandId {
     SelectPattern,
     /// Asks for a pattern and deselects the matching items.
     DeselectPattern,
+    /// Opens the search box in Search mode, empty (as typing in the list
+    /// does, with the first character).
+    Search,
     /// Opens quick search for a regular expression (`/`).
     RegexSearch,
     /// Opens the search box in Filter mode (only the items matching what is
@@ -157,6 +160,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::InvertSelection, title: "Invert selection", keys: "*" },
     Command { id: CommandId::SelectPattern, title: "Select by pattern…", keys: "+" },
     Command { id: CommandId::DeselectPattern, title: "Deselect by pattern…", keys: "-" },
+    Command { id: CommandId::Search, title: "Search the list…", keys: "Ctrl+S, or start typing" },
     Command { id: CommandId::RegexSearch, title: "Search with a regular expression…", keys: "/" },
     Command { id: CommandId::Filter, title: "Filter the list…", keys: "Ctrl+F" },
     Command { id: CommandId::ClearFilter, title: "Clear the filter", keys: "Esc" },
