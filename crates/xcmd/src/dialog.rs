@@ -40,6 +40,15 @@ pub struct DialogWindow {
     /// A window the user sizes (with this minimum size), filled edge to
     /// edge by its contents, instead of one that follows their height.
     resizable: Option<Vec2>,
+    /// A resizable window's size as the user left it, in points.
+    current: Vec2,
+    /// The zoom factor `size` / `current` are measured at. Zooming while the
+    /// window is open resizes it, so it keeps its size in points and its
+    /// contents still fit.
+    zoom: f32,
+    /// When the window was last resized for a zoom change (seconds): its
+    /// reported size is stale until it has followed.
+    rezoomed: Option<f64>,
 }
 
 /// What showing a dialog window needs from the app.
@@ -73,6 +82,9 @@ impl DialogWindow {
             owned: false,
             embedded: false,
             resizable: None,
+            current: size,
+            zoom: ctx.zoom_factor(),
+            rezoomed: None,
         }
     }
 
@@ -81,6 +93,7 @@ impl DialogWindow {
     pub fn resizable(mut self, size: Vec2, min: Vec2) -> Self {
         self = self.with_width(size.x);
         self.size = size;
+        self.current = size;
         self.resizable = Some(min);
         self
     }
@@ -104,10 +117,27 @@ impl DialogWindow {
     /// any more, the window closes.
     pub fn show<R>(&mut self, ctx: &Context, env: &WindowEnv<'_>, mut contents: impl FnMut(&mut Ui, bool) -> R) -> Shown<R> {
         let theme = env.theme;
+        let now = ctx.input(|i| i.time);
+        // Never larger than the screen (when zoomed in a lot).
+        let screen = ctx.input(|i| i.viewport().monitor_size).map(|m| m * 0.95);
+        let fit = |v: Vec2| screen.map_or(v, |m| v.min(m));
+        // Zoomed while open: an open window keeps its size in pixels, so in
+        // points it would shrink (or grow) under its contents. Resize it to
+        // the same size in points, as far as the screen allows.
+        let zoom = ctx.zoom_factor();
+        if !self.embedded && (zoom - self.zoom).abs() > 1e-4 {
+            self.zoom = zoom;
+            let size = fit(if self.resizable.is_some() { self.current } else { self.size });
+            ctx.send_viewport_cmd_to(self.viewport, egui::ViewportCommand::InnerSize(size));
+            if let Some(min) = self.resizable {
+                ctx.send_viewport_cmd_to(self.viewport, egui::ViewportCommand::MinInnerSize(fit(min)));
+            }
+            self.rezoomed = Some(now);
+        }
         let mut builder = egui::ViewportBuilder::default()
             .with_title(self.title.clone())
             .with_icon(env.icon.clone())
-            .with_inner_size(self.size)
+            .with_inner_size(fit(self.size))
             .with_resizable(self.resizable.is_some())
             .with_minimize_button(false)
             .with_maximize_button(false)
@@ -116,23 +146,33 @@ impl DialogWindow {
             builder = builder.with_position(pos);
         }
         if let Some(min) = self.resizable {
-            builder = builder.with_min_inner_size(min);
+            builder = builder.with_min_inner_size(fit(min));
         }
         let resizable = self.resizable.is_some();
-        let (shown, embedded, height) = ctx.show_viewport_immediate(self.viewport, builder, |ui, class| {
+        let (shown, embedded, height, inner) = ctx.show_viewport_immediate(self.viewport, builder, |ui, class| {
             if class == egui::ViewportClass::EmbeddedWindow {
-                return (Shown { inner: Some(contents(ui, false)), close_requested: false }, true, 0.0);
+                return (Shown { inner: Some(contents(ui, false)), close_requested: false }, true, 0.0, None);
             }
             let close_requested = ui.ctx().input(|i| i.viewport().close_requested());
             if resizable {
                 let frame = egui::Frame::NONE.fill(theme.raised);
                 let r = egui::CentralPanel::default().frame(frame).show(ui, |ui| contents(ui, true)).inner;
-                return (Shown { inner: Some(r), close_requested }, false, 0.0);
+                let inner = ui.ctx().input(|i| i.viewport().inner_rect).map(|r| r.size());
+                return (Shown { inner: Some(r), close_requested }, false, 0.0, inner);
             }
             let (r, height) = fill_window(ui, theme, |ui| contents(ui, true));
-            (Shown { inner: Some(r), close_requested }, false, height)
+            (Shown { inner: Some(r), close_requested }, false, height, None)
         });
         self.embedded = embedded;
+        // Follow the user resizing it, except while it is still being resized
+        // for a zoom change (up to half a second).
+        if let Some(inner) = inner {
+            let following = self.rezoomed.is_some_and(|t| now - t < 0.5 && (inner - self.current).length() > 2.0);
+            if !following {
+                self.rezoomed = None;
+                self.current = inner;
+            }
+        }
         // Grow or shrink to the contents (a long path, an error, a question).
         if !embedded && height > 0.0 && (height - self.size.y).abs() > 1.0 {
             self.size.y = height;
