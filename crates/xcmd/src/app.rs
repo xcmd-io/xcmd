@@ -63,6 +63,8 @@ enum Pending {
     /// `delete`, `copy` or `move` of items of folder `dir`, from tab `uid`
     /// (its dialog has the details).
     Op { uid: u64, dir: String },
+    /// `roots` of plugin number n, for the drive menu.
+    Roots(usize),
 }
 
 /// What the open prompt dialog asks for.
@@ -176,6 +178,10 @@ pub struct XcmdApp {
     settings_dirty: Option<Instant>,
     /// Opens files with their default apps.
     opener: crate::os_open::Opener,
+    /// The drive menu (▾ after a tab strip's "+", Alt+F1 / Alt+F2).
+    drives: crate::drives::DriveMenu,
+    /// Where each side's ▾ was drawn last: the menu opens under it.
+    drive_buttons: [Rect; 2],
     /// The last key pressed was an Alt shortcut (Alt+., Alt+←…): the text
     /// Windows makes of it (a ".") is not typing.
     after_alt_key: bool,
@@ -294,6 +300,8 @@ impl XcmdApp {
             settings_dirty: None,
             opener: crate::os_open::Opener::new(cc.egui_ctx.clone()),
             after_alt_key: false,
+            drives: Default::default(),
+            drive_buttons: [Rect::NOTHING; 2],
         };
         for (side, path) in start {
             app.navigate(side, path, None);
@@ -461,7 +469,7 @@ impl XcmdApp {
         self.pending.retain(|_, p| match p {
             Pending::List(u) | Pending::Details(u, ..) => *u != closed.uid,
             // Still applied to other tabs showing the folder.
-            Pending::Mkdir { .. } | Pending::Rename { .. } | Pending::Op { .. } => true,
+            Pending::Mkdir { .. } | Pending::Rename { .. } | Pending::Op { .. } | Pending::Roots(_) => true,
         });
         let path = closed.listing.path.clone();
         if closed.listing.row_count() > 0 || closed.listing.state == LoadState::Complete {
@@ -730,6 +738,7 @@ impl XcmdApp {
                 }
             }
             Response::Done { id, path, parent, name } => match self.pending.remove(&id) {
+                Some(Pending::Roots(plugin)) => self.drives.finished(plugin),
                 Some(Pending::Mkdir { uid, dir, .. }) => self.mkdir_done(id, uid, &dir, name),
                 Some(Pending::Rename { uid, dir, old }) => self.rename_done(id, uid, &dir, &old, name),
                 Some(Pending::Op { uid, dir }) => self.op_finished(id, uid, &dir, path, None),
@@ -758,6 +767,7 @@ impl XcmdApp {
                 _ => {}
             },
             Response::Error { id, message, code } => match self.pending.remove(&id) {
+                Some(Pending::Roots(plugin)) => self.drives.failed(plugin, message),
                 Some(Pending::Mkdir { uid, dir, typed }) => self.mkdir_failed(id, uid, &dir, &typed, code, message),
                 Some(Pending::Rename { uid, dir, .. }) => self.rename_failed(id, uid, &dir, code, message),
                 Some(Pending::Op { uid, dir }) => self.op_finished(id, uid, &dir, None, Some((code, message))),
@@ -830,7 +840,40 @@ impl XcmdApp {
                     self.announce(msg);
                 }
             }
+            Response::Roots { id, group, items } => {
+                if let Some(&Pending::Roots(plugin)) = self.pending.get(&id) {
+                    self.drives.set(plugin, group, items);
+                }
+            }
             Response::Hello { .. } => {}
+        }
+    }
+
+    /// ▾ or Alt+F1 / Alt+F2: opens (or closes) the drive menu of `side`
+    /// and asks the plugins for their places; what they said last time is
+    /// shown meanwhile.
+    fn toggle_drives(&mut self, side: usize, keyboard: bool) {
+        if self.drives.side() == Some(side) {
+            self.drives.close();
+            return;
+        }
+        self.palette.close();
+        self.status.close();
+        let p = self.panel(side);
+        let current = (p.plugin, p.listing.path.clone());
+        self.drives.open(side, self.drive_buttons[side], current, keyboard);
+        // One plugin for now; each further one gets its own group.
+        let Some(host) = &self.host else { return };
+        if !host.info.supports(op::ROOTS) {
+            return;
+        }
+        let id = host.next_id();
+        self.drives.loading(0, &host.info.name);
+        match host.send(&Request::Roots { id }) {
+            Ok(()) => {
+                self.pending.insert(id, Pending::Roots(0));
+            }
+            Err(e) => self.drives.failed(0, e.to_string()),
         }
     }
 
@@ -1820,6 +1863,8 @@ impl XcmdApp {
             CommandId::DeselectPattern => self.start_select(ctx, false),
             CommandId::DeletePermanently => self.start_delete(ctx, true),
             CommandId::SwitchPanel => self.active = 1 - a,
+            CommandId::DrivesLeft => self.toggle_drives(0, true),
+            CommandId::DrivesRight => self.toggle_drives(1, true),
             CommandId::SwapPanels => {
                 // Requests are routed by tab uid, so nothing else to fix up.
                 self.sides.swap(0, 1);
@@ -1934,6 +1979,7 @@ impl XcmdApp {
             || self.prompts.iter().any(|o| o.win.embedded && o.prompt.has_focus)
             || self.ops.iter().any(|o| o.win.embedded && o.dlg.has_focus)
             || self.settings_win.as_ref().is_some_and(|w| w.win.embedded && w.has_focus())
+            || self.drives.is_open()
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
@@ -2314,6 +2360,22 @@ impl XcmdApp {
                 StatusAction::Announce(msg) => self.announce(msg),
             }
         }
+        for a in self.drives.show(ctx, &theme) {
+            match a {
+                crate::drives::DriveAction::Go { side, plugin, path, new_tab } => {
+                    // One plugin for now, so every place is the tabs' own. With
+                    // more, a place of another plugin will need a tab of it.
+                    debug_assert_eq!(plugin, self.panel(side).plugin, "one plugin for now");
+                    self.active = side;
+                    if new_tab {
+                        self.new_tab(side, path, true);
+                    } else {
+                        self.navigate(side, path, None);
+                    }
+                }
+                crate::drives::DriveAction::Announce(msg) => self.announce(msg),
+            }
+        }
 
         let text = self.plugin_error.clone().unwrap_or_else(|| self.announcement.clone());
         if !text.is_empty() {
@@ -2532,6 +2594,8 @@ impl eframe::App for XcmdApp {
         let dragged = crate::panel::dragged(ctx);
         let mut dropped = dragged.clone();
         let mut split = self.settings.split;
+        let drives_side = self.drives.side();
+        let mut drive_buttons = self.drive_buttons;
         egui::CentralPanel::default()
             .frame(
                 // Little room below: the status bar's own margin is the rest
@@ -2591,8 +2655,9 @@ impl eframe::App for XcmdApp {
                             filtered: t.listing.filter().is_some(),
                         })
                         .collect();
-                    let bar = tab_bar(col, i, &infos, side.current, i == active, hover, &theme);
+                    let bar = tab_bar(col, i, &infos, side.current, i == active, hover, drives_side == Some(i), &theme);
                     tab_actions.extend(bar.actions.into_iter().map(|a| (i, a)));
+                    drive_buttons[i] = bar.drives_button;
                     let attached = bar.attached;
                     side.cur_mut().tab_target = bar.current_target;
                     let pos = (n > 1).then_some((side.current + 1, n));
@@ -2601,6 +2666,7 @@ impl eframe::App for XcmdApp {
                     }
                 }
             });
+        self.drive_buttons = drive_buttons;
         if (split - self.settings.split).abs() > 1e-4 {
             self.settings.split = split;
             self.mark_settings_dirty();
@@ -2617,6 +2683,7 @@ impl eframe::App for XcmdApp {
                     let path = self.panel(i).listing.path.clone();
                     self.new_tab_at(i, path, None, true, true);
                 }
+                TabAction::Drives => self.toggle_drives(i, false),
                 TabAction::Drop(t) => {
                     if let Some(items) = dropped.take() {
                         let dst = self.sides[i].tabs[t].listing.path.clone();
@@ -2880,6 +2947,9 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
             Key::ArrowUp if !m.command => Some(R(C::GoUp)),
             Key::ArrowLeft if !m.command => Some(R(C::Back)),
             Key::ArrowRight if !m.command => Some(R(C::Forward)),
+            // The drive menus, as in Total Commander.
+            Key::F1 if !m.command => Some(R(C::DrivesLeft)),
+            Key::F2 if !m.command => Some(R(C::DrivesRight)),
             // As in Dolphin and Midnight Commander.
             Key::Period if !m.command => Some(R(C::ToggleHidden)),
             _ => None,

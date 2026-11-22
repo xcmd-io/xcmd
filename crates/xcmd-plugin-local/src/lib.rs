@@ -9,6 +9,7 @@ mod delete;
 mod job;
 mod paths;
 mod queue;
+mod roots;
 mod pe;
 mod trash;
 mod transfer;
@@ -116,6 +117,7 @@ pub fn run() {
                     flag.store(true, Ordering::Relaxed);
                 }
             }
+            Request::Roots { id } => spawn_job(&jobs, id, move |_| roots::run(id)),
             Request::Unknown { id, op } => {
                 send(&Response::error(id, code::UNSUPPORTED, format!("unsupported operation {op:?}")))
             }
@@ -148,7 +150,7 @@ pub fn info() -> PluginInfo {
         sep: std::path::MAIN_SEPARATOR.to_string(),
         home: home_dir(),
         columns: columns(),
-        ops: [op::MKDIR, op::RENAME, op::DELETE, op::TRASH, op::COPY, op::MOVE].map(String::from).to_vec(),
+        ops: [op::MKDIR, op::RENAME, op::DELETE, op::TRASH, op::COPY, op::MOVE, op::ROOTS].map(String::from).to_vec(),
         names: name_rules(),
         local: true,
     }

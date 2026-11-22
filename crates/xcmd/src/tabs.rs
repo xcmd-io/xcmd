@@ -51,6 +51,9 @@ const PAD_L: f32 = 12.0;
 /// Icon width plus the gap before the label.
 const ICON: f32 = 14.0 + 7.0;
 const CLOSE: f32 = 16.0;
+/// Width of ▾ (the drive menu), right after "+" and as wide, as in
+/// Windows Terminal.
+const DROP_W: f32 = BAR_H;
 const PAD_R: f32 = 6.0;
 const CLICK: Sense = Sense::CLICK;
 /// Tabs are also dragged, to reorder them.
@@ -157,6 +160,8 @@ pub enum TabAction {
     MoveToOther { from: usize, to: usize },
     /// Dragged items were dropped onto this tab: into its folder.
     Drop(usize),
+    /// ▾ after "+": the drive menu.
+    Drives,
 }
 
 pub struct TabInfo {
@@ -186,6 +191,7 @@ pub fn tab_bar(
     current: usize,
     panel_active: bool,
     hover: bool,
+    drives_open: bool,
     theme: &Theme,
 ) -> TabBar {
     let mut actions = Vec::new();
@@ -194,9 +200,10 @@ pub fn tab_bar(
     // No item spacing: the panel starts right under the tabs.
     ui.spacing_mut().item_spacing.y = 0.0;
     let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_H), Sense::hover());
-    // "+" goes right after the last tab; when the tabs overflow it is pinned
-    // to the right edge (after the right scroll arrow), so it stays visible.
-    let pinned_plus = Rect::from_min_size(pos2(outer.right() - BAR_H, outer.top()), vec2(BAR_H, BAR_H));
+    // "+" (and ▾ after it) go right after the last tab; when the tabs
+    // overflow they are pinned to the right edge (after the right scroll
+    // arrow), so they stay visible.
+    let pinned_plus = Rect::from_min_size(pos2(outer.right() - BAR_H - DROP_W, outer.top()), vec2(BAR_H, BAR_H));
     let strip = Rect::from_min_max(outer.min, pos2(pinned_plus.left() - GAP, outer.bottom()));
     let font = FontId::proportional(13.0);
     let chrome = PAD_L + ICON + 8.0 + CLOSE + PAD_R;
@@ -548,7 +555,36 @@ pub fn tab_bar(
     if hover && plus.hovered() {
         plus.on_hover_text("New tab");
     }
-    TabBar { actions, attached, current_target }
+
+    // ▾: the drive menu.
+    let drop_rect = Rect::from_min_size(pos2(plus_rect.right(), outer.top()), vec2(DROP_W, BAR_H));
+    let menu = ui.interact(drop_rect, Id::unique(("xcmd-tab-drives", side)), CLICK);
+    let painter = ui.painter_at(drop_rect);
+    let lit = drives_open || (hover && menu.hovered());
+    if lit {
+        painter.rect_filled(lifted(drop_rect), 6.0, if drives_open { theme.selection } else { theme.hover });
+    }
+    let c = drop_rect.center() + vec2(0.0, 1.0);
+    let color = if lit { theme.text } else { theme.muted };
+    let stroke = Stroke::new(1.4_f32, color);
+    painter.line_segment([c + vec2(-3.5, -1.75), c + vec2(0.0, 1.75)], stroke);
+    painter.line_segment([c + vec2(0.0, 1.75), c + vec2(3.5, -1.75)], stroke);
+    let keys = if side == 0 { "Alt+F1" } else { "Alt+F2" };
+    ctx.accesskit_node_builder(menu.id, |b| {
+        b.set_role(accesskit::Role::Button);
+        b.set_label("Drives and places");
+        b.set_keyboard_shortcut(keys);
+        b.set_expanded(drives_open);
+        b.set_bounds(ak_rect(drop_rect));
+        b.add_action(accesskit::Action::Click);
+    });
+    if menu.clicked() {
+        actions.push(TabAction::Drives);
+    }
+    if hover && menu.hovered() && !drives_open {
+        menu.on_hover_text(format!("Drives and places ({keys})"));
+    }
+    TabBar { actions, attached, current_target, drives_button: drop_rect }
 }
 
 /// What `tab_bar` reports.
@@ -557,6 +593,8 @@ pub struct TabBar {
     /// The horizontal extent of the current tab as shown (None when it is
     /// scrolled out of view): the panel leaves its border open there.
     pub attached: Option<(f32, f32)>,
+    /// Where ▾ is: the drive menu opens under it.
+    pub drives_button: Rect,
     /// Dragged items are over the current tab: its panel is marked as the
     /// drop target, as when they are over the panel.
     pub current_target: bool,
@@ -739,7 +777,8 @@ fn draw_ghost(ui: &Ui, rect: Rect, label: &str, drives: bool, theme: &Theme) {
 }
 
 /// A disk drive: a flat box with a status light.
-fn drive_icon(p: &egui::Painter, c: egui::Pos2, color: egui::Color32) {
+/// The drive icon, for the list of drives (also the drive menu's headings).
+pub(crate) fn drive_icon(p: &egui::Painter, c: egui::Pos2, color: egui::Color32) {
     let body = Rect::from_center_size(c + vec2(0.0, 1.0), vec2(14.0, 9.0));
     p.rect_stroke(body, 2.0, Stroke::new(1.2_f32, color), egui::StrokeKind::Middle);
     p.circle_filled(pos2(body.right() - 3.5, body.center().y), 1.3, color);
@@ -785,7 +824,7 @@ mod tests {
             let view = crate::status::StatusView { tasks: &[], message: None };
             status.show(ui, &Theme::light(), &view);
             assert!((ui.available_rect_before_wrap().bottom() - (400.0 - crate::status::BAR_H)).abs() < 0.01);
-            tab_bar(ui, 0, &tabs, 0, true, true, &Theme::light());
+            tab_bar(ui, 0, &tabs, 0, true, true, false, &Theme::light());
         });
         let tree = output.platform_output.accesskit_update.take().expect("accessibility tree");
         output.drop_without_applying_deltas();

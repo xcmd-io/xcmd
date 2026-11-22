@@ -65,7 +65,7 @@ Response:
 ```json
 {"id":0,"type":"hello","name":"Local files","protocol":1,"sep":"\\",
  "home":"C:\\Users\\me","local":true,
- "ops":["mkdir","rename","delete","trash","copy","move"],
+ "ops":["mkdir","rename","delete","trash","copy","move","roots"],
  "names":{"forbidden":"<>:\"/\\|?*","reserved":["CON","PRN","AUX","NUL","COM1","LPT1"],
           "no_trailing":". ","max_len":255,"case_sensitive":false},
  "columns":[
@@ -83,7 +83,7 @@ Response:
 | sep      | Path separator                                                  |
 | home     | Path to open first                                              |
 | columns  | The columns, in display order (see below)                      |
-| ops      | Optional operations the plugin implements: `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move` (none = read-only) |
+| ops      | Optional operations the plugin implements: `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move` (none = read-only), and `roots` if it offers places for the drive menu |
 | names    | Which names it accepts for new and renamed items (see below)    |
 | local    | `true`: its paths are paths in this computer's file system (default `false`). xcmd then opens files with the system's default app itself, and lets items be dragged into other programs |
 
@@ -196,6 +196,50 @@ Responses — any number of `details`, then `done`:
 Answer every requested name, using `null` for values that don't exist, so
 that xcmd knows not to ask again. xcmd only asks for items that are visible on
 screen, so this can be arbitrarily expensive per item.
+
+### `roots` — places to start from
+
+```json
+{"id":9,"op":"roots"}
+```
+
+Only if the plugin announced `roots`. xcmd's drive menu (▾ after a tab
+strip's +, Alt+F1 / Alt+F2) lists the places each plugin offers, under a
+heading per plugin: the local drives, an FTP plugin's saved sites…
+
+Responses: one or more `roots`, then `done`:
+
+```json
+{"id":9,"type":"roots","group":"Drives","items":[
+  {"path":"C:\\","name":"C:\\","label":"Local Disk","kind":"drive"},
+  {"path":"Z:\\","name":"Z:\\","label":"Network Drive","kind":"network"}]}
+{"id":9,"type":"roots","group":"Drives","items":[
+  {"path":"C:\\","name":"C:\\","label":"Windows","kind":"drive"},
+  {"path":"Z:\\","name":"Z:\\","label":"\\\\nas\\share","kind":"network"}]}
+{"id":9,"type":"done","parent":null}
+```
+
+| member | meaning                                                         |
+|--------|-----------------------------------------------------------------|
+| group  | The heading the menu shows over these places (the plugin's `name` if empty) |
+| items  | The places, in the order to show them                           |
+
+| item member | meaning                                                    | default |
+|-------------|------------------------------------------------------------|---------|
+| path        | What xcmd `list`s when the place is chosen (required)      |         |
+| name        | Shown first, and typed to choose it from the keyboard (`C:\` by `c`) | path |
+| label       | Shown after the name, dimmed: a volume label, a share, a description | none |
+| kind        | What it is: `drive`, `removable`, `network`, `optical`, `home`, `root`, `folder`, or another word. xcmd shows every place as a folder (the group's heading has a drive icon); the kind is for later uses, such as ejecting a USB stick | none |
+
+Each `roots` is the whole list so far and replaces the one before, so a
+plugin can answer at once with what it knows and again when something
+slow (a volume label, a sleeping network drive) has been read.
+
+The local plugin's places: on Windows the drives (heading "Drives"), with
+their kind at once and their volume labels (for network drives the share)
+in a second answer; CD drives are not read, so a disc doesn't spin up.
+Elsewhere (heading "Places"): `/`, the home folder, and mounted volumes
+(under `/media`, `/run/media` and `/mnt` on Linux, `/Volumes` on macOS).
 
 ### `cancel` — stop a running request
 
@@ -426,6 +470,10 @@ optional and lets xcmd react to the kind of failure:
   `copy` deselects it. When the request ends, however it ends, every tab
   showing the destination is read again, with the cursor on the item if
   there was only one.
+* Opening the drive menu sends `roots` to every plugin that offers it. What a
+  plugin answered last time is shown at once and replaced as the new
+  answers arrive. The place the panel is in (the one whose path is the
+  longest start of the panel's) is marked and lit first.
 * Opening a file (`Enter`, double-click) sends nothing to the plugin: for a
   `local` plugin xcmd hands the file's path to the system, which opens it
   with its default app. Files of other plugins can't be opened yet.

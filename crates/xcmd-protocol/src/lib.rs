@@ -48,6 +48,67 @@ pub mod op {
     pub const COPY: &str = "copy";
     /// Move items to another folder of the same plugin (`move`).
     pub const MOVE: &str = "move";
+    /// List the places to start from, for xcmd's drive menu (`roots`).
+    pub const ROOTS: &str = "roots";
+}
+
+/// Kinds of [`Root`]: what a place is. (xcmd shows every place as a
+/// folder; the kind is for later uses, such as ejecting a USB stick.)
+pub mod root {
+    /// A fixed disk, or a volume on one.
+    pub const DRIVE: &str = "drive";
+    /// A USB stick, a memory card…
+    pub const REMOVABLE: &str = "removable";
+    /// A network share or drive.
+    pub const NETWORK: &str = "network";
+    /// A CD, DVD or Blu-ray drive.
+    pub const OPTICAL: &str = "optical";
+    /// The user's home folder.
+    pub const HOME: &str = "home";
+    /// The top of the file system (`/`).
+    pub const ROOT: &str = "root";
+    /// Any other folder worth starting from.
+    pub const FOLDER: &str = "folder";
+}
+
+/// A place to start from, as the drive menu shows it: a drive, the home
+/// folder, a mounted volume…
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    /// What to `list`, in the plugin's form (e.g. `C:\`).
+    pub path: String,
+    /// The short name shown first, e.g. `C:` or `Home`.
+    pub name: String,
+    /// More about it, shown after the name: a volume label (`Windows`),
+    /// `Network`…
+    pub label: Option<String>,
+    /// What it is (see [`root`]).
+    pub kind: Option<String>,
+}
+
+impl Root {
+    pub fn new(path: impl Into<String>, name: impl Into<String>, kind: &str) -> Root {
+        Root { path: path.into(), name: name.into(), label: None, kind: Some(kind.to_owned()) }
+    }
+
+    fn write_json(&self, out: &mut String) {
+        let mut o = ObjWriter::new(std::mem::take(out));
+        o.str("path", &self.path);
+        o.str("name", &self.name);
+        if let Some(l) = &self.label {
+            o.str("label", l);
+        }
+        if let Some(k) = &self.kind {
+            o.str("kind", k);
+        }
+        *out = o.finish();
+    }
+
+    fn from_json(v: &Json) -> Option<Root> {
+        let s = |k: &str| v.get(k).and_then(Json::as_str).map(str::to_owned);
+        let path = s("path")?;
+        Some(Root { name: s("name").unwrap_or_else(|| path.clone()), path, label: s("label"), kind: s("kind") })
+    }
 }
 
 /// Kinds of `ask` a plugin can send during a long operation. xcmd shows
@@ -625,6 +686,9 @@ pub enum Request {
     /// answer later questions of the same kind the same way. No response of
     /// its own.
     Answer { id: u64, target: u64, q: u64, choice: String, all: bool },
+    /// `{"id":9,"op":"roots"}` — the places to start from (drives…), for
+    /// the drive menu. Answered with `roots`, then `done`.
+    Roots { id: u64 },
     /// Any op this version does not know; plugins answer with an `error`.
     Unknown { id: u64, op: String },
 }
@@ -641,6 +705,7 @@ impl Request {
             | Request::Delete { id, .. }
             | Request::Copy { id, .. }
             | Request::Answer { id, .. }
+            | Request::Roots { id }
             | Request::Unknown { id, .. } => id,
         }
     }
@@ -703,6 +768,7 @@ impl Request {
                 o.str("choice", choice);
                 o.raw("all", if *all { "true" } else { "false" });
             }
+            Request::Roots { .. } => o.str("op", "roots"),
             Request::Unknown { op, .. } => {
                 o.str("op", op);
             }
@@ -763,6 +829,7 @@ impl Request {
                 choice: s("choice").ok_or("missing \"choice\"")?,
                 all: v.get("all").and_then(Json::as_bool).unwrap_or(false),
             },
+            "roots" => Request::Roots { id },
             other => Request::Unknown { id, op: other.to_owned() },
         })
     }
@@ -827,6 +894,12 @@ pub enum Response {
         src: Option<ItemInfo>,
         dst: Option<ItemInfo>,
     },
+    /// `{"id":9,"type":"roots","group":"Drives","items":[{"path":"C:\\","name":"C:","label":"Windows","kind":"drive"}]}`
+    /// — the answer to `roots`: the places to start from, under a heading
+    /// of the plugin's choosing. Each `roots` is the whole list so far; a
+    /// later one replaces it (the plugin may send a quick list first, then
+    /// one with volume labels that take longer to read).
+    Roots { id: u64, group: String, items: Vec<Root> },
     /// `{"id":1,"type":"error","code":"access_denied","message":"Access denied"}`
     /// — ends a request. `code` is optional, see [`code`].
     Error { id: u64, message: String, code: Option<String> },
@@ -856,6 +929,7 @@ impl Response {
             | Response::Progress { id, .. }
             | Response::Item { id, .. }
             | Response::Ask { id, .. }
+            | Response::Roots { id, .. }
             | Response::Error { id, .. } => id,
         }
     }
@@ -995,6 +1069,19 @@ impl Response {
                     i.write_json(o.key("dst"));
                 }
             }
+            Response::Roots { group, items, .. } => {
+                o.str("type", "roots");
+                o.str("group", group);
+                let out = o.key("items");
+                out.push('[');
+                for (i, r) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    r.write_json(out);
+                }
+                out.push(']');
+            }
             Response::Error { message, code, .. } => {
                 o.str("type", "error");
                 if let Some(c) = code {
@@ -1097,6 +1184,11 @@ impl Response {
                 dst: ItemInfo::from_json(v.get("dst")),
             },
             "done" => Response::Done { id, path: s("path"), parent: s("parent"), name: s("name") },
+            "roots" => Response::Roots {
+                id,
+                group: s("group").unwrap_or_default(),
+                items: v.get("items").and_then(Json::as_array).unwrap_or_default().iter().filter_map(Root::from_json).collect(),
+            },
             "error" => Response::Error {
                 id,
                 message: s("message").unwrap_or_else(|| "unknown error".into()),
@@ -1195,6 +1287,7 @@ mod tests {
             Request::Delete { id: 6, path: "/x".into(), names: vec!["a".into(), "b c".into()], trash: true },
             Request::Delete { id: 6, path: "/x".into(), names: vec![], trash: false },
             Request::Answer { id: 7, target: 6, q: 1, choice: "skip".into(), all: true },
+            Request::Roots { id: 9 },
             Request::Copy {
                 id: 8,
                 path: "C:\\a".into(),
@@ -1210,6 +1303,15 @@ mod tests {
             assert!(!line.contains('\n'));
             assert_eq!(Request::from_line(&line).unwrap(), r, "{line}");
         }
+    }
+
+    #[test]
+    fn roots_with_only_a_path() {
+        let line = r#"{"id":9,"type":"roots","group":"Places","items":[{"path":"/"},{"name":"no path"},{"path":"/home/me","name":"Home","kind":"home","x":1}]}"#;
+        let Response::Roots { group, items, .. } = Response::from_line(line).unwrap() else { panic!() };
+        assert_eq!(group, "Places");
+        assert_eq!(items, [Root { path: "/".into(), name: "/".into(), label: None, kind: None }, Root::new("/home/me", "Home", root::HOME)]);
+        assert_eq!(Request::from_line(r#"{"id":9,"op":"roots"}"#).unwrap(), Request::Roots { id: 9 });
     }
 
     #[test]
@@ -1304,6 +1406,15 @@ mod tests {
                 dst: None,
             },
             Response::Error { id: 1, message: "nope".into(), code: None },
+            Response::Roots {
+                id: 9,
+                group: "Drives".into(),
+                items: vec![
+                    Root { label: Some("Windows".into()), ..Root::new("C:\\", "C:", root::DRIVE) },
+                    Root { path: "\\\\nas\\share".into(), name: "share".into(), label: None, kind: None },
+                ],
+            },
+            Response::Roots { id: 9, group: String::new(), items: vec![] },
             Response::Error { id: 1, message: "Folder not found".into(), code: Some(code::NOT_FOUND.into()) },
         ];
         for r in resps {

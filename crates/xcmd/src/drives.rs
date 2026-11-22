@@ -1,0 +1,501 @@
+//! The drive menu: ▾ right after a tab strip's "+" (or Alt+F1 / Alt+F2)
+//! lists the places to start from, grouped by plugin under a heading each
+//! plugin chooses: the local drives now, later what other plugins offer
+//! (FTP sites, cloud storage…). Choosing one shows it in the panel's current
+//! tab; Ctrl+Enter, Ctrl+click or a middle-click opens it in a new tab.
+//!
+//! The places of each plugin are remembered, so the menu shows them at once
+//! when it opens again, while the plugins are asked again (a USB stick may
+//! have come or gone).
+
+use eframe::egui::{
+    self, accesskit, pos2, vec2, Align2, Context, FontId, Id, Key, Margin, Modifiers, Order, Rect, Sense, Stroke,
+};
+use xcmd_protocol::Root;
+
+use crate::theme::Theme;
+
+const WIDTH: f32 = 300.0;
+const ROW_H: f32 = 30.0;
+const HEADING_H: f32 = 24.0;
+/// The tab strip's font size: a place reads as it will on its tab.
+const FONT: f32 = 13.0;
+
+/// The places one plugin offers.
+struct Group {
+    plugin: usize,
+    /// The heading, as the plugin names it (until it answers: its name).
+    name: String,
+    places: Vec<Root>,
+    state: State,
+}
+
+#[derive(PartialEq)]
+enum State {
+    Loading,
+    Done,
+    Failed(String),
+}
+
+struct Open {
+    side: usize,
+    /// The ▾ button the menu hangs from.
+    anchor: Rect,
+    /// The row lit for the keyboard: (group, place).
+    lit: Option<(usize, usize)>,
+    /// Where the panel is now, to mark its place (and light it first).
+    current: (usize, String),
+    /// The keyboard is used: lit rows take the focus (for screen readers).
+    keyboard: bool,
+    /// Just opened: the click that opened it is not a click outside.
+    fresh: bool,
+}
+
+pub enum DriveAction {
+    /// Show `path` of `plugin` in the side's current tab, or a new one.
+    Go { side: usize, plugin: usize, path: String, new_tab: bool },
+    Announce(String),
+}
+
+#[derive(Default)]
+pub struct DriveMenu {
+    open: Option<Open>,
+    groups: Vec<Group>,
+}
+
+impl DriveMenu {
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// The side whose menu is open.
+    pub fn side(&self) -> Option<usize> {
+        self.open.as_ref().map(|o| o.side)
+    }
+
+    /// Opens the menu of `side` under `anchor`. `current`: the plugin and
+    /// path the side shows.
+    pub fn open(&mut self, side: usize, anchor: Rect, current: (usize, String), keyboard: bool) {
+        self.open = Some(Open { side, anchor, lit: None, current, keyboard, fresh: true });
+        self.light_current();
+    }
+
+    pub fn close(&mut self) {
+        self.open = None;
+    }
+
+    /// Plugin `plugin` (called `name`) is being asked for its places.
+    pub fn loading(&mut self, plugin: usize, name: &str) {
+        match self.groups.iter_mut().find(|g| g.plugin == plugin) {
+            Some(g) => g.state = State::Loading,
+            None => {
+                self.groups.push(Group { plugin, name: name.to_owned(), places: Vec::new(), state: State::Loading });
+                self.groups.sort_by_key(|g| g.plugin);
+            }
+        }
+    }
+
+    /// Its places (each answer replaces the last).
+    pub fn set(&mut self, plugin: usize, heading: String, places: Vec<Root>) {
+        let lit_path = self.lit_place().map(|r| r.path.clone());
+        if let Some(g) = self.groups.iter_mut().find(|g| g.plugin == plugin) {
+            if !heading.is_empty() {
+                g.name = heading;
+            }
+            g.places = places;
+        }
+        // Keep the same place lit, or light the current one.
+        let found = lit_path.and_then(|p| self.find(|r| r.path == p));
+        match (found, self.open.is_some()) {
+            (Some(at), true) => {
+                if let Some(o) = self.open.as_mut() {
+                    o.lit = Some(at);
+                }
+            }
+            _ => self.light_current(),
+        }
+    }
+
+    pub fn finished(&mut self, plugin: usize) {
+        if let Some(g) = self.groups.iter_mut().find(|g| g.plugin == plugin) {
+            g.state = State::Done;
+        }
+    }
+
+    pub fn failed(&mut self, plugin: usize, message: String) {
+        if let Some(g) = self.groups.iter_mut().find(|g| g.plugin == plugin) {
+            g.state = State::Failed(message);
+        }
+    }
+
+    fn find(&self, f: impl Fn(&Root) -> bool) -> Option<(usize, usize)> {
+        self.groups.iter().enumerate().find_map(|(gi, g)| g.places.iter().position(&f).map(|pi| (gi, pi)))
+    }
+
+    fn lit_place(&self) -> Option<&Root> {
+        let (g, p) = self.open.as_ref()?.lit?;
+        self.groups.get(g)?.places.get(p)
+    }
+
+    /// The place the panel is in: the one whose path is the longest start
+    /// of the panel's (ignoring case: drive letters, macOS, Windows).
+    fn current_place(&self) -> Option<(usize, usize)> {
+        let (plugin, path) = &self.open.as_ref()?.current;
+        let path = path.to_lowercase();
+        let mut best: Option<((usize, usize), usize)> = None;
+        for (gi, g) in self.groups.iter().enumerate().filter(|(_, g)| g.plugin == *plugin) {
+            for (pi, r) in g.places.iter().enumerate() {
+                let p = r.path.to_lowercase();
+                let inside = path == p
+                    || (path.starts_with(&p)
+                        && (p.ends_with(['/', '\\']) || path[p.len()..].starts_with(['/', '\\'])));
+                if inside && best.is_none_or(|(_, len)| p.len() > len) {
+                    best = Some(((gi, pi), p.len()));
+                }
+            }
+        }
+        best.map(|(at, _)| at)
+    }
+
+    fn light_current(&mut self) {
+        let at = self.current_place().or_else(|| self.all().next());
+        if let Some(o) = self.open.as_mut() {
+            o.lit = at;
+        }
+    }
+
+    /// Every place, in menu order.
+    fn all(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.groups.iter().enumerate().flat_map(|(gi, g)| (0..g.places.len()).map(move |pi| (gi, pi)))
+    }
+
+    /// ↑ / ↓ / Home / End: `step` places on, wrapping round (`isize::MIN`:
+    /// the first, `isize::MAX`: the last).
+    fn step(&mut self, step: isize) {
+        let all: Vec<(usize, usize)> = self.all().collect();
+        if all.is_empty() {
+            return;
+        }
+        let Some(o) = self.open.as_mut() else { return };
+        let n = all.len() as isize;
+        let at = o.lit.and_then(|l| all.iter().position(|&a| a == l)).map(|i| i as isize);
+        let next = match (step, at) {
+            (isize::MIN, _) => 0,
+            (isize::MAX, _) => n - 1,
+            (s, Some(i)) => (i + s).rem_euclid(n),
+            (s, None) => if s > 0 { 0 } else { n - 1 },
+        };
+        o.lit = Some(all[next as usize]);
+        o.keyboard = true;
+    }
+
+    /// A letter typed: the places whose name starts with it (`c` for `C:`).
+    /// One: chosen at once, as in Total Commander's Alt+F1; several: the
+    /// next of them is lit.
+    fn letter(&mut self, c: char) -> Option<(usize, usize)> {
+        let c = c.to_lowercase().next()?;
+        let hits: Vec<(usize, usize)> = self
+            .all()
+            .filter(|&(g, p)| self.groups[g].places[p].name.to_lowercase().starts_with(c))
+            .collect();
+        let o = self.open.as_mut()?;
+        o.keyboard = true;
+        match hits.len() {
+            0 => None,
+            1 => Some(hits[0]),
+            _ => {
+                let after = o.lit.and_then(|l| hits.iter().position(|&h| h == l)).map_or(0, |i| (i + 1) % hits.len());
+                o.lit = Some(hits[after]);
+                None
+            }
+        }
+    }
+
+    fn go(&mut self, at: (usize, usize), new_tab: bool) -> Option<DriveAction> {
+        let side = self.open.as_ref()?.side;
+        let g = self.groups.get(at.0)?;
+        let r = g.places.get(at.1)?;
+        let action = DriveAction::Go { side, plugin: g.plugin, path: r.path.clone(), new_tab };
+        self.close();
+        Some(action)
+    }
+
+    /// Draws the open menu and handles its keys and clicks.
+    pub fn show(&mut self, ctx: &Context, theme: &Theme) -> Vec<DriveAction> {
+        let mut actions = Vec::new();
+        let Some(o) = self.open.as_ref() else { return actions };
+        if o.fresh {
+            actions.push(DriveAction::Announce(format!(
+                "{} panel: drives and places",
+                if o.side == 0 { "Left" } else { "Right" }
+            )));
+            // Leave the panel's cursor row, which holds the focus.
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+
+        // Keys.
+        let (up, down, home, end, enter, ctrl_enter, escape, tab, letters) = ctx.input_mut(|i| {
+            let mut letters = Vec::new();
+            i.events.retain(|e| match e {
+                egui::Event::Text(t) => {
+                    letters.extend(t.chars().filter(|c| c.is_alphanumeric()));
+                    false
+                }
+                _ => true,
+            });
+            (
+                i.count_and_consume_key(Modifiers::NONE, Key::ArrowUp),
+                i.count_and_consume_key(Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(Modifiers::NONE, Key::Home) || i.consume_key(Modifiers::NONE, Key::PageUp),
+                i.consume_key(Modifiers::NONE, Key::End) || i.consume_key(Modifiers::NONE, Key::PageDown),
+                i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::NONE, Key::Space),
+                i.consume_key(Modifiers::COMMAND, Key::Enter),
+                i.consume_key(Modifiers::NONE, Key::Escape),
+                i.consume_key(Modifiers::NONE, Key::Tab),
+                letters,
+            )
+        });
+        for _ in 0..up {
+            self.step(-1);
+        }
+        for _ in 0..down {
+            self.step(1);
+        }
+        if home {
+            self.step(isize::MIN);
+        }
+        if end {
+            self.step(isize::MAX);
+        }
+        for c in letters {
+            if let Some(at) = self.letter(c) {
+                actions.extend(self.go(at, false));
+                return actions;
+            }
+        }
+        let lit = self.open.as_ref().and_then(|o| o.lit);
+        if enter || ctrl_enter {
+            if let Some(at) = lit {
+                actions.extend(self.go(at, ctrl_enter));
+                return actions;
+            }
+        }
+        if escape || tab {
+            self.close();
+            return actions;
+        }
+
+        // The menu.
+        let Some(o) = self.open.as_mut() else { return actions };
+        let fresh = std::mem::replace(&mut o.fresh, false);
+        let (anchor, keyboard, side) = (o.anchor, o.keyboard, o.side);
+        let screen = ctx.viewport_rect();
+        // Hangs from ▾ with its right edge under ▾'s, as in Windows Terminal.
+        let x = (anchor.right() - WIDTH).min(screen.right() - WIDTH - 8.0).max(screen.left() + 8.0);
+        let current = self.current_place();
+        let mut chosen: Option<((usize, usize), bool)> = None;
+        let mut hovered: Option<(usize, usize)> = None;
+        let menu_id = Id::unique(("xcmd-drive-menu", side));
+        let area = egui::Area::new(Id::unique("xcmd-drive-menu-area"))
+            .order(Order::Foreground)
+            .fixed_pos(pos2(x, anchor.bottom() + 2.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).fill(theme.raised).corner_radius(10).inner_margin(Margin::same(6)).show(ui, |ui| {
+                    ui.set_width(WIDTH - 12.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ctx.accesskit_node_builder(menu_id, |b| {
+                        b.set_role(accesskit::Role::Menu);
+                        b.set_label(if side == 0 { "Left panel: drives and places" } else { "Right panel: drives and places" });
+                    });
+                    ui.scope_builder(egui::UiBuilder::new().accessibility_parent(menu_id), |ui| {
+                        if self.groups.is_empty() {
+                            note(ui, theme, "No places to show");
+                        }
+                        for (gi, g) in self.groups.iter().enumerate() {
+                            if gi > 0 {
+                                ui.add_space(4.0);
+                            }
+                            heading(ui, theme, &g.name, g.state == State::Loading);
+                            match &g.state {
+                                State::Failed(msg) if g.places.is_empty() => note(ui, theme, &format!("Error: {msg}")),
+                                State::Done if g.places.is_empty() => note(ui, theme, "Nothing here"),
+                                _ => {}
+                            }
+                            for (pi, r) in g.places.iter().enumerate() {
+                                let at = (gi, pi);
+                                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+                                let lit = lit == Some(at);
+                                if resp.hovered() {
+                                    hovered = Some(at);
+                                }
+                                place_row(ui, theme, rect, r, lit || resp.hovered(), lit && keyboard, current == Some(at));
+                                if lit && keyboard {
+                                    resp.request_focus();
+                                }
+                                let spoken = match &r.label {
+                                    Some(l) => format!("{}, {l}", r.name),
+                                    None => r.name.clone(),
+                                };
+                                let is_current = current == Some(at);
+                                ctx.accesskit_node_builder(resp.id, |b| {
+                                    b.set_role(accesskit::Role::MenuItem);
+                                    b.set_label(if is_current { format!("{spoken}, current") } else { spoken });
+                                    b.add_action(accesskit::Action::Click);
+                                });
+                                let new_tab = resp.middle_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.command));
+                                if resp.clicked() || resp.middle_clicked() {
+                                    chosen = Some((at, new_tab));
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+        if let Some(at) = hovered {
+            if let Some(o) = self.open.as_mut() {
+                if ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+                    o.lit = Some(at);
+                    o.keyboard = false;
+                }
+            }
+        }
+        if let Some((at, new_tab)) = chosen {
+            actions.extend(self.go(at, new_tab));
+            return actions;
+        }
+        // A click outside closes it (not the one that opened it, on ▾).
+        let outside = ctx.input(|i| {
+            i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p) && !anchor.contains(p))
+        });
+        if outside && !fresh {
+            self.close();
+        }
+        actions
+    }
+}
+
+/// A group's heading: a drive icon and the plugin's name for the group,
+/// lined up with the icons and names of its places.
+fn heading(ui: &mut egui::Ui, theme: &Theme, text: &str, loading: bool) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADING_H), Sense::hover());
+    let p = ui.painter();
+    // The same drive as on a tab showing the drives.
+    crate::tabs::drive_icon(p, pos2(rect.left() + 18.0, rect.center().y), theme.file_icon);
+    let r = p.text(pos2(rect.left() + 34.0, rect.center().y), Align2::LEFT_CENTER, text, FontId::proportional(FONT), theme.muted);
+    if loading {
+        crate::panel::spinner(p, pos2(r.right() + 12.0, rect.center().y), 4.5, theme.accent, ui.input(|i| i.time));
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    }
+    ui.ctx().accesskit_node_builder(Id::unique(("xcmd-drive-heading", text)), |b| {
+        b.set_role(accesskit::Role::Label);
+        b.set_label(text);
+    });
+}
+
+fn note(ui: &mut egui::Ui, theme: &Theme, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+    let g = crate::panel::elide_end(ui, text, FontId::proportional(FONT), theme.faint, rect.width() - 20.0);
+    ui.painter().galley(pos2(rect.left() + 10.0, rect.center().y - g.size().y / 2.0), g, theme.faint);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_row(ui: &egui::Ui, theme: &Theme, rect: Rect, r: &Root, lit: bool, focused: bool, current: bool) {
+    let p = ui.painter();
+    if lit {
+        p.rect_filled(rect, 6.0, theme.selection);
+    }
+    if focused {
+        p.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
+    }
+    let c = pos2(rect.left() + 18.0, rect.center().y);
+    // Each place is a folder to go into; the group's heading has the drive.
+    crate::panel::folder_icon(p, c, theme.folder, theme.folder_edge);
+    let name_x = rect.left() + 34.0;
+    let name = p.text(pos2(name_x, rect.center().y), Align2::LEFT_CENTER, &r.name, FontId::proportional(FONT), theme.text);
+    let right = if current {
+        // The place the panel is in: a dot at the right.
+        p.circle_filled(pos2(rect.right() - 12.0, rect.center().y), 3.0, theme.accent);
+        rect.right() - 24.0
+    } else {
+        rect.right() - 10.0
+    };
+    if let Some(label) = &r.label {
+        let x = name.right() + 10.0;
+        let g = crate::panel::elide_end(ui, label, FontId::proportional(FONT), theme.muted, (right - x).max(10.0));
+        p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, theme.muted);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xcmd_protocol::root;
+
+    fn menu(places: &[(&str, &str)], current: &str) -> DriveMenu {
+        let mut m = DriveMenu::default();
+        m.loading(0, "Local files");
+        m.set(0, "Drives".into(), places.iter().map(|(p, n)| Root::new(*p, *n, root::DRIVE)).collect());
+        m.open(0, Rect::NOTHING, (0, current.into()), true);
+        m
+    }
+
+    fn lit_path(m: &DriveMenu) -> Option<String> {
+        m.lit_place().map(|r| r.path.clone())
+    }
+
+    #[test]
+    fn lights_the_place_the_panel_is_in() {
+        let m = menu(&[("C:\\", "C:"), ("D:\\", "D:")], "d:\\Photos\\2026");
+        assert_eq!(lit_path(&m).as_deref(), Some("D:\\"));
+        let m = menu(&[("/", "/"), ("/home/me", "Home"), ("/home/me2", "Other")], "/home/me/src");
+        assert_eq!(lit_path(&m).as_deref(), Some("/home/me"), "the longest that contains it");
+        let m = menu(&[("/", "/"), ("/home/me", "Home")], "/home/me2");
+        assert_eq!(lit_path(&m).as_deref(), Some("/"), "/home/me2 is not inside /home/me");
+        let m = menu(&[("C:\\", "C:")], "");
+        assert_eq!(lit_path(&m).as_deref(), Some("C:\\"), "else the first");
+    }
+
+    #[test]
+    fn keys_move_and_letters_choose() {
+        let mut m = menu(&[("C:\\", "C:"), ("D:\\", "D:"), ("E:\\", "E:")], "C:\\");
+        m.step(1);
+        assert_eq!(lit_path(&m).as_deref(), Some("D:\\"));
+        m.step(-2);
+        assert_eq!(lit_path(&m).as_deref(), Some("E:\\"), "wraps round");
+        m.step(isize::MIN);
+        assert_eq!(lit_path(&m).as_deref(), Some("C:\\"));
+        let at = m.letter('e').unwrap();
+        match m.go(at, false) {
+            Some(DriveAction::Go { side: 0, plugin: 0, path, new_tab: false }) => assert_eq!(path, "E:\\"),
+            _ => panic!(),
+        }
+        assert!(!m.is_open(), "choosing closes it");
+
+        let mut m = menu(&[("/", "/"), ("/media/me/Music", "Music"), ("/mnt/media", "media")], "/");
+        assert!(m.letter('m').is_none(), "two start with m: the next is lit");
+        assert_eq!(lit_path(&m).as_deref(), Some("/media/me/Music"));
+        assert!(m.letter('M').is_none());
+        assert_eq!(lit_path(&m).as_deref(), Some("/mnt/media"));
+        assert!(m.letter('x').is_none());
+    }
+
+    #[test]
+    fn groups_by_plugin_and_keeps_places_between_openings() {
+        let mut m = menu(&[("C:\\", "C:")], "C:\\");
+        m.loading(1, "FTP");
+        m.set(1, String::new(), vec![Root::new("ftp://example.org/", "example.org", root::NETWORK)]);
+        assert_eq!(m.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Drives", "FTP"], "no heading given: the plugin's name");
+        m.step(1);
+        assert_eq!(lit_path(&m).as_deref(), Some("ftp://example.org/"), "↓ goes on into the next group");
+        m.failed(1, "offline".into());
+        m.close();
+        m.loading(0, "Local files");
+        m.open(1, Rect::NOTHING, (0, "C:\\".into()), false);
+        assert_eq!(lit_path(&m).as_deref(), Some("C:\\"), "shown at once, before the plugin answers again");
+        assert_eq!(m.side(), Some(1));
+    }
+}

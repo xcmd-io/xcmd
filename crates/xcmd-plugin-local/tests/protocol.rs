@@ -671,3 +671,29 @@ fn queues_operations_per_drive() {
     assert!(dir.join("c/small").exists() && !dir.join("b/small").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The drive menu's places: the plugin's own heading, then the list (on
+/// Windows a quick one first, then one with volume labels), then `done`.
+#[test]
+fn lists_places_to_start_from() {
+    let host = start();
+    assert!(host.info.supports(code_op::ROOTS));
+    let id = host.next_id();
+    host.send(&Request::Roots { id }).unwrap();
+    let resps = collect(&host, id);
+    assert!(matches!(resps.last(), Some(Response::Done { .. })), "{resps:?}");
+    let lists: Vec<_> = resps.iter().filter_map(|r| if let Response::Roots { group, items, .. } = r { Some((group, items)) } else { None }).collect();
+    assert!(!lists.is_empty() && lists.len() <= 2, "{resps:?}");
+    let (group, items) = lists.last().unwrap();
+    assert_eq!(group.as_str(), if cfg!(windows) { "Drives" } else { "Places" });
+    assert!(!items.is_empty());
+    for r in items.iter() {
+        assert!(std::path::Path::new(&r.path).is_absolute(), "{r:?}");
+        assert!(!r.name.is_empty() && r.kind.is_some(), "{r:?}");
+    }
+    if cfg!(unix) {
+        assert_eq!((items[0].path.as_str(), items[0].kind.as_deref()), ("/", Some("root")));
+    } else {
+        assert!(items.iter().all(|r| r.path.len() == 3 && r.path.ends_with(":\\") && r.name == r.path), "{items:?}");
+    }
+}

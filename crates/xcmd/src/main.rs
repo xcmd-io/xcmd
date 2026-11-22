@@ -6,6 +6,7 @@ mod op_dlg;
 mod os_drag;
 mod os_open;
 mod dialog;
+mod drives;
 mod fmt;
 mod fonts;
 mod palette;

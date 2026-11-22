@@ -265,6 +265,25 @@ panel's tab strip to move it there, with its folder, sort order and
 selection. `Esc` puts it back. `Ctrl+Shift+PgUp` / `Ctrl+Shift+PgDn` move the
 current tab left / right, and the palette has *Move tab to other panel*.
 
+## Drives
+
+Right after a tab strip's **+** is **▾**, as in Windows Terminal: it opens
+a menu of the places to start from, grouped under a heading per plugin.
+For now that is the local plugin: the drives on Windows (`C:\` *Windows*,
+`D:\` *USB Drive*, `Z:\` *\\nas\share*…); on Linux and macOS `/`, the home
+folder and mounted volumes. Plugins for other places (FTP, cloud storage…)
+will add their own groups. `Alt+F1` and `Alt+F2` open the menu of the left
+and right panel, as in Total Commander.
+
+The place the panel is in has a dot and is lit when the menu opens. `↑`
+`↓` `Home` `End` move, `Enter` (or a click) shows the place in the
+panel's current tab; `Ctrl+Enter`, `Ctrl+click` or a middle-click opens it
+in a new tab. Typing the first letter of a name chooses it at once (`d`
+for `D:\`); if several start with it, each press lights the next. `Esc`,
+`Tab` or a click elsewhere closes the menu. The places are asked for again
+each time it opens (a stick may have been plugged in), and what was there
+before is shown meanwhile.
+
 ## Themes and settings
 
 xcmd prefers installed system fonts (Segoe UI and Consolas on Windows) and
@@ -358,6 +377,7 @@ XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 | `Alt+←` / `Alt+→`, mouse back / forward buttons | Back / forward in the tab's history |
 | `Tab`                       | Switch panel                   |
 | `Ctrl+L`                    | Go to path (also `~/…` and paths relative to the current folder) |
+| `Alt+F1` / `Alt+F2`, ▾ after + | Drives and places of the left / right panel |
 | `Ctrl+R`                    | Refresh                        |
 | `F5`                        | Copy to the other panel        |
 | `F6`                        | Move to the other panel        |

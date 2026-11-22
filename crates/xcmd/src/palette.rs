@@ -57,6 +57,9 @@ pub enum CommandId {
     Filter,
     ClearFilter,
     SwitchPanel,
+    /// The drive menu of the left (right) panel.
+    DrivesLeft,
+    DrivesRight,
     SwapPanels,
     MirrorPanel,
     NewTab,
@@ -139,6 +142,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::Filter, title: "Filter the list…", keys: "Ctrl+F" },
     Command { id: CommandId::ClearFilter, title: "Clear the filter", keys: "Esc" },
     Command { id: CommandId::SwitchPanel, title: "Switch to other panel", keys: "Tab" },
+    Command { id: CommandId::DrivesLeft, title: "Drives and places: left panel…", keys: "Alt+F1" },
+    Command { id: CommandId::DrivesRight, title: "Drives and places: right panel…", keys: "Alt+F2" },
     Command { id: CommandId::MirrorPanel, title: "Show this folder in other panel", keys: "" },
     Command { id: CommandId::FolderToLeft, title: "Open folder in the left panel", keys: "Ctrl+←" },
     Command { id: CommandId::FolderToRight, title: "Open folder in the right panel", keys: "Ctrl+→" },
