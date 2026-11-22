@@ -199,6 +199,7 @@ fn local_plugin_command() -> Option<Command> {
 
 impl XcmdApp {
     pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings, restorer: Restorer) -> Self {
+        crate::fonts::install(&cc.egui_ctx);
         Theme::install(&cc.egui_ctx, settings.theme);
         cc.egui_ctx.set_zoom_factor(settings.zoom);
         let theme = Theme::current(&cc.egui_ctx);
@@ -1335,7 +1336,7 @@ impl XcmdApp {
         let pos = owner::cursor_pos(self.main_window)
             .map(|(x, y)| egui::pos2(x / ppp, y / ppp))
             .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
-        if pos.map_or(true, |p| ctx.screen_rect().contains(p)) {
+        if pos.map_or(true, |p| ctx.viewport_rect().contains(p)) {
             return false;
         }
         self.dragged_out = true; // once per drag, also where unsupported
@@ -1382,7 +1383,7 @@ impl XcmdApp {
             p.external_drop = !p.listing.path.is_empty();
             ctx.request_repaint(); // the pointer moves without telling us
         }
-        let paths: Vec<std::path::PathBuf> = dropped.into_iter().filter_map(|f| f.path).collect();
+        let paths: Vec<std::path::PathBuf> = dropped.into_iter().map(|f| f.path().to_owned()).collect();
         if !paths.is_empty() {
             self.drop_files(ctx, side, paths);
         }
@@ -1991,7 +1992,7 @@ impl XcmdApp {
             let (mut notches, mut pinch) = (0.0_f32, 1.0_f32);
             for e in &i.events {
                 match e {
-                    egui::Event::MouseWheel { unit, delta, modifiers } if modifiers.command || modifiers.ctrl => {
+                    egui::Event::MouseWheel { unit, delta, modifiers, .. } if modifiers.command || modifiers.ctrl => {
                         notches += match unit {
                             egui::MouseWheelUnit::Line => delta.y,
                             egui::MouseWheelUnit::Page => delta.y * 3.0,
@@ -2083,7 +2084,8 @@ impl XcmdApp {
         }
     }
 
-    fn status_bar(&mut self, ctx: &egui::Context) {
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = &ui.ctx().clone();
         let theme = self.theme.clone();
         let tasks = self.tasks();
         let message = match (&self.plugin_error, &self.toast) {
@@ -2095,7 +2097,7 @@ impl XcmdApp {
             tasks: &tasks,
             message,
         };
-        let actions = self.status.show(ctx, &theme, &view);
+        let actions = self.status.show(ui, &theme, &view);
         for a in actions {
             match a {
                 StatusAction::Run(cmd) => self.run(ctx, cmd),
@@ -2107,10 +2109,10 @@ impl XcmdApp {
 
         let text = self.plugin_error.clone().unwrap_or_else(|| self.announcement.clone());
         if !text.is_empty() {
-            ctx.accesskit_node_builder(egui::Id::new("xcmd-announce"), |b| {
+            ctx.accesskit_node_builder(egui::Id::unique("xcmd-announce"), |b| {
                 b.set_role(egui::accesskit::Role::Status);
                 b.set_live(egui::accesskit::Live::Polite);
-                b.set_name(text);
+                b.set_label(text);
             });
         }
     }
@@ -2260,7 +2262,8 @@ impl eframe::App for XcmdApp {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
 
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
         if self.main_window.is_none() {
             self.main_window = owner::native_handle(frame);
         }
@@ -2309,7 +2312,7 @@ impl eframe::App for XcmdApp {
         if let Some(v) = self.focus_viewport.take() {
             ctx.send_viewport_cmd_to(v, egui::ViewportCommand::Focus);
         }
-        self.status_bar(ctx);
+        self.status_bar(ui);
 
         let mut actions: Vec<(usize, PanelAction)> = Vec::new();
         let mut tab_actions: Vec<(usize, TabAction)> = Vec::new();
@@ -2322,9 +2325,9 @@ impl eframe::App for XcmdApp {
             .frame(
                 // Little room below: the status bar's own margin is the rest
                 // of the gap (see `status::BAR_H`).
-                egui::Frame::none().fill(theme.bg).inner_margin(Margin { left: 8.0, right: 8.0, top: 8.0, bottom: 2.0 }),
+                egui::Frame::NONE.fill(theme.bg).inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 2 }),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 let active = self.active;
                 let hover = self.mouse_mode;
                 let sides = &mut self.sides;
@@ -2341,7 +2344,7 @@ impl eframe::App for XcmdApp {
                     Rect::from_min_max(pos2(split_rect.right(), full.top()), full.max),
                 ];
                 // A little wider than the gap, so it's easy to hit.
-                let grip = ui.interact(split_rect.expand2(vec2(2.0, 0.0)), ui.id().with("xcmd-splitter"), Sense::click_and_drag());
+                let grip = ui.interact(split_rect.expand2(vec2(2.0, 0.0)), ui.scope_id().with("xcmd-splitter"), Sense::click_and_drag());
                 if grip.double_clicked() {
                     split = DEFAULT_SPLIT;
                 } else if grip.dragged() {
@@ -2488,14 +2491,14 @@ fn drag_label(ctx: &egui::Context, d: &DragItems, theme: &Theme) {
     let verb = drop_op(ctx.input(|i| i.modifiers)).verb();
     let text = format!("{verb} {what}");
     let hint = if verb == "Copy" { "Shift: move" } else { "" };
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("xcmd-drag-label")));
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("xcmd-drag-label")));
     let font = egui::FontId::proportional(12.5);
     let main = painter.layout_no_wrap(text, font.clone(), theme.text);
     let note = painter.layout_no_wrap(hint.to_owned(), font, theme.muted);
     let gap = if hint.is_empty() { 0.0 } else { 10.0 };
     let size = egui::vec2(main.size().x + gap + note.size().x + 20.0, 26.0);
     let rect = egui::Rect::from_min_size(pos + egui::vec2(16.0, 14.0), size);
-    painter.rect(rect, 6.0, theme.raised, egui::Stroke::new(1.0_f32, theme.border));
+    painter.rect(rect, 6.0, theme.raised, egui::Stroke::new(1.0_f32, theme.border), egui::StrokeKind::Middle);
     let y = rect.center().y - main.size().y / 2.0;
     let note_x = rect.left() + 10.0 + main.size().x + gap;
     painter.galley(egui::pos2(rect.left() + 10.0, y), main, theme.text);
@@ -2618,7 +2621,7 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
 }
 
 fn update_title(ctx: &egui::Context, path: &str) {
-    let id = egui::Id::new("xcmd-title");
+    let id = egui::Id::unique("xcmd-title");
     let last: Option<String> = ctx.data(|d| d.get_temp(id));
     if last.as_deref() != Some(path) {
         let title = if path.is_empty() { "Cross Commander".to_owned() } else { format!("{path} — Cross Commander") };

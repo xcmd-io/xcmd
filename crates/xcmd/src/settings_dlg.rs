@@ -249,27 +249,27 @@ impl State {
         ui.painter().rect_filled(side, 0.0, theme.panel);
         ui.painter().vline(side.right(), side.y_range(), Stroke::new(1.0_f32, theme.border));
         let mut search_focused = false;
-        ui.allocate_new_ui(UiBuilder::new().max_rect(side.shrink2(vec2(10.0, 12.0))), |ui| {
+        ui.scope_builder(UiBuilder::new().max_rect(side.shrink2(vec2(10.0, 12.0))), |ui| {
             let search = ui.add(
                 egui::TextEdit::singleline(&mut self.query)
                     .hint_text("Search settings")
                     .desired_width(ui.available_width())
-                    .margin(Margin::symmetric(8.0, 5.0)),
+                    .margin(Margin::symmetric(8, 5)),
             );
-            ctx.accesskit_node_builder(search.id, |b| b.set_name("Search settings"));
+            ctx.accesskit_node_builder(search.id, |b| b.set_label("Search settings"));
             if std::mem::take(&mut self.focus_search) {
                 search.request_focus();
             }
             search_focused = search.has_focus();
             ui.add_space(10.0);
 
-            let list_id = Id::new("xcmd-settings-sections");
+            let list_id = Id::unique("xcmd-settings-sections");
             ctx.accesskit_node_builder(list_id, |b| {
                 b.set_role(accesskit::Role::TabList);
-                b.set_name("Settings sections");
+                b.set_label("Settings sections");
             });
             ui.spacing_mut().item_spacing.y = 2.0;
-            ctx.with_accessibility_parent(list_id, || {
+            ui.scope_builder(UiBuilder::new().accessibility_parent(list_id), |ui| {
                 for (i, s) in Section::ALL.into_iter().enumerate() {
                     let hits = found.iter().filter(|e| e.section == s).count();
                     let selected = query.is_empty() && self.section == s;
@@ -284,7 +284,7 @@ impl State {
                     );
                     ctx.accesskit_node_builder(resp.id, |b| {
                         b.set_role(accesskit::Role::Tab);
-                        b.set_name(if query.is_empty() {
+                        b.set_label(if query.is_empty() {
                             s.label().to_owned()
                         } else {
                             format!("{}, {}", s.label(), crate::fmt::plural(hits, "result", "results"))
@@ -292,7 +292,7 @@ impl State {
                         b.set_selected(selected);
                         b.set_position_in_set(i + 1);
                         b.set_size_of_set(Section::ALL.len());
-                        b.set_default_action_verb(accesskit::DefaultActionVerb::Click);
+                        b.add_action(accesskit::Action::Click);
                     });
                     if resp.clicked() {
                         self.section = s;
@@ -314,9 +314,9 @@ impl State {
 
         // The section, or the search results.
         let body = Rect::from_min_max(pos2(side.right() + 1.0, full.top()), full.max);
-        ui.allocate_new_ui(UiBuilder::new().max_rect(body), |ui| {
+        ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
             egui::ScrollArea::vertical().id_salt("xcmd-settings-body").auto_shrink([false, false]).show(ui, |ui| {
-                egui::Frame::none().inner_margin(Margin { left: 26.0, right: 26.0, top: 20.0, bottom: 20.0 }).show(
+                egui::Frame::NONE.inner_margin(Margin { left: 26, right: 26, top: 20, bottom: 20 }).show(
                     ui,
                     |ui| {
                         ui.set_width(ui.available_width());
@@ -387,7 +387,7 @@ fn section_row(ui: &mut Ui, theme: &Theme, label: &str, selected: bool, dim: boo
         );
     }
     if resp.has_focus() {
-        p.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0_f32, theme.accent));
+        p.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
     }
     resp
 }
@@ -581,15 +581,15 @@ fn item(
 
 /// The accessible name of a button whose text is a symbol.
 fn ctx_name(ui: &Ui, r: &Response, name: &str) {
-    ui.ctx().accesskit_node_builder(r.id, |b| b.set_name(name));
+    ui.ctx().accesskit_node_builder(r.id, |b| b.set_label(name));
 }
 
 fn plugin_card(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>) {
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(theme.panel)
         .stroke(Stroke::new(1.0_f32, theme.border))
-        .rounding(8.0)
-        .inner_margin(Margin::same(14.0))
+        .corner_radius(8)
+        .inner_margin(Margin::same(14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -645,23 +645,23 @@ fn shortcut_row(ui: &mut Ui, theme: &Theme, c: &crate::palette::Command, first: 
     let mut x = rect.right();
     for (n, keys) in c.keys.split(", ").collect::<Vec<_>>().into_iter().rev().enumerate() {
         if n > 0 {
-            let g = ui.fonts(|f| f.layout_no_wrap("or".to_owned(), font.clone(), theme.muted));
+            let g = ui.fonts_mut(|f| f.layout_no_wrap("or".to_owned(), font.clone(), theme.muted));
             x -= g.size().x + 6.0;
             p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, theme.muted);
             x -= 6.0;
         }
-        let g = ui.fonts(|f| f.layout_no_wrap(keys.to_owned(), font.clone(), theme.text));
+        let g = ui.fonts_mut(|f| f.layout_no_wrap(keys.to_owned(), font.clone(), theme.text));
         let cap =
             Rect::from_min_size(pos2(x - g.size().x - 12.0, rect.center().y - 10.0), vec2(g.size().x + 12.0, 20.0));
-        p.rect(cap, 4.0, theme.raised, Stroke::new(1.0_f32, theme.border));
+        p.rect(cap, 4.0, theme.raised, Stroke::new(1.0_f32, theme.border), egui::StrokeKind::Middle);
         p.galley(pos2(cap.left() + 6.0, rect.center().y - g.size().y / 2.0), g, theme.text);
         x = cap.left();
     }
     // One readable line for a screen reader.
-    let id = Id::new(("xcmd-shortcut", c.title));
+    let id = Id::unique(("xcmd-shortcut", c.title));
     ui.ctx().accesskit_node_builder(id, |b| {
         b.set_role(accesskit::Role::Label);
-        b.set_name(format!("{}: {}", c.title, c.keys.replace(", ", " or ")));
+        b.set_label(format!("{}: {}", c.title, c.keys.replace(", ", " or ")));
     });
 }
 
@@ -671,7 +671,7 @@ fn segment(ui: &mut Ui, theme: &Theme, label: &str, on: bool) -> Response {
         if on { RichText::new(label).color(theme.text).strong() } else { RichText::new(label).color(theme.text) };
     let fill = if on { theme.selection } else { Color32::TRANSPARENT };
     let stroke = if on { Stroke::new(1.0_f32, theme.accent) } else { Stroke::new(1.0_f32, theme.border) };
-    let r = ui.add(egui::Button::new(text).fill(fill).stroke(stroke).rounding(6.0).min_size(vec2(66.0, 26.0)));
+    let r = ui.add(egui::Button::new(text).fill(fill).stroke(stroke).corner_radius(6).min_size(vec2(66.0, 26.0)));
     ui.ctx().accesskit_node_builder(r.id, |b| {
         b.set_role(accesskit::Role::RadioButton);
         b.set_toggled(if on { accesskit::Toggled::True } else { accesskit::Toggled::False });
@@ -694,13 +694,13 @@ fn switch(ui: &mut Ui, theme: &Theme, on: bool, name: &str) -> Response {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if resp.has_focus() {
-        p.rect_stroke(rect.expand(2.5), 13.0, Stroke::new(2.0_f32, theme.accent));
+        p.rect_stroke(rect.expand(2.5), 13.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
     }
     ui.ctx().accesskit_node_builder(resp.id, |b| {
         b.set_role(accesskit::Role::Switch);
-        b.set_name(name);
+        b.set_label(name);
         b.set_toggled(if on { accesskit::Toggled::True } else { accesskit::Toggled::False });
-        b.set_default_action_verb(accesskit::DefaultActionVerb::Click);
+        b.add_action(accesskit::Action::Click);
     });
     resp
 }

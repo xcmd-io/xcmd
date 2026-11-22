@@ -12,7 +12,7 @@
 
 use eframe::egui::{
     self, pos2, text::CCursor, text::CCursorRange, vec2, Align2, FontId, Id, Key, Margin, Modifiers, Response, RichText,
-    Rounding, Sense, Stroke, Ui,
+    CornerRadius, Sense, Stroke, Ui,
 };
 use xcmd_protocol::{ask, Choice, ItemInfo};
 
@@ -501,12 +501,12 @@ impl OpDialog {
 
         let d = self.dest.as_mut().expect("a transfer has a destination");
         caption(ui, theme, "To folder");
-        let dir_field = text_field(ui, theme, Id::new("xcmd-dest-dir").with(&self.path), &mut d.dir, &mut d.select[0]);
+        let dir_field = text_field(ui, theme, Id::unique("xcmd-dest-dir").with(&self.path), &mut d.dir, &mut d.select[0]);
         let mut fields = vec![dir_field];
         if let Some(name) = &mut d.name {
             ui.add_space(10.0);
             caption(ui, theme, if d.is_dir { "Folder name there" } else { "File name there" });
-            fields.push(text_field(ui, theme, Id::new("xcmd-dest-name").with(&self.path), name, &mut d.select[1]));
+            fields.push(text_field(ui, theme, Id::unique("xcmd-dest-name").with(&self.path), name, &mut d.select[1]));
         }
         if let Some(i) = d.focus.take() {
             fields[i.min(fields.len() - 1)].request_focus();
@@ -515,10 +515,10 @@ impl OpDialog {
             d.error = None;
         }
         let what = format!("{verb} {this}: ");
-        ctx.accesskit_node_builder(fields[0].id, |b| b.set_name(format!("{what}to folder")));
+        ctx.accesskit_node_builder(fields[0].id, |b| b.set_label(format!("{what}to folder")));
         if fields.len() > 1 {
             let label = if d.is_dir { "folder name there" } else { "file name there" };
-            ctx.accesskit_node_builder(fields[1].id, |b| b.set_name(format!("{what}{label}")));
+            ctx.accesskit_node_builder(fields[1].id, |b| b.set_label(format!("{what}{label}")));
         }
 
         // One line: what's wrong, or what will happen.
@@ -569,17 +569,17 @@ fn text_field(ui: &mut Ui, theme: &Theme, id: Id, text: &mut String, select: &mu
     let ctx = ui.ctx().clone();
     let focused = ctx.memory(|m| m.has_focus(id));
     let (border, width) = if focused { (theme.accent, 1.5_f32) } else { (theme.border, 1.0_f32) };
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(theme.panel)
         .stroke(Stroke::new(width, border))
-        .rounding(6.0)
-        .inner_margin(Margin::symmetric(9.0, 7.0))
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(9, 7))
         .show(ui, |ui| {
             let out = egui::TextEdit::singleline(text)
                 .id(id)
                 .font(FontId::proportional(14.0))
                 .text_color(theme.text)
-                .frame(false)
+                .frame(egui::Frame::NONE)
                 .desired_width(f32::INFINITY)
                 .show(ui);
             if let Some((a, b)) = select.take() {
@@ -588,7 +588,7 @@ fn text_field(ui: &mut Ui, theme: &Theme, id: Id, text: &mut String, select: &mu
                 state.store(&ctx, out.response.id);
                 ctx.request_repaint();
             }
-            out.response
+            out.response.response
         })
         .inner
 }
@@ -603,17 +603,17 @@ fn status_line(ui: &mut Ui, theme: &Theme, problem: Option<&str>, preview: Optio
             painter.circle_filled(c, 7.0, theme.error);
             painter.text(c, Align2::CENTER_CENTER, "!", FontId::proportional(11.0), theme.raised);
             let galley =
-                ui.fonts(|f| f.layout(msg.to_owned(), FontId::proportional(12.5), theme.error, line.width() - 20.0));
+                ui.fonts_mut(|f| f.layout(msg.to_owned(), FontId::proportional(12.5), theme.error, line.width() - 20.0));
             painter.galley(pos2(line.left() + 20.0, line.center().y - 8.0), galley, theme.error);
-            ui.ctx().accesskit_node_builder(Id::new("xcmd-op-status").with(key), |b| {
+            ui.ctx().accesskit_node_builder(Id::unique("xcmd-op-status").with(key), |b| {
                 b.set_role(egui::accesskit::Role::Status);
                 b.set_live(egui::accesskit::Live::Polite);
-                b.set_name(msg.to_owned());
+                b.set_label(msg.to_owned());
             });
         }
         None => {
             if let Some(p) = preview {
-                let galley = ui.fonts(|f| f.layout(p.to_owned(), FontId::proportional(12.5), theme.muted, line.width()));
+                let galley = ui.fonts_mut(|f| f.layout(p.to_owned(), FontId::proportional(12.5), theme.muted, line.width()));
                 painter.galley(pos2(line.left(), line.center().y - 8.0), galley, theme.muted);
             }
         }
@@ -624,12 +624,12 @@ fn status_line(ui: &mut Ui, theme: &Theme, problem: Option<&str>, preview: Optio
 fn progress_bar(ui: &mut Ui, theme: &Theme, fraction: Option<f32>) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, Rounding::same(3.0), theme.border);
+    p.rect_filled(rect, CornerRadius::same(3), theme.border);
     match fraction {
         Some(f) => {
             let mut fill = rect;
             fill.set_width((rect.width() * f.clamp(0.0, 1.0)).max(6.0));
-            p.rect_filled(fill, Rounding::same(3.0), theme.accent);
+            p.rect_filled(fill, CornerRadius::same(3), theme.accent);
         }
         None => {
             // Not known yet: a short segment sweeping across.
@@ -640,7 +640,7 @@ fn progress_bar(ui: &mut Ui, theme: &Theme, fraction: Option<f32>) {
                 egui::pos2(x.max(rect.left()), rect.top()),
                 egui::pos2((x + w).min(rect.right()), rect.bottom()),
             );
-            p.rect_filled(seg, Rounding::same(3.0), theme.accent);
+            p.rect_filled(seg, CornerRadius::same(3), theme.accent);
             ui.ctx().request_repaint();
         }
     }
@@ -673,11 +673,11 @@ fn compare(src: &ItemInfo, dst: &ItemInfo) -> Option<&'static str> {
 fn question_box(ui: &mut Ui, theme: &Theme, q: &mut Question, op: Op) {
     let edge = if q.kind == ask::ERROR { theme.error } else { theme.accent };
     let mut spoken = q.message.clone();
-    let inner = egui::Frame::none()
+    let inner = egui::Frame::NONE
         .fill(theme.panel)
         .stroke(Stroke::new(1.0_f32, theme.border))
-        .rounding(6.0)
-        .inner_margin(Margin { left: 14.0, right: 10.0, top: 10.0, bottom: 10.0 })
+        .corner_radius(6)
+        .inner_margin(Margin { left: 14, right: 10, top: 10, bottom: 10 })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.add(egui::Label::new(RichText::new(&q.message).size(13.5).color(theme.text)).wrap());
@@ -685,7 +685,7 @@ fn question_box(ui: &mut Ui, theme: &Theme, q: &mut Question, op: Op) {
                 ui.add_space(8.0);
                 let mine = if op == Op::Move { "Moving" } else { "Copying" };
                 let note = compare(src, dst);
-                egui::Grid::new(Id::new("xcmd-clash").with(q.q)).num_columns(2).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
+                egui::Grid::new(Id::unique("xcmd-clash").with(q.q)).num_columns(2).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
                     ui.label(RichText::new(mine).size(12.5).color(theme.muted));
                     let mut text = describe(src);
                     if let Some(n) = note {
@@ -709,13 +709,13 @@ fn question_box(ui: &mut Ui, theme: &Theme, q: &mut Question, op: Op) {
     let r = inner.response.rect;
     ui.painter().rect_filled(
         egui::Rect::from_min_max(r.left_top() + vec2(1.0, 1.0), egui::pos2(r.left() + 4.0, r.bottom() - 1.0)),
-        Rounding { nw: 5.0, sw: 5.0, ne: 0.0, se: 0.0 },
+        CornerRadius { nw: 5, sw: 5, ne: 0, se: 0 },
         edge,
     );
-    ui.ctx().accesskit_node_builder(Id::new("xcmd-op-question").with(q.q), |b| {
+    ui.ctx().accesskit_node_builder(Id::unique("xcmd-op-question").with(q.q), |b| {
         b.set_role(egui::accesskit::Role::Status);
         b.set_live(egui::accesskit::Live::Assertive);
-        b.set_name(spoken);
+        b.set_label(spoken);
     });
 }
 

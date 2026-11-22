@@ -52,9 +52,9 @@ const PAD_L: f32 = 12.0;
 const ICON: f32 = 14.0 + 7.0;
 const CLOSE: f32 = 16.0;
 const PAD_R: f32 = 6.0;
-const CLICK: Sense = Sense { click: true, drag: false, focusable: false };
+const CLICK: Sense = Sense::CLICK;
 /// Tabs are also dragged, to reorder them.
-const TAB_SENSE: Sense = Sense { click: true, drag: true, focusable: false };
+const TAB_SENSE: Sense = Sense::CLICK.union(Sense::DRAG);
 /// While a tab is dragged, the others slide aside in this time (seconds).
 const SLIDE_TIME: f32 = 0.12;
 /// A tab dragged this close to the strip's ends scrolls it.
@@ -81,11 +81,11 @@ struct TabDrag {
 }
 
 fn drag_id() -> Id {
-    Id::new("xcmd-tab-drag")
+    Id::unique("xcmd-tab-drag")
 }
 
 fn strip_id(side: usize) -> Id {
-    Id::new(("xcmd-tab-strip", side))
+    Id::unique(("xcmd-tab-strip", side))
 }
 
 /// A tab is being dragged (and not cancelled).
@@ -215,28 +215,28 @@ pub fn tab_bar(
     // No hover highlights under a dragged tab.
     let hover = hover && live.is_none();
     let drag_here = live.as_ref().is_some_and(|d| if d.side == side { !over_other } else { over_this });
-    let gen_id = Id::new(("xcmd-tab-gen", side));
+    let gen_id = Id::unique(("xcmd-tab-gen", side));
     let mut drop_to: Option<usize> = None;
     let mut start: Option<(usize, Rect)> = None;
 
     // Scroll the current tab into view when it changes (new, closed, switched).
-    let memo = Id::new(("xcmd-tabs-last", side));
+    let memo = Id::unique(("xcmd-tabs-last", side));
     let state = (current, tabs.len());
     let follow = ctx.data(|d| d.get_temp::<(usize, usize)>(memo)) != Some(state);
     ctx.data_mut(|d| d.insert_temp(memo, state));
 
-    let list_id = Id::new(("xcmd-tablist", side));
+    let list_id = Id::unique(("xcmd-tablist", side));
     ctx.accesskit_node_builder(list_id, |b| {
         b.set_role(accesskit::Role::TabList);
         b.set_bounds(ak_rect(outer));
-        b.set_name(if side == 0 { "Left panel tabs" } else { "Right panel tabs" });
+        b.set_label(if side == 0 { "Left panel tabs" } else { "Right panel tabs" });
     });
 
     // Natural tab widths decide whether the arrows are needed.
     let widths: Vec<f32> = tabs
         .iter()
         .map(|t| {
-            let text_w = ui.fonts(|f| f.layout_no_wrap(t.label.clone(), font.clone(), theme.text)).size().x;
+            let text_w = ui.fonts_mut(|f| f.layout_no_wrap(t.label.clone(), font.clone(), theme.text)).size().x;
             (text_w + chrome).clamp(MIN_W, MAX_W)
         })
         .collect();
@@ -254,7 +254,7 @@ pub fn tab_bar(
         Some(d) if d.side == side && over_other => -(widths[d.from] + GAP),
         _ => 0.0,
     };
-    let extra = ctx.animate_value_with_time(Id::new(("xcmd-tab-plus-shift", side, gen)), extra, SLIDE_TIME);
+    let extra = ctx.animate_value_with_time(Id::unique(("xcmd-tab-plus-shift", side, gen)), extra, SLIDE_TIME);
     let plus_rect = if overflow {
         pinned_plus
     } else {
@@ -270,7 +270,7 @@ pub fn tab_bar(
     };
 
     // Arrow buttons: a press scrolls one step, holding keeps scrolling.
-    let memo_id = Id::new(("xcmd-tabs-scroll-memo", side));
+    let memo_id = Id::unique(("xcmd-tabs-scroll-memo", side));
     let mut memo: ScrollMemo = ctx.data(|d| d.get_temp(memo_id)).unwrap_or_default();
     // Scrolled by other means (mouse wheel) during a glide: stop gliding.
     if let (Some(_), Some(set)) = (memo.goal, memo.last_set) {
@@ -282,7 +282,7 @@ pub fn tab_bar(
     let mut arrow_buttons = Vec::new();
     if let Some((left, right)) = arrows {
         for (dir, rect) in [(-1.0_f32, left), (1.0_f32, right)] {
-            let resp = ui.interact(rect, Id::new(("xcmd-tab-arrow", side, dir as i32)), CLICK);
+            let resp = ui.interact(rect, Id::unique(("xcmd-tab-arrow", side, dir as i32)), CLICK);
             let enabled = if dir < 0.0 { memo.offset > 0.5 } else { memo.offset < memo.max - 0.5 };
             // A click from assistive technology (no mouse involved) scrolls one
             // step; mouse clicks already scrolled when the button went down.
@@ -291,7 +291,7 @@ pub fn tab_bar(
                 memo.goal = Some((base + dir * ARROW_STEP).clamp(0.0, memo.max.max(0.0)));
             }
             if enabled && resp.is_pointer_button_down_on() {
-                let held_id = Id::new(("xcmd-tab-arrow-held", side, dir as i32));
+                let held_id = Id::unique(("xcmd-tab-arrow-held", side, dir as i32));
                 let now = ctx.input(|i| i.time);
                 let pressed = ctx.input(|i| i.pointer.primary_pressed());
                 if pressed {
@@ -344,8 +344,7 @@ pub fn tab_bar(
     let target = target.map(|t| t.clamp(0.0, memo.max.max(0.0)));
     memo.last_set = target;
 
-    #[allow(deprecated)] // allocate_ui_at_rect: kept for compatibility across egui versions
-    ui.allocate_ui_at_rect(scroll_rect, |ui| {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(scroll_rect), |ui| {
         // No scrollbar; the ordinary mouse wheel scrolls the strip sideways.
         ui.style_mut().always_scroll_the_only_direction = true;
         let mut area = egui::ScrollArea::horizontal()
@@ -358,7 +357,7 @@ pub fn tab_bar(
         let out = area.show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(GAP, 0.0);
             ui.horizontal(|ui| {
-                ctx.with_accessibility_parent(list_id, || {
+                ui.scope_builder(egui::UiBuilder::new().accessibility_parent(list_id), |ui| {
                     // The tabs' places; while a tab is dragged they are drawn
                     // shifted from them.
                     let slots: Vec<Rect> =
@@ -406,7 +405,7 @@ pub fn tab_bar(
                         if Some(i) == dragged {
                             continue; // drawn last, on top
                         }
-                        let dx = ctx.animate_value_with_time(Id::new(("xcmd-tab-shift", side, gen, i)), shift[i], SLIDE_TIME);
+                        let dx = ctx.animate_value_with_time(Id::unique(("xcmd-tab-shift", side, gen, i)), shift[i], SLIDE_TIME);
                         let rect = slots[i].translate(vec2(dx, 0.0));
                         let (target, resp) =
                             tab(ui, &ctx, side, i, t, rect, i == current, tabs.len(), panel_active, hover, theme, &mut actions);
@@ -431,7 +430,7 @@ pub fn tab_bar(
                             // Over the other strip, which shows it: only keep
                             // the drag alive here.
                             None => {
-                                let _ = ui.interact(slots[i], Id::new(("xcmd-tab", side, i)), TAB_SENSE);
+                                let _ = ui.interact(slots[i], Id::unique(("xcmd-tab", side, i)), TAB_SENSE);
                             }
                         }
                     }
@@ -441,7 +440,7 @@ pub fn tab_bar(
                 });
             });
         });
-        memo.offset = out.state.offset.x;
+        memo.offset = out.state.unclamped_offset().x;
         memo.max = (out.content_size.x - out.inner_rect.width()).max(0.0);
         ctx.data_mut(|d| d.insert_temp(memo_id, memo));
     });
@@ -478,8 +477,8 @@ pub fn tab_bar(
             ctx.data_mut(|m| {
                 m.remove::<TabDrag>(drag_id());
                 for s in 0..2 {
-                    let g: u64 = m.get_temp(Id::new(("xcmd-tab-gen", s))).unwrap_or(0);
-                    m.insert_temp(Id::new(("xcmd-tab-gen", s)), g + 1);
+                    let g: u64 = m.get_temp(Id::unique(("xcmd-tab-gen", s))).unwrap_or(0);
+                    m.insert_temp(Id::unique(("xcmd-tab-gen", s)), g + 1);
                 }
             });
             if !fresh.cancelled {
@@ -513,10 +512,10 @@ pub fn tab_bar(
         painter.line_segment([c + vec2(w, 0.0), c + vec2(-w, h)], stroke);
         ctx.accesskit_node_builder(resp.id, |b| {
             b.set_role(accesskit::Role::Button);
-            b.set_name(if dir < 0.0 { "Scroll tabs left" } else { "Scroll tabs right" });
+            b.set_label(if dir < 0.0 { "Scroll tabs left" } else { "Scroll tabs right" });
             b.set_bounds(ak_rect(rect));
             if enabled {
-                b.set_default_action_verb(accesskit::DefaultActionVerb::Click);
+                b.add_action(accesskit::Action::Click);
             } else {
                 b.set_disabled();
             }
@@ -524,7 +523,7 @@ pub fn tab_bar(
     }
 
     // "+" (new tab).
-    let plus = ui.interact(plus_rect, Id::new(("xcmd-tab-new", side)), CLICK);
+    let plus = ui.interact(plus_rect, Id::unique(("xcmd-tab-new", side)), CLICK);
     let painter = ui.painter_at(plus_rect);
     if hover && plus.hovered() {
         painter.rect_filled(lifted(plus_rect), 6.0, theme.hover);
@@ -536,9 +535,9 @@ pub fn tab_bar(
     painter.line_segment([c - vec2(0.0, 5.0), c + vec2(0.0, 5.0)], stroke);
     ctx.accesskit_node_builder(plus.id, |b| {
         b.set_role(accesskit::Role::Button);
-        b.set_name("New tab");
+        b.set_label("New tab");
         b.set_bounds(ak_rect(plus_rect));
-        b.set_default_action_verb(accesskit::DefaultActionVerb::Click);
+        b.add_action(accesskit::Action::Click);
     });
     if plus.clicked() {
         actions.push(TabAction::New);
@@ -582,10 +581,10 @@ fn tab(
 ) -> (bool, egui::Response) {
     let font = FontId::proportional(13.0);
     let chrome = PAD_L + ICON + 8.0 + CLOSE + PAD_R;
-    let resp = ui.interact(rect, Id::new(("xcmd-tab", side, i)), TAB_SENSE);
+    let resp = ui.interact(rect, Id::unique(("xcmd-tab", side, i)), TAB_SENSE);
     let close_rect =
         Rect::from_center_size(pos2(rect.right() - PAD_R - CLOSE / 2.0, rect.center().y), vec2(CLOSE, CLOSE));
-    let close = ui.interact(close_rect, Id::new(("xcmd-tab-close", side, i)), CLICK);
+    let close = ui.interact(close_rect, Id::unique(("xcmd-tab-close", side, i)), CLICK);
     let hovered = hover && (resp.hovered() || close.hovered());
     let painter = ui.painter(); // clipped to the scroll area
     // Items dragged over it that can go into its folder.
@@ -604,7 +603,7 @@ fn tab(
             (theme.border, 1.0)
         };
         let fill = Rect::from_min_max(rect.min, rect.max + vec2(0.0, 1.0));
-        let round = egui::Rounding { nw: TAB_ROUND, ne: TAB_ROUND, sw: 0.0, se: 0.0 };
+        let round = egui::epaint::CornerRadiusF32 { nw: TAB_ROUND, ne: TAB_ROUND, sw: 0.0, se: 0.0 };
         painter.rect_filled(fill, round, theme.panel);
         // Down to where the panel's border line runs (its middle).
         let half = width / 2.0;
@@ -621,7 +620,7 @@ fn tab(
     // panel, which then is marked too; see `tab_bar`); released: dropped.
     if drop_here {
         if !selected {
-            painter.rect_stroke(lifted(rect).shrink(1.0), 6.0, Stroke::new(2.0_f32, theme.accent));
+            painter.rect_stroke(lifted(rect).shrink(1.0), 6.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
         }
         ctx.set_cursor_icon(egui::CursorIcon::Copy);
         if ctx.input(|inp| inp.pointer.any_released()) {
@@ -646,7 +645,7 @@ fn tab(
         break_anywhere: true,
         overflow_character: Some('…'),
     };
-    let galley = ui.fonts(|f| f.layout_job(job));
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
     painter.galley(pos2(rect.left() + PAD_L + ICON, rect.center().y - galley.size().y / 2.0), galley, color);
 
     // Close button: always on the current tab, on others while hovered.
@@ -678,23 +677,23 @@ fn tab(
     let shown = |r: Rect| r.intersect(clip);
     ctx.accesskit_node_builder(resp.id, |b| {
         b.set_role(accesskit::Role::Tab);
-        b.set_name(format!("{}, {}", t.label, t.path));
+        b.set_label(format!("{}, {}", t.label, t.path));
         b.set_selected(selected);
         b.set_position_in_set(i + 1);
         b.set_size_of_set(count);
         if shown(rect).is_positive() {
             b.set_bounds(ak_rect(shown(rect)));
         }
-        b.set_default_action_verb(accesskit::DefaultActionVerb::Click);
+        b.add_action(accesskit::Action::Click);
     });
     ctx.accesskit_node_builder(close.id, |b| {
         b.set_role(accesskit::Role::Button);
-        b.set_name(format!("Close tab {}", t.label));
+        b.set_label(format!("Close tab {}", t.label));
         if shown(close_rect).is_positive() {
             b.set_bounds(ak_rect(shown(close_rect)));
         }
         if closable {
-            b.set_default_action_verb(accesskit::DefaultActionVerb::Click);
+            b.add_action(accesskit::Action::Click);
         } else {
             b.set_disabled();
         }
@@ -714,7 +713,7 @@ fn tab(
 /// A tab dragged in from the other panel: drawn where it would go.
 fn draw_ghost(ui: &Ui, rect: Rect, label: &str, drives: bool, theme: &Theme) {
     let painter = ui.painter();
-    painter.rect(lifted(rect), 6.0, theme.panel, Stroke::new(1.0_f32, theme.border_active));
+    painter.rect(lifted(rect), 6.0, theme.panel, Stroke::new(1.0_f32, theme.border_active), egui::StrokeKind::Middle);
     let icon_c = pos2(rect.left() + PAD_L + 7.0, rect.center().y);
     if drives {
         drive_icon(painter, icon_c, theme.file_icon);
@@ -729,14 +728,14 @@ fn draw_ghost(ui: &Ui, rect: Rect, label: &str, drives: bool, theme: &Theme) {
         break_anywhere: true,
         overflow_character: Some('…'),
     };
-    let galley = ui.fonts(|f| f.layout_job(job));
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
     painter.galley(pos2(rect.left() + PAD_L + ICON, rect.center().y - galley.size().y / 2.0), galley, theme.text);
 }
 
 /// A disk drive: a flat box with a status light.
 fn drive_icon(p: &egui::Painter, c: egui::Pos2, color: egui::Color32) {
     let body = Rect::from_center_size(c + vec2(0.0, 1.0), vec2(14.0, 9.0));
-    p.rect_stroke(body, 2.0, Stroke::new(1.2_f32, color));
+    p.rect_stroke(body, 2.0, Stroke::new(1.2_f32, color), egui::StrokeKind::Middle);
     p.circle_filled(pos2(body.right() - 3.5, body.center().y), 1.3, color);
     p.hline(body.left() + 2.5..=body.left() + 6.5, body.center().y, Stroke::new(1.0_f32, color.gamma_multiply(0.7)));
 }
@@ -750,6 +749,41 @@ mod tests {
     use super::*;
 
     const W: [f32; 3] = [100.0, 100.0, 100.0];
+
+    #[test]
+    fn tab_strip_exposes_tabs_under_the_accessible_list() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let tabs = [TabInfo {
+            drives: false,
+            label: "Home".to_owned(),
+            path: "home".to_owned(),
+            loading: false,
+            drop_ok: false,
+            drop_target: false,
+        }];
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 400.0))),
+            ..Default::default()
+        };
+        let mut status = crate::status::StatusBar::new();
+        let mut output = ctx.run_ui(input, |ui| {
+            let view = crate::status::StatusView { tasks: &[], message: None };
+            status.show(ui, &Theme::light(), &view);
+            assert!((ui.available_rect_before_wrap().bottom() - (400.0 - crate::status::BAR_H)).abs() < 0.01);
+            tab_bar(ui, 0, &tabs, 0, true, true, &Theme::light());
+        });
+        let tree = output.platform_output.accesskit_update.take().expect("accessibility tree");
+        output.drop_without_applying_deltas();
+        let list = tree.nodes.iter().find(|(_, node)| node.role() == accesskit::Role::TabList).expect("tab list");
+        assert!(list.1.children().iter().any(|id| {
+            tree.nodes.iter().find(|(node_id, _)| node_id == id).is_some_and(|(_, group)| {
+                group.children().iter().any(|child| {
+                    tree.nodes.iter().any(|(node_id, node)| node_id == child && node.role() == accesskit::Role::Tab)
+                })
+            })
+        }));
+    }
 
     #[test]
     fn drop_index_picks_the_nearest_place() {

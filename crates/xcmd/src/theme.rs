@@ -6,7 +6,7 @@
 //! the app asks egui which theme is in effect and paints with the matching
 //! [`Theme`] palette.
 
-use eframe::egui::{self, Color32, FontId, Rounding, Stroke, Style, TextStyle, ThemePreference};
+use eframe::egui::{self, Color32, FontId, CornerRadius, Stroke, Style, TextStyle, ThemePreference};
 
 /// What the user chose. Stored in the settings file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -172,8 +172,8 @@ impl Theme {
         v.extreme_bg_color = self.panel;
         v.faint_bg_color = self.panel;
         v.window_stroke = Stroke::new(1.0_f32, self.border);
-        v.window_rounding = Rounding::same(10.0);
-        v.menu_rounding = Rounding::same(8.0);
+        v.window_corner_radius = CornerRadius::same(10);
+        v.menu_corner_radius = CornerRadius::same(8);
         v.selection.bg_fill = self.selection;
         v.selection.stroke = Stroke::new(1.0_f32, self.text);
         v.widgets.noninteractive.fg_stroke.color = self.text;

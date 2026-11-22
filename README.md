@@ -176,6 +176,10 @@ current tab left / right, and the palette has *Move tab to other panel*.
 
 ## Themes and settings
 
+xcmd prefers installed system fonts (Segoe UI and Consolas on Windows) and
+keeps egui's bundled fonts as fallbacks. Text is still rendered with egui's
+grayscale antialiasing, not Windows ClearType.
+
 xcmd has a light and a dark theme. By default it **follows the system**
 setting, including when you switch the OS theme while xcmd is running. Use
 the palette (`Theme: follow system / light / dark` or `Toggle light / dark
@@ -225,7 +229,7 @@ motion" setting.
 
 ## Build and run
 
-Requires a recent stable Rust toolchain (1.80+).
+Requires Rust 1.100 or newer.
 
 ```sh
 cargo run --release

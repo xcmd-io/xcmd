@@ -24,10 +24,10 @@ const FOOTER_H: f32 = 26.0;
 /// While a folder is loading, re-sort at most this often.
 const REFRESH_EVERY: Duration = Duration::from_millis(100);
 /// Clickable but never takes keyboard focus (keys are handled globally).
-const CLICK: Sense = Sense { click: true, drag: false, focusable: false };
+const CLICK: Sense = Sense::CLICK;
 /// Rows can hold keyboard focus: the app keeps it on the cursor row so screen
 /// readers announce the item under the cursor.
-const ROW: Sense = Sense { click: true, drag: true, focusable: true };
+const ROW: Sense = Sense::CLICK.union(Sense::DRAG).union(Sense::FOCUSABLE);
 pub const UP_NAME: &str = "..";
 /// Middle-button autoscroll: moving this far from where the button went down
 /// turns a press into a drag (same as egui's click distance, so a drag never
@@ -539,7 +539,6 @@ impl Panel {
 
     // ---------------------------------------------------------------- UI --
 
-    #[allow(deprecated)] // allocate_ui_at_rect: kept for compatibility across egui versions
     /// `hover`: draw mouse-hover highlights (off while the keyboard is in use).
     /// `tab_pos`: (number, count) when the side has several tabs.
     #[allow(clippy::too_many_arguments)]
@@ -591,7 +590,7 @@ impl Panel {
         for (c, cell) in layout.cells.iter().enumerate() {
             let (x0, x1) = (cell.x0, cell.x1);
             let r = Rect::from_x_y_ranges(cols_rect.left() + x0 - 4.0..=cols_rect.left() + x1 + 4.0, cols_rect.y_range());
-            let resp = ui.interact(r, ui.id().with(("xcmd-col", idx, c)), CLICK);
+            let resp = ui.interact(r, ui.scope_id().with(("xcmd-col", idx, c)), CLICK);
             if hover && resp.hovered() && cell.sortable {
                 painter.rect_filled(r.shrink2(vec2(0.0, 2.0)), 4.0, theme.hover);
             }
@@ -623,9 +622,9 @@ impl Panel {
                     (true, true) => ", sorted descending",
                     _ => "",
                 };
-                b.set_name(format!("{}{state}", cell.label));
+                b.set_label(format!("{}{state}", cell.label));
                 if cell.sortable {
-                    b.set_default_action_verb(accesskit::DefaultActionVerb::Click);
+                    b.add_action(accesskit::Action::Click);
                 }
             });
         }
@@ -677,7 +676,7 @@ impl Panel {
         let stale_dim = self.listing.is_loading();
         self.cursor_row_id = None;
         let ctx = ui.ctx().clone();
-        let list_id = Id::new(("xcmd-list", idx));
+        let list_id = Id::unique(("xcmd-list", idx));
         ctx.accesskit_node_builder(list_id, |b| {
             b.set_role(accesskit::Role::ListBox);
             b.set_multiselectable();
@@ -690,25 +689,23 @@ impl Panel {
             if let LoadState::Failed(msg) = &self.listing.state {
                 name.push_str(&format!(", error: {msg}"));
             }
-            b.set_name(name);
+            b.set_label(name);
         });
-        ctx.with_accessibility_parent(list_id, || {
-            ui.allocate_ui_at_rect(list_rect, |ui| {
-                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-                // ScrollArea clips its content to its rect grown by
-                // `clip_rect_margin` (3 pt), which lets rows spill over the
-                // column header line and the footer line. Keep them inside.
-                ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
-                self.drop_row = None;
-                let out = scroll.show_rows(ui, ROW_H, n, |ui, range| {
-                    self.visible = range.clone();
-                    for i in range {
-                        self.row_ui(ui, idx, i, n, active, hover, &layout, &columns, theme, stale_dim, &mut actions);
-                    }
-                });
-                self.scroll_offset = out.state.offset.y;
-                self.viewport_h = out.inner_rect.height();
+        ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect).accessibility_parent(list_id), |ui| {
+            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+            // ScrollArea clips its content to its rect grown by
+            // `clip_rect_margin` (3 pt), which lets rows spill over the
+            // column header line and the footer line. Keep them inside.
+            ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
+            self.drop_row = None;
+            let out = scroll.show_rows(ui, ROW_H, n, |ui, range| {
+                self.visible = range.clone();
+                for i in range {
+                    self.row_ui(ui, idx, i, n, active, hover, &layout, &columns, theme, stale_dim, &mut actions);
+                }
             });
+            self.scroll_offset = out.state.unclamped_offset().y;
+            self.viewport_h = out.inner_rect.height();
         });
         self.autoscroll_after_rows(ui, &actions, theme);
         self.drop_ui(ui, outer, &painter, theme, &mut actions);
@@ -755,8 +752,10 @@ impl Panel {
                 i.pointer.any_pressed(),
                 i.pointer.any_down(),
                 i.pointer.any_released(),
-                i.raw_scroll_delta != egui::Vec2::ZERO
-                    || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })),
+                i.events.iter().any(|e| {
+                    matches!(e, egui::Event::MouseWheel { delta, .. } if *delta != egui::Vec2::ZERO)
+                        || matches!(e, egui::Event::Key { pressed: true, .. })
+                }),
                 i.pointer.latest_pos(),
             )
         });
@@ -827,7 +826,7 @@ impl Panel {
         } else {
             CursorIcon::ResizeVertical
         });
-        let p = ui.ctx().layer_painter(LayerId::new(Order::Foreground, Id::new(("xcmd-autoscroll", self.uid))));
+        let p = ui.ctx().layer_painter(LayerId::new(Order::Foreground, Id::unique(("xcmd-autoscroll", self.uid))));
         let c = a.origin;
         p.circle(c, 11.0, theme.panel, Stroke::new(1.0_f32, theme.muted));
         p.circle_filled(c, 1.5, theme.muted);
@@ -910,7 +909,7 @@ impl Panel {
 
         // Stable id per item, so focus stays on it while rows re-sort.
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
-        let resp = ui.interact(rect, Id::new(("xcmd-row", panel_idx, self.uid, &name)), ROW);
+        let resp = ui.interact(rect, Id::unique(("xcmd-row", panel_idx, self.uid, &name)), ROW);
         let painter = ui.painter_at(rect);
         let is_cursor = i == self.cursor;
         if is_cursor {
@@ -936,7 +935,7 @@ impl Panel {
                 block.max.y = rect.bottom() + 2.0;
             }
             let (top, bottom) = (if prev { 0.0 } else { 5.0 }, if next { 0.0 } else { 5.0 });
-            let rounding = egui::Rounding { nw: top, ne: top, sw: bottom, se: bottom };
+            let rounding = egui::epaint::CornerRadiusF32 { nw: top, ne: top, sw: bottom, se: bottom };
             // Lighter than the cursor's fill, which then stands out inside a run.
             painter.rect_filled(block, rounding, theme.accent.gamma_multiply(if theme.dark { 0.12 } else { 0.045 }));
             selection_edge = Some((block, top, bottom));
@@ -945,7 +944,7 @@ impl Panel {
             // Fill plus an outline: the outline gives the 3:1 contrast a
             // keyboard focus indicator needs; the fill alone would not.
             painter.rect_filled(row_rect, 5.0, theme.selection);
-            painter.rect_stroke(row_rect.shrink(0.75), 5.0, Stroke::new(1.5_f32, theme.accent));
+            painter.rect_stroke(row_rect.shrink(0.75), 5.0, Stroke::new(1.5_f32, theme.accent), egui::StrokeKind::Middle);
         } else if is_cursor {
             painter.rect_filled(row_rect, 5.0, theme.selection_inactive);
         } else if hover && resp.hovered() {
@@ -963,7 +962,7 @@ impl Panel {
             if over && self.drop_folder(i).is_some_and(|dst| d.can_drop(self.plugin, &dst, &self.sep)) {
                 self.drop_row = Some(i);
                 painter.rect_filled(row_rect, 5.0, theme.accent.gamma_multiply(if theme.dark { 0.25 } else { 0.12 }));
-                painter.rect_stroke(row_rect.shrink(1.0), 5.0, Stroke::new(2.0_f32, theme.accent));
+                painter.rect_stroke(row_rect.shrink(1.0), 5.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
             }
         }
         // The selection's bar: a shape, so being selected is not shown by
@@ -983,7 +982,7 @@ impl Panel {
             let round = |r: f32| if r > 0.0 { r + 1.0 } else { 0.0 };
             ui.painter().with_clip_rect(slice.intersect(ui.clip_rect())).rect_filled(
                 shape,
-                egui::Rounding { nw: round(top), sw: round(bottom), ne: 0.0, se: 0.0 },
+                egui::epaint::CornerRadiusF32 { nw: round(top), sw: round(bottom), ne: 0.0, se: 0.0 },
                 theme.accent,
             );
         }
@@ -1020,13 +1019,13 @@ impl Panel {
 
         ui.ctx().accesskit_node_builder(resp.id, |b| {
             b.set_role(accesskit::Role::ListBoxOption);
-            b.set_name(label);
+            b.set_label(label);
             // The cursor is where the keyboard focus is; "selected" is the
             // multi-selection.
             b.set_selected(marked);
             b.set_position_in_set(i + 1);
             b.set_size_of_set(count);
-            b.set_default_action_verb(accesskit::DefaultActionVerb::Open);
+            b.add_action(accesskit::Action::Click);
         });
 
         // A click that ended autoscroll, or the middle-click / release that
@@ -1169,7 +1168,7 @@ fn layout_line_styled(ui: &Ui, text: &str, font: FontId, color: Color32, italics
     let format = TextFormat { font_id: font, color, italics, ..Default::default() };
     let mut job = LayoutJob::single_section(text.to_owned(), format);
     job.wrap = TextWrapping { max_width, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-    ui.fonts(|f| f.layout_job(job))
+    ui.fonts_mut(|f| f.layout_job(job))
 }
 
 /// What a screen reader says for a row, e.g.
@@ -1212,7 +1211,7 @@ pub(crate) fn elide_end(ui: &Ui, text: &str, font: FontId, color: Color32, max_w
 
 /// Shortens a path from the left, by whole components: `…\dev\xcmd`.
 pub(crate) fn elide_start(ui: &Ui, text: &str, font: FontId, color: Color32, max_width: f32, sep: &str) -> Arc<Galley> {
-    let full = ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), color));
+    let full = ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font.clone(), color));
     if full.size().x <= max_width {
         return full;
     }
@@ -1220,7 +1219,7 @@ pub(crate) fn elide_start(ui: &Ui, text: &str, font: FontId, color: Color32, max
     while let Some(i) = rest.get(1..).and_then(|r| r.find(sep)).map(|i| i + 1) {
         rest = &rest[i..];
         let candidate = format!("…{rest}");
-        let g = ui.fonts(|f| f.layout_no_wrap(candidate, font.clone(), color));
+        let g = ui.fonts_mut(|f| f.layout_no_wrap(candidate, font.clone(), color));
         if g.size().x <= max_width {
             return g;
         }
@@ -1258,8 +1257,8 @@ pub fn folder_icon(p: &Painter, c: Pos2, color: Color32, edge: Option<Color32>) 
         }
         Some(edge) => {
             let stroke = Stroke::new(1.0_f32, edge);
-            p.rect(tab, 1.0, color, stroke);
-            p.rect(body, 2.0, color, stroke);
+            p.rect(tab, 1.0, color, stroke, egui::StrokeKind::Middle);
+            p.rect(body, 2.0, color, stroke, egui::StrokeKind::Middle);
             // Erase the body's top edge where the tab joins it, so the
             // outline traces one silhouette.
             let seam = Rect::from_min_max(
@@ -1273,7 +1272,7 @@ pub fn folder_icon(p: &Painter, c: Pos2, color: Color32, edge: Option<Color32>) 
 
 pub fn file_icon(p: &Painter, c: Pos2, color: Color32) {
     let r = Rect::from_center_size(c, vec2(10.0, 13.0));
-    p.rect_stroke(r, 2.0, Stroke::new(1.2_f32, color));
+    p.rect_stroke(r, 2.0, Stroke::new(1.2_f32, color), egui::StrokeKind::Middle);
     p.hline(r.left() + 2.5..=r.right() - 2.5, r.top() + 4.5, Stroke::new(1.0_f32, color.gamma_multiply(0.7)));
     p.hline(r.left() + 2.5..=r.right() - 2.5, r.top() + 7.5, Stroke::new(1.0_f32, color.gamma_multiply(0.7)));
 }
@@ -1300,7 +1299,7 @@ fn outline(painter: &egui::Painter, outer: Rect, attached: Option<(f32, f32)>, f
     let r = PANEL_ROUND;
     let square = attached.is_some_and(|(x0, _)| x0 <= outer.left() + 0.5);
     let nw = if square { 0.0 } else { r };
-    painter.rect_filled(outer, egui::Rounding { nw, ne: r, sw: r, se: r }, fill);
+    painter.rect_filled(outer, egui::epaint::CornerRadiusF32 { nw, ne: r, sw: r, se: r }, fill);
     // The stroke is drawn inside `outer` (egui centres strokes on the line),
     // so no part of it can be clipped by the surrounding area.
     border(painter, outer, attached, stroke);
@@ -1313,7 +1312,7 @@ fn border(painter: &egui::Painter, outer: Rect, attached: Option<(f32, f32)>, st
     let square = attached.is_some_and(|(x0, _)| x0 <= outer.left() + 0.5);
     let b = outer.shrink(stroke.width / 2.0);
     let Some((x0, x1)) = attached else {
-        painter.rect_stroke(b, r, stroke);
+        painter.rect_stroke(b, r, stroke, egui::StrokeKind::Middle);
         return;
     };
     // Clockwise from the tab's right edge round to its left edge.

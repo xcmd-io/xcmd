@@ -249,8 +249,8 @@ impl Palette {
         }
 
         // Dim everything behind the palette.
-        let screen = ctx.screen_rect();
-        ctx.layer_painter(LayerId::new(Order::Middle, Id::new("xcmd-palette-backdrop"))).rect_filled(
+        let screen = ctx.viewport_rect();
+        ctx.layer_painter(LayerId::new(Order::Middle, Id::unique("xcmd-palette-backdrop"))).rect_filled(
             screen,
             0.0,
             Color32::from_black_alpha(if theme.dark { 110 } else { 60 }),
@@ -258,14 +258,14 @@ impl Palette {
 
         let width = (screen.width() * 0.55).clamp(360.0, 640.0);
         let mut outcome = None;
-        let area = egui::Area::new(Id::new("xcmd-palette"))
+        let area = egui::Area::new(Id::unique("xcmd-palette"))
             .order(Order::Foreground)
             .fixed_pos(egui::pos2(screen.center().x - width / 2.0, screen.top() + screen.height().min(900.0) * 0.12))
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
                     .fill(theme.raised)
-                    .rounding(10.0)
-                    .inner_margin(Margin::same(8.0))
+                    .corner_radius(10)
+                    .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
                         ui.set_width(width - 16.0);
                         let hint = match self.mode {
@@ -276,7 +276,7 @@ impl Palette {
                             .hint_text(hint)
                             .font(FontId::proportional(17.0))
                             .desired_width(f32::INFINITY)
-                            .frame(false);
+                            .frame(egui::Frame::NONE);
                         let resp = ui.add(edit);
                         resp.request_focus();
                         let mut follow = follow;
@@ -288,7 +288,7 @@ impl Palette {
                             Mode::Commands => "Command palette",
                             Mode::GoTo => "Go to path",
                         };
-                        ctx.accesskit_node_builder(resp.id, |b| b.set_name(field_name));
+                        ctx.accesskit_node_builder(resp.id, |b| b.set_label(field_name));
                         ui.add_space(6.0);
                         let sep_y = ui.cursor().top();
                         ui.painter().hline(ui.max_rect().x_range(), sep_y, egui::Stroke::new(1.0_f32, theme.border));
@@ -307,10 +307,10 @@ impl Palette {
                             },
                             Mode::GoTo => "Press Enter to open the path".to_owned(),
                         };
-                        ctx.accesskit_node_builder(Id::new("xcmd-palette-status"), |b| {
+                        ctx.accesskit_node_builder(Id::unique("xcmd-palette-status"), |b| {
                             b.set_role(egui::accesskit::Role::Status);
                             b.set_live(egui::accesskit::Live::Polite);
-                            b.set_name(status);
+                            b.set_label(status);
                         });
 
                         match self.mode {
@@ -379,7 +379,7 @@ fn item(
     matched: &[usize],
     keys: &str,
 ) -> egui::Response {
-    let sense = Sense { click: true, drag: false, focusable: false };
+    let sense = Sense::CLICK;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), sense);
     let painter = ui.painter_at(rect);
     if selected {
@@ -395,7 +395,7 @@ fn item(
         let color = if matched.contains(&i) { theme.accent } else { theme.text };
         job.append(ch.encode_utf8(&mut buf), 0.0, TextFormat { font_id: font.clone(), color, ..Default::default() });
     }
-    let galley = ui.fonts(|f| f.layout_job(job));
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
     painter.galley(egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley, theme.text);
 
     if !keys.is_empty() {

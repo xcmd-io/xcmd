@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, pos2, vec2, Align, Color32, Context, Id, IconData, Layout, Margin, Pos2, Response, RichText, Rounding,
+    self, pos2, vec2, Align, Color32, Context, IconData, Layout, Margin, Pos2, Response, RichText, CornerRadius,
     Sense, Stroke, Ui, Vec2, ViewportId,
 };
 
@@ -119,27 +119,17 @@ impl DialogWindow {
             builder = builder.with_min_inner_size(min);
         }
         let resizable = self.resizable.is_some();
-        let size = self.size;
-        let title = self.title.clone();
-        let id = Id::new(self.viewport);
-        let width = self.size.x;
-        let (shown, embedded, height) = ctx.show_viewport_immediate(self.viewport, builder, |ctx, class| {
-            if class == egui::ViewportClass::Embedded {
-                // No second window on this platform: an egui window inside
-                // the main one instead.
-                let mut window = egui::Window::new(title.clone()).id(id).collapsible(false).resizable(resizable);
-                window = if resizable { window.default_size(size - vec2(32.0, 64.0)) } else { window.default_width(width - 32.0) };
-                let shown = window.show(ctx, |ui| contents(ui, false));
-                let inner = shown.and_then(|r| r.inner);
-                return (Shown { inner, close_requested: false }, true, 0.0);
+        let (shown, embedded, height) = ctx.show_viewport_immediate(self.viewport, builder, |ui, class| {
+            if class == egui::ViewportClass::EmbeddedWindow {
+                return (Shown { inner: Some(contents(ui, false)), close_requested: false }, true, 0.0);
             }
-            let close_requested = ctx.input(|i| i.viewport().close_requested());
+            let close_requested = ui.ctx().input(|i| i.viewport().close_requested());
             if resizable {
-                let frame = egui::Frame::none().fill(theme.raised);
-                let r = egui::CentralPanel::default().frame(frame).show(ctx, |ui| contents(ui, true)).inner;
+                let frame = egui::Frame::NONE.fill(theme.raised);
+                let r = egui::CentralPanel::default().frame(frame).show(ui, |ui| contents(ui, true)).inner;
                 return (Shown { inner: Some(r), close_requested }, false, 0.0);
             }
-            let (r, height) = fill_window(ctx, theme, |ui| contents(ui, true));
+            let (r, height) = fill_window(ui, theme, |ui| contents(ui, true));
             (Shown { inner: Some(r), close_requested }, false, height)
         });
         self.embedded = embedded;
@@ -157,14 +147,14 @@ impl DialogWindow {
 
 /// Fills a dialog's own window. Returns what `contents` returned and the
 /// height the window needs, in points.
-pub fn fill_window<R>(ctx: &Context, theme: &Theme, contents: impl FnOnce(&mut Ui) -> R) -> (R, f32) {
-    let frame = egui::Frame::none().fill(theme.raised).inner_margin(Margin {
-        left: PAD,
-        right: PAD,
-        top: PAD - 2.0,
-        bottom: 0.0, // the footer has its own
+pub fn fill_window<R>(ui: &mut Ui, theme: &Theme, contents: impl FnOnce(&mut Ui) -> R) -> (R, f32) {
+    let frame = egui::Frame::NONE.fill(theme.raised).inner_margin(Margin {
+        left: 18,
+        right: 18,
+        top: 16,
+        bottom: 0, // the footer has its own
     });
-    let shown = egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+    let shown = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
         let top = ui.max_rect().top();
         let r = contents(ui);
         // Where the contents end (the panel's own rect is the whole window).
@@ -188,11 +178,11 @@ pub fn heading(ui: &mut Ui, theme: &Theme, text: &str) {
 /// The file or folder a dialog acts on, in full: an inset box with its
 /// icon and path (wrapped, selectable so it can be copied).
 pub fn context_box(ui: &mut Ui, theme: &Theme, path: &str, is_dir: bool) {
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(theme.panel)
         .stroke(Stroke::new(1.0_f32, theme.border))
-        .rounding(6.0)
-        .inner_margin(Margin::symmetric(10.0, 8.0))
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
@@ -249,10 +239,10 @@ pub fn footer(ui: &mut Ui, theme: &Theme, own_window: bool, buttons: &[Button<'_
     let top = ui.cursor().top();
     let band_h = BUTTON.y + 24.0;
     if own_window {
-        let screen = ui.ctx().screen_rect();
+        let screen = ui.ctx().viewport_rect();
         let band = egui::Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), top + band_h));
         let fill = if theme.dark { theme.panel } else { Color32::from_rgb(0xf4, 0xf6, 0xf9) };
-        ui.painter().rect_filled(band, Rounding::ZERO, fill);
+        ui.painter().rect_filled(band, CornerRadius::ZERO, fill);
         ui.painter().hline(band.x_range(), top, Stroke::new(1.0_f32, theme.border));
     } else {
         ui.painter().hline(ui.max_rect().x_range(), top, Stroke::new(1.0_f32, theme.border));
@@ -264,7 +254,7 @@ pub fn footer(ui: &mut Ui, theme: &Theme, own_window: bool, buttons: &[Button<'_
     let gaps = gap * buttons.len().saturating_sub(1) as f32;
     let text: Vec<f32> = buttons
         .iter()
-        .map(|b| ui.fonts(|f| f.layout_no_wrap(b.label.to_owned(), font.clone(), Color32::WHITE).size().x) + 28.0)
+        .map(|b| ui.fonts_mut(|f| f.layout_no_wrap(b.label.to_owned(), font.clone(), Color32::WHITE).size().x) + 28.0)
         .collect();
     // The usual width, unless that doesn't fit (many buttons): just the text's.
     let mut widths: Vec<f32> = text.iter().map(|w| w.max(BUTTON.x)).collect();
@@ -292,7 +282,7 @@ pub fn footer(ui: &mut Ui, theme: &Theme, own_window: bool, buttons: &[Button<'_
                     egui::Button::new(RichText::new(b.label).color(on_fill).strong()).fill(theme.error).stroke(Stroke::NONE)
                 }
             };
-            let r = ui.add_enabled(b.enabled, widget.rounding(6.0).min_size(vec2(w, BUTTON.y)));
+            let r = ui.add_enabled(b.enabled, widget.corner_radius(6).min_size(vec2(w, BUTTON.y)));
             focus_ring(ui, &r, theme);
             out.push(r);
         }
@@ -304,6 +294,34 @@ pub fn footer(ui: &mut Ui, theme: &Theme, own_window: bool, buttons: &[Button<'_
 /// A keyboard focus indicator around a button (3:1 against the background).
 pub fn focus_ring(ui: &Ui, r: &Response, theme: &Theme) {
     if r.has_focus() {
-        ui.painter().rect_stroke(r.rect.expand(2.5), 8.0, Stroke::new(2.0_f32, theme.accent));
+        ui.painter().rect_stroke(r.rect.expand(2.5), 8.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_viewport_shows_dialog_contents() {
+        let ctx = Context::default();
+        let mut window = DialogWindow::new(&ctx, 1, "Test dialog".to_owned());
+        let theme = Theme::light();
+        let icon = Arc::new(IconData { rgba: Vec::new(), width: 0, height: 0 });
+        let env = WindowEnv { theme: &theme, icon: &icon, main_window: None };
+        let mut result = None;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            result = window.show(ui.ctx(), &env, |ui, own_window| {
+                ui.label("Dialog contents");
+                own_window
+            }).inner;
+        });
+        output.drop_without_applying_deltas();
+        assert!(window.embedded);
+        assert_eq!(result, Some(false));
     }
 }

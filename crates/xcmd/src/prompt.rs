@@ -196,17 +196,17 @@ impl Prompt {
         caption(ui, theme, &self.label);
         let (border, width) = if self.has_focus { (theme.accent, 1.5_f32) } else { (theme.border, 1.0_f32) };
         let mut field = None;
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(theme.panel)
             .stroke(Stroke::new(width, border))
-            .rounding(6.0)
-            .inner_margin(Margin::symmetric(9.0, 7.0))
+            .corner_radius(6)
+            .inner_margin(Margin::symmetric(9, 7))
             .show(ui, |ui| {
                 let out = egui::TextEdit::singleline(&mut self.text)
-                    .id(Id::new("xcmd-prompt-field").with(&self.title))
+                    .id(Id::unique("xcmd-prompt-field").with(&self.title))
                     .font(FontId::proportional(15.0))
                     .text_color(theme.text)
-                    .frame(false)
+                    .frame(egui::Frame::NONE)
                     .desired_width(f32::INFINITY)
                     .interactive(!self.busy)
                     .show(ui);
@@ -227,7 +227,7 @@ impl Prompt {
             self.error = None;
         }
         let name = format!("{}, in {}", self.label, self.context);
-        ctx.accesskit_node_builder(field.id, |b| b.set_name(name));
+        ctx.accesskit_node_builder(field.id, |b| b.set_label(name));
 
         // One line under the field (always reserved, so nothing jumps):
         // what's wrong, or what will happen.
@@ -244,14 +244,14 @@ impl Prompt {
                 let c = pos2(line.left() + 7.0, line.center().y);
                 painter.circle_filled(c, 7.0, theme.error);
                 painter.text(c, Align2::CENTER_CENTER, "!", FontId::proportional(11.0), theme.raised);
-                let galley = ui.fonts(|f| {
+                let galley = ui.fonts_mut(|f| {
                     f.layout(msg.clone(), FontId::proportional(12.5), theme.error, line.width() - 20.0)
                 });
                 painter.galley(pos2(line.left() + 20.0, line.center().y - 8.0), galley, theme.error);
-                ctx.accesskit_node_builder(Id::new("xcmd-prompt-status").with(&self.title), |b| {
+                ctx.accesskit_node_builder(Id::unique("xcmd-prompt-status").with(&self.title), |b| {
                     b.set_role(egui::accesskit::Role::Status);
                     b.set_live(egui::accesskit::Live::Polite);
-                    b.set_name(msg.clone());
+                    b.set_label(msg.clone());
                 });
             }
             None => {

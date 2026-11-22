@@ -30,7 +30,7 @@ const TASKS_W: f32 = 440.0;
 /// Clickable but never takes keyboard focus (keys are handled globally;
 /// the menu's commands have shortcuts, and "Show background tasks" opens
 /// the tasks popup).
-const CLICK: Sense = Sense { click: true, drag: false, focusable: false };
+const CLICK: Sense = Sense::CLICK;
 
 /// Identifies a background task for cancelling.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -122,7 +122,8 @@ impl StatusBar {
         self.just_opened = None;
     }
 
-    pub fn show(&mut self, ctx: &Context, theme: &Theme, v: &StatusView<'_>) -> Vec<StatusAction> {
+    pub fn show(&mut self, ui: &mut Ui, theme: &Theme, v: &StatusView<'_>) -> Vec<StatusAction> {
+        let ctx = &ui.ctx().clone();
         let mut actions = Vec::new();
         let now = Instant::now();
         let tasks: Vec<&TaskInfo> = v.tasks.iter().filter(|t| now.duration_since(t.started) >= SHOW_AFTER).collect();
@@ -146,11 +147,11 @@ impl StatusBar {
 
         let mut menu_btn = Rect::NOTHING;
         let mut tasks_btn = Rect::NOTHING;
-        let bar = egui::TopBottomPanel::bottom("xcmd-status")
-            .exact_height(BAR_H)
+        let bar = egui::Panel::bottom("xcmd-status")
+            .exact_size(BAR_H)
             .show_separator_line(false)
-            .frame(egui::Frame::none().fill(theme.bg).inner_margin(Margin { left: 12.0, right: 8.0, top: 1.0, bottom: 3.0 }))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::NONE.fill(theme.bg).inner_margin(Margin { left: 12, right: 8, top: 1, bottom: 3 }))
+            .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     // The gear menu (leftmost).
@@ -175,7 +176,7 @@ impl StatusBar {
                         n => format!("{n} tasks"),
                     };
                     let font = FontId::proportional(12.0);
-                    let text_w = ui.fonts(|f| f.layout_no_wrap(label.clone(), font.clone(), theme.text)).size().x;
+                    let text_w = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), theme.text)).size().x;
                     let tasks_w = 8.0 + 14.0 + 6.0 + text_w + 10.0;
 
                     if let Some((msg, color)) = v.message {
@@ -183,7 +184,7 @@ impl StatusBar {
                         if room > 24.0 {
                             let galley = elide_end(ui, msg, FontId::proportional(12.0), color, room);
                             let resp = ui.label(galley);
-                            if resp.hovered() && ui.fonts(|f| f.layout_no_wrap(msg.to_owned(), FontId::proportional(12.0), color)).size().x > room {
+                            if resp.hovered() && ui.fonts_mut(|f| f.layout_no_wrap(msg.to_owned(), FontId::proportional(12.0), color)).size().x > room {
                                 resp.on_hover_text(msg);
                             }
                         }
@@ -245,7 +246,7 @@ impl StatusBar {
         }
         let focus_first = just_opened == Some(true);
 
-        let screen = ctx.screen_rect();
+        let screen = ctx.viewport_rect();
         let x = match popup {
             // The menu opens from the gear, at the left edge.
             Popup::Menu => {
@@ -262,12 +263,12 @@ impl StatusBar {
             Popup::Menu => (MENU_W.min(screen.width() - 16.0), 6.0),
             Popup::Tasks => (TASKS_W.min(screen.width() - 16.0), 12.0),
         };
-        let area = egui::Area::new(Id::new("xcmd-status-popup"))
+        let area = egui::Area::new(Id::unique("xcmd-status-popup"))
             .order(Order::Foreground)
             .pivot(Align2::LEFT_BOTTOM)
             .fixed_pos(pos2(x, bar_top - 4.0))
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).fill(theme.raised).rounding(10.0).inner_margin(Margin::same(margin)).show(
+                egui::Frame::popup(ui.style()).fill(theme.raised).corner_radius(10).inner_margin(Margin::same(margin as i8)).show(
                     ui,
                     |ui| {
                         ui.set_width(width - 2.0 * margin);
@@ -301,14 +302,14 @@ impl StatusBar {
 /// when it runs it.
 fn menu_ui(ui: &mut Ui, theme: &Theme, focus_first: bool) -> Option<CommandId> {
     let ctx = ui.ctx().clone();
-    let menu_id = Id::new("xcmd-gear-menu");
+    let menu_id = Id::unique("xcmd-gear-menu");
     ctx.accesskit_node_builder(menu_id, |b| {
         b.set_role(accesskit::Role::Menu);
-        b.set_name("Settings and commands");
+        b.set_label("Settings and commands");
     });
     let mut chosen = None;
     ui.spacing_mut().item_spacing.y = 0.0;
-    ctx.with_accessibility_parent(menu_id, || {
+    ui.scope_builder(egui::UiBuilder::new().accessibility_parent(menu_id), |ui| {
         for (k, (cmd, label, keys)) in MENU.iter().enumerate() {
             if k == MENU.len() - 1 {
                 // Settings stands apart from the two lists of commands.
@@ -324,7 +325,7 @@ fn menu_ui(ui: &mut Ui, theme: &Theme, focus_first: bool) -> Option<CommandId> {
                 p.rect_filled(rect, 6.0, theme.selection);
             }
             if resp.has_focus() {
-                p.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0_f32, theme.accent));
+                p.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
             }
             p.text(pos2(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, *label, FontId::proportional(13.5), theme.text);
             if !keys.is_empty() {
@@ -335,11 +336,11 @@ fn menu_ui(ui: &mut Ui, theme: &Theme, focus_first: bool) -> Option<CommandId> {
             }
             ctx.accesskit_node_builder(resp.id, |b| {
                 b.set_role(accesskit::Role::MenuItem);
-                b.set_name(*label);
+                b.set_label(*label);
                 if !keys.is_empty() {
                     b.set_keyboard_shortcut(*keys);
                 }
-                b.set_default_action_verb(accesskit::DefaultActionVerb::Click);
+                b.add_action(accesskit::Action::Click);
             });
             if resp.clicked() {
                 chosen = Some(*cmd);
@@ -389,7 +390,7 @@ fn tasks_ui(ui: &mut Ui, theme: &Theme, tasks: &[&TaskInfo], focus_first: bool, 
                 let g1 = elide_end(ui, &line1, FontId::proportional(13.5), theme.text, text_w);
                 painter.galley(pos2(text_left, rect.top() + 6.0), g1, theme.text);
                 let place_w = ui
-                    .fonts(|f| f.layout_no_wrap(format!("{}  ", t.place), FontId::proportional(12.0), theme.muted))
+                    .fonts_mut(|f| f.layout_no_wrap(format!("{}  ", t.place), FontId::proportional(12.0), theme.muted))
                     .size()
                     .x;
                 painter.text(
@@ -415,7 +416,7 @@ fn tasks_ui(ui: &mut Ui, theme: &Theme, tasks: &[&TaskInfo], focus_first: bool, 
                 }
                 // "Cancel" alone says nothing to a screen reader user.
                 ctx.accesskit_node_builder(resp.id, |b| {
-                    b.set_name(format!("Cancel {}, {}, {}", t.title.to_lowercase(), t.place, t.path));
+                    b.set_label(format!("Cancel {}, {}, {}", t.title.to_lowercase(), t.place, t.path));
                 });
                 if resp.clicked() {
                     actions.push(StatusAction::Cancel(t.id));
@@ -460,7 +461,7 @@ fn button_color(resp: &egui::Response, open: bool, theme: &Theme) -> Color32 {
 fn name_button(ctx: &Context, resp: &egui::Response, rect: Rect, name: &str, expanded: bool) {
     ctx.accesskit_node_builder(resp.id, |b| {
         b.set_role(accesskit::Role::Button);
-        b.set_name(name);
+        b.set_label(name);
         b.set_bounds(accesskit::Rect {
             x0: rect.min.x.into(),
             y0: rect.min.y.into(),
@@ -468,7 +469,7 @@ fn name_button(ctx: &Context, resp: &egui::Response, rect: Rect, name: &str, exp
             y1: rect.max.y.into(),
         });
         b.set_expanded(expanded);
-        b.set_default_action_verb(accesskit::DefaultActionVerb::Click);
+        b.add_action(accesskit::Action::Click);
     });
 }
 

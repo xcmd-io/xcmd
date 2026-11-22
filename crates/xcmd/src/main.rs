@@ -6,6 +6,7 @@ mod op_dlg;
 mod os_drag;
 mod dialog;
 mod fmt;
+mod fonts;
 mod palette;
 mod panel;
 mod owner;
