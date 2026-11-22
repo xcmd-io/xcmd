@@ -52,6 +52,11 @@ pub struct DialogWindow {
     /// When the window was last resized for a zoom change (seconds): its
     /// reported size is stale until it has followed.
     rezoomed: Option<f64>,
+    /// Frames drawn so far. A new window opens hidden and is shown once
+    /// its first frame has been painted, so it never appears empty (white
+    /// or black) for a moment, nor at a height that is still adjusting to
+    /// its contents.
+    frames: u32,
 }
 
 /// What showing a dialog window needs from the app.
@@ -89,6 +94,7 @@ impl DialogWindow {
             current: size,
             zoom: ctx.zoom_factor(),
             rezoomed: None,
+            frames: 0,
         }
     }
 
@@ -144,7 +150,21 @@ impl DialogWindow {
             }
             self.rezoomed = Some(now);
         }
+        // Hidden until a frame has been painted (see `frames`). A dialog
+        // whose height follows its contents gets one more frame, the first
+        // one measuring them.
+        let hidden_frames = if self.resizable.is_some() { 1 } else { 2 };
+        let visible = self.frames >= hidden_frames;
+        if self.frames == hidden_frames && !self.embedded {
+            // It was created hidden, so it didn't take the focus then.
+            ctx.send_viewport_cmd_to(self.viewport, egui::ViewportCommand::Focus);
+        }
+        self.frames = self.frames.saturating_add(1);
+        if !visible {
+            ctx.request_repaint(); // on to the frame that shows it
+        }
         let mut builder = egui::ViewportBuilder::default()
+            .with_visible(visible)
             .with_title(self.title.clone())
             .with_icon(env.icon.clone())
             .with_inner_size(fit(self.size))
