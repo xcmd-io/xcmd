@@ -6,7 +6,8 @@
 //! An operation names the drives it touches when it starts and waits until
 //! no earlier operation still in the queue uses any of them. While waiting
 //! it reports `progress` with `waiting` set, and a cancel ends the wait.
-//! An operation leaves the queue when its [`Slot`] is dropped.
+//! An operation leaves the queue when its [`Slot`] is dropped, which it does
+//! only after sending its final answer, so answers come in the same order.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -128,11 +129,11 @@ fn drive_of(path: &Path) -> (String, String) {
     (label.to_lowercase(), label)
 }
 
-#[cfg(test)]
+// Its tests are Unix-only (drive names differ on Windows).
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn names_drives() {
         let (key, label) = drive_of(Path::new("/tmp/does/not/exist"));

@@ -299,8 +299,10 @@ fn deletes_trees_without_following_links() {
     assert!(matches!(resps.last(), Some(Response::Done { .. })), "{:?}", resps.last());
     assert_eq!(items_done(&resps), ["tree", "single.txt", "missing"]);
     let (done, total, skipped) = last_progress(&resps);
-    // tree, a, b, f1, f2, link, single.txt = 7 (the missing one counts nothing).
-    assert_eq!((done, total, skipped), (7, Some(7), 0));
+    // tree, a, b, f1, f2, link, single.txt = 7 (the missing one counts
+    // nothing); without the link, made on Unix only, 6.
+    let count = if cfg!(unix) { 7 } else { 6 };
+    assert_eq!((done, total, skipped), (count, Some(count), 0));
     assert!(!dir.join("tree").exists() && !dir.join("single.txt").exists());
     assert!(dir.join("stays.txt").exists());
     assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"precious", "links are never followed");
@@ -557,9 +559,8 @@ fn moves_items() {
     assert!(items_to(&resps).is_empty() && dir.join("dst/file").exists());
 
     // Across file systems (when the machine has two): copied, then deleted.
-    let other = std::path::Path::new("/dev/shm");
     #[cfg(unix)]
-    if other.is_dir() {
+    if let Some(other) = Some(std::path::Path::new("/dev/shm")).filter(|p| p.is_dir()) {
         use std::os::unix::fs::MetadataExt;
         if std::fs::metadata(other).unwrap().dev() != std::fs::metadata(&dir).unwrap().dev() {
             let target = other.join(format!("xcmd-it-move-{}", std::process::id()));

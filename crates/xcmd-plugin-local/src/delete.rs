@@ -26,14 +26,16 @@ use crate::{send, trash};
 pub fn run(id: u64, dir: &str, names: &[String], to_trash: bool, cancel: &AtomicBool, answers: Receiver<Answer>) {
     let mut job = Job::new(id, dir, cancel, answers);
     let dir = job.dir.clone();
-    let result = crate::queue::enter(&mut job, &[&dir]).and_then(|_slot| {
-        if to_trash {
-            job.trash_all(names)
-        } else {
-            job.delete_all(names)
+    match crate::queue::enter(&mut job, &[&dir]) {
+        Ok(slot) => {
+            let result = if to_trash { job.trash_all(names) } else { job.delete_all(names) };
+            job.finish(result);
+            // Only now may the next operation on the drive start, so it
+            // can't end (and say so) before this one.
+            drop(slot);
         }
-    });
-    job.finish(result);
+        Err(cancelled) => job.finish(Err(cancelled)),
+    }
 }
 
 impl Job<'_> {

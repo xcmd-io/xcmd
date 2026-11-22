@@ -498,12 +498,12 @@ mod windows {
     }
 }
 
-#[cfg(test)]
+// Its tests are Unix-only (Windows paths are tested in `paths`).
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
     #[test]
-    #[cfg(unix)]
     fn parents() {
         assert_eq!(parent_of("/"), None);
         assert_eq!(parent_of("/home"), Some("/".into()));

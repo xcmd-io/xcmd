@@ -72,15 +72,21 @@ pub struct Request<'a> {
 /// Runs a `copy` or `move` request to the end.
 pub fn run(id: u64, req: Request<'_>, cancel: &AtomicBool, answers: Receiver<Answer>) {
     let mut job = Job::new(id, req.dir, cancel, answers);
-    match transfer(&mut job, &req) {
+    let mut slot = None;
+    match transfer(&mut job, &req, &mut slot) {
         Ok(()) => job.finish(Ok(())),
         Err(Stop::Cancelled) => job.finish(Err(Cancelled)),
         Err(Stop::Fail(code, message)) => send(&Response::error(id, code, message)),
         Err(Stop::Error(resp)) => send(&resp),
     }
+    // Only now may the next operation on the drives start, so it can't end
+    // (and say so) before this one.
+    drop(slot);
 }
 
-fn transfer(job: &mut Job<'_>, req: &Request<'_>) -> Result<(), Stop> {
+/// `slot`: where the place in the drive queue is kept, until the request
+/// has sent its final answer.
+fn transfer(job: &mut Job<'_>, req: &Request<'_>, slot: &mut Option<crate::queue::Slot>) -> Result<(), Stop> {
     let verb = if req.move_items { "moved" } else { "copied" };
     let dir = job.dir.clone();
     let dst = crate::resolve(req.dst, Some(req.dir)).map_err(|m| Stop::Fail(code::INVALID_PATH, m))?;
@@ -105,7 +111,7 @@ fn transfer(job: &mut Job<'_>, req: &Request<'_>) -> Result<(), Stop> {
     }
 
     // After earlier operations on the same drives.
-    let _slot = crate::queue::enter(job, &[&dir, &dst])?;
+    *slot = Some(crate::queue::enter(job, &[&dir, &dst])?);
 
     // Count first, so progress can be shown as a fraction.
     let (mut items, mut bytes) = (0, 0);
