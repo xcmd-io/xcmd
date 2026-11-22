@@ -19,7 +19,21 @@ A modern, cross-platform, open-source dual-pane file manager written in Rust.
 
 First milestone: browse folders in two panels, open folders, go up, sort,
 show or hide hidden files, light and dark themes. Now also: create folders,
-rename and delete items, select several items.
+rename and delete items, select several items, copy and move, open files.
+
+## Opening files
+
+`Enter` or a double-click on a file opens it with the app your system uses
+for that kind of file, as Explorer, Finder or your desktop's file manager
+would: documents in their app, programs are started. On Windows, a file
+type with no app gets the usual "How do you want to open this file?"
+window. On Linux xcmd uses `xdg-open` (or `gio open`), on macOS `open`.
+The file's folder is the app's working folder. If a file can't be opened,
+xcmd says why in the status bar.
+
+This works for plugins whose paths are local files (`"local":true` in their
+`hello`, see [the protocol](docs/PROTOCOL.md#hello--handshake-always-first-id-0)).
+Opening files from other plugins (archives, FTP…) will come with them.
 
 ## Selecting
 
@@ -271,7 +285,7 @@ XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 | `Ctrl+Shift+P`, `Ctrl+P`, `F1` | Command palette             |
 | `↑ ↓ PgUp PgDn Home End`    | Move                           |
 | `Ctrl+Home`, `Ctrl+End`     | First / last item              |
-| `Enter`, `Ctrl+PgDn`, double-click | Open selected folder    |
+| `Enter`, `Ctrl+PgDn`, double-click | Open folder, or file with its default app |
 | `Backspace`, `Ctrl+PgUp`, `Alt+↑`  | Parent folder           |
 | `Alt+←` / `Alt+→`, mouse back / forward buttons | Back / forward in the tab's history |
 | `Tab`                       | Switch panel                   |

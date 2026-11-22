@@ -550,6 +550,10 @@ pub struct PluginInfo {
     pub ops: Vec<String>,
     /// Names the plugin accepts for new and renamed items.
     pub names: NameRules,
+    /// Its paths are paths in this computer's file system (`"local":true`),
+    /// so xcmd can open its files with the system's apps and hand its items
+    /// to other programs.
+    pub local: bool,
 }
 
 impl PluginInfo {
@@ -874,6 +878,9 @@ impl Response {
                     o.str_array("ops", &info.ops);
                 }
                 info.names.write_json(o.key("names"));
+                if info.local {
+                    o.raw("local", "true");
+                }
                 let out = o.key("columns");
                 out.push('[');
                 for (i, c) in info.columns.iter().enumerate() {
@@ -1014,6 +1021,7 @@ impl Response {
                     home: s("home").unwrap_or_default(),
                     ops: str_array(v.get("ops")),
                     names: NameRules::from_json(v.get("names"), s("sep").as_deref().unwrap_or("/")),
+                    local: v.get("local").and_then(Json::as_bool).unwrap_or(false),
                     columns: v
                         .get("columns")
                         .and_then(Json::as_array)
@@ -1222,6 +1230,7 @@ mod tests {
                         max_len: Some(255),
                         case_sensitive: false,
                     },
+                    local: true,
                     columns: vec![
                         ColumnDef::new("name", "Name", ColumnType::Name),
                         ColumnDef::new("ext", "Ext", ColumnType::Ext),
@@ -1309,6 +1318,7 @@ mod tests {
         let line = r#"{"id":0,"type":"hello","name":"p","protocol":1,"sep":"\\","home":"C:\\","columns":[]}"#;
         let Response::Hello { info, .. } = Response::from_line(line).unwrap() else { panic!() };
         assert!(info.ops.is_empty() && !info.supports(op::MKDIR));
+        assert!(!info.local, "not local unless it says so");
         assert_eq!(info.names, NameRules::basic("\\"));
         // Unknown members of `names` are ignored, missing ones get defaults.
         let line = r#"{"id":0,"type":"hello","sep":"/","ops":["mkdir","fly"],"names":{"case_sensitive":false,"x":1}}"#;
@@ -1390,6 +1400,7 @@ mod tests {
             home: "/".into(),
             ops: Vec::new(),
             names: NameRules::basic("/"),
+            local: false,
             columns: vec![
                 ColumnDef::new("name", "Name", ColumnType::Name),
                 ColumnDef::new("ext", "Ext", ColumnType::Ext),

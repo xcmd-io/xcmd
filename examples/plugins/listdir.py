@@ -90,7 +90,8 @@ def main():
         rid, op = req.get("id"), req.get("op")
         if op == "hello":
             send({"id": rid, "type": "hello", "name": "Python listdir", "protocol": 1,
-                  "sep": os.sep, "home": os.path.expanduser("~"), "columns": COLUMNS})
+                  "sep": os.sep, "home": os.path.expanduser("~"), "local": True,
+                  "columns": COLUMNS})
         elif op == "list":
             list_dir(rid, req.get("path", ""), req.get("base"))
         elif op == "cancel":

@@ -42,6 +42,7 @@ fn lists_a_directory_in_batches() {
 
     let host = start();
     assert_eq!(host.info.name, "Local files");
+    assert!(host.info.local, "its paths are local, so xcmd can open its files");
     let keys: Vec<&str> = host.info.columns.iter().map(|c| c.key.as_str()).collect();
     assert_eq!(keys, ["name", "ext", "version", "size", "modified"]);
     assert_eq!(host.info.value_slots(), vec![None, None, None, Some(0), Some(1)]);

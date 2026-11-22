@@ -174,6 +174,8 @@ pub struct XcmdApp {
     zoom_wheel: f32,
     /// Settings changed at this time and are not saved yet (debounced).
     settings_dirty: Option<Instant>,
+    /// Opens files with their default apps.
+    opener: crate::os_open::Opener,
 }
 
 /// Finds the local plugin: the standalone executable next to xcmd if
@@ -287,6 +289,7 @@ impl XcmdApp {
             mouse_mode: true,
             zoom_wheel: 0.0,
             settings_dirty: None,
+            opener: crate::os_open::Opener::new(cc.egui_ctx.clone()),
         };
         for (side, path) in start {
             app.navigate(side, path, None);
@@ -596,9 +599,9 @@ impl XcmdApp {
             Some(Item::Up) => None,
             Some(Item::Row(r)) if r.entry.is_dir() => Some(path::join(&p.listing.path, &r.entry.name, &p.sep)),
             Some(Item::Row(r)) => {
-                let name = r.entry.name.clone();
-                self.toast(format!("Opening files is not supported yet ({name})"));
-                return;
+                let (name, dir) = (r.entry.name.clone(), p.listing.path.clone());
+                let file = path::join(&dir, &name, &p.sep);
+                return self.open_file(file, dir, name);
             }
             None => return,
         };
@@ -606,6 +609,20 @@ impl XcmdApp {
             None => self.go_up(idx),
             Some(path) => self.navigate(idx, path, None),
         }
+    }
+
+    /// Opens a file with its default app (the plugin's paths must be local).
+    fn open_file(&mut self, file: String, dir: String, name: String) {
+        if !self.plugin_is_local() {
+            return self.toast(format!("Files from here can't be opened yet ({name})"));
+        }
+        self.opener.open(self.main_window, file, dir, name.clone());
+        self.announce(format!("Opening {name}"));
+    }
+
+    /// Are the plugin's paths paths in this computer's file system?
+    fn plugin_is_local(&self) -> bool {
+        self.host.as_ref().is_some_and(|h| h.info.local)
     }
 
     fn go_up(&mut self, idx: usize) {
@@ -1356,7 +1373,7 @@ impl XcmdApp {
     /// then). The folder they came from is read again afterwards, in case
     /// they were moved.
     fn drag_out(&mut self, ctx: &egui::Context, d: &DragItems) -> bool {
-        if self.dragged_out || d.dir.is_empty() {
+        if self.dragged_out || d.dir.is_empty() || !self.plugin_is_local() {
             return false;
         }
         let ppp = ctx.pixels_per_point();
@@ -2321,6 +2338,9 @@ impl eframe::App for XcmdApp {
         // In System mode the OS can switch between light and dark at any time.
         self.theme = Theme::current(ctx);
         self.process_events();
+        for msg in self.opener.failures() {
+            self.toast(msg);
+        }
         for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
             if let Some(wait) = p.tick() {
                 ctx.request_repaint_after(wait);

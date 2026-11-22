@@ -150,6 +150,7 @@ pub fn info() -> PluginInfo {
         columns: columns(),
         ops: [op::MKDIR, op::RENAME, op::DELETE, op::TRASH, op::COPY, op::MOVE].map(String::from).to_vec(),
         names: name_rules(),
+        local: true,
     }
 }
 

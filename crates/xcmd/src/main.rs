@@ -4,6 +4,7 @@
 mod app;
 mod op_dlg;
 mod os_drag;
+mod os_open;
 mod dialog;
 mod fmt;
 mod fonts;

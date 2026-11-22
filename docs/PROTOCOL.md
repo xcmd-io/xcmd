@@ -64,7 +64,7 @@ Response:
 
 ```json
 {"id":0,"type":"hello","name":"Local files","protocol":1,"sep":"\\",
- "home":"C:\\Users\\me",
+ "home":"C:\\Users\\me","local":true,
  "ops":["mkdir","rename","delete","trash","copy","move"],
  "names":{"forbidden":"<>:\"/\\|?*","reserved":["CON","PRN","AUX","NUL","COM1","LPT1"],
           "no_trailing":". ","max_len":255,"case_sensitive":false},
@@ -85,6 +85,7 @@ Response:
 | columns  | The columns, in display order (see below)                      |
 | ops      | Optional operations the plugin implements: `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move` (none = read-only) |
 | names    | Which names it accepts for new and renamed items (see below)    |
+| local    | `true`: its paths are paths in this computer's file system (default `false`). xcmd then opens files with the system's default app itself, and lets items be dragged into other programs |
 
 #### Names
 
@@ -425,6 +426,9 @@ optional and lets xcmd react to the kind of failure:
   `copy` deselects it. When the request ends, however it ends, every tab
   showing the destination is read again, with the cursor on the item if
   there was only one.
+* Opening a file (`Enter`, double-click) sends nothing to the plugin: for a
+  `local` plugin xcmd hands the file's path to the system, which opens it
+  with its default app. Files of other plugins can't be opened yet.
 * After rows are drawn, xcmd sends `details` for visible files that match a
   lazy column's `exts` and have no value yet. Values stay cached with the row
   until its inline values change.
