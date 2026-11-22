@@ -170,6 +170,9 @@ pub struct TabInfo {
     /// The current tab of a panel marked as the drop target: outlined like
     /// the panel's border then.
     pub drop_target: bool,
+    /// The tab's list is filtered: shown with a funnel for an icon, so a
+    /// half-empty folder is not taken for the real thing.
+    pub filtered: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -631,7 +634,9 @@ fn tab(
 
     // Everything centred between the window margin and the panel's edge.
     let icon_c = pos2(rect.left() + PAD_L + 7.0, rect.center().y);
-    if t.drives {
+    if t.filtered {
+        funnel_icon(painter, icon_c, theme.accent);
+    } else if t.drives {
         drive_icon(painter, icon_c, theme.file_icon);
     } else {
         folder_icon(painter, icon_c, theme.folder, theme.folder_edge);
@@ -677,7 +682,8 @@ fn tab(
     let shown = |r: Rect| r.intersect(clip);
     ctx.accesskit_node_builder(resp.id, |b| {
         b.set_role(accesskit::Role::Tab);
-        b.set_label(format!("{}, {}", t.label, t.path));
+        let filtered = if t.filtered { ", filtered" } else { "" };
+        b.set_label(format!("{}, {}{filtered}", t.label, t.path));
         b.set_selected(selected);
         b.set_position_in_set(i + 1);
         b.set_size_of_set(count);
@@ -740,6 +746,13 @@ fn drive_icon(p: &egui::Painter, c: egui::Pos2, color: egui::Color32) {
     p.hline(body.left() + 2.5..=body.left() + 6.5, body.center().y, Stroke::new(1.0_f32, color.gamma_multiply(0.7)));
 }
 
+/// A filter funnel, for a filtered tab.
+fn funnel_icon(p: &egui::Painter, c: egui::Pos2, color: egui::Color32) {
+    let cup = vec![c + vec2(-6.0, -5.0), c + vec2(6.0, -5.0), c + vec2(1.5, 0.5), c + vec2(-1.5, 0.5)];
+    p.add(egui::Shape::convex_polygon(cup, color, Stroke::NONE));
+    p.rect_filled(Rect::from_min_max(c + vec2(-1.5, 0.0), c + vec2(1.5, 5.5)), 0.5, color);
+}
+
 fn ak_rect(r: Rect) -> accesskit::Rect {
     accesskit::Rect { x0: r.min.x.into(), y0: r.min.y.into(), x1: r.max.x.into(), y1: r.max.y.into() }
 }
@@ -761,6 +774,7 @@ mod tests {
             loading: false,
             drop_ok: false,
             drop_target: false,
+            filtered: false,
         }];
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 400.0))),

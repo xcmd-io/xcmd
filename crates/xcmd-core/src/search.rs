@@ -1,0 +1,351 @@
+//! Finding items by typing: quick search (the cursor jumps to a match) and
+//! the panel filter (only matching items are shown). Both read what is
+//! typed the same way, as a [`Query`].
+//!
+//! Text is compared *folded*: lower-case and without diacritics, so `zl`
+//! finds `Žltý.txt` and `cafe` finds `Café`. Folding covers the Latin
+//! letters of Western and Central European languages; other characters
+//! are only lower-cased. A regular expression is compared as it is.
+
+use regex::{Regex, RegexBuilder};
+
+use crate::select::wildcard;
+
+/// `s` lower-cased and without diacritics (`Žltý Kôň` → `zlty kon`).
+pub fn fold(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+            continue;
+        }
+        for l in c.to_lowercase() {
+            match base_letter(l) {
+                Some(b) => out.push_str(b),
+                // Combining marks (a name in decomposed form, as macOS
+                // may store it) are dropped like the diacritics they are.
+                None if ('\u{300}'..='\u{36f}').contains(&l) => {}
+                None => out.push(l),
+            }
+        }
+    }
+    out
+}
+
+/// The plain letters for a lower-case Latin letter with a diacritic (or a
+/// ligature), from Latin-1 Supplement and Latin Extended-A.
+fn base_letter(c: char) -> Option<&'static str> {
+    Some(match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => "a",
+        'æ' => "ae",
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+        'ď' | 'đ' | 'ð' => "d",
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+        'ĥ' | 'ħ' => "h",
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
+        'ĳ' => "ij",
+        'ĵ' => "j",
+        'ķ' | 'ĸ' => "k",
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
+        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'ŋ' => "n",
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
+        'œ' => "oe",
+        'ŕ' | 'ŗ' | 'ř' => "r",
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ſ' => "s",
+        'ß' => "ss",
+        'ţ' | 'ť' | 'ŧ' => "t",
+        'þ' => "th",
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
+        'ŵ' => "w",
+        'ý' | 'ÿ' | 'ŷ' => "y",
+        'ź' | 'ż' | 'ž' => "z",
+        _ => return None,
+    })
+}
+
+/// Compiles a regular expression the way `/` takes it, as `less -i` does:
+/// letter case is ignored unless the pattern has a capital letter (other
+/// than in an escape such as `\D`). Err with the reason if it's not valid.
+pub fn compile_regex(pattern: &str) -> Result<Regex, String> {
+    let mut capital = false;
+    let mut escaped = false;
+    for c in pattern.chars() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c.is_uppercase() {
+            capital = true;
+        }
+    }
+    RegexBuilder::new(pattern).case_insensitive(!capital).build().map_err(|e| e.to_string())
+}
+
+/// What was typed into the search box, to search or to filter with.
+/// Searching and filtering read it the same way:
+///
+/// * starting with `/`: a regular expression, anywhere in the name;
+/// * otherwise text, matched from the start of the name, ignoring case and
+///   diacritics. `*` (any characters) and `?` (one character) are
+///   wildcards; `;` separates several (`*.jpg; *.png`); a `/` at the end
+///   means folders only (`build/`).
+#[derive(Debug, Clone)]
+pub struct Query {
+    /// As typed (two queries are the same if this is).
+    text: String,
+    how: QueryHow,
+    /// Ended with `/`: folders only.
+    folders_only: bool,
+}
+
+#[derive(Debug, Clone)]
+enum QueryHow {
+    /// Any of these, from the start of the name.
+    Names(Vec<NamePart>),
+    /// A regular expression, anywhere in the name.
+    Regex(Regex),
+}
+
+#[derive(Debug, Clone)]
+enum NamePart {
+    /// Folded text: the name starts with it.
+    Plain(String),
+    /// Folded, with `*` or `?`: matches the start of the name (as if `*`
+    /// were added at the end).
+    Wild(String),
+}
+
+impl PartialEq for Query {
+    fn eq(&self, other: &Query) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for Query {}
+
+impl Query {
+    /// What was typed, read as above. `Ok(None)` when there is nothing to
+    /// look for yet (no text, or just the `/`), Err with the reason for a
+    /// regular expression that isn't valid.
+    pub fn parse(text: &str) -> Result<Option<Query>, String> {
+        match text.strip_prefix('/') {
+            Some(pattern) => Query::regex(pattern),
+            None => Ok(Query::new(text)),
+        }
+    }
+
+    /// Text (not a regular expression, even if it starts with `/`). None
+    /// for no text.
+    pub fn new(text: &str) -> Option<Query> {
+        let (body, folders_only) = match text.strip_suffix(['/', '\\']) {
+            Some(body) => (body, true),
+            None => (text, false),
+        };
+        // Several, separated by `;`, are trimmed; a single one is taken as
+        // typed (a name can start with a space).
+        let parts: Vec<&str> = if body.contains(';') {
+            body.split(';').map(str::trim).filter(|p| !p.is_empty()).collect()
+        } else if body.is_empty() {
+            Vec::new()
+        } else {
+            vec![body]
+        };
+        let mut parts: Vec<NamePart> = parts
+            .into_iter()
+            .map(|p| if p.contains(['*', '?']) { NamePart::Wild(fold(p)) } else { NamePart::Plain(fold(p)) })
+            .collect();
+        if parts.is_empty() {
+            if !folders_only {
+                return None;
+            }
+            parts.push(NamePart::Plain(String::new())); // just `/`-ended: every folder
+        }
+        Some(Query { text: text.to_owned(), how: QueryHow::Names(parts), folders_only })
+    }
+
+    /// A regular expression (see [`compile_regex`]). `Ok(None)` for an
+    /// empty one, Err with the reason for an invalid one.
+    pub fn regex(pattern: &str) -> Result<Option<Query>, String> {
+        if pattern.is_empty() {
+            return Ok(None);
+        }
+        let re = compile_regex(pattern)?;
+        Ok(Some(Query { text: format!("/{pattern}"), how: QueryHow::Regex(re), folders_only: false }))
+    }
+
+    /// Is it a regular expression?
+    pub fn is_regex(&self) -> bool {
+        matches!(self.how, QueryHow::Regex(_))
+    }
+
+    /// Does the item named `name` (the full name, with its extension; a
+    /// folder if `is_dir`) match?
+    pub fn matches(&self, name: &str, is_dir: bool) -> bool {
+        if self.folders_only && !is_dir {
+            return false;
+        }
+        match &self.how {
+            QueryHow::Names(parts) => {
+                let name = fold(name);
+                parts.iter().any(|p| match p {
+                    NamePart::Plain(text) => name.starts_with(text.as_str()),
+                    NamePart::Wild(pattern) => wildcard(format!("{pattern}*").as_bytes(), name.as_bytes()),
+                })
+            }
+            QueryHow::Regex(re) => re.is_match(name),
+        }
+    }
+
+    /// The positions (in their order) of the items that match, given as
+    /// (name, is it a folder).
+    pub fn find<'a>(&self, items: impl IntoIterator<Item = (&'a str, bool)>) -> Vec<usize> {
+        items.into_iter().enumerate().filter(|(_, (n, d))| self.matches(n, *d)).map(|(i, _)| i).collect()
+    }
+}
+
+/// The panel filter: the items a [`Query`] matches stay visible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameFilter {
+    query: Query,
+}
+
+impl NameFilter {
+    /// What the user typed, read like the search box (see [`Query`]). None
+    /// if it filters nothing: no text, or a regular expression that isn't
+    /// valid (see [`NameFilter::error`]).
+    pub fn parse(text: &str) -> Option<NameFilter> {
+        Some(NameFilter { query: Query::parse(text).ok()?? })
+    }
+
+    /// Is the item named `name` (a folder if `is_dir`) shown?
+    pub fn accepts(&self, name: &str, is_dir: bool) -> bool {
+        self.query.matches(name, is_dir)
+    }
+
+    /// Why the filter text can't be used, if it can't: a regular
+    /// expression that isn't valid.
+    pub fn error(text: &str) -> Option<String> {
+        Query::parse(text).err()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folding() {
+        assert_eq!(fold("Žltý Kôň"), "zlty kon");
+        assert_eq!(fold("ČAJ.txt"), "caj.txt");
+        assert_eq!(fold("Straße"), "strasse");
+        assert_eq!(fold("Œuvre Ærø"), "oeuvre aero");
+        assert_eq!(fold("Łódź"), "lodz");
+        // Decomposed: "e" + combining acute.
+        assert_eq!(fold("Cafe\u{301}"), "cafe");
+        // Other scripts are only lower-cased.
+        assert_eq!(fold("ПРИВЕТ 東京"), "привет 東京");
+        assert_eq!(fold(""), "");
+    }
+
+    fn files<'a>(names: &'a [&'a str]) -> impl Iterator<Item = (&'a str, bool)> + 'a {
+        names.iter().map(|n| (*n, false))
+    }
+
+    fn find(q: &str, names: &[&str]) -> Vec<usize> {
+        Query::parse(q).unwrap().unwrap().find(files(names))
+    }
+
+    #[test]
+    fn text_matches_the_start_of_the_name() {
+        let names = ["Annual report.pdf", "report-07.pdf", "Report.docx", "notes.txt"];
+        assert_eq!(find("rep", &names), [1, 2]);
+        assert_eq!(find("REP", &names), [1, 2], "case is ignored");
+        assert_eq!(find("port", &names), Vec::<usize>::new(), "not further in");
+        assert_eq!(find("report.d", &names), [2]);
+    }
+
+    #[test]
+    fn matches_the_full_name_and_ignores_diacritics() {
+        let names = ["Žltý.txt", "zlato", "čaj.md", "my-notes.txt"];
+        assert_eq!(find("zl", &names), [0, 1]);
+        assert_eq!(find("žl", &names), [0, 1], "typed with the diacritic too");
+        assert_eq!(find("caj.m", &names), [2], "the extension counts");
+        assert_eq!(find("my-n", &names), [3], "a dash is just a character");
+        assert_eq!(find("a ", &["a b", "ab"]), [0], "a single text is taken as typed");
+        assert!(Query::parse("").unwrap().is_none());
+    }
+
+    #[test]
+    fn wildcards_alternatives_and_folders() {
+        let names = ["a.txt", "notes.TXT", "report.pdf", "ŽLTÝ.md", "x.txt.bak"];
+        assert_eq!(find("*.txt", &names), [0, 1, 4], "*.txt, then anything");
+        assert_eq!(find("r?p", &names), [2]);
+        assert_eq!(find("?l", &names), [3], "folded: ž is z");
+        assert_eq!(find("p?f", &names), Vec::<usize>::new(), "from the start only");
+        assert_eq!(find("?*p?f", &names), [2], "?* finds it further in");
+        assert_eq!(find("*.md; rep", &names), [2, 3], "either");
+        assert!(Query::parse(" ; ").unwrap().is_none(), "nothing to look for");
+
+        let items = [("build", true), ("build.rs", false), ("src", true)];
+        let q = Query::parse("b/").unwrap().unwrap();
+        assert_eq!(q.find(items), [0], "ending with /: folders only");
+        assert_eq!(Query::parse("\\").unwrap().unwrap().find(items), [0, 2], "every folder");
+        assert!(Query::parse("a*").unwrap().unwrap() == Query::parse("a*").unwrap().unwrap());
+        assert!(Query::parse("a*").unwrap().unwrap() != Query::parse("a?").unwrap().unwrap());
+    }
+
+    fn find_re(pattern: &str, names: &[&str]) -> Vec<usize> {
+        Query::regex(pattern).unwrap().unwrap().find(files(names))
+    }
+
+    #[test]
+    fn regular_expressions_with_smart_case() {
+        let names = ["IMG_0001.jpg", "img_02.JPG", "notes.txt", "Report.pdf", "report-07.pdf"];
+        assert_eq!(find_re(r"^img_\d+", &names), [0, 1], "lower case: case ignored");
+        assert_eq!(find_re("IMG", &names), [0], "a capital: case matters");
+        assert_eq!(find_re(r"\.(jpg|pdf)$", &names), [0, 1, 3, 4]);
+        assert_eq!(find_re(r"\D{6}\.pdf", &names), [3], "\\D is not a capital letter");
+        assert_eq!(find_re("o.t", &names), [3, 4], "anywhere in the name");
+        assert!(Query::regex("").unwrap().is_none());
+        assert!(Query::regex("(unclosed").is_err());
+        assert!(Query::regex("[").is_err());
+    }
+
+    #[test]
+    fn a_slash_makes_it_a_regular_expression() {
+        assert!(Query::parse("/").unwrap().is_none(), "just the slash: nothing yet");
+        assert!(!Query::parse("rep").unwrap().unwrap().is_regex());
+        let q = Query::parse("/^r.p").unwrap().unwrap();
+        assert!(q.is_regex());
+        assert_eq!(q.find([("report", false), ("rip", true), ("trap", false)]), [0, 1]);
+        assert!(Query::parse("/(").is_err());
+        assert!(Query::parse("(").unwrap().is_some(), "text: a ( is just a character");
+        assert_eq!(Query::parse("/ab").unwrap(), Query::regex("ab").unwrap());
+    }
+
+    #[test]
+    fn the_filter_reads_text_like_the_search_box() {
+        let f = NameFilter::parse("rep").unwrap();
+        assert!(f.accepts("Report.pdf", false) && !f.accepts("Annual report.pdf", false), "from the start");
+        assert!(NameFilter::parse("koň").unwrap().accepts("KON.jpg", false), "folded");
+
+        let f = NameFilter::parse("*.jpg; *.png").unwrap();
+        assert!(f.accepts("a.JPG", false) && f.accepts("b.png", false) && !f.accepts("c.gif", false));
+        assert!(!f.accepts("photos", true), "folders are filtered too");
+        let dirs = NameFilter::parse("build*/").unwrap();
+        assert!(dirs.accepts("build-x", true) && !dirs.accepts("build.rs", false));
+
+        let f = NameFilter::parse(r"/^\d{4}-").unwrap();
+        assert!(f.accepts("2026-11 trip", true) && !f.accepts("trip 2026-11", false));
+        assert_eq!(f, NameFilter::parse(r"/^\d{4}-").unwrap());
+        assert_ne!(f, NameFilter::parse(r"/^\d{4}").unwrap());
+
+        assert!(NameFilter::parse("").is_none());
+        assert!(NameFilter::parse(" ; ").is_none(), "nothing to match: filters nothing");
+        assert!(NameFilter::parse("/").is_none(), "nothing after the slash");
+        assert!(NameFilter::parse("/(").is_none(), "not valid: filters nothing");
+        assert!(NameFilter::error("/(").is_some());
+        assert!(NameFilter::error("/a(b)").is_none() && NameFilter::error("(plain").is_none());
+    }
+}

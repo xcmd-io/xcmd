@@ -13,6 +13,7 @@ use std::sync::Arc;
 use xcmd_protocol::{ColumnDef, ColumnType, DetailItem, Entry, NameRules, PluginInfo, Value};
 
 use crate::cache::CachedDir;
+use crate::search::NameFilter;
 
 /// The plugin's columns, with where each one's value lives.
 #[derive(Debug, Clone, Default)]
@@ -141,6 +142,8 @@ pub struct Stats {
     pub files: usize,
     pub bytes: u64,
     pub hidden: usize,
+    /// Not shown because of the filter (hidden items not counted again).
+    pub filtered: usize,
 }
 
 pub struct Listing {
@@ -156,6 +159,8 @@ pub struct Listing {
     sort: Sort,
     columns: Arc<Columns>,
     show_hidden: bool,
+    /// Only items it accepts are shown.
+    filter: Option<NameFilter>,
     stats: Stats,
     /// Where the initial rows came from: `None` = nothing cached,
     /// `Some(true)` = a complete earlier read, `Some(false)` = a partial one.
@@ -189,6 +194,7 @@ impl Listing {
             sort,
             columns,
             show_hidden,
+            filter: None,
             stats: Stats::default(),
             cached: cached_flag,
         };
@@ -269,6 +275,23 @@ impl Listing {
             self.show_hidden = show;
             self.dirty = true;
         }
+    }
+
+    /// Shows only the items `filter` accepts (None: all of them).
+    pub fn set_filter(&mut self, filter: Option<NameFilter>) {
+        if self.filter != filter {
+            self.filter = filter;
+            self.dirty = true;
+        }
+    }
+
+    pub fn filter(&self) -> Option<&NameFilter> {
+        self.filter.as_ref()
+    }
+
+    /// Would this row be shown as far as the filter goes?
+    pub fn filter_accepts(&self, row: &Row) -> bool {
+        self.filter.as_ref().is_none_or(|f| f.accepts(&row.entry.name, row.entry.is_dir()))
     }
 
     /// Merges a batch of fresh entries. The view is not updated until
@@ -380,6 +403,12 @@ impl Listing {
             if r.entry.hidden && !self.show_hidden {
                 stats.hidden += 1;
                 continue;
+            }
+            if let Some(f) = &self.filter {
+                if !f.accepts(&r.entry.name, r.entry.is_dir()) {
+                    stats.filtered += 1;
+                    continue;
+                }
             }
             if r.entry.is_dir() {
                 stats.dirs += 1;
@@ -726,7 +755,7 @@ mod tests {
         l.apply_items(vec![e("z", false, 1), e(".h", false, 100), e("a", false, 3), e("dir", true, 0)]);
         l.refresh_view();
         assert_eq!(names(&l), ["dir", "a", "z"]);
-        assert_eq!(l.stats(), Stats { dirs: 1, files: 2, bytes: 4, hidden: 1 });
+        assert_eq!(l.stats(), Stats { dirs: 1, files: 2, bytes: 4, hidden: 1, filtered: 0 });
 
         l.set_show_hidden(true);
         l.set_sort(sort("size", true));
@@ -734,6 +763,35 @@ mod tests {
         l.refresh_view();
         assert_eq!(names(&l), ["dir", ".h", "a", "z"]);
         assert_eq!(l.position_of("a"), Some(2));
+    }
+
+    #[test]
+    fn filter_shows_matching_items_and_counts_the_rest() {
+        let mut l = Listing::new("/".into(), None, Sort::default(), false, cols());
+        l.apply_items(vec![e("photos", true, 0), e("a.jpg", false, 10), e("b.png", false, 20), e("c.txt", false, 5), e(".x.jpg", false, 1)]);
+        l.refresh_view();
+        l.set_filter(NameFilter::parse("*.jpg;*.png"));
+        assert!(l.is_dirty());
+        l.refresh_view();
+        assert_eq!(names(&l), ["a.jpg", "b.png"]);
+        assert_eq!(l.stats(), Stats { dirs: 0, files: 2, bytes: 30, hidden: 1, filtered: 2 }, "hidden ones count as hidden");
+        assert!(!l.filter_accepts(l.row_by_name("c.txt").unwrap()));
+        // Items arriving later are filtered too.
+        l.apply_items(vec![e("d.jpg", false, 1), e("e.doc", false, 1)]);
+        l.refresh_view();
+        assert_eq!(names(&l), ["a.jpg", "b.png", "d.jpg"]);
+        l.set_filter(NameFilter::parse("*.jpg; ph"));
+        l.refresh_view();
+        assert_eq!(names(&l), ["photos", "a.jpg", "d.jpg"], "folders are filtered like files");
+        l.set_filter(None);
+        l.refresh_view();
+        assert_eq!(l.len(), 6);
+        assert_eq!(l.stats().filtered, 0);
+        // The cache keeps every row, whatever the filter.
+        l.set_filter(NameFilter::parse("zzz"));
+        l.refresh_view();
+        assert_eq!(l.len(), 0);
+        assert_eq!(l.to_cached().rows.len(), 7);
     }
 
     #[test]

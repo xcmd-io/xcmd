@@ -19,7 +19,75 @@ A modern, cross-platform, open-source dual-pane file manager written in Rust.
 
 First milestone: browse folders in two panels, open folders, go up, sort,
 show or hide hidden files, light and dark themes. Now also: create folders,
-rename and delete items, select several items, copy and move, open files.
+rename and delete items, select several items, copy and move, open files,
+search and filter.
+
+## Search and filter
+
+In a list, just start typing a name: a box opens over the footer, in
+**Search** mode, and the cursor jumps to the first item that matches.
+Press `Ctrl+F` (or click the mode label at the left of the box) for
+**Filter** mode: the same text, but now the list shows only the items
+that match, and the box says how many (`12 of 340 shown`). `Ctrl+F` again
+goes back to searching, and the filter goes. `Ctrl+F` in the list opens
+the box in Filter mode straight away.
+
+**What matches** is the same in both modes:
+
+* text matches the start of the name, ignoring letter case and
+  diacritics: `zl` finds `Žltý.txt`, `rep.p` finds `rep.pdf`;
+* `*` (any characters) and `?` (one character) are wildcards, also from
+  the start: `?otes` finds `notes.txt`, `a*.txt` text files starting with
+  `a`, `?*port` names with `port` anywhere after the first character;
+* `;` separates several (`*.jpg; *.png`), and a `/` at the end means
+  folders only (`build/`; `\` alone: every folder);
+* text starting with `/` is a regular expression, as in `less`
+  ([Rust regex syntax](https://docs.rs/regex/latest/regex/#syntax)),
+  matched anywhere in the name: `/^img_\d+`, `/\.(jpg|png)$`. Letter case
+  is ignored unless the expression has a capital letter (smart case, like
+  `less -i`); diacritics count. Delete the `/` and it is text again.
+  While it isn't valid yet (an open `(`), the box says so.
+
+`+`, `-`, `*` and `Space` keep their meaning as the first key (select by
+pattern, invert, select), so start `*.txt` with `?` (`?*.txt`). After the
+first key they are just characters, as in `my-notes`.
+
+While the box is open:
+
+* `←` `→`, `Ctrl+←` `→` (by word), `Home`, `End` move in the text; with
+  `Shift` they select. `Ctrl+A` selects all of it. With the mouse, click to
+  place the cursor, drag to select, double-click to select all. Typing
+  replaces the selection; `Ctrl+C` / `Ctrl+X` copy / cut it;
+* `Backspace` / `Del` delete the selection or the character before / after
+  the cursor (never a file; `Shift+Del` cuts the text), `Ctrl+Backspace` /
+  `Ctrl+Del` the word. An empty box stays open, so pressing `Backspace`
+  once too often never takes you up a folder;
+* `↓` / `↑`: searching, the next / previous match (a regular expression
+  finds the next match after the cursor, as in `less`); filtering, the
+  next / previous item shown;
+* `Insert` selects or deselects the item and you go on typing, so *type,
+  Ins, ↓, Ins* selects several;
+* `Enter`: searching, opens the item; filtering, closes the box and keeps
+  the filter (a second `Enter` opens the item);
+* `Esc`: searching, closes the box, leaving the cursor where it is;
+  filtering, also removes the filter;
+* any other key (`Tab`, `F5`, `Ctrl+A`, `F8`…) or a click closes the box,
+  keeping a filter, and does its usual job on the item found.
+
+If nothing matches, the box says so in red and the cursor stays. In a
+folder that is still being read, the search is checked again as items
+arrive.
+
+**A filter you keep** (`Enter`, or any key that acts on the list, so
+filtering `*.jpg` then `Ctrl+A` and `F5` copies just those) shows in the
+footer (`Filter "*.jpg": 12 of 340 shown`), and the tab shows a funnel
+instead of its folder icon. Click the footer or press `Ctrl+F` to change
+it. In the list, `Esc` deselects everything, or if nothing is selected
+clears the filter. Going to another folder clears it; reading the folder
+again keeps it. Typing in a filtered list searches among the items shown.
+
+Commands only ever act on what you can see: items the filter hides are
+deselected, and `Ctrl+A` selects only the items shown.
 
 ## Opening files
 
@@ -299,7 +367,10 @@ XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 | `F2`                        | Rename                         |
 | `Insert`, `Space`           | Select / deselect (Insert also moves down) |
 | `Shift`+arrows, `Shift+click`, `Ctrl+click` | Select a range / one item |
-| `Ctrl+A`, `Ctrl+Shift+A`, `Esc` | Select all / nothing      |
+| `Ctrl+A`, `Ctrl+Shift+A`, `Esc` | Select all / nothing (`Esc` with nothing selected: clear the filter) |
+| Letters, digits…            | Search (see above)             |
+| `/`                         | Search with a regular expression |
+| `Ctrl+F`                    | Filter the list; in the box: switch Search / Filter |
 | `+`, `-`, `*`               | Select / deselect by pattern, invert |
 | `F8`, `Del`                 | Delete (to the Recycle Bin / Trash) |
 | `Shift+F8`, `Shift+Del`     | Delete permanently             |

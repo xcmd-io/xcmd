@@ -50,7 +50,7 @@ impl Pattern {
 /// `*` matches any run of characters (also none), `?` exactly one; the rest
 /// literally. Iterative, with backtracking to the last `*` only, so it is
 /// linear-ish even for patterns like `*a*a*a*b`.
-fn wildcard(p: &[u8], s: &[u8]) -> bool {
+pub(crate) fn wildcard(p: &[u8], s: &[u8]) -> bool {
     // Work on chars, so `?` matches one character, not one UTF-8 byte.
     let p: Vec<char> = String::from_utf8_lossy(p).chars().collect();
     let s: Vec<char> = String::from_utf8_lossy(s).chars().collect();

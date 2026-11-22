@@ -12,6 +12,8 @@ use eframe::egui::{
 };
 use xcmd_core::listing::{split_ext, Columns, Listing, LoadState, Row, Sort};
 use xcmd_core::path;
+use xcmd_core::edit::LineEdit;
+use xcmd_core::search::{NameFilter, Query};
 use xcmd_protocol::{ColumnType, Value};
 
 use crate::fmt;
@@ -118,6 +120,49 @@ pub enum Item<'a> {
     Row(&'a Row),
 }
 
+/// The search box, over the footer while open: what was typed, and in
+/// Search mode the rows it matches. In Filter mode its text is the filter.
+pub struct QuickSearch {
+    pub edit: LineEdit,
+    /// Filter mode: the list shows only what matches.
+    pub filtering: bool,
+    /// The regular expression isn't valid (yet): nothing is searched.
+    invalid: bool,
+    /// UI rows that match, ascending (Search mode).
+    matches: Vec<usize>,
+}
+
+/// Keys that move the caret or delete in the search box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditKey {
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    Home,
+    End,
+    Delete,
+    /// Ctrl+Backspace / Ctrl+Del: a word.
+    DeleteWordLeft,
+    DeleteWordRight,
+}
+
+/// Applies an editing key (`select`: Shift held); true if the text changed.
+fn edit_key(e: &mut LineEdit, k: EditKey, select: bool) -> bool {
+    match k {
+        EditKey::Left => e.left(select),
+        EditKey::Right => e.right(select),
+        EditKey::WordLeft => e.word_left(select),
+        EditKey::WordRight => e.word_right(select),
+        EditKey::Home => e.home(select),
+        EditKey::End => e.end(select),
+        EditKey::Delete => return e.delete(),
+        EditKey::DeleteWordLeft => return e.delete_word_left(),
+        EditKey::DeleteWordRight => return e.delete_word_right(),
+    }
+    false
+}
+
 /// One tab: a folder view with its own cursor, sort order and scroll
 /// position. Each side of the window holds one or more of these.
 pub struct Panel {
@@ -180,6 +225,11 @@ pub struct Panel {
     pub selected: HashSet<String>,
     /// A Shift+arrow (or Shift+click) range in progress.
     anchor: Option<Anchor>,
+    /// The search box, while open.
+    pub search: Option<QuickSearch>,
+    /// The filter's text, while there is one: it stays when the box closes,
+    /// and goes when the tab goes to another folder.
+    pub filter: Option<String>,
 }
 
 impl Panel {
@@ -215,15 +265,22 @@ impl Panel {
             tab_target: false,
             selected: HashSet::new(),
             anchor: None,
+            search: None,
+            filter: None,
         }
     }
 
     /// Replaces the listing (navigation) and positions the cursor. The
     /// selection is kept only when it is the same folder again (refresh).
-    pub fn reset(&mut self, listing: Listing, select: Option<String>) {
+    /// The filter goes too when it is another folder; the same folder read
+    /// again keeps it.
+    pub fn reset(&mut self, mut listing: Listing, select: Option<String>) {
         if listing.path != self.listing.path {
             self.selected.clear();
+            self.search = None;
+            self.filter = None;
         }
+        listing.set_filter(self.compiled_filter());
         self.anchor = None;
         self.listing = listing;
         self.cursor = 0;
@@ -305,6 +362,196 @@ impl Panel {
         if !self.listing.is_loading() && !self.selected.is_empty() {
             let listing = &self.listing;
             self.selected.retain(|n| listing.row_by_name(n).is_some());
+        }
+        // What the filter hides is never acted on: it can't stay selected.
+        if self.listing.filter().is_some() {
+            let listing = &self.listing;
+            self.selected.retain(|n| listing.row_by_name(n).is_none_or(|r| listing.filter_accepts(r)));
+        }
+        // Items keep arriving while the folder is read: the search may
+        // find its first match now.
+        if self.search.as_ref().is_some_and(|s| !s.filtering) {
+            self.update_search();
+        }
+    }
+
+    // ------------------------------------------------- search and filter --
+
+    /// Opens the box in Search mode with the first text typed. With a
+    /// filter on, it searches among the items the filter shows.
+    pub fn start_search(&mut self, text: &str) {
+        self.search = Some(QuickSearch { edit: LineEdit::default(), invalid: false, matches: Vec::new(), filtering: false });
+        self.type_text(text);
+    }
+
+    /// Ctrl+F in the list: opens the box in Filter mode, with the filter's
+    /// text to change.
+    pub fn open_filter(&mut self) {
+        let edit = LineEdit::new(self.filter.as_deref().unwrap_or(""));
+        self.search = Some(QuickSearch { edit, invalid: false, matches: Vec::new(), filtering: true });
+        self.after_edit();
+    }
+
+    /// Is the box open in Filter mode?
+    pub fn filtering(&self) -> bool {
+        self.search.as_ref().is_some_and(|s| s.filtering)
+    }
+
+    /// Ctrl+F in the box (or a click on its label): Search becomes Filter,
+    /// with the same text, or Filter becomes Search and the filter goes.
+    pub fn toggle_filter_mode(&mut self) {
+        let Some(s) = &mut self.search else { return };
+        s.filtering = !s.filtering;
+        if !s.filtering {
+            self.filter = None;
+            self.apply_filter();
+        }
+        self.after_edit();
+    }
+
+    /// The text changed (or the mode): search again, or filter again.
+    fn after_edit(&mut self) {
+        let Some(s) = &mut self.search else { return };
+        if s.filtering {
+            let text = s.edit.text().to_owned();
+            s.invalid = NameFilter::error(&text).is_some();
+            self.filter = (!text.is_empty()).then_some(text);
+            self.apply_filter();
+        } else {
+            self.update_search();
+        }
+    }
+
+    /// Edits the box's text. `f` returns its result and whether the text
+    /// changed; if it did, the search (or filter) runs again. None if the
+    /// box isn't open.
+    fn edit_box<R>(&mut self, f: impl FnOnce(&mut LineEdit) -> (R, bool)) -> Option<R> {
+        let s = self.search.as_mut()?;
+        let (result, changed) = f(&mut s.edit);
+        if changed {
+            self.after_edit();
+        }
+        Some(result)
+    }
+
+    /// Text typed (or pasted) into the box.
+    pub fn type_text(&mut self, text: &str) {
+        self.edit_box(|e| {
+            e.insert(text);
+            ((), true)
+        });
+    }
+
+    /// Deletes the selection or the character before the caret. An empty
+    /// box stays open: closing it would let the next Backspace go up a
+    /// folder.
+    pub fn box_backspace(&mut self) {
+        self.edit_box(|e| ((), e.backspace()));
+    }
+
+    /// ← → Home End Del…, with Shift (`select`) selecting.
+    pub fn box_key(&mut self, k: EditKey, select: bool) {
+        self.edit_box(|e| ((), edit_key(e, k, select)));
+    }
+
+    pub fn box_select_all(&mut self) {
+        self.edit_box(|e| {
+            e.select_all();
+            ((), false)
+        });
+    }
+
+    /// The selected text, for Ctrl+C.
+    pub fn box_copy(&mut self) -> Option<String> {
+        self.edit_box(|e| (e.selected_text().map(str::to_owned), false)).flatten()
+    }
+
+    /// Removes the selected text and returns it, for Ctrl+X.
+    pub fn box_cut(&mut self) -> Option<String> {
+        self.edit_box(|e| {
+            let cut = e.cut();
+            let changed = cut.is_some();
+            (cut, changed)
+        })
+        .flatten()
+    }
+
+    /// Closes the box. A filter stays on (the footer shows it).
+    pub fn close_search(&mut self) {
+        self.search = None;
+    }
+
+    /// ↓ / ↑ while searching: the next (previous) match, wrapping around.
+    pub fn search_step(&mut self, forward: bool) {
+        let Some(s) = &self.search else { return };
+        let next = if forward {
+            s.matches.iter().find(|&&m| m > self.cursor).or(s.matches.first())
+        } else {
+            s.matches.iter().rev().find(|&&m| m < self.cursor).or(s.matches.last())
+        };
+        if let Some(&m) = next {
+            self.put_cursor(m);
+        }
+    }
+
+    /// Finds the matches again (Search mode). The cursor stays where it is
+    /// if that still matches, else it goes to the first match.
+    fn update_search(&mut self) {
+        let Some(s) = &mut self.search else { return };
+        // Text starting with `/` is a regular expression.
+        let query = Query::parse(s.edit.text());
+        s.invalid = query.is_err();
+        let Some(query) = query.unwrap_or(None) else {
+            // Nothing typed (all of it deleted), or a regular expression
+            // that isn't valid yet: nothing matches, nothing moves.
+            s.matches.clear();
+            return;
+        };
+        let up = self.up_offset();
+        let items = (0..self.listing.len()).filter_map(|i| self.listing.get(i)).map(|r| (r.entry.name.as_str(), r.entry.is_dir()));
+        let matches: Vec<usize> = query.find(items).into_iter().map(|p| p + up).collect();
+        if !matches.is_empty() && !matches.contains(&self.cursor) {
+            // A regular expression finds the next match after the cursor,
+            // as in `less`; plain text the first one.
+            let next = if query.is_regex() { matches.iter().copied().find(|&m| m > self.cursor) } else { None };
+            self.put_cursor(next.unwrap_or(matches[0]));
+        }
+        if let Some(s) = &mut self.search {
+            s.matches = matches;
+        }
+    }
+
+    fn put_cursor(&mut self, i: usize) {
+        self.cursor = i;
+        self.anchor = None;
+        self.pending_select = None;
+        self.scroll_to_cursor = true;
+    }
+
+    fn compiled_filter(&self) -> Option<NameFilter> {
+        self.filter.as_deref().and_then(NameFilter::parse)
+    }
+
+    /// Removes the filter (and closes the box if it is filtering).
+    pub fn clear_filter(&mut self) {
+        if self.filtering() {
+            self.search = None;
+        }
+        if self.filter.take().is_some() {
+            self.apply_filter();
+        }
+    }
+
+    /// Shows what the filter lets through now. The cursor stays on its item
+    /// if that is still shown, else it goes to the first item.
+    fn apply_filter(&mut self) {
+        let keep = self.cursor_name();
+        self.listing.set_filter(self.compiled_filter());
+        self.refresh();
+        let still_there = keep.is_some_and(|n| self.cursor_name().as_deref() == Some(n.as_str()));
+        if !still_there {
+            let first = self.up_offset().min(self.ui_len().saturating_sub(1));
+            self.put_cursor(first);
         }
     }
 
@@ -566,8 +813,16 @@ impl Panel {
         self.last_rect = outer;
         self.attached = attached;
         ui.allocate_rect(outer, Sense::hover());
-        if !active && ui.rect_contains_pointer(outer) && ui.input(|i| i.pointer.any_pressed()) {
+        let pressed_here = ui.rect_contains_pointer(outer) && ui.input(|i| i.pointer.any_pressed());
+        if !active && pressed_here {
             actions.push(PanelAction::Focus);
+        }
+        // Typing goes to the active panel only, and a click ends a search
+        // (except in its own box).
+        let footer_rect = Rect::from_min_max(pos2(outer.left(), outer.bottom() - FOOTER_H), outer.max);
+        let in_box = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| search_field(footer_rect).contains(p));
+        if !active || (pressed_here && !in_box) {
+            self.search = None;
         }
 
         let painter = ui.painter().clone();
@@ -645,12 +900,34 @@ impl Panel {
         let (footer_text, footer_color) = self.footer_text(theme);
         let footer_galley = elide_end(ui, &footer_text, FontId::proportional(12.0), footer_color, footer.width() - 24.0);
         painter.galley(pos2(footer.left() + 12.0, footer.center().y - footer_galley.size().y / 2.0), footer_galley, footer_color);
+        // With a filter on and the box closed (or searching), a click on
+        // the footer opens the filter to change it.
+        if self.filter.is_some() && !self.filtering() {
+            let resp = ui.interact(footer, Id::unique(("xcmd-footer-filter", idx, self.uid)), CLICK);
+            if hover && resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                actions.push(PanelAction::Focus);
+                self.open_filter();
+            }
+            ui.ctx().accesskit_node_builder(resp.id, |b| {
+                b.set_role(accesskit::Role::Button);
+                b.set_label("Change the filter (Ctrl+F)");
+                b.set_bounds(ak_rect(footer));
+                b.add_action(accesskit::Action::Click);
+            });
+        }
+        if self.search.is_some() {
+            self.search_ui(ui, idx, footer, hover, theme);
+        }
 
         // Rows.
         let list_rect = Rect::from_min_max(pos2(outer.left() + 1.0, cols_rect.bottom() + 1.0), pos2(outer.right() - 1.0, footer.top() - 1.0));
         let n = self.ui_len();
         if self.listing.is_empty() {
             let msg = match &self.listing.state {
+                _ if self.listing.stats().filtered > 0 && !self.listing.is_loading() => "Nothing matches the filter",
                 LoadState::Loading => "Loading…",
                 LoadState::Complete if self.listing.stats().hidden > 0 => "Only hidden items (Ctrl+H to show)",
                 LoadState::Complete => "This folder is empty",
@@ -843,6 +1120,86 @@ impl Panel {
         triangle(&p, c + vec2(0.0, 5.5), true, theme.text);
     }
 
+    /// The quick search box, over the footer: the text typed, a caret, and
+    /// how many items match.
+    fn search_ui(&mut self, ui: &Ui, idx: usize, footer: Rect, hover: bool, theme: &Theme) {
+        let Some(search) = &self.search else { return };
+        let field = search_field(footer);
+        let stats = self.listing.stats();
+        let (shown, total) = (stats.dirs + stats.files, stats.dirs + stats.files + stats.filtered);
+        let text = search.edit.text();
+        let (status, bad) = if text == "/" {
+            ("Type a regular expression".to_owned(), false)
+        } else if search.invalid {
+            ("Not a valid pattern yet".to_owned(), true)
+        } else if search.filtering {
+            match shown {
+                _ if text.is_empty() => ("Type to filter".to_owned(), false),
+                0 => ("Nothing matches".to_owned(), true),
+                n => (format!("{n} of {total} shown"), false),
+            }
+        } else {
+            match search.matches.len() {
+                _ if text.is_empty() => ("Type to search".to_owned(), false),
+                0 => ("No match".to_owned(), true),
+                1 => ("1 match".to_owned(), false),
+                n => (format!("{n} matches"), false),
+            }
+        };
+        let filtering = search.filtering;
+        let small = FontId::proportional(12.0);
+        // The mode, as a label to click: Search or Filter.
+        let mode = if filtering { "Filter" } else { "Search" };
+        let mode_rect = Rect::from_min_max(
+            pos2(field.left() + 3.0, field.top() + 3.0),
+            pos2(field.left() + 3.0 + text_width(ui, "Search", &small).max(text_width(ui, "Filter", &small)) + 12.0, field.bottom() - 3.0),
+        );
+        let text_x = mode_rect.right() + 8.0;
+        let max_w = (field.right() - 8.0 - text_width(ui, &status, &small) - 12.0 - text_x).max(10.0);
+
+        // The mouse: places the caret, selects by dragging, a double-click
+        // selects everything; a click on the mode label switches the mode.
+        let resp = ui.interact(field, Id::unique(("xcmd-quick-search-field", idx, self.uid)), Sense::click_and_drag());
+        let mode_resp = ui.interact(mode_rect, Id::unique(("xcmd-quick-search-mode", idx, self.uid)), CLICK);
+        if let Some(s) = &mut self.search {
+            field_mouse(ui, &resp, &mut s.edit, text_x, max_w);
+        }
+        if mode_resp.clicked() {
+            self.toggle_filter_mode();
+        }
+        let Some(search) = &self.search else { return };
+
+        let painter = ui.painter();
+        painter.rect(field, 5.0, theme.raised, Stroke::new(1.5_f32, theme.accent), egui::StrokeKind::Inside);
+        let status_color = if bad { theme.error } else { theme.muted };
+        painter.text(pos2(field.right() - 8.0, field.center().y), Align2::RIGHT_CENTER, &status, small.clone(), status_color);
+        let mode_fill = if search.filtering {
+            theme.accent.gamma_multiply(if theme.dark { 0.3 } else { 0.14 })
+        } else if hover && mode_resp.hovered() {
+            theme.hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        painter.rect_filled(mode_rect, 4.0, mode_fill);
+        let mode_color = if search.filtering { theme.text } else { theme.muted };
+        painter.text(mode_rect.center(), Align2::CENTER_CENTER, mode, small, mode_color);
+        let text_color = if bad { theme.error } else { theme.text };
+        draw_line_edit(ui, painter, &search.edit, text_x, max_w, field, text_color, true, theme);
+        let spoken = format!("{mode}: {}, {}", search.edit.text(), status.to_lowercase());
+        ui.ctx().accesskit_node_builder(Id::unique(("xcmd-quick-search", idx)), |b| {
+            b.set_role(accesskit::Role::Status);
+            b.set_live(accesskit::Live::Polite);
+            b.set_bounds(ak_rect(field));
+            b.set_label(spoken);
+        });
+        ui.ctx().accesskit_node_builder(mode_resp.id, |b| {
+            b.set_role(accesskit::Role::Button);
+            b.set_label(if filtering { "Filter mode: switch to search (Ctrl+F)" } else { "Search mode: switch to filter (Ctrl+F)" });
+            b.set_bounds(ak_rect(mode_rect));
+            b.add_action(accesskit::Action::Click);
+        });
+    }
+
     fn footer_text(&self, theme: &Theme) -> (String, Color32) {
         if let LoadState::Failed(msg) = &self.listing.state {
             return (format!("Error: {msg}"), theme.error);
@@ -860,6 +1217,10 @@ impl Panel {
                 what.push(fmt::size(bytes));
             }
             parts.push(format!("Selected: {}", what.join(", ")));
+        }
+        if let (Some(text), Some(_)) = (&self.filter, self.listing.filter()) {
+            let shown = s.dirs + s.files;
+            parts.push(format!("Filter “{text}”: {shown} of {} shown (click to change)", shown + s.filtered));
         }
         parts.extend([fmt::plural(s.dirs, "folder", "folders"), fmt::plural(s.files, "file", "files")]);
         if s.files > 0 {
@@ -1218,6 +1579,83 @@ pub(crate) fn elide_end(ui: &Ui, text: &str, font: FontId, color: Color32, max_w
     layout_line(ui, text, font, color, max_width)
 }
 
+const FIELD_FONT: f32 = 13.5;
+
+/// Where the quick search box is drawn, over the footer.
+fn search_field(footer: Rect) -> Rect {
+    footer.shrink2(vec2(6.0, 3.0))
+}
+
+fn text_width(ui: &Ui, text: &str, font: &FontId) -> f32 {
+    ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE)).size().x
+}
+
+/// How far a field's text is scrolled left, so the caret stays in view.
+fn scroll_shift(ui: &Ui, edit: &LineEdit, max_w: f32) -> f32 {
+    (text_width(ui, edit.before_caret(), &FontId::proportional(FIELD_FONT)) + 2.0 - max_w).max(0.0)
+}
+
+/// The caret position (a byte offset) nearest to `x` points from the start
+/// of `text`.
+fn caret_at(ui: &Ui, text: &str, x: f32) -> usize {
+    let font = FontId::proportional(FIELD_FONT);
+    let bounds = text.char_indices().map(|(i, _)| i).chain([text.len()]);
+    bounds.min_by(|&a, &b| {
+        let (da, db) = ((text_width(ui, &text[..a], &font) - x).abs(), (text_width(ui, &text[..b], &font) - x).abs());
+        da.total_cmp(&db)
+    })
+    .unwrap_or(0)
+}
+
+/// The mouse in a field whose text starts at `text_x`: a press puts the
+/// caret there (with Shift it selects up to there), dragging selects, a
+/// double-click selects all.
+fn field_mouse(ui: &Ui, resp: &egui::Response, edit: &mut LineEdit, text_x: f32, max_w: f32) {
+    if resp.double_clicked() {
+        edit.select_all();
+        return;
+    }
+    let Some(pos) = resp.interact_pointer_pos() else { return };
+    let at = caret_at(ui, edit.text(), pos.x - text_x + scroll_shift(ui, edit, max_w));
+    let (pressed, shift) = ui.input(|i| (i.pointer.any_pressed(), i.modifiers.shift));
+    if pressed {
+        edit.set_caret(at, shift);
+    } else if resp.dragged() {
+        edit.set_caret(at, true);
+    }
+}
+
+/// The text of a field we draw ourselves, from `x`, at most `max_w` wide,
+/// with the selection and caret if `with_caret`. Text too long for the
+/// field scrolls so the caret stays in view.
+#[allow(clippy::too_many_arguments)]
+fn draw_line_edit(ui: &Ui, painter: &Painter, edit: &LineEdit, x: f32, max_w: f32, field: Rect, color: Color32, with_caret: bool, theme: &Theme) {
+    let font = FontId::proportional(FIELD_FONT);
+    let galley = ui.fonts_mut(|f| f.layout_no_wrap(edit.text().to_owned(), font.clone(), color));
+    let caret_x = text_width(ui, edit.before_caret(), &font);
+    let shift = scroll_shift(ui, edit, max_w);
+    let clip = Rect::from_min_max(pos2(x - 1.0, field.top()), pos2(x + max_w + 2.0, field.bottom()));
+    let p = painter.with_clip_rect(clip.intersect(painter.clip_rect()));
+    let x0 = x - shift;
+    if let (true, Some((a, b))) = (with_caret, edit.selection()) {
+        let (xa, xb) = (text_width(ui, &edit.text()[..a], &font), text_width(ui, &edit.text()[..b], &font));
+        let h = 16.0_f32.min(field.height() - 4.0);
+        let band = Rect::from_min_max(pos2(x0 + xa, field.center().y - h / 2.0), pos2(x0 + xb, field.center().y + h / 2.0));
+        p.rect_filled(band, 2.0, theme.accent.gamma_multiply(if theme.dark { 0.45 } else { 0.25 }));
+    }
+    p.galley(pos2(x0, field.center().y - galley.size().y / 2.0), galley, color);
+    if with_caret {
+        caret(&p, x0 + caret_x, field, theme);
+    }
+}
+
+/// The text cursor of a field we draw ourselves: a steady bar (no
+/// blinking, which also suits "reduce motion").
+fn caret(painter: &Painter, x: f32, field: Rect, theme: &Theme) {
+    let h = 15.0_f32.min(field.height() - 8.0);
+    painter.vline(x, field.center().y - h / 2.0..=field.center().y + h / 2.0, Stroke::new(1.5_f32, theme.accent));
+}
+
 /// Shortens a path from the left, by whole components: `…\dev\xcmd`.
 pub(crate) fn elide_start(ui: &Ui, text: &str, font: FontId, color: Color32, max_width: f32, sep: &str) -> Arc<Galley> {
     let full = ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font.clone(), color));
@@ -1342,6 +1780,153 @@ fn border(painter: &egui::Painter, outer: Rect, attached: Option<(f32, f32)>, st
 mod tests {
     use super::*;
     use xcmd_protocol::{ColumnDef, Entry, Kind};
+
+    fn panel_with(names: &[&str]) -> Panel {
+        let columns = Arc::new(Columns::new(vec![ColumnDef::new("name", "Name", ColumnType::Name)]));
+        let mut listing = Listing::new("/x".to_owned(), None, Sort::default(), false, columns);
+        let entry = |n: &str| Entry { name: n.to_owned(), kind: Kind::File, hidden: false, link: false, values: Vec::new() };
+        listing.apply_items(names.iter().map(|n| entry(n)).collect());
+        listing.finish(Some("/".to_owned()));
+        listing.refresh_view();
+        Panel::new(1, listing, "/".to_owned())
+    }
+
+    #[test]
+    fn quick_search_moves_the_cursor_to_matches() {
+        // UI rows: 0 "..", 1 annual report.pdf, 2 notes.txt, 3 report-07.pdf, 4 Žltý.txt.
+        let mut p = panel_with(&["annual report.pdf", "notes.txt", "report-07.pdf", "Žltý.txt"]);
+        p.start_search("r");
+        assert_eq!(p.cursor_name().as_deref(), Some("report-07.pdf"), "the name starts with it");
+        p.type_text("ep");
+        assert_eq!(p.cursor_name().as_deref(), Some("report-07.pdf"), "still a match: stays");
+        p.box_backspace();
+        p.box_backspace();
+        p.box_backspace();
+        p.box_backspace();
+        assert!(p.search.as_ref().is_some_and(|s| s.edit.is_empty()), "empty, but still open: Backspace never goes up");
+        assert_eq!(p.cursor_name().as_deref(), Some("report-07.pdf"), "and the cursor stays");
+        p.close_search();
+
+        p.start_search("nual");
+        assert_eq!(p.search.as_ref().map(|s| s.matches.len()), Some(0), "only the start of a name counts");
+        assert_eq!(p.cursor_name().as_deref(), Some("report-07.pdf"));
+        p.close_search();
+
+        // "?" matches every name; the cursor (on report-07.pdf) already matches.
+        p.start_search("?");
+        assert_eq!(p.cursor, 3);
+        p.search_step(true);
+        assert_eq!(p.cursor_name().as_deref(), Some("Žltý.txt"));
+        p.search_step(true);
+        assert_eq!(p.cursor_name().as_deref(), Some("annual report.pdf"), "wraps around");
+        p.search_step(false);
+        assert_eq!(p.cursor_name().as_deref(), Some("Žltý.txt"), "and back");
+        p.close_search();
+
+        p.move_cursor(Move::Home);
+        p.start_search("zl");
+        assert_eq!(p.cursor_name().as_deref(), Some("Žltý.txt"), "diacritics ignored");
+        p.type_text("xx");
+        assert_eq!(p.cursor_name().as_deref(), Some("Žltý.txt"), "no match: the cursor stays");
+        assert_eq!(p.search.as_ref().map(|s| s.matches.len()), Some(0));
+        p.close_search();
+
+        // Typing in the middle.
+        p.start_search("rt");
+        p.box_key(EditKey::Left, false);
+        p.type_text("epor");
+        assert_eq!(p.search.as_ref().map(|s| s.edit.text().to_owned()).as_deref(), Some("report"));
+        assert_eq!(p.cursor_name().as_deref(), Some("report-07.pdf"));
+        p.close_search();
+        // Wildcards.
+        p.start_search("?otes");
+        assert_eq!(p.cursor_name().as_deref(), Some("notes.txt"));
+        p.box_key(EditKey::Home, false);
+        p.box_key(EditKey::Delete, false);
+        p.box_key(EditKey::Delete, false);
+        p.type_text("*");
+        assert_eq!(p.search.as_ref().map(|s| s.edit.text().to_owned()).as_deref(), Some("*tes"));
+        assert_eq!(p.cursor_name().as_deref(), Some("notes.txt"));
+
+        // Selecting and replacing.
+        p.box_select_all();
+        assert_eq!(p.box_copy().as_deref(), Some("*tes"));
+        p.type_text("ž");
+        assert_eq!(p.cursor_name().as_deref(), Some("Žltý.txt"));
+        p.box_key(EditKey::Home, true);
+        assert_eq!(p.box_cut().as_deref(), Some("ž"));
+        assert!(p.search.as_ref().is_some_and(|s| s.edit.is_empty() && s.matches.is_empty()));
+    }
+
+    #[test]
+    fn regex_search_finds_the_next_match_after_the_cursor() {
+        // UI rows: 0 "..", 1 a1.txt, 2 b2.txt, 3 c3.txt, 4 notes.
+        let mut p = panel_with(&["a1.txt", "b2.txt", "c3.txt", "notes"]);
+        p.move_cursor(Move::Down);
+        p.move_cursor(Move::Down); // on b2.txt
+        p.start_search("/");
+        assert!(p.search.as_ref().is_some_and(|s| s.edit.text() == "/" && s.matches.is_empty()));
+        assert_eq!(p.cursor_name().as_deref(), Some("b2.txt"), "nothing to search for yet");
+        p.type_text(r"\d\.txt$");
+        assert_eq!(p.cursor_name().as_deref(), Some("b2.txt"), "the cursor matches: stays");
+        p.box_select_all();
+        p.type_text("/^[ac]");
+        assert_eq!(p.cursor_name().as_deref(), Some("c3.txt"), "the next one after the cursor, like less");
+        p.type_text("(");
+        assert!(p.search.as_ref().is_some_and(|s| s.invalid && s.matches.is_empty()), "not valid yet");
+        assert_eq!(p.cursor_name().as_deref(), Some("c3.txt"));
+        p.box_backspace();
+        // Ctrl+F: the filter gets it as a regular expression.
+        p.toggle_filter_mode();
+        assert_eq!(p.filter.as_deref(), Some("/^[ac]"));
+        assert_eq!(p.listing.len(), 2);
+        p.clear_filter();
+
+        // Deleting the slash makes it plain text again.
+        p.start_search(r"/\d");
+        p.box_key(EditKey::Home, false);
+        p.box_key(EditKey::Delete, false);
+        assert!(p.search.as_ref().is_some_and(|s| s.edit.text() == r"\d" && s.matches.is_empty()), "plain: no name has a backslash");
+    }
+
+    #[test]
+    fn filter_hides_items_and_deselects_them() {
+        let mut p = panel_with(&["a.jpg", "b.png", "c.txt"]);
+        p.select_all(true);
+        p.open_filter();
+        assert!(p.filtering());
+        p.type_text("*.jpg;*.png");
+        assert_eq!(p.listing.len(), 2);
+        assert!(!p.selected.contains("c.txt"), "what the filter hides is deselected");
+        assert_eq!(p.targets().len(), 2);
+        // Closing the box keeps the filter; Ctrl+F opens it again with its text.
+        p.close_search();
+        assert_eq!((p.filter.as_deref(), p.listing.len()), (Some("*.jpg;*.png"), 2));
+        p.open_filter();
+        assert_eq!(p.search.as_ref().map(|s| s.edit.text().to_owned()).as_deref(), Some("*.jpg;*.png"));
+        p.box_select_all();
+        p.box_backspace();
+        assert!(p.filter.is_none() && p.filtering(), "emptied: no filter, the box stays");
+        assert_eq!(p.listing.len(), 3);
+        p.clear_filter();
+        assert!(p.search.is_none(), "clearing the filter closes the box");
+
+        // Ctrl+F while searching: Filter mode, same text; and back.
+        p.start_search("b");
+        p.toggle_filter_mode();
+        assert!(p.filtering());
+        assert_eq!(p.listing.len(), 1);
+        assert_eq!(p.cursor_name().as_deref(), Some("b.png"));
+        p.toggle_filter_mode();
+        assert!(!p.filtering() && p.filter.is_none(), "back to searching: the filter goes");
+        assert_eq!(p.listing.len(), 3);
+        assert_eq!(p.cursor_name().as_deref(), Some("b.png"), "and the search still finds it");
+        p.toggle_filter_mode();
+        // Another folder: no filter there.
+        let other = Listing::new("/y".to_owned(), None, Sort::default(), false, p.listing.columns().clone());
+        p.reset(other, None);
+        assert!(p.filter.is_none() && p.listing.filter().is_none());
+    }
 
     #[test]
     fn compact_rows_stay_aligned_when_scrolling_to_the_end() {

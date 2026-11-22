@@ -18,7 +18,7 @@ use xcmd_protocol::{code, op, Entry, NameRules, Request, Response};
 use crate::fmt;
 use crate::palette::{CommandId, DynCommand, Outcome, Palette};
 use crate::tabs::{tab_bar, TabAction, TabInfo};
-use crate::panel::{DragItems, Item, Move, Panel, PanelAction};
+use crate::panel::{DragItems, EditKey, Item, Move, Panel, PanelAction};
 use crate::placement::{Restorer, WindowGeometry};
 use crate::op_dlg::{Destination, Op, OpAction, OpDialog, Question, Several, Stage, TRANSFER_WIDTH, TRASH};
 use crate::dialog::{DialogWindow, WindowEnv};
@@ -742,7 +742,12 @@ impl XcmdApp {
                     if focused {
                         let s = p.listing.stats();
                         let place = if p.listing.path.is_empty() { "Drives" } else { p.listing.path.as_str() };
-                        let msg = format!("{place}, {} items", s.dirs + s.files);
+                        let shown = s.dirs + s.files;
+                        let msg = if p.listing.filter().is_some() {
+                            format!("{place}, {shown} of {} items shown by the filter", shown + s.filtered)
+                        } else {
+                            format!("{place}, {shown} items")
+                        };
                         self.announce(msg);
                     }
                 }
@@ -1804,6 +1809,9 @@ impl XcmdApp {
                 self.panel_mut(a).select_all(false);
             }
             CommandId::InvertSelection => self.panel_mut(a).invert_selection(),
+            CommandId::RegexSearch => self.panel_mut(a).start_search("/"),
+            CommandId::Filter => self.panel_mut(a).open_filter(),
+            CommandId::ClearFilter => self.panel_mut(a).clear_filter(),
             CommandId::SelectPattern => self.start_select(ctx, true),
             CommandId::DeselectPattern => self.start_select(ctx, false),
             CommandId::DeletePermanently => self.start_delete(ctx, true),
@@ -1939,33 +1947,146 @@ impl XcmdApp {
         // Take our keys out of this frame's input, in the order they were
         // pressed, so e.g. "Down, Down, Enter" typed quickly is not reordered.
         // Keys we don't handle (zoom, text…) stay for egui.
-        let mut actions = Vec::new();
+        // Each event with what it means to the list and to the search box.
+        // Which of the two applies is decided one event at a time, as the
+        // box opens and closes along the way.
+        let mut inputs = Vec::new();
+        let mut boxed = self.panel(self.active).search.is_some();
         ctx.input_mut(|i| {
             let held = i.modifiers;
-            i.events.retain(|e| match event_action(e, held) {
-                Some(a) => {
-                    actions.push(a);
+            i.events.retain(|e| {
+                let (action, typed) = (event_action(e, held), box_input(e));
+                // Ours: what acts in a list, any text (it may start a
+                // search), and while a box takes typing what it uses. Other
+                // keys (zoom…) stay with egui.
+                let text = match &typed {
+                    Some(BoxInput::Text(t)) => {
+                        boxed |= starts_search(t);
+                        true
+                    }
+                    _ => false,
+                };
+                let for_box = boxed && !matches!(typed, None | Some(BoxInput::Other));
+                if action.is_some() || text || for_box {
+                    inputs.push((action, typed));
                     false
+                } else {
+                    true
                 }
-                None => true,
             })
         });
-        if !actions.is_empty() {
+        if !inputs.is_empty() {
             self.mouse_mode = false;
         }
-        for a in actions {
-            match a {
-                KeyAction::Move(m) => {
-                    let a = self.active;
-                    self.panel_mut(a).move_cursor(m);
+        for (action, typed) in inputs {
+            let a = self.active;
+            let p = self.panel_mut(a);
+            let boxed = p.search.is_some();
+            // Editing the box's text, in either mode.
+            let typed = match typed {
+                Some(BoxInput::Text(t)) if boxed => {
+                    p.type_text(&t);
+                    continue;
                 }
-                KeyAction::Extend(m) => {
-                    let a = self.active;
-                    self.panel_mut(a).extend(m);
+                Some(BoxInput::Backspace) if boxed => {
+                    p.box_backspace();
+                    continue;
                 }
-                KeyAction::Toggle(advance) => {
-                    let a = self.active;
-                    self.panel_mut(a).toggle_at_cursor(advance);
+                Some(BoxInput::Edit(k, select)) if boxed => {
+                    p.box_key(k, select);
+                    continue;
+                }
+                Some(BoxInput::SelectAll) if boxed => {
+                    p.box_select_all();
+                    continue;
+                }
+                Some(BoxInput::CopyText) if boxed => {
+                    if let Some(text) = p.box_copy() {
+                        ctx.copy_text(text);
+                    }
+                    continue;
+                }
+                Some(BoxInput::CutText) if boxed => {
+                    if let Some(text) = p.box_cut() {
+                        ctx.copy_text(text);
+                    }
+                    continue;
+                }
+                other => other,
+            };
+            let action = if p.search.is_some() {
+                let filtering = p.filtering();
+                match typed {
+                    // Searching: the next / previous match. Filtering: every
+                    // item shown matches, so the cursor just moves.
+                    Some(BoxInput::Prev) if filtering => {
+                        p.move_cursor(Move::Up);
+                        None
+                    }
+                    Some(BoxInput::Next) if filtering => {
+                        p.move_cursor(Move::Down);
+                        None
+                    }
+                    Some(BoxInput::Prev) => {
+                        p.search_step(false);
+                        None
+                    }
+                    Some(BoxInput::Next) => {
+                        p.search_step(true);
+                        None
+                    }
+                    Some(BoxInput::Toggle) => {
+                        // And go on typing; filtering, on to the next item.
+                        p.toggle_at_cursor(filtering);
+                        None
+                    }
+                    // Filtering, Esc cancels the filter and Enter keeps it (the
+                    // footer shows it; a second Enter opens the item).
+                    Some(BoxInput::Escape) if filtering => {
+                        p.clear_filter();
+                        None
+                    }
+                    Some(BoxInput::Enter) if filtering => {
+                        p.close_search();
+                        None
+                    }
+                    Some(BoxInput::Escape) => {
+                        p.close_search();
+                        None
+                    }
+                    Some(BoxInput::Filter) => {
+                        p.toggle_filter_mode();
+                        None
+                    }
+                    // Searching, Enter opens the item; any other key closes
+                    // the box (keeping a filter) and acts on the item as usual.
+                    Some(BoxInput::Enter | BoxInput::Other) => {
+                        p.close_search();
+                        action
+                    }
+                    _ => None,
+                }
+            } else {
+                match typed {
+                    Some(BoxInput::Text(t)) if starts_search(&t) => {
+                        p.start_search(&t);
+                        None
+                    }
+                    _ => action,
+                }
+            };
+            let Some(action) = action else { continue };
+            match action {
+                KeyAction::Move(m) => self.panel_mut(a).move_cursor(m),
+                KeyAction::Extend(m) => self.panel_mut(a).extend(m),
+                KeyAction::Toggle(advance) => self.panel_mut(a).toggle_at_cursor(advance),
+                KeyAction::Escape => {
+                    let p = self.panel_mut(a);
+                    if !p.selected.is_empty() {
+                        p.select_all(false);
+                    } else if p.filter.is_some() {
+                        p.clear_filter();
+                    }
                 }
                 KeyAction::Run(c) => self.run(ctx, c),
             }
@@ -2448,6 +2569,7 @@ impl eframe::App for XcmdApp {
                             loading: t.listing.is_loading() && !t.needs_load,
                             drop_ok: dragged.as_ref().is_some_and(|d| d.can_drop(t.plugin, &t.listing.path, &t.sep)),
                             drop_target: t.drop_target && (dragged.is_some() || t.external_drop),
+                            filtered: t.listing.filter().is_some(),
                         })
                         .collect();
                     let bar = tab_bar(col, i, &infos, side.current, i == active, hover, &theme);
@@ -2591,7 +2713,121 @@ enum KeyAction {
     Extend(Move),
     /// Insert (true: also move down) / Space.
     Toggle(bool),
+    /// Deselects all, or with nothing selected clears the filter.
+    Escape,
     Run(CommandId),
+}
+
+/// A key or text while the active panel's search box (searching or
+/// filtering) takes what is typed.
+#[derive(Debug, PartialEq)]
+enum BoxInput {
+    Text(String),
+    Backspace,
+    /// ↑ / ↓.
+    Prev,
+    Next,
+    /// Insert.
+    Toggle,
+    /// Moves the caret or deletes: ← → Home End Del, Ctrl+← →; with Shift
+    /// (true) selecting.
+    Edit(EditKey, bool),
+    /// Ctrl+A: all the text.
+    SelectAll,
+    /// Ctrl+C / Ctrl+X (and Shift+Del): the selected text to the clipboard.
+    CopyText,
+    CutText,
+    Enter,
+    Escape,
+    /// Ctrl+F.
+    Filter,
+    /// A key whose text follows as a Text event (letters, digits, Space,
+    /// AltGr combinations), or a paste shortcut: nothing to do.
+    Swallow,
+    /// Any other key: the box closes (the filter stops taking typing) and
+    /// the key does its usual job.
+    Other,
+}
+
+/// What an input event means to the search box.
+fn box_input(e: &egui::Event) -> Option<BoxInput> {
+    use BoxInput::*;
+    match e {
+        egui::Event::Text(t) if !t.is_empty() && !t.chars().any(char::is_control) => Some(Text(t.clone())),
+        egui::Event::Paste(t) => {
+            let line: String = t.chars().filter(|c| !c.is_control()).collect();
+            Some(if line.is_empty() { Swallow } else { Text(line) })
+        }
+        // Ctrl+C, Ctrl+X; on Windows also Shift+Delete (see `event_action`).
+        egui::Event::Copy => Some(CopyText),
+        egui::Event::Cut => Some(CutText),
+        egui::Event::Key { key, pressed: true, modifiers: m, .. } => Some(box_key(*key, *m)),
+        _ => None,
+    }
+}
+
+fn box_key(key: Key, m: Modifiers) -> BoxInput {
+    use BoxInput::*;
+    if m.command && m.alt {
+        return Swallow; // AltGr: a character such as @ follows
+    }
+    if m.command {
+        return match key {
+            Key::F if !m.shift => Filter,
+            Key::A if !m.shift => SelectAll,
+            // These arrive as Paste, Copy and Cut events.
+            Key::V | Key::C | Key::X | Key::Insert => Swallow,
+            Key::ArrowLeft => Edit(EditKey::WordLeft, m.shift),
+            Key::ArrowRight => Edit(EditKey::WordRight, m.shift),
+            Key::Backspace => Edit(EditKey::DeleteWordLeft, false),
+            Key::Delete => Edit(EditKey::DeleteWordRight, false),
+            _ => Other,
+        };
+    }
+    if m.alt {
+        return Other;
+    }
+    match key {
+        Key::Backspace => Backspace,
+        Key::Enter => Enter,
+        Key::Escape => Escape,
+        Key::ArrowUp if !m.shift => Prev,
+        Key::ArrowDown if !m.shift => Next,
+        Key::Insert if m.shift => Swallow, // Shift+Insert pastes
+        Key::Insert => Toggle,
+        // With Shift: selecting.
+        Key::ArrowLeft => Edit(EditKey::Left, m.shift),
+        Key::ArrowRight => Edit(EditKey::Right, m.shift),
+        Key::Home => Edit(EditKey::Home, m.shift),
+        Key::End => Edit(EditKey::End, m.shift),
+        Key::Delete if !m.shift => Edit(EditKey::Delete, false),
+        Key::Delete => CutText, // Shift+Del (elsewhere than Windows, a key)
+        Key::Tab
+        | Key::ArrowUp
+        | Key::ArrowDown
+        | Key::PageUp
+        | Key::PageDown
+        | Key::F1
+        | Key::F2
+        | Key::F3
+        | Key::F4
+        | Key::F5
+        | Key::F6
+        | Key::F7
+        | Key::F8
+        | Key::F9
+        | Key::F10
+        | Key::F11
+        | Key::F12 => Other,
+        _ => Swallow,
+    }
+}
+
+/// Typed text that opens quick search in a list: not `+`, `-`, `*` (select
+/// by pattern, invert) and not Space (select), which keep their meaning
+/// as the first key.
+fn starts_search(t: &str) -> bool {
+    !t.is_empty() && !t.chars().any(char::is_control) && !matches!(t, "+" | "-" | "*" | " ")
 }
 
 /// What an input event does: keys through [`key_action`]. On Windows,
@@ -2653,6 +2889,7 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
             Key::Num9 => R(C::GoToTab(9)),
             Key::Q => R(C::Quit),
             Key::Comma => R(C::OpenSettings),
+            Key::F if !m.shift => R(C::Filter),
             // Like browsers.
             Key::PageUp if m.shift => R(C::MoveTabLeft),
             Key::PageDown if m.shift => R(C::MoveTabRight),
@@ -2681,7 +2918,7 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
     Some(match key {
         Key::Insert => T(true),
         Key::Space => T(false),
-        Key::Escape => R(C::DeselectAll),
+        Key::Escape => KeyAction::Escape,
         Key::F1 => R(C::ShowPalette),
         Key::F2 => R(C::Rename),
         Key::F5 if m.shift => R(C::CopyHere),
@@ -2830,6 +3067,48 @@ mod key_tests {
         assert!(matches!(event_action(&text("+"), none), Some(KeyAction::Run(CommandId::SelectPattern))));
         assert!(matches!(event_action(&text("*"), none), Some(KeyAction::Run(CommandId::InvertSelection))));
         assert!(event_action(&text("a"), none).is_none());
+        assert!(matches!(key_action(Key::F, ctrl()), Some(KeyAction::Run(CommandId::Filter))));
+        assert!(matches!(key_action(Key::Escape, none), Some(KeyAction::Escape)));
+    }
+
+    #[test]
+    fn typing_into_quick_search_and_the_filter() {
+        let none = Modifiers::NONE;
+        let shift = Modifiers { shift: true, ..Default::default() };
+        let key = |k| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: none };
+        assert_eq!(box_input(&egui::Event::Text("ä".into())), Some(BoxInput::Text("ä".into())));
+        assert_eq!(box_input(&egui::Event::Paste("a\nb".into())), Some(BoxInput::Text("ab".into())));
+        assert_eq!(box_input(&key(Key::Backspace)), Some(BoxInput::Backspace));
+        // Keys that type something do nothing themselves: their text follows.
+        assert_eq!(box_key(Key::A, none), BoxInput::Swallow);
+        assert_eq!(box_key(Key::Space, none), BoxInput::Swallow);
+        assert_eq!(box_key(Key::Minus, shift), BoxInput::Swallow);
+        assert_eq!(box_key(Key::V, Modifiers { alt: true, ..ctrl() }), BoxInput::Swallow, "AltGr");
+        assert_eq!(box_key(Key::V, ctrl()), BoxInput::Swallow, "the paste comes as text");
+        assert_eq!(box_key(Key::Insert, shift), BoxInput::Swallow, "Shift+Insert pastes");
+        assert_eq!(box_key(Key::ArrowDown, none), BoxInput::Next);
+        assert_eq!(box_key(Key::ArrowUp, none), BoxInput::Prev);
+        assert_eq!(box_key(Key::Insert, none), BoxInput::Toggle);
+        assert_eq!(box_key(Key::F, ctrl()), BoxInput::Filter);
+        // Anything else ends typing and does its usual job.
+        assert_eq!(box_key(Key::ArrowLeft, none), BoxInput::Edit(EditKey::Left, false));
+        assert_eq!(box_key(Key::ArrowRight, shift), BoxInput::Edit(EditKey::Right, true), "Shift selects");
+        assert_eq!(box_key(Key::ArrowLeft, ctrl()), BoxInput::Edit(EditKey::WordLeft, false), "not Ctrl+← the command");
+        assert_eq!(box_key(Key::ArrowRight, Modifiers { shift: true, ..ctrl() }), BoxInput::Edit(EditKey::WordRight, true));
+        assert_eq!(box_key(Key::Home, shift), BoxInput::Edit(EditKey::Home, true));
+        assert_eq!(box_key(Key::End, none), BoxInput::Edit(EditKey::End, false));
+        assert_eq!(box_key(Key::Delete, none), BoxInput::Edit(EditKey::Delete, false), "deletes a character, not the file");
+        assert_eq!(box_key(Key::Delete, shift), BoxInput::CutText, "Shift+Del cuts the text, never deletes the file");
+        assert_eq!(box_input(&egui::Event::Cut), Some(BoxInput::CutText));
+        assert_eq!(box_input(&egui::Event::Copy), Some(BoxInput::CopyText));
+        assert_eq!(box_key(Key::A, ctrl()), BoxInput::SelectAll, "the text, not every item");
+        assert_eq!(box_key(Key::Backspace, ctrl()), BoxInput::Edit(EditKey::DeleteWordLeft, false));
+        assert_eq!(box_key(Key::Delete, ctrl()), BoxInput::Edit(EditKey::DeleteWordRight, false));
+        for (k, m) in [(Key::Tab, none), (Key::F5, none), (Key::ArrowDown, shift), (Key::R, ctrl()), (Key::PageDown, none)] {
+            assert_eq!(box_key(k, m), BoxInput::Other, "{k:?}");
+        }
+        assert!(starts_search("a") && starts_search("Ž") && starts_search("1") && starts_search("."));
+        assert!(!starts_search("+") && !starts_search("-") && !starts_search("*") && !starts_search(" "));
     }
 
     #[test]

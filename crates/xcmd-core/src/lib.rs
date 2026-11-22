@@ -8,11 +8,15 @@
 //!   shows its contents instantly while it is being re-read.
 //! * [`path`] — separator-aware path helpers (plugins decide their separator).
 //! * [`select`] — selecting items by wildcard pattern.
+//! * [`search`] — quick search and the panel filter: matching names as typed.
+//! * [`edit`] — the one-line text of the search box, with a caret and a selection.
 
 pub mod cache;
+pub mod edit;
 pub mod host;
 pub mod listing;
 pub mod path;
+pub mod search;
 pub mod select;
 
 pub use xcmd_protocol as protocol;
