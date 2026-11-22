@@ -36,9 +36,14 @@ pub struct Picture {
 pub type Answer = Result<Picture, String>;
 
 struct Job {
-    path: PathBuf,
+    source: Source,
     max_side: u32,
     reply: Sender<Answer>,
+}
+
+enum Source {
+    File(PathBuf),
+    Bytes(Vec<u8>),
 }
 
 #[derive(Default)]
@@ -70,7 +75,10 @@ impl Decoder {
                         guard = s.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                     }
                 };
-                let answer = decode_file(&job.path, job.max_side);
+                let answer = match job.source {
+                    Source::File(path) => decode_file(&path, job.max_side),
+                    Source::Bytes(bytes) => decode_bytes(&bytes, job.max_side),
+                };
                 // Nobody waits for it any more if another one was asked for.
                 if job.reply.send(answer).is_ok() {
                     waker();
@@ -83,9 +91,17 @@ impl Decoder {
     /// Decodes `path`, scaled to at most `max_side` pixels a side. Replaces
     /// a request that hasn't started yet.
     pub fn decode(&self, path: PathBuf, max_side: u32) -> Receiver<Answer> {
+        self.submit(Source::File(path), max_side)
+    }
+
+    pub fn decode_data(&self, bytes: Vec<u8>, max_side: u32) -> Receiver<Answer> {
+        self.submit(Source::Bytes(bytes), max_side)
+    }
+
+    fn submit(&self, source: Source, max_side: u32) -> Receiver<Answer> {
         let (reply, rx) = mpsc::channel();
         let mut guard = self.shared.job.lock().unwrap_or_else(|e| e.into_inner());
-        guard.0 = Some(Job { path, max_side, reply });
+        guard.0 = Some(Job { source, max_side, reply });
         self.shared.cv.notify_one();
         rx
     }
@@ -158,6 +174,9 @@ mod tests {
         let mut broken = png(50, 50);
         broken.truncate(60);
         assert!(decode_bytes(&broken, 4096).is_err());
+        let decoder = Decoder::new(Arc::new(|| {}));
+        let picture = decoder.decode_data(png(12, 8), 4096).recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!((picture.width, picture.height), (12, 8));
     }
 
     #[test]

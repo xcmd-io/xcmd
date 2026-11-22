@@ -33,6 +33,19 @@ fn collect(host: &PluginHost, id: u64) -> Vec<Response> {
 }
 
 #[test]
+fn concurrent_plugin_hosts_use_distinct_request_ids() {
+    let first = start();
+    let second = start();
+    let a = first.next_id();
+    let b = second.next_id();
+    assert_ne!(a, b);
+    first.send(&Request::Roots { id: a }).unwrap();
+    second.send(&Request::Roots { id: b }).unwrap();
+    assert!(matches!(collect(&first, a).last(), Some(Response::Done { .. })));
+    assert!(matches!(collect(&second, b).last(), Some(Response::Done { .. })));
+}
+
+#[test]
 fn lists_a_directory_in_batches() {
     let dir = std::env::temp_dir().join(format!("xcmd-it-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("sub")).unwrap();

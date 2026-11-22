@@ -39,11 +39,17 @@ pub struct Settings {
 pub struct SavedTab {
     pub path: String,
     pub sort: Sort,
+    pub plugin: String,
 }
 
 impl SavedTab {
     pub fn new(path: impl Into<String>, sort: Sort) -> Self {
-        SavedTab { path: path.into(), sort }
+        SavedTab { path: path.into(), sort, plugin: "local".into() }
+    }
+
+    pub fn with_plugin(mut self, plugin: &str) -> Self {
+        self.plugin = plugin.to_owned();
+        self
     }
 }
 
@@ -121,6 +127,12 @@ impl Settings {
                 // its sort order.
                 "left_tab" => s.tabs[0].push(SavedTab::new(value, Sort::default())),
                 "right_tab" => s.tabs[1].push(SavedTab::new(value, Sort::default())),
+                "left_tab_plugin" | "right_tab_plugin" => {
+                    let side = usize::from(key.trim() == "right_tab_plugin");
+                    if let Some(tab) = s.tabs[side].last_mut() {
+                        tab.plugin = value.to_owned();
+                    }
+                }
                 "left_tab_sort" | "right_tab_sort" => {
                     let side = usize::from(key.trim() == "right_tab_sort");
                     if let (Some(tab), Some(sort)) = (s.tabs[side].last_mut(), parse_sort(value)) {
@@ -166,6 +178,7 @@ impl Settings {
         for (side, key) in [(0, "left"), (1, "right")] {
             for t in &self.tabs[side] {
                 s.push_str(&format!("{key}_tab = {}\n", t.path));
+                s.push_str(&format!("{key}_tab_plugin = {}\n", t.plugin));
                 s.push_str(&format!("{key}_tab_sort = {}\n", sort_to_setting(&t.sort)));
             }
             s.push_str(&format!("{key}_current_tab = {}\n", self.current_tab[side]));
@@ -241,5 +254,14 @@ mod tests {
         assert_eq!(s.tabs[1], [SavedTab::new("/c", Sort::default()), SavedTab::new("/d", sort("version", false))]);
         // Files from before sort orders were saved still load.
         assert_eq!(Settings::parse("left_tab = /x\n").tabs[0], [SavedTab::new("/x", Sort::default())]);
+    }
+
+    #[test]
+    fn saves_plugin_for_each_tab_and_defaults_old_tabs_to_local() {
+        let mut settings = Settings::parse("left_tab = /bucket/prefix\nleft_tab_plugin = s3\nright_tab = /home/me\n");
+        assert_eq!(settings.tabs[0][0].plugin, "s3");
+        assert_eq!(settings.tabs[1][0].plugin, "local");
+        settings.tabs[1].push(SavedTab::new("/another", Sort::default()).with_plugin("s3"));
+        assert_eq!(Settings::parse(&settings.to_text()).tabs, settings.tabs);
     }
 }

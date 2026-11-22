@@ -1,7 +1,6 @@
 //! The drive menu: ▾ right after a tab strip's "+" (or Alt+F1 / Alt+F2)
 //! lists the places to start from, grouped by plugin under a heading each
-//! plugin chooses: the local drives now, later what other plugins offer
-//! (FTP sites, cloud storage…). Choosing one shows it in the panel's current
+//! plugin chooses: local drives, buckets, or other places. Choosing one shows it in the panel's current
 //! tab; Ctrl+Enter, Ctrl+click or a middle-click opens it in a new tab.
 //!
 //! The places of each plugin are remembered, so the menu shows them at once
@@ -97,7 +96,8 @@ impl DriveMenu {
 
     /// Its places (each answer replaces the last).
     pub fn set(&mut self, plugin: usize, heading: String, places: Vec<Root>) {
-        let lit_path = self.lit_place().map(|r| r.path.clone());
+        let lit_place = self.open.as_ref().and_then(|o| o.lit)
+            .and_then(|(g, p)| Some((self.groups.get(g)?.plugin, self.groups.get(g)?.places.get(p)?.path.clone())));
         if let Some(g) = self.groups.iter_mut().find(|g| g.plugin == plugin) {
             if !heading.is_empty() {
                 g.name = heading;
@@ -105,7 +105,12 @@ impl DriveMenu {
             g.places = places;
         }
         // Keep the same place lit, or light the current one.
-        let found = lit_path.and_then(|p| self.find(|r| r.path == p));
+        let found = lit_place.and_then(|(plugin, path)| {
+            self.groups.iter().enumerate().find_map(|(gi, group)| {
+                (group.plugin == plugin).then(|| group.places.iter().position(|r| r.path == path))
+                    .flatten().map(|pi| (gi, pi))
+            })
+        });
         match (found, self.open.is_some()) {
             (Some(at), true) => {
                 if let Some(o) = self.open.as_mut() {
@@ -128,10 +133,7 @@ impl DriveMenu {
         }
     }
 
-    fn find(&self, f: impl Fn(&Root) -> bool) -> Option<(usize, usize)> {
-        self.groups.iter().enumerate().find_map(|(gi, g)| g.places.iter().position(&f).map(|pi| (gi, pi)))
-    }
-
+    #[cfg(test)]
     fn lit_place(&self) -> Option<&Root> {
         let (g, p) = self.open.as_ref()?.lit?;
         self.groups.get(g)?.places.get(p)
@@ -321,7 +323,7 @@ impl DriveMenu {
                             }
                             heading(ui, theme, &g.name, g.state == State::Loading);
                             match &g.state {
-                                State::Failed(msg) if g.places.is_empty() => note(ui, theme, &format!("Error: {msg}")),
+                                State::Failed(msg) => note(ui, theme, &format!("Error: {msg}")),
                                 State::Done if g.places.is_empty() => note(ui, theme, "Nothing here"),
                                 _ => {}
                             }
@@ -497,5 +499,16 @@ mod tests {
         m.open(1, Rect::NOTHING, (0, "C:\\".into()), false);
         assert_eq!(lit_path(&m).as_deref(), Some("C:\\"), "shown at once, before the plugin answers again");
         assert_eq!(m.side(), Some(1));
+    }
+
+    #[test]
+    fn keeps_the_selected_plugin_when_places_share_a_path() {
+        let mut m = menu(&[("/", "Local")], "/");
+        m.loading(1, "S3");
+        m.set(1, "Buckets".into(), vec![Root::new("/", "S3 root", root::NETWORK)]);
+        m.step(1);
+        m.set(0, "Drives".into(), vec![Root::new("/", "Local", root::DRIVE)]);
+        assert!(matches!(m.go(m.open.as_ref().unwrap().lit.unwrap(), false),
+            Some(DriveAction::Go { plugin: 1, path, .. }) if path == "/"));
     }
 }

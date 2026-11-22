@@ -73,9 +73,10 @@ impl Section {
 /// The plugin, as the Plugins section shows it.
 pub struct PluginView<'a> {
     pub name: &'a str,
-    pub protocol: i64,
+    pub protocol: Option<i64>,
     pub columns: Vec<&'a str>,
     pub ops: &'a [String],
+    pub error: Option<&'a str>,
 }
 
 /// What the window shows, from the app.
@@ -84,9 +85,7 @@ pub struct SettingsView<'a> {
     pub show_hidden: bool,
     pub zoom: f32,
     pub config_file: Option<PathBuf>,
-    /// None when no plugin is running.
-    pub plugin: Option<PluginView<'a>>,
-    pub plugin_error: Option<&'a str>,
+    pub plugins: Vec<PluginView<'a>>,
 }
 
 pub enum SettingsAction {
@@ -145,8 +144,8 @@ fn entries() -> Vec<Entry> {
     v.push(Entry {
         item: Item::Plugin,
         section: Section::Plugins,
-        title: "Local file system",
-        words: "plugin columns protocol",
+        title: "Plugins",
+        words: "local file system s3 cloud plugin columns protocol",
     });
     v.push(Entry {
         item: Item::Version,
@@ -543,7 +542,15 @@ fn item(
             },
         ),
         Item::Shortcut(_) => {}
-        Item::Plugin => plugin_card(ui, theme, v),
+        Item::Plugin => {
+            for plugin in &v.plugins {
+                plugin_card(ui, theme, plugin);
+            }
+            ui.add(
+                egui::Label::new(RichText::new("Build the S3 plugin next to xcmd to enable it.").size(12.0).color(theme.muted))
+                    .wrap(),
+            );
+        }
         Item::Version => {
             let version = format!("Cross Commander {}", env!("CARGO_PKG_VERSION"));
             row(
@@ -588,7 +595,7 @@ fn ctx_name(ui: &Ui, r: &Response, name: &str) {
     ui.ctx().accesskit_node_builder(r.id, |b| b.set_label(name));
 }
 
-fn plugin_card(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>) {
+fn plugin_card(ui: &mut Ui, theme: &Theme, p: &PluginView<'_>) {
     egui::Frame::NONE
         .fill(theme.panel)
         .stroke(Stroke::new(1.0_f32, theme.border))
@@ -597,10 +604,9 @@ fn plugin_card(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let name = v.plugin.as_ref().map_or("Local file system", |p| p.name);
-                ui.label(RichText::new(name).size(14.0).strong().color(theme.text));
+                ui.label(RichText::new(p.name).size(14.0).strong().color(theme.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (text, color) = match (&v.plugin, v.plugin_error) {
+                    let (text, color) = match (p.protocol, p.error) {
                         (_, Some(_)) => ("Not working", theme.error),
                         (Some(_), None) => ("Running", theme.accent),
                         (None, None) => ("Not running", theme.muted),
@@ -609,32 +615,24 @@ fn plugin_card(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>) {
                 });
             });
             ui.add_space(4.0);
-            if let Some(err) = v.plugin_error {
+            if let Some(err) = p.error {
                 ui.add(egui::Label::new(RichText::new(err).size(12.5).color(theme.error)).wrap());
                 ui.add_space(4.0);
             }
-            if let Some(p) = &v.plugin {
+            if let Some(protocol) = p.protocol {
                 let line = |ui: &mut Ui, what: &str, text: String| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(what).size(12.5).color(theme.muted));
                         ui.label(RichText::new(text).size(12.5).color(theme.text));
                     });
                 };
-                line(ui, "Protocol version", p.protocol.to_string());
+                line(ui, "Protocol version", protocol.to_string());
                 line(ui, "Columns", p.columns.join(", "));
                 let ops = if p.ops.is_empty() { "none (read only)".to_owned() } else { p.ops.join(", ") };
                 line(ui, "Operations", ops);
             }
         });
     ui.add_space(10.0);
-    ui.add(
-        egui::Label::new(
-            RichText::new("Adding plugins for other places (archives, FTP, cloud storage…) comes later.")
-                .size(12.0)
-                .color(theme.muted),
-        )
-        .wrap(),
-    );
 }
 
 /// A command and its keys, as key caps.

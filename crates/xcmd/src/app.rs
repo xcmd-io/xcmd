@@ -1,5 +1,5 @@
 //! Application state: two sides (left/right), each with one or more tabs;
-//! one plugin, a shared directory cache and the command palette.
+//! plugins, a shared directory cache and the command palette.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -34,6 +34,17 @@ use crate::viewer::{self, Look, Viewer, ViewerWindow};
 /// rows (roughly 150–250 bytes per item, so ~600k items).
 const CACHE_DIRS: usize = 400;
 const CACHE_BYTES: usize = 128 * 1024 * 1024;
+const LOCAL: usize = 0;
+const S3: usize = 1;
+const UNKNOWN: usize = 2;
+
+fn plugin_key(plugin: usize) -> &'static str {
+    match plugin {
+        S3 => "s3",
+        LOCAL => "local",
+        _ => "unknown",
+    }
+}
 
 /// Cache key: (plugin index, path in that plugin's path space).
 type CacheKey = (usize, String);
@@ -85,6 +96,8 @@ enum PromptFor {
 /// be open at once.
 struct OpenPrompt {
     what: PromptFor,
+    plugin: usize,
+    sep: String,
     prompt: Prompt,
     /// The request it sent, while that runs.
     req: Option<u64>,
@@ -96,6 +109,8 @@ struct OpenPrompt {
 struct OpenOp {
     /// Tab it was started from, folder and items.
     uid: u64,
+    plugin: usize,
+    sep: String,
     dir: String,
     names: Vec<String>,
     /// Those of `names` that are folders (a folder can't go into itself).
@@ -136,11 +151,9 @@ impl Side {
 }
 
 pub struct XcmdApp {
-    host: Option<PluginHost>,
-    plugin_error: Option<String>,
-    /// The plugin's columns (from `hello`).
-    columns: Arc<Columns>,
-    home: String,
+    hosts: [Option<Arc<PluginHost>>; 3],
+    plugin_errors: [Option<String>; 3],
+    columns: [Arc<Columns>; 3],
     cache: DirCache<CacheKey>,
     sides: [Side; 2],
     /// Side with the keyboard focus (0 = left).
@@ -149,6 +162,7 @@ pub struct XcmdApp {
     /// Recently closed tabs: (side, path), newest last.
     closed_tabs: Vec<(usize, SavedTab)>,
     pending: HashMap<u64, Pending>,
+    request_plugins: HashMap<u64, usize>,
     /// When each request in `pending` was sent (for the tasks list).
     started: HashMap<u64, Instant>,
     palette: Palette,
@@ -233,25 +247,51 @@ fn local_plugin_command() -> Option<Command> {
     Some(cmd)
 }
 
+fn s3_plugin_command() -> Option<Command> {
+    if let Some(spec) = std::env::var_os("XCMD_S3_PLUGIN") {
+        return Some(Command::new(spec));
+    }
+    let exe = std::env::current_exe().ok()?;
+    let plugin = exe.parent()?.join(format!("xcmd-plugin-s3{}", std::env::consts::EXE_SUFFIX));
+    plugin.is_file().then(|| Command::new(plugin))
+}
+
 impl XcmdApp {
     pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings, restorer: Restorer) -> Self {
-        crate::fonts::install(&cc.egui_ctx);
-        Theme::install(&cc.egui_ctx, settings.theme);
-        cc.egui_ctx.set_zoom_factor(settings.zoom);
-        let theme = Theme::current(&cc.egui_ctx);
-
         let ctx = cc.egui_ctx.clone();
         let waker: Waker = Arc::new(move || ctx.request_repaint());
-        let (host, plugin_error) = match local_plugin_command() {
-            Some(cmd) => match PluginHost::spawn(cmd, waker) {
+        let (local, local_error) = match local_plugin_command() {
+            Some(cmd) => match PluginHost::spawn(cmd, waker.clone()) {
                 Ok(h) => (Some(h), None),
                 Err(e) => (None, Some(format!("Could not start the local file system plugin: {e}"))),
             },
             None => (None, Some("Local file system plugin not found".to_owned())),
         };
-        let sep = host.as_ref().map(|h| h.info.sep.clone()).unwrap_or_else(|| std::path::MAIN_SEPARATOR.to_string());
-        let home = host.as_ref().map(|h| h.info.home.clone()).unwrap_or_default();
-        let columns = Arc::new(Columns::new(host.as_ref().map(|h| h.info.columns.clone()).unwrap_or_default()));
+        let (s3, s3_error) = match s3_plugin_command() {
+            Some(cmd) => match PluginHost::spawn(cmd, waker) {
+                Ok(h) => (Some(h), None),
+                Err(e) => (None, Some(format!("Could not start the S3 plugin: {e}"))),
+            },
+            None => (None, None),
+        };
+        Self::with_hosts(&cc.egui_ctx, settings, restorer, [local, s3, None], [local_error, s3_error, None])
+    }
+
+    fn with_hosts(
+        ctx: &egui::Context,
+        settings: Settings,
+        restorer: Restorer,
+        hosts: [Option<PluginHost>; 3],
+        plugin_errors: [Option<String>; 3],
+    ) -> Self {
+        crate::fonts::install(ctx);
+        Theme::install(ctx, settings.theme);
+        ctx.set_zoom_factor(settings.zoom);
+        let theme = Theme::current(ctx);
+        let home = hosts[LOCAL].as_ref().map(|h| h.info.home.clone()).unwrap_or_default();
+        let columns = std::array::from_fn(|i| {
+            Arc::new(Columns::new(hosts[i].as_ref().map(|h| h.info.columns.clone()).unwrap_or_default()))
+        });
 
         // Restore the saved tabs (or one tab at home per side).
         let mut next_uid = 1;
@@ -262,15 +302,27 @@ impl XcmdApp {
             }
             let tabs = saved
                 .into_iter()
-                .map(|SavedTab { path, sort }| {
-                    let listing = match &plugin_error {
+                .map(|SavedTab { path, sort, plugin }| {
+                    let plugin_index = match plugin.as_str() {
+                        "local" => LOCAL,
+                        "s3" => S3,
+                        _ => UNKNOWN,
+                    };
+                    let error = plugin_errors[plugin_index].clone().or_else(|| {
+                        hosts[plugin_index].is_none().then(|| format!("{plugin} plugin is not available"))
+                    });
+                    let listing = match &error {
                         Some(m) => Listing::failed(path, m.clone()),
-                        None => Listing::new(path, None, sort.clone(), settings.show_hidden, columns.clone()),
+                        None => Listing::new(path, None, sort.clone(), settings.show_hidden, columns[plugin_index].clone()),
                     };
                     next_uid += 1;
+                    let sep = hosts[plugin_index].as_ref().map(|h| h.info.sep.clone())
+                        .unwrap_or_else(|| if plugin_index == S3 { "/".into() } else { std::path::MAIN_SEPARATOR.to_string() });
                     let mut p = Panel::new(next_uid, listing, sep.clone());
+                    p.plugin = plugin_index;
+                    p.plugin_key = plugin;
                     p.sort = sort;
-                    p.needs_load = plugin_error.is_none();
+                    p.needs_load = error.is_none();
                     p
                 })
                 .collect::<Vec<_>>();
@@ -289,16 +341,16 @@ impl XcmdApp {
             .collect();
 
         let mut app = XcmdApp {
-            host,
-            plugin_error,
+            hosts: hosts.map(|host| host.map(Arc::new)),
+            plugin_errors,
             columns,
-            home: home.clone(),
             cache: DirCache::new(CACHE_DIRS, CACHE_BYTES),
             sides,
             active,
             next_uid: next_uid + 1,
             closed_tabs: Vec::new(),
             pending: HashMap::new(),
+            request_plugins: HashMap::new(),
             started: HashMap::new(),
             palette: Palette::new(),
             prompts: Vec::new(),
@@ -320,7 +372,7 @@ impl XcmdApp {
             mouse_mode: true,
             zoom_wheel: 0.0,
             settings_dirty: None,
-            opener: crate::os_open::Opener::new(cc.egui_ctx.clone()),
+            opener: crate::os_open::Opener::new(ctx.clone()),
             after_alt_key: false,
             drives: Default::default(),
             cut_from: None,
@@ -395,7 +447,8 @@ impl XcmdApp {
     /// The plugin answers a `list` with a `location` first: the normalized
     /// path, which replaces `path` everywhere (see `handle_response`).
     fn navigate_full(&mut self, idx: usize, tab: usize, path: String, base: Option<String>, select: Option<String>) {
-        let Some(host) = &self.host else { return };
+        let plugin = self.sides[idx].tabs[tab].plugin;
+        let Some(host) = &self.hosts[plugin] else { return };
         let [s0, s1] = &mut self.sides;
         let (side, other_side) = if idx == 0 { (s0, s1) } else { (s1, s0) };
         let other = other_side.cur();
@@ -430,7 +483,7 @@ impl XcmdApp {
         }
 
         // Rows move between panel and cache instead of being copied.
-        let placeholder = Listing::new(path.clone(), None, panel.sort.clone(), self.show_hidden, self.columns.clone());
+        let placeholder = Listing::new(path.clone(), None, panel.sort.clone(), self.show_hidden, self.columns[plugin].clone());
         let old = std::mem::replace(&mut panel.listing, placeholder);
         let worth_keeping = old.row_count() > 0 || old.state == LoadState::Complete;
         let cached = if old.path == path {
@@ -449,7 +502,7 @@ impl XcmdApp {
             }
             cached
         };
-        let listing = Listing::new(path.clone(), cached, panel.sort.clone(), self.show_hidden, self.columns.clone());
+        let listing = Listing::new(path.clone(), cached, panel.sort.clone(), self.show_hidden, self.columns[plugin].clone());
         panel.reset(listing, select);
 
         let id = host.next_id();
@@ -457,6 +510,7 @@ impl XcmdApp {
             Ok(()) => {
                 panel.list_req = Some(id);
                 self.pending.insert(id, Pending::List(panel.uid));
+                self.request_plugins.insert(id, plugin);
                 self.started.insert(id, Instant::now());
             }
             Err(e) => panel.listing.fail(format!("Plugin is not responding: {e}")),
@@ -475,12 +529,23 @@ impl XcmdApp {
 
     /// `sort`: the new tab's sort order; `None` = the current tab's.
     fn new_tab_at(&mut self, side: usize, path: String, sort: Option<Sort>, switch_to: bool, at_end: bool) {
+        let plugin = self.panel(side).plugin;
+        self.new_tab_for_plugin(side, plugin, path, sort, switch_to, at_end);
+    }
+
+    fn new_tab_for_plugin(&mut self, side: usize, plugin: usize, path: String, sort: Option<Sort>, switch_to: bool, at_end: bool) {
         let s = &mut self.sides[side];
-        let sep = s.cur().sep.clone();
-        let sort = sort.unwrap_or_else(|| s.cur().sort.clone());
+        let Some(host) = &self.hosts[plugin] else {
+            self.toast(format!("{} plugin is not available", plugin_key(plugin)));
+            return;
+        };
+        let sep = host.info.sep.clone();
+        let sort = sort.unwrap_or_else(|| if s.cur().plugin == plugin { s.cur().sort.clone() } else { Sort::default() });
         self.next_uid += 1;
-        let listing = Listing::new(path.clone(), None, sort.clone(), self.show_hidden, self.columns.clone());
+        let listing = Listing::new(path.clone(), None, sort.clone(), self.show_hidden, self.columns[plugin].clone());
         let mut tab = Panel::new(self.next_uid, listing, sep);
+        tab.plugin = plugin;
+        tab.plugin_key = plugin_key(plugin).to_owned();
         tab.sort = sort;
         let at = if at_end { s.tabs.len() } else { s.current + 1 };
         let (new_uid, from_uid) = (tab.uid, s.cur().uid);
@@ -493,6 +558,55 @@ impl XcmdApp {
         self.announce(format!("New tab, {} of {}", at + 1, self.sides[side].tabs.len()));
     }
 
+    fn select_plugin_place(&mut self, side: usize, plugin: usize, path: String, new_tab: bool) {
+        let current = self.panel(side);
+        if new_tab {
+            self.new_tab_for_plugin(side, plugin, path, None, true, false);
+        } else if current.plugin == plugin {
+            self.navigate(side, path, None);
+        } else {
+            let uid = current.uid;
+            let busy = self.ops.iter().any(|o| o.uid == uid)
+                || self.prompts.iter().any(|o| match &o.what {
+                    PromptFor::NewFolder { uid: u, .. } | PromptFor::Rename { uid: u, .. }
+                    | PromptFor::Select { uid: u, .. } => *u == uid,
+                });
+            if busy {
+                self.new_tab_for_plugin(side, plugin, path, None, true, false);
+                return;
+            }
+            let Some(host) = &self.hosts[plugin] else {
+                self.toast(format!("{} plugin is not available", plugin_key(plugin)));
+                return;
+            };
+            let sep = host.info.sep.clone();
+            let old_plugin = current.plugin;
+            let ids: Vec<_> = self.pending.iter().filter_map(|(&id, p)| match p {
+                Pending::List(u) | Pending::Details(u, ..) if *u == uid => Some(id),
+                Pending::Size { uid: u, .. } if *u == uid => Some(id),
+                _ => None,
+            }).collect();
+            for id in ids {
+                if let Some(host) = &self.hosts[old_plugin] {
+                    host.cancel(id);
+                }
+                self.pending.remove(&id);
+            }
+            self.next_uid += 1;
+            let sort = Sort::default();
+            let listing = Listing::new(path.clone(), None, sort, self.show_hidden, self.columns[plugin].clone());
+            let mut replacement = Panel::new(self.next_uid, listing, sep);
+            replacement.plugin = plugin;
+            replacement.plugin_key = plugin_key(plugin).to_owned();
+            let old = std::mem::replace(self.panel_mut(side), replacement);
+            if old.listing.row_count() > 0 || old.listing.state == LoadState::Complete {
+                self.cache.put((old.plugin, old.listing.path.clone()), old.listing.into_cached());
+            }
+            self.sides[side].opener = None;
+            self.navigate(side, path, None);
+        }
+    }
+
     fn close_tab(&mut self, side: usize, tab: usize) {
         if self.sides[side].tabs.len() == 1 {
             self.toast("The last tab can't be closed");
@@ -500,14 +614,14 @@ impl XcmdApp {
         }
         let closed = self.sides[side].tabs.remove(tab);
         if let Some(id) = closed.list_req {
-            if let Some(host) = &self.host {
+            if let Some(host) = &self.hosts[closed.plugin] {
                 host.cancel(id);
             }
         }
         self.pending.retain(|id, p| match p {
             Pending::List(u) | Pending::Details(u, ..) => *u != closed.uid,
             Pending::Size { uid, .. } if *uid == closed.uid => {
-                if let Some(host) = &self.host {
+                if let Some(host) = &self.hosts[closed.plugin] {
                     host.cancel(*id);
                 }
                 false
@@ -520,7 +634,7 @@ impl XcmdApp {
         if closed.listing.row_count() > 0 || closed.listing.state == LoadState::Complete {
             self.cache.put((closed.plugin, path.clone()), closed.listing.into_cached());
         }
-        self.closed_tabs.push((side, SavedTab::new(path, closed.sort.clone())));
+        self.closed_tabs.push((side, SavedTab::new(path, closed.sort.clone()).with_plugin(&closed.plugin_key)));
         if self.closed_tabs.len() > CLOSED_TABS {
             self.closed_tabs.remove(0);
         }
@@ -553,7 +667,14 @@ impl XcmdApp {
             Some((side, tab)) => {
                 self.active = side;
                 // With the sort order it had when it was closed.
-                self.new_tab_at(side, tab.path, Some(tab.sort), true, false);
+                let plugin = match tab.plugin.as_str() { "local" => LOCAL, "s3" => S3, _ => UNKNOWN };
+                if self.hosts[plugin].is_none() {
+                    let name = tab.plugin.clone();
+                    self.closed_tabs.push((side, tab));
+                    self.toast(format!("{name} plugin is not available"));
+                    return;
+                }
+                self.new_tab_for_plugin(side, plugin, tab.path, Some(tab.sort), true, false);
             }
             None => self.toast("No closed tabs to reopen"),
         }
@@ -679,7 +800,7 @@ impl XcmdApp {
 
     /// Are the plugin's paths paths in this computer's file system?
     fn plugin_is_local(&self) -> bool {
-        self.host.as_ref().is_some_and(|h| h.info.local)
+        self.hosts[self.panel(self.active).plugin].as_ref().is_some_and(|h| h.info.local)
     }
 
     fn go_up(&mut self, idx: usize) {
@@ -714,36 +835,38 @@ impl XcmdApp {
     // ---------------------------------------------------------- plugin --
 
     fn process_events(&mut self) {
-        let events = match &self.host {
-            Some(h) => h.drain(),
-            None => return,
-        };
-        for ev in events {
-            match ev {
-                HostEvent::Response(r) => self.handle_response(r),
+        self.request_plugins.retain(|id, _| self.pending.contains_key(id));
+        for plugin in [LOCAL, S3] {
+            let events = match &self.hosts[plugin] {
+                Some(h) => h.drain(),
+                None => continue,
+            };
+            for ev in events {
+                match ev {
+                HostEvent::Response(r) => {
+                    if self.request_plugins.get(&r.id()) == Some(&plugin) {
+                        self.handle_response(r);
+                    }
+                }
                 HostEvent::Exited => {
-                    self.plugin_error = Some("The file system plugin stopped unexpectedly".into());
-                    for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
-                        if p.listing.is_loading() {
-                            p.listing.fail("Plugin stopped".into());
-                        }
-                        p.list_req = None;
+                    let message = format!("The {} plugin stopped unexpectedly", plugin_key(plugin));
+                    self.plugin_errors[plugin] = Some(message.clone());
+                    self.hosts[plugin] = None;
+                    let ids: Vec<_> = self.request_plugins.iter()
+                        .filter_map(|(&id, &p)| (p == plugin && self.pending.contains_key(&id)).then_some(id))
+                        .collect();
+                    for id in ids {
+                        self.handle_response(Response::Error { id, message: message.clone(), code: None });
                     }
-                    self.pending.clear();
-                    for o in &mut self.prompts {
-                        o.req = None;
-                        o.prompt.refused("The file system plugin stopped".into());
-                    }
-                    for o in self.ops.iter_mut().filter(|o| o.req.is_some()) {
-                        o.req = None;
-                        o.dlg.stage = Stage::Failed("The file system plugin stopped".into());
-                    }
+                    self.drives.failed(plugin, message);
+                }
                 }
             }
         }
     }
 
     fn handle_response(&mut self, resp: Response) {
+        let Some(&plugin) = self.request_plugins.get(&resp.id()) else { return };
         match resp {
             Response::Location { id, path, parent } => {
                 // The plugin's normalized form of the requested path.
@@ -762,13 +885,13 @@ impl XcmdApp {
                     }
                 }
                 // The created or renamed item, as it is now.
-                Some(Pending::Mkdir { uid, dir, .. }) => {
-                    let (uid, dir) = (*uid, dir.clone());
-                    self.update_folder(uid, &dir, &[], items);
+                Some(Pending::Mkdir { dir, .. }) => {
+                    let dir = dir.clone();
+                    self.update_folder(plugin, &dir, &[], items);
                 }
-                Some(Pending::Rename { uid, dir, old }) => {
-                    let (uid, dir, old) = (*uid, dir.clone(), old.clone());
-                    self.update_folder(uid, &dir, &[&old], items);
+                Some(Pending::Rename { dir, old, .. }) => {
+                    let (dir, old) = (dir.clone(), old.clone());
+                    self.update_folder(plugin, &dir, &[&old], items);
                 }
                 _ => {}
             },
@@ -887,8 +1010,9 @@ impl XcmdApp {
                     }
                 } else {
                     // Deleted or moved away: its row goes at once.
-                    self.update_folder(uid, &dir, &[&name], Vec::new());
-                    self.forget_below(uid, &dir, &name);
+                    let sep = o.sep.clone();
+                    self.update_folder(plugin, &dir, &[&name], Vec::new());
+                    self.forget_below(plugin, &sep, &dir, &name);
                 }
             }
             Response::Ask { id, q, kind, name: _, message, choices, all, src, dst } => {
@@ -904,7 +1028,7 @@ impl XcmdApp {
                     self.drives.set(plugin, group, items);
                 }
             }
-            Response::Hello { .. } => {}
+            Response::Hello { .. } | Response::Data { .. } => {}
         }
     }
 
@@ -921,18 +1045,31 @@ impl XcmdApp {
         let p = self.panel(side);
         let current = (p.plugin, p.listing.path.clone());
         self.drives.open(side, self.drive_buttons[side], current, keyboard);
-        // One plugin for now; each further one gets its own group.
-        let Some(host) = &self.host else { return };
-        if !host.info.supports(op::ROOTS) {
-            return;
-        }
-        let id = host.next_id();
-        self.drives.loading(0, &host.info.name);
-        match host.send(&Request::Roots { id }) {
-            Ok(()) => {
-                self.pending.insert(id, Pending::Roots(0));
+        for plugin in [LOCAL, S3] {
+            if let Some(host) = &self.hosts[plugin] {
+                if !host.info.supports(op::ROOTS) {
+                    continue;
+                }
+                let old: Vec<_> = self.pending.iter().filter_map(|(&id, pending)| {
+                    matches!(pending, Pending::Roots(p) if *p == plugin).then_some(id)
+                }).collect();
+                for id in old {
+                    host.cancel(id);
+                    self.pending.remove(&id);
+                }
+                let id = host.next_id();
+                self.drives.loading(plugin, &host.info.name);
+                match host.send(&Request::Roots { id }) {
+                    Ok(()) => {
+                        self.pending.insert(id, Pending::Roots(plugin));
+                        self.request_plugins.insert(id, plugin);
+                    }
+                    Err(e) => self.drives.failed(plugin, e.to_string()),
+                }
+            } else if let Some(error) = &self.plugin_errors[plugin] {
+                self.drives.loading(plugin, plugin_key(plugin));
+                self.drives.failed(plugin, error.clone());
             }
-            Err(e) => self.drives.failed(0, e.to_string()),
         }
     }
 
@@ -940,11 +1077,11 @@ impl XcmdApp {
     /// screen. A panel sorted by a lazy column needs it for every row, so it
     /// also asks for the rest, a few batches at a time.
     fn request_details(&mut self) {
-        let Some(host) = &self.host else { return };
-        if !self.columns.has_lazy() {
-            return;
-        }
         for p in self.sides.iter_mut().map(|s| s.cur_mut()) {
+            let Some(host) = &self.hosts[p.plugin] else { continue };
+            if !self.columns[p.plugin].has_lazy() {
+                continue;
+            }
             let sort_col = p.listing.lazy_sort_column();
             let columns = p.listing.columns().clone();
             let lazy: Vec<_> = columns
@@ -1003,6 +1140,7 @@ impl XcmdApp {
             let asked = names.clone();
             if host.send(&Request::Details { id, path: dir.clone(), names, columns: keys }).is_ok() {
                 self.pending.insert(id, Pending::Details(p.uid, dir, asked));
+                self.request_plugins.insert(id, p.plugin);
                 self.started.insert(id, Instant::now());
             }
         }
@@ -1026,10 +1164,19 @@ impl XcmdApp {
                 };
                 viewer::Target::Note { title: r.entry.name.clone(), text }
             }
-            Some(Item::Row(r)) if !self.plugin_is_local() => viewer::Target::Note {
-                title: r.entry.name.clone(),
-                text: "Files from here can't be viewed yet".to_owned(),
-            },
+            Some(Item::Row(r)) if !self.hosts[p.plugin].as_ref().is_some_and(|h| h.info.local) => {
+                match &self.hosts[p.plugin] {
+                    Some(host) if host.info.ops.iter().any(|op| op == xcmd_protocol::op::READ) => viewer::Target::RemoteFile {
+                        path: path::join(&p.listing.path, &r.entry.name, &p.sep),
+                        name: r.entry.name.clone(),
+                        host: viewer::RemoteHost(host.clone()),
+                    },
+                    _ => viewer::Target::Note {
+                        title: r.entry.name.clone(),
+                        text: "Files from here can't be viewed yet".to_owned(),
+                    },
+                }
+            }
             Some(Item::Row(r)) => viewer::Target::File {
                 path: path::join(&p.listing.path, &r.entry.name, &p.sep),
                 name: r.entry.name.clone(),
@@ -1046,7 +1193,7 @@ impl XcmdApp {
             None => self.cursor_target(self.active),
         };
         match target {
-            viewer::Target::File { .. } => {
+            viewer::Target::File { .. } | viewer::Target::RemoteFile { .. } => {
                 self.close_quick_view();
                 self.open_viewer_window(ctx, target);
             }
@@ -1060,7 +1207,7 @@ impl XcmdApp {
         self.next_prompt += 1;
         self.palette.close();
         self.status.close();
-        if let viewer::Target::File { name, .. } = &target {
+        if let viewer::Target::File { name, .. } | viewer::Target::RemoteFile { name, .. } = &target {
             self.announce(format!("Viewing {name}"));
         }
         self.viewers.push(ViewerWindow::new(ctx, self.next_prompt, target));
@@ -1158,7 +1305,8 @@ impl XcmdApp {
             }
             return;
         }
-        let Some(host) = &self.host else { return };
+        let plugin = p.plugin;
+        let Some(host) = &self.hosts[plugin] else { return };
         let id = host.next_id();
         if host.send(&Request::Size { id, path: dir.clone(), names: names.clone() }).is_err() {
             return;
@@ -1168,6 +1316,7 @@ impl XcmdApp {
             self.set_folder_size(uid, &dir, n, FolderSize::pending());
         }
         self.pending.insert(id, Pending::Size { uid, dir, names });
+        self.request_plugins.insert(id, plugin);
     }
 
     /// Alt+Shift+Enter: the selected folders, or else all of them.
@@ -1214,15 +1363,7 @@ impl XcmdApp {
     }
 
     fn plugin_supports(&self, op: &str) -> bool {
-        self.host.as_ref().is_some_and(|h| h.info.supports(op))
-    }
-
-    /// The plugin's naming rules (checked as the user types).
-    fn name_rules(&self) -> NameRules {
-        match &self.host {
-            Some(h) => h.info.names.clone(),
-            None => NameRules::basic(&self.panel(self.active).sep),
-        }
+        self.hosts[self.panel(self.active).plugin].as_ref().is_some_and(|h| h.info.supports(op))
     }
 
     /// Side and position of the tab with this uid.
@@ -1241,7 +1382,7 @@ impl XcmdApp {
             return self.toast("Open a drive to create a folder on it");
         }
         // One dialog per folder: F7 again brings it back to the front.
-        if self.focus_prompt(ctx, |w| matches!(w, PromptFor::NewFolder { dir: d, .. } if *d == dir)) {
+        if self.focus_prompt(ctx, |w| matches!(w, PromptFor::NewFolder { uid: u, dir: d } if *u == uid && *d == dir)) {
             return;
         }
         let p = self.panel(self.active);
@@ -1269,8 +1410,14 @@ impl XcmdApp {
 
     /// Opens a dialog window, centred over the upper part of the main window.
     fn open_prompt(&mut self, ctx: &egui::Context, what: PromptFor, prompt: Prompt) {
+        let uid = match &what {
+            PromptFor::NewFolder { uid, .. } | PromptFor::Rename { uid, .. } | PromptFor::Select { uid, .. } => *uid,
+        };
+        let Some((side, tab)) = self.tab_index(uid) else { return };
+        let panel = &self.sides[side].tabs[tab];
+        let (plugin, sep) = (panel.plugin, panel.sep.clone());
         let win = self.new_window(ctx, prompt.title.clone());
-        self.prompts.push(OpenPrompt { what, prompt, req: None, win });
+        self.prompts.push(OpenPrompt { what, plugin, sep, prompt, req: None, win });
     }
 
     fn new_window(&mut self, ctx: &egui::Context, title: String) -> DialogWindow {
@@ -1298,16 +1445,16 @@ impl XcmdApp {
         if self.prompts.is_empty() {
             return;
         }
-        let rules = self.name_rules();
         let mut done = Vec::new();
         for (k, o) in self.prompts.iter_mut().enumerate() {
             let (PromptFor::NewFolder { uid, .. } | PromptFor::Rename { uid, .. } | PromptFor::Select { uid, .. }) =
                 &o.what;
             let tab = self.sides.iter().flat_map(|s| s.tabs.iter()).find(|t| t.uid == *uid);
-            let sep = tab.map_or_else(|| std::path::MAIN_SEPARATOR.to_string(), |t| t.sep.clone());
+            let sep = &o.sep;
+            let rules = self.hosts[o.plugin].as_ref().map_or_else(|| NameRules::basic(sep), |h| h.info.names.clone());
             let what = &o.what;
             let check = |t: &str| match what {
-                PromptFor::NewFolder { .. } => rules.components(t, &sep).map(|parts| folder_preview(&parts)),
+                PromptFor::NewFolder { .. } => rules.components(t, sep).map(|parts| folder_preview(&parts)),
                 PromptFor::Rename { dir, old, .. } => {
                     rules.check(t)?;
                     if t == old {
@@ -1368,7 +1515,11 @@ impl XcmdApp {
             self.prompts.remove(k);
             return;
         }
-        let (Some(host), Some(open)) = (&self.host, self.prompts.get_mut(k)) else { return };
+        let Some(open) = self.prompts.get_mut(k) else { return };
+        let Some(host) = &self.hosts[open.plugin] else {
+            open.prompt.refused("The plugin is not available".into());
+            return;
+        };
         match &open.what {
             PromptFor::Select { .. } => {}
             PromptFor::Rename { uid, dir, old, .. } => {
@@ -1378,6 +1529,7 @@ impl XcmdApp {
                         open.prompt.busy = true;
                         open.req = Some(id);
                         self.pending.insert(id, Pending::Rename { uid: *uid, dir: dir.clone(), old: old.clone() });
+                        self.request_plugins.insert(id, open.plugin);
                     }
                     Err(e) => open.prompt.refused(format!("The plugin is not responding: {e}")),
                 }
@@ -1389,6 +1541,7 @@ impl XcmdApp {
                         open.prompt.busy = true;
                         open.req = Some(id);
                         self.pending.insert(id, Pending::Mkdir { uid: *uid, dir: dir.clone(), typed: text });
+                        self.request_plugins.insert(id, open.plugin);
                     }
                     Err(e) => open.prompt.refused(format!("The plugin is not responding: {e}")),
                 }
@@ -1418,7 +1571,7 @@ impl XcmdApp {
         };
         let (uid, dir, full) = (p.uid, p.listing.path.clone(), path::join(&p.listing.path, &old, &p.sep));
         // One dialog per item: F2 again brings it back to the front.
-        if self.focus_prompt(ctx, |w| matches!(w, PromptFor::Rename { dir: d, old: o, .. } if *d == dir && *o == old)) {
+        if self.focus_prompt(ctx, |w| matches!(w, PromptFor::Rename { uid: u, dir: d, old: o } if *u == uid && *d == dir && *o == old)) {
             return;
         }
         let prompt = Prompt::new(
@@ -1438,10 +1591,9 @@ impl XcmdApp {
     }
 
     /// Applies an operation's result to every tab showing folder `dir` (of
-    /// the plugin of tab `uid`): rows `remove` go, `items` are added or
+    /// `plugin`): rows `remove` go, `items` are added or
     /// updated. A cached copy of the folder is dropped.
-    fn update_folder(&mut self, uid: u64, dir: &str, remove: &[&str], items: Vec<Entry>) {
-        let plugin = self.tab_index(uid).map_or(0, |(s, t)| self.sides[s].tabs[t].plugin);
+    fn update_folder(&mut self, plugin: usize, dir: &str, remove: &[&str], items: Vec<Entry>) {
         for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
             if p.plugin == plugin && p.listing.path == dir {
                 p.listing.remove_rows(remove);
@@ -1486,8 +1638,12 @@ impl XcmdApp {
     fn mkdir_failed(&mut self, req: u64, uid: u64, dir: &str, typed: &str, code: Option<String>, message: String) {
         // The folder is already there: go to it, as if it had been created.
         if code.as_deref() == Some(code::EXISTS) {
-            let sep = self.tab_index(uid).map(|(s, t)| self.sides[s].tabs[t].sep.clone()).unwrap_or_default();
-            let parts = self.name_rules().components(typed, &sep).unwrap_or_default();
+            let sep = self.prompt_of(req).map(|k| self.prompts[k].sep.clone())
+                .or_else(|| self.tab_index(uid).map(|(s, t)| self.sides[s].tabs[t].sep.clone()))
+                .unwrap_or_default();
+            let rules = self.request_plugins.get(&req).and_then(|&p| self.hosts[p].as_ref())
+                .map_or_else(|| NameRules::basic(&sep), |h| h.info.names.clone());
+            let parts = rules.components(typed, &sep).unwrap_or_default();
             let existing_dir = self.tab_index(uid).is_some_and(|(s, t)| {
                 parts.len() == 1 && self.sides[s].tabs[t].listing.row_by_name(parts[0]).is_some_and(|r| r.entry.is_dir())
             });
@@ -1513,19 +1669,17 @@ impl XcmdApp {
     }
 
     fn rename_done(&mut self, req: u64, uid: u64, dir: &str, old: &str, name: Option<String>) {
+        let Some(&plugin) = self.request_plugins.get(&req) else { return };
+        let sep = self.hosts[plugin].as_ref().map(|h| h.info.sep.clone()).unwrap_or_default();
         if let Some(k) = self.prompt_of(req) {
             self.prompts.remove(k);
         }
         let new = name.unwrap_or_default();
         if !new.is_empty() && new != old {
-            self.update_folder(uid, dir, &[old], Vec::new()); // in case no item was sent
+            self.update_folder(plugin, dir, &[old], Vec::new()); // in case no item was sent
         }
         // A renamed folder's contents (and its subfolders') are cached under
         // the old path.
-        let (plugin, sep) = match self.tab_index(uid) {
-            Some((s, t)) => (self.sides[s].tabs[t].plugin, self.sides[s].tabs[t].sep.clone()),
-            None => (0, std::path::MAIN_SEPARATOR.to_string()),
-        };
         let old_path = path::join(dir, old, &sep);
         let below = path::join(&old_path, "", &sep);
         self.cache.retain(|(pl, k)| *pl != plugin || (k != &old_path && !k.starts_with(&below)));
@@ -1631,10 +1785,10 @@ impl XcmdApp {
         if targets.is_empty() {
             return self.toast("Select an item to delete it");
         }
-        let (uid, dir) = (p.uid, p.listing.path.clone());
+        let (uid, dir, plugin, sep) = (p.uid, p.listing.path.clone(), p.plugin, p.sep.clone());
         let names: Vec<String> = targets.iter().map(|(n, _)| n.clone()).collect();
         // One dialog per set of items: again brings it back to the front.
-        if let Some(o) = self.ops.iter().find(|o| o.dir == dir && o.names == names && !o.dlg.op.is_transfer()) {
+        if let Some(o) = self.ops.iter().find(|o| o.plugin == plugin && o.dir == dir && o.names == names && !o.dlg.op.is_transfer()) {
             return o.win.focus(ctx);
         }
         let (title, dlg) = if let [(name, is_dir)] = &targets[..] {
@@ -1647,7 +1801,7 @@ impl XcmdApp {
         };
         let win = self.new_window(ctx, title);
         let folders = targets.iter().filter(|(_, d)| *d).map(|(n, _)| n.clone()).collect();
-        self.ops.push(OpenOp { uid, dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new() });
+        self.ops.push(OpenOp { uid, plugin, sep, dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new() });
     }
 
     /// F5 (Copy), F6 (Move): the selection, or else the item under the
@@ -1671,6 +1825,9 @@ impl XcmdApp {
         let (uid, dir, sep) = (p.uid, p.listing.path.clone(), p.sep.clone());
         // To the other panel's folder (if it shows one of the same plugin).
         let other = self.panel(1 - self.active);
+        if !here && other.plugin != p.plugin {
+            return self.toast("Transfers between plugins are not supported");
+        }
         let to = if here {
             dir.clone()
         } else if other.plugin == p.plugin && !other.listing.path.is_empty() {
@@ -1687,7 +1844,7 @@ impl XcmdApp {
     /// then). The folder they came from is read again afterwards, in case
     /// they were moved.
     fn drag_out(&mut self, ctx: &egui::Context, d: &DragItems) -> bool {
-        if self.dragged_out || d.dir.is_empty() || !self.plugin_is_local() {
+        if self.dragged_out || d.dir.is_empty() || !self.hosts[d.plugin].as_ref().is_some_and(|h| h.info.local) {
             return false;
         }
         let ppp = ctx.pixels_per_point();
@@ -1726,8 +1883,9 @@ impl XcmdApp {
         }
         let side = self.side_under_pointer(ctx);
         if hovering {
+            let local = self.hosts[self.panel(side).plugin].as_ref().is_some_and(|h| h.info.local);
             let p = self.panel_mut(side);
-            p.external_drop = !p.listing.path.is_empty();
+            p.external_drop = local && !p.listing.path.is_empty();
             ctx.request_repaint(); // the pointer moves without telling us
         }
         let paths: Vec<std::path::PathBuf> = dropped.into_iter().map(|f| f.path().to_owned()).collect();
@@ -1756,12 +1914,15 @@ impl XcmdApp {
     /// start at once (a paste, as in Explorer), showing their progress.
     fn transfer_paths(&mut self, ctx: &egui::Context, side: usize, paths: Vec<std::path::PathBuf>, which: Op, start: bool) {
         let p = self.panel(side);
-        let (uid, dst) = (p.uid, p.listing.path.clone());
+        if !self.hosts[p.plugin].as_ref().is_some_and(|h| h.info.local) {
+            return self.toast("Transfers between local files and this plugin are not supported");
+        }
+        let (uid, dst, plugin) = (p.uid, p.listing.path.clone(), p.plugin);
         let past = which.past();
         if dst.is_empty() {
             return self.toast(format!("Open a folder to have the files {past} into it"));
         }
-        if !self.plugin_supports(if which == Op::Move { op::MOVE } else { op::COPY }) {
+        if !self.hosts[p.plugin].as_ref().is_some_and(|h| h.info.supports(if which == Op::Move { op::MOVE } else { op::COPY })) {
             return self.toast(format!("Files can't be {past} here"));
         }
         let mut groups: Vec<(String, Vec<(String, bool)>)> = Vec::new();
@@ -1780,7 +1941,7 @@ impl XcmdApp {
             let names: Vec<String> = items.iter().map(|(n, _)| n.clone()).collect();
             self.open_transfer(ctx, which, uid, dir.clone(), &sep, items, dst.clone());
             if start {
-                let k = self.ops.iter().position(|o| o.dir == dir && o.names == names && o.dlg.op == which);
+                let k = self.ops.iter().position(|o| o.plugin == plugin && o.dir == dir && o.names == names && o.dlg.op == which);
                 if let Some(k) = k.filter(|&k| self.ops[k].req.is_none()) {
                     self.op_action(k, OpAction::Start);
                 }
@@ -1825,6 +1986,9 @@ impl XcmdApp {
     /// clipboard emptied then. `asked`: from the palette, which says so if
     /// there are no files.
     fn paste(&mut self, ctx: &egui::Context, asked: bool) {
+        if !self.plugin_is_local() {
+            return self.toast("Transfers between local files and this plugin are not supported");
+        }
         let Some((paths, cut)) = crate::os_drag::clipboard_files() else {
             if asked {
                 self.toast(if cfg!(windows) { "No files on the clipboard" } else { "Pasting files works on Windows only for now" });
@@ -1864,7 +2028,7 @@ impl XcmdApp {
         let which = drop_op(ctx.input(|i| i.modifiers));
         let name_op = if which == Op::Move { op::MOVE } else { op::COPY };
         let Some((s, t)) = self.tab_index(items.uid) else { return };
-        if !self.plugin_supports(name_op) {
+        if !self.hosts[items.plugin].as_ref().is_some_and(|h| h.info.supports(name_op)) {
             return self.toast(format!("Items can't be {} here", which.past()));
         }
         let sep = self.sides[s].tabs[t].sep.clone();
@@ -1888,7 +2052,9 @@ impl XcmdApp {
     ) {
         let verb = which.verb();
         let names: Vec<String> = targets.iter().map(|(n, _)| n.clone()).collect();
-        if let Some(o) = self.ops.iter_mut().find(|o| o.dir == dir && o.names == names && o.dlg.op == which) {
+        let Some((side, tab)) = self.tab_index(uid) else { return };
+        let plugin = self.sides[side].tabs[tab].plugin;
+        if let Some(o) = self.ops.iter_mut().find(|o| o.plugin == plugin && o.dir == dir && o.names == names && o.dlg.op == which) {
             // Not started yet: to the new destination.
             if let (Stage::Confirm, Some(d)) = (&o.dlg.stage, &mut o.dlg.dest) {
                 d.dir = to;
@@ -1907,7 +2073,7 @@ impl XcmdApp {
         };
         let win = self.new_window(ctx, title).with_width(TRANSFER_WIDTH);
         let folders = targets.iter().filter(|(_, d)| *d).map(|(n, _)| n.clone()).collect();
-        self.ops.push(OpenOp { uid, dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new() });
+        self.ops.push(OpenOp { uid, plugin, sep: sep.to_owned(), dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new() });
     }
 
     /// Draws the Delete dialogs and acts on what was done in them.
@@ -1915,16 +2081,13 @@ impl XcmdApp {
         if self.ops.is_empty() {
             return;
         }
-        let rules = self.name_rules();
         let mut actions = Vec::new();
         for (k, o) in self.ops.iter_mut().enumerate() {
             let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
-            let sep = self.sides.iter().flat_map(|s| s.tabs.iter()).find(|t| t.uid == o.uid).map_or_else(
-                || std::path::MAIN_SEPARATOR.to_string(),
-                |t| t.sep.clone(),
-            );
+            let sep = &o.sep;
+            let rules = self.hosts[o.plugin].as_ref().map_or_else(|| NameRules::basic(sep), |h| h.info.names.clone());
             let (op, dir, names, folders) = (o.dlg.op, &o.dir, &o.names, &o.folders);
-            let check = |to: &str, name: Option<&str>| transfer_check(op, &rules, &sep, dir, names, folders, to, name);
+            let check = |to: &str, name: Option<&str>| transfer_check(op, &rules, sep, dir, names, folders, to, name);
             let dlg = &mut o.dlg;
             let shown = o.win.show(ctx, &env, |ui, own_window| dlg.ui(ui, theme, own_window, check));
             let action = if shown.close_requested {
@@ -1946,12 +2109,17 @@ impl XcmdApp {
     }
 
     fn op_action(&mut self, k: usize, action: OpAction) {
-        let Some(host) = &self.host else { return };
+        if matches!(action, OpAction::Close) {
+            self.ops.remove(k);
+            return;
+        }
         let o = &mut self.ops[k];
+        let Some(host) = &self.hosts[o.plugin] else {
+            o.dlg.stage = Stage::Failed("The plugin is not available".into());
+            return;
+        };
         match action {
-            OpAction::Close => {
-                self.ops.remove(k);
-            }
+            OpAction::Close => unreachable!(),
             OpAction::Start => {
                 let id = host.next_id();
                 let (path, names) = (o.dir.clone(), o.names.clone());
@@ -1970,6 +2138,7 @@ impl XcmdApp {
                         o.arrived.clear();
                         o.dlg.stage = Stage::Running;
                         self.pending.insert(id, Pending::Op { uid: o.uid, dir: o.dir.clone() });
+                        self.request_plugins.insert(id, o.plugin);
                     }
                     Err(e) => o.dlg.stage = Stage::Failed(format!("The plugin is not responding: {e}")),
                 }
@@ -1985,8 +2154,10 @@ impl XcmdApp {
             },
             OpAction::Answer { q, choice, all } => {
                 if let Some(target) = o.req {
-                    let _ = host.send(&Request::Answer { id: host.next_id(), target, q, choice, all });
-                    o.dlg.stage = Stage::Running;
+                    match host.send(&Request::Answer { id: host.next_id(), target, q, choice, all }) {
+                        Ok(()) => o.dlg.stage = Stage::Running,
+                        Err(e) => o.dlg.stage = Stage::Failed(format!("The plugin is not responding: {e}")),
+                    }
                 }
             }
         }
@@ -2011,8 +2182,9 @@ impl XcmdApp {
         let names = o.names.clone();
         let (trash, done, skipped, is_dir) = (o.dlg.trash(), o.dlg.done, o.dlg.skipped, o.dlg.is_dir);
         // Whatever happened, the items' contents may have changed.
+        let (plugin, sep) = (o.plugin, o.sep.clone());
         for name in &names {
-            self.forget_below(uid, dir, name);
+            self.forget_below(plugin, &sep, dir, name);
         }
         match error {
             None => {
@@ -2061,7 +2233,7 @@ impl XcmdApp {
     fn transfer_finished(
         &mut self,
         k: usize,
-        uid: u64,
+        _uid: u64,
         dir: &str,
         to: Option<String>,
         error: Option<(Option<String>, String)>,
@@ -2076,7 +2248,7 @@ impl XcmdApp {
         // Show what arrived: re-read the destination wherever it is shown,
         // with the cursor on the item if it was one.
         if !dst.is_empty() {
-            let plugin = self.tab_index(uid).map_or(0, |(s, t)| self.sides[s].tabs[t].plugin);
+            let plugin = o.plugin;
             self.cache.remove(&(plugin, dst.clone()));
             let showing: Vec<(usize, usize, Option<String>)> = self
                 .sides
@@ -2132,13 +2304,9 @@ impl XcmdApp {
 
     /// Item `name` of folder `dir` was deleted, or partly: drops what is
     /// cached under it, and re-reads tabs showing a folder inside it.
-    fn forget_below(&mut self, uid: u64, dir: &str, name: &str) {
-        let (plugin, sep) = match self.tab_index(uid) {
-            Some((s, t)) => (self.sides[s].tabs[t].plugin, self.sides[s].tabs[t].sep.clone()),
-            None => (0, std::path::MAIN_SEPARATOR.to_string()),
-        };
-        let item = path::join(dir, name, &sep);
-        let below = path::join(&item, "", &sep);
+    fn forget_below(&mut self, plugin: usize, sep: &str, dir: &str, name: &str) {
+        let item = path::join(dir, name, sep);
+        let below = path::join(&item, "", sep);
         self.cache.retain(|(pl, k)| *pl != plugin || (k != &item && !k.starts_with(&below)));
         let inside: Vec<(usize, usize, String)> = self
             .sides
@@ -2184,7 +2352,11 @@ impl XcmdApp {
             CommandId::CancelAllTasks => self.cancel_all_tasks(),
             CommandId::Open => self.open_at_cursor(a),
             CommandId::GoUp => self.go_up(a),
-            CommandId::GoHome => self.navigate(a, self.home.clone(), None),
+            CommandId::GoHome => {
+                if let Some(host) = &self.hosts[self.panel(a).plugin] {
+                    self.navigate(a, host.info.home.clone(), None);
+                }
+            }
             CommandId::GoTo => {
                 self.status.close();
                 self.palette.open_goto(&self.sides[a].cur().listing.path);
@@ -2241,6 +2413,7 @@ impl XcmdApp {
                 // shows the other panel's folder.
                 let to = usize::from(cmd == CommandId::FolderToRight);
                 let src = self.panel(1 - to);
+                let plugin = src.plugin;
                 let under_cursor = match src.item(src.cursor) {
                     _ if to == a => None,
                     Some(Item::Up) => src.listing.parent.clone().or_else(|| path::parent(&src.listing.path, &src.sep)),
@@ -2252,13 +2425,19 @@ impl XcmdApp {
                     Some(p) => (p, None),
                     None => (src.listing.path.clone(), src.cursor_name()),
                 };
-                if self.panel(to).listing.path != path {
+                if self.panel(to).plugin != plugin {
+                    self.select_plugin_place(to, plugin, path, false);
+                    if let Some(select) = select {
+                        self.panel_mut(to).pending_select = Some(select);
+                    }
+                } else if self.panel(to).listing.path != path {
                     self.navigate(to, path, select);
                 }
             }
             CommandId::MirrorPanel => {
-                let path = self.panel(a).listing.path.clone();
-                self.navigate(1 - a, path, None);
+                let p = self.panel(a);
+                let (plugin, path) = (p.plugin, p.listing.path.clone());
+                self.select_plugin_place(1 - a, plugin, path, false);
             }
             CommandId::NewTab => {
                 let path = self.panel(a).listing.path.clone();
@@ -2306,7 +2485,7 @@ impl XcmdApp {
                 self.settings.save();
             }
             CommandId::SortBy(c) => {
-                if let Some(key) = self.columns.defs.get(c).map(|d| d.key.clone()) {
+                if let Some(key) = self.columns[self.panel(a).plugin].defs.get(c).map(|d| d.key.clone()) {
                     let p = self.panel_mut(a);
                     let sort = p.sort.toggled(&key);
                     p.set_sort(sort);
@@ -2641,7 +2820,7 @@ impl XcmdApp {
     /// Copies the open tabs into the settings (saved with the debounce).
     fn sync_tabs_setting(&mut self) {
         let tabs = [0, 1].map(|i| {
-            self.sides[i].tabs.iter().map(|p| SavedTab::new(p.listing.path.clone(), p.sort.clone())).collect::<Vec<_>>()
+            self.sides[i].tabs.iter().map(|p| SavedTab::new(p.listing.path.clone(), p.sort.clone()).with_plugin(&p.plugin_key)).collect::<Vec<_>>()
         });
         let current = [self.sides[0].current, self.sides[1].current];
         if tabs != self.settings.tabs || current != self.settings.current_tab || self.active != self.settings.active_panel {
@@ -2742,19 +2921,22 @@ impl XcmdApp {
     /// Draws the Settings window, if open, and applies what was changed in it.
     fn show_settings(&mut self, ctx: &egui::Context, theme: &Theme) {
         let Some(w) = &mut self.settings_win else { return };
-        let plugin = self.host.as_ref().map(|h| PluginView {
-            name: &h.info.name,
-            protocol: h.info.protocol,
-            columns: h.info.columns.iter().map(|c| c.label.as_str()).filter(|l| !l.is_empty()).collect(),
-            ops: &h.info.ops,
-        });
+        let plugins = [LOCAL, S3].into_iter().map(|index| {
+            let host = self.hosts[index].as_ref();
+            PluginView {
+                name: host.map_or(if index == LOCAL { "Local file system" } else { "Amazon S3" }, |h| h.info.name.as_str()),
+                protocol: host.map(|h| h.info.protocol),
+                columns: host.map_or_else(Vec::new, |h| h.info.columns.iter().map(|c| c.label.as_str()).filter(|l| !l.is_empty()).collect()),
+                ops: host.map_or(&[], |h| &h.info.ops),
+                error: self.plugin_errors[index].as_deref(),
+            }
+        }).collect();
         let view = SettingsView {
             theme_mode: self.settings.theme,
             show_hidden: self.show_hidden,
             zoom: ctx.zoom_factor(),
             config_file: crate::settings::config_file(),
-            plugin,
-            plugin_error: self.plugin_error.as_deref(),
+            plugins,
         };
         let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
         let (actions, close) = w.show(ctx, &env, &view);
@@ -2772,7 +2954,8 @@ impl XcmdApp {
         let ctx = &ui.ctx().clone();
         let theme = self.theme.clone();
         let tasks = self.tasks();
-        let message = match (&self.plugin_error, &self.toast) {
+        let plugin_error = &self.plugin_errors[self.panel(self.active).plugin];
+        let message = match (plugin_error, &self.toast) {
             (Some(err), _) => Some((err.as_str(), theme.error)),
             (None, Some((msg, _))) => Some((msg.as_str(), theme.text)),
             _ => None,
@@ -2793,21 +2976,14 @@ impl XcmdApp {
         for a in self.drives.show(ctx, &theme) {
             match a {
                 crate::drives::DriveAction::Go { side, plugin, path, new_tab } => {
-                    // One plugin for now, so every place is the tabs' own. With
-                    // more, a place of another plugin will need a tab of it.
-                    debug_assert_eq!(plugin, self.panel(side).plugin, "one plugin for now");
                     self.active = side;
-                    if new_tab {
-                        self.new_tab(side, path, true);
-                    } else {
-                        self.navigate(side, path, None);
-                    }
+                    self.select_plugin_place(side, plugin, path, new_tab);
                 }
                 crate::drives::DriveAction::Announce(msg) => self.announce(msg),
             }
         }
 
-        let text = self.plugin_error.clone().unwrap_or_else(|| self.announcement.clone());
+        let text = self.plugin_errors[self.panel(self.active).plugin].clone().unwrap_or_else(|| self.announcement.clone());
         if !text.is_empty() {
             ctx.accesskit_node_builder(egui::Id::unique("xcmd-announce"), |b| {
                 b.set_role(egui::accesskit::Role::Status);
@@ -2824,16 +3000,16 @@ impl XcmdApp {
     fn tasks(&mut self) -> Vec<TaskInfo> {
         let pending = &self.pending;
         self.started.retain(|id, _| pending.contains_key(id));
-        let lazy: Vec<&str> = self.columns.defs.iter().filter(|c| c.lazy).map(|c| c.label.as_str()).collect();
-        let details_title = if lazy.is_empty() {
-            "Reading file details".to_owned()
-        } else {
-            format!("Reading {}", lazy.join(", ").to_lowercase())
-        };
         let mut out = Vec::new();
         for (si, side) in self.sides.iter().enumerate() {
             let side_name = if si == 0 { "Left panel" } else { "Right panel" };
             for (ti, p) in side.tabs.iter().enumerate() {
+                let lazy: Vec<&str> = self.columns[p.plugin].defs.iter().filter(|c| c.lazy).map(|c| c.label.as_str()).collect();
+                let details_title = if lazy.is_empty() {
+                    "Reading file details".to_owned()
+                } else {
+                    format!("Reading {}", lazy.join(", ").to_lowercase())
+                };
                 let place =
                     if side.tabs.len() > 1 { format!("{side_name}, tab {}", ti + 1) } else { side_name.to_owned() };
                 if let Some(req) = p.list_req {
@@ -2902,10 +3078,7 @@ impl XcmdApp {
         }
         for o in &self.ops {
             if let Some(req) = o.req {
-                let sep = self.sides.iter().flat_map(|s| s.tabs.iter()).find(|t| t.uid == o.uid).map_or_else(
-                    || std::path::MAIN_SEPARATOR.to_string(),
-                    |t| t.sep.clone(),
-                );
+                let sep = o.sep.clone();
                 out.push(TaskInfo {
                     id: TaskId::Job(req),
                     title: o.dlg.running_title(),
@@ -2922,11 +3095,10 @@ impl XcmdApp {
     }
 
     fn cancel_task(&mut self, task: TaskId) {
-        let Some(host) = &self.host else { return };
         match task {
             TaskId::List(req) => {
                 let Some(Pending::List(uid)) = self.pending.remove(&req) else { return };
-                host.cancel(req);
+                if let Some(host) = self.request_plugins.get(&req).and_then(|&p| self.hosts[p].as_ref()) { host.cancel(req); }
                 let Some(p) = self.tab_by_uid(uid) else { return };
                 p.list_req = None;
                 p.listing.cancel();
@@ -2936,7 +3108,7 @@ impl XcmdApp {
             }
             TaskId::Size(req) => {
                 let Some(Pending::Size { uid, dir, names }) = self.pending.remove(&req) else { return };
-                host.cancel(req);
+                if let Some(host) = self.request_plugins.get(&req).and_then(|&p| self.hosts[p].as_ref()) { host.cancel(req); }
                 self.sizes_stopped(uid, &dir, &names);
             }
             TaskId::Job(req) => {
@@ -2954,7 +3126,7 @@ impl XcmdApp {
                 let mut names = Vec::new();
                 for id in ids {
                     if let Some(Pending::Details(_, _, n)) = self.pending.remove(&id) {
-                        host.cancel(id);
+                        if let Some(host) = self.request_plugins.get(&id).and_then(|&p| self.hosts[p].as_ref()) { host.cancel(id); }
                         names.extend(n);
                     }
                 }
@@ -3035,7 +3207,7 @@ impl eframe::App for XcmdApp {
         let theme = self.theme.clone();
         // "Sort by …" for each sortable column of the plugin.
         let sort_commands: Vec<DynCommand> = self
-            .columns
+            .columns[self.panel(self.active).plugin]
             .defs
             .iter()
             .enumerate()
@@ -3616,6 +3788,169 @@ fn transfer_check(
 #[cfg(test)]
 mod key_tests {
     use super::*;
+
+    #[test]
+    fn plugin_fixture() {
+        use std::io::{BufRead, Write};
+        let Ok(name) = std::env::var("XCMD_TEST_PLUGIN") else { return };
+        let mut info = xcmd_plugin_local::info();
+        info.name = name.clone();
+        info.home = "/".into();
+        info.sep = "/".into();
+        info.local = name == "local";
+        info.names = NameRules::basic("/");
+        info.columns = vec![xcmd_protocol::ColumnDef::new("name", "Name", xcmd_protocol::ColumnType::Name)];
+        info.ops = vec![op::ROOTS.into(), op::MKDIR.into(), op::COPY.into(), op::MOVE.into()];
+        if !info.local {
+            info.ops.push(op::READ.into());
+        }
+        let mut stdout = std::io::stdout().lock();
+        writeln!(stdout).unwrap();
+        stdout.flush().unwrap();
+        for line in std::io::stdin().lock().lines() {
+            let request = Request::from_line(&line.unwrap()).unwrap();
+            let id = request.id();
+            let done = || Response::Done { id, path: None, parent: None, name: None };
+            let item = |name: String| Entry {
+                name, kind: xcmd_protocol::Kind::Dir, hidden: false, link: false, values: vec![],
+            };
+            let responses = match request {
+                Request::Hello { .. } => vec![Response::Hello { id, info: Box::new(info.clone()) }],
+                Request::Roots { .. } => vec![
+                    Response::Roots {
+                        id, group: name.clone(),
+                        items: vec![xcmd_protocol::Root::new("/", &name, xcmd_protocol::root::NETWORK)],
+                    },
+                    done(),
+                ],
+                Request::List { path, .. } if path == "/crash" => return,
+                Request::List { path, .. } => vec![
+                    Response::Location { id, path, parent: None },
+                    Response::Items { id, items: vec![
+                        item(format!("{name}-item")),
+                        Entry { name: "notes.txt".into(), kind: xcmd_protocol::Kind::File, hidden: false, link: false, values: vec![] },
+                    ] },
+                    done(),
+                ],
+                Request::Read { path, offset: 0, length, .. } if path.ends_with("picture.png") && (length == 0 || length == 70) => vec![
+                    Response::Data { id, size: 70, revision: "v1".into(), data: if length == 0 { "" } else { "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==" }.into() },
+                    done(),
+                ],
+                Request::Read { offset: 0, length, .. } if length == 0 || length == 6 => vec![
+                    Response::Data { id, size: 6, revision: "v1".into(), data: if length == 0 { "" } else { "aGVsbG8K" }.into() },
+                    done(),
+                ],
+                Request::Mkdir { name, .. } => vec![
+                    Response::Items { id, items: vec![item(name.clone())] },
+                    Response::Done { id, path: None, parent: None, name: Some(name) },
+                ],
+                Request::Cancel { .. } => vec![],
+                _ => vec![Response::error(id, code::UNSUPPORTED, "unsupported")],
+            };
+            for response in responses {
+                writeln!(stdout, "{}", response.to_line()).unwrap();
+            }
+            stdout.flush().unwrap();
+        }
+    }
+
+    fn fixture_host(name: &str) -> PluginHost {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+        command.env("XCMD_TEST_PLUGIN", name);
+        PluginHost::spawn(command, Arc::new(|| {})).unwrap()
+    }
+
+    fn finish_requests(app: &mut XcmdApp) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !app.pending.is_empty() && Instant::now() < deadline {
+            app.process_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.pending.is_empty(), "plugin requests did not finish");
+    }
+
+    #[test]
+    fn remote_file_opens_in_quick_view_and_window() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.select_plugin_place(0, S3, "/".into(), false);
+        finish_requests(&mut app);
+        let panel = app.panel_mut(0);
+        panel.cursor = panel.listing.position_of("notes.txt").unwrap() + usize::from(panel.has_up());
+        assert!(matches!(app.cursor_target(0), viewer::Target::RemoteFile { .. }));
+        app.toggle_quick_view(&ctx);
+        assert!(matches!(app.pane.as_ref().unwrap().viewer.target(), viewer::Target::RemoteFile { .. }));
+        app.view_command(&ctx);
+        assert!(app.pane.is_none());
+        assert!(matches!(app.viewers.last().unwrap().viewer.target(), viewer::Target::RemoteFile { .. }));
+    }
+
+    #[test]
+    fn routes_panels_and_operations_to_their_own_plugins() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        finish_requests(&mut app);
+        app.toggle_drives(0, true);
+        assert_eq!(app.pending.values().filter(|p| matches!(p, Pending::Roots(_))).count(), 2);
+        finish_requests(&mut app);
+
+        app.select_plugin_place(1, S3, "/".into(), false);
+        finish_requests(&mut app);
+        assert!(app.panel(0).listing.row_by_name("local-item").is_some());
+        assert!(app.panel(1).listing.row_by_name("remote-item").is_some());
+        assert!(app.panel(1).listing.row_by_name("local-item").is_none());
+        assert!(!app.hosts[app.panel(1).plugin].as_ref().unwrap().info.local);
+        app.active = 0;
+        app.start_transfer(&ctx, Op::Move, false);
+        assert!(app.ops.is_empty());
+        assert!(app.toast.as_ref().is_some_and(|(message, _)| message.contains("between plugins")));
+
+        app.select_plugin_place(0, S3, "/".into(), true);
+        finish_requests(&mut app);
+        assert!(app.panel(0).listing.row_by_name("remote-item").is_some());
+        app.close_tab(0, app.sides[0].current);
+        assert!(app.panel(0).listing.row_by_name("local-item").is_some());
+
+        let uid = app.panel(1).uid;
+        let prompt = Prompt::new(PromptText {
+            title: "New folder".into(), context_label: "Create in", context: "/".into(),
+            context_is_dir: true, label: "Folder name", action: "Create", busy_action: "Creating",
+        }, "created".into());
+        app.open_prompt(&ctx, PromptFor::NewFolder { uid, dir: "/".into() }, prompt);
+        app.select_plugin_place(1, LOCAL, "/".into(), false);
+        finish_requests(&mut app);
+        assert_eq!(app.sides[1].tabs.len(), 2);
+        assert_eq!(app.panel(1).plugin, LOCAL);
+        app.active = 0;
+        app.submit_prompt(0, "created".into());
+        finish_requests(&mut app);
+        assert!(app.sides[1].tabs[0].listing.row_by_name("created").is_some());
+        assert!(app.panel(1).listing.row_by_name("created").is_none());
+        assert!(app.panel(0).listing.row_by_name("created").is_none());
+        app.close_tab(1, app.sides[1].current);
+        assert_eq!(app.panel(1).plugin, S3);
+
+        app.sync_tabs_setting();
+        assert_eq!(app.settings.tabs[0][0].plugin, "local");
+        assert_eq!(app.settings.tabs[1][0].plugin, "s3");
+        let settings = app.settings.clone();
+        drop(app);
+        let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
+        let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None]);
+        finish_requests(&mut app);
+        assert!(app.panel(0).listing.row_by_name("local-item").is_some());
+        assert!(app.panel(1).listing.row_by_name("remote-item").is_some());
+
+        app.navigate(1, "/crash".into(), None);
+        app.navigate(0, "/still-local".into(), None);
+        finish_requests(&mut app);
+        assert!(app.plugin_errors[S3].is_some());
+        assert!(app.panel(0).listing.row_by_name("local-item").is_some());
+        assert!(app.plugin_errors[LOCAL].is_none());
+    }
 
     fn ctrl() -> Modifiers {
         Modifiers { ctrl: true, command: true, ..Default::default() }

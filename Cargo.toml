@@ -5,10 +5,11 @@ members = [
     "crates/xcmd-core",
     "crates/xcmd-protocol",
     "crates/xcmd-plugin-local",
+    "crates/xcmd-plugin-s3",
 ]
 # `cargo run` / `cargo build` at the root build the app (which embeds the
 # local plugin). Use `cargo build --workspace` to also get the standalone
-# plugin executable, and `cargo test --workspace` to run every test.
+# plugin executables, and `cargo test --workspace` to run every test.
 default-members = ["crates/xcmd"]
 
 [workspace.package]

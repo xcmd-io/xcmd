@@ -1,0 +1,18 @@
+[package]
+name = "xcmd-plugin-s3"
+description = "Cross Commander plugin for Amazon S3 and compatible object stores"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aws-config = "1"
+aws-sdk-s3 = "1"
+base64 = "0.23"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+urlencoding = "2"
+xcmd-protocol = { path = "../xcmd-protocol" }
+
+[dev-dependencies]
+xcmd-core = { path = "../xcmd-core" }

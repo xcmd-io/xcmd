@@ -7,9 +7,10 @@
 //! while nothing happens and still react immediately.
 
 use std::io::{self, BufRead, BufReader, Write};
+use std::collections::HashMap;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -19,6 +20,7 @@ use xcmd_protocol::{PluginInfo, Request, Response, PROTOCOL_VERSION};
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
 pub enum HostEvent {
@@ -31,9 +33,33 @@ pub struct PluginHost {
     pub info: PluginInfo,
     stdin: Mutex<ChildStdin>,
     child: Mutex<Child>,
-    events: Receiver<HostEvent>,
+    events: Mutex<Receiver<HostEvent>>,
     wake_pending: Arc<AtomicBool>,
-    next_id: AtomicU64,
+    replies: Arc<Mutex<HashMap<u64, Sender<Response>>>>,
+}
+
+pub struct Replies {
+    host: Arc<PluginHost>,
+    id: u64,
+    receiver: Receiver<Response>,
+    finished: bool,
+}
+
+impl Replies {
+    pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Response, RecvTimeoutError> {
+        let response = self.receiver.recv_timeout(timeout)?;
+        self.finished = matches!(response, Response::Done { .. } | Response::Error { .. });
+        Ok(response)
+    }
+}
+
+impl Drop for Replies {
+    fn drop(&mut self) {
+        self.host.replies.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        if !self.finished {
+            self.host.cancel(self.id);
+        }
+    }
 }
 
 impl PluginHost {
@@ -52,6 +78,8 @@ impl PluginHost {
         let stdout = child.stdout.take().ok_or_else(|| io::Error::other("plugin stdout unavailable"))?;
 
         let (tx, rx) = mpsc::channel();
+        let replies: Arc<Mutex<HashMap<u64, Sender<Response>>>> = Arc::default();
+        let subscriptions = replies.clone();
         let wake_pending = Arc::new(AtomicBool::new(false));
         let pending = wake_pending.clone();
         thread::Builder::new().name("xcmd-plugin-reader".into()).spawn(move || {
@@ -70,6 +98,12 @@ impl PluginHost {
                 }
                 match Response::from_line(line) {
                     Ok(r) => {
+                        let subscriptions = subscriptions.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(sender) = subscriptions.get(&r.id()) {
+                            let _ = sender.send(r);
+                            continue;
+                        }
+                        drop(subscriptions);
                         if tx.send(HostEvent::Response(r)).is_err() {
                             return; // host dropped
                         }
@@ -83,6 +117,7 @@ impl PluginHost {
                     waker();
                 }
             }
+            subscriptions.lock().unwrap_or_else(|e| e.into_inner()).clear();
             let _ = tx.send(HostEvent::Exited);
             pending.store(true, Ordering::Release);
             waker();
@@ -114,14 +149,14 @@ impl PluginHost {
             info,
             stdin: Mutex::new(stdin),
             child: Mutex::new(child),
-            events: rx,
+            events: Mutex::new(rx),
             wake_pending,
-            next_id: AtomicU64::new(1),
+            replies,
         })
     }
 
     pub fn next_id(&self) -> u64 {
-        self.next_id.fetch_add(1, Ordering::Relaxed)
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
     }
 
     pub fn send(&self, req: &Request) -> io::Result<()> {
@@ -130,6 +165,23 @@ impl PluginHost {
         let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
         stdin.write_all(line.as_bytes())?;
         stdin.flush()
+    }
+
+    /// Sends a request whose responses are consumed by a background worker.
+    pub fn request(self: &Arc<Self>, req: &Request) -> io::Result<Replies> {
+        let id = req.id();
+        let (sender, receiver) = mpsc::channel();
+        let mut replies = self.replies.lock().unwrap_or_else(|e| e.into_inner());
+        if replies.contains_key(&id) {
+            return Err(io::Error::other("Plugin request ID is already in use"));
+        }
+        replies.insert(id, sender);
+        drop(replies);
+        if let Err(error) = self.send(req) {
+            self.replies.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            return Err(error);
+        }
+        Ok(Replies { host: self.clone(), id, receiver, finished: false })
     }
 
     /// Sends a `cancel` for request `target` (best effort).
@@ -141,12 +193,12 @@ impl PluginHost {
     pub fn drain(&self) -> Vec<HostEvent> {
         // Clear first: anything arriving after this point wakes the UI again.
         self.wake_pending.store(false, Ordering::Release);
-        self.events.try_iter().collect()
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).try_iter().collect()
     }
 
     /// Blocks until at least one event is available (for tests and tools).
     pub fn wait(&self, timeout: Duration) -> Option<HostEvent> {
-        self.events.recv_timeout(timeout).ok()
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).recv_timeout(timeout).ok()
     }
 }
 

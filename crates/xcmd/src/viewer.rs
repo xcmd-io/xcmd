@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use xcmd_core::host::PluginHost;
 use xcmd_core::view::detect::{Detected, Kind};
 use xcmd_core::view::doc::{Doc, Missing, BLOCK};
 use xcmd_core::view::encoding::Encoding;
@@ -65,11 +66,27 @@ pub enum Mode {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Target {
     File { path: String, name: String },
+    RemoteFile { path: String, name: String, host: RemoteHost },
     /// Something that isn't viewed: a folder, a file of a plugin that can't
     /// be read from here.
     Note { title: String, text: String },
     Nothing,
 }
+
+#[derive(Clone)]
+pub struct RemoteHost(pub Arc<PluginHost>);
+
+impl std::fmt::Debug for RemoteHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RemoteHost").field(&self.0.info.name).finish()
+    }
+}
+
+impl PartialEq for RemoteHost {
+    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+}
+
+impl Eq for RemoteHost {}
 
 /// What the viewer asks of the app.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -147,6 +164,7 @@ struct ShownPicture {
 type PictureKey = (PathBuf, Option<SystemTime>);
 
 enum Picture {
+    Reading(Receiver<io::Result<Vec<u8>>>, Instant),
     Decoding(Receiver<picture::Answer>, Instant),
     Ready(Arc<ShownPicture>),
     Failed(String),
@@ -315,12 +333,16 @@ impl Viewer {
         match &target {
             Target::File { path, .. } => {
                 let path = PathBuf::from(path);
-                let same = self.shown.as_ref().is_some_and(|v| v.path == path) && self.next.is_none();
+                let same = self.shown.as_ref().is_some_and(|v| !v.is_remote() && v.path == path) && self.next.is_none();
                 if !same {
                     self.next = Some((self.loader.open(path), Instant::now()));
                 }
             }
+            Target::RemoteFile { path, host, .. } => {
+                self.next = Some((self.loader.open_remote(path.clone(), host.0.clone()), Instant::now()));
+            }
             _ => {
+                self.loader.cancel();
                 self.shown = None;
                 self.next = None;
             }
@@ -574,7 +596,7 @@ impl Viewer {
                 note(&painter, body, theme, &title, &text);
                 (String::new(), String::new())
             }
-            Target::File { .. } => match &file {
+            Target::File { .. } | Target::RemoteFile { .. } => match &file {
                 Some(view) => self.file_body(ui, body, theme, view),
                 None => {
                     if self.next.as_ref().is_some_and(|(_, t)| t.elapsed() >= KEEP_PREVIOUS) {
@@ -655,7 +677,7 @@ impl Viewer {
             self.set_mode(Mode::Image, kind);
         }
         let name = match &self.target {
-            Target::File { name, .. } => name.as_str(),
+            Target::File { name, .. } | Target::RemoteFile { name, .. } => name.as_str(),
             Target::Note { title, .. } => title.as_str(),
             Target::Nothing => "",
         };
@@ -772,15 +794,36 @@ impl Viewer {
         let mut left = format!("Image  ·  {}  ·  {}", detected.image.unwrap_or("Unknown format"), fmt::size(len));
         let key = (view.path.clone(), modified);
         if self.picture.is_none() {
-            if let Some(i) = self.pictures.iter().position(|(k, _)| *k == key) {
+            if let Some(i) = (!view.is_remote()).then(|| self.pictures.iter().position(|(k, _)| *k == key)).flatten() {
                 let entry = self.pictures.remove(i);
                 self.picture = Some(Picture::Ready(entry.1.clone()));
                 self.pictures.push(entry);
             } else {
-                let max_side = ctx.input(|i| i.max_texture_side).min(16 * 1024) as u32;
-                let own = self.ctx.clone();
-                let decoder = self.decoder.get_or_insert_with(|| Decoder::new(Arc::new(move || own.request_repaint_of(egui::ViewportId::ROOT))));
-                self.picture = Some(Picture::Decoding(decoder.decode(view.path.clone(), max_side), Instant::now()));
+                if view.is_remote() {
+                    self.picture = if len > picture::MAX_FILE {
+                        Some(Picture::Failed(format!("It is larger than {} MB", picture::MAX_FILE / 1024 / 1024)))
+                    } else {
+                        Some(Picture::Reading(self.loader.read_bounded(view, 0, len, picture::MAX_FILE), Instant::now()))
+                    };
+                } else {
+                    let max_side = ctx.input(|i| i.max_texture_side).min(16 * 1024) as u32;
+                    let own = self.ctx.clone();
+                    let decoder = self.decoder.get_or_insert_with(|| Decoder::new(Arc::new(move || own.request_repaint_of(egui::ViewportId::ROOT))));
+                    self.picture = Some(Picture::Decoding(decoder.decode(view.path.clone(), max_side), Instant::now()));
+                }
+            }
+        }
+        if let Some(Picture::Reading(rx, since)) = &self.picture {
+            match rx.try_recv() {
+                Ok(Ok(bytes)) => {
+                    let max_side = ctx.input(|i| i.max_texture_side).min(16 * 1024) as u32;
+                    let own = self.ctx.clone();
+                    let decoder = self.decoder.get_or_insert_with(|| Decoder::new(Arc::new(move || own.request_repaint_of(egui::ViewportId::ROOT))));
+                    self.picture = Some(Picture::Decoding(decoder.decode_data(bytes, max_side), *since));
+                }
+                Ok(Err(e)) => self.picture = Some(Picture::Failed(e.to_string())),
+                Err(TryRecvError::Disconnected) => self.picture = Some(Picture::Failed("The image could not be read".into())),
+                Err(TryRecvError::Empty) => {}
             }
         }
         if let Some(Picture::Decoding(rx, _)) = &self.picture {
@@ -792,9 +835,11 @@ impl Viewer {
                     options.mipmap_mode = Some(egui::TextureFilter::Linear);
                     let texture = ctx.load_texture(format!("xcmd-viewer-{}", self.uid), p.image, options);
                     let shown = Arc::new(ShownPicture { texture, width: p.width, height: p.height });
-                    self.pictures.push((key, shown.clone()));
-                    if self.pictures.len() > PICTURES {
-                        self.pictures.remove(0);
+                    if !view.is_remote() {
+                        self.pictures.push((key, shown.clone()));
+                        if self.pictures.len() > PICTURES {
+                            self.pictures.remove(0);
+                        }
                     }
                     self.picture = Some(Picture::Ready(shown));
                 }
@@ -813,7 +858,7 @@ impl Viewer {
                 note(&painter, body, theme, "Can't show this image", e);
                 return (left, "Hex: 2".to_owned());
             }
-            Some(Picture::Decoding(_, since)) => {
+            Some(Picture::Reading(_, since) | Picture::Decoding(_, since)) => {
                 // The image before stays a moment, so moving through images
                 // doesn't flash an empty view.
                 match &self.previous {
@@ -1723,7 +1768,7 @@ pub struct ViewerWindow {
 impl ViewerWindow {
     pub fn new(ctx: &egui::Context, n: u64, target: Target) -> Self {
         let title = match &target {
-            Target::File { name, .. } | Target::Note { title: name, .. } => format!("{name} — Cross Commander"),
+            Target::File { name, .. } | Target::RemoteFile { name, .. } | Target::Note { title: name, .. } => format!("{name} — Cross Commander"),
             Target::Nothing => "Cross Commander".to_owned(),
         };
         let win = DialogWindow::new(ctx, n, title).resizable(vec2(920.0, 660.0), vec2(420.0, 240.0)).standalone();
@@ -1771,6 +1816,36 @@ impl ViewerWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_image_is_read_and_decoded() {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+        command.env("XCMD_TEST_PLUGIN", "remote");
+        let host = Arc::new(PluginHost::spawn(command, Arc::new(|| {})).unwrap());
+        let ctx = egui::Context::default();
+        let theme = Theme::current(&ctx);
+        let mut viewer = Viewer::new(&ctx);
+        viewer.follow(Target::RemoteFile { path: "/bucket/picture.png".into(), name: "picture.png".into(), host: RemoteHost(host) });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                viewer.show(ui, Look { theme: &theme, focused: true, in_window: true, attached: None });
+            });
+            output.drop_without_applying_deltas();
+            match &viewer.picture {
+                Some(Picture::Ready(p)) => {
+                    assert_eq!((p.width, p.height), (1, 1));
+                    assert!(viewer.pictures.is_empty(), "remote images are not cached by local path");
+                    break;
+                }
+                Some(Picture::Failed(error)) => panic!("remote image failed: {error}"),
+                _ => {}
+            }
+            assert!(Instant::now() < deadline, "remote image did not load");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     #[test]
     fn numbers_for_the_footer() {

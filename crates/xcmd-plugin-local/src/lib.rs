@@ -120,6 +120,7 @@ pub fn run() {
             }
             Request::Roots { id } => spawn_job(&jobs, id, move |_| roots::run(id)),
             Request::Size { id, path, names } => spawn_job(&jobs, id, move |cancel| size::run(id, &path, &names, cancel)),
+            Request::Read { id, .. } => send(&Response::error(id, code::UNSUPPORTED, "unsupported operation \"read\"")),
             Request::Unknown { id, op } => {
                 send(&Response::error(id, code::UNSUPPORTED, format!("unsupported operation {op:?}")))
             }

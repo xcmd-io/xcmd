@@ -1,0 +1,1532 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use aws_config::BehaviorVersion;
+use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, EncodingType};
+use aws_sdk_s3::Client;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use tokio::sync::{mpsc, OnceCell};
+use xcmd_protocol::{
+    ask, code, root, Choice, Entry, Kind, NameRules, Request, Response, Root, Value,
+};
+
+use crate::{paths, send, Answer, Job};
+
+pub struct Failure {
+    code: Option<&'static str>,
+    message: String,
+}
+
+impl Failure {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code: Some(code),
+            message: message.into(),
+        }
+    }
+
+    fn other(message: impl Into<String>) -> Self {
+        Self {
+            code: None,
+            message: message.into(),
+        }
+    }
+
+    pub fn response(self, id: u64) -> Response {
+        Response::Error {
+            id,
+            message: self.message,
+            code: self.code.map(str::to_owned),
+        }
+    }
+}
+
+fn sdk_error<E: ProvideErrorMetadata + fmt::Display + fmt::Debug>(error: SdkError<E>) -> Failure {
+    let status = error
+        .raw_response()
+        .map(|response| response.status().as_u16());
+    let details = error.as_service_error();
+    let code = match (status, details.and_then(ProvideErrorMetadata::code)) {
+        (_, Some("AccessDenied" | "InvalidAccessKeyId" | "SignatureDoesNotMatch"))
+        | (Some(403), _) => Some(code::ACCESS_DENIED),
+        (_, Some("NoSuchBucket" | "NoSuchKey" | "NotFound")) | (Some(404), _) => {
+            Some(code::NOT_FOUND)
+        }
+        (_, Some("PreconditionFailed" | "ConditionalRequestConflict")) | (Some(409 | 412), _) => {
+            Some(code::EXISTS)
+        }
+        _ => None,
+    };
+    let message = details
+        .and_then(ProvideErrorMetadata::message)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{error}"));
+    Failure {
+        code,
+        message: format!("S3: {message}"),
+    }
+}
+
+async fn client(cell: &OnceCell<Client>) -> Result<&Client, Failure> {
+    cell.get_or_try_init(|| async {
+        let config = aws_config::defaults(BehaviorVersion::latest()).load().await;
+        if config.region().is_none() {
+            return Err(Failure::other(
+                "S3 region is not configured; set AWS_REGION or an AWS profile region",
+            ));
+        }
+        let mut builder = aws_sdk_s3::config::Builder::from(&config);
+        if let Ok(endpoint) = std::env::var("XCMD_S3_ENDPOINT") {
+            if endpoint.is_empty() {
+                return Err(Failure::other("XCMD_S3_ENDPOINT must not be empty"));
+            }
+            builder = builder.endpoint_url(endpoint).force_path_style(true);
+        } else if std::env::var_os("AWS_ENDPOINT_URL_S3").is_some()
+            || std::env::var_os("AWS_ENDPOINT_URL").is_some()
+        {
+            builder = builder.force_path_style(true);
+        }
+        Ok(Client::from_conf(builder.build()))
+    })
+    .await
+}
+
+async fn cancellable<T>(
+    job: &Job,
+    operation: impl Future<Output = Result<T, Failure>>,
+) -> Result<T, Failure> {
+    job.check()?;
+    tokio::select! {
+        result = operation => {
+            job.check()?;
+            result
+        },
+        _ = job.notify.notified() => {
+            job.check()?;
+            Err(Failure::new(code::CANCELLED, "Cancelled"))
+        }
+    }
+}
+
+fn done(id: u64, path: Option<String>, parent: Option<String>, name: Option<String>) {
+    send(Response::Done {
+        id,
+        path,
+        parent,
+        name,
+    });
+}
+
+fn directory(name: String) -> Entry {
+    Entry {
+        name,
+        kind: Kind::Dir,
+        hidden: false,
+        link: false,
+        values: vec![],
+    }
+}
+
+fn file(name: String, size: Option<i64>, modified: Option<i64>) -> Entry {
+    Entry {
+        name,
+        kind: Kind::File,
+        hidden: false,
+        link: false,
+        values: vec![
+            size.map_or(Value::Null, Value::Int),
+            modified.map_or(Value::Null, Value::Int),
+        ],
+    }
+}
+
+fn checked_name(name: &str) -> Result<(), Failure> {
+    NameRules::basic("/")
+        .check(name)
+        .map_err(|message| Failure::new(code::INVALID_NAME, message))
+}
+
+fn object_name(name: &str) -> Result<(), Failure> {
+    checked_name(name).map_err(|_| {
+        Failure::other(format!(
+        "S3 contains a key component {name:?} that cannot be represented as a folder or item name"
+    ))
+    })
+}
+
+fn decode_key(value: &str) -> Result<String, Failure> {
+    urlencoding::decode(value)
+        .map(|s| s.into_owned())
+        .map_err(|error| Failure::other(format!("S3 returned an invalid encoded key: {error}")))
+}
+
+async fn buckets(client: &Client, job: &Job) -> Result<Vec<String>, Failure> {
+    let mut token = None;
+    let mut tokens = HashSet::new();
+    let mut result = Vec::new();
+    loop {
+        job.check()?;
+        let page = cancellable(job, async {
+            client
+                .list_buckets()
+                .max_buckets(1000)
+                .set_continuation_token(token.clone())
+                .send()
+                .await
+                .map_err(sdk_error)
+        })
+        .await?;
+        for bucket in page.buckets() {
+            let name = bucket
+                .name()
+                .ok_or_else(|| Failure::other("S3 returned a bucket without a name"))?;
+            object_name(name)?;
+            result.push(name.to_owned());
+        }
+        let Some(next) = page.continuation_token().map(str::to_owned) else {
+            return Ok(result);
+        };
+        if !tokens.insert(next.clone()) {
+            return Err(Failure::other(
+                "S3 returned a repeated bucket continuation token",
+            ));
+        }
+        token = Some(next);
+    }
+}
+
+async fn bucket_client(client: &Client, job: &Job, bucket: &str) -> Result<Client, Failure> {
+    let response = cancellable(job, async {
+        Ok(client.head_bucket().bucket(bucket).send().await)
+    })
+    .await?;
+    let region = match response {
+        Ok(response) => response.bucket_region().map(str::to_owned),
+        Err(error) => {
+            let region = error
+                .raw_response()
+                .and_then(|r| r.headers().get("x-amz-bucket-region"))
+                .map(str::to_owned);
+            if region.is_none() {
+                return Err(sdk_error(error));
+            }
+            region
+        }
+    };
+    match region {
+        Some(region) if client.config().region().map(|r| r.as_ref()) != Some(region.as_str()) => {
+            let config = client
+                .config()
+                .to_builder()
+                .region(aws_sdk_s3::config::Region::new(region))
+                .build();
+            Ok(Client::from_conf(config))
+        }
+        _ => Ok(client.clone()),
+    }
+}
+
+async fn list(
+    cell: &OnceCell<Client>,
+    job: &Job,
+    id: u64,
+    path: &str,
+    base: Option<&str>,
+) -> Result<(), Failure> {
+    let path = paths::normalize(path, base)
+        .map_err(|message| Failure::new(code::INVALID_PATH, message))?;
+    let parent = paths::parent(&path);
+    send(Response::Location {
+        id,
+        path: path.clone(),
+        parent: parent.clone(),
+    });
+    let client = cancellable(job, client(cell)).await?;
+    if let Some((bucket, prefix)) = paths::bucket_prefix(&path) {
+        let client = &bucket_client(client, job, bucket).await?;
+        let mut token = None;
+        let mut tokens = HashSet::new();
+        let mut found = prefix.is_empty();
+        let mut names = HashMap::<String, Kind>::new();
+        loop {
+            job.check()?;
+            let page = cancellable(job, async {
+                client
+                    .list_objects_v2()
+                    .bucket(bucket)
+                    .prefix(&prefix)
+                    .delimiter("/")
+                    .encoding_type(EncodingType::Url)
+                    .set_continuation_token(token.clone())
+                    .send()
+                    .await
+                    .map_err(sdk_error)
+            })
+            .await?;
+            let mut items = Vec::new();
+            for common in page.common_prefixes() {
+                let key = decode_key(
+                    common
+                        .prefix()
+                        .ok_or_else(|| Failure::other("S3 returned a prefix without a name"))?,
+                )?;
+                let name = key
+                    .strip_prefix(&prefix)
+                    .and_then(|s| s.strip_suffix('/'))
+                    .ok_or_else(|| {
+                        Failure::other(format!("S3 returned an unexpected prefix {key:?}"))
+                    })?;
+                object_name(name)?;
+                found = true;
+                if names
+                    .insert(name.to_owned(), Kind::Dir)
+                    .is_some_and(|kind| kind != Kind::Dir)
+                {
+                    return Err(Failure::other(format!(
+                        "S3 has both an object and a folder named {name:?}"
+                    )));
+                }
+                items.push(directory(name.to_owned()));
+            }
+            for object in page.contents() {
+                let key = decode_key(
+                    object
+                        .key()
+                        .ok_or_else(|| Failure::other("S3 returned an object without a key"))?,
+                )?;
+                found = true;
+                if key == prefix {
+                    continue;
+                }
+                let name = key.strip_prefix(&prefix).ok_or_else(|| {
+                    Failure::other(format!("S3 returned an unexpected key {key:?}"))
+                })?;
+                object_name(name)?;
+                if names
+                    .insert(name.to_owned(), Kind::File)
+                    .is_some_and(|kind| kind != Kind::File)
+                {
+                    return Err(Failure::other(format!(
+                        "S3 has both an object and a folder named {name:?}"
+                    )));
+                }
+                items.push(file(
+                    name.to_owned(),
+                    object.size(),
+                    object.last_modified().map(|t| t.secs()),
+                ));
+            }
+            if !items.is_empty() {
+                send(Response::Items { id, items });
+            }
+            if !page.is_truncated().unwrap_or(false) {
+                break;
+            }
+            let next = page
+                .next_continuation_token()
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    Failure::other("S3 omitted a continuation token for a truncated listing")
+                })?;
+            if !tokens.insert(next.clone()) {
+                return Err(Failure::other(
+                    "S3 returned a repeated object continuation token",
+                ));
+            }
+            token = Some(next);
+        }
+        if !found {
+            return Err(Failure::new(code::NOT_FOUND, "S3 folder not found"));
+        }
+    } else {
+        let items = buckets(client, job)
+            .await?
+            .into_iter()
+            .map(directory)
+            .collect();
+        send(Response::Items { id, items });
+    }
+    job.check()?;
+    done(id, Some(path), parent, None);
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Object {
+    key: String,
+    etag: String,
+    size: i64,
+}
+
+enum Item {
+    File(Object),
+    Folder(Vec<Object>),
+}
+
+fn object(key: String, etag: Option<&str>, size: Option<i64>) -> Result<Object, Failure> {
+    let etag = etag.ok_or_else(|| Failure::other(format!("S3 omitted the ETag for {key:?}")))?;
+    let size = size
+        .filter(|size| *size >= 0)
+        .ok_or_else(|| Failure::other(format!("S3 omitted the size for {key:?}")))?;
+    Ok(Object {
+        key,
+        etag: etag.to_owned(),
+        size,
+    })
+}
+
+async fn head(
+    client: &Client,
+    job: &Job,
+    bucket: &str,
+    key: &str,
+) -> Result<Option<Object>, Failure> {
+    let response = cancellable(job, async {
+        Ok(client.head_object().bucket(bucket).key(key).send().await)
+    })
+    .await?;
+    match response {
+        Ok(info) => Ok(Some(object(
+            key.to_owned(),
+            info.e_tag(),
+            info.content_length(),
+        )?)),
+        Err(error)
+            if error
+                .raw_response()
+                .is_some_and(|r| r.status().as_u16() == 404) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(sdk_error(error)),
+    }
+}
+
+async fn objects(
+    client: &Client,
+    job: &Job,
+    bucket: &str,
+    prefix: &str,
+) -> Result<Vec<Object>, Failure> {
+    let mut objects = Vec::new();
+    let mut token = None;
+    let mut tokens = HashSet::new();
+    loop {
+        job.check()?;
+        let page = cancellable(job, async {
+            client
+                .list_objects_v2()
+                .bucket(bucket)
+                .prefix(prefix)
+                .encoding_type(EncodingType::Url)
+                .set_continuation_token(token.clone())
+                .send()
+                .await
+                .map_err(sdk_error)
+        })
+        .await?;
+        for item in page.contents() {
+            let key = decode_key(
+                item.key()
+                    .ok_or_else(|| Failure::other("S3 returned an object without a key"))?,
+            )?;
+            if !key.starts_with(prefix) {
+                return Err(Failure::other(format!(
+                    "S3 returned an unexpected key {key:?}"
+                )));
+            }
+            objects.push(object(key, item.e_tag(), item.size())?);
+        }
+        if !page.is_truncated().unwrap_or(false) {
+            return Ok(objects);
+        }
+        let next = page
+            .next_continuation_token()
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                Failure::other("S3 omitted a continuation token for a truncated listing")
+            })?;
+        if !tokens.insert(next.clone()) {
+            return Err(Failure::other(
+                "S3 returned a repeated object continuation token",
+            ));
+        }
+        token = Some(next);
+    }
+}
+
+fn validate_folder(objects: &[Object], prefix: &str) -> Result<(), Failure> {
+    let mut files = HashSet::new();
+    let mut folders = HashSet::new();
+    for object in objects {
+        let relative = object.key.strip_prefix(prefix).ok_or_else(|| {
+            Failure::other(format!("S3 returned an unexpected key {:?}", object.key))
+        })?;
+        if relative.is_empty() {
+            continue;
+        }
+        let marker = relative.ends_with('/');
+        let components: Vec<_> = relative
+            .strip_suffix('/')
+            .unwrap_or(relative)
+            .split('/')
+            .collect();
+        for component in &components {
+            object_name(component)?;
+        }
+        let mut path = String::new();
+        for (index, component) in components.iter().enumerate() {
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(component);
+            if index + 1 < components.len() || marker {
+                folders.insert(path.clone());
+            } else {
+                files.insert(path.clone());
+            }
+        }
+    }
+    if let Some(name) = files.intersection(&folders).next() {
+        return Err(Failure::other(format!(
+            "S3 has both an object and a folder named {name:?}"
+        )));
+    }
+    Ok(())
+}
+
+async fn prefix_exists(
+    client: &Client,
+    job: &Job,
+    bucket: &str,
+    prefix: &str,
+) -> Result<bool, Failure> {
+    let response = cancellable(job, async {
+        client
+            .list_objects_v2()
+            .bucket(bucket)
+            .prefix(prefix)
+            .max_keys(1)
+            .send()
+            .await
+            .map_err(sdk_error)
+    })
+    .await?;
+    Ok(!response.contents().is_empty())
+}
+
+async fn probe(
+    client: &Client,
+    job: &Job,
+    bucket: &str,
+    key: &str,
+) -> Result<(Option<Object>, bool), Failure> {
+    job.check()?;
+    let file = head(client, job, bucket, key).await?;
+    let folder = prefix_exists(client, job, bucket, &format!("{key}/")).await?;
+    if file.is_some() && folder {
+        return Err(Failure::other(format!(
+            "S3 has both an object and a folder named {key:?}"
+        )));
+    }
+    Ok((file, folder))
+}
+
+async fn item_kind(
+    client: &Client,
+    job: &Job,
+    bucket: &str,
+    key: &str,
+) -> Result<Option<Kind>, Failure> {
+    let (file, folder) = probe(client, job, bucket, key).await?;
+    Ok(if file.is_some() {
+        Some(Kind::File)
+    } else if folder {
+        Some(Kind::Dir)
+    } else {
+        None
+    })
+}
+
+async fn item(
+    client: &Client,
+    job: &Job,
+    bucket: &str,
+    key: &str,
+) -> Result<Option<Item>, Failure> {
+    let (file, is_folder) = probe(client, job, bucket, key).await?;
+    if let Some(file) = file {
+        Ok(Some(Item::File(file)))
+    } else if is_folder {
+        let prefix = format!("{key}/");
+        let folder = objects(client, job, bucket, &prefix).await?;
+        if folder.is_empty() {
+            return Err(Failure::new(
+                code::NOT_FOUND,
+                format!("Folder {key:?} no longer exists"),
+            ));
+        }
+        validate_folder(&folder, &prefix)?;
+        Ok(Some(Item::Folder(folder)))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn validate_destination(
+    client: &Client,
+    job: &Job,
+    bucket: &str,
+    key: &str,
+) -> Result<(), Failure> {
+    job.check()?;
+    let marker = key.ends_with('/');
+    let name = key.strip_suffix('/').unwrap_or(key);
+    for (index, _) in name.match_indices('/') {
+        if head(client, job, bucket, &name[..index]).await?.is_some() {
+            return Err(Failure::new(
+                code::EXISTS,
+                format!("An object blocks the folder {:?}", &name[..index]),
+            ));
+        }
+    }
+    if marker {
+        if head(client, job, bucket, name).await?.is_some() {
+            return Err(Failure::new(
+                code::EXISTS,
+                format!("An object blocks the folder {name:?}"),
+            ));
+        }
+    } else {
+        if prefix_exists(client, job, bucket, &format!("{name}/")).await? {
+            return Err(Failure::new(
+                code::EXISTS,
+                format!("A folder already exists at {name:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn location(path: &str) -> Result<(String, String, String), Failure> {
+    let path = paths::normalize(path, None)
+        .map_err(|message| Failure::new(code::INVALID_PATH, message))?;
+    let (bucket, prefix) = paths::bucket_prefix(&path)
+        .ok_or_else(|| Failure::new(code::UNSUPPORTED, "Bucket operations are not supported"))?;
+    Ok((path.clone(), bucket.to_owned(), prefix))
+}
+
+async fn read(
+    cell: &OnceCell<Client>,
+    job: &Job,
+    id: u64,
+    path: &str,
+    offset: u64,
+    length: u64,
+    revision: Option<&str>,
+) -> Result<(), Failure> {
+    if length > xcmd_protocol::MAX_READ_BYTES {
+        return Err(Failure::other("Requested read is too large"));
+    }
+    if length == 0 && (offset != 0 || revision.is_some()) {
+        return Err(Failure::other("Invalid metadata read"));
+    }
+    let (_, bucket, prefix) = location(path)?;
+    let key = prefix.strip_suffix('/').filter(|key| !key.is_empty())
+        .ok_or_else(|| Failure::new(code::INVALID_PATH, "A bucket is not a file"))?;
+    let client = bucket_client(cancellable(job, client(cell)).await?, job, &bucket).await?;
+    let (size, revision, bytes) = if length == 0 {
+        let object = head(&client, job, &bucket, key).await?
+            .ok_or_else(|| Failure::new(code::NOT_FOUND, "Object not found"))?;
+        (object.size as u64, object.etag, Vec::new())
+    } else {
+        let revision = revision.filter(|r| !r.is_empty())
+            .ok_or_else(|| Failure::other("A revision is required for a ranged read"))?;
+        let end = offset.checked_add(length - 1)
+            .ok_or_else(|| Failure::other("Read range is too large"))?;
+        let mut response = cancellable(job, async {
+            client.get_object().bucket(&bucket).key(key)
+                .range(format!("bytes={offset}-{end}")).if_match(revision)
+                .send().await.map_err(|error| {
+                    if error.raw_response().is_some_and(|response| matches!(response.status().as_u16(), 409 | 412)) {
+                        Failure::other("S3 object changed while it was being viewed")
+                    } else {
+                        sdk_error(error)
+                    }
+                })
+        }).await?;
+        if response.e_tag() != Some(revision) {
+            return Err(Failure::other("S3 returned a different object revision"));
+        }
+        let range = response.content_range().ok_or_else(|| Failure::other("S3 did not return a byte range"))?;
+        let (actual, total) = range.strip_prefix("bytes ").and_then(|r| r.split_once('/'))
+            .ok_or_else(|| Failure::other("S3 returned an invalid byte range"))?;
+        if actual != format!("{offset}-{end}") {
+            return Err(Failure::other("S3 returned an unexpected byte range"));
+        }
+        let size: u64 = total.parse().map_err(|_| Failure::other("S3 returned an invalid object size"))?;
+        if size <= end {
+            return Err(Failure::other("S3 returned an invalid object size"));
+        }
+        let mut bytes = Vec::with_capacity(length as usize);
+        while let Some(chunk) = cancellable(job, async {
+            response.body.next().await.transpose().map_err(|e| Failure::other(format!("S3: {e}")))
+        }).await? {
+            if chunk.len() > length as usize - bytes.len() {
+                return Err(Failure::other("S3 returned too many bytes"));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.len() != length as usize {
+            return Err(Failure::other("S3 returned too few bytes"));
+        }
+        (size, revision.to_owned(), bytes)
+    };
+    send(Response::Data { id, size, revision, data: STANDARD.encode(bytes) });
+    done(id, None, None, None);
+    Ok(())
+}
+
+async fn ensure_folder(
+    client: &Client,
+    job: &Job,
+    bucket: &str,
+    prefix: &str,
+) -> Result<(), Failure> {
+    if prefix.is_empty() {
+        cancellable(job, async {
+            client
+                .head_bucket()
+                .bucket(bucket)
+                .send()
+                .await
+                .map_err(sdk_error)
+        })
+        .await?;
+    } else {
+        let name = prefix.strip_suffix('/').expect("folder prefix");
+        if head(client, job, bucket, name).await?.is_some() {
+            return Err(Failure::other(format!(
+                "An object blocks the folder {name:?}"
+            )));
+        }
+        if !prefix_exists(client, job, bucket, prefix).await? {
+            return Err(Failure::new(code::NOT_FOUND, "S3 folder not found"));
+        }
+    }
+    Ok(())
+}
+
+fn key(prefix: &str, name: &str) -> Result<String, Failure> {
+    checked_name(name)?;
+    let key = format!("{prefix}{name}");
+    if key.len() > 1024 {
+        return Err(Failure::new(
+            code::INVALID_NAME,
+            "S3 object keys cannot exceed 1024 UTF-8 bytes",
+        ));
+    }
+    Ok(key)
+}
+
+async fn mkdir(client: &Client, job: &Job, id: u64, path: &str, name: &str) -> Result<(), Failure> {
+    let (_, bucket, mut prefix) = location(path)?;
+    let client = &bucket_client(client, job, &bucket).await?;
+    let parts = NameRules::basic("/")
+        .components(name, "/")
+        .map_err(|message| Failure::new(code::INVALID_NAME, message))?;
+    ensure_folder(client, job, &bucket, &prefix).await?;
+    let first = parts[0].to_owned();
+    for (index, part) in parts.iter().enumerate() {
+        let current = key(&prefix, part)?;
+        match item_kind(client, job, &bucket, &current).await? {
+            Some(Kind::File) => {
+                return Err(Failure::new(code::EXISTS, format!("{part:?} is an object")))
+            }
+            Some(Kind::Dir) if index + 1 == parts.len() => {
+                return Err(Failure::new(code::EXISTS, "Folder already exists"));
+            }
+            _ => {}
+        }
+        prefix = format!("{current}/");
+    }
+    if prefix.len() > 1024 {
+        return Err(Failure::new(
+            code::INVALID_NAME,
+            "S3 object keys cannot exceed 1024 UTF-8 bytes",
+        ));
+    }
+    job.check()?;
+    client
+        .put_object()
+        .bucket(bucket)
+        .key(prefix)
+        .if_none_match("*")
+        .send()
+        .await
+        .map_err(sdk_error)?;
+    send(Response::Items {
+        id,
+        items: vec![directory(first.clone())],
+    });
+    done(id, None, None, Some(first));
+    Ok(())
+}
+
+fn progress(
+    id: u64,
+    completed: u64,
+    total: usize,
+    bytes: u64,
+    skipped: u64,
+    current: Option<String>,
+) {
+    send(Response::Progress {
+        id,
+        done: completed,
+        total: Some(total as u64),
+        bytes,
+        total_bytes: None,
+        current,
+        skipped,
+        waiting: None,
+    });
+}
+
+async fn delete_object(
+    client: &Client,
+    job: &Job,
+    bucket: &str,
+    object: &Object,
+) -> Result<(), Failure> {
+    job.check()?;
+    client
+        .delete_object()
+        .bucket(bucket)
+        .key(&object.key)
+        .if_match(&object.etag)
+        .send()
+        .await
+        .map_err(sdk_error)?;
+    Ok(())
+}
+
+async fn delete(
+    client: &Client,
+    job: &Job,
+    id: u64,
+    path: &str,
+    names: &[String],
+    trash: bool,
+) -> Result<(), Failure> {
+    if trash {
+        return Err(Failure::new(code::UNSUPPORTED, "S3 has no trash"));
+    }
+    let (_, bucket, prefix) = location(path)?;
+    let client = &bucket_client(client, job, &bucket).await?;
+    ensure_folder(client, job, &bucket, &prefix).await?;
+    let mut seen = HashSet::new();
+    for name in names {
+        checked_name(name)?;
+        if !seen.insert(name) {
+            return Err(Failure::new(
+                code::INVALID_NAME,
+                format!("Duplicate item {name:?}"),
+            ));
+        }
+    }
+    progress(id, 0, names.len(), 0, 0, None);
+    let mut bytes = 0u64;
+    let mut last_progress = Instant::now();
+    for (index, name) in names.iter().enumerate() {
+        let key = key(&prefix, name)?;
+        let selected = item(client, job, &bucket, &key).await?.ok_or_else(|| {
+            Failure::new(code::NOT_FOUND, format!("Item {name:?} no longer exists"))
+        })?;
+        let (selected_objects, folder) = match selected {
+            Item::File(object) => (vec![object], false),
+            Item::Folder(objects) => (objects, true),
+        };
+        for object in &selected_objects {
+            if last_progress.elapsed() >= Duration::from_millis(100) {
+                progress(id, index as u64, names.len(), bytes, 0, Some(name.clone()));
+                last_progress = Instant::now();
+            }
+            let next_bytes = bytes.checked_add(object.size as u64).ok_or_else(|| {
+                Failure::other("S3 operation byte count exceeds the supported range")
+            })?;
+            delete_object(client, job, &bucket, object).await?;
+            bytes = next_bytes;
+        }
+        if folder && prefix_exists(client, job, &bucket, &format!("{key}/")).await? {
+            return Err(Failure::other(format!(
+                "Folder {name:?} changed while it was being deleted"
+            )));
+        }
+        send(Response::Item {
+            id,
+            name: name.clone(),
+            to: None,
+        });
+    }
+    progress(id, names.len() as u64, names.len(), bytes, 0, None);
+    done(id, None, None, None);
+    Ok(())
+}
+
+async fn ask_overwrite(
+    job: &Job,
+    answers: &mut mpsc::UnboundedReceiver<Answer>,
+    id: u64,
+    q: u64,
+    name: &str,
+) -> Result<(bool, bool), Failure> {
+    send(Response::Ask {
+        id,
+        q,
+        kind: ask::EXISTS.into(),
+        name: name.into(),
+        message: format!("{name:?} already exists. Replace it?"),
+        choices: vec![
+            Choice::new("overwrite", "Overwrite"),
+            Choice::new("skip", "Skip"),
+        ],
+        all: true,
+        src: None,
+        dst: None,
+    });
+    loop {
+        job.check()?;
+        tokio::select! {
+            _ = job.notify.notified() => job.check()?,
+            answer = answers.recv() => match answer {
+                Some((answer_q, choice, all)) if answer_q == q && choice == "overwrite" => return Ok((true, all)),
+                Some((answer_q, choice, all)) if answer_q == q && choice == "skip" => return Ok((false, all)),
+                Some(_) => {},
+                None => return Err(Failure::new(code::CANCELLED, "Cancelled")),
+            }
+        }
+    }
+}
+
+fn copy_source(bucket: &str, key: &str) -> String {
+    format!("/{bucket}/{}", urlencoding::encode(key))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn copy_object(
+    src_client: &Client,
+    dst_client: &Client,
+    job: &Job,
+    src_bucket: &str,
+    source: &Object,
+    dst_bucket: &str,
+    dst_key: &str,
+    target: Option<&Object>,
+) -> Result<(), Failure> {
+    job.check()?;
+    if source.size > 5 * 1024i64 * 1024 * 1024 * 10_000 {
+        return Err(Failure::other(
+            "Object exceeds the maximum S3 multipart copy size",
+        ));
+    }
+    if source.size > 5 * 1024 * 1024 * 1024 {
+        return multipart_copy(
+            src_client, dst_client, job, src_bucket, source, dst_bucket, dst_key, target,
+        )
+        .await;
+    }
+    let head = cancellable(job, async {
+        src_client
+            .head_object()
+            .bucket(src_bucket)
+            .key(&source.key)
+            .send()
+            .await
+            .map_err(sdk_error)
+    })
+    .await?;
+    if head.e_tag() != Some(source.etag.as_str()) || head.content_length() != Some(source.size) {
+        return Err(Failure::other(format!(
+            "Source object {:?} changed during the copy",
+            source.key
+        )));
+    }
+    let mut request = dst_client
+        .copy_object()
+        .bucket(dst_bucket)
+        .key(dst_key)
+        .copy_source(copy_source(src_bucket, &source.key))
+        .copy_source_if_match(&source.etag)
+        .set_server_side_encryption(head.server_side_encryption().cloned())
+        .set_ssekms_key_id(head.ssekms_key_id().map(str::to_owned))
+        .set_website_redirect_location(head.website_redirect_location().map(str::to_owned))
+        .set_object_lock_mode(head.object_lock_mode().cloned())
+        .set_object_lock_retain_until_date(head.object_lock_retain_until_date().cloned())
+        .set_object_lock_legal_hold_status(head.object_lock_legal_hold_status().cloned());
+    request = if let Some(target) = target {
+        request.if_match(&target.etag)
+    } else {
+        request.if_none_match("*")
+    };
+    job.check()?;
+    request.send().await.map_err(sdk_error)?;
+    Ok(())
+}
+
+#[allow(deprecated)]
+#[allow(clippy::too_many_arguments)]
+async fn multipart_copy(
+    src_client: &Client,
+    dst_client: &Client,
+    job: &Job,
+    src_bucket: &str,
+    source: &Object,
+    dst_bucket: &str,
+    dst_key: &str,
+    target: Option<&Object>,
+) -> Result<(), Failure> {
+    let head = cancellable(job, async {
+        src_client
+            .head_object()
+            .bucket(src_bucket)
+            .key(&source.key)
+            .send()
+            .await
+            .map_err(sdk_error)
+    })
+    .await?;
+    if head.e_tag() != Some(source.etag.as_str()) || head.content_length() != Some(source.size) {
+        return Err(Failure::other(format!(
+            "Source object {:?} changed during the copy",
+            source.key
+        )));
+    }
+    if head.expires_string().is_some() && head.expires().is_none() {
+        return Err(Failure::other(format!(
+            "Cannot preserve the expiry of {:?}",
+            source.key
+        )));
+    }
+    let tags = cancellable(job, async {
+        src_client
+            .get_object_tagging()
+            .bucket(src_bucket)
+            .key(&source.key)
+            .send()
+            .await
+            .map_err(sdk_error)
+    })
+    .await?;
+    let tags = tags
+        .tag_set()
+        .iter()
+        .map(|tag| {
+            format!(
+                "{}={}",
+                urlencoding::encode(tag.key()),
+                urlencoding::encode(tag.value())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    job.check()?;
+    let upload = dst_client
+        .create_multipart_upload()
+        .bucket(dst_bucket)
+        .key(dst_key)
+        .set_metadata(head.metadata().cloned())
+        .set_content_type(head.content_type().map(str::to_owned))
+        .set_content_encoding(head.content_encoding().map(str::to_owned))
+        .set_content_language(head.content_language().map(str::to_owned))
+        .set_content_disposition(head.content_disposition().map(str::to_owned))
+        .set_cache_control(head.cache_control().map(str::to_owned))
+        .set_expires(head.expires().cloned())
+        .set_website_redirect_location(head.website_redirect_location().map(str::to_owned))
+        .set_server_side_encryption(head.server_side_encryption().cloned())
+        .set_ssekms_key_id(head.ssekms_key_id().map(str::to_owned))
+        .set_object_lock_mode(head.object_lock_mode().cloned())
+        .set_object_lock_retain_until_date(head.object_lock_retain_until_date().cloned())
+        .set_object_lock_legal_hold_status(head.object_lock_legal_hold_status().cloned())
+        .set_tagging((!tags.is_empty()).then_some(tags))
+        .send()
+        .await
+        .map_err(sdk_error)?;
+    let upload_id = upload
+        .upload_id()
+        .ok_or_else(|| Failure::other("S3 omitted the multipart upload ID"))?;
+    let result: Result<(), Failure> = async {
+        let part_size = (64 * 1024 * 1024i64).max((source.size + 9999) / 10000);
+        let mut start = 0;
+        let mut parts = Vec::new();
+        while start < source.size {
+            job.check()?;
+            let end = (start + part_size).min(source.size) - 1;
+            let number = parts.len() as i32 + 1;
+            let part = dst_client
+                .upload_part_copy()
+                .bucket(dst_bucket)
+                .key(dst_key)
+                .upload_id(upload_id)
+                .part_number(number)
+                .copy_source(copy_source(src_bucket, &source.key))
+                .copy_source_if_match(&source.etag)
+                .copy_source_range(format!("bytes={start}-{end}"))
+                .send()
+                .await
+                .map_err(sdk_error)?;
+            let etag = part
+                .copy_part_result()
+                .and_then(|part| part.e_tag())
+                .ok_or_else(|| Failure::other("S3 omitted the multipart copy ETag"))?;
+            parts.push(
+                CompletedPart::builder()
+                    .part_number(number)
+                    .e_tag(etag)
+                    .build(),
+            );
+            start = end + 1;
+        }
+        job.check()?;
+        let mut complete = dst_client
+            .complete_multipart_upload()
+            .bucket(dst_bucket)
+            .key(dst_key)
+            .upload_id(upload_id)
+            .multipart_upload(
+                CompletedMultipartUpload::builder()
+                    .set_parts(Some(parts))
+                    .build(),
+            );
+        complete = if let Some(target) = target {
+            complete.if_match(&target.etag)
+        } else {
+            complete.if_none_match("*")
+        };
+        complete.send().await.map_err(sdk_error)?;
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        if let Err(abort) = dst_client
+            .abort_multipart_upload()
+            .bucket(dst_bucket)
+            .key(dst_key)
+            .upload_id(upload_id)
+            .send()
+            .await
+        {
+            return Err(Failure::other(format!(
+                "{}; could not abort multipart upload: {}",
+                error.message,
+                sdk_error(abort).message
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+async fn rename(
+    client: &Client,
+    job: &Job,
+    id: u64,
+    path: &str,
+    name: &str,
+    to: &str,
+) -> Result<(), Failure> {
+    let (_, bucket, prefix) = location(path)?;
+    let client = &bucket_client(client, job, &bucket).await?;
+    let source_key = key(&prefix, name)?;
+    let target_key = key(&prefix, to)?;
+    ensure_folder(client, job, &bucket, &prefix).await?;
+    let selected = item(client, job, &bucket, &source_key)
+        .await?
+        .ok_or_else(|| Failure::new(code::NOT_FOUND, format!("Item {name:?} no longer exists")))?;
+    if source_key != target_key {
+        if item_kind(client, job, &bucket, &target_key)
+            .await?
+            .is_some()
+        {
+            return Err(Failure::new(
+                code::EXISTS,
+                format!("Item {to:?} already exists"),
+            ));
+        }
+        let (sources, src_prefix, dst_prefix) = match &selected {
+            Item::File(object) => (vec![object.clone()], source_key.clone(), target_key.clone()),
+            Item::Folder(objects) => (
+                objects.clone(),
+                format!("{source_key}/"),
+                format!("{target_key}/"),
+            ),
+        };
+        for object in &sources {
+            let suffix = object.key.strip_prefix(&src_prefix).expect("source prefix");
+            let destination = format!("{dst_prefix}{suffix}");
+            if destination.len() > 1024 {
+                return Err(Failure::new(
+                    code::INVALID_NAME,
+                    "S3 object keys cannot exceed 1024 UTF-8 bytes",
+                ));
+            }
+            validate_destination(client, job, &bucket, &destination).await?;
+            copy_object(
+                client,
+                client,
+                job,
+                &bucket,
+                object,
+                &bucket,
+                &destination,
+                None,
+            )
+            .await?;
+        }
+        for object in &sources {
+            delete_object(client, job, &bucket, object).await?;
+        }
+        if matches!(selected, Item::Folder(_))
+            && prefix_exists(client, job, &bucket, &format!("{source_key}/")).await?
+        {
+            return Err(Failure::other(format!(
+                "Folder {name:?} changed while it was being renamed"
+            )));
+        }
+    }
+    let entry = match selected {
+        Item::File(object) => file(to.to_owned(), Some(object.size), None),
+        Item::Folder(_) => directory(to.to_owned()),
+    };
+    send(Response::Items {
+        id,
+        items: vec![entry],
+    });
+    done(id, None, None, Some(to.to_owned()));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn transfer(
+    client: &Client,
+    job: &Job,
+    answers: &mut mpsc::UnboundedReceiver<Answer>,
+    id: u64,
+    path: &str,
+    names: &[String],
+    dst: &str,
+    rename_to: Option<&str>,
+    moving: bool,
+) -> Result<(), Failure> {
+    let (path, src_bucket, src_prefix) = location(path)?;
+    let dst = paths::normalize(dst, Some(&path))
+        .map_err(|message| Failure::new(code::INVALID_PATH, message))?;
+    let (_, dst_bucket, dst_prefix) = location(&dst)?;
+    let src_client = &bucket_client(client, job, &src_bucket).await?;
+    let dst_client = if src_bucket == dst_bucket {
+        src_client.clone()
+    } else {
+        bucket_client(client, job, &dst_bucket).await?
+    };
+    ensure_folder(src_client, job, &src_bucket, &src_prefix).await?;
+    ensure_folder(&dst_client, job, &dst_bucket, &dst_prefix).await?;
+    if rename_to.is_some() && names.len() != 1 {
+        return Err(Failure::new(
+            code::INVALID_NAME,
+            "A new name requires exactly one item",
+        ));
+    }
+    if let Some(name) = rename_to {
+        checked_name(name)?;
+    }
+    let mut seen = HashSet::new();
+    for name in names {
+        checked_name(name)?;
+        if !seen.insert(name) {
+            return Err(Failure::new(
+                code::INVALID_NAME,
+                format!("Duplicate item {name:?}"),
+            ));
+        }
+    }
+    let mut q = 0;
+    let mut always = None;
+    let mut bytes = 0;
+    let mut skipped_count = 0;
+    progress(id, 0, names.len(), bytes, skipped_count, None);
+    for (index, name) in names.iter().enumerate() {
+        job.check()?;
+        let source_key = key(&src_prefix, name)?;
+        let selected = item(src_client, job, &src_bucket, &source_key)
+            .await?
+            .ok_or_else(|| {
+                Failure::new(code::NOT_FOUND, format!("Item {name:?} no longer exists"))
+            })?;
+        let mut target_name = rename_to.unwrap_or(name).to_owned();
+        let mut target_key = key(&dst_prefix, &target_name)?;
+        if src_bucket == dst_bucket && source_key == target_key {
+            if moving {
+                send(Response::Item {
+                    id,
+                    name: name.clone(),
+                    to: None,
+                });
+                progress(
+                    id,
+                    index as u64 + 1,
+                    names.len(),
+                    bytes,
+                    skipped_count,
+                    None,
+                );
+                continue;
+            }
+            let (stem, ext) = name
+                .rsplit_once('.')
+                .filter(|(stem, _)| !stem.is_empty())
+                .map_or((name.as_str(), ""), |(stem, _)| (stem, &name[stem.len()..]));
+            for number in 2u64.. {
+                target_name = format!("{stem} ({number}){ext}");
+                target_key = key(&dst_prefix, &target_name)?;
+                if item_kind(&dst_client, job, &dst_bucket, &target_key)
+                    .await?
+                    .is_none()
+                {
+                    break;
+                }
+            }
+        }
+        if matches!(selected, Item::Folder(_))
+            && src_bucket == dst_bucket
+            && (dst_prefix.starts_with(&format!("{source_key}/")) || target_key == source_key)
+        {
+            return Err(Failure::new(
+                code::INVALID_PATH,
+                "A folder cannot be copied or moved into itself",
+            ));
+        }
+        let target = item_kind(&dst_client, job, &dst_bucket, &target_key).await?;
+        let (sources, from, to) = match (&selected, &target) {
+            (Item::File(_), Some(Kind::Dir)) | (Item::Folder(_), Some(Kind::File)) => {
+                return Err(Failure::new(
+                    code::EXISTS,
+                    format!("{target_name:?} is a different kind of item"),
+                ));
+            }
+            (Item::File(object), _) => {
+                (vec![object.clone()], source_key.clone(), target_key.clone())
+            }
+            (Item::Folder(objects), _) => (
+                objects.clone(),
+                format!("{source_key}/"),
+                format!("{target_key}/"),
+            ),
+        };
+        let mut skipped = false;
+        for object in &sources {
+            job.check()?;
+            let suffix = object.key.strip_prefix(&from).expect("source prefix");
+            let dest_key = format!("{to}{suffix}");
+            if dest_key.len() > 1024 {
+                return Err(Failure::new(
+                    code::INVALID_NAME,
+                    "S3 object keys cannot exceed 1024 UTF-8 bytes",
+                ));
+            }
+            validate_destination(&dst_client, job, &dst_bucket, &dest_key).await?;
+            let existing = head(&dst_client, job, &dst_bucket, &dest_key).await?;
+            if existing.is_some() {
+                let overwrite = if let Some(value) = always {
+                    value
+                } else {
+                    q += 1;
+                    let (value, all) = ask_overwrite(job, answers, id, q, &dest_key).await?;
+                    if all {
+                        always = Some(value);
+                    }
+                    value
+                };
+                if !overwrite {
+                    skipped = true;
+                    continue;
+                }
+            }
+            let next_bytes = bytes.checked_add(object.size as u64).ok_or_else(|| {
+                Failure::other("S3 operation byte count exceeds the supported range")
+            })?;
+            copy_object(
+                src_client,
+                &dst_client,
+                job,
+                &src_bucket,
+                object,
+                &dst_bucket,
+                &dest_key,
+                existing.as_ref(),
+            )
+            .await?;
+            bytes = next_bytes;
+        }
+        if !skipped {
+            if moving {
+                for object in &sources {
+                    delete_object(src_client, job, &src_bucket, object).await?;
+                }
+                if matches!(selected, Item::Folder(_))
+                    && prefix_exists(src_client, job, &src_bucket, &format!("{source_key}/"))
+                        .await?
+                {
+                    return Err(Failure::other(format!(
+                        "Folder {name:?} changed while it was being moved"
+                    )));
+                }
+            }
+            send(Response::Item {
+                id,
+                name: name.clone(),
+                to: (target_name != *name).then_some(target_name),
+            });
+        } else {
+            skipped_count += 1;
+        }
+        progress(
+            id,
+            index as u64 + 1,
+            names.len(),
+            bytes,
+            skipped_count,
+            None,
+        );
+    }
+    done(id, Some(dst), None, None);
+    Ok(())
+}
+
+pub async fn handle(
+    request: Request,
+    cell: Arc<OnceCell<Client>>,
+    job: Arc<Job>,
+    mut answers: mpsc::UnboundedReceiver<Answer>,
+) -> Result<(), Failure> {
+    let id = request.id();
+    match request {
+        Request::Unknown { op, .. } => Err(Failure::new(
+            code::UNSUPPORTED,
+            format!("Unsupported operation {op:?}"),
+        )),
+        Request::List { path, base, .. } => list(&cell, &job, id, &path, base.as_deref()).await,
+        Request::Read { path, offset, length, revision, .. } => {
+            read(&cell, &job, id, &path, offset, length, revision.as_deref()).await
+        }
+        Request::Roots { .. } => {
+            let items = buckets(cancellable(&job, client(&cell)).await?, &job)
+                .await?
+                .into_iter()
+                .map(|name| Root::new(format!("/{name}"), name, root::NETWORK))
+                .collect();
+            send(Response::Roots {
+                id,
+                group: "S3 buckets".into(),
+                items,
+            });
+            done(id, None, None, None);
+            Ok(())
+        }
+        Request::Mkdir { path, name, .. } => {
+            mkdir(
+                cancellable(&job, client(&cell)).await?,
+                &job,
+                id,
+                &path,
+                &name,
+            )
+            .await
+        }
+        Request::Rename { path, name, to, .. } => {
+            rename(
+                cancellable(&job, client(&cell)).await?,
+                &job,
+                id,
+                &path,
+                &name,
+                &to,
+            )
+            .await
+        }
+        Request::Delete {
+            path, names, trash, ..
+        } => {
+            delete(
+                cancellable(&job, client(&cell)).await?,
+                &job,
+                id,
+                &path,
+                &names,
+                trash,
+            )
+            .await
+        }
+        Request::Copy {
+            path,
+            names,
+            dst,
+            rename_to,
+            move_items,
+            ..
+        } => {
+            transfer(
+                cancellable(&job, client(&cell)).await?,
+                &job,
+                &mut answers,
+                id,
+                &path,
+                &names,
+                &dst,
+                rename_to.as_deref(),
+                move_items,
+            )
+            .await
+        }
+        Request::Details { .. } | Request::Size { .. } => Err(Failure::new(
+            code::UNSUPPORTED,
+            "Operation is not supported",
+        )),
+        Request::Hello { .. } | Request::Cancel { .. } | Request::Answer { .. } => {
+            Err(Failure::other("Unexpected request"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obj(key: &str) -> Object {
+        Object {
+            key: key.into(),
+            etag: "\"etag\"".into(),
+            size: 1,
+        }
+    }
+
+    #[test]
+    fn rejects_unrepresentable_and_ambiguous_folder_contents() {
+        assert!(validate_folder(&[obj("dir/a"), obj("dir/a/b")], "dir/").is_err());
+        assert!(validate_folder(&[obj("dir/a//b")], "dir/").is_err());
+        assert!(validate_folder(&[obj("dir/a//")], "dir/").is_err());
+        assert!(validate_folder(&[obj("dir/../b")], "dir/").is_err());
+        assert!(validate_folder(&[obj("dir/a/"), obj("dir/a/b")], "dir/").is_ok());
+    }
+
+    #[test]
+    fn encodes_copy_source_without_losing_key_characters() {
+        assert_eq!(
+            copy_source("bucket", "dir/a+b #.txt"),
+            "/bucket/dir%2Fa%2Bb%20%23.txt"
+        );
+    }
+}

@@ -36,6 +36,8 @@ pub mod code {
 /// Names of the optional operations a plugin can list in `hello`'s `ops`.
 /// xcmd offers a command only when the plugin announces its operation.
 pub mod op {
+    /// Read bytes of a file (`read`).
+    pub const READ: &str = "read";
     /// Create a folder (`mkdir`).
     pub const MKDIR: &str = "mkdir";
     /// Rename an item within its folder (`rename`).
@@ -53,6 +55,9 @@ pub mod op {
     /// Add up the size of folders (`size`).
     pub const SIZE: &str = "size";
 }
+
+/// Maximum bytes requested in a single `read`.
+pub const MAX_READ_BYTES: u64 = 1024 * 1024;
 
 /// Kinds of [`Root`]: what a place is. (xcmd shows every place as a
 /// folder; the kind is for later uses, such as ejecting a USB stick.)
@@ -695,6 +700,8 @@ pub enum Request {
     /// adds up what is in the folders `names` of `path`. Answered with
     /// `size` messages, then `done`.
     Size { id: u64, path: String, names: Vec<String> },
+    /// Reads a bounded range, or metadata alone when `length` is zero.
+    Read { id: u64, path: String, offset: u64, length: u64, revision: Option<String> },
     /// Any op this version does not know; plugins answer with an `error`.
     Unknown { id: u64, op: String },
 }
@@ -713,6 +720,7 @@ impl Request {
             | Request::Answer { id, .. }
             | Request::Roots { id }
             | Request::Size { id, .. }
+            | Request::Read { id, .. }
             | Request::Unknown { id, .. } => id,
         }
     }
@@ -781,6 +789,15 @@ impl Request {
                 o.str("path", path);
                 o.str_array("names", names);
             }
+            Request::Read { path, offset, length, revision, .. } => {
+                o.str("op", "read");
+                o.str("path", path);
+                o.int("offset", *offset as i64);
+                o.int("length", *length as i64);
+                if let Some(revision) = revision {
+                    o.str("revision", revision);
+                }
+            }
             Request::Unknown { op, .. } => {
                 o.str("op", op);
             }
@@ -843,6 +860,17 @@ impl Request {
             },
             "roots" => Request::Roots { id },
             "size" => Request::Size { id, path: s("path").unwrap_or_default(), names: str_array(v.get("names")) },
+            "read" => Request::Read {
+                id,
+                path: s("path").ok_or("missing \"path\"")?,
+                offset: v.get("offset").and_then(Json::as_u64).ok_or("invalid \"offset\"")?,
+                length: v.get("length").and_then(Json::as_u64).ok_or("invalid \"length\"")?,
+                revision: match v.get("revision") {
+                    None | Some(Json::Null) => None,
+                    Some(Json::Str(value)) => Some(value.clone()),
+                    _ => return Err("invalid \"revision\"".into()),
+                },
+            },
             other => Request::Unknown { id, op: other.to_owned() },
         })
     }
@@ -917,6 +945,8 @@ pub enum Response {
     /// — how much is in folder `name` of a `size` request: the total so
     /// far while it is being added up, then (`complete`) the whole.
     Size { id: u64, name: String, bytes: u64, files: u64, folders: u64, complete: bool },
+    /// Metadata and base64-encoded bytes from a `read` request.
+    Data { id: u64, size: u64, revision: String, data: String },
     /// `{"id":1,"type":"error","code":"access_denied","message":"Access denied"}`
     /// — ends a request. `code` is optional, see [`code`].
     Error { id: u64, message: String, code: Option<String> },
@@ -948,6 +978,7 @@ impl Response {
             | Response::Ask { id, .. }
             | Response::Roots { id, .. }
             | Response::Size { id, .. }
+            | Response::Data { id, .. }
             | Response::Error { id, .. } => id,
         }
     }
@@ -1108,6 +1139,12 @@ impl Response {
                 o.int("folders", *folders as i64);
                 o.raw("complete", if *complete { "true" } else { "false" });
             }
+            Response::Data { size, revision, data, .. } => {
+                o.str("type", "data");
+                o.int("size", *size as i64);
+                o.str("revision", revision);
+                o.str("data", data);
+            }
             Response::Error { message, code, .. } => {
                 o.str("type", "error");
                 if let Some(c) = code {
@@ -1218,6 +1255,12 @@ impl Response {
                 folders: v.get("folders").and_then(Json::as_u64).unwrap_or(0),
                 complete: v.get("complete").and_then(Json::as_bool).unwrap_or(false),
             },
+            "data" => Response::Data {
+                id,
+                size: v.get("size").and_then(Json::as_u64).ok_or("data without valid \"size\"")?,
+                revision: s("revision").ok_or("data without \"revision\"")?,
+                data: s("data").ok_or("data without \"data\"")?,
+            },
             "roots" => Response::Roots {
                 id,
                 group: s("group").unwrap_or_default(),
@@ -1323,6 +1366,7 @@ mod tests {
             Request::Answer { id: 7, target: 6, q: 1, choice: "skip".into(), all: true },
             Request::Roots { id: 9 },
             Request::Size { id: 10, path: "/x".into(), names: vec!["a".into(), "b c".into()] },
+            Request::Read { id: 11, path: "/bucket/key".into(), offset: 2, length: 3, revision: Some("\"etag\"".into()) },
             Request::Copy {
                 id: 8,
                 path: "C:\\a".into(),
@@ -1338,6 +1382,15 @@ mod tests {
             assert!(!line.contains('\n'));
             assert_eq!(Request::from_line(&line).unwrap(), r, "{line}");
         }
+    }
+
+    #[test]
+    fn read_messages_reject_missing_or_negative_fields() {
+        assert!(Request::from_line(r#"{"id":1,"op":"read","path":"/x","offset":-1,"length":1}"#).is_err());
+        assert!(Request::from_line(r#"{"id":1,"op":"read","path":"/x","offset":0}"#).is_err());
+        assert!(Request::from_line(r#"{"id":1,"op":"read","path":"/x","offset":0,"length":0,"revision":42}"#).is_err());
+        assert!(Response::from_line(r#"{"id":1,"type":"data","size":-1,"revision":"v","data":""}"#).is_err());
+        assert!(Response::from_line(r#"{"id":1,"type":"data","size":1,"data":""}"#).is_err());
     }
 
     #[test]
@@ -1392,6 +1445,7 @@ mod tests {
             },
             Response::Location { id: 1, path: "C:\\Users".into(), parent: Some("C:\\".into()) },
             Response::Location { id: 1, path: "/".into(), parent: None },
+            Response::Data { id: 11, size: 3, revision: "\"etag\"".into(), data: "AP8=".into() },
             Response::Done { id: 1, path: Some("/".into()), parent: None, name: None },
             Response::Done { id: 1, path: Some("/a".into()), parent: Some("/".into()), name: None },
             Response::Done { id: 4, path: None, parent: None, name: Some("src".into()) },

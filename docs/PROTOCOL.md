@@ -83,7 +83,7 @@ Response:
 | sep      | Path separator                                                  |
 | home     | Path to open first                                              |
 | columns  | The columns, in display order (see below)                      |
-| ops      | Optional operations the plugin implements: `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move` (none = read-only), `roots` if it offers places for the drive menu, and `size` if it can add up folder sizes |
+| ops      | Optional operations the plugin implements: `read` for viewing remote files, `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots` if it offers places for the drive menu, and `size` if it can add up folder sizes |
 | names    | Which names it accepts for new and renamed items (see below)    |
 | local    | `true`: its paths are paths in this computer's file system (default `false`). xcmd then opens files with the system's default app itself, and lets items be dragged into other programs |
 
@@ -272,6 +272,25 @@ Folders the plugin can't read add nothing and don't stop the count; a name
 that is gone or not a folder answers zeros. The local plugin doesn't follow
 links (a link counts as a file of no bytes) and sends the total so far at
 most ten times a second. Cancelled, it ends with the `cancelled` error.
+
+### `read` — read a remote file
+
+Plugins advertising `read` support the internal viewer. First request metadata:
+
+```json
+{"id":20,"op":"read","path":"/bucket/file","offset":0,"length":0}
+{"id":20,"type":"data","size":12,"revision":"\"etag\"","data":""}
+{"id":20,"type":"done"}
+```
+
+For bytes, send a nonzero `length` (at most 1 MiB), `offset` and the opaque
+`revision` returned by the metadata request. The range must fit within
+`size`. The plugin returns exactly one `data` response followed by `done`,
+or an `error`. `data` contains the complete requested bytes as standard
+base64, along with the same `size` and `revision`. A changed file must
+produce an error instead of returning bytes from a different revision.
+`length:0` is reserved for metadata and requires offset zero and no revision.
+Requests may be cancelled with `cancel`.
 
 ### `cancel` — stop a running request
 

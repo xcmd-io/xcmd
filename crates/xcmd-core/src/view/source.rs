@@ -3,6 +3,14 @@
 use std::fs::File;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::host::PluginHost;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use xcmd_protocol::{code, Request, Response, MAX_READ_BYTES};
 
 /// Where a viewer's bytes come from. Used from the viewer's background
 /// thread only.
@@ -46,6 +54,93 @@ impl LocalFile {
             return Err(io::Error::other("This is a folder"));
         }
         Ok(LocalFile { len: meta.len(), file })
+    }
+}
+
+/// A version-pinned file read through a plugin.
+pub struct PluginFile {
+    host: Arc<PluginHost>,
+    path: String,
+    len: u64,
+    revision: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl PluginFile {
+    pub fn open(host: Arc<PluginHost>, path: String, cancelled: Arc<AtomicBool>) -> io::Result<Self> {
+        let (len, revision, data) = Self::request(&host, &path, 0, 0, None, &cancelled)?;
+        if revision.is_empty() || !data.is_empty() {
+            return Err(io::Error::other("Plugin returned invalid file metadata"));
+        }
+        Ok(Self { host, path, len, revision, cancelled })
+    }
+
+    fn request(
+        host: &Arc<PluginHost>, path: &str, offset: u64, length: u64,
+        revision: Option<&str>, cancelled: &AtomicBool,
+    ) -> io::Result<(u64, String, Vec<u8>)> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Viewer request cancelled"));
+        }
+        let id = host.next_id();
+        let mut replies = host.request(&Request::Read {
+            id, path: path.to_owned(), offset, length, revision: revision.map(str::to_owned),
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut data = None;
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Viewer request cancelled"));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "Plugin read timed out"));
+            }
+            match replies.recv_timeout(Duration::from_millis(100)) {
+                Ok(Response::Data { size, revision, data: encoded, .. }) if data.is_none() => {
+                    if encoded.len() > (length as usize).div_ceil(3) * 4 {
+                        return Err(io::Error::other("Plugin returned too much data"));
+                    }
+                    let bytes = STANDARD.decode(encoded).map_err(|e| io::Error::other(format!("Invalid plugin data: {e}")))?;
+                    if bytes.len() as u64 > length {
+                        return Err(io::Error::other("Plugin returned too much data"));
+                    }
+                    data = Some((size, revision, bytes));
+                }
+                Ok(Response::Done { .. }) => return data.ok_or_else(|| io::Error::other("Plugin returned no data")),
+                Ok(Response::Error { code: error_code, message, .. }) => {
+                    let kind = match error_code.as_deref() {
+                        Some(code::NOT_FOUND) => io::ErrorKind::NotFound,
+                        Some(code::ACCESS_DENIED) => io::ErrorKind::PermissionDenied,
+                        _ => io::ErrorKind::Other,
+                    };
+                    return Err(io::Error::new(kind, message));
+                }
+                Ok(_) => return Err(io::Error::other("Unexpected plugin read response")),
+                Err(RecvTimeoutError::Disconnected) => return Err(io::Error::other("Plugin stopped during read")),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
+
+impl ByteSource for PluginFile {
+    fn len(&self) -> u64 { self.len }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let wanted = (self.len.saturating_sub(offset)).min(buf.len() as u64) as usize;
+        let mut done = 0;
+        while done < wanted {
+            let length = (wanted - done).min(MAX_READ_BYTES as usize);
+            let (size, revision, bytes) = Self::request(
+                &self.host, &self.path, offset + done as u64, length as u64, Some(&self.revision), &self.cancelled,
+            )?;
+            if size != self.len || revision != self.revision || bytes.len() != length {
+                return Err(io::Error::other("The file changed or the plugin returned an incomplete read"));
+            }
+            buf[done..done + length].copy_from_slice(&bytes);
+            done += length;
+        }
+        Ok(done)
     }
 }
 

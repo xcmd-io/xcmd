@@ -13,15 +13,16 @@
 use std::collections::VecDeque;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
 use super::detect::{detect, Detected};
 use super::doc::{Doc, BLOCK};
-use super::source::{ByteSource, LocalFile};
-use crate::host::Waker;
+use super::source::{ByteSource, LocalFile, PluginFile};
+use crate::host::{PluginHost, Waker};
 
 /// Files up to this size are read to the end in the background.
 pub const INDEX_ALL: u64 = 4 * 1024 * 1024;
@@ -29,6 +30,8 @@ pub const INDEX_ALL: u64 = 4 * 1024 * 1024;
 /// One file opened in a viewer.
 pub struct FileView {
     pub path: PathBuf,
+    remote: Option<(Arc<PluginHost>, String)>,
+    cancelled: Arc<AtomicBool>,
     state: Mutex<FileState>,
 }
 
@@ -53,6 +56,17 @@ impl FileView {
     pub fn is_opening(&self) -> bool {
         matches!(*self.state(), FileState::Opening)
     }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    fn open_source(&self) -> io::Result<Box<dyn ByteSource>> {
+        match &self.remote {
+            Some((host, path)) => Ok(Box::new(PluginFile::open(host.clone(), path.clone(), self.cancelled.clone())?)),
+            None => Ok(Box::new(LocalFile::open(&self.path)?)),
+        }
+    }
 }
 
 enum Msg {
@@ -68,6 +82,7 @@ pub const MAX_READ: u64 = 64 * 1024 * 1024;
 
 pub struct Loader {
     tx: Sender<Msg>,
+    current: Mutex<Weak<FileView>>,
 }
 
 impl Loader {
@@ -79,21 +94,41 @@ impl Loader {
             .name("xcmd-viewer".into())
             .spawn(move || Worker { rx, waker, file: None, queue: VecDeque::new() }.run())
             .expect("viewer thread");
-        Loader { tx }
+        Loader { tx, current: Mutex::new(Weak::new()) }
     }
 
     /// Starts opening `path`; what was being read for other files is dropped.
     pub fn open(&self, path: PathBuf) -> Arc<FileView> {
-        let view = Arc::new(FileView { path, state: Mutex::new(FileState::Opening) });
+        self.open_inner(path, None)
+    }
+
+    pub fn open_remote(&self, path: String, host: Arc<PluginHost>) -> Arc<FileView> {
+        self.open_inner(PathBuf::from(&path), Some((host, path)))
+    }
+
+    fn open_inner(&self, path: PathBuf, remote: Option<(Arc<PluginHost>, String)>) -> Arc<FileView> {
+        self.cancel();
+        let view = Arc::new(FileView { path, remote, cancelled: Arc::new(AtomicBool::new(false)), state: Mutex::new(FileState::Opening) });
+        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&view);
         let _ = self.tx.send(Msg::Open(view.clone()));
         view
+    }
+
+    pub fn cancel(&self) {
+        if let Some(view) = self.current.lock().unwrap_or_else(|e| e.into_inner()).upgrade() {
+            view.cancelled.store(true, Ordering::Release);
+        }
     }
 
     /// Reads bytes `from..to` of `view`'s file (at most [`MAX_READ`]): the
     /// answer comes on the returned channel.
     pub fn read(&self, view: &Arc<FileView>, from: u64, to: u64) -> Receiver<io::Result<Vec<u8>>> {
+        self.read_bounded(view, from, to, MAX_READ)
+    }
+
+    pub fn read_bounded(&self, view: &Arc<FileView>, from: u64, to: u64, limit: u64) -> Receiver<io::Result<Vec<u8>>> {
         let (tx, rx) = mpsc::channel();
-        let _ = self.tx.send(Msg::Read(view.clone(), from, to.min(from.saturating_add(MAX_READ)), tx));
+        let _ = self.tx.send(Msg::Read(view.clone(), from, to.min(from.saturating_add(limit)), tx));
         rx
     }
 
@@ -101,6 +136,12 @@ impl Loader {
     /// asked for before.
     pub fn want(&self, view: &Arc<FileView>, blocks: Vec<u64>) {
         let _ = self.tx.send(Msg::Want(view.clone(), blocks));
+    }
+}
+
+impl Drop for Loader {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -176,7 +217,7 @@ impl Worker {
     fn open(&mut self, view: Arc<FileView>) {
         self.file = None;
         self.queue.clear();
-        let opened = LocalFile::open(&view.path).and_then(|mut f| {
+        let opened = view.open_source().and_then(|mut f| {
             let len = f.len();
             let mut head = vec![0; (len as usize).min(BLOCK)];
             let n = f.read_at(0, &mut head)?;
@@ -185,14 +226,14 @@ impl Worker {
         });
         match opened {
             Ok((f, head)) => {
-                let modified = std::fs::metadata(&view.path).and_then(|m| m.modified()).ok();
+                let modified = if view.is_remote() { None } else { std::fs::metadata(&view.path).and_then(|m| m.modified()).ok() };
                 let detected = detect(&head);
                 let mut doc = Doc::new(f.len(), detected.encoding);
                 if !head.is_empty() {
                     doc.insert(0, head.into());
                 }
                 *view.state() = FileState::Open { doc, detected, modified, error: None };
-                self.file = Some((view, Box::new(f)));
+                self.file = Some((view, f));
             }
             Err(e) => *view.state() = FileState::Failed(message(&e)),
         }
@@ -205,8 +246,11 @@ impl Worker {
         let src: &mut dyn ByteSource = match self.file.as_mut() {
             Some((v, src)) if Arc::ptr_eq(v, view) => src.as_mut(),
             _ => {
-                own = LocalFile::open(&view.path)?;
-                &mut own
+                if view.is_remote() {
+                    return Err(io::Error::other("The remote file is no longer open"));
+                }
+                own = view.open_source()?;
+                own.as_mut()
             }
         };
         let to = to.min(src.len());
@@ -219,7 +263,7 @@ impl Worker {
     /// The next block to read for the line count of a small file.
     fn index_next(&self) -> Option<u64> {
         let (view, _) = self.file.as_ref()?;
-        let FileState::Open { doc, .. } = &*view.state() else { return None };
+        let FileState::Open { doc, error: None, .. } = &*view.state() else { return None };
         if doc.len() > INDEX_ALL || doc.fully_known() {
             return None;
         }

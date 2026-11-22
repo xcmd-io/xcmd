@@ -175,6 +175,8 @@ pub struct Panel {
     pub needs_load: bool,
     /// Index of the plugin providing this panel's content.
     pub plugin: usize,
+    /// Persistent plugin identifier, including when that plugin is unavailable.
+    pub plugin_key: String,
     pub listing: Listing,
     pub sep: String,
     pub sort: Sort,
@@ -241,6 +243,7 @@ impl Panel {
             uid,
             needs_load: false,
             plugin: 0,
+            plugin_key: "local".into(),
             listing,
             sep,
             sort: Sort::default(),

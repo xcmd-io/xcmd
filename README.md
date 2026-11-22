@@ -2,8 +2,8 @@
 
 A modern, cross-platform, open-source dual-pane file manager written in Rust.
 
-* **Plugins are external processes.** Their content comes from plugins: the
-  local file system now, FTP, archives, cloud storage later. A plugin is
+* **Plugins are external processes.** Their content comes from plugins for the
+  local file system or S3; FTP and archives can follow. A plugin is
   any executable speaking a small JSON-lines protocol over stdin/stdout, so
   you can write one in any language ([protocol](docs/PROTOCOL.md),
   [Python example](examples/plugins/listdir.py)).
@@ -132,8 +132,8 @@ double-click switches between fitting and 100 %. Drag a zoomed image, or
 use the arrow keys, to move it. Images are decoded on a thread of their
 own, only the one the cursor stops on when moving through many, turned
 upright as their EXIF orientation says, and scaled down to what the
-graphics card takes. The last four decoded stay, so going back to one shows
-it at once. Files over 256 MB aren't decoded.
+graphics card takes. The last four local images decoded stay, so going back
+to one shows it at once. Files over 256 MB aren't decoded.
 
 The viewer has a cursor. `← → ↑ ↓ PgUp PgDn Home End` move it (`Home` and
 `End`: the start and end of the line; `Ctrl+Home`, `Ctrl+End`: of the
@@ -147,7 +147,7 @@ drops the selection, and pressed again closes the viewer. The wheel, the
 scrollbar and `Ctrl+↑ ↓` scroll without moving the cursor; `Shift`+wheel
 scrolls lines that aren't wrapped sideways.
 
-Files are never read whole. The viewer reads 64 KB blocks where you look
+Text and hex views read 64 KB blocks where you look
 (and one more on each side), on a thread of its own, so a 20 GB log opens
 as fast as a small file, and `End` shows its last lines at once. The
 scrollbar is estimated from the lines in the blocks read so far and gets
@@ -156,7 +156,9 @@ everything before them has been read. Files up to 4 MB are read to the end
 in the background, so for them the numbers are exact. A viewed file can
 still be renamed or deleted (on Windows too).
 
-Only files of plugins with local paths can be viewed for now.
+The viewer also supports S3 and other plugins that advertise `read`. Remote
+reads use a version token so changes are reported rather than mixing bytes
+from different versions. Image mode reads the whole image up to its size limit.
 
 ## Selecting
 
@@ -344,11 +346,10 @@ current tab left / right, and the palette has *Move tab to other panel*.
 
 Right after a tab strip's **+** is **▾**, as in Windows Terminal: it opens
 a menu of the places to start from, grouped under a heading per plugin.
-For now that is the local plugin: the drives on Windows (`C:\` *Windows*,
+The local plugin offers the drives on Windows (`C:\` *Windows*,
 `D:\` *USB Drive*, `Z:\` *\\nas\share*…); on Linux and macOS `/`, the home
-folder and mounted volumes. Plugins for other places (FTP, cloud storage…)
-will add their own groups. `Alt+F1` and `Alt+F2` open the menu of the left
-and right panel, as in Total Commander.
+folder and mounted volumes. The S3 plugin offers buckets. `Alt+F1` and
+`Alt+F2` open the menu of the left and right panel, as in Total Commander.
 
 The place the panel is in has a dot and is lit when the menu opens. `↑`
 `↓` `Home` `End` move, `Enter` (or a click) shows the place in the
@@ -440,6 +441,56 @@ To try a different plugin for local files:
 XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 ```
 
+### S3 plugin
+
+Build `xcmd-plugin-s3` next to xcmd to browse Amazon S3 or an S3-compatible
+service alongside local files. The SDK uses the normal AWS credentials and region
+chain (for example `AWS_PROFILE`, or `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, and `AWS_REGION`). It discovers each AWS bucket's
+region. On Windows, for example:
+
+```powershell
+cargo build --release -p xcmd-plugin-s3
+cargo run --release
+```
+
+The app only discovers the S3 executable next to itself. For debug builds,
+omit `--release` from both commands; mixing debug and release builds puts the
+executables in different directories.
+
+Open **Alt+F1** or **Alt+F2** and choose a bucket under **S3 buckets**.
+Set `AWS_PROFILE` or `AWS_REGION` if needed; a configured default profile
+works without them. Restart xcmd after building the plugin. If you previously
+set `XCMD_LOCAL_PLUGIN` to the S3 executable, remove that environment variable
+before starting xcmd so the local plugin is used again. To load the S3
+executable from another location, set `XCMD_S3_PLUGIN` to its full path.
+
+For a compatible service set `XCMD_S3_ENDPOINT` to its endpoint URL; standard
+`AWS_ENDPOINT_URL_S3` and `AWS_ENDPOINT_URL` are also supported. Custom
+endpoints use path-style requests. Configure that service's credentials and
+region separately. The plugin needs permission to list buckets and list/read
+objects, plus the corresponding S3 write, tagging, and multipart permissions
+for mutations.
+
+The virtual root `/` lists buckets; `/bucket/prefix` lists objects and
+prefixes. Tabs remember which plugin they use. The internal viewer can show
+S3 objects; opening them in external applications and transfers between local
+and S3 plugins are not yet supported.
+
+Folders are S3 prefixes; `mkdir` creates a trailing-slash marker. Rename and
+move copy objects and then delete the source; they are not atomic. A cancelled
+or failed operation can leave partial copies or a partially moved/deleted
+folder. S3 versioning retains earlier versions when current objects are
+deleted. Bucket creation/deletion and trash are not offered.
+
+The plugin uses conditional writes and deletes to protect against concurrent
+changes. An S3-compatible service **must honor** the relevant conditional
+read, copy, multipart completion, put, and delete headers; services that ignore
+them cannot safely protect existing data. ETags do not detect every
+metadata-only change. Keys with empty, `.` or `..` path components or control
+characters cannot be represented, nor can a file and folder with the same
+name; the plugin reports an error instead of silently omitting them.
+
 ## Keys
 
 | Key                         | Action                         |
@@ -509,6 +560,7 @@ crates/
   xcmd-core          GUI-independent core: plugin host, listing model (merge/sort/filter), LRU dir cache,
                      the viewer's model (block reads, line map)
   xcmd-plugin-local  local file system plugin (lib + standalone binary); PE version reader
+  xcmd-plugin-s3     S3 and compatible object-store plugin
   xcmd               the egui/eframe application
 docs/PROTOCOL.md     plugin protocol
 assets/              application icon: icon.svg (source), icon-small.svg (16–32 px),
