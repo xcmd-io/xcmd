@@ -3128,7 +3128,10 @@ impl eframe::App for XcmdApp {
                     // drawn joined to the viewer.
                     let covered = pane.as_ref().is_some_and(|p| p.side == i);
                     let current = if covered { usize::MAX } else { side.current };
-                    let bar = tab_bar(col, i, &infos, current, i == active, hover, drives_side == Some(i), &theme);
+                    // The list with the keyboard is drawn active: not while
+                    // the quick view has it.
+                    let list_active = i == active && !viewer_focus;
+                    let bar = tab_bar(col, i, &infos, current, list_active, hover, drives_side == Some(i), &theme);
                     tab_actions.extend(bar.actions.into_iter().map(|a| (i, a)));
                     drive_buttons[i] = bar.drives_button;
                     let attached = bar.attached;
@@ -3140,7 +3143,7 @@ impl eframe::App for XcmdApp {
                         continue;
                     }
                     let pos = (n > 1).then_some((side.current + 1, n));
-                    for a in side.cur_mut().show(col, i, pos, attached, i == active, hover, &theme) {
+                    for a in side.cur_mut().show(col, i, pos, attached, list_active, hover, &theme) {
                         actions.push((i, a));
                     }
                 }
