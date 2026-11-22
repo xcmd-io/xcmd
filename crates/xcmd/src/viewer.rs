@@ -1,5 +1,5 @@
-//! The file viewer (F3, Shift+F3): a file as text or as hex, read only
-//! where it is looked at.
+//! The file viewer (F3, Shift+F3): a file as text, as hex, or as an image;
+//! text and hex read only where they are looked at.
 //!
 //! A [`Viewer`] shows one file at a time. In the *pane* (Shift+F3) it takes
 //! the place of the other side's file list and follows the cursor: the app
@@ -17,7 +17,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use xcmd_core::view::detect::{Detected, Kind};
@@ -28,6 +28,7 @@ use xcmd_core::view::text::{self, RowLayout, TextPos};
 
 use crate::dialog::{DialogWindow, WindowEnv};
 use crate::fmt;
+use crate::picture::{self, Decoder};
 use crate::theme::Theme;
 
 const HEADER_H: f32 = 38.0;
@@ -44,11 +45,20 @@ const KEEP_PREVIOUS: Duration = Duration::from_millis(150);
 const H_MARGIN: usize = 4;
 /// How long a message ("Copied 1.2 KB") shows in the footer.
 const NOTICE: Duration = Duration::from_secs(3);
+/// Decoded images kept, so going back to one shows it at once.
+const PICTURES: usize = 4;
+/// Image zoom limits, and the step of a key or a wheel notch.
+const MAX_ZOOM: f32 = 32.0;
+const MIN_ZOOM: f32 = 0.01;
+const ZOOM_STEP: f32 = 1.25;
+/// Points the arrow keys move a zoomed-in image by.
+const PAN_STEP: f32 = 60.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Text,
     Hex,
+    Image,
 }
 
 /// What the viewer shows.
@@ -111,6 +121,35 @@ enum Op {
     Copy,
     /// Scroll the view, not the cursor.
     Lines(i64),
+    Zoom(Zoom),
+}
+
+/// Image zoom keys.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Zoom {
+    In,
+    Out,
+    /// The whole image in the view (never enlarged).
+    Fit,
+    /// One pixel of the image on one pixel of the screen.
+    Actual,
+}
+
+/// An image on the GPU.
+struct ShownPicture {
+    texture: egui::TextureHandle,
+    /// Its size in the file, in pixels.
+    width: u32,
+    height: u32,
+}
+
+/// A decoded image is reused for the same file, unchanged.
+type PictureKey = (PathBuf, Option<SystemTime>);
+
+enum Picture {
+    Decoding(Receiver<picture::Answer>, Instant),
+    Ready(Arc<ShownPicture>),
+    Failed(String),
 }
 
 /// A copy being read.
@@ -155,8 +194,9 @@ pub struct Viewer {
     /// Being opened, to be shown instead (with when it was asked for).
     next: Option<(Arc<FileView>, Instant)>,
     mode: Mode,
-    /// The mode chosen by hand, kept for files of that kind.
-    chosen: Option<(Kind, Mode)>,
+    /// The mode chosen by hand, kept for files of that kind (text, binary;
+    /// an image or not).
+    chosen: Option<((Kind, bool), Mode)>,
     /// The shown file's mode has been decided.
     mode_set: bool,
     wrap: bool,
@@ -199,10 +239,24 @@ pub struct Viewer {
     notice: Option<(String, Instant)>,
     /// It has the keyboard: the cursor is drawn.
     focused: bool,
+    /// Image mode: the decoding thread (started for the first image).
+    decoder: Option<Decoder>,
+    /// The shown file's image, and the one before (shown a moment while
+    /// the next decodes).
+    picture: Option<Picture>,
+    previous: Option<Arc<ShownPicture>>,
+    /// Images decoded recently, by path and modification time.
+    pictures: Vec<(PictureKey, Arc<ShownPicture>)>,
+    /// The zoom (1: one image pixel a screen pixel); `None`: fit to the view.
+    zoom: Option<f32>,
+    /// Where the image's centre is from the view's centre.
+    pan: Vec2,
+    ctx: egui::Context,
 }
 
 impl Viewer {
     pub fn new(ctx: &egui::Context) -> Self {
+        let own = ctx.clone();
         let ctx = ctx.clone();
         // Immediate viewports are drawn in the main window's frame.
         let waker = Arc::new(move || ctx.request_repaint_of(egui::ViewportId::ROOT));
@@ -239,6 +293,13 @@ impl Viewer {
             copying: None,
             notice: None,
             focused: false,
+            decoder: None,
+            picture: None,
+            previous: None,
+            pictures: Vec::new(),
+            zoom: None,
+            pan: Vec2::ZERO,
+            ctx: own,
         }
     }
 
@@ -293,6 +354,11 @@ impl Viewer {
         self.reveal = false;
         self.ops.clear();
         self.selecting = None;
+        if let Some(Picture::Ready(p)) = self.picture.take() {
+            self.previous = Some(p);
+        }
+        self.zoom = None;
+        self.pan = Vec2::ZERO;
     }
 
     /// The selected bytes.
@@ -309,14 +375,18 @@ impl Viewer {
         self.notice = Some((text.into(), Instant::now()));
     }
 
-    fn set_mode(&mut self, mode: Mode, kind: Option<Kind>) {
+    fn set_mode(&mut self, mode: Mode, kind: Option<(Kind, bool)>) {
         if mode == self.mode {
             return;
         }
+        if mode == Mode::Image && kind.is_some_and(|(_, image)| !image) {
+            return self.say("This is not an image");
+        }
         // Keep the place: the same bytes at the top.
-        match mode {
-            Mode::Hex => self.hex_top = self.top.row / self.bpr as u64,
-            Mode::Text => self.jump = Some(self.hex_top * self.bpr as u64),
+        match (self.mode, mode) {
+            (Mode::Text, Mode::Hex) => self.hex_top = self.top.row / self.bpr as u64,
+            (Mode::Hex, Mode::Text) => self.jump = Some(self.hex_top * self.bpr as u64),
+            _ => {}
         }
         self.pending = 0;
         self.mode = mode;
@@ -325,10 +395,10 @@ impl Viewer {
         }
     }
 
-    fn shown_kind(&self) -> Option<Kind> {
+    fn shown_kind(&self) -> Option<(Kind, bool)> {
         let view = self.shown.as_ref()?;
         match &*view.state() {
-            FileState::Open { detected, .. } => Some(detected.kind),
+            FileState::Open { detected, .. } => Some((detected.kind, detected.image.is_some())),
             _ => None,
         }
     }
@@ -340,6 +410,19 @@ impl Viewer {
         }
         let ext = m.shift;
         let mv = |motion| Some(Op::Move(motion, ext));
+        if self.mode == Mode::Image && !m.command {
+            let zoom = match key {
+                Key::Plus | Key::Equals => Some(Zoom::In),
+                Key::Minus => Some(Zoom::Out),
+                Key::Num0 => Some(Zoom::Fit),
+                Key::Z if !ext => Some(Zoom::Actual),
+                _ => None,
+            };
+            if let Some(z) = zoom {
+                self.ops.push(Op::Zoom(z));
+                return Some(None);
+            }
+        }
         let op = if m.command {
             match key {
                 Key::Home => mv(Motion::Start),
@@ -369,6 +452,10 @@ impl Viewer {
                 }
                 Key::Num2 | Key::H => {
                     self.set_mode(Mode::Hex, self.shown_kind());
+                    None
+                }
+                Key::Num3 | Key::I => {
+                    self.set_mode(Mode::Image, self.shown_kind());
                     None
                 }
                 Key::W => {
@@ -467,15 +554,17 @@ impl Viewer {
         });
         if let (Some(d), false) = (detected, self.mode_set) {
             self.mode = match self.chosen {
-                Some((kind, mode)) if kind == d.kind => mode,
+                Some((kind, mode)) if kind == (d.kind, d.image.is_some()) => mode,
+                _ if d.image.is_some() => Mode::Image,
                 _ if d.kind == Kind::Text => Mode::Text,
                 _ => Mode::Hex,
             };
             self.mode_set = true;
         }
 
-        self.header(ui, header, &look, detected.is_some(), &mut actions);
-        if over {
+        let is_image = detected.is_some_and(|d| d.image.is_some());
+        self.header(ui, header, &look, detected.is_some(), is_image, &mut actions);
+        if over && self.mode != Mode::Image {
             self.wheel_input(ui);
         }
 
@@ -511,7 +600,7 @@ impl Viewer {
     }
 
     /// The file's name, and the buttons: Text / Hex, Wrap, ⧉ (pane), ✕.
-    fn header(&mut self, ui: &mut Ui, header: Rect, look: &Look<'_>, has_file: bool, actions: &mut Vec<Action>) {
+    fn header(&mut self, ui: &mut Ui, header: Rect, look: &Look<'_>, has_file: bool, is_image: bool, actions: &mut Vec<Action>) {
         let theme = look.theme;
         let painter = ui.painter().clone();
         let mut x = header.right() - 8.0;
@@ -545,7 +634,14 @@ impl Viewer {
         }
         x -= 6.0;
         let kind = self.shown_kind();
-        let (r, hex) = header_button(ui, theme, id.with("hex"), &mut x, y, 40.0, !text_mode && has_file, has_file, "Hex (2)");
+        let image_mode = self.mode == Mode::Image;
+        let mut image = false;
+        if is_image {
+            let (r, clicked) = header_button(ui, theme, id.with("image"), &mut x, y, 52.0, image_mode && has_file, has_file, "Image (3)");
+            label(r, "Image", has_file);
+            image = clicked;
+        }
+        let (r, hex) = header_button(ui, theme, id.with("hex"), &mut x, y, 40.0, self.mode == Mode::Hex && has_file, has_file, "Hex (2)");
         label(r, "Hex", has_file);
         let (r, txt) = header_button(ui, theme, id.with("text"), &mut x, y, 44.0, text_mode && has_file, has_file, "Text (1)");
         label(r, "Text", has_file);
@@ -554,6 +650,9 @@ impl Viewer {
         }
         if txt {
             self.set_mode(Mode::Text, kind);
+        }
+        if image {
+            self.set_mode(Mode::Image, kind);
         }
         let name = match &self.target {
             Target::File { name, .. } => name.as_str(),
@@ -613,8 +712,13 @@ impl Viewer {
             note(&painter, body, theme, "Can't show this file", &message);
             return (String::new(), String::new());
         }
-        let FileState::Open { doc, detected, error, .. } = &mut *state else { return (String::new(), String::new()) };
+        let FileState::Open { doc, detected, error, modified } = &mut *state else { return (String::new(), String::new()) };
         let (detected, error) = (*detected, error.clone());
+        if self.mode == Mode::Image {
+            let (len, modified) = (doc.len(), *modified);
+            drop(state);
+            return self.image_body(ui, body, theme, view, &detected, len, modified);
+        }
         let font = FontId::monospace(FONT_SIZE);
         let char_w = ui.fonts_mut(|f| f.layout_no_wrap("0123456789".to_owned(), font.clone(), Color32::WHITE)).size().x / 10.0;
         let content = Rect::from_min_max(pos2(body.left() + PAD, body.top() + 4.0), pos2(body.right() - BAR_W - 4.0, body.bottom()));
@@ -633,6 +737,7 @@ impl Viewer {
         let position = match self.mode {
             Mode::Text => self.text_body(ui, &p, doc, content, track, char_w, &font, theme, &mut want),
             Mode::Hex => self.hex_body(ui, &p, doc, content, track, char_w, &font, theme, &mut want),
+            Mode::Image => String::new(), // see `image_body`
         };
         let mut left = describe(&detected, self.mode, doc.len(), error.as_deref());
         let (s, e) = self.selection();
@@ -646,6 +751,197 @@ impl Viewer {
             self.asked = want;
         }
         (left, position)
+    }
+
+    /// Image mode: the image, fitted to the view or zoomed; the wheel zooms
+    /// (where the mouse is), dragging moves it, a double-click switches
+    /// between fitting and 100 %.
+    #[allow(clippy::too_many_arguments)]
+    fn image_body(
+        &mut self,
+        ui: &mut Ui,
+        body: Rect,
+        theme: &Theme,
+        view: &Arc<FileView>,
+        detected: &Detected,
+        len: u64,
+        modified: Option<SystemTime>,
+    ) -> (String, String) {
+        let ctx = ui.ctx().clone();
+        let painter = ui.painter().with_clip_rect(body.intersect(ui.clip_rect()));
+        let mut left = format!("Image  ·  {}  ·  {}", detected.image.unwrap_or("Unknown format"), fmt::size(len));
+        let key = (view.path.clone(), modified);
+        if self.picture.is_none() {
+            if let Some(i) = self.pictures.iter().position(|(k, _)| *k == key) {
+                let entry = self.pictures.remove(i);
+                self.picture = Some(Picture::Ready(entry.1.clone()));
+                self.pictures.push(entry);
+            } else {
+                let max_side = ctx.input(|i| i.max_texture_side).min(16 * 1024) as u32;
+                let own = self.ctx.clone();
+                let decoder = self.decoder.get_or_insert_with(|| Decoder::new(Arc::new(move || own.request_repaint_of(egui::ViewportId::ROOT))));
+                self.picture = Some(Picture::Decoding(decoder.decode(view.path.clone(), max_side), Instant::now()));
+            }
+        }
+        if let Some(Picture::Decoding(rx, _)) = &self.picture {
+            match rx.try_recv() {
+                Ok(Ok(p)) => {
+                    let mut options = egui::TextureOptions::LINEAR;
+                    // Smooth when shown smaller; sharp pixels when enlarged.
+                    options.magnification = egui::TextureFilter::Nearest;
+                    options.mipmap_mode = Some(egui::TextureFilter::Linear);
+                    let texture = ctx.load_texture(format!("xcmd-viewer-{}", self.uid), p.image, options);
+                    let shown = Arc::new(ShownPicture { texture, width: p.width, height: p.height });
+                    self.pictures.push((key, shown.clone()));
+                    if self.pictures.len() > PICTURES {
+                        self.pictures.remove(0);
+                    }
+                    self.picture = Some(Picture::Ready(shown));
+                }
+                Ok(Err(e)) => self.picture = Some(Picture::Failed(e)),
+                Err(TryRecvError::Disconnected) => self.picture = Some(Picture::Failed("The image could not be read".into())),
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let area = body.shrink(8.0);
+        let ppp = ctx.pixels_per_point();
+        let natural = |p: &ShownPicture| vec2(p.width as f32, p.height as f32) / ppp;
+        let fit_of = |n: Vec2| (area.width() / n.x).min(area.height() / n.y).min(1.0);
+        let shown = match &self.picture {
+            Some(Picture::Ready(p)) => p.clone(),
+            Some(Picture::Failed(e)) => {
+                note(&painter, body, theme, "Can't show this image", e);
+                return (left, "Hex: 2".to_owned());
+            }
+            Some(Picture::Decoding(_, since)) => {
+                // The image before stays a moment, so moving through images
+                // doesn't flash an empty view.
+                match &self.previous {
+                    Some(prev) if since.elapsed() < KEEP_PREVIOUS * 2 => {
+                        let n = natural(prev);
+                        let rect = Rect::from_center_size(area.center(), n * fit_of(n));
+                        painter.image(prev.texture.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                        ctx.request_repaint_after(KEEP_PREVIOUS * 2 - since.elapsed());
+                    }
+                    _ => note(&painter, body, theme, "", "Decoding…"),
+                }
+                return (left, String::new());
+            }
+            None => return (left, String::new()),
+        };
+        self.previous = Some(shown.clone());
+        let size = natural(&shown);
+        let fit = fit_of(size);
+        let mut zoom = self.zoom.unwrap_or(fit);
+        // Zooms to `new`, keeping the point `at` of the image where it is.
+        let zoom_at = |zoom: &mut f32, pan: &mut Vec2, new: f32, at: Pos2| {
+            let new = new.clamp(MIN_ZOOM.min(fit), MAX_ZOOM);
+            let centre = area.center() + *pan;
+            let moved = at - (at - centre) * (new / *zoom);
+            *pan = moved - area.center();
+            *zoom = new;
+        };
+        let mut pan = self.pan;
+        let mut fitting = self.zoom.is_none();
+        for op in std::mem::take(&mut self.ops) {
+            match op {
+                Op::Zoom(Zoom::In) => {
+                    let new = zoom * ZOOM_STEP;
+                    zoom_at(&mut zoom, &mut pan, new, area.center());
+                }
+                Op::Zoom(Zoom::Out) => {
+                    let new = zoom / ZOOM_STEP;
+                    zoom_at(&mut zoom, &mut pan, new, area.center());
+                }
+                Op::Zoom(Zoom::Actual) => zoom_at(&mut zoom, &mut pan, 1.0, area.center()),
+                Op::Zoom(Zoom::Fit) => {
+                    fitting = true;
+                    continue;
+                }
+                Op::Move(m, _) => {
+                    let page = area.height() * 0.9;
+                    pan += match m {
+                        Motion::Left => vec2(PAN_STEP, 0.0),
+                        Motion::Right => vec2(-PAN_STEP, 0.0),
+                        Motion::Up => vec2(0.0, PAN_STEP),
+                        Motion::Down => vec2(0.0, -PAN_STEP),
+                        Motion::PageUp => vec2(0.0, page),
+                        Motion::PageDown => vec2(0.0, -page),
+                        Motion::LineStart | Motion::Start => vec2(f32::INFINITY, f32::INFINITY),
+                        Motion::LineEnd | Motion::End => vec2(-f32::INFINITY, -f32::INFINITY),
+                    };
+                    continue;
+                }
+                Op::Lines(n) => {
+                    pan.y -= n as f32 * LINE_H * 3.0;
+                    continue;
+                }
+                Op::Copy => {
+                    self.say("Copying images isn't possible yet");
+                    continue;
+                }
+                Op::SelectAll => continue,
+            }
+            fitting = false;
+        }
+
+        // The mouse.
+        let resp = ui.interact(body, egui::Id::unique(("xcmd-viewer-image", self.uid)), Sense::click_and_drag());
+        let hover = resp.hover_pos();
+        if let Some(at) = hover {
+            let notches = ui.input(|i| {
+                let mut n = 0.0;
+                for e in &i.events {
+                    if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = e {
+                        if modifiers.command || modifiers.ctrl {
+                            continue; // the app's zoom
+                        }
+                        n += match unit {
+                            egui::MouseWheelUnit::Line => delta.y,
+                            egui::MouseWheelUnit::Point => delta.y / 50.0,
+                            egui::MouseWheelUnit::Page => delta.y * 3.0,
+                        };
+                    }
+                }
+                n
+            });
+            if notches != 0.0 {
+                let new = zoom * ZOOM_STEP.powf(notches);
+                zoom_at(&mut zoom, &mut pan, new, at);
+                fitting = false;
+            }
+            if resp.double_clicked() {
+                if fitting || (zoom - fit).abs() < 1e-4 {
+                    zoom_at(&mut zoom, &mut pan, 1.0, at);
+                    fitting = false;
+                } else {
+                    fitting = true;
+                }
+            }
+        }
+        if resp.dragged() {
+            pan += resp.drag_delta();
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        } else if resp.hovered() && (size.x * zoom > area.width() + 0.5 || size.y * zoom > area.height() + 0.5) {
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+        }
+        if fitting {
+            zoom = fit;
+            pan = Vec2::ZERO;
+        }
+        // No empty space beside an image larger than the view.
+        let shown_size = size * zoom;
+        let excess = ((shown_size - area.size()) / 2.0).max(Vec2::ZERO);
+        pan = pan.clamp(-excess, excess);
+        self.zoom = (!fitting).then_some(zoom);
+        self.pan = pan;
+
+        let rect = Rect::from_center_size(area.center() + pan, shown_size);
+        painter.image(shown.texture.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        left.push_str(&format!("  ·  {} × {}", grouped(u64::from(shown.width)), grouped(u64::from(shown.height))));
+        let percent = (zoom * 100.0).round();
+        let right = if fitting { format!("Fit  ·  {percent}%") } else { format!("{percent}%") };
+        (left, right)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -866,7 +1162,7 @@ impl Viewer {
                 self.caret = doc.len();
                 return Ok(());
             }
-            Op::Copy => return Ok(()), // done in `file_body`
+            Op::Copy | Op::Zoom(_) => return Ok(()), // copying: done in `file_body`
         };
         let (from, to) = self.selection();
         let caret = self.caret;
@@ -1164,7 +1460,7 @@ impl Viewer {
                     self.caret = len;
                     continue;
                 }
-                Op::Copy => continue,
+                Op::Copy | Op::Zoom(_) => continue,
             };
             let limit = if ext { len } else { last };
             let (from, to) = self.selection();
@@ -1352,6 +1648,7 @@ fn describe(d: &Detected, mode: Mode, len: u64, error: Option<&str>) -> String {
     let mode = match mode {
         Mode::Text => "Text",
         Mode::Hex => "Hex",
+        Mode::Image => "Image",
     };
     let mut s = format!("{mode}  ·  {what}  ·  {}", fmt::size(len));
     if let Some(e) = error {

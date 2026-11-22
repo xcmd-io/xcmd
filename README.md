@@ -118,10 +118,22 @@ moves the keyboard into the viewer and back. Anything that uses the covered
 panel (a click on its tabs, `Ctrl+U`, its drive menu…) closes the quick
 view first.
 
-The viewer shows **Text** (`1` or `T`) or **Hex** (`2` or `H`). Which one is
-chosen from the start of the file: text in UTF-8, UTF-16 (with or without a
-byte order mark) or Windows-1252, and anything else as hex. A mode you pick
-stays for the files of the same kind that follow. `W` wraps long lines.
+The viewer shows **Text** (`1` or `T`), **Hex** (`2` or `H`) or **Image**
+(`3` or `I`). Which one is chosen from the start of the file: images (PNG,
+JPEG, GIF, WebP, BMP, ICO) as images, text in UTF-8, UTF-16 (with or
+without a byte order mark) or Windows-1252, and anything else as hex. A
+mode you pick stays for the files of the same kind that follow. `W` wraps
+long lines.
+
+An image is fitted to the view (small ones aren't enlarged). The wheel
+zooms where the mouse is, `+` and `-` zoom, `0` fits it again, `Z` shows it
+at 100 % (one pixel of the image on one pixel of the screen), and a
+double-click switches between fitting and 100 %. Drag a zoomed image, or
+use the arrow keys, to move it. Images are decoded on a thread of their
+own, only the one the cursor stops on when moving through many, turned
+upright as their EXIF orientation says, and scaled down to what the
+graphics card takes. The last four decoded stay, so going back to one shows
+it at once. Files over 256 MB aren't decoded.
 
 The viewer has a cursor. `← → ↑ ↓ PgUp PgDn Home End` move it (`Home` and
 `End`: the start and end of the line; `Ctrl+Home`, `Ctrl+End`: of the
@@ -144,8 +156,7 @@ everything before them has been read. Files up to 4 MB are read to the end
 in the background, so for them the numbers are exact. A viewed file can
 still be renamed or deleted (on Windows too).
 
-Only files of plugins with local paths can be viewed for now. Images are
-shown as hex until the image mode comes.
+Only files of plugins with local paths can be viewed for now.
 
 ## Selecting
 

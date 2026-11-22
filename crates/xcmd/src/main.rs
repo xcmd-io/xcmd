@@ -11,6 +11,7 @@ mod fmt;
 mod fonts;
 mod palette;
 mod panel;
+mod picture;
 mod owner;
 mod placement;
 mod prompt;
