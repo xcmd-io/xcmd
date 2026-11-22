@@ -1,7 +1,7 @@
 //! Application state: two sides (left/right), each with one or more tabs;
 //! one plugin, a shared directory cache and the command palette.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, pos2, vec2, CursorIcon, Key, Margin, Modifiers, Rect, Sense, Stroke, UiBuilder};
 use xcmd_core::cache::DirCache;
 use xcmd_core::host::{HostEvent, PluginHost, Waker};
-use xcmd_core::listing::{split_ext, Columns, Listing, LoadState, Row, Sort};
+use xcmd_core::listing::{split_ext, Columns, FolderSize, Listing, LoadState, Row, Sort};
 use xcmd_core::path;
 use xcmd_core::select::Pattern;
-use xcmd_protocol::{code, op, Entry, NameRules, Request, Response};
+use xcmd_protocol::{code, op, Entry, NameRules, Request, Response, Value};
 
 use crate::fmt;
 use crate::palette::{CommandId, DynCommand, Outcome, Palette};
@@ -65,6 +65,8 @@ enum Pending {
     Op { uid: u64, dir: String },
     /// `roots` of plugin number n, for the drive menu.
     Roots(usize),
+    /// `size` of folders `names` of folder `dir`, for tab `uid`.
+    Size { uid: u64, dir: String, names: Vec<String> },
 }
 
 /// What the open prompt dialog asks for.
@@ -398,6 +400,17 @@ impl XcmdApp {
             self.pending.remove(&old);
             host.cancel(old);
         }
+        // Folder sizes are added up for the folder shown, not for the next.
+        if panel.listing.path != path {
+            let uid = panel.uid;
+            self.pending.retain(|&id, p| match p {
+                Pending::Size { uid: u, .. } if *u == uid => {
+                    host.cancel(id);
+                    false
+                }
+                _ => true,
+            });
+        }
 
         // Rows move between panel and cache instead of being copied.
         let placeholder = Listing::new(path.clone(), None, panel.sort.clone(), self.show_hidden, self.columns.clone());
@@ -474,8 +487,15 @@ impl XcmdApp {
                 host.cancel(id);
             }
         }
-        self.pending.retain(|_, p| match p {
+        self.pending.retain(|id, p| match p {
             Pending::List(u) | Pending::Details(u, ..) => *u != closed.uid,
+            Pending::Size { uid, .. } if *uid == closed.uid => {
+                if let Some(host) = &self.host {
+                    host.cancel(*id);
+                }
+                false
+            }
+            Pending::Size { .. } => true,
             // Still applied to other tabs showing the folder.
             Pending::Mkdir { .. } | Pending::Rename { .. } | Pending::Op { .. } | Pending::Roots(_) => true,
         });
@@ -745,7 +765,15 @@ impl XcmdApp {
                     }
                 }
             }
+            Response::Size { id, name, bytes, files, folders, complete } => {
+                if let Some(Pending::Size { uid, dir, .. }) = self.pending.get(&id) {
+                    let (uid, dir) = (*uid, dir.clone());
+                    let size = FolderSize { bytes: Value::Int(bytes.min(i64::MAX as u64) as i64), files, folders, complete };
+                    self.set_folder_size(uid, &dir, &name, size);
+                }
+            }
             Response::Done { id, path, parent, name } => match self.pending.remove(&id) {
+                Some(Pending::Size { uid, dir, names }) => self.sizes_stopped(uid, &dir, &names),
                 Some(Pending::Roots(plugin)) => self.drives.finished(plugin),
                 Some(Pending::Mkdir { uid, dir, .. }) => self.mkdir_done(id, uid, &dir, name),
                 Some(Pending::Rename { uid, dir, old }) => self.rename_done(id, uid, &dir, &old, name),
@@ -775,6 +803,12 @@ impl XcmdApp {
                 _ => {}
             },
             Response::Error { id, message, code } => match self.pending.remove(&id) {
+                Some(Pending::Size { uid, dir, names }) => {
+                    if code.as_deref() != Some(code::CANCELLED) {
+                        self.toast(format!("Can't calculate folder sizes: {message}"));
+                    }
+                    self.sizes_stopped(uid, &dir, &names);
+                }
                 Some(Pending::Roots(plugin)) => self.drives.failed(plugin, message),
                 Some(Pending::Mkdir { uid, dir, typed }) => self.mkdir_failed(id, uid, &dir, &typed, code, message),
                 Some(Pending::Rename { uid, dir, .. }) => self.rename_failed(id, uid, &dir, code, message),
@@ -958,6 +992,95 @@ impl XcmdApp {
     }
 
     // ------------------------------------------------- file operations --
+
+    // ---------------------------------------------------- folder sizes --
+
+    /// Adds up the sizes of folders `names` of the active panel's folder.
+    /// `quiet`: nothing is said if the plugin can't (Space on a folder).
+    fn calculate_sizes(&mut self, names: Vec<String>, quiet: bool) {
+        if !self.plugin_supports(op::SIZE) {
+            if !quiet {
+                self.toast("This file system can't calculate folder sizes");
+            }
+            return;
+        }
+        let p = self.panel(self.active);
+        let (uid, dir) = (p.uid, p.listing.path.clone());
+        if dir.is_empty() {
+            return; // the list of drives
+        }
+        // Not those already being added up.
+        let busy: HashSet<String> = self
+            .pending
+            .values()
+            .filter_map(|x| match x {
+                Pending::Size { uid: u, dir: d, names } if *u == uid && *d == dir => Some(names),
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect();
+        let names: Vec<String> = names.into_iter().filter(|n| !busy.contains(n)).collect();
+        if names.is_empty() {
+            if !quiet && busy.is_empty() {
+                self.toast("No folders here");
+            }
+            return;
+        }
+        let Some(host) = &self.host else { return };
+        let id = host.next_id();
+        if host.send(&Request::Size { id, path: dir.clone(), names: names.clone() }).is_err() {
+            return;
+        }
+        self.started.insert(id, Instant::now());
+        for n in &names {
+            self.set_folder_size(uid, &dir, n, FolderSize::pending());
+        }
+        self.pending.insert(id, Pending::Size { uid, dir, names });
+    }
+
+    /// Alt+Shift+Enter: the selected folders, or else all of them.
+    fn calculate_sizes_command(&mut self) {
+        let names = self.panel(self.active).folders_to_size();
+        let n = names.len();
+        self.calculate_sizes(names, false);
+        if n > 0 {
+            self.announce(format!("Calculating the size of {}", fmt::plural(n, "folder", "folders")));
+        }
+    }
+
+    /// A size for folder `name` of `dir`: shown by the tab that asked and
+    /// by every other tab showing that folder.
+    fn set_folder_size(&mut self, uid: u64, dir: &str, name: &str, size: FolderSize) {
+        let Some(plugin) = self.tab_by_uid(uid).map(|p| p.plugin) else { return };
+        let complete = size.complete;
+        let mut said = None;
+        for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
+            if p.plugin == plugin && p.listing.path == dir {
+                if p.uid != uid && !complete {
+                    continue; // others get only the result
+                }
+                p.listing.set_folder_size(name, size.clone());
+                if complete && p.uid == uid && p.cursor_name().as_deref() == Some(name) {
+                    said = Some(size.clone());
+                }
+            }
+        }
+        if let (Some(f), true) = (said, self.is_focused_tab(uid)) {
+            let bytes = f.bytes.as_i64().unwrap_or(0).max(0) as u64;
+            self.announce(format!("{name}, {}", fmt::size(bytes)));
+        }
+    }
+
+    /// A `size` request ended: folders it didn't finish show no size.
+    fn sizes_stopped(&mut self, uid: u64, dir: &str, names: &[String]) {
+        let Some(p) = self.tab_by_uid(uid) else { return };
+        if p.listing.path == dir {
+            for n in names {
+                p.listing.forget_unfinished_size(n);
+            }
+        }
+    }
 
     fn plugin_supports(&self, op: &str) -> bool {
         self.host.as_ref().is_some_and(|h| h.info.supports(op))
@@ -1927,6 +2050,7 @@ impl XcmdApp {
             CommandId::Move => self.start_transfer(ctx, Op::Move, false),
             CommandId::CopyHere => self.start_transfer(ctx, Op::Copy, true),
             CommandId::MoveHere => self.start_transfer(ctx, Op::Move, true),
+            CommandId::CalcSizes => self.calculate_sizes_command(),
             CommandId::CopyToClipboard => self.copy_to_clipboard(false),
             CommandId::CutToClipboard => self.copy_to_clipboard(true),
             CommandId::Paste => self.paste(ctx, true),
@@ -2236,7 +2360,16 @@ impl XcmdApp {
             match action {
                 KeyAction::Move(m) => self.panel_mut(a).move_cursor(m),
                 KeyAction::Extend(m) => self.panel_mut(a).extend(m),
-                KeyAction::Toggle(advance) => self.panel_mut(a).toggle_at_cursor(advance),
+                KeyAction::Toggle(advance) => {
+                    let p = self.panel_mut(a);
+                    let now = p.toggle_at_cursor(advance);
+                    // Space on a folder also adds up its size (as in Total
+                    // Commander); Insert only selects.
+                    let folder = now.filter(|n| !advance && p.is_folder(n));
+                    if let Some(name) = folder {
+                        self.calculate_sizes(vec![name], true);
+                    }
+                }
                 KeyAction::Escape => {
                     let p = self.panel_mut(a);
                     if !p.selected.is_empty() {
@@ -2527,6 +2660,31 @@ impl XcmdApp {
                         }
                     }
                 }
+                for (id, req) in &self.pending {
+                    let Pending::Size { uid, names, .. } = req else { continue };
+                    let Some(&started) = self.started.get(id) else { continue };
+                    if *uid != p.uid {
+                        continue;
+                    }
+                    // So far, from what the rows show.
+                    let (mut bytes, mut files) = (0u64, 0u64);
+                    for r in names.iter().filter_map(|n| p.listing.row_by_name(n)) {
+                        if let Some(f) = &r.folder_size {
+                            bytes += f.bytes.as_i64().unwrap_or(0).max(0) as u64;
+                            files += f.files;
+                        }
+                    }
+                    let folders = if let [one] = names.as_slice() { one.clone() } else { fmt::plural(names.len(), "folder", "folders") };
+                    out.push(TaskInfo {
+                        id: TaskId::Size(*id),
+                        title: format!("Calculating size of {folders}"),
+                        path: p.display_path(),
+                        sep: p.sep.clone(),
+                        place: place.clone(),
+                        progress: format!("{}, {}", fmt::size(bytes), fmt::plural(files as usize, "file", "files")),
+                        started,
+                    });
+                }
                 if let Some(started) = first {
                     out.push(TaskInfo {
                         id: TaskId::Details(p.uid),
@@ -2573,6 +2731,11 @@ impl XcmdApp {
                 p.refresh();
                 let msg = format!("Stopped reading {}", p.display_path());
                 self.toast(msg);
+            }
+            TaskId::Size(req) => {
+                let Some(Pending::Size { uid, dir, names }) = self.pending.remove(&req) else { return };
+                host.cancel(req);
+                self.sizes_stopped(uid, &dir, &names);
             }
             TaskId::Job(req) => {
                 if let Some(k) = self.ops.iter().position(|o| o.req == Some(req)) {
@@ -3059,6 +3222,8 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
             Key::F2 if !m.command => Some(R(C::DrivesRight)),
             // As in Dolphin and Midnight Commander.
             Key::Period if !m.command => Some(R(C::ToggleHidden)),
+            // As in Total Commander.
+            Key::Enter if m.shift && !m.command => Some(R(C::CalcSizes)),
             _ => None,
         };
     }
@@ -3231,6 +3396,8 @@ mod key_tests {
         assert!(key_action(Key::Plus, ctrl()).is_none(), "zoom keys stay with egui");
         assert!(key_action(Key::A, none).is_none());
         assert!(key_action(Key::Enter, Modifiers::ALT).is_none());
+        let alt_shift = Modifiers { shift: true, ..Modifiers::ALT };
+        assert!(matches!(key_action(Key::Enter, alt_shift), Some(KeyAction::Run(CommandId::CalcSizes))));
         assert!(matches!(key_action(Key::T, ctrl()), Some(KeyAction::Run(CommandId::NewTab))));
         assert!(matches!(key_action(Key::T, ctrl_shift), Some(KeyAction::Run(CommandId::ReopenTab))));
         assert!(matches!(key_action(Key::Tab, ctrl()), Some(KeyAction::Run(CommandId::NextTab))));

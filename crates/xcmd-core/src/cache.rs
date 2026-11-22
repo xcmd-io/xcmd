@@ -141,6 +141,7 @@ mod tests {
                     entry: Entry { name, kind: Kind::File, hidden: false, link: false, values: vec![xcmd_protocol::Value::Int(1)] },
                     details: None,
                     fresh: true,
+                    folder_size: None,
                 }
             })
             .collect();

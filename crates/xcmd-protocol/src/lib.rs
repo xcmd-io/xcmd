@@ -50,6 +50,8 @@ pub mod op {
     pub const MOVE: &str = "move";
     /// List the places to start from, for xcmd's drive menu (`roots`).
     pub const ROOTS: &str = "roots";
+    /// Add up the size of folders (`size`).
+    pub const SIZE: &str = "size";
 }
 
 /// Kinds of [`Root`]: what a place is. (xcmd shows every place as a
@@ -689,6 +691,10 @@ pub enum Request {
     /// `{"id":9,"op":"roots"}` — the places to start from (drives…), for
     /// the drive menu. Answered with `roots`, then `done`.
     Roots { id: u64 },
+    /// `{"id":10,"op":"size","path":"/home/me","names":["src","docs"]}` —
+    /// adds up what is in the folders `names` of `path`. Answered with
+    /// `size` messages, then `done`.
+    Size { id: u64, path: String, names: Vec<String> },
     /// Any op this version does not know; plugins answer with an `error`.
     Unknown { id: u64, op: String },
 }
@@ -706,6 +712,7 @@ impl Request {
             | Request::Copy { id, .. }
             | Request::Answer { id, .. }
             | Request::Roots { id }
+            | Request::Size { id, .. }
             | Request::Unknown { id, .. } => id,
         }
     }
@@ -769,6 +776,11 @@ impl Request {
                 o.raw("all", if *all { "true" } else { "false" });
             }
             Request::Roots { .. } => o.str("op", "roots"),
+            Request::Size { path, names, .. } => {
+                o.str("op", "size");
+                o.str("path", path);
+                o.str_array("names", names);
+            }
             Request::Unknown { op, .. } => {
                 o.str("op", op);
             }
@@ -830,6 +842,7 @@ impl Request {
                 all: v.get("all").and_then(Json::as_bool).unwrap_or(false),
             },
             "roots" => Request::Roots { id },
+            "size" => Request::Size { id, path: s("path").unwrap_or_default(), names: str_array(v.get("names")) },
             other => Request::Unknown { id, op: other.to_owned() },
         })
     }
@@ -900,6 +913,10 @@ pub enum Response {
     /// later one replaces it (the plugin may send a quick list first, then
     /// one with volume labels that take longer to read).
     Roots { id: u64, group: String, items: Vec<Root> },
+    /// `{"id":10,"type":"size","name":"src","bytes":81920,"files":12,"folders":3,"complete":true}`
+    /// — how much is in folder `name` of a `size` request: the total so
+    /// far while it is being added up, then (`complete`) the whole.
+    Size { id: u64, name: String, bytes: u64, files: u64, folders: u64, complete: bool },
     /// `{"id":1,"type":"error","code":"access_denied","message":"Access denied"}`
     /// — ends a request. `code` is optional, see [`code`].
     Error { id: u64, message: String, code: Option<String> },
@@ -930,6 +947,7 @@ impl Response {
             | Response::Item { id, .. }
             | Response::Ask { id, .. }
             | Response::Roots { id, .. }
+            | Response::Size { id, .. }
             | Response::Error { id, .. } => id,
         }
     }
@@ -1082,6 +1100,14 @@ impl Response {
                 }
                 out.push(']');
             }
+            Response::Size { name, bytes, files, folders, complete, .. } => {
+                o.str("type", "size");
+                o.str("name", name);
+                o.int("bytes", *bytes as i64);
+                o.int("files", *files as i64);
+                o.int("folders", *folders as i64);
+                o.raw("complete", if *complete { "true" } else { "false" });
+            }
             Response::Error { message, code, .. } => {
                 o.str("type", "error");
                 if let Some(c) = code {
@@ -1184,6 +1210,14 @@ impl Response {
                 dst: ItemInfo::from_json(v.get("dst")),
             },
             "done" => Response::Done { id, path: s("path"), parent: s("parent"), name: s("name") },
+            "size" => Response::Size {
+                id,
+                name: s("name").ok_or("size without \"name\"")?,
+                bytes: v.get("bytes").and_then(Json::as_u64).unwrap_or(0),
+                files: v.get("files").and_then(Json::as_u64).unwrap_or(0),
+                folders: v.get("folders").and_then(Json::as_u64).unwrap_or(0),
+                complete: v.get("complete").and_then(Json::as_bool).unwrap_or(false),
+            },
             "roots" => Response::Roots {
                 id,
                 group: s("group").unwrap_or_default(),
@@ -1288,6 +1322,7 @@ mod tests {
             Request::Delete { id: 6, path: "/x".into(), names: vec![], trash: false },
             Request::Answer { id: 7, target: 6, q: 1, choice: "skip".into(), all: true },
             Request::Roots { id: 9 },
+            Request::Size { id: 10, path: "/x".into(), names: vec!["a".into(), "b c".into()] },
             Request::Copy {
                 id: 8,
                 path: "C:\\a".into(),
@@ -1415,6 +1450,8 @@ mod tests {
                 ],
             },
             Response::Roots { id: 9, group: String::new(), items: vec![] },
+            Response::Size { id: 10, name: "src".into(), bytes: 81920, files: 12, folders: 3, complete: true },
+            Response::Size { id: 10, name: "a b".into(), bytes: 0, files: 0, folders: 0, complete: false },
             Response::Error { id: 1, message: "Folder not found".into(), code: Some(code::NOT_FOUND.into()) },
         ];
         for r in resps {

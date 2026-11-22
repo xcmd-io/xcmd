@@ -569,17 +569,32 @@ impl Panel {
     }
 
     /// Insert / Space: selects or deselects the item under the cursor;
-    /// Insert also moves down.
-    pub fn toggle_at_cursor(&mut self, advance: bool) {
+    /// Insert also moves down. Returns the item if it is now selected.
+    pub fn toggle_at_cursor(&mut self, advance: bool) -> Option<String> {
         self.anchor = None;
+        let mut now = None;
         if let Some(name) = self.name_at(self.cursor).map(str::to_owned) {
             if !self.selected.remove(&name) {
-                self.selected.insert(name);
+                self.selected.insert(name.clone());
+                now = Some(name);
             }
         }
         if advance {
             self.move_cursor(Move::Down);
         }
+        now
+    }
+
+    /// Whether `name` is a folder of this listing.
+    pub fn is_folder(&self, name: &str) -> bool {
+        self.listing.row_by_name(name).is_some_and(|r| r.entry.is_dir())
+    }
+
+    /// The folders whose sizes to add up: the selected ones, or else every
+    /// folder shown.
+    pub fn folders_to_size(&self) -> Vec<String> {
+        let picked = |r: &&Row| r.entry.is_dir() && (self.selected.is_empty() || self.selected.contains(&r.entry.name));
+        (0..self.listing.len()).filter_map(|i| self.listing.get(i)).filter(picked).map(|r| r.entry.name.clone()).collect()
     }
 
     /// Shift+arrows: moves, and selects the range from where the Shift
@@ -680,8 +695,6 @@ impl Panel {
         })
     }
 
-    /// What a command acts on: the selected items in list order, or else
-    /// the item under the cursor. Each with whether it's a folder.
     /// The folder a drop onto row `i` goes to (None if it isn't a folder).
     fn drop_folder(&self, i: usize) -> Option<String> {
         match self.item(i)? {
@@ -693,6 +706,8 @@ impl Panel {
         }
     }
 
+    /// What a command acts on: the selected items in list order, or else
+    /// the item under the cursor. Each with whether it's a folder.
     pub fn targets(&self) -> Vec<(String, bool)> {
         if self.selected.is_empty() {
             return match self.item(self.cursor) {
@@ -707,10 +722,11 @@ impl Panel {
             .collect()
     }
 
-    /// Folders, files and bytes selected (as the footer shows them).
+    /// Folders, files and bytes selected (as the footer shows them);
+    /// folders count with their sizes, where added up.
     fn selection_stats(&self) -> (usize, usize, u64) {
         let columns = self.listing.columns();
-        let size_slot = columns.of_type(ColumnType::Size).and_then(|c| columns.slots[c]);
+        let size_col = columns.of_type(ColumnType::Size);
         let (mut dirs, mut files, mut bytes) = (0, 0, 0u64);
         for name in &self.selected {
             if let Some(r) = self.listing.row_by_name(name) {
@@ -718,9 +734,9 @@ impl Panel {
                     dirs += 1;
                 } else {
                     files += 1;
-                    if let Some(slot) = size_slot {
-                        bytes += r.entry.value(slot).as_i64().unwrap_or(0).max(0) as u64;
-                    }
+                }
+                if let Some(v) = size_col.and_then(|c| columns.value(r, c)) {
+                    bytes += v.as_i64().unwrap_or(0).max(0) as u64;
                 }
             }
         }
@@ -1517,7 +1533,14 @@ fn cell_text(cell: &Cell, row: &Row, columns: &Columns, show_ext: bool) -> Strin
         ColumnType::Name if show_ext => split_ext(&row.entry.name, is_dir).0.to_owned(),
         ColumnType::Name => row.entry.name.clone(),
         ColumnType::Ext => split_ext(&row.entry.name, is_dir).1.to_owned(),
-        kind => cell.col.and_then(|c| columns.value(row, c)).map_or_else(String::new, |v| format_value(kind, v)),
+        kind => {
+            let text = cell.col.and_then(|c| columns.value(row, c)).map_or_else(String::new, |v| format_value(kind, v));
+            match &row.folder_size {
+                // Still being added up: so far, and more to come.
+                Some(f) if kind == ColumnType::Size && is_dir && !f.complete => format!("{text}…"),
+                _ => text,
+            }
+        }
     }
 }
 
@@ -1550,6 +1573,7 @@ fn layout_line_styled(ui: &Ui, text: &str, font: FontId, color: Color32, italics
 /// without their label, as people say them).
 fn accessible_label(row: &Row, columns: &Columns) -> String {
     let mut parts = vec![row.entry.name.clone()];
+    let adding_up = row.entry.is_dir() && row.folder_size.as_ref().is_some_and(|f| !f.complete);
     if row.entry.is_dir() {
         parts.push("folder".to_owned());
     }
@@ -1566,10 +1590,14 @@ fn accessible_label(row: &Row, columns: &Columns) -> String {
             continue;
         }
         parts.push(match def.kind {
+            ColumnType::Size if adding_up => format!("{text} so far"),
             ColumnType::Size => text,
             ColumnType::DateTime => format!("{} {text}", def.label.to_lowercase()),
             _ => format!("{} {text}", def.label),
         });
+    }
+    if adding_up && row.folder_size.as_ref().is_some_and(|f| f.bytes.is_null()) {
+        parts.push("calculating size".to_owned());
     }
     parts.join(", ")
 }

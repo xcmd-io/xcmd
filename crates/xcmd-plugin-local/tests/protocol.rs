@@ -697,3 +697,42 @@ fn lists_places_to_start_from() {
         assert!(items.iter().all(|r| r.path.len() == 3 && r.path.ends_with(":\\") && r.name == r.path), "{items:?}");
     }
 }
+
+/// Folder sizes: everything inside added up, links counted but not followed.
+#[test]
+fn adds_up_folder_sizes() {
+    let dir = scratch("size");
+    let outside = scratch("size-outside");
+    std::fs::write(outside.join("big"), vec![0u8; 100_000]).unwrap();
+    std::fs::create_dir_all(dir.join("tree/a/b")).unwrap();
+    std::fs::write(dir.join("tree/f1"), b"12345").unwrap();
+    std::fs::write(dir.join("tree/a/f2"), b"123").unwrap();
+    std::fs::write(dir.join("tree/a/b/f3"), b"1").unwrap();
+    std::fs::create_dir(dir.join("empty")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, dir.join("tree/link")).unwrap();
+
+    let host = start();
+    assert!(host.info.supports(code_op::SIZE));
+    let id = host.next_id();
+    let names = vec!["tree".to_owned(), "empty".to_owned(), "missing".to_owned()];
+    host.send(&Request::Size { id, path: dir.to_string_lossy().into_owned(), names }).unwrap();
+    let resps = collect(&host, id);
+    assert!(matches!(resps.last(), Some(Response::Done { .. })), "{resps:?}");
+    let complete: Vec<(String, u64, u64, u64)> = resps
+        .iter()
+        .filter_map(|r| match r {
+            Response::Size { name, bytes, files, folders, complete: true, .. } => Some((name.clone(), *bytes, *files, *folders)),
+            _ => None,
+        })
+        .collect();
+    let link = if cfg!(unix) { 1 } else { 0 };
+    assert_eq!(
+        complete,
+        [("tree".to_owned(), 9, 3 + link, 2), ("empty".to_owned(), 0, 0, 0), ("missing".to_owned(), 0, 0, 0)],
+        "the link is an item, not the 100 000 bytes it points to"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
+}

@@ -35,6 +35,8 @@ pub enum CommandId {
     /// Move, with the item's own folder as the destination (a rename that
     /// can also move it elsewhere).
     MoveHere,
+    /// Adds up the sizes of the selected folders, or of all (Alt+Shift+Enter).
+    CalcSizes,
     /// The selected items to the clipboard, to paste in Explorer (or back here).
     CopyToClipboard,
     CutToClipboard,
@@ -134,6 +136,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::Move, title: "Move to other panel…", keys: "F6" },
     Command { id: CommandId::CopyHere, title: "Copy within this folder…", keys: "Shift+F5" },
     Command { id: CommandId::MoveHere, title: "Move or rename in this folder…", keys: "Shift+F6" },
+    Command { id: CommandId::CalcSizes, title: "Calculate folder sizes", keys: "Alt+Shift+Enter, Space" },
     Command { id: CommandId::CopyToClipboard, title: "Copy to clipboard", keys: "Ctrl+C" },
     Command { id: CommandId::CutToClipboard, title: "Cut to clipboard", keys: "Ctrl+X" },
     Command { id: CommandId::Paste, title: "Paste files from clipboard", keys: "Ctrl+V" },

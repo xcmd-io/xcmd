@@ -65,7 +65,7 @@ Response:
 ```json
 {"id":0,"type":"hello","name":"Local files","protocol":1,"sep":"\\",
  "home":"C:\\Users\\me","local":true,
- "ops":["mkdir","rename","delete","trash","copy","move","roots"],
+ "ops":["mkdir","rename","delete","trash","copy","move","roots","size"],
  "names":{"forbidden":"<>:\"/\\|?*","reserved":["CON","PRN","AUX","NUL","COM1","LPT1"],
           "no_trailing":". ","max_len":255,"case_sensitive":false},
  "columns":[
@@ -83,7 +83,7 @@ Response:
 | sep      | Path separator                                                  |
 | home     | Path to open first                                              |
 | columns  | The columns, in display order (see below)                      |
-| ops      | Optional operations the plugin implements: `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move` (none = read-only), and `roots` if it offers places for the drive menu |
+| ops      | Optional operations the plugin implements: `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move` (none = read-only), `roots` if it offers places for the drive menu, and `size` if it can add up folder sizes |
 | names    | Which names it accepts for new and renamed items (see below)    |
 | local    | `true`: its paths are paths in this computer's file system (default `false`). xcmd then opens files with the system's default app itself, and lets items be dragged into other programs |
 
@@ -240,6 +240,38 @@ their kind at once and their volume labels (for network drives the share)
 in a second answer; CD drives are not read, so a disc doesn't spin up.
 Elsewhere (heading "Places"): `/`, the home folder, and mounted volumes
 (under `/media`, `/run/media` and `/mnt` on Linux, `/Volumes` on macOS).
+
+### `size` — add up what is in folders
+
+```json
+{"id":11,"op":"size","path":"C:\\Users\\me","names":["Documents","Music"]}
+```
+
+Only if the plugin announced `size`. `names` are folders of `path`; for
+each the plugin adds up the files in it and in all its subfolders.
+
+Responses: `size` for each name, as often as it likes while counting (the
+total so far) and once with `complete` when the name is done; then `done`:
+
+```json
+{"id":11,"type":"size","name":"Documents","bytes":52428800,"files":1200,"folders":85,"complete":false}
+{"id":11,"type":"size","name":"Documents","bytes":104857600,"files":2410,"folders":170,"complete":true}
+{"id":11,"type":"size","name":"Music","bytes":0,"files":0,"folders":0,"complete":true}
+{"id":11,"type":"done","parent":null}
+```
+
+| member   | meaning                                                         |
+|----------|-----------------------------------------------------------------|
+| name     | Which of the folders                                            |
+| bytes    | The sizes of the files in it, added up                          |
+| files    | How many files (links count as files)                           |
+| folders  | How many folders in it (not counting itself)                    |
+| complete | The whole folder has been counted                               |
+
+Folders the plugin can't read add nothing and don't stop the count; a name
+that is gone or not a folder answers zeros. The local plugin doesn't follow
+links (a link counts as a file of no bytes) and sends the total so far at
+most ten times a second. Cancelled, it ends with the `cancelled` error.
 
 ### `cancel` — stop a running request
 
@@ -470,6 +502,13 @@ optional and lets xcmd react to the kind of failure:
   `copy` deselects it. When the request ends, however it ends, every tab
   showing the destination is read again, with the cursor on the item if
   there was only one.
+* `Space` on a folder that it selects, and the *Calculate folder sizes*
+  command (`Alt+Shift+Enter`: the selected folders, or all), send `size`.
+  The totals so far show in the folder's Size column, marked as unfinished,
+  and the last one stays; it sorts and counts in the selection's size like a
+  file's. Leaving the folder or closing the tab sends `cancel`; the request
+  is also listed among the background tasks. A folder the request didn't
+  finish shows no size again.
 * Opening the drive menu sends `roots` to every plugin that offers it. What a
   plugin answered last time is shown at once and replaced as the new
   answers arrive. The place the panel is in (the one whose path is the

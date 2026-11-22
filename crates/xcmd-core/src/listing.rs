@@ -54,8 +54,15 @@ impl Columns {
 
     /// The value of column `col` for a row: from the item, from `details`
     /// (lazy columns), or `None` for derived columns (name, ext).
+    /// A folder's Size is its added-up size, once known (see
+    /// [`Row::folder_size`]).
     pub fn value<'a>(&self, row: &'a Row, col: usize) -> Option<&'a Value> {
         let def = &self.defs[col];
+        if def.kind == ColumnType::Size && row.entry.is_dir() {
+            if let Some(f) = &row.folder_size {
+                return Some(&f.bytes);
+            }
+        }
         if def.lazy {
             return row.detail(&def.key);
         }
@@ -85,12 +92,33 @@ pub struct Row {
     pub details: Option<Vec<(String, Value)>>,
     /// Confirmed by the current read (false = shown from cache).
     pub fresh: bool,
+    /// A folder's size, added up by the plugin (`size`): shown in its Size
+    /// column. Kept while the folder is read again.
+    pub folder_size: Option<FolderSize>,
+}
+
+/// What is in a folder, as the plugin added it up.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FolderSize {
+    /// Bytes, as a value of the Size column (null until the first answer).
+    pub bytes: Value,
+    pub files: u64,
+    pub folders: u64,
+    /// The whole: no longer being added up.
+    pub complete: bool,
+}
+
+impl FolderSize {
+    /// Being added up, nothing known yet.
+    pub fn pending() -> FolderSize {
+        FolderSize { bytes: Value::Null, files: 0, folders: 0, complete: false }
+    }
 }
 
 impl Row {
     fn new(entry: Entry, fresh: bool) -> Self {
         let key = entry.name.to_lowercase();
-        Row { entry, key, details: None, fresh }
+        Row { entry, key, details: None, fresh, folder_size: None }
     }
 
     pub fn detail(&self, key: &str) -> Option<&Value> {
@@ -309,6 +337,9 @@ impl Listing {
                     if !same {
                         row.details = None;
                     }
+                    if !e.is_dir() {
+                        row.folder_size = None;
+                    }
                     row.entry = e;
                     row.fresh = true;
                 }
@@ -319,6 +350,30 @@ impl Listing {
             }
         }
         self.dirty = true;
+    }
+
+    /// Sets the size of folder `name` (while it is added up, and when it
+    /// is). False if there is no such folder.
+    pub fn set_folder_size(&mut self, name: &str, size: FolderSize) -> bool {
+        let Some(&i) = self.index.get(name) else { return false };
+        let row = &mut self.rows[i];
+        if !row.entry.is_dir() {
+            return false;
+        }
+        row.folder_size = Some(size);
+        self.dirty = true; // sorted by size, it may move
+        true
+    }
+
+    /// Drops the size of folder `name` if it is still being added up (the
+    /// request ended without finishing it).
+    pub fn forget_unfinished_size(&mut self, name: &str) {
+        let Some(&i) = self.index.get(name) else { return };
+        let row = &mut self.rows[i];
+        if row.folder_size.as_ref().is_some_and(|f| !f.complete) {
+            row.folder_size = None;
+            self.dirty = true;
+        }
     }
 
     /// The plugin finished reading: drop rows that no longer exist.
@@ -427,13 +482,26 @@ impl Listing {
     /// Copies the rows into a cache entry (used when another panel shows
     /// the same folder).
     pub fn to_cached(&self) -> CachedDir {
-        CachedDir { rows: self.rows.clone(), parent: self.parent.clone(), complete: self.state == LoadState::Complete }
+        let mut rows = self.rows.clone();
+        drop_unfinished_sizes(&mut rows);
+        CachedDir { rows, parent: self.parent.clone(), complete: self.state == LoadState::Complete }
     }
 
     /// Turns the listing into a cache entry without copying rows.
     pub fn into_cached(self) -> CachedDir {
         let complete = self.state == LoadState::Complete;
-        CachedDir { rows: self.rows, parent: self.parent, complete }
+        let mut rows = self.rows;
+        drop_unfinished_sizes(&mut rows);
+        CachedDir { rows, parent: self.parent, complete }
+    }
+}
+
+/// Sizes still being added up are not cached: no one would finish them.
+fn drop_unfinished_sizes(rows: &mut [Row]) {
+    for row in rows {
+        if row.folder_size.as_ref().is_some_and(|f| !f.complete) {
+            row.folder_size = None;
+        }
     }
 }
 
@@ -763,6 +831,33 @@ mod tests {
         l.refresh_view();
         assert_eq!(names(&l), ["dir", ".h", "a", "z"]);
         assert_eq!(l.position_of("a"), Some(2));
+    }
+
+    #[test]
+    fn folder_sizes_show_in_the_size_column_and_sort() {
+        let mut l = Listing::new("/".into(), None, sort("size", false), true, cols());
+        l.apply_items(vec![e("big", true, 0), e("small", true, 0), e("unknown", true, 0), e("f.txt", false, 50)]);
+        l.refresh_view();
+        let size = l.columns().of_type(ColumnType::Size).unwrap();
+        assert!(l.set_folder_size("big", FolderSize { bytes: Value::Int(900), files: 3, folders: 1, complete: true }));
+        assert!(l.set_folder_size("small", FolderSize { bytes: Value::Int(10), files: 1, folders: 0, complete: false }));
+        assert!(!l.set_folder_size("f.txt", FolderSize::pending()), "files have their own size");
+        assert!(!l.set_folder_size("nope", FolderSize::pending()));
+        l.refresh_view();
+        assert_eq!(names(&l), ["unknown", "small", "big", "f.txt"], "folders by size (unknown first), files after");
+        let big = l.row_by_name("big").unwrap();
+        assert_eq!(l.columns().value(big, size), Some(&Value::Int(900)));
+        // Read again: the sizes stay.
+        l.apply_items(vec![e("big", true, 0), e("small", true, 0)]);
+        l.refresh_view();
+        assert_eq!(l.row_by_name("big").unwrap().folder_size.as_ref().map(|f| f.files), Some(3));
+        // Now a file of that name: no folder size.
+        l.apply_items(vec![e("big", false, 7)]);
+        assert!(l.row_by_name("big").unwrap().folder_size.is_none());
+        // Cached: only finished sizes.
+        let cached = l.to_cached();
+        let small = cached.rows.iter().find(|r| r.entry.name == "small").unwrap();
+        assert!(small.folder_size.is_none(), "unfinished sizes are not cached");
     }
 
     #[test]

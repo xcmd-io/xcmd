@@ -114,7 +114,8 @@ cursor is on a selected item. The footer shows how many items
 are selected and their size.
 
 * `Insert` selects or deselects the item under the cursor and moves down;
-  `Space` does the same without moving.
+  `Space` does the same without moving, and on a folder it also calculates
+  the folder's size, as in Total Commander.
 * `Shift` with the arrow keys, `PgUp`, `PgDn`, `Home` or `End` selects
   everything from where you started to the cursor, or deselects it if you
   started on a selected item. `Shift+click` does the same with the mouse,
@@ -200,6 +201,14 @@ Going to another folder clears the selection; refreshing keeps it.
   into any program that takes files. That copies too, unless you hold
   `Shift` (a move); the program you drop into does the work and shows its
   own progress, and xcmd reads the folder again afterwards.
+* **Folder sizes:** `Alt+Shift+Enter` (or *Calculate folder sizes* in the
+  command palette) adds up what is in the selected folders, or in every
+  folder shown if none are selected; `Space` does it for the folder under
+  the cursor. The total so far shows in the Size column with `…` while it is
+  added up. The sizes sort by Size and count in the footer's size of the
+  selection, and they stay while you are in the folder (finished ones are
+  also kept when you come back). Leaving the folder stops the calculation;
+  it shows among the background tasks, where it can be stopped too.
 * **Clipboard (Windows):** `Ctrl+C` puts the selected items (or the one
   under the cursor) on the clipboard as files, the way Explorer does, and
   `Ctrl+X` cuts them: paste them in Explorer, on the desktop or in any
@@ -396,7 +405,8 @@ XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 | `Shift+F6`                  | Rename / move from the item's folder |
 | `F7`                        | New folder                     |
 | `F2`                        | Rename                         |
-| `Insert`, `Space`           | Select / deselect (Insert also moves down) |
+| `Insert`, `Space`           | Select / deselect (Insert also moves down; Space on a folder calculates its size) |
+| `Alt+Shift+Enter`           | Calculate folder sizes (selected, or all) |
 | `Shift`+arrows, `Shift+click`, `Ctrl+click` | Select a range / one item |
 | `Ctrl+A`, `Ctrl+Shift+A`, `Esc` | Select all / nothing (`Esc` with nothing selected: clear the filter) |
 | Letters, digits…            | Search (see above)             |

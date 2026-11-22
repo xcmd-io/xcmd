@@ -41,6 +41,8 @@ pub enum TaskId {
     Details(u64),
     /// A file operation (Delete…), by its request id.
     Job(u64),
+    /// Adding up folder sizes: the `size` request id.
+    Size(u64),
 }
 
 /// One running background task, as the status bar shows it.
