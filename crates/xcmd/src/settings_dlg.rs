@@ -673,7 +673,8 @@ fn shortcut_row(ui: &mut Ui, theme: &Theme, c: &crate::palette::Command, first: 
 fn segment(ui: &mut Ui, theme: &Theme, label: &str, on: bool) -> Response {
     let text =
         if on { RichText::new(label).color(theme.text).strong() } else { RichText::new(label).color(theme.text) };
-    let fill = if on { theme.selection } else { Color32::TRANSPARENT };
+    let state = crate::dialog::pointer_state(ui, ui.next_auto_id());
+    let fill = if on { theme.selection } else { crate::dialog::plain_fill(theme, state) };
     let stroke = if on { Stroke::new(1.0_f32, theme.accent) } else { Stroke::new(1.0_f32, theme.border) };
     let r = ui.add(egui::Button::new(text).fill(fill).stroke(stroke).corner_radius(6).min_size(vec2(66.0, 26.0)));
     ui.ctx().accesskit_node_builder(r.id, |b| {

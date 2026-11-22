@@ -341,16 +341,17 @@ pub fn footer(ui: &mut Ui, theme: &Theme, own_window: bool, buttons: &[Button<'_
             // Readable text on each fill: dark on the light dark-theme
             // colours, white on the light theme's deep ones (≥ 4.5:1).
             let on_fill = if theme.dark { Color32::from_rgb(0x0b, 0x12, 0x20) } else { Color32::WHITE };
+            let state = if b.enabled { pointer_state(ui, ui.next_auto_id()) } else { PointerState::None };
             let widget = match b.kind {
                 ButtonKind::Plain => egui::Button::new(RichText::new(b.label).color(theme.text))
-                    .fill(Color32::TRANSPARENT)
+                    .fill(plain_fill(theme, state))
                     .stroke(Stroke::new(1.0_f32, theme.border)),
-                ButtonKind::Primary => {
-                    egui::Button::new(RichText::new(b.label).color(on_fill).strong()).fill(theme.accent).stroke(Stroke::NONE)
-                }
-                ButtonKind::Danger => {
-                    egui::Button::new(RichText::new(b.label).color(on_fill).strong()).fill(theme.error).stroke(Stroke::NONE)
-                }
+                ButtonKind::Primary => egui::Button::new(RichText::new(b.label).color(on_fill).strong())
+                    .fill(filled(theme, theme.accent, state))
+                    .stroke(Stroke::NONE),
+                ButtonKind::Danger => egui::Button::new(RichText::new(b.label).color(on_fill).strong())
+                    .fill(filled(theme, theme.error, state))
+                    .stroke(Stroke::NONE),
             };
             let r = ui.add_enabled(b.enabled, widget.corner_radius(6).min_size(vec2(w, BUTTON.y)));
             focus_ring(ui, &r, theme);
@@ -359,6 +360,47 @@ pub fn footer(ui: &mut Ui, theme: &Theme, own_window: bool, buttons: &[Button<'_
     });
     ui.add_space(12.0);
     out
+}
+
+/// Where the mouse pointer is with respect to a button.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PointerState {
+    None,
+    Hovered,
+    Pressed,
+}
+
+/// The pointer's state on the widget `id` will get (`ui.next_auto_id()`
+/// just before adding it), as of the last frame: buttons given a fill of
+/// their own get no hover or press look from egui, so they ask this first.
+/// (A frame late, which doesn't show.)
+pub fn pointer_state(ui: &Ui, id: egui::Id) -> PointerState {
+    match ui.ctx().read_response(id) {
+        Some(r) if r.is_pointer_button_down_on() => PointerState::Pressed,
+        Some(r) if r.hovered() => PointerState::Hovered,
+        _ => PointerState::None,
+    }
+}
+
+/// A coloured fill (Primary, Danger) under the pointer: a step away from
+/// the background (lighter on the dark theme, darker on the light one),
+/// which only raises the contrast of the text on it.
+pub fn filled(theme: &Theme, fill: Color32, state: PointerState) -> Color32 {
+    let toward = if theme.dark { Color32::WHITE } else { Color32::BLACK };
+    match state {
+        PointerState::None => fill,
+        PointerState::Hovered => fill.lerp_to_gamma(toward, 0.12),
+        PointerState::Pressed => fill.lerp_to_gamma(toward, 0.24),
+    }
+}
+
+/// A plain (outlined) button's fill under the pointer.
+pub fn plain_fill(theme: &Theme, state: PointerState) -> Color32 {
+    match state {
+        PointerState::None => Color32::TRANSPARENT,
+        PointerState::Hovered => theme.hover,
+        PointerState::Pressed => theme.hover.lerp_to_gamma(theme.text, 0.12),
+    }
 }
 
 /// A keyboard focus indicator around a button (3:1 against the background).
@@ -393,5 +435,47 @@ mod tests {
         output.drop_without_applying_deltas();
         assert!(window.embedded);
         assert_eq!(result, Some(false));
+    }
+
+    #[test]
+    fn buttons_know_where_the_pointer_is() {
+        // `pointer_state` predicts the button's id: it must be the one the
+        // button gets, and the state must follow the pointer.
+        let ctx = Context::default();
+        let theme = Theme::light();
+        let mut ids = (egui::Id::NULL, egui::Id::NULL);
+        let mut rect = egui::Rect::NOTHING;
+        let mut states = Vec::new();
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0));
+        for frame in 0..4 {
+            let mut events = Vec::new();
+            if frame >= 1 {
+                events.push(egui::Event::PointerMoved(rect.center()));
+            }
+            if frame == 3 {
+                events.push(egui::Event::PointerButton {
+                    pos: rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                });
+            }
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let output = ctx.run_ui(input, |ui| {
+                // As `footer` does: predict, then add.
+                let predicted = ui.next_auto_id();
+                states.push(pointer_state(ui, predicted));
+                let fill = filled(&theme, theme.accent, *states.last().unwrap());
+                let b = ui.add(egui::Button::new("OK").fill(fill).min_size(BUTTON));
+                ids = (predicted, b.id);
+                rect = b.rect;
+            });
+            output.drop_without_applying_deltas();
+        }
+        assert_eq!(ids.0, ids.1);
+        assert_eq!(states[0], PointerState::None);
+        assert_eq!(states[2], PointerState::Hovered);
+        assert_eq!(states[3], PointerState::Pressed);
+        assert!(filled(&theme, theme.accent, PointerState::Hovered) != theme.accent);
     }
 }
