@@ -2548,6 +2548,8 @@ impl XcmdApp {
                         self.calculate_sizes(vec![name], true);
                     }
                 }
+                // With the quick view open, Esc in the list closes it.
+                KeyAction::Escape if self.pane.is_some() => self.close_quick_view(),
                 KeyAction::Escape => {
                     let p = self.panel_mut(a);
                     if !p.selected.is_empty() {

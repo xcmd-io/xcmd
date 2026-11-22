@@ -350,13 +350,13 @@ impl Viewer {
         let mut x = header.right() - 8.0;
         let y = header.center().y;
         let id = egui::Id::unique(("xcmd-viewer-header", self.uid));
-        let tip = if look.in_window { "Close (Esc)" } else { "Close (Esc, Shift+F3)" };
-        let (r, close) = header_button(ui, theme, id.with("close"), &mut x, y, 26.0, false, true, tip);
-        cross(&painter, r.center(), theme.muted);
-        if close {
-            actions.push(Action::Close);
-        }
+        // A window has its own close button.
         if !look.in_window {
+            let (r, close) = header_button(ui, theme, id.with("close"), &mut x, y, 26.0, false, true, "Close (Esc, Shift+F3)");
+            cross(&painter, r.center(), theme.muted);
+            if close {
+                actions.push(Action::Close);
+            }
             let (r, pop) = header_button(ui, theme, id.with("pop"), &mut x, y, 26.0, false, has_file, "Open in a window (F3)");
             pop_out_icon(&painter, r.center(), if has_file { theme.muted } else { theme.disabled });
             if pop {

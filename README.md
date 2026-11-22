@@ -108,8 +108,8 @@ Opening files from other plugins (archives, FTP…) will come with them.
 **`F3`** shows the file under the cursor in a viewer window of its own,
 which keeps showing that file. **`Shift+F3`** opens the *quick view*
 instead: the viewer takes the place of the other panel's list and shows
-whatever is under the cursor as you move it. `Shift+F3` again (or the ✕,
-or `Esc` in the viewer) closes it, and the panel's list is back as it was. With the quick
+whatever is under the cursor as you move it. `Shift+F3` again, `Esc` or
+the ✕ closes it, and the panel's list is back as it was. With the quick
 view open, `F3` (or its ⧉ button) moves its file into a window.
 
 The keyboard stays in the list while the quick view follows it; `Tab`
