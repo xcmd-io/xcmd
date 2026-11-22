@@ -1,5 +1,6 @@
-//! Dragging items out of xcmd into other programs (Explorer, the desktop,
-//! an e-mail…). Windows only for now.
+//! Handing items to other programs and taking them from them: dragging
+//! out of xcmd (into Explorer, the desktop, an e-mail…) and the clipboard
+//! (Ctrl+C, Ctrl+X and Ctrl+V with Explorer). Windows only for now.
 //!
 //! When items dragged inside xcmd leave its window, the drag is handed to
 //! Windows: the shell builds the same data object Explorer itself would
@@ -27,6 +28,36 @@ pub enum Outcome {
 /// couldn't be described to the shell).
 pub fn drag_out(window: Option<isize>, paths: &[String]) -> Option<Outcome> {
     imp::drag_out(window?, paths)
+}
+
+/// Puts `paths` (full paths of local items, all in one folder) on the
+/// clipboard as files, the way Explorer does: pasted into Explorer (or back
+/// into xcmd) they are copied, or with `cut` moved. They stay on it after
+/// xcmd quits. False if that isn't possible (other systems, or the items
+/// couldn't be described to the shell).
+pub fn set_clipboard(paths: &[String], cut: bool) -> bool {
+    imp::set_clipboard(paths, cut)
+}
+
+/// The files on the clipboard (copied or cut in Explorer or in xcmd), and
+/// whether they were cut (to be moved). None if there are none.
+pub fn clipboard_files() -> Option<(Vec<String>, bool)> {
+    imp::clipboard_files()
+}
+
+/// After cut files were pasted, as Explorer does: the clipboard is emptied,
+/// if it still holds those files.
+pub fn clear_clipboard_if(paths: &[String]) {
+    if clipboard_files().is_some_and(|(p, _)| p == paths) {
+        imp::clear_clipboard();
+    }
+}
+
+/// Ctrl+V or Shift+Insert was pressed since the last frame. egui reports a
+/// paste only when the clipboard holds text, never when it holds files, so
+/// on Windows the keys are looked at directly. False elsewhere.
+pub fn paste_pressed() -> bool {
+    imp::paste_pressed()
 }
 
 #[cfg(all(windows, target_pointer_width = "64"))]
@@ -73,7 +104,7 @@ mod imp {
         query_interface: usize,
         add_ref: usize,
         release: unsafe extern "system" fn(this: *mut c_void) -> u32,
-        get_data: usize,
+        get_data: unsafe extern "system" fn(this: *mut c_void, format: *const FormatEtc, medium: *mut StgMedium) -> Hresult,
         get_data_here: usize,
         query_get_data: usize,
         get_canonical_format_etc: usize,
@@ -110,12 +141,29 @@ mod imp {
     #[link(name = "ole32")]
     extern "system" {
         fn CoTaskMemFree(p: *mut c_void);
+        fn OleSetClipboard(data: *mut c_void) -> Hresult;
+        fn OleFlushClipboard() -> Hresult;
+        fn OleGetClipboard(data: *mut *mut c_void) -> Hresult;
+        fn ReleaseStgMedium(medium: *mut StgMedium);
     }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn DragQueryFileW(drop: *mut c_void, index: u32, buf: *mut u16, len: u32) -> u32;
+    }
+
+    const CF_HDROP: u16 = 15;
+    const VK_SHIFT: i32 = 0x10;
+    const VK_CONTROL: i32 = 0x11;
+    const VK_MENU: i32 = 0x12;
+    const VK_INSERT: i32 = 0x2D;
+    const VK_V: i32 = 0x56;
 
     #[link(name = "user32")]
     extern "system" {
         fn RegisterClipboardFormatW(name: *const u16) -> u32;
         fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn GetAsyncKeyState(key: i32) -> i16;
     }
 
     #[link(name = "kernel32")]
@@ -150,7 +198,9 @@ mod imp {
         (hr >= 0 && !pidl.is_null()).then_some(pidl)
     }
 
-    pub fn drag_out(window: isize, paths: &[String]) -> Option<Outcome> {
+    /// The shell's data object for `paths` (all in one folder), as Explorer
+    /// makes it; the caller releases it.
+    fn data_object(paths: &[String]) -> Option<*mut c_void> {
         let first = paths.first()?;
         let folder = std::path::Path::new(first).parent()?.to_string_lossy().into_owned();
         let mut owned = Pidls(Vec::new());
@@ -166,17 +216,23 @@ mod imp {
         }
 
         let mut data: *mut c_void = null_mut();
-        // SAFETY: the ID lists are valid for the call; `data` receives an
-        // IDataObject that we release below.
+        // SAFETY: the ID lists are valid for the call (the data object keeps
+        // copies of them); `data` receives an IDataObject the caller releases.
         let hr = unsafe {
             SHCreateDataObject(folder_pidl, children.len() as u32, children.as_ptr(), null_mut(), &IID_IDATAOBJECT, &mut data)
         };
-        if hr < 0 || data.is_null() {
-            return None;
-        }
+        (hr >= 0 && !data.is_null()).then_some(data)
+    }
+
+    fn vtbl<'a>(data: *mut c_void) -> &'a DataObjectVtbl {
         // SAFETY: `data` is a live COM object; its first field is the vtable.
-        let vtbl = unsafe { &**(data as *mut *const DataObjectVtbl) };
-        prefer_copy(data, vtbl);
+        unsafe { &**(data as *mut *const DataObjectVtbl) }
+    }
+
+    pub fn drag_out(window: isize, paths: &[String]) -> Option<Outcome> {
+        let data = data_object(paths)?;
+        let vtbl = vtbl(data);
+        set_effect(data, vtbl, DROPEFFECT_COPY);
 
         let mut effect = 0u32;
         // SAFETY: `data` is a live IDataObject; a null drop source asks the
@@ -205,9 +261,10 @@ mod imp {
         })
     }
 
-    /// Sets "Preferred DropEffect" to copy: targets then copy unless the
-    /// user holds Shift, whatever drives the items are on.
-    fn prefer_copy(data: *mut c_void, vtbl: &DataObjectVtbl) {
+    /// Sets "Preferred DropEffect": copy (targets then copy unless the user
+    /// holds Shift, whatever drives the items are on), or move, which is
+    /// how Explorer marks files cut to the clipboard.
+    fn set_effect(data: *mut c_void, vtbl: &DataObjectVtbl, effect: u32) {
         // SAFETY: a NUL-terminated name.
         let cf = unsafe { RegisterClipboardFormatW(wide("Preferred DropEffect").as_ptr()) };
         if cf == 0 {
@@ -225,7 +282,7 @@ mod imp {
                 GlobalFree(h);
                 return;
             }
-            *p = DROPEFFECT_COPY;
+            *p = effect;
             GlobalUnlock(h);
             let format = FormatEtc { cf_format: cf as u16, ptd: null_mut(), aspect: DVASPECT_CONTENT, lindex: -1, tymed: TYMED_HGLOBAL };
             let medium = StgMedium { tymed: TYMED_HGLOBAL, hglobal: h, unk_for_release: null_mut() };
@@ -233,6 +290,103 @@ mod imp {
                 GlobalFree(h);
             }
         }
+    }
+
+    pub fn set_clipboard(paths: &[String], cut: bool) -> bool {
+        let Some(data) = data_object(paths) else { return false };
+        let vtbl = vtbl(data);
+        set_effect(data, vtbl, if cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY });
+        // SAFETY: `data` is a live IDataObject; the clipboard takes its own
+        // reference. Flushing renders it, so it outlives xcmd.
+        let ok = unsafe { OleSetClipboard(data) } >= 0;
+        if ok {
+            unsafe { OleFlushClipboard() };
+        }
+        // SAFETY: we own one reference to `data`.
+        unsafe { (vtbl.release)(data) };
+        ok
+    }
+
+    pub fn clipboard_files() -> Option<(Vec<String>, bool)> {
+        let mut data = null_mut();
+        // SAFETY: `data` receives a reference we release below.
+        if unsafe { OleGetClipboard(&mut data) } < 0 || data.is_null() {
+            return None;
+        }
+        let vtbl = vtbl(data);
+        let paths = dropped_files(data, vtbl);
+        // Explorer marks cut files with "move" alone; copied ones also
+        // allow copying.
+        let cut = preferred_effect(data, vtbl).is_some_and(|e| e & DROPEFFECT_MOVE != 0 && e & DROPEFFECT_COPY == 0);
+        // SAFETY: we own one reference to `data`.
+        unsafe { (vtbl.release)(data) };
+        paths.filter(|p| !p.is_empty()).map(|p| (p, cut))
+    }
+
+    /// The files of a data object (its CF_HDROP).
+    fn dropped_files(data: *mut c_void, vtbl: &DataObjectVtbl) -> Option<Vec<String>> {
+        let format = FormatEtc { cf_format: CF_HDROP, ptd: null_mut(), aspect: DVASPECT_CONTENT, lindex: -1, tymed: TYMED_HGLOBAL };
+        let mut medium = StgMedium { tymed: 0, hglobal: null_mut(), unk_for_release: null_mut() };
+        // SAFETY: `medium` is filled in by the call and released below.
+        if unsafe { (vtbl.get_data)(data, &format, &mut medium) } < 0 {
+            return None;
+        }
+        let drop = medium.hglobal;
+        // SAFETY: `drop` is an HDROP; u32::MAX asks for the count, a null
+        // buffer for a name's length.
+        let count = unsafe { DragQueryFileW(drop, u32::MAX, null_mut(), 0) };
+        let mut paths = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let len = unsafe { DragQueryFileW(drop, i, null_mut(), 0) } as usize;
+            let mut buf = vec![0u16; len + 1];
+            // SAFETY: the buffer holds the name and its NUL.
+            let got = unsafe { DragQueryFileW(drop, i, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            paths.push(String::from_utf16_lossy(&buf[..got.min(len)]));
+        }
+        // SAFETY: releases what GetData handed us.
+        unsafe { ReleaseStgMedium(&mut medium) };
+        Some(paths)
+    }
+
+    /// The data object's "Preferred DropEffect", if it has one.
+    fn preferred_effect(data: *mut c_void, vtbl: &DataObjectVtbl) -> Option<u32> {
+        // SAFETY: a NUL-terminated name.
+        let cf = unsafe { RegisterClipboardFormatW(wide("Preferred DropEffect").as_ptr()) };
+        if cf == 0 {
+            return None;
+        }
+        let format = FormatEtc { cf_format: cf as u16, ptd: null_mut(), aspect: DVASPECT_CONTENT, lindex: -1, tymed: TYMED_HGLOBAL };
+        let mut medium = StgMedium { tymed: 0, hglobal: null_mut(), unk_for_release: null_mut() };
+        // SAFETY: as in `dropped_files`; the block holds one DWORD.
+        unsafe {
+            if (vtbl.get_data)(data, &format, &mut medium) < 0 {
+                return None;
+            }
+            let p = GlobalLock(medium.hglobal) as *const u32;
+            let effect = (!p.is_null()).then(|| *p);
+            if !p.is_null() {
+                GlobalUnlock(medium.hglobal);
+            }
+            ReleaseStgMedium(&mut medium);
+            effect
+        }
+    }
+
+    pub fn clear_clipboard() {
+        // SAFETY: null empties the clipboard.
+        unsafe { OleSetClipboard(null_mut()) };
+    }
+
+    pub fn paste_pressed() -> bool {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static WAS: AtomicBool = AtomicBool::new(false);
+        // SAFETY: plain calls.
+        let down = |key| unsafe { GetAsyncKeyState(key) } as u16 & 0x8000 != 0;
+        let now = (down(VK_CONTROL) && !down(VK_MENU) && !down(VK_SHIFT) && down(VK_V))
+            || (down(VK_SHIFT) && !down(VK_CONTROL) && down(VK_INSERT));
+        // Always remembered, so the next press is seen as a new one.
+        let was = WAS.swap(now, Ordering::Relaxed);
+        now && !was
     }
 }
 
@@ -242,5 +396,19 @@ mod imp {
 
     pub fn drag_out(_window: isize, _paths: &[String]) -> Option<Outcome> {
         None
+    }
+
+    pub fn set_clipboard(_paths: &[String], _cut: bool) -> bool {
+        false
+    }
+
+    pub fn clipboard_files() -> Option<(Vec<String>, bool)> {
+        None
+    }
+
+    pub fn clear_clipboard() {}
+
+    pub fn paste_pressed() -> bool {
+        false
     }
 }

@@ -200,6 +200,17 @@ Going to another folder clears the selection; refreshing keeps it.
   into any program that takes files. That copies too, unless you hold
   `Shift` (a move); the program you drop into does the work and shows its
   own progress, and xcmd reads the folder again afterwards.
+* **Clipboard (Windows):** `Ctrl+C` puts the selected items (or the one
+  under the cursor) on the clipboard as files, the way Explorer does, and
+  `Ctrl+X` cuts them: paste them in Explorer, on the desktop or in any
+  program that takes files. They stay on the clipboard after xcmd quits.
+  `Ctrl+V` (or `Shift+Insert`) pastes files copied or cut in Explorer, or in
+  xcmd, into the active panel's folder: it starts at once, as in Explorer,
+  with the usual progress window and questions about names that are taken.
+  Cut files are moved, and the clipboard is emptied afterwards. When items
+  cut in xcmd are pasted elsewhere, their folder is read again as soon as
+  you come back to xcmd. (`Ctrl+Insert` copies too. In the search box these
+  keys copy, cut and paste its text.)
 * **One drive at a time:** copies, moves and deletions that touch the same
   drive run one after another, in the order they were started, as two at
   once would only slow each other down; operations on different drives
@@ -392,6 +403,7 @@ XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 | `/`                         | Search with a regular expression |
 | `Ctrl+F`                    | Filter the list; in the box: switch Search / Filter |
 | `+`, `-`, `*`               | Select / deselect by pattern, invert |
+| `Ctrl+C`, `Ctrl+X`, `Ctrl+V` | Copy / cut to the clipboard, paste (Windows) |
 | `F8`, `Del`                 | Delete (to the Recycle Bin / Trash) |
 | `Shift+F8`, `Shift+Del`     | Delete permanently             |
 | `Ctrl+H` (macOS: `Cmd+Shift+.`), `Alt+.` | Show/hide hidden files |

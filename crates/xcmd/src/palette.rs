@@ -35,6 +35,11 @@ pub enum CommandId {
     /// Move, with the item's own folder as the destination (a rename that
     /// can also move it elsewhere).
     MoveHere,
+    /// The selected items to the clipboard, to paste in Explorer (or back here).
+    CopyToClipboard,
+    CutToClipboard,
+    /// Files on the clipboard (from Explorer or xcmd) into this folder.
+    Paste,
     /// Asks for a name and creates a folder in the active panel.
     NewFolder,
     /// Asks for a new name for the item under the cursor.
@@ -129,6 +134,9 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::Move, title: "Move to other panel…", keys: "F6" },
     Command { id: CommandId::CopyHere, title: "Copy within this folder…", keys: "Shift+F5" },
     Command { id: CommandId::MoveHere, title: "Move or rename in this folder…", keys: "Shift+F6" },
+    Command { id: CommandId::CopyToClipboard, title: "Copy to clipboard", keys: "Ctrl+C" },
+    Command { id: CommandId::CutToClipboard, title: "Cut to clipboard", keys: "Ctrl+X" },
+    Command { id: CommandId::Paste, title: "Paste files from clipboard", keys: "Ctrl+V" },
     Command { id: CommandId::NewFolder, title: "New folder…", keys: "F7" },
     Command { id: CommandId::Rename, title: "Rename…", keys: "F2" },
     Command { id: CommandId::Delete, title: "Delete (to the Recycle Bin / Trash)…", keys: "F8, Del" },

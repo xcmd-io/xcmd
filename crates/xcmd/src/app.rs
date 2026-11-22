@@ -178,6 +178,12 @@ pub struct XcmdApp {
     settings_dirty: Option<Instant>,
     /// Opens files with their default apps.
     opener: crate::os_open::Opener,
+    /// Items cut to the clipboard came from this folder (plugin, path): it
+    /// is read again when xcmd gets the focus back, since they may have
+    /// been pasted (moved) in Explorer meanwhile.
+    cut_from: Option<(usize, String)>,
+    /// The window had the focus last frame.
+    was_focused: bool,
     /// The drive menu (▾ after a tab strip's "+", Alt+F1 / Alt+F2).
     drives: crate::drives::DriveMenu,
     /// Where each side's ▾ was drawn last: the menu opens under it.
@@ -301,6 +307,8 @@ impl XcmdApp {
             opener: crate::os_open::Opener::new(cc.egui_ctx.clone()),
             after_alt_key: false,
             drives: Default::default(),
+            cut_from: None,
+            was_focused: true,
             drive_buttons: [Rect::NOTHING; 2],
         };
         for (side, path) in start {
@@ -1444,18 +1452,7 @@ impl XcmdApp {
         // Whatever happened, the folder may have changed (a move, or a copy
         // dropped back into it): read it again wherever it is shown.
         let plugin = self.sides[s].tabs[t].plugin;
-        self.cache.remove(&(plugin, d.dir.clone()));
-        let showing: Vec<(usize, usize, Option<String>)> = self
-            .sides
-            .iter()
-            .enumerate()
-            .flat_map(|(si, side)| side.tabs.iter().enumerate().map(move |(ti, tab)| (si, ti, tab)))
-            .filter(|(_, _, tab)| tab.plugin == plugin && tab.listing.path == d.dir)
-            .map(|(si, ti, tab)| (si, ti, tab.cursor_name()))
-            .collect();
-        for (si, ti, cursor) in showing {
-            self.navigate_tab(si, ti, d.dir.clone(), cursor);
-        }
+        self.reread_folder(plugin, &d.dir);
         if outcome == crate::os_drag::Outcome::Moved {
             self.toast(format!("Moved {}", fmt::plural(d.items.len(), "item", "items")));
         }
@@ -1497,13 +1494,21 @@ impl XcmdApp {
     /// Files from another program were dropped onto side `side`: copy them
     /// into its folder (one dialog per folder they come from).
     fn drop_files(&mut self, ctx: &egui::Context, side: usize, paths: Vec<std::path::PathBuf>) {
+        self.transfer_paths(ctx, side, paths, Op::Copy, false);
+    }
+
+    /// Copies (or moves) files of this computer, given by their full paths,
+    /// into the folder of `side`: their dialog opens, or with `start` they
+    /// start at once (a paste, as in Explorer), showing their progress.
+    fn transfer_paths(&mut self, ctx: &egui::Context, side: usize, paths: Vec<std::path::PathBuf>, which: Op, start: bool) {
         let p = self.panel(side);
         let (uid, dst) = (p.uid, p.listing.path.clone());
+        let past = which.past();
         if dst.is_empty() {
-            return self.toast("Open a folder to copy the files into");
+            return self.toast(format!("Open a folder to have the files {past} into it"));
         }
-        if !self.plugin_supports(op::COPY) {
-            return self.toast("Files can't be copied here");
+        if !self.plugin_supports(if which == Op::Move { op::MOVE } else { op::COPY }) {
+            return self.toast(format!("Files can't be {past} here"));
         }
         let mut groups: Vec<(String, Vec<(String, bool)>)> = Vec::new();
         for path in paths {
@@ -1518,7 +1523,83 @@ impl XcmdApp {
         self.active = side;
         let sep = std::path::MAIN_SEPARATOR.to_string();
         for (dir, items) in groups {
-            self.open_transfer(ctx, Op::Copy, uid, dir, &sep, items, dst.clone());
+            let names: Vec<String> = items.iter().map(|(n, _)| n.clone()).collect();
+            self.open_transfer(ctx, which, uid, dir.clone(), &sep, items, dst.clone());
+            if start {
+                let k = self.ops.iter().position(|o| o.dir == dir && o.names == names && o.dlg.op == which);
+                if let Some(k) = k.filter(|&k| self.ops[k].req.is_none()) {
+                    self.op_action(k, OpAction::Start);
+                }
+            }
+        }
+    }
+
+    /// Ctrl+C / Ctrl+X: the selected items (or the one under the cursor) to
+    /// the clipboard as files, for Explorer and other programs (and xcmd).
+    fn copy_to_clipboard(&mut self, cut: bool) {
+        let verb = if cut { "cut" } else { "copied" };
+        if !self.plugin_is_local() {
+            return self.toast(format!("Items from here can't be {verb} to the clipboard yet"));
+        }
+        let p = self.panel(self.active);
+        if p.listing.path.is_empty() {
+            return self.toast(format!("Drives can't be {verb}; open one to {} what is on it", if cut { "cut" } else { "copy" }));
+        }
+        let targets = p.targets();
+        if targets.is_empty() {
+            return self.toast("Select an item first");
+        }
+        let (plugin, dir, sep) = (p.plugin, p.listing.path.clone(), p.sep.clone());
+        let paths: Vec<String> = targets.iter().map(|(n, _)| path::join(&dir, n, &sep)).collect();
+        if !crate::os_drag::set_clipboard(&paths, cut) {
+            return self.toast(if cfg!(windows) {
+                "Error: could not put the items on the clipboard"
+            } else {
+                "Copying files to the clipboard works on Windows only for now"
+            });
+        }
+        self.cut_from = cut.then_some((plugin, dir));
+        let what = match &targets[..] {
+            [(name, _)] => format!("“{name}”"),
+            _ => fmt::plural(targets.len(), "item", "items"),
+        };
+        self.toast(format!("{} {what} to the clipboard", if cut { "Cut" } else { "Copied" }));
+    }
+
+    /// Ctrl+V: the files on the clipboard into the active panel's folder,
+    /// started at once as in Explorer; cut ones are moved, and the
+    /// clipboard emptied then. `asked`: from the palette, which says so if
+    /// there are no files.
+    fn paste(&mut self, ctx: &egui::Context, asked: bool) {
+        let Some((paths, cut)) = crate::os_drag::clipboard_files() else {
+            if asked {
+                self.toast(if cfg!(windows) { "No files on the clipboard" } else { "Pasting files works on Windows only for now" });
+            }
+            return;
+        };
+        let which = if cut { Op::Move } else { Op::Copy };
+        let side = self.active;
+        self.transfer_paths(ctx, side, paths.iter().map(std::path::PathBuf::from).collect(), which, true);
+        if cut {
+            crate::os_drag::clear_clipboard_if(&paths);
+            self.cut_from = None;
+        }
+    }
+
+    /// Reads folder `dir` of `plugin` again wherever it is shown, keeping
+    /// the cursors where they are.
+    fn reread_folder(&mut self, plugin: usize, dir: &str) {
+        self.cache.remove(&(plugin, dir.to_owned()));
+        let showing: Vec<(usize, usize, Option<String>)> = self
+            .sides
+            .iter()
+            .enumerate()
+            .flat_map(|(si, side)| side.tabs.iter().enumerate().map(move |(ti, tab)| (si, ti, tab)))
+            .filter(|(_, _, tab)| tab.plugin == plugin && tab.listing.path == dir)
+            .map(|(si, ti, tab)| (si, ti, tab.cursor_name()))
+            .collect();
+        for (si, ti, cursor) in showing {
+            self.navigate_tab(si, ti, dir.to_owned(), cursor);
         }
     }
 
@@ -1846,6 +1927,9 @@ impl XcmdApp {
             CommandId::Move => self.start_transfer(ctx, Op::Move, false),
             CommandId::CopyHere => self.start_transfer(ctx, Op::Copy, true),
             CommandId::MoveHere => self.start_transfer(ctx, Op::Move, true),
+            CommandId::CopyToClipboard => self.copy_to_clipboard(false),
+            CommandId::CutToClipboard => self.copy_to_clipboard(true),
+            CommandId::Paste => self.paste(ctx, true),
             CommandId::NewFolder => self.start_new_folder(ctx),
             CommandId::Rename => self.start_rename(ctx),
             CommandId::Delete => self.start_delete(ctx, false),
@@ -1983,6 +2067,8 @@ impl XcmdApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        // Asked every frame, so it knows when the keys go down again.
+        let paste_keys = crate::os_drag::paste_pressed() && ctx.input(|i| i.focused);
         if self.overlay_open() {
             return;
         }
@@ -2002,6 +2088,12 @@ impl XcmdApp {
         // box opens and closes along the way.
         let mut inputs = Vec::new();
         let mut boxed = self.panel(self.active).search.is_some();
+        // Ctrl+V with files on the clipboard pastes them (a paste of text goes
+        // to the search box as before).
+        let paste_files = paste_keys && !boxed && crate::os_drag::clipboard_files().is_some();
+        if paste_files {
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
+        }
         let mut after_alt_key = self.after_alt_key;
         ctx.input_mut(|i| {
             let held = i.modifiers;
@@ -2155,6 +2247,9 @@ impl XcmdApp {
                 }
                 KeyAction::Run(c) => self.run(ctx, c),
             }
+        }
+        if paste_files {
+            self.paste(ctx, false);
         }
     }
 
@@ -2540,6 +2635,15 @@ impl eframe::App for XcmdApp {
         // In System mode the OS can switch between light and dark at any time.
         self.theme = Theme::current(ctx);
         self.process_events();
+        // Back from another program: items cut here may have been pasted
+        // (moved) there, so their folder is read again.
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.was_focused {
+            if let Some((plugin, dir)) = self.cut_from.clone() {
+                self.reread_folder(plugin, &dir);
+            }
+        }
+        self.was_focused = focused;
         for msg in self.opener.failures() {
             self.toast(msg);
         }
@@ -2927,6 +3031,9 @@ fn event_action(e: &egui::Event, held: Modifiers) -> Option<KeyAction> {
         egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => key_action(*key, *modifiers)
             .or_else(|| physical_key.filter(|k| *k == Key::Period).and_then(|k| key_action(k, *modifiers))),
         egui::Event::Cut if held.shift && !held.command => key_action(Key::Delete, held),
+        // Ctrl+X, Ctrl+C (and Ctrl+Insert): egui sends these instead of keys.
+        egui::Event::Cut if held.command => Some(KeyAction::Run(CommandId::CutToClipboard)),
+        egui::Event::Copy => Some(KeyAction::Run(CommandId::CopyToClipboard)),
         // Typed `+`, `-`, `*` (also on the numpad), as in Total Commander.
         egui::Event::Text(t) if !held.command => match t.as_str() {
             "+" => Some(KeyAction::Run(CommandId::SelectPattern)),
@@ -3153,7 +3260,8 @@ mod key_tests {
         assert!(matches!(key_action(Key::F8, shift), Some(KeyAction::Run(CommandId::DeletePermanently))));
         // Windows: Shift+Delete arrives as a Cut event; Ctrl+X too, but isn't ours.
         assert!(matches!(event_action(&egui::Event::Cut, shift), Some(KeyAction::Run(CommandId::DeletePermanently))));
-        assert!(event_action(&egui::Event::Cut, ctrl()).is_none());
+        assert!(matches!(event_action(&egui::Event::Cut, ctrl()), Some(KeyAction::Run(CommandId::CutToClipboard))));
+        assert!(matches!(event_action(&egui::Event::Copy, ctrl()), Some(KeyAction::Run(CommandId::CopyToClipboard))));
         assert!(event_action(&egui::Event::Cut, none).is_none(), "a keyboard's own Cut key");
         assert!(matches!(key_action(Key::ArrowDown, shift), Some(KeyAction::Extend(Move::Down))));
         assert!(matches!(key_action(Key::End, shift), Some(KeyAction::Extend(Move::End))));
