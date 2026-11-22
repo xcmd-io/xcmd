@@ -17,7 +17,7 @@ use xcmd_protocol::{ColumnType, Value};
 use crate::fmt;
 use crate::theme::Theme;
 
-pub const ROW_H: f32 = 24.0;
+pub const ROW_H: f32 = 20.0;
 const HEADER_H: f32 = 38.0;
 const COLUMNS_H: f32 = 24.0;
 const FOOTER_H: f32 = 26.0;
@@ -943,8 +943,8 @@ impl Panel {
         if is_cursor && active {
             // Fill plus an outline: the outline gives the 3:1 contrast a
             // keyboard focus indicator needs; the fill alone would not.
-            painter.rect_filled(row_rect, 5.0, theme.selection);
-            painter.rect_stroke(row_rect.shrink(0.75), 5.0, Stroke::new(1.5_f32, theme.accent), egui::StrokeKind::Middle);
+            let cursor_rect = row_rect.expand2(vec2(0.0, 1.0));
+            painter.rect(cursor_rect, 5.0, theme.selection, Stroke::new(1.5_f32, theme.accent), egui::StrokeKind::Inside);
         } else if is_cursor {
             painter.rect_filled(row_rect, 5.0, theme.selection_inactive);
         } else if hover && resp.hovered() {
@@ -1327,4 +1327,63 @@ fn border(painter: &egui::Painter, outer: Rect, attached: Option<(f32, f32)>, st
         points.push(pos2((x0 + 0.5).max(b.left() + r), b.top()));
     }
     painter.add(egui::Shape::line(points, stroke));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xcmd_protocol::{ColumnDef, Entry, Kind};
+
+    #[test]
+    fn compact_rows_stay_aligned_when_scrolling_to_the_end() {
+        let columns = Arc::new(Columns::new(vec![ColumnDef::new("name", "Name", ColumnType::Name)]));
+        let mut listing = Listing::new(String::new(), None, Sort::default(), false, columns);
+        listing.apply_items(
+            (0..40)
+                .map(|i| Entry {
+                    name: format!("file{i:02}"),
+                    kind: Kind::File,
+                    hidden: false,
+                    link: false,
+                    values: Vec::new(),
+                })
+                .collect(),
+        );
+        listing.finish(None);
+        listing.refresh_view();
+        let mut panel = Panel::new(1, listing, "\\".to_owned());
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 200.0))),
+            ..Default::default()
+        };
+
+        let mut row_rects = None;
+        let output = ctx.run_ui(input(), |ui| {
+            panel.show(ui, 0, None, None, true, true, &Theme::light());
+            let first = ctx.read_response(Id::unique(("xcmd-row", 0_usize, 1_u64, "file00"))).unwrap().rect;
+            let second = ctx.read_response(Id::unique(("xcmd-row", 0_usize, 1_u64, "file01"))).unwrap().rect;
+            row_rects = Some((first, second));
+        });
+        let (first, second) = row_rects.unwrap();
+        assert_eq!(first.height(), 20.0);
+        assert_eq!(second.top(), first.bottom());
+        let outline = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+            Shape::Rect(rect) if rect.stroke.color == Theme::light().accent => Some(rect),
+            _ => None,
+        }).expect("cursor outline");
+        assert_eq!(outline.rect, first.shrink2(vec2(4.0, 0.0)));
+        assert_eq!(outline.fill, Theme::light().selection);
+        assert_eq!(outline.stroke_kind, egui::StrokeKind::Inside);
+        output.drop_without_applying_deltas();
+
+        panel.move_cursor(Move::End);
+        ctx.run_ui(input(), |ui| {
+            panel.show(ui, 0, None, None, true, true, &Theme::light());
+            let last = ctx.read_response(Id::unique(("xcmd-row", 0_usize, 1_u64, "file39"))).unwrap().rect;
+            assert!(last.bottom() <= panel.last_rect.bottom() - FOOTER_H);
+        })
+        .drop_without_applying_deltas();
+        assert!(panel.visible.contains(&39));
+    }
 }
