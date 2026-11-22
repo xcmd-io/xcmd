@@ -103,6 +103,39 @@ This works for plugins whose paths are local files (`"local":true` in their
 `hello`, see [the protocol](docs/PROTOCOL.md#hello--handshake-always-first-id-0)).
 Opening files from other plugins (archives, FTP…) will come with them.
 
+## Viewing files
+
+**`F3`** shows the file under the cursor in a viewer window of its own,
+which keeps showing that file. **`Shift+F3`** opens the *quick view*
+instead: the viewer takes the place of the other panel's list and shows
+whatever is under the cursor as you move it. `Shift+F3` again (or the ✕,
+or `Esc` in the viewer) closes it, and the panel's list is back as it was. With the quick
+view open, `F3` (or its ⧉ button) moves its file into a window.
+
+The keyboard stays in the list while the quick view follows it; `Tab`
+moves the keyboard into the viewer and back. Anything that uses the covered
+panel (a click on its tabs, `Ctrl+U`, its drive menu…) closes the quick
+view first.
+
+The viewer shows **Text** (`1` or `T`) or **Hex** (`2` or `H`). Which one is
+chosen from the start of the file: text in UTF-8, UTF-16 (with or without a
+byte order mark) or Windows-1252, and anything else as hex. A mode you pick
+stays for the files of the same kind that follow. `W` wraps long lines.
+`↑ ↓ PgUp PgDn Space Home End`, the wheel and the scrollbar scroll;
+`← →` and `Shift`+wheel scroll lines that aren't wrapped sideways.
+
+Files are never read whole. The viewer reads 64 KB blocks where you look
+(and one more on each side), on a thread of its own, so a 20 GB log opens
+as fast as a small file, and `End` shows its last lines at once. The
+scrollbar is estimated from the lines in the blocks read so far and gets
+more precise as you read on; line numbers show as `~48 200` until
+everything before them has been read. Files up to 4 MB are read to the end
+in the background, so for them the numbers are exact. A viewed file can
+still be renamed or deleted (on Windows too).
+
+Only files of plugins with local paths can be viewed for now. Images are
+shown as hex until the image mode comes.
+
 ## Selecting
 
 Commands that work on items (Delete for now) act on the selected items, or,
@@ -403,6 +436,8 @@ XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 | `F6`                        | Move to the other panel        |
 | `Shift+F5`                  | Copy within the folder (new name) |
 | `Shift+F6`                  | Rename / move from the item's folder |
+| `F3`                        | View the file in a window (with the quick view open: its file) |
+| `Shift+F3`                  | Quick view in the other panel, following the cursor (again: close) |
 | `F7`                        | New folder                     |
 | `F2`                        | Rename                         |
 | `Insert`, `Space`           | Select / deselect (Insert also moves down; Space on a folder calculates its size) |
@@ -449,7 +484,8 @@ button; any click, key or wheel turn stops it.
 ```
 crates/
   xcmd-protocol      wire types + tiny dependency-free JSON (shared by host and Rust plugins)
-  xcmd-core          GUI-independent core: plugin host, listing model (merge/sort/filter), LRU dir cache
+  xcmd-core          GUI-independent core: plugin host, listing model (merge/sort/filter), LRU dir cache,
+                     the viewer's model (block reads, line map)
   xcmd-plugin-local  local file system plugin (lib + standalone binary); PE version reader
   xcmd               the egui/eframe application
 docs/PROTOCOL.md     plugin protocol
@@ -476,6 +512,15 @@ examples/plugins/    plugins in other languages
   huge folders. Leaving a folder that is still loading cancels the request
   and caches the partial result. A `not_found` error drops the folder and
   everything cached below it.
+
+* The viewer's `Doc` keeps the 256 most recent 64 KB blocks of a file and,
+  for every block ever read, how many lines start in it (in Fenwick trees,
+  so prefix sums are O(log n)). From that it maps byte offsets to line
+  positions and back, estimating the parts not read from the average line
+  length so far. The scroll position is a byte offset, so a better
+  estimate moves the scrollbar thumb but never the text. A line with no
+  newline for a whole block is broken at the block's end, so finding where
+  a line starts never needs more than two blocks.
 
 ## Icon
 

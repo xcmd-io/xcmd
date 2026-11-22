@@ -40,6 +40,9 @@ pub struct DialogWindow {
     /// A window the user sizes (with this minimum size), filled edge to
     /// edge by its contents, instead of one that follows their height.
     resizable: Option<Vec2>,
+    /// A window of its own: in the taskbar, can be minimized and maximized,
+    /// and not kept in front of the main window.
+    standalone: bool,
     /// A resizable window's size as the user left it, in points.
     current: Vec2,
     /// The zoom factor `size` / `current` are measured at. Zooming while the
@@ -82,6 +85,7 @@ impl DialogWindow {
             owned: false,
             embedded: false,
             resizable: None,
+            standalone: false,
             current: size,
             zoom: ctx.zoom_factor(),
             rezoomed: None,
@@ -95,6 +99,12 @@ impl DialogWindow {
         self.size = size;
         self.current = size;
         self.resizable = Some(min);
+        self
+    }
+
+    /// A window of its own (the viewer's), rather than a dialog.
+    pub fn standalone(mut self) -> Self {
+        self.standalone = true;
         self
     }
 
@@ -139,9 +149,9 @@ impl DialogWindow {
             .with_icon(env.icon.clone())
             .with_inner_size(fit(self.size))
             .with_resizable(self.resizable.is_some())
-            .with_minimize_button(false)
-            .with_maximize_button(false)
-            .with_taskbar(false);
+            .with_minimize_button(self.standalone)
+            .with_maximize_button(self.standalone)
+            .with_taskbar(self.standalone);
         if let Some(pos) = self.pos {
             builder = builder.with_position(pos);
         }
@@ -178,7 +188,7 @@ impl DialogWindow {
             self.size.y = height;
             ctx.request_repaint();
         }
-        if !embedded && !self.owned {
+        if !embedded && !self.owned && !self.standalone {
             self.owned = owner::set_owner(&self.title, env.main_window);
         }
         shown

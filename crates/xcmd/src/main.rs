@@ -19,6 +19,7 @@ mod settings_dlg;
 mod status;
 mod tabs;
 mod theme;
+mod viewer;
 
 use eframe::egui;
 

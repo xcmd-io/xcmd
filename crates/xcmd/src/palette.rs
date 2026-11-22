@@ -42,6 +42,12 @@ pub enum CommandId {
     CutToClipboard,
     /// Files on the clipboard (from Explorer or xcmd) into this folder.
     Paste,
+    /// Shows the file under the cursor in a viewer window (F3); with the
+    /// quick view open, moves its file there.
+    View,
+    /// Opens or closes the quick view: the viewer in the other panel, which
+    /// follows the cursor (Shift+F3).
+    QuickView,
     /// Asks for a name and creates a folder in the active panel.
     NewFolder,
     /// Asks for a new name for the item under the cursor.
@@ -140,6 +146,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::CopyToClipboard, title: "Copy to clipboard", keys: "Ctrl+C" },
     Command { id: CommandId::CutToClipboard, title: "Cut to clipboard", keys: "Ctrl+X" },
     Command { id: CommandId::Paste, title: "Paste files from clipboard", keys: "Ctrl+V" },
+    Command { id: CommandId::View, title: "View file", keys: "F3" },
+    Command { id: CommandId::QuickView, title: "Quick view in the other panel", keys: "Shift+F3" },
     Command { id: CommandId::NewFolder, title: "New folder…", keys: "F7" },
     Command { id: CommandId::Rename, title: "Rename…", keys: "F2" },
     Command { id: CommandId::Delete, title: "Delete (to the Recycle Bin / Trash)…", keys: "F8, Del" },

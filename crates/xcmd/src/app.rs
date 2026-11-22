@@ -28,6 +28,7 @@ use crate::settings_dlg::{PluginView, Section, SettingsAction, SettingsView, Set
 use crate::settings::{SavedTab, Settings, DEFAULT_SPLIT, MAX_SPLIT, MAX_ZOOM, MIN_SPLIT, MIN_ZOOM};
 use crate::status::{Popup, StatusAction, StatusBar, StatusView, TaskId, TaskInfo};
 use crate::theme::{Theme, ThemeMode};
+use crate::viewer::{self, Look, Viewer, ViewerWindow};
 
 /// Listing cache limits: number of folders and estimated memory of their
 /// rows (roughly 150–250 bytes per item, so ~600k items).
@@ -118,6 +119,13 @@ struct Side {
     opener: Option<(u64, u64)>,
 }
 
+/// The quick view (Shift+F3): a viewer in place of one side's file list,
+/// showing the file under the cursor of the other side.
+struct Pane {
+    side: usize,
+    viewer: Viewer,
+}
+
 impl Side {
     fn cur(&self) -> &Panel {
         &self.tabs[self.current]
@@ -193,6 +201,12 @@ pub struct XcmdApp {
     /// The last key pressed was an Alt shortcut (Alt+., Alt+←…): the text
     /// Windows makes of it (a ".") is not typing.
     after_alt_key: bool,
+    /// The quick view, while open.
+    pane: Option<Pane>,
+    /// The quick view has the keyboard (Tab switches between it and the list).
+    viewer_focus: bool,
+    /// Viewer windows (F3), each showing one file.
+    viewers: Vec<ViewerWindow>,
 }
 
 /// Finds the local plugin: the standalone executable next to xcmd if
@@ -312,6 +326,9 @@ impl XcmdApp {
             cut_from: None,
             was_focused: true,
             drive_buttons: [Rect::NOTHING; 2],
+            pane: None,
+            viewer_focus: false,
+            viewers: Vec::new(),
         };
         for (side, path) in start {
             app.navigate(side, path, None);
@@ -994,6 +1011,120 @@ impl XcmdApp {
     // ------------------------------------------------- file operations --
 
     // ---------------------------------------------------- folder sizes --
+
+    /// What the viewer would show for the item under side `side`'s cursor.
+    fn cursor_target(&self, side: usize) -> viewer::Target {
+        let p = self.panel(side);
+        match p.item(p.cursor) {
+            Some(Item::Row(r)) if r.entry.is_dir() => {
+                let size = r.folder_size.as_ref().filter(|s| s.complete).and_then(|s| Some((s.bytes.as_i64()?, s.files)));
+                let text = match size {
+                    Some((bytes, files)) => {
+                        format!("Folder · {} in {}", fmt::size(bytes.max(0) as u64), fmt::plural(files as usize, "file", "files"))
+                    }
+                    None => "Folder".to_owned(),
+                };
+                viewer::Target::Note { title: r.entry.name.clone(), text }
+            }
+            Some(Item::Row(r)) if !self.plugin_is_local() => viewer::Target::Note {
+                title: r.entry.name.clone(),
+                text: "Files from here can't be viewed yet".to_owned(),
+            },
+            Some(Item::Row(r)) => viewer::Target::File {
+                path: path::join(&p.listing.path, &r.entry.name, &p.sep),
+                name: r.entry.name.clone(),
+            },
+            Some(Item::Up) | None => viewer::Target::Nothing,
+        }
+    }
+
+    /// F3: the file under the cursor in a viewer window. With the quick
+    /// view open, its file goes to a window instead (and the quick view closes).
+    fn view_command(&mut self, ctx: &egui::Context) {
+        let target = match self.pane.as_ref() {
+            Some(p) => p.viewer.target().clone(),
+            None => self.cursor_target(self.active),
+        };
+        match target {
+            viewer::Target::File { .. } => {
+                self.close_quick_view();
+                self.open_viewer_window(ctx, target);
+            }
+            viewer::Target::Note { text, .. } if self.pane.is_none() && text.contains("can't") => self.toast(text),
+            _ if self.pane.is_none() => self.toast("Put the cursor on a file to view it (F3)"),
+            _ => {}
+        }
+    }
+
+    fn open_viewer_window(&mut self, ctx: &egui::Context, target: viewer::Target) {
+        self.next_prompt += 1;
+        self.palette.close();
+        self.status.close();
+        if let viewer::Target::File { name, .. } = &target {
+            self.announce(format!("Viewing {name}"));
+        }
+        self.viewers.push(ViewerWindow::new(ctx, self.next_prompt, target));
+    }
+
+    /// Shift+F3: opens the quick view in the other side, or closes it.
+    fn toggle_quick_view(&mut self, ctx: &egui::Context) {
+        if self.pane.is_some() {
+            return self.close_quick_view();
+        }
+        self.palette.close();
+        self.status.close();
+        let mut viewer = Viewer::new(ctx);
+        viewer.follow(self.cursor_target(self.active));
+        self.pane = Some(Pane { side: 1 - self.active, viewer });
+        self.viewer_focus = false;
+        self.announce("Quick view");
+    }
+
+    fn pane_action(&mut self, ctx: &egui::Context, a: viewer::Action) {
+        match a {
+            viewer::Action::Focus => self.viewer_focus = true,
+            viewer::Action::ToList => self.viewer_focus = false,
+            viewer::Action::PopOut => self.view_command(ctx),
+            viewer::Action::Close => self.close_quick_view(),
+        }
+    }
+
+    /// The quick view shows what is under the active list's cursor; true
+    /// if that changed. It closes when its own side becomes the active one
+    /// (a click on its tabs, a command for that side…), so the list there is
+    /// seen again.
+    fn follow_cursor(&mut self) -> bool {
+        if self.pane.as_ref().is_some_and(|p| p.side == self.active) {
+            self.close_quick_view();
+            return true;
+        }
+        let Some(pane) = &self.pane else { return false };
+        let target = self.cursor_target(self.active);
+        if *pane.viewer.target() == target {
+            return false;
+        }
+        if let Some(pane) = &mut self.pane {
+            pane.viewer.follow(target);
+        }
+        true
+    }
+
+    fn close_quick_view(&mut self) {
+        if self.pane.take().is_some() {
+            self.viewer_focus = false;
+        }
+    }
+
+    /// Draws the viewer windows; closes those that were closed.
+    fn show_viewers(&mut self, ctx: &egui::Context, theme: &Theme) {
+        let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
+        let before = self.viewers.len();
+        self.viewers.retain_mut(|w| w.show(ctx, &env));
+        if self.viewers.len() < before {
+            // Back to the file list.
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+        }
+    }
 
     /// Adds up the sizes of folders `names` of the active panel's folder.
     /// `quiet`: nothing is said if the plugin can't (Space on a folder).
@@ -2026,6 +2157,19 @@ impl XcmdApp {
 
     fn run(&mut self, ctx: &egui::Context, cmd: CommandId) {
         let a = self.active;
+        // Commands that change the side the quick view covers close it, so
+        // that side's list is seen again.
+        if let Some(pane) = &self.pane {
+            let closes = match cmd {
+                CommandId::SwapPanels | CommandId::MirrorPanel | CommandId::MoveTabToOtherPanel => true,
+                CommandId::FolderToLeft | CommandId::DrivesLeft => pane.side == 0,
+                CommandId::FolderToRight | CommandId::DrivesRight => pane.side == 1,
+                _ => false,
+            };
+            if closes {
+                self.close_quick_view();
+            }
+        }
         match cmd {
             CommandId::ShowPalette => {
                 self.status.close();
@@ -2070,7 +2214,11 @@ impl XcmdApp {
             CommandId::SelectPattern => self.start_select(ctx, true),
             CommandId::DeselectPattern => self.start_select(ctx, false),
             CommandId::DeletePermanently => self.start_delete(ctx, true),
+            // With the quick view open, Tab goes between it and the list.
+            CommandId::SwitchPanel if self.pane.is_some() => self.viewer_focus = !self.viewer_focus,
             CommandId::SwitchPanel => self.active = 1 - a,
+            CommandId::View => self.view_command(ctx),
+            CommandId::QuickView => self.toggle_quick_view(ctx),
             CommandId::DrivesLeft => self.toggle_drives(0, true),
             CommandId::DrivesRight => self.toggle_drives(1, true),
             CommandId::SwapPanels => {
@@ -2188,6 +2336,8 @@ impl XcmdApp {
             || self.ops.iter().any(|o| o.win.embedded && o.dlg.has_focus)
             || self.settings_win.as_ref().is_some_and(|w| w.win.embedded && w.has_focus())
             || self.drives.is_open()
+            // A viewer window drawn inside the main window takes its keys.
+            || self.viewers.iter().any(|w| w.win.embedded)
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
@@ -2203,6 +2353,34 @@ impl XcmdApp {
                 crate::tabs::cancel_drag(ctx);
             }
             return;
+        }
+        // The quick view has the keyboard: its keys are its own, and typing
+        // doesn't start a search in the list. Other keys (Ctrl+P…) go on
+        // as usual.
+        if self.viewer_focus && self.pane.is_none() {
+            self.viewer_focus = false;
+        }
+        if self.viewer_focus {
+            let mut actions = Vec::new();
+            if let Some(pane) = &mut self.pane {
+                ctx.input_mut(|i| {
+                    i.events.retain(|e| match e {
+                        egui::Event::Key { key, pressed: true, modifiers, .. } => match pane.viewer.key(*key, *modifiers, false) {
+                            Some(a) => {
+                                actions.extend(a);
+                                false
+                            }
+                            None => true,
+                        },
+                        egui::Event::Text(_) => false,
+                        _ => true,
+                    })
+                });
+            }
+            for a in actions {
+                self.mouse_mode = false;
+                self.pane_action(ctx, a);
+            }
         }
         // Take our keys out of this frame's input, in the order they were
         // pressed, so e.g. "Down, Down, Enter" typed quickly is not reordered.
@@ -2829,6 +3007,7 @@ impl eframe::App for XcmdApp {
         }
         self.wheel_zoom(ctx);
         self.handle_keys(ctx);
+        self.follow_cursor();
         let theme = self.theme.clone();
         // "Sort by …" for each sortable column of the plugin.
         let sort_commands: Vec<DynCommand> = self
@@ -2849,6 +3028,7 @@ impl eframe::App for XcmdApp {
         self.show_prompts(ctx, &theme);
         self.show_ops(ctx, &theme);
         self.show_settings(ctx, &theme);
+        self.show_viewers(ctx, &theme);
         if let Some(v) = self.focus_viewport.take() {
             ctx.send_viewport_cmd_to(v, egui::ViewportCommand::Focus);
         }
@@ -2856,6 +3036,8 @@ impl eframe::App for XcmdApp {
 
         let mut actions: Vec<(usize, PanelAction)> = Vec::new();
         let mut tab_actions: Vec<(usize, TabAction)> = Vec::new();
+        let mut pane_actions: Vec<viewer::Action> = Vec::new();
+        let viewer_focus = self.viewer_focus;
         self.external_drops(ctx);
         // Items dragged from a panel, if any (a drop onto a tab takes them).
         let dragged = crate::panel::dragged(ctx);
@@ -2873,6 +3055,7 @@ impl eframe::App for XcmdApp {
                 let active = self.active;
                 let hover = self.mouse_mode;
                 let sides = &mut self.sides;
+                let pane = &mut self.pane;
                 // Two panels with a splitter in the gap between them: drag it
                 // to resize, double-click it to make them equal again.
                 let full = ui.available_rect_before_wrap();
@@ -2927,6 +3110,12 @@ impl eframe::App for XcmdApp {
                     drive_buttons[i] = bar.drives_button;
                     let attached = bar.attached;
                     side.cur_mut().tab_target = bar.current_target;
+                    // The quick view covers this side's list.
+                    if let Some(pane) = pane.as_mut().filter(|p| p.side == i) {
+                        let look = Look { theme: &theme, focused: viewer_focus, in_window: false, attached };
+                        pane_actions.extend(pane.viewer.show(col, look));
+                        continue;
+                    }
                     let pos = (n > 1).then_some((side.current + 1, n));
                     for a in side.cur_mut().show(col, i, pos, attached, i == active, hover, &theme) {
                         actions.push((i, a));
@@ -2941,6 +3130,7 @@ impl eframe::App for XcmdApp {
 
         for (i, a) in tab_actions {
             self.active = i;
+            self.viewer_focus = false;
             match a {
                 TabAction::Activate(t) => self.activate_tab(i, t),
                 TabAction::Close(t) => self.close_tab(i, t),
@@ -2959,7 +3149,15 @@ impl eframe::App for XcmdApp {
                 }
             }
         }
+        // A click anywhere else takes the keyboard from the quick view.
+        if ctx.input(|i| i.pointer.any_pressed()) && !pane_actions.contains(&viewer::Action::Focus) {
+            self.viewer_focus = false;
+        }
+        for a in pane_actions {
+            self.pane_action(ctx, a);
+        }
         for (i, a) in actions {
+            self.viewer_focus = false;
             match a {
                 PanelAction::Focus => self.active = i,
                 PanelAction::Activate => {
@@ -2996,6 +3194,9 @@ impl eframe::App for XcmdApp {
             self.go_history(self.active, back);
         }
 
+        if self.follow_cursor() {
+            ctx.request_repaint();
+        }
         self.keep_focus_on_cursor(ctx);
         self.save_zoom_if_changed(ctx);
         self.track_window(ctx);
@@ -3290,6 +3491,8 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
         Key::Escape => KeyAction::Escape,
         Key::F1 => R(C::ShowPalette),
         Key::F2 => R(C::Rename),
+        Key::F3 if m.shift => R(C::QuickView),
+        Key::F3 => R(C::View),
         Key::F5 if m.shift => R(C::CopyHere),
         Key::F5 => R(C::Copy),
         Key::F6 if m.shift => R(C::MoveHere),
@@ -3415,6 +3618,8 @@ mod key_tests {
         assert!(matches!(key_action(Key::Comma, ctrl()), Some(KeyAction::Run(CommandId::OpenSettings))));
         let shift = Modifiers { shift: true, ..Default::default() };
         assert!(matches!(key_action(Key::F7, none), Some(KeyAction::Run(CommandId::NewFolder))));
+        assert!(matches!(key_action(Key::F3, none), Some(KeyAction::Run(CommandId::View))));
+        assert!(matches!(key_action(Key::F3, Modifiers::SHIFT), Some(KeyAction::Run(CommandId::QuickView))));
         assert!(matches!(key_action(Key::F6, shift), Some(KeyAction::Run(CommandId::MoveHere))));
         assert!(matches!(key_action(Key::F5, shift), Some(KeyAction::Run(CommandId::CopyHere))));
         assert!(matches!(key_action(Key::F2, none), Some(KeyAction::Run(CommandId::Rename))));

@@ -10,6 +10,7 @@
 //! * [`select`] — selecting items by wildcard pattern.
 //! * [`search`] — quick search and the panel filter: matching names as typed.
 //! * [`edit`] — the one-line text of the search box, with a caret and a selection.
+//! * [`view`] — the file viewer's model: reading parts of files, the line map.
 
 pub mod cache;
 pub mod edit;
@@ -18,5 +19,6 @@ pub mod listing;
 pub mod path;
 pub mod search;
 pub mod select;
+pub mod view;
 
 pub use xcmd_protocol as protocol;

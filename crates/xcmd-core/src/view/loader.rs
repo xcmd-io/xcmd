@@ -1,0 +1,298 @@
+//! The viewer's background thread: opens files and reads the blocks the
+//! viewer asks for, so the UI thread never waits for the disk.
+//!
+//! The newest request wins. Opening another file abandons what was being
+//! read for the one before (holding ↓ through a thousand files opens the
+//! last one, not a thousand). Between two blocks the thread looks for new
+//! requests, so the block on screen is read before anything else.
+//!
+//! When it has nothing else to do, the thread reads small files (up to
+//! [`INDEX_ALL`]) to the end, so their line counts are exact. Larger files
+//! are only read where the viewer looks.
+
+use std::collections::VecDeque;
+use std::io;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, SystemTime};
+
+use super::detect::{detect, Detected};
+use super::doc::{Doc, BLOCK};
+use super::source::{ByteSource, LocalFile};
+use crate::host::Waker;
+
+/// Files up to this size are read to the end in the background.
+pub const INDEX_ALL: u64 = 4 * 1024 * 1024;
+
+/// One file opened in a viewer.
+pub struct FileView {
+    pub path: PathBuf,
+    state: Mutex<FileState>,
+}
+
+#[allow(clippy::large_enum_variant)] // there is one per viewer
+pub enum FileState {
+    Opening,
+    Open {
+        doc: Doc,
+        detected: Detected,
+        modified: Option<SystemTime>,
+        /// A block could not be read (shown, the rest goes on).
+        error: Option<String>,
+    },
+    Failed(String),
+}
+
+impl FileView {
+    pub fn state(&self) -> MutexGuard<'_, FileState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn is_opening(&self) -> bool {
+        matches!(*self.state(), FileState::Opening)
+    }
+}
+
+enum Msg {
+    Open(Arc<FileView>),
+    /// Blocks to read for this file, most wanted first.
+    Want(Arc<FileView>, Vec<u64>),
+}
+
+pub struct Loader {
+    tx: Sender<Msg>,
+}
+
+impl Loader {
+    /// Starts the thread; `waker` is called whenever something new can be
+    /// shown.
+    pub fn new(waker: Waker) -> Self {
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("xcmd-viewer".into())
+            .spawn(move || Worker { rx, waker, file: None, queue: VecDeque::new() }.run())
+            .expect("viewer thread");
+        Loader { tx }
+    }
+
+    /// Starts opening `path`; what was being read for other files is dropped.
+    pub fn open(&self, path: PathBuf) -> Arc<FileView> {
+        let view = Arc::new(FileView { path, state: Mutex::new(FileState::Opening) });
+        let _ = self.tx.send(Msg::Open(view.clone()));
+        view
+    }
+
+    /// Asks for blocks of `view`'s file, most wanted first. Replaces what was
+    /// asked for before.
+    pub fn want(&self, view: &Arc<FileView>, blocks: Vec<u64>) {
+        let _ = self.tx.send(Msg::Want(view.clone(), blocks));
+    }
+}
+
+struct Worker {
+    rx: Receiver<Msg>,
+    waker: Waker,
+    file: Option<(Arc<FileView>, Box<dyn ByteSource>)>,
+    queue: VecDeque<u64>,
+}
+
+impl Worker {
+    fn run(mut self) {
+        loop {
+            // Wait for work, unless there is some.
+            let idle = self.queue.is_empty() && self.index_next().is_none();
+            let msg = if idle {
+                match self.rx.recv() {
+                    Ok(m) => Some(m),
+                    Err(_) => return,
+                }
+            } else {
+                match self.rx.try_recv() {
+                    Ok(m) => Some(m),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            };
+            if let Some(m) = msg {
+                // Take everything waiting: only the newest matters.
+                let mut msgs = vec![m];
+                loop {
+                    match self.rx.recv_timeout(Duration::ZERO) {
+                        Ok(m) => msgs.push(m),
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                self.take(msgs);
+                continue;
+            }
+            if let Some(b) = self.queue.pop_front() {
+                self.read_block(b);
+            } else if let Some(b) = self.index_next() {
+                self.read_block(b);
+            }
+        }
+    }
+
+    fn take(&mut self, msgs: Vec<Msg>) {
+        let newest_open = msgs.iter().rposition(|m| matches!(m, Msg::Open(_)));
+        if let Some(i) = newest_open {
+            let Msg::Open(view) = &msgs[i] else { unreachable!() };
+            self.open(view.clone());
+        }
+        let current = self.file.as_ref().map(|(v, _)| v.clone());
+        let want = msgs.into_iter().rev().find_map(|m| match m {
+            Msg::Want(v, blocks) if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &v)) => Some(blocks),
+            _ => None,
+        });
+        if let Some(blocks) = want {
+            self.queue = blocks.into();
+        }
+    }
+
+    fn open(&mut self, view: Arc<FileView>) {
+        self.file = None;
+        self.queue.clear();
+        let opened = LocalFile::open(&view.path).and_then(|mut f| {
+            let len = f.len();
+            let mut head = vec![0; (len as usize).min(BLOCK)];
+            let n = f.read_at(0, &mut head)?;
+            head.truncate(n);
+            Ok((f, head))
+        });
+        match opened {
+            Ok((f, head)) => {
+                let modified = std::fs::metadata(&view.path).and_then(|m| m.modified()).ok();
+                let detected = detect(&head);
+                let mut doc = Doc::new(f.len(), detected.encoding);
+                if !head.is_empty() {
+                    doc.insert(0, head.into());
+                }
+                *view.state() = FileState::Open { doc, detected, modified, error: None };
+                self.file = Some((view, Box::new(f)));
+            }
+            Err(e) => *view.state() = FileState::Failed(message(&e)),
+        }
+        (self.waker)();
+    }
+
+    /// The next block to read for the line count of a small file.
+    fn index_next(&self) -> Option<u64> {
+        let (view, _) = self.file.as_ref()?;
+        let FileState::Open { doc, .. } = &*view.state() else { return None };
+        if doc.len() > INDEX_ALL || doc.fully_known() {
+            return None;
+        }
+        (0..doc.n_blocks()).find(|&b| !doc.is_known(b))
+    }
+
+    fn read_block(&mut self, b: u64) {
+        let Some((view, src)) = self.file.as_mut() else { return };
+        {
+            let FileState::Open { doc, .. } = &*view.state() else { return };
+            if b >= doc.n_blocks() || doc.is_cached(b) {
+                return;
+            }
+        }
+        let start = b * BLOCK as u64;
+        let len = (src.len() - start).min(BLOCK as u64) as usize;
+        let mut buf = vec![0; len];
+        let result = src.read_at(start, &mut buf);
+        let mut state = view.state();
+        if let FileState::Open { doc, error, .. } = &mut *state {
+            match result {
+                Ok(n) if n == len => doc.insert(b, buf.into()),
+                Ok(_) => *error = Some("The file got shorter while it was being read".into()),
+                Err(e) => *error = Some(message(&e)),
+            }
+        }
+        drop(state);
+        (self.waker)();
+    }
+}
+
+fn message(e: &io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::NotFound => "The file is gone".into(),
+        io::ErrorKind::PermissionDenied => "Access denied".into(),
+        _ => e.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn wait_for(view: &FileView, done: impl Fn(&FileState) -> bool) {
+        for _ in 0..500 {
+            if done(&view.state()) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out");
+    }
+
+    #[test]
+    fn opens_reads_and_indexes() {
+        let dir = std::env::temp_dir().join(format!("xcmd-view-loader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("small.txt");
+        std::fs::write(&small, "hello\n".repeat(50_000)).unwrap(); // 300 KB: read to the end
+        let big = dir.join("big.log");
+        std::fs::write(&big, "0123456789\n".repeat(600_000)).unwrap(); // 6.6 MB: read where asked
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let w = wakes.clone();
+        let loader = Loader::new(Arc::new(move || {
+            w.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        let v = loader.open(small.clone());
+        wait_for(&v, |s| matches!(s, FileState::Open { doc, .. } if doc.fully_known()));
+        if let FileState::Open { doc, detected, .. } = &mut *v.state() {
+            assert_eq!(detected.kind, super::super::detect::Kind::Text);
+            assert_eq!(doc.line_count(), Some(50_000));
+            assert_eq!(doc.total_rows(), 50_000.0);
+        }
+        assert!(wakes.load(Ordering::Relaxed) > 0);
+
+        let v = loader.open(big);
+        wait_for(&v, |s| matches!(s, FileState::Open { .. }));
+        loader.want(&v, vec![50, 51]);
+        wait_for(&v, |s| matches!(s, FileState::Open { doc, .. } if doc.is_cached(50) && doc.is_cached(51)));
+        thread::sleep(Duration::from_millis(30));
+        if let FileState::Open { doc, .. } = &mut *v.state() {
+            assert!(!doc.fully_known(), "big files are not read greedily");
+            assert!((doc.total_rows() - 600_000.0).abs() < 600.0, "{}", doc.total_rows());
+        }
+
+        let gone = loader.open(dir.join("missing.txt"));
+        wait_for(&gone, |s| matches!(s, FileState::Failed(m) if m == "The file is gone"));
+        let folder = loader.open(dir.clone());
+        wait_for(&folder, |s| matches!(s, FileState::Failed(_)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_newest_file_wins() {
+        let dir = std::env::temp_dir().join(format!("xcmd-view-newest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths: Vec<_> = (0..200)
+            .map(|i| {
+                let p = dir.join(format!("{i}.txt"));
+                std::fs::write(&p, format!("file {i}\n")).unwrap();
+                p
+            })
+            .collect();
+        let loader = Loader::new(Arc::new(|| {}));
+        let views: Vec<_> = paths.iter().map(|p| loader.open(p.clone())).collect();
+        let last = views.last().unwrap();
+        wait_for(last, |s| matches!(s, FileState::Open { .. }));
+        let opened = views.iter().filter(|v| !v.is_opening()).count();
+        assert!(opened < 200, "files passed over are skipped ({opened} opened)");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

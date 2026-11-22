@@ -1773,7 +1773,7 @@ pub fn arc(center: Pos2, radius: f32, from: f32, to: f32) -> Vec<Pos2> {
 /// The panel's surface and border. `attached`: the current tab's left and
 /// right edge, where the border stays open so the tab joins the panel; a
 /// tab at the panel's left edge squares that corner.
-fn outline(painter: &egui::Painter, outer: Rect, attached: Option<(f32, f32)>, fill: Color32, stroke: Stroke) {
+pub(crate) fn outline(painter: &egui::Painter, outer: Rect, attached: Option<(f32, f32)>, fill: Color32, stroke: Stroke) {
     let r = PANEL_ROUND;
     let square = attached.is_some_and(|(x0, _)| x0 <= outer.left() + 0.5);
     let nw = if square { 0.0 } else { r };
