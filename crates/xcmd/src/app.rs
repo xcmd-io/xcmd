@@ -176,6 +176,9 @@ pub struct XcmdApp {
     settings_dirty: Option<Instant>,
     /// Opens files with their default apps.
     opener: crate::os_open::Opener,
+    /// The last key pressed was an Alt shortcut (Alt+., Alt+←…): the text
+    /// Windows makes of it (a ".") is not typing.
+    after_alt_key: bool,
 }
 
 /// Finds the local plugin: the standalone executable next to xcmd if
@@ -290,6 +293,7 @@ impl XcmdApp {
             zoom_wheel: 0.0,
             settings_dirty: None,
             opener: crate::os_open::Opener::new(cc.egui_ctx.clone()),
+            after_alt_key: false,
         };
         for (side, path) in start {
             app.navigate(side, path, None);
@@ -1952,9 +1956,23 @@ impl XcmdApp {
         // box opens and closes along the way.
         let mut inputs = Vec::new();
         let mut boxed = self.panel(self.active).search.is_some();
+        let mut after_alt_key = self.after_alt_key;
         ctx.input_mut(|i| {
             let held = i.modifiers;
             i.events.retain(|e| {
+                // The text of an Alt shortcut (Windows sends "." after
+                // Alt+.) neither opens nor goes into the search box. AltGr
+                // (Ctrl+Alt) types characters as usual.
+                match e {
+                    egui::Event::Text(_) if after_alt_key => {
+                        after_alt_key = false;
+                        return false;
+                    }
+                    egui::Event::Key { pressed: true, modifiers: m, .. } => {
+                        after_alt_key = m.alt && !m.command && event_action(e, held).is_some();
+                    }
+                    _ => {}
+                }
                 let (action, typed) = (event_action(e, held), box_input(e));
                 // Ours: what acts in a list, any text (it may start a
                 // search), and while a box takes typing what it uses. Other
@@ -1975,6 +1993,7 @@ impl XcmdApp {
                 }
             })
         });
+        self.after_alt_key = after_alt_key;
         if !inputs.is_empty() {
             self.mouse_mode = false;
         }
@@ -2836,7 +2855,10 @@ fn starts_search(t: &str) -> bool {
 /// Shift+Delete here: there is no text to cut in the panels.
 fn event_action(e: &egui::Event, held: Modifiers) -> Option<KeyAction> {
     match e {
-        egui::Event::Key { key, pressed: true, modifiers, .. } => key_action(*key, *modifiers),
+        // With Shift, "." can arrive as ">", which has no key of its own:
+        // Cmd+Shift+. (macOS) is found by the key's place instead.
+        egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => key_action(*key, *modifiers)
+            .or_else(|| physical_key.filter(|k| *k == Key::Period).and_then(|k| key_action(k, *modifiers))),
         egui::Event::Cut if held.shift && !held.command => key_action(Key::Delete, held),
         // Typed `+`, `-`, `*` (also on the numpad), as in Total Commander.
         egui::Event::Text(t) if !held.command => match t.as_str() {
@@ -2858,6 +2880,8 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
             Key::ArrowUp if !m.command => Some(R(C::GoUp)),
             Key::ArrowLeft if !m.command => Some(R(C::Back)),
             Key::ArrowRight if !m.command => Some(R(C::Forward)),
+            // As in Dolphin and Midnight Commander.
+            Key::Period if !m.command => Some(R(C::ToggleHidden)),
             _ => None,
         };
     }
@@ -2866,7 +2890,10 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
             Key::P => R(C::ShowPalette), // Ctrl+P and Ctrl+Shift+P
             Key::L => R(C::GoTo),
             Key::R => R(C::Refresh),
-            Key::H => R(C::ToggleHidden),
+            // Ctrl+H, as in GNOME, KDE and others. On macOS Cmd+H hides the
+            // app, so there it is Cmd+Shift+., as in Finder.
+            Key::H if !cfg!(target_os = "macos") => R(C::ToggleHidden),
+            Key::Period if m.shift && cfg!(target_os = "macos") => R(C::ToggleHidden),
             Key::U => R(C::SwapPanels),
             Key::T if m.shift => R(C::ReopenTab),
             Key::A if m.shift => R(C::DeselectAll),
@@ -3068,6 +3095,15 @@ mod key_tests {
         assert!(matches!(event_action(&text("*"), none), Some(KeyAction::Run(CommandId::InvertSelection))));
         assert!(event_action(&text("a"), none).is_none());
         assert!(matches!(key_action(Key::F, ctrl()), Some(KeyAction::Run(CommandId::Filter))));
+        assert!(matches!(key_action(Key::Period, alt), Some(KeyAction::Run(CommandId::ToggleHidden))));
+        let ctrl_shift_period = Modifiers { shift: true, ..ctrl() };
+        if cfg!(target_os = "macos") {
+            assert!(key_action(Key::H, ctrl()).is_none(), "Cmd+H is the system's: hide the app");
+            assert!(matches!(key_action(Key::Period, ctrl_shift_period), Some(KeyAction::Run(CommandId::ToggleHidden))));
+        } else {
+            assert!(matches!(key_action(Key::H, ctrl()), Some(KeyAction::Run(CommandId::ToggleHidden))));
+            assert!(key_action(Key::Period, ctrl_shift_period).is_none());
+        }
         assert!(matches!(key_action(Key::Escape, none), Some(KeyAction::Escape)));
     }
 

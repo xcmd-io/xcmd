@@ -110,6 +110,10 @@ struct Entry<'a> {
     keys: &'a str,
 }
 
+/// The keys that show or hide hidden files: on macOS Finder's, since
+/// Cmd+H hides the app there.
+pub const HIDDEN_KEYS: &str = if cfg!(target_os = "macos") { "Cmd+Shift+., Alt+." } else { "Ctrl+H, Alt+." };
+
 pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::Open, title: "Open selected item", keys: "Enter, Ctrl+PgDn" },
     Command { id: CommandId::GoUp, title: "Go to parent folder", keys: "Backspace, Ctrl+PgUp" },
@@ -148,7 +152,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::MoveTabLeft, title: "Move tab left", keys: "Ctrl+Shift+PgUp" },
     Command { id: CommandId::MoveTabRight, title: "Move tab right", keys: "Ctrl+Shift+PgDn" },
     Command { id: CommandId::MoveTabToOtherPanel, title: "Move tab to other panel", keys: "" },
-    Command { id: CommandId::ToggleHidden, title: "Toggle hidden files", keys: "Ctrl+H" },
+    Command { id: CommandId::ToggleHidden, title: "Toggle hidden files", keys: HIDDEN_KEYS },
     Command { id: CommandId::ToggleTheme, title: "Toggle light / dark theme", keys: "" },
     Command { id: CommandId::SetTheme(ThemeMode::System), title: "Theme: follow system", keys: "" },
     Command { id: CommandId::SetTheme(ThemeMode::Light), title: "Theme: light", keys: "" },

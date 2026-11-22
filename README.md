@@ -374,7 +374,7 @@ XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 | `+`, `-`, `*`               | Select / deselect by pattern, invert |
 | `F8`, `Del`                 | Delete (to the Recycle Bin / Trash) |
 | `Shift+F8`, `Shift+Del`     | Delete permanently             |
-| `Ctrl+H`                    | Show/hide hidden files         |
+| `Ctrl+H` (macOS: `Cmd+Shift+.`), `Alt+.` | Show/hide hidden files |
 | `Ctrl+U`                    | Swap panels                    |
 | `Ctrl+←` / `Ctrl+→`         | Open the folder under the cursor in the left / right panel (see below) |
 | `Ctrl+T`                    | New tab (same folder)          |

@@ -530,7 +530,11 @@ fn item(
             theme,
             first,
             e.title,
-            "Also list files and folders marked hidden, such as those whose name starts with a dot. Ctrl+H.",
+            if cfg!(target_os = "macos") {
+                "Also list files and folders marked hidden, such as those whose name starts with a dot. Cmd+Shift+. or Alt+."
+            } else {
+                "Also list files and folders marked hidden, such as those whose name starts with a dot. Ctrl+H or Alt+."
+            },
             40.0,
             |ui| {
                 if switch(ui, theme, v.show_hidden, e.title).clicked() {

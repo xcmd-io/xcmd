@@ -23,6 +23,9 @@ pub const ROW_H: f32 = 20.0;
 const HEADER_H: f32 = 38.0;
 const COLUMNS_H: f32 = 24.0;
 const FOOTER_H: f32 = 26.0;
+/// The message for a folder with nothing but hidden items.
+const ONLY_HIDDEN: &str =
+    if cfg!(target_os = "macos") { "Only hidden items (Cmd+Shift+. to show)" } else { "Only hidden items (Ctrl+H to show)" };
 /// While a folder is loading, re-sort at most this often.
 const REFRESH_EVERY: Duration = Duration::from_millis(100);
 /// Clickable but never takes keyboard focus (keys are handled globally).
@@ -929,7 +932,7 @@ impl Panel {
             let msg = match &self.listing.state {
                 _ if self.listing.stats().filtered > 0 && !self.listing.is_loading() => "Nothing matches the filter",
                 LoadState::Loading => "Loading…",
-                LoadState::Complete if self.listing.stats().hidden > 0 => "Only hidden items (Ctrl+H to show)",
+                LoadState::Complete if self.listing.stats().hidden > 0 => ONLY_HIDDEN,
                 LoadState::Complete => "This folder is empty",
                 LoadState::Cancelled => "Reading was cancelled (F5 to read again)",
                 LoadState::Failed(_) => "Could not read this folder",
