@@ -6,7 +6,7 @@ use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{mpsc, Notify, OnceCell};
+use tokio::sync::{mpsc, Notify};
 use xcmd_protocol::{
     code, op, ColumnDef, ColumnType, NameRules, PluginInfo, Request, Response, PROTOCOL_VERSION,
 };
@@ -89,7 +89,7 @@ fn main() -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let client = Arc::new(OnceCell::new());
+    let client = s3::Clients::default();
     let jobs: Jobs = Arc::default();
     let stdin = io::stdin();
     for line in stdin.lock().lines() {

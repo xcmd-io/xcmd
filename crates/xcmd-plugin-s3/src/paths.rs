@@ -6,7 +6,10 @@ pub fn normalize(path: &str, base: Option<&str>) -> Result<String, String> {
     } else if let Some(rest) = path.strip_prefix("~/") {
         format!("/{rest}")
     } else if let Some(rest) = path.strip_prefix("s3://") {
-        format!("/{rest}")
+        let profile = base
+            .and_then(profile)
+            .ok_or_else(|| "An S3 URL needs a profile as its base".to_owned())?;
+        format!("/{profile}/{rest}")
     } else if path.starts_with('/') {
         path.to_owned()
     } else {
@@ -41,8 +44,32 @@ pub fn parent(path: &str) -> Option<String> {
     }
 }
 
+pub fn profile(path: &str) -> Option<&str> {
+    let first = path.strip_prefix('/')?.split('/').next()?;
+    first.starts_with('@').then_some(first)
+}
+
+pub fn profile_name(component: &str) -> Result<String, String> {
+    let encoded = component
+        .strip_prefix('@')
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "An AWS profile is required".to_owned())?;
+    let name =
+        urlencoding::decode(encoded).map_err(|error| format!("Invalid profile name: {error}"))?;
+    if profile_component(&name) != component {
+        return Err("Invalid AWS profile path".into());
+    }
+    Ok(name.into_owned())
+}
+
+pub fn profile_component(name: &str) -> String {
+    format!("@{}", urlencoding::encode(name))
+}
+
 pub fn bucket_prefix(path: &str) -> Option<(&str, String)> {
     let mut parts = path.strip_prefix('/')?.splitn(2, '/');
+    let _profile = parts.next()?;
+    let mut parts = parts.next()?.splitn(2, '/');
     let bucket = parts.next()?;
     if bucket.is_empty() {
         return None;
@@ -67,15 +94,23 @@ mod tests {
             normalize("~/bucket/a", Some("/other")).unwrap(),
             "/bucket/a"
         );
-        assert_eq!(normalize("s3://bucket/a", None).unwrap(), "/bucket/a");
+        assert_eq!(
+            normalize("s3://bucket/a", Some("/@default")).unwrap(),
+            "/@default/bucket/a"
+        );
+        assert!(normalize("s3://bucket/a", None).is_err());
         assert!(normalize("bucket", None).is_err());
         assert_eq!(parent("/bucket/a"), Some("/bucket".into()));
         assert_eq!(parent("/bucket"), Some("/".into()));
         assert_eq!(parent("/"), None);
         assert_eq!(
-            bucket_prefix("/bucket/a/b"),
+            bucket_prefix("/@default/bucket/a/b"),
             Some(("bucket", "a/b/".into()))
         );
         assert_eq!(bucket_prefix("/"), None);
+        assert_eq!(
+            profile_name(&profile_component("work/profile")).unwrap(),
+            "work/profile"
+        );
     }
 }

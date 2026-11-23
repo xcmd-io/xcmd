@@ -9,7 +9,7 @@ use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, EncodingType};
 use aws_sdk_s3::Client;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use tokio::sync::{mpsc, OnceCell};
+use tokio::sync::{mpsc, Mutex, OnceCell};
 use xcmd_protocol::{
     ask, code, root, Choice, Entry, Kind, NameRules, Request, Response, Root, Value,
 };
@@ -71,28 +71,72 @@ fn sdk_error<E: ProvideErrorMetadata + fmt::Display + fmt::Debug>(error: SdkErro
     }
 }
 
-async fn client(cell: &OnceCell<Client>) -> Result<&Client, Failure> {
-    cell.get_or_try_init(|| async {
-        let config = aws_config::defaults(BehaviorVersion::latest()).load().await;
-        if config.region().is_none() {
-            return Err(Failure::other(
-                "S3 region is not configured; set AWS_REGION or an AWS profile region",
-            ));
-        }
-        let mut builder = aws_sdk_s3::config::Builder::from(&config);
-        if let Ok(endpoint) = std::env::var("XCMD_S3_ENDPOINT") {
-            if endpoint.is_empty() {
-                return Err(Failure::other("XCMD_S3_ENDPOINT must not be empty"));
-            }
-            builder = builder.endpoint_url(endpoint).force_path_style(true);
-        } else if std::env::var_os("AWS_ENDPOINT_URL_S3").is_some()
-            || std::env::var_os("AWS_ENDPOINT_URL").is_some()
-        {
-            builder = builder.force_path_style(true);
-        }
-        Ok(Client::from_conf(builder.build()))
-    })
+pub type Clients = Arc<Mutex<HashMap<String, Arc<OnceCell<Client>>>>>;
+
+#[allow(deprecated)]
+async fn profiles() -> Result<Vec<String>, Failure> {
+    let profiles = aws_config::profile::parser::load(
+        &aws_types::os_shim_internal::Fs::real(),
+        &aws_types::os_shim_internal::Env::real(),
+        &aws_config::profile::profile_file::ProfileFiles::default(),
+        None,
+    )
     .await
+    .map_err(|error| Failure::other(format!("Cannot load AWS profiles: {error}")))?;
+    let mut names: Vec<_> = profiles.profiles().map(str::to_owned).collect();
+    names.sort();
+    Ok(names)
+}
+
+async fn client(clients: &Clients, path: &str) -> Result<Client, Failure> {
+    let component = paths::profile(path)
+        .ok_or_else(|| Failure::new(code::INVALID_PATH, "An AWS profile is required"))?;
+    let profile =
+        paths::profile_name(component).map_err(|error| Failure::new(code::INVALID_PATH, error))?;
+    let cell = {
+        let mut clients = clients.lock().await;
+        clients.entry(profile.clone()).or_default().clone()
+    };
+    let value = cell
+        .get_or_try_init(|| async {
+            if !profiles().await?.contains(&profile) {
+                return Err(Failure::new(
+                    code::NOT_FOUND,
+                    format!("AWS profile {profile:?} was not found"),
+                ));
+            }
+            let config = aws_config::defaults(BehaviorVersion::latest())
+                .profile_name(&profile)
+                .load()
+                .await;
+            if config.region().is_none() {
+                return Err(Failure::other(
+                    "S3 region is not configured; set AWS_REGION or an AWS profile region",
+                ));
+            }
+            let provider_config = aws_config::provider_config::ProviderConfig::without_region()
+                .with_region(config.region().cloned())
+                .with_behavior_version(Some(BehaviorVersion::latest()));
+            let credentials = aws_config::profile::ProfileFileCredentialsProvider::builder()
+                .configure(&provider_config)
+                .profile_name(&profile)
+                .build();
+            let mut builder =
+                aws_sdk_s3::config::Builder::from(&config).credentials_provider(credentials);
+            if let Ok(endpoint) = std::env::var("XCMD_S3_ENDPOINT") {
+                if endpoint.is_empty() {
+                    return Err(Failure::other("XCMD_S3_ENDPOINT must not be empty"));
+                }
+                builder = builder.endpoint_url(endpoint).force_path_style(true);
+            } else if std::env::var_os("AWS_ENDPOINT_URL_S3").is_some()
+                || std::env::var_os("AWS_ENDPOINT_URL").is_some()
+            {
+                builder = builder.force_path_style(true);
+            }
+            Ok(Client::from_conf(builder.build()))
+        })
+        .await?;
+    Ok(value.clone())
 }
 
 async fn cancellable<T>(
@@ -231,7 +275,7 @@ async fn bucket_client(client: &Client, job: &Job, bucket: &str) -> Result<Clien
 }
 
 async fn list(
-    cell: &OnceCell<Client>,
+    clients: &Clients,
     job: &Job,
     id: u64,
     path: &str,
@@ -245,7 +289,17 @@ async fn list(
         path: path.clone(),
         parent: parent.clone(),
     });
-    let client = cancellable(job, client(cell)).await?;
+    if path == "/" {
+        let items = profiles()
+            .await?
+            .into_iter()
+            .map(|name| directory(paths::profile_component(&name)))
+            .collect();
+        send(Response::Items { id, items });
+        done(id, Some(path), parent, None);
+        return Ok(());
+    }
+    let client = &cancellable(job, client(clients, &path)).await?;
     if let Some((bucket, prefix)) = paths::bucket_prefix(&path) {
         let client = &bucket_client(client, job, bucket).await?;
         let mut token = None;
@@ -615,13 +669,16 @@ async fn validate_destination(
 fn location(path: &str) -> Result<(String, String, String), Failure> {
     let path = paths::normalize(path, None)
         .map_err(|message| Failure::new(code::INVALID_PATH, message))?;
+    let profile = paths::profile(&path)
+        .ok_or_else(|| Failure::new(code::INVALID_PATH, "An AWS profile is required"))?;
+    paths::profile_name(profile).map_err(|error| Failure::new(code::INVALID_PATH, error))?;
     let (bucket, prefix) = paths::bucket_prefix(&path)
         .ok_or_else(|| Failure::new(code::UNSUPPORTED, "Bucket operations are not supported"))?;
     Ok((path.clone(), bucket.to_owned(), prefix))
 }
 
 async fn read(
-    cell: &OnceCell<Client>,
+    clients: &Clients,
     job: &Job,
     id: u64,
     path: &str,
@@ -636,46 +693,79 @@ async fn read(
         return Err(Failure::other("Invalid metadata read"));
     }
     let (_, bucket, prefix) = location(path)?;
-    let key = prefix.strip_suffix('/').filter(|key| !key.is_empty())
+    let key = prefix
+        .strip_suffix('/')
+        .filter(|key| !key.is_empty())
         .ok_or_else(|| Failure::new(code::INVALID_PATH, "A bucket is not a file"))?;
-    let client = bucket_client(cancellable(job, client(cell)).await?, job, &bucket).await?;
+    let client = bucket_client(
+        &cancellable(job, client(clients, path)).await?,
+        job,
+        &bucket,
+    )
+    .await?;
     let (size, revision, bytes) = if length == 0 {
-        let object = head(&client, job, &bucket, key).await?
+        let object = head(&client, job, &bucket, key)
+            .await?
             .ok_or_else(|| Failure::new(code::NOT_FOUND, "Object not found"))?;
         (object.size as u64, object.etag, Vec::new())
     } else {
-        let revision = revision.filter(|r| !r.is_empty())
+        let revision = revision
+            .filter(|r| !r.is_empty())
             .ok_or_else(|| Failure::other("A revision is required for a ranged read"))?;
-        let end = offset.checked_add(length - 1)
+        let end = offset
+            .checked_add(length - 1)
             .ok_or_else(|| Failure::other("Read range is too large"))?;
         let mut response = cancellable(job, async {
-            client.get_object().bucket(&bucket).key(key)
-                .range(format!("bytes={offset}-{end}")).if_match(revision)
-                .send().await.map_err(|error| {
-                    if error.raw_response().is_some_and(|response| matches!(response.status().as_u16(), 409 | 412)) {
+            client
+                .get_object()
+                .bucket(&bucket)
+                .key(key)
+                .range(format!("bytes={offset}-{end}"))
+                .if_match(revision)
+                .send()
+                .await
+                .map_err(|error| {
+                    if error
+                        .raw_response()
+                        .is_some_and(|response| matches!(response.status().as_u16(), 409 | 412))
+                    {
                         Failure::other("S3 object changed while it was being viewed")
                     } else {
                         sdk_error(error)
                     }
                 })
-        }).await?;
+        })
+        .await?;
         if response.e_tag() != Some(revision) {
             return Err(Failure::other("S3 returned a different object revision"));
         }
-        let range = response.content_range().ok_or_else(|| Failure::other("S3 did not return a byte range"))?;
-        let (actual, total) = range.strip_prefix("bytes ").and_then(|r| r.split_once('/'))
+        let range = response
+            .content_range()
+            .ok_or_else(|| Failure::other("S3 did not return a byte range"))?;
+        let (actual, total) = range
+            .strip_prefix("bytes ")
+            .and_then(|r| r.split_once('/'))
             .ok_or_else(|| Failure::other("S3 returned an invalid byte range"))?;
         if actual != format!("{offset}-{end}") {
             return Err(Failure::other("S3 returned an unexpected byte range"));
         }
-        let size: u64 = total.parse().map_err(|_| Failure::other("S3 returned an invalid object size"))?;
+        let size: u64 = total
+            .parse()
+            .map_err(|_| Failure::other("S3 returned an invalid object size"))?;
         if size <= end {
             return Err(Failure::other("S3 returned an invalid object size"));
         }
         let mut bytes = Vec::with_capacity(length as usize);
         while let Some(chunk) = cancellable(job, async {
-            response.body.next().await.transpose().map_err(|e| Failure::other(format!("S3: {e}")))
-        }).await? {
+            response
+                .body
+                .next()
+                .await
+                .transpose()
+                .map_err(|e| Failure::other(format!("S3: {e}")))
+        })
+        .await?
+        {
             if chunk.len() > length as usize - bytes.len() {
                 return Err(Failure::other("S3 returned too many bytes"));
             }
@@ -686,7 +776,12 @@ async fn read(
         }
         (size, revision.to_owned(), bytes)
     };
-    send(Response::Data { id, size, revision, data: STANDARD.encode(bytes) });
+    send(Response::Data {
+        id,
+        size,
+        revision,
+        data: STANDARD.encode(bytes),
+    });
     done(id, None, None, None);
     Ok(())
 }
@@ -917,6 +1012,237 @@ fn copy_source(bucket: &str, key: &str) -> String {
     format!("/{bucket}/{}", urlencoding::encode(key))
 }
 
+async fn transfer_bytes(
+    client: &Client,
+    job: &Job,
+    bucket: &str,
+    source: &Object,
+    start: i64,
+    length: i64,
+) -> Result<Vec<u8>, Failure> {
+    let mut request = client
+        .get_object()
+        .bucket(bucket)
+        .key(&source.key)
+        .if_match(&source.etag);
+    if length > 0 {
+        request = request.range(format!("bytes={start}-{}", start + length - 1));
+    }
+    let mut response = cancellable(job, async { request.send().await.map_err(sdk_error) }).await?;
+    if response.e_tag() != Some(source.etag.as_str()) || response.content_length() != Some(length) {
+        return Err(Failure::other(format!(
+            "Source object {:?} changed during the copy",
+            source.key
+        )));
+    }
+    if length > 0 {
+        let expected = format!("bytes {start}-{}/{}", start + length - 1, source.size);
+        if response.content_range() != Some(expected.as_str()) {
+            return Err(Failure::other("S3 returned an unexpected source range"));
+        }
+    }
+    let mut bytes = Vec::with_capacity(length as usize);
+    while let Some(chunk) = cancellable(job, async {
+        response
+            .body
+            .next()
+            .await
+            .transpose()
+            .map_err(|error| Failure::other(format!("S3: {error}")))
+    })
+    .await?
+    {
+        if chunk.len() > length as usize - bytes.len() {
+            return Err(Failure::other("S3 returned too many source bytes"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() != length as usize {
+        return Err(Failure::other("S3 returned too few source bytes"));
+    }
+    Ok(bytes)
+}
+
+#[allow(deprecated, clippy::too_many_arguments)]
+async fn transfer_object(
+    src: &Client,
+    dst: &Client,
+    job: &Job,
+    src_bucket: &str,
+    source: &Object,
+    dst_bucket: &str,
+    dst_key: &str,
+    target: Option<&Object>,
+) -> Result<(), Failure> {
+    const PART_SIZE: i64 = 16 * 1024 * 1024;
+    const MAX_SIZE: i64 = 5 * 1024 * 1024 * 1024 * 1024;
+    if source.size > MAX_SIZE {
+        return Err(Failure::other("Object exceeds the maximum S3 object size"));
+    }
+    let head = cancellable(job, async {
+        src.head_object()
+            .bucket(src_bucket)
+            .key(&source.key)
+            .send()
+            .await
+            .map_err(sdk_error)
+    })
+    .await?;
+    if head.e_tag() != Some(source.etag.as_str()) || head.content_length() != Some(source.size) {
+        return Err(Failure::other(format!(
+            "Source object {:?} changed during the copy",
+            source.key
+        )));
+    }
+    if head.expires_string().is_some() && head.expires().is_none() {
+        return Err(Failure::other(format!(
+            "Cannot preserve the expiry of {:?}",
+            source.key
+        )));
+    }
+    let tags = cancellable(job, async {
+        src.get_object_tagging()
+            .bucket(src_bucket)
+            .key(&source.key)
+            .send()
+            .await
+            .map_err(sdk_error)
+    })
+    .await?
+    .tag_set()
+    .iter()
+    .map(|tag| {
+        format!(
+            "{}={}",
+            urlencoding::encode(tag.key()),
+            urlencoding::encode(tag.value())
+        )
+    })
+    .collect::<Vec<_>>()
+    .join("&");
+    if source.size <= PART_SIZE {
+        let bytes = transfer_bytes(src, job, src_bucket, source, 0, source.size).await?;
+        let mut put = dst
+            .put_object()
+            .bucket(dst_bucket)
+            .key(dst_key)
+            .body(aws_sdk_s3::primitives::ByteStream::from(bytes))
+            .set_metadata(head.metadata().cloned())
+            .set_content_type(head.content_type().map(str::to_owned))
+            .set_content_encoding(head.content_encoding().map(str::to_owned))
+            .set_content_language(head.content_language().map(str::to_owned))
+            .set_content_disposition(head.content_disposition().map(str::to_owned))
+            .set_cache_control(head.cache_control().map(str::to_owned))
+            .set_expires(head.expires().cloned())
+            .set_website_redirect_location(head.website_redirect_location().map(str::to_owned))
+            .set_server_side_encryption(head.server_side_encryption().cloned())
+            .set_ssekms_key_id(head.ssekms_key_id().map(str::to_owned))
+            .set_object_lock_mode(head.object_lock_mode().cloned())
+            .set_object_lock_retain_until_date(head.object_lock_retain_until_date().cloned())
+            .set_object_lock_legal_hold_status(head.object_lock_legal_hold_status().cloned())
+            .set_tagging((!tags.is_empty()).then_some(tags));
+        put = match target {
+            Some(target) => put.if_match(&target.etag),
+            None => put.if_none_match("*"),
+        };
+        cancellable(job, async { put.send().await.map_err(sdk_error) }).await?;
+        return Ok(());
+    }
+    let upload = cancellable(job, async {
+        dst.create_multipart_upload()
+            .bucket(dst_bucket)
+            .key(dst_key)
+            .set_metadata(head.metadata().cloned())
+            .set_content_type(head.content_type().map(str::to_owned))
+            .set_content_encoding(head.content_encoding().map(str::to_owned))
+            .set_content_language(head.content_language().map(str::to_owned))
+            .set_content_disposition(head.content_disposition().map(str::to_owned))
+            .set_cache_control(head.cache_control().map(str::to_owned))
+            .set_expires(head.expires().cloned())
+            .set_website_redirect_location(head.website_redirect_location().map(str::to_owned))
+            .set_server_side_encryption(head.server_side_encryption().cloned())
+            .set_ssekms_key_id(head.ssekms_key_id().map(str::to_owned))
+            .set_object_lock_mode(head.object_lock_mode().cloned())
+            .set_object_lock_retain_until_date(head.object_lock_retain_until_date().cloned())
+            .set_object_lock_legal_hold_status(head.object_lock_legal_hold_status().cloned())
+            .set_tagging((!tags.is_empty()).then_some(tags))
+            .send()
+            .await
+            .map_err(sdk_error)
+    })
+    .await?;
+    let upload_id = upload
+        .upload_id()
+        .ok_or_else(|| Failure::other("S3 omitted the multipart upload ID"))?;
+    let result: Result<(), Failure> = async {
+        let part_size = PART_SIZE.max((source.size + 9999) / 10000);
+        let mut start = 0;
+        let mut parts = Vec::new();
+        while start < source.size {
+            let length = part_size.min(source.size - start);
+            let bytes = transfer_bytes(src, job, src_bucket, source, start, length).await?;
+            let number = parts.len() as i32 + 1;
+            let part = cancellable(job, async {
+                dst.upload_part()
+                    .bucket(dst_bucket)
+                    .key(dst_key)
+                    .upload_id(upload_id)
+                    .part_number(number)
+                    .body(aws_sdk_s3::primitives::ByteStream::from(bytes))
+                    .send()
+                    .await
+                    .map_err(sdk_error)
+            })
+            .await?;
+            let etag = part
+                .e_tag()
+                .ok_or_else(|| Failure::other("S3 omitted the multipart upload ETag"))?;
+            parts.push(
+                CompletedPart::builder()
+                    .part_number(number)
+                    .e_tag(etag)
+                    .build(),
+            );
+            start += length;
+        }
+        let mut complete = dst
+            .complete_multipart_upload()
+            .bucket(dst_bucket)
+            .key(dst_key)
+            .upload_id(upload_id)
+            .multipart_upload(
+                CompletedMultipartUpload::builder()
+                    .set_parts(Some(parts))
+                    .build(),
+            );
+        complete = match target {
+            Some(target) => complete.if_match(&target.etag),
+            None => complete.if_none_match("*"),
+        };
+        cancellable(job, async { complete.send().await.map_err(sdk_error) }).await?;
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        if let Err(abort) = dst
+            .abort_multipart_upload()
+            .bucket(dst_bucket)
+            .key(dst_key)
+            .upload_id(upload_id)
+            .send()
+            .await
+        {
+            return Err(Failure::other(format!(
+                "{}; could not abort multipart upload: {}",
+                error.message,
+                sdk_error(abort).message
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn copy_object(
     src_client: &Client,
@@ -927,8 +1253,15 @@ async fn copy_object(
     dst_bucket: &str,
     dst_key: &str,
     target: Option<&Object>,
+    cross_profile: bool,
 ) -> Result<(), Failure> {
     job.check()?;
+    if cross_profile {
+        return transfer_object(
+            src_client, dst_client, job, src_bucket, source, dst_bucket, dst_key, target,
+        )
+        .await;
+    }
     if source.size > 5 * 1024i64 * 1024 * 1024 * 10_000 {
         return Err(Failure::other(
             "Object exceeds the maximum S3 multipart copy size",
@@ -1184,6 +1517,7 @@ async fn rename(
                 &bucket,
                 &destination,
                 None,
+                false,
             )
             .await?;
         }
@@ -1212,7 +1546,7 @@ async fn rename(
 
 #[allow(clippy::too_many_arguments)]
 async fn transfer(
-    client: &Client,
+    clients: &Clients,
     job: &Job,
     answers: &mut mpsc::UnboundedReceiver<Answer>,
     id: u64,
@@ -1226,11 +1560,23 @@ async fn transfer(
     let dst = paths::normalize(dst, Some(&path))
         .map_err(|message| Failure::new(code::INVALID_PATH, message))?;
     let (_, dst_bucket, dst_prefix) = location(&dst)?;
-    let src_client = &bucket_client(client, job, &src_bucket).await?;
-    let dst_client = if src_bucket == dst_bucket {
+    let src_profile = paths::profile(&path).expect("validated profile");
+    let dst_profile = paths::profile(&dst).expect("validated profile");
+    let src_client = &bucket_client(
+        &cancellable(job, client(clients, &path)).await?,
+        job,
+        &src_bucket,
+    )
+    .await?;
+    let dst_client = if src_profile == dst_profile && src_bucket == dst_bucket {
         src_client.clone()
     } else {
-        bucket_client(client, job, &dst_bucket).await?
+        bucket_client(
+            &cancellable(job, client(clients, &dst)).await?,
+            job,
+            &dst_bucket,
+        )
+        .await?
     };
     ensure_folder(src_client, job, &src_bucket, &src_prefix).await?;
     ensure_folder(&dst_client, job, &dst_bucket, &dst_prefix).await?;
@@ -1268,6 +1614,12 @@ async fn transfer(
             })?;
         let mut target_name = rename_to.unwrap_or(name).to_owned();
         let mut target_key = key(&dst_prefix, &target_name)?;
+        if src_profile != dst_profile && src_bucket == dst_bucket && source_key == target_key {
+            return Err(Failure::new(
+                code::INVALID_PATH,
+                "The source and destination may refer to the same S3 object; choose a different destination",
+            ));
+        }
         if src_bucket == dst_bucket && source_key == target_key {
             if moving {
                 send(Response::Item {
@@ -1367,6 +1719,7 @@ async fn transfer(
                 &dst_bucket,
                 &dest_key,
                 existing.as_ref(),
+                src_profile != dst_profile,
             )
             .await?;
             bytes = next_bytes;
@@ -1408,7 +1761,7 @@ async fn transfer(
 
 pub async fn handle(
     request: Request,
-    cell: Arc<OnceCell<Client>>,
+    clients: Clients,
     job: Arc<Job>,
     mut answers: mpsc::UnboundedReceiver<Answer>,
 ) -> Result<(), Failure> {
@@ -1418,19 +1771,40 @@ pub async fn handle(
             code::UNSUPPORTED,
             format!("Unsupported operation {op:?}"),
         )),
-        Request::List { path, base, .. } => list(&cell, &job, id, &path, base.as_deref()).await,
-        Request::Read { path, offset, length, revision, .. } => {
-            read(&cell, &job, id, &path, offset, length, revision.as_deref()).await
+        Request::List { path, base, .. } => list(&clients, &job, id, &path, base.as_deref()).await,
+        Request::Read {
+            path,
+            offset,
+            length,
+            revision,
+            ..
+        } => {
+            read(
+                &clients,
+                &job,
+                id,
+                &path,
+                offset,
+                length,
+                revision.as_deref(),
+            )
+            .await
         }
         Request::Roots { .. } => {
-            let items = buckets(cancellable(&job, client(&cell)).await?, &job)
+            let items = profiles()
                 .await?
                 .into_iter()
-                .map(|name| Root::new(format!("/{name}"), name, root::NETWORK))
+                .map(|name| {
+                    Root::new(
+                        format!("/{}", paths::profile_component(&name)),
+                        name,
+                        root::NETWORK,
+                    )
+                })
                 .collect();
             send(Response::Roots {
                 id,
-                group: "S3 buckets".into(),
+                group: "AWS S3".into(),
                 items,
             });
             done(id, None, None, None);
@@ -1438,7 +1812,7 @@ pub async fn handle(
         }
         Request::Mkdir { path, name, .. } => {
             mkdir(
-                cancellable(&job, client(&cell)).await?,
+                &cancellable(&job, client(&clients, &path)).await?,
                 &job,
                 id,
                 &path,
@@ -1448,7 +1822,7 @@ pub async fn handle(
         }
         Request::Rename { path, name, to, .. } => {
             rename(
-                cancellable(&job, client(&cell)).await?,
+                &cancellable(&job, client(&clients, &path)).await?,
                 &job,
                 id,
                 &path,
@@ -1461,7 +1835,7 @@ pub async fn handle(
             path, names, trash, ..
         } => {
             delete(
-                cancellable(&job, client(&cell)).await?,
+                &cancellable(&job, client(&clients, &path)).await?,
                 &job,
                 id,
                 &path,
@@ -1479,7 +1853,7 @@ pub async fn handle(
             ..
         } => {
             transfer(
-                cancellable(&job, client(&cell)).await?,
+                &clients,
                 &job,
                 &mut answers,
                 id,

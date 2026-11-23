@@ -348,7 +348,7 @@ Right after a tab strip's **+** is **▾**, as in Windows Terminal: it opens
 a menu of the places to start from, grouped under a heading per plugin.
 The local plugin offers the drives on Windows (`C:\` *Windows*,
 `D:\` *USB Drive*, `Z:\` *\\nas\share*…); on Linux and macOS `/`, the home
-folder and mounted volumes. The S3 plugin offers buckets. `Alt+F1` and
+folder and mounted volumes. The S3 plugin offers AWS profiles. `Alt+F1` and
 `Alt+F2` open the menu of the left and right panel, as in Total Commander.
 Hover over a shortened name or label to see its full text.
 
@@ -445,9 +445,8 @@ XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 ### S3 plugin
 
 Build `xcmd-plugin-s3` next to xcmd to browse Amazon S3 or an S3-compatible
-service alongside local files. The SDK uses the normal AWS credentials and region
-chain (for example `AWS_PROFILE`, or `AWS_ACCESS_KEY_ID`,
-`AWS_SECRET_ACCESS_KEY`, and `AWS_REGION`). It discovers each AWS bucket's
+service alongside local files. Each selected AWS profile uses its own
+credentials and region configuration. The SDK discovers each AWS bucket's
 region. On Windows, for example:
 
 ```powershell
@@ -459,9 +458,12 @@ The app only discovers the S3 executable next to itself. For debug builds,
 omit `--release` from both commands; mixing debug and release builds puts the
 executables in different directories.
 
-Open **Alt+F1** or **Alt+F2** and choose a bucket under **S3 buckets**.
-Set `AWS_PROFILE` or `AWS_REGION` if needed; a configured default profile
-works without them. Restart xcmd after building the plugin. If you previously
+Open **Alt+F1** or **Alt+F2** and choose an entry under **AWS S3**;
+its buckets appear in the panel. Profiles come from the standard AWS config
+and credentials files, including `AWS_CONFIG_FILE` and
+`AWS_SHARED_CREDENTIALS_FILE` overrides. Set `AWS_REGION` if a region is not
+configured. A profile can use an environment credential source if configured
+to do so. Restart xcmd after building the plugin. If you previously
 set `XCMD_LOCAL_PLUGIN` to the S3 executable, remove that environment variable
 before starting xcmd so the local plugin is used again. To load the S3
 executable from another location, set `XCMD_S3_PLUGIN` to its full path.
@@ -473,8 +475,9 @@ region separately. The plugin needs permission to list buckets and list/read
 objects, plus the corresponding S3 write, tagging, and multipart permissions
 for mutations.
 
-The virtual root `/` lists buckets; `/bucket/prefix` lists objects and
-prefixes. Tabs remember which plugin they use. The internal viewer can show
+The virtual root `/` lists profiles; `/@profile` lists that profile's buckets,
+and `/@profile/bucket/prefix` lists objects and prefixes. Profile names in paths
+are URL-encoded. Tabs remember which plugin they use. The internal viewer can show
 S3 objects; opening them in external applications and transfers between local
 and S3 plugins are not yet supported.
 
@@ -482,7 +485,11 @@ Folders are S3 prefixes; `mkdir` creates a trailing-slash marker. Rename and
 move copy objects and then delete the source; they are not atomic. A cancelled
 or failed operation can leave partial copies or a partially moved/deleted
 folder. S3 versioning retains earlier versions when current objects are
-deleted. Bucket creation/deletion and trash are not offered.
+deleted. Copies and moves between profiles download through xcmd and upload
+using the destination profile; large objects use multipart uploads. Bucket
+creation/deletion and trash are not offered.
+For safety, a cross-profile transfer to the same bucket and object key is
+refused because the two profiles may refer to the same object.
 
 The plugin uses conditional writes and deletes to protect against concurrent
 changes. An S3-compatible service **must honor** the relevant conditional

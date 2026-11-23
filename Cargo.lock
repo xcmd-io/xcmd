@@ -5662,6 +5662,7 @@ version = "0.1.0"
 dependencies = [
  "aws-config",
  "aws-sdk-s3",
+ "aws-types",
  "base64",
  "tokio",
  "urlencoding",
