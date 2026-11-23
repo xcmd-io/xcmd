@@ -10,6 +10,7 @@ use eframe::egui::{
     self, accesskit, pos2, text::LayoutJob, text::TextWrapping, vec2, Align2, Color32, CursorIcon, FontId, Galley, Id,
     LayerId, Order, Painter, PointerButton, Pos2, Rect, Sense, Shape, Stroke, TextFormat, Ui,
 };
+use xcmd_core::columns::{can_hide, can_resize, MIN_WIDTH};
 use xcmd_core::listing::{split_ext, Columns, Listing, LoadState, Row, Sort};
 use xcmd_core::path;
 use xcmd_core::edit::LineEdit;
@@ -70,6 +71,26 @@ pub enum PanelAction {
     OpenInNewTab,
     /// Sort by the column with this key (again: reverse).
     Sort(String),
+    /// Column `key` dragged to this width (`None`: back to the plugin's).
+    ResizeColumn { key: String, width: Option<f32> },
+    /// Show column `key` if hidden, hide it if shown.
+    ToggleColumn(String),
+    /// Column `key` dragged to just before column `before` (`None`: the end).
+    MoveColumn { key: String, before: Option<String> },
+    /// The plugin's own columns again.
+    ResetColumns,
+    /// Open the column settings (Settings, Panels).
+    ColumnSettings,
+}
+
+/// A press on the column header that is being dragged.
+enum ColDrag {
+    /// On the gap beside column `key`: resizes it. `grow` is +1 when the
+    /// column gets wider as the pointer moves right, -1 the other way.
+    Resize { key: String, from_w: f32, from_x: f32, max_w: f32, grow: f32 },
+    /// On header `key`, grabbed `grab_dx` right of its left edge: moves it
+    /// once dragged far enough (else it is a click).
+    Move { key: String, from_x: f32, grab_dx: f32, moving: bool },
 }
 
 /// What is being dragged: items of one folder, from the tab `uid`.
@@ -240,6 +261,11 @@ pub struct Panel {
     /// The filter's text, while there is one: it stays when the box closes,
     /// and goes when the tab goes to another folder.
     pub filter: Option<String>,
+    /// A column header (or the gap beside one) is being dragged.
+    col_drag: Option<ColDrag>,
+    /// Changes when a header starts or stops being moved: the other
+    /// headers' slides start afresh.
+    col_gen: u64,
 }
 
 impl Panel {
@@ -281,6 +307,8 @@ impl Panel {
             anchor: None,
             search: None,
             filter: None,
+            col_drag: None,
+            col_gen: 0,
         }
     }
 
@@ -895,47 +923,7 @@ impl Panel {
         let cols_rect = Rect::from_min_size(pos2(outer.left(), header.bottom()), vec2(outer.width(), COLUMNS_H));
         let columns = self.listing.columns().clone();
         let layout = ColLayout::new(cols_rect.width(), &columns);
-        for (c, cell) in layout.cells.iter().enumerate() {
-            let (x0, x1) = (cell.x0, cell.x1);
-            let r = Rect::from_x_y_ranges(cols_rect.left() + x0 - 4.0..=cols_rect.left() + x1 + 4.0, cols_rect.y_range());
-            let resp = ui.interact(r, ui.scope_id().with(("xcmd-col", idx, c)), CLICK);
-            if hover && resp.hovered() && cell.sortable {
-                painter.rect_filled(r.shrink2(vec2(0.0, 2.0)), 4.0, theme.hover);
-            }
-            let sorted = cell.sortable && self.sort.column == cell.key;
-            let color = if sorted { theme.text } else { theme.muted };
-            let font = FontId::proportional(12.0);
-            let right = cell.kind.right_aligned();
-            let (anchor, x) = if right {
-                (Align2::RIGHT_CENTER, cols_rect.left() + x1)
-            } else {
-                (Align2::LEFT_CENTER, cols_rect.left() + x0)
-            };
-            let text_rect = painter.text(pos2(x, cols_rect.center().y), anchor, &cell.label, font, color);
-            if sorted {
-                let tx = if right { text_rect.left() - 9.0 } else { text_rect.right() + 6.0 };
-                triangle(&painter, pos2(tx, cols_rect.center().y), self.sort.descending, theme.muted);
-            }
-            if resp.clicked() {
-                actions.push(PanelAction::Focus);
-                if cell.sortable {
-                    actions.push(PanelAction::Sort(cell.key.clone()));
-                }
-            }
-            ui.ctx().accesskit_node_builder(resp.id, |b| {
-                b.set_role(accesskit::Role::ColumnHeader);
-                b.set_bounds(ak_rect(r));
-                let state = match (sorted, self.sort.descending) {
-                    (true, false) => ", sorted ascending",
-                    (true, true) => ", sorted descending",
-                    _ => "",
-                };
-                b.set_label(format!("{}{state}", cell.label));
-                if cell.sortable {
-                    b.add_action(accesskit::Action::Click);
-                }
-            });
-        }
+        self.column_header(ui, idx, cols_rect, &layout, &columns, hover, theme, &mut actions);
         painter.hline(outer.left() + 1.0..=outer.right() - 1.0, cols_rect.bottom(), Stroke::new(1.0_f32, theme.border));
 
         // Footer.
@@ -1041,6 +1029,236 @@ impl Panel {
         self.drop_ui(ui, outer, &painter, theme, &mut actions);
 
         actions
+    }
+
+    /// The column header. Click a header to sort by it; drag it sideways to
+    /// move the column; drag the gap beside it to resize the column (the
+    /// gap belongs to the column on its side away from the name column, as
+    /// the name column takes the room the others leave), double-click the
+    /// gap for the plugin's width again. Right-click: which columns to show.
+    #[allow(clippy::too_many_arguments)]
+    fn column_header(
+        &mut self,
+        ui: &mut Ui,
+        idx: usize,
+        cols_rect: Rect,
+        layout: &ColLayout,
+        columns: &Columns,
+        hover: bool,
+        theme: &Theme,
+        actions: &mut Vec<PanelAction>,
+    ) {
+        let painter = ui.painter().clone();
+        let ctx = ui.ctx().clone();
+        let (pointer, pressed, down, double) = ui.input(|i| {
+            (
+                i.pointer.latest_pos(),
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.button_double_clicked(PointerButton::Primary),
+            )
+        });
+        // Not while items or a tab are dragged across the header.
+        let free = dragged(&ctx).is_none() && !crate::tabs::dragging(&ctx);
+        let at = |v: f32| cols_rect.left() + v;
+        let cells = &layout.cells;
+        let name = cells.iter().position(|c| c.kind == ColumnType::Name).unwrap_or(0);
+        let def_of = |c: &Cell| c.col.map(|i| &columns.defs[i]);
+
+        // Right-click on the header, between the headers too.
+        let bg = ui.interact(cols_rect, ui.scope_id().with(("xcmd-cols", idx)), CLICK);
+        bg.context_menu(|ui| column_menu(ui, columns, actions));
+
+        // What each gap resizes, and where it is.
+        let handles: Vec<(usize, Rect)> = (0..cells.len().saturating_sub(1))
+            .filter_map(|g| {
+                let c = if g < name { g } else { g + 1 };
+                def_of(&cells[c]).filter(|d| can_resize(d))?;
+                Some((c, Rect::from_x_y_ranges(at(cells[g].x1)..=at(cells[g + 1].x0), cols_rect.y_range())))
+            })
+            .collect();
+        let over = |r: &Rect| free && pointer.is_some_and(|p| r.contains(p)) && ui.rect_contains_pointer(*r);
+        let over_handle = handles.iter().find(|(_, r)| over(r)).map(|&(c, _)| c);
+        // Where a header can be pressed: its own width (the gaps beside it
+        // are the resize handles'), out to the panel's edge for the first
+        // and the last.
+        let hit = |c: usize| {
+            let x0 = if c == 0 { cols_rect.left() } else { at(cells[c].x0) };
+            let x1 = if c + 1 == cells.len() { cols_rect.right() } else { at(cells[c].x1) };
+            Rect::from_x_y_ranges(x0..=x1, cols_rect.y_range())
+        };
+        // A moved header follows the pointer (within the header row) and the
+        // others slide aside to make room, as tabs do. It lands on the place
+        // whose middle is nearest its own: for the header `key`, grabbed
+        // `grab_dx` right of its left edge, with the pointer at `x`, which
+        // header it is (`from`), its left edge now, and its new position.
+        let widths: Vec<f32> = cells.iter().map(|c| c.x1 - c.x0).collect();
+        let plan = |key: &str, grab_dx: f32, x: f32| {
+            let from = cells.iter().position(|c| c.key == key)?;
+            let w = widths[from];
+            let base = cells.first().map_or(0.0, |c| c.x0);
+            let end = cells.last().map_or(base, |c| c.x1);
+            let left = (x - cols_rect.left() - grab_dx).clamp(base, (end - w).max(base));
+            let to = crate::tabs::drop_index_gap(&widths, Some(from), w, left + w / 2.0 - base, ColLayout::GAP);
+            Some((from, left, to))
+        };
+        // Position `to` among the other headers: before which one.
+        let before = |from: usize, to: usize| {
+            cells.iter().enumerate().filter(|&(i, _)| i != from).nth(to).map(|(_, c)| c.key.clone())
+        };
+
+        // A released drag: a moved header goes where it was dropped.
+        let mut moved = false;
+        if !down {
+            if let Some(ColDrag::Move { key, grab_dx, moving: true, .. }) = self.col_drag.take() {
+                moved = true;
+                // New ids for the slides: the new order shows as it is.
+                self.col_gen += 1;
+                if let Some((from, _, to)) = pointer.and_then(|p| plan(&key, grab_dx, p.x)) {
+                    actions.push(PanelAction::MoveColumn { key, before: before(from, to) });
+                }
+            }
+            self.col_drag = None;
+        }
+        if double {
+            if let Some(c) = over_handle {
+                actions.push(PanelAction::ResizeColumn { key: cells[c].key.clone(), width: None });
+                self.col_drag = None;
+            }
+        }
+        if pressed && free && !double {
+            if let (Some(c), Some(p)) = (over_handle, pointer) {
+                let from_w = cells[c].x1 - cells[c].x0;
+                let room = (cells[name].x1 - cells[name].x0 - ColLayout::NAME_MIN).max(0.0);
+                let grow = if c < name { 1.0 } else { -1.0 };
+                self.col_drag =
+                    Some(ColDrag::Resize { key: cells[c].key.clone(), from_w, from_x: p.x, max_w: from_w + room, grow });
+            } else if let Some(p) = pointer {
+                if let Some(c) = (0..cells.len()).find(|&c| over(&hit(c))) {
+                    let grab_dx = p.x - at(cells[c].x0);
+                    self.col_drag = Some(ColDrag::Move { key: cells[c].key.clone(), from_x: p.x, grab_dx, moving: false });
+                }
+            }
+        }
+        match (&mut self.col_drag, pointer) {
+            (Some(ColDrag::Resize { key, from_w, from_x, max_w, grow }), Some(p)) => {
+                let w = (*from_w + (p.x - *from_x) * *grow).clamp(MIN_WIDTH, max_w.max(MIN_WIDTH));
+                let now = cells.iter().find(|c| c.key == *key).map(|c| c.x1 - c.x0);
+                if now.is_some_and(|now| (now - w).abs() >= 0.5) {
+                    actions.push(PanelAction::ResizeColumn { key: key.clone(), width: Some(w.round()) });
+                }
+            }
+            (Some(ColDrag::Move { from_x, moving, .. }), Some(p)) => {
+                if !*moving && (p.x - *from_x).abs() > AUTOSCROLL_DRAG {
+                    *moving = true;
+                    // The slides start from where the headers are.
+                    self.col_gen += 1;
+                }
+            }
+            _ => {}
+        }
+        // Nothing drawn in the header goes past the panel's border.
+        let header_painter = painter.with_clip_rect(cols_rect.shrink2(vec2(1.0, 0.0)).intersect(painter.clip_rect()));
+        let resizing = matches!(self.col_drag, Some(ColDrag::Resize { .. }));
+        // The header being moved: which one, where its left edge is now, and
+        // how far each of the others is moved aside.
+        let moving = match &self.col_drag {
+            Some(ColDrag::Move { key, grab_dx, moving: true, .. }) => pointer.and_then(|p| plan(key, *grab_dx, p.x)),
+            _ => None,
+        };
+        let shift = match moving {
+            Some((from, _, to)) => crate::tabs::shifts_gap(&widths, Some(from), Some(to), widths[from], ColLayout::GAP),
+            None => vec![0.0; cells.len()],
+        };
+
+        // A header's label (shortened with "…" to fit, with room for the sort
+        // arrow), between `x0` and `x1` in the layout.
+        let label = |cell: &Cell, x0: f32, x1: f32| {
+            let sorted = cell.sortable && self.sort.column == cell.key;
+            let color = if sorted { theme.text } else { theme.muted };
+            let right = cell.kind.right_aligned();
+            let arrow = if sorted { 13.0 } else { 0.0 };
+            let galley = elide_end(ui, &cell.label, FontId::proportional(12.0), color, (x1 - x0 - arrow).max(8.0));
+            let size = galley.size();
+            let left = if right { at(x1) - size.x } else { at(x0) };
+            let text_rect = Rect::from_min_size(pos2(left, cols_rect.center().y - size.y / 2.0), size);
+            header_painter.galley(text_rect.min, galley, color);
+            if sorted {
+                let tx = if right { text_rect.left() - 9.0 } else { text_rect.right() + 6.0 };
+                triangle(&header_painter, pos2(tx, cols_rect.center().y), self.sort.descending, theme.muted);
+            }
+        };
+        let highlight = |x0: f32, x1: f32| Rect::from_x_y_ranges(at(x0) - 4.0..=at(x1) + 4.0, cols_rect.y_range()).shrink2(vec2(0.0, 2.0));
+
+        for (c, cell) in cells.iter().enumerate() {
+            let r = hit(c);
+            let resp = ui.interact(r, ui.scope_id().with(("xcmd-col", idx, c)), CLICK);
+            let floating = moving.is_some_and(|(from, _, _)| from == c);
+            if !floating {
+                let dx = if moving.is_some() {
+                    ctx.animate_value_with_time(
+                        Id::unique(("xcmd-col-shift", self.uid, self.col_gen, c)),
+                        shift[c],
+                        crate::tabs::SLIDE_TIME,
+                    )
+                } else {
+                    0.0
+                };
+                let (x0, x1) = (cell.x0 + dx, cell.x1 + dx);
+                if hover && resp.hovered() && cell.sortable && self.col_drag.is_none() && over_handle.is_none() {
+                    painter.rect_filled(highlight(x0, x1), 4.0, theme.hover);
+                }
+                label(cell, x0, x1);
+            }
+            if resp.clicked() && !moved {
+                actions.push(PanelAction::Focus);
+                if cell.sortable {
+                    actions.push(PanelAction::Sort(cell.key.clone()));
+                }
+            }
+            resp.context_menu(|ui| column_menu(ui, columns, actions));
+            let sorted = cell.sortable && self.sort.column == cell.key;
+            ui.ctx().accesskit_node_builder(resp.id, |b| {
+                b.set_role(accesskit::Role::ColumnHeader);
+                b.set_bounds(ak_rect(r));
+                let state = match (sorted, self.sort.descending) {
+                    (true, false) => ", sorted ascending",
+                    (true, true) => ", sorted descending",
+                    _ => "",
+                };
+                b.set_label(format!("{}{state}", cell.label));
+                if cell.sortable {
+                    b.add_action(accesskit::Action::Click);
+                }
+            });
+        }
+        // The moved header, on top, under the pointer: drawn as when hovered
+        // (as a dragged tab is drawn like a tab).
+        if let Some((from, left, _)) = moving {
+            let cell = &cells[from];
+            let (x0, x1) = (left, left + widths[from]);
+            let rect = highlight(x0, x1);
+            header_painter.rect_filled(rect, 4.0, theme.panel);
+            header_painter.rect_filled(rect, 4.0, theme.hover);
+            label(cell, x0, x1);
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+        }
+
+        // The gap under the pointer, or being dragged, shows as a line.
+        let shown = match &self.col_drag {
+            Some(ColDrag::Resize { key, .. }) => cells.iter().position(|c| c.key == *key),
+            _ => over_handle.filter(|_| self.col_drag.is_none()),
+        };
+        if let Some((_, r)) = shown.and_then(|c| handles.iter().find(|(h, _)| *h == c)) {
+            let color = if resizing { theme.border_active } else { theme.border };
+            painter.vline(r.center().x, r.top() + 4.0..=r.bottom() - 4.0, Stroke::new(2.0_f32, color));
+        }
+        if resizing || (over_handle.is_some() && self.col_drag.is_none()) {
+            ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
+        }
+        if self.col_drag.is_some() {
+            ctx.request_repaint();
+        }
     }
 
     /// While items are dragged over the panel: shows where they would go (a
@@ -1465,6 +1683,32 @@ impl Panel {
             actions.push(PanelAction::Focus);
             actions.push(PanelAction::OpenInNewTab);
         }
+    }
+}
+
+/// The header's right-click menu: every column, ticked when shown (the name
+/// column can't be hidden), and the column settings.
+fn column_menu(ui: &mut Ui, columns: &Columns, actions: &mut Vec<PanelAction>) {
+    ui.set_min_width(170.0);
+    for def in &columns.defs {
+        let label = if def.label.is_empty() { def.key.as_str() } else { def.label.as_str() };
+        let mut on = def.visible;
+        if can_hide(def) {
+            if ui.checkbox(&mut on, label).changed() {
+                actions.push(PanelAction::ToggleColumn(def.key.clone()));
+            }
+        } else {
+            ui.add_enabled(false, egui::Checkbox::new(&mut on, label));
+        }
+    }
+    ui.separator();
+    if ui.button("Column settings…").clicked() {
+        actions.push(PanelAction::ColumnSettings);
+        ui.close();
+    }
+    if ui.button("Reset columns").clicked() {
+        actions.push(PanelAction::ResetColumns);
+        ui.close();
     }
 }
 

@@ -8,8 +8,10 @@
 //! defaults. Saving is best effort — failing to write settings never stops
 //! the app.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use xcmd_core::columns::ColumnPrefs;
 use xcmd_core::listing::Sort;
 
 use crate::placement::WindowGeometry;
@@ -32,6 +34,10 @@ pub struct Settings {
     pub active_panel: usize,
     /// Left panel's share of the width between the panels (0.5 = equal).
     pub split: f32,
+    /// Column settings of each plugin, by plugin id (`local`, `s3`, `zip`):
+    /// `columns_local = name ext size:84 -version`. A plugin without a line
+    /// shows its own columns.
+    pub columns: BTreeMap<String, ColumnPrefs>,
 }
 
 /// One open tab: its folder and sort order.
@@ -87,6 +93,7 @@ impl Default for Settings {
             current_tab: [0, 0],
             active_panel: 0,
             split: DEFAULT_SPLIT,
+            columns: BTreeMap::new(),
         }
     }
 }
@@ -149,6 +156,13 @@ impl Settings {
                         }
                     }
                 }
+                k if k.starts_with("columns_") => {
+                    let id = &k["columns_".len()..];
+                    let prefs = ColumnPrefs::parse(value);
+                    if !id.is_empty() && !prefs.is_empty() {
+                        s.columns.insert(id.to_owned(), prefs);
+                    }
+                }
                 "zoom" => {
                     if let Ok(z) = value.parse::<f32>() {
                         if z.is_finite() {
@@ -186,6 +200,13 @@ impl Settings {
         s.push_str(&format!("active_panel = {}\n", if self.active_panel == 1 { "right" } else { "left" }));
         s.push_str("# split = left panel's share of the width (0.5 = equal)\n");
         s.push_str(&format!("split = {:.4}\n", self.split));
+        let columns: Vec<_> = self.columns.iter().filter(|(_, p)| !p.is_empty()).collect();
+        if !columns.is_empty() {
+            s.push_str("# columns_<plugin> = column keys in display order; -key = hidden; key:width = width set by you\n");
+        }
+        for (id, prefs) in columns {
+            s.push_str(&format!("columns_{id} = {}\n", prefs.to_setting()));
+        }
         s
     }
 }
@@ -227,6 +248,11 @@ mod tests {
             current_tab: [1, 0],
             active_panel: 1,
             split: 0.3125,
+            columns: [
+                ("local".to_owned(), ColumnPrefs::parse("name ext size:84 modified:140 -version")),
+                ("s3".to_owned(), ColumnPrefs::parse("size name -ext modified")),
+            ]
+            .into(),
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
         let messy = "garbage\n theme =  DARK \n; comment\nshow_hidden=no\nfuture_key = 1\nzoom = 99\n";
@@ -239,6 +265,8 @@ mod tests {
         assert_eq!(Settings::parse("split = 2").split, MAX_SPLIT);
         assert_eq!(Settings::parse("split = inf").split, DEFAULT_SPLIT);
         assert_eq!(Settings::parse("theme = purple"), Settings::default());
+        // Empty column lines, and lines for no plugin, are no settings.
+        assert_eq!(Settings::parse("columns_local =\ncolumns_ = name\n"), Settings::default());
     }
 
     #[test]

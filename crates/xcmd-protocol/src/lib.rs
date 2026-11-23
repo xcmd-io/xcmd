@@ -385,7 +385,7 @@ impl ColumnType {
 }
 
 /// A column, declared by the plugin in `hello`. The app knows columns only
-/// by `key` and `kind`.
+/// by `key` and `kind`; the user's column settings refer to `key`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnDef {
     pub key: String,
@@ -393,7 +393,7 @@ pub struct ColumnDef {
     pub kind: ColumnType,
     /// Preferred width in points (the name column takes the remaining space).
     pub width: Option<f32>,
-    /// Shown unless the user hides it (column settings come later).
+    /// Shown by default (the user can show or hide it).
     pub visible: bool,
     pub sortable: bool,
     /// Expensive: not in `list` items, fetched with `details` for visible rows.

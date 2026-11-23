@@ -13,9 +13,12 @@ use std::sync::Arc;
 use xcmd_protocol::{ColumnDef, ColumnType, DetailItem, Entry, NameRules, PluginInfo, Value};
 
 use crate::cache::CachedDir;
+use crate::columns::ColumnPrefs;
 use crate::search::NameFilter;
 
-/// The plugin's columns, with where each one's value lives.
+/// The plugin's columns, with where each one's value lives. In display
+/// order: the plugin's, or the user's once column settings are applied
+/// ([`Columns::with_prefs`]).
 #[derive(Debug, Clone, Default)]
 pub struct Columns {
     pub defs: Vec<ColumnDef>,
@@ -37,6 +40,19 @@ impl Columns {
         };
         let slots = info.value_slots();
         Columns { defs: info.columns, slots }
+    }
+
+    /// The plugin's columns (`declared`, as in `hello`) with the user's
+    /// settings applied: reordered, shown or hidden, widths set. Each column
+    /// keeps the value slot it has in the plugin's order, since items send
+    /// their values in that order.
+    pub fn with_prefs(declared: Vec<ColumnDef>, prefs: &ColumnPrefs) -> Self {
+        let plain = Columns::new(declared);
+        if prefs.is_empty() {
+            return plain;
+        }
+        let (defs, slots) = prefs.apply(&plain.defs).into_iter().map(|(i, def)| (def, plain.slots[i])).unzip();
+        Columns { defs, slots }
     }
 
     pub fn find(&self, key: &str) -> Option<usize> {
@@ -296,6 +312,12 @@ impl Listing {
             self.sort = sort;
             self.dirty = true;
         }
+    }
+
+    /// Uses other column settings for the same plugin's columns (shown,
+    /// order, widths). Rows keep their values: those are by plugin order.
+    pub fn set_columns(&mut self, columns: Arc<Columns>) {
+        self.columns = columns;
     }
 
     pub fn set_show_hidden(&mut self, show: bool) {
@@ -815,6 +837,32 @@ mod tests {
         second.refresh_view();
         assert_eq!(names(&second), ["A", "b.txt", "new.txt"]);
         assert_eq!(second.state, LoadState::Complete);
+    }
+
+    #[test]
+    fn column_settings_reorder_columns_but_values_stay_with_them() {
+        let declared = cols().defs.clone();
+        let prefs = ColumnPrefs::parse("modified:150 name -size ext");
+        let c = Arc::new(Columns::with_prefs(declared.clone(), &prefs));
+        let keys: Vec<&str> = c.defs.iter().map(|d| d.key.as_str()).collect();
+        assert_eq!(keys, ["modified", "name", "size", "ext", "version"]);
+        assert_eq!(c.defs[0].width, Some(150.0));
+        assert!(!c.defs[2].visible);
+        let mut l = Listing::new("/".into(), None, sort("modified", true), false, cols());
+        l.apply_items(vec![em("a", false, 10, 300), em("b", false, 20, 100)]);
+        l.refresh_view();
+        l.set_columns(c.clone());
+        assert!(!l.is_dirty(), "the same rows in the same order");
+        let a = l.row_by_name("a").unwrap();
+        assert_eq!(l.columns().value(a, c.find("size").unwrap()), Some(&Value::Int(10)));
+        assert_eq!(l.columns().value(a, c.find("modified").unwrap()), Some(&Value::Int(300)));
+        assert_eq!(names(&l), ["a", "b"]);
+        // Sorting by a hidden column still works.
+        l.set_sort(sort("size", true));
+        l.refresh_view();
+        assert_eq!(names(&l), ["b", "a"]);
+        // No settings: the plugin's own columns.
+        assert_eq!(Columns::with_prefs(declared, &ColumnPrefs::default()).defs, cols().defs);
     }
 
     #[test]

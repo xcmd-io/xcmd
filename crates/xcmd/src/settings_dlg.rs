@@ -79,6 +79,16 @@ pub struct PluginView<'a> {
     pub error: Option<&'a str>,
 }
 
+/// The active panel's columns, as the Columns setting shows them.
+pub struct ColumnsView<'a> {
+    /// Whose columns (the active panel's plugin).
+    pub plugin: &'a str,
+    /// In display order: label, shown, can be hidden.
+    pub columns: Vec<(&'a str, bool, bool)>,
+    /// The user changed them (Reset has something to do).
+    pub customized: bool,
+}
+
 /// What the window shows, from the app.
 pub struct SettingsView<'a> {
     pub theme_mode: ThemeMode,
@@ -86,6 +96,8 @@ pub struct SettingsView<'a> {
     pub zoom: f32,
     pub config_file: Option<PathBuf>,
     pub plugins: Vec<PluginView<'a>>,
+    /// None when the active panel has no plugin running.
+    pub columns: Option<ColumnsView<'a>>,
 }
 
 pub enum SettingsAction {
@@ -99,6 +111,7 @@ enum Item {
     Theme,
     Zoom,
     Hidden,
+    Columns,
     /// Index into `COMMANDS`.
     Shortcut(usize),
     Plugin,
@@ -135,6 +148,12 @@ fn entries() -> Vec<Entry> {
             words: "scale size text font larger smaller",
         },
         Entry { item: Item::Hidden, section: Section::Panels, title: "Show hidden files", words: "dot files system" },
+        Entry {
+            item: Item::Columns,
+            section: Section::Panels,
+            title: "Columns",
+            words: "column show hide order move width resize reset name ext extension size modified date version",
+        },
     ];
     for (k, c) in COMMANDS.iter().enumerate() {
         if !c.keys.is_empty() {
@@ -547,6 +566,7 @@ fn item(
                 }
             },
         ),
+        Item::Columns => columns_setting(ui, theme, v, e, first, actions),
         Item::Shortcut(_) => {}
         Item::Plugin => {
             for plugin in &v.plugins {
@@ -594,6 +614,64 @@ fn item(
             ui.label(RichText::new(format!("Licence: {}", env!("CARGO_PKG_LICENSE"))).color(theme.muted));
         }
     }
+}
+
+/// Which columns the active panel shows, in what order: a switch to show or
+/// hide each, and buttons to move it.
+fn columns_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, first: bool, actions: &mut Vec<SettingsAction>) {
+    let Some(c) = &v.columns else {
+        row(ui, theme, first, e.title, "The active panel has no plugin running.", 0.0, |_| {});
+        return;
+    };
+    let about = format!(
+        "Of {} in the active panel: its tabs, and the other panel's, share them. In the panel, drag a column's \
+         header to move it and the gap beside the header to resize it; right-click the header for this list.",
+        c.plugin
+    );
+    row(ui, theme, first, e.title, &about, 74.0, |ui| {
+        let reset = ui.add_enabled(c.customized, egui::Button::new("Reset").min_size(vec2(70.0, 26.0)));
+        ctx_name(ui, &reset, "Reset columns");
+        focus_ring(ui, &reset, theme);
+        if reset.clicked() {
+            actions.push(SettingsAction::Run(CommandId::ResetColumns));
+        }
+    });
+    let n = c.columns.len();
+    for (i, &(label, shown, hideable)) in c.columns.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.set_min_height(32.0);
+            ui.spacing_mut().item_spacing.x = 0.0;
+            if hideable {
+                if switch(ui, theme, shown, &format!("Show the {label} column")).clicked() {
+                    actions.push(SettingsAction::Run(CommandId::ToggleColumn(i)));
+                }
+            } else {
+                ui.add_space(40.0);
+            }
+            ui.add_space(12.0);
+            ui.label(RichText::new(label).size(13.0).color(if shown { theme.text } else { theme.muted }));
+            if !hideable {
+                ui.add_space(8.0);
+                ui.label(RichText::new("always shown").size(12.0).color(theme.faint));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let down = ui.add_enabled(i + 1 < n, egui::Button::new("↓").min_size(vec2(30.0, 26.0)));
+                ctx_name(ui, &down, &format!("Move {label} later"));
+                focus_ring(ui, &down, theme);
+                if down.clicked() {
+                    actions.push(SettingsAction::Run(CommandId::MoveColumnDown(i)));
+                }
+                let up = ui.add_enabled(i > 0, egui::Button::new("↑").min_size(vec2(30.0, 26.0)));
+                ctx_name(ui, &up, &format!("Move {label} earlier"));
+                focus_ring(ui, &up, theme);
+                if up.clicked() {
+                    actions.push(SettingsAction::Run(CommandId::MoveColumnUp(i)));
+                }
+            });
+        });
+    }
+    ui.add_space(12.0);
 }
 
 /// The accessible name of a button whose text is a symbol.

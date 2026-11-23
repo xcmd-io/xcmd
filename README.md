@@ -344,8 +344,35 @@ shown without their extension while the Ext column is visible; folders and
 dot-files are never split. Click a column header to sort by it, or use the
 palette's "Sort by …" commands. When a panel is too narrow, columns are
 dropped from the end and the Name column keeps at least 160 px, showing full
-names again if Ext was dropped. Choosing, reordering and resizing columns
-will come later. See [the protocol](docs/PROTOCOL.md#columns).
+names again if Ext was dropped. See [the protocol](docs/PROTOCOL.md#columns).
+
+You choose which columns are shown, in what order and how wide:
+
+* **Show or hide** a column: right-click the column header and tick it, or
+  use the palette's "Show … column" / "Hide … column". Name is always shown.
+  Hidden lazy columns (Version) cost nothing: they aren't read. A panel can
+  still be sorted by a hidden column.
+* **Resize** a column: drag the gap between two headers. Each gap belongs to
+  the column on its side away from Name, since Name takes the room the others
+  leave. Double-click the gap for the plugin's width again.
+* **Move** a column: drag its header sideways (Name too). A short line shows
+  where it goes.
+* **Settings → Panels → Columns** lists the active panel's columns with a
+  switch for each and buttons to move it, for the keyboard and screen
+  readers. "Reset columns" (header menu, palette or there) brings back the
+  plugin's own columns.
+
+Column settings belong to the plugin: every tab of it, in both panels, shows
+the same columns, and all ZIP archives share theirs. They are saved in
+`settings.ini`, one line per plugin, keys in display order, `-` for hidden
+and `:width` for a width you set:
+
+```ini
+columns_local = name ext size:84 modified:140 -version
+```
+
+A column a plugin adds later shows as the plugin declares it, after the
+column it follows; settings for a column a plugin no longer has are kept.
 
 ## Panel width
 
@@ -411,8 +438,8 @@ xcmd has a light and a dark theme. By default it **follows the system**
 setting, including when you switch the OS theme while xcmd is running. Use
 the palette (`Theme: follow system / light / dark` or `Toggle light / dark
 theme`) to pick one.
-The choice, whether hidden files are shown, the zoom level, the panel width, the open tabs and
-the window's size, position and maximized state are saved in `settings.ini`:
+The choice, whether hidden files are shown, the zoom level, the panel width, the open tabs, the
+columns and the window's size, position and maximized state are saved in `settings.ini`:
 
 * Windows: `%APPDATA%\xcmd\settings.ini`
 * macOS: `~/Library/Application Support/xcmd/settings.ini`

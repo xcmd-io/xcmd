@@ -109,8 +109,14 @@ characters at most everywhere.
 #### Columns
 
 **The plugin decides which columns exist.** xcmd knows a column only by its
-`key` (used for sorting and, later, for saved column settings) and its
+`key` (used for sorting and for the user's saved column settings) and its
 `type`, which decides how values are formatted, aligned, sorted and totalled.
+The user chooses which of them are shown, in what order and how wide; what
+the plugin declares is the default. Keep a column's `key` the same from one
+version of the plugin to the next, since saved settings refer to it (a
+renamed key loses them). Use letters, digits, `_`, `-` and `.`: a key with
+spaces, `:`, `#` or `;`, or starting with `-`, can't be saved and keeps its
+default.
 Plugins send **raw values** and xcmd formats them, so every plugin looks the
 same: sizes as "1.2 MB", dates in local time.
 
@@ -120,7 +126,7 @@ same: sizes as "1.2 MB", dates in local time.
 | label    | Header text                                                     | key     |
 | type     | see below                                                       | `text`  |
 | width    | Preferred width in points; the name column takes the rest       | by type |
-| visible  | Shown by default                                                | true    |
+| visible  | Shown by default (the user can show or hide it)                 | true    |
 | sortable | Can be sorted by                                                | true    |
 | lazy     | Expensive: not sent with items, fetched with `details` for rows on screen | false |
 | exts     | For lazy columns: only files with these (lower-case) extensions | all     |
@@ -136,8 +142,9 @@ same: sizes as "1.2 MB", dates in local time.
 | `version`  | string                           | sorted part by part (`9.1` < `10.0.2`)        |
 
 Unknown types are shown as text. When a panel is too narrow, columns are
-dropped from the end of the list; the name column always stays at least 160
-points wide. If the `ext` column is dropped, names are shown in full again.
+dropped from the end of the list (in the user's order); the name column
+always stays at least 160 points wide and can't be hidden. If the `ext`
+column is dropped, names are shown in full again.
 Folders always sort before files.
 
 ### `list` — read a directory

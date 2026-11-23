@@ -4,6 +4,8 @@
 //!   background thread.
 //! * [`listing`] — the model behind one panel: merges cached rows with rows
 //!   streaming in from the plugin, sorts and filters them.
+//! * [`columns`] — the user's column settings (shown, order, widths), applied
+//!   on top of the columns a plugin declares.
 //! * [`cache`] — an LRU cache of directory listings, so revisiting a folder
 //!   shows its contents instantly while it is being re-read.
 //! * [`path`] — separator-aware path helpers (plugins decide their separator).
@@ -13,6 +15,7 @@
 //! * [`view`] — the file viewer's model: reading parts of files, the line map.
 
 pub mod cache;
+pub mod columns;
 pub mod edit;
 pub mod host;
 pub mod listing;

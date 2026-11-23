@@ -94,6 +94,16 @@ pub enum CommandId {
     /// Sort by the active panel's column number n (commands generated from
     /// the plugin's columns).
     SortBy(usize),
+    /// Shows or hides the active panel's column number n (display order).
+    ToggleColumn(usize),
+    /// Moves the active panel's column number n one place towards the
+    /// start (end) of the header.
+    MoveColumnUp(usize),
+    MoveColumnDown(usize),
+    /// The plugin's own columns again in the active panel.
+    ResetColumns,
+    /// Opens the Settings window at the column settings.
+    ColumnSettings,
     ToggleTheme,
     SetTheme(ThemeMode),
     ZoomIn,
@@ -190,6 +200,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::ZoomReset, title: "Reset zoom", keys: "Ctrl+0" },
     Command { id: CommandId::OpenSettings, title: "Settings…", keys: "Ctrl+," },
     Command { id: CommandId::ShowShortcuts, title: "Keyboard shortcuts", keys: "" },
+    Command { id: CommandId::ColumnSettings, title: "Column settings…", keys: "" },
+    Command { id: CommandId::ResetColumns, title: "Reset columns", keys: "" },
     Command { id: CommandId::ShowTasks, title: "Show background tasks", keys: "" },
     Command { id: CommandId::CancelAllTasks, title: "Cancel all background tasks", keys: "" },
     Command { id: CommandId::Quit, title: "Quit", keys: "Ctrl+Q" },

@@ -59,7 +59,7 @@ const CLICK: Sense = Sense::CLICK;
 /// Tabs are also dragged, to reorder them.
 const TAB_SENSE: Sense = Sense::CLICK.union(Sense::DRAG);
 /// While a tab is dragged, the others slide aside in this time (seconds).
-const SLIDE_TIME: f32 = 0.12;
+pub(crate) const SLIDE_TIME: f32 = 0.12;
 /// A tab dragged this close to the strip's ends scrolls it.
 const DRAG_EDGE: f32 = 28.0;
 
@@ -113,6 +113,11 @@ pub fn cancel_drag(ctx: &egui::Context) {
 /// however wide it is. `from`: the dragged tab's index if it is one of
 /// `widths` (dragged within its strip); None if it comes from the other strip.
 fn drop_index(widths: &[f32], from: Option<usize>, width: f32, x: f32) -> usize {
+    drop_index_gap(widths, from, width, x, GAP)
+}
+
+/// [`drop_index`] for things `gap` apart (column headers use it too).
+pub(crate) fn drop_index_gap(widths: &[f32], from: Option<usize>, width: f32, x: f32, gap: f32) -> usize {
     let mut best = (0, f32::INFINITY);
     let mut left = 0.0;
     let mut k = 0;
@@ -123,7 +128,7 @@ fn drop_index(widths: &[f32], from: Option<usize>, width: f32, x: f32) -> usize 
             best = (k, d);
         }
         if let Some(w) = w {
-            left += w + GAP;
+            left += w + gap;
             k += 1;
         }
     }
@@ -134,18 +139,23 @@ fn drop_index(widths: &[f32], from: Option<usize>, width: f32, x: f32) -> usize 
 /// tab, if it is one of them) leaves its place, and a gap `width` wide
 /// opens at position `to` among the others (none if `to` is None).
 fn shifts(widths: &[f32], from: Option<usize>, to: Option<usize>, width: f32) -> Vec<f32> {
+    shifts_gap(widths, from, to, width, GAP)
+}
+
+/// [`shifts`] for things `gap` apart (column headers use it too).
+pub(crate) fn shifts_gap(widths: &[f32], from: Option<usize>, to: Option<usize>, width: f32, gap: f32) -> Vec<f32> {
     let mut out = vec![0.0; widths.len()];
     let (mut old, mut new, mut k) = (0.0, 0.0, 0);
     for (i, w) in widths.iter().enumerate() {
         if Some(i) != from {
             if Some(k) == to {
-                new += width + GAP;
+                new += width + gap;
             }
             out[i] = new - old;
-            new += w + GAP;
+            new += w + gap;
             k += 1;
         }
-        old += w + GAP;
+        old += w + gap;
     }
     out
 }

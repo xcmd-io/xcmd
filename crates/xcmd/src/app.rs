@@ -12,12 +12,13 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, pos2, vec2, CursorIcon, Key, Margin, Modifiers, Rect, Sense, Stroke, UiBuilder};
 use xcmd_core::cache::DirCache;
+use xcmd_core::columns::{can_hide, ColumnPrefs};
 use xcmd_core::host::{HostEvent, PluginHost, Waker};
 use xcmd_core::listing::{split_ext, Columns, FolderSize, Listing, LoadState, Row, Sort};
 use xcmd_core::path;
 use xcmd_core::view::source::PluginFile;
 use xcmd_core::select::Pattern;
-use xcmd_protocol::{code, op, Entry, NameRules, Request, Response, Value};
+use xcmd_protocol::{code, op, ColumnDef, Entry, NameRules, Request, Response, Value};
 
 use crate::fmt;
 use crate::palette::{CommandId, DynCommand, Outcome, Palette};
@@ -28,7 +29,7 @@ use crate::op_dlg::{Destination, Op, OpAction, OpDialog, Question, Several, Stag
 use crate::dialog::{DialogWindow, WindowEnv};
 use crate::owner;
 use crate::prompt::{folder_preview, Prompt, PromptOutcome, PromptText};
-use crate::settings_dlg::{PluginView, Section, SettingsAction, SettingsView, SettingsWindow};
+use crate::settings_dlg::{ColumnsView, PluginView, Section, SettingsAction, SettingsView, SettingsWindow};
 use crate::settings::{SavedTab, Settings, DEFAULT_SPLIT, MAX_SPLIT, MAX_ZOOM, MIN_SPLIT, MIN_ZOOM};
 use crate::status::{Popup, StatusAction, StatusBar, StatusView, TaskId, TaskInfo};
 use crate::theme::{Theme, ThemeMode};
@@ -185,6 +186,15 @@ const CONTAINER_PROVIDERS: &[ContainerProvider] = &[
     ContainerProvider { extension: "zip", key: "zip" },
 ];
 const MAX_MOUNT_DEPTH: usize = 8;
+
+/// A plugin's columns (`declared`, from its `hello`) with the user's
+/// settings for the plugin with this id applied.
+fn plugin_columns(settings: &Settings, key: &str, declared: Vec<ColumnDef>) -> Columns {
+    match settings.columns.get(key) {
+        Some(prefs) => Columns::with_prefs(declared, prefs),
+        None => Columns::new(declared),
+    }
+}
 
 fn container_provider(name: &str) -> Option<&'static ContainerProvider> {
     let (_, extension) = name.rsplit_once('.')?;
@@ -375,8 +385,10 @@ impl XcmdApp {
         ctx.set_zoom_factor(settings.zoom);
         let theme = Theme::current(ctx);
         let home = hosts[LOCAL].as_ref().map(|h| h.info.home.clone()).unwrap_or_default();
+        let plugin_keys = ["local", "s3", "unknown"];
         let columns: [Arc<Columns>; 3] = std::array::from_fn(|i| {
-            Arc::new(Columns::new(hosts[i].as_ref().map(|h| h.info.columns.clone()).unwrap_or_default()))
+            let declared = hosts[i].as_ref().map(|h| h.info.columns.clone()).unwrap_or_default();
+            Arc::new(plugin_columns(&settings, plugin_keys[i], declared))
         });
 
         // Restore the saved tabs (or one tab at home per side).
@@ -435,7 +447,7 @@ impl XcmdApp {
             hosts: hosts.into_iter().map(|host| host.map(Arc::new)).collect(),
             plugin_errors: plugin_errors.into(),
             columns: columns.into(),
-            plugin_keys: ["local", "s3", "unknown"].map(String::from).into(),
+            plugin_keys: plugin_keys.map(String::from).into(),
             mount_parents: vec![None, None, None],
             mount_tx,
             mount_rx,
@@ -511,6 +523,77 @@ impl XcmdApp {
 
     fn mark_settings_dirty(&mut self) {
         self.settings_dirty.get_or_insert_with(Instant::now);
+    }
+
+    /// Changes the column settings of `plugin`'s columns, which every plugin
+    /// with its id shares (all open ZIP archives, say), and shows the result
+    /// in every tab. `edit` gets the settings and the plugin's own columns,
+    /// and says whether it changed anything.
+    fn edit_columns(&mut self, plugin: usize, edit: impl FnOnce(&mut ColumnPrefs, &[ColumnDef]) -> bool) -> bool {
+        let Some(host) = self.hosts.get(plugin).cloned().flatten() else { return false };
+        let key = self.plugin_keys[plugin].clone();
+        let mut prefs = self.settings.columns.get(&key).cloned().unwrap_or_default();
+        if !edit(&mut prefs, &host.info.columns) {
+            return false;
+        }
+        if prefs.is_empty() {
+            self.settings.columns.remove(&key);
+        } else {
+            self.settings.columns.insert(key.clone(), prefs);
+        }
+        for j in 0..self.hosts.len() {
+            if self.plugin_keys[j] != key {
+                continue;
+            }
+            if let Some(h) = &self.hosts[j] {
+                self.columns[j] = Arc::new(plugin_columns(&self.settings, &key, h.info.columns.clone()));
+            }
+        }
+        for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
+            if self.plugin_keys.get(p.plugin) == Some(&key) && self.hosts.get(p.plugin).is_some_and(Option::is_some) {
+                p.listing.set_columns(self.columns[p.plugin].clone());
+            }
+        }
+        self.mark_settings_dirty();
+        true
+    }
+
+    /// Shows column `key` of the panel's plugin if hidden, hides it if shown.
+    fn toggle_column(&mut self, side: usize, key: &str) {
+        let plugin = self.panel(side).plugin;
+        let Some(def) = self.columns[plugin].defs.iter().find(|d| d.key == key).cloned() else { return };
+        if !can_hide(&def) {
+            self.toast(format!("The {} column is always shown", def.label));
+            return;
+        }
+        let show = !def.visible;
+        if self.edit_columns(plugin, |p, d| p.set_visible(d, key, show)) {
+            self.toast(format!("{} column {}", def.label, if show { "shown" } else { "hidden" }));
+        }
+    }
+
+    /// Moves the panel's column number `col` (display order) by one place.
+    fn move_column(&mut self, side: usize, col: usize, delta: isize) {
+        let plugin = self.panel(side).plugin;
+        let Some(def) = self.columns[plugin].defs.get(col).cloned() else { return };
+        if self.edit_columns(plugin, |p, d| p.move_by(d, &def.key, delta)) {
+            let cols = &self.columns[plugin].defs;
+            let at = cols.iter().position(|d| d.key == def.key).map(|at| (at + 1, cols.len()));
+            if let Some((at, n)) = at {
+                self.announce(format!("{} column, {at} of {n}", def.label));
+            }
+        }
+    }
+
+    /// The panel's plugin's own columns again.
+    fn reset_columns(&mut self, side: usize) {
+        let plugin = self.panel(side).plugin;
+        let changed = self.edit_columns(plugin, |p, _| {
+            let had = !p.is_empty();
+            *p = ColumnPrefs::default();
+            had
+        });
+        self.toast(if changed { "Columns reset" } else { "The columns are already the plugin's own" });
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
@@ -1041,7 +1124,7 @@ impl XcmdApp {
                     let plugin = self.hosts.len();
                     let root = host.info.home.clone();
                     let name = mount.parent.name.clone();
-                    self.columns.push(Arc::new(Columns::new(host.info.columns.clone())));
+                    self.columns.push(Arc::new(plugin_columns(&self.settings, mount.provider, host.info.columns.clone())));
                     self.hosts.push(Some(Arc::new(host)));
                     self.plugin_errors.push(None);
                     self.plugin_keys.push(mount.provider.into());
@@ -3238,6 +3321,15 @@ impl XcmdApp {
                 self.settings.show_hidden = self.show_hidden;
                 self.settings.save();
             }
+            CommandId::ToggleColumn(c) => {
+                if let Some(key) = self.columns[self.panel(a).plugin].defs.get(c).map(|d| d.key.clone()) {
+                    self.toggle_column(a, &key);
+                }
+            }
+            CommandId::MoveColumnUp(c) => self.move_column(a, c, -1),
+            CommandId::MoveColumnDown(c) => self.move_column(a, c, 1),
+            CommandId::ResetColumns => self.reset_columns(a),
+            CommandId::ColumnSettings => self.open_settings(ctx, Some(Section::Panels)),
             CommandId::SortBy(c) => {
                 if let Some(key) = self.columns[self.panel(a).plugin].defs.get(c).map(|d| d.key.clone()) {
                     let p = self.panel_mut(a);
@@ -3659,12 +3751,23 @@ impl XcmdApp {
                 error: self.plugin_errors[index].as_deref(),
             }
         }).collect();
+        let active = self.sides[self.active].cur().plugin;
+        let columns = self.hosts.get(active).and_then(Option::as_ref).map(|host| ColumnsView {
+            plugin: host.info.name.as_str(),
+            columns: self.columns[active]
+                .defs
+                .iter()
+                .map(|d| (if d.label.is_empty() { d.key.as_str() } else { d.label.as_str() }, d.visible, can_hide(d)))
+                .collect(),
+            customized: self.settings.columns.contains_key(&self.plugin_keys[active]),
+        });
         let view = SettingsView {
             theme_mode: self.settings.theme,
             show_hidden: self.show_hidden,
             zoom: ctx.zoom_factor(),
             config_file: crate::settings::config_file(),
             plugins,
+            columns,
         };
         let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
         let (actions, close) = w.show(ctx, &env, &view);
@@ -3950,8 +4053,9 @@ impl eframe::App for XcmdApp {
         self.cancel_moved_mounts();
         self.follow_cursor();
         let theme = self.theme.clone();
-        // "Sort by …" for each sortable column of the plugin.
-        let sort_commands: Vec<DynCommand> = self
+        // "Sort by …" for each sortable column of the plugin, and "Show …
+        // column" / "Hide … column" for each column but the name.
+        let mut sort_commands: Vec<DynCommand> = self
             .columns[self.panel(self.active).plugin]
             .defs
             .iter()
@@ -3959,6 +4063,14 @@ impl eframe::App for XcmdApp {
             .filter(|(_, c)| c.sortable)
             .map(|(i, c)| DynCommand { id: CommandId::SortBy(i), title: format!("Sort by {}", c.label.to_lowercase()) })
             .collect();
+        sort_commands.extend(
+            self.columns[self.panel(self.active).plugin].defs.iter().enumerate().filter(|(_, c)| can_hide(c)).map(
+                |(i, c)| DynCommand {
+                    id: CommandId::ToggleColumn(i),
+                    title: format!("{} {} column", if c.visible { "Hide" } else { "Show" }, c.label),
+                },
+            ),
+        );
         if let Some(outcome) = self.palette.show(ctx, &theme, &sort_commands) {
             match outcome {
                 Outcome::Run(cmd) => self.run(ctx, cmd),
@@ -4162,6 +4274,17 @@ impl eframe::App for XcmdApp {
                     let sort = p.sort.toggled(&key);
                     p.set_sort(sort);
                 }
+                PanelAction::ResizeColumn { key, width } => {
+                    let plugin = self.panel(i).plugin;
+                    self.edit_columns(plugin, |p, d| p.set_width(d, &key, width));
+                }
+                PanelAction::ToggleColumn(key) => self.toggle_column(i, &key),
+                PanelAction::MoveColumn { key, before } => {
+                    let plugin = self.panel(i).plugin;
+                    self.edit_columns(plugin, |p, d| p.move_before(d, &key, before.as_deref()));
+                }
+                PanelAction::ResetColumns => self.reset_columns(i),
+                PanelAction::ColumnSettings => self.open_settings(ctx, Some(Section::Panels)),
             }
         }
 
@@ -4636,6 +4759,16 @@ mod key_tests {
         info.local = name == "local";
         info.names = NameRules::basic("/");
         info.columns = vec![xcmd_protocol::ColumnDef::new("name", "Name", xcmd_protocol::ColumnType::Name)];
+        if name == "columns" {
+            info.columns.extend([
+                xcmd_protocol::ColumnDef::new("ext", "Ext", xcmd_protocol::ColumnType::Ext),
+                xcmd_protocol::ColumnDef {
+                    lazy: true,
+                    visible: false,
+                    ..xcmd_protocol::ColumnDef::new("version", "Version", xcmd_protocol::ColumnType::Version)
+                },
+            ]);
+        }
         info.ops = vec![op::ROOTS.into(), op::MKDIR.into(), op::COPY.into(), op::MOVE.into()];
         if !info.local {
             info.ops.push(op::READ.into());
@@ -4993,6 +5126,39 @@ mod key_tests {
         app.view_command(&ctx);
         assert!(app.pane.is_none());
         assert!(matches!(app.viewers.last().unwrap().viewer.target(), viewer::Target::RemoteFile { .. }));
+    }
+
+    #[test]
+    fn column_settings_apply_to_every_tab_of_the_plugin_and_are_saved() {
+        let ctx = egui::Context::default();
+        let mut settings = Settings::default();
+        settings.columns.insert("local".into(), ColumnPrefs::parse("ext name"));
+        let hosts = [Some(fixture_host("columns")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None]);
+        finish_requests(&mut app);
+        let shown = |app: &XcmdApp, side: usize| {
+            let defs = &app.panel(side).listing.columns().defs;
+            defs.iter().map(|d| format!("{}{}", if d.visible { "" } else { "-" }, d.key)).collect::<Vec<_>>().join(" ")
+        };
+        // Saved settings at start. Version, new to them, keeps its default
+        // and goes after Ext, which it follows in the plugin's order.
+        assert_eq!(shown(&app, 0), "ext -version name");
+        assert_eq!(shown(&app, 1), "ext -version name");
+        app.toggle_column(0, "version");
+        assert_eq!(shown(&app, 1), "ext version name", "the other panel shows it too");
+        app.toggle_column(0, "name");
+        assert_eq!(shown(&app, 0), "ext version name", "the name column stays");
+        app.move_column(1, 0, 1);
+        assert_eq!(shown(&app, 0), "version ext name");
+        assert_eq!(app.settings.columns["local"].to_setting(), "version ext name");
+        assert!(app.settings_dirty.is_some());
+        // A new tab gets them too.
+        let path = app.panel(0).listing.path.clone();
+        app.new_tab_at(0, path, None, true, true);
+        assert_eq!(shown(&app, 0), "version ext name");
+        app.reset_columns(1);
+        assert_eq!(shown(&app, 0), "name ext -version");
+        assert!(app.settings.columns.is_empty(), "the plugin's own columns: nothing saved");
     }
 
     #[test]
