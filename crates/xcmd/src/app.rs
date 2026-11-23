@@ -3245,7 +3245,7 @@ impl eframe::App for XcmdApp {
             .frame(
                 // Little room below: the status bar's own margin is the rest
                 // of the gap (see `status::BAR_H`).
-                egui::Frame::NONE.fill(theme.bg).inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 2 }),
+                egui::Frame::NONE.fill(theme.bg).inner_margin(Margin { left: 4, right: 4, top: 4, bottom: 2 }),
             )
             .show(ui, |ui| {
                 let active = self.active;
@@ -3255,7 +3255,7 @@ impl eframe::App for XcmdApp {
                 // Two panels with a splitter in the gap between them: drag it
                 // to resize, double-click it to make them equal again.
                 let full = ui.available_rect_before_wrap();
-                let gap = ui.spacing().item_spacing.x;
+                let gap = 4.0;
                 let avail = (full.width() - gap).max(0.0);
                 let min_w = MIN_PANEL_W.min(avail / 2.0);
                 let left_w = (avail * split).clamp(min_w, avail - min_w);
