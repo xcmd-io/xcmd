@@ -8,7 +8,7 @@
 //! have come or gone).
 
 use eframe::egui::{
-    self, accesskit, pos2, vec2, Align2, Context, FontId, Id, Key, Margin, Modifiers, Order, Rect, Sense, Stroke,
+    self, accesskit, pos2, vec2, Context, FontId, Id, Key, Margin, Modifiers, Order, Rect, Sense, Stroke,
 };
 use xcmd_protocol::Root;
 
@@ -334,7 +334,7 @@ impl DriveMenu {
                                 if resp.hovered() {
                                     hovered = Some(at);
                                 }
-                                place_row(ui, theme, rect, r, lit || resp.hovered(), lit && keyboard, current == Some(at));
+                                let elided = place_row(ui, theme, rect, r, lit || resp.hovered(), lit && keyboard, current == Some(at));
                                 if lit && keyboard {
                                     resp.request_focus();
                                 }
@@ -345,9 +345,12 @@ impl DriveMenu {
                                 let is_current = current == Some(at);
                                 ctx.accesskit_node_builder(resp.id, |b| {
                                     b.set_role(accesskit::Role::MenuItem);
-                                    b.set_label(if is_current { format!("{spoken}, current") } else { spoken });
+                                    b.set_label(if is_current { format!("{spoken}, current") } else { spoken.clone() });
                                     b.add_action(accesskit::Action::Click);
                                 });
+                                if elided {
+                                    resp.clone().on_hover_text(spoken);
+                                }
                                 let new_tab = resp.middle_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.command));
                                 if resp.clicked() || resp.middle_clicked() {
                                     chosen = Some((at, new_tab));
@@ -383,13 +386,21 @@ impl DriveMenu {
 /// A group's heading: a drive icon and the plugin's name for the group,
 /// lined up with the icons and names of its places.
 fn heading(ui: &mut egui::Ui, theme: &Theme, text: &str, loading: bool) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADING_H), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), HEADING_H), Sense::hover());
     let p = ui.painter();
     // The same drive as on a tab showing the drives.
     crate::tabs::drive_icon(p, pos2(rect.left() + 18.0, rect.center().y), theme.file_icon);
-    let r = p.text(pos2(rect.left() + 34.0, rect.center().y), Align2::LEFT_CENTER, text, FontId::proportional(FONT), theme.muted);
+    let x = rect.left() + 34.0;
+    let right = rect.right() - if loading { 25.0 } else { 10.0 };
+    let g = crate::panel::elide_end(ui, text, FontId::proportional(FONT), theme.muted, (right - x).max(0.0));
+    let end = x + g.size().x;
+    if g.elided {
+        resp.on_hover_text(text);
+    }
+    let clip = Rect::from_min_max(pos2(x, rect.top()), pos2(right.max(x), rect.bottom()));
+    p.with_clip_rect(clip).galley(pos2(x, rect.center().y - g.size().y / 2.0), g, theme.muted);
     if loading {
-        crate::panel::spinner(p, pos2(r.right() + 12.0, rect.center().y), 4.5, theme.accent, ui.input(|i| i.time));
+        crate::panel::spinner(p, pos2(end.min(right) + 12.0, rect.center().y), 4.5, theme.accent, ui.input(|i| i.time));
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
     }
     ui.ctx().accesskit_node_builder(Id::unique(("xcmd-drive-heading", text)), |b| {
@@ -405,7 +416,7 @@ fn note(ui: &mut egui::Ui, theme: &Theme, text: &str) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn place_row(ui: &egui::Ui, theme: &Theme, rect: Rect, r: &Root, lit: bool, focused: bool, current: bool) {
+fn place_row(ui: &egui::Ui, theme: &Theme, rect: Rect, r: &Root, lit: bool, focused: bool, current: bool) -> bool {
     let p = ui.painter();
     if lit {
         p.rect_filled(rect, 6.0, theme.selection);
@@ -417,7 +428,6 @@ fn place_row(ui: &egui::Ui, theme: &Theme, rect: Rect, r: &Root, lit: bool, focu
     // Each place is a folder to go into; the group's heading has the drive.
     crate::panel::folder_icon(p, c, theme.folder, theme.folder_edge);
     let name_x = rect.left() + 34.0;
-    let name = p.text(pos2(name_x, rect.center().y), Align2::LEFT_CENTER, &r.name, FontId::proportional(FONT), theme.text);
     let right = if current {
         // The place the panel is in: a dot at the right.
         p.circle_filled(pos2(rect.right() - 12.0, rect.center().y), 3.0, theme.accent);
@@ -425,17 +435,112 @@ fn place_row(ui: &egui::Ui, theme: &Theme, rect: Rect, r: &Root, lit: bool, focu
     } else {
         rect.right() - 10.0
     };
+    let label_room = if r.label.as_ref().is_some_and(|label| !label.is_empty()) {
+        let ellipsis = ui.fonts_mut(|f| f.layout_no_wrap("…".to_owned(), FontId::proportional(FONT), theme.muted));
+        10.0 + ellipsis.size().x
+    } else {
+        0.0
+    };
+    let name_right = (right - label_room).max(name_x);
+    let name = crate::panel::elide_end(ui, &r.name, FontId::proportional(FONT), theme.text, name_right - name_x);
+    let mut elided = name.elided;
+    let label_x = name_x + name.size().x + 10.0;
+    let name_clip = Rect::from_min_max(pos2(name_x, rect.top()), pos2(name_right, rect.bottom()));
+    p.with_clip_rect(name_clip).galley(pos2(name_x, rect.center().y - name.size().y / 2.0), name, theme.text);
     if let Some(label) = &r.label {
-        let x = name.right() + 10.0;
-        let g = crate::panel::elide_end(ui, label, FontId::proportional(FONT), theme.muted, (right - x).max(10.0));
-        p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, theme.muted);
+        if label_x < right {
+            let g = crate::panel::elide_end(ui, label, FontId::proportional(FONT), theme.muted, right - label_x);
+            elided |= g.elided;
+            let label_clip = Rect::from_min_max(pos2(label_x, rect.top()), pos2(right, rect.bottom()));
+            p.with_clip_rect(label_clip).galley(pos2(label_x, rect.center().y - g.size().y / 2.0), g, theme.muted);
+        } else {
+            elided |= !label.is_empty();
+        }
     }
+    elided
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use xcmd_protocol::root;
+
+    #[test]
+    fn location_text_fits_and_reports_truncation() {
+        let ctx = Context::default();
+        let theme = Theme::light();
+        for (name, label, current, expected_name, expected_label) in [
+            ("C:", "System", true, false, false),
+            ("C:", "A very long volume label that will not fit in the available space at all", false, false, true),
+            ("a-very-long-bucket-name-that-continues-past-the-edge-of-the-menu-and-keeps-going", "Region", true, true, true),
+        ] {
+            let mut r = Root::new("/", name, root::DRIVE);
+            r.label = Some(label.into());
+            let mut truncated = false;
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(WIDTH - 12.0, ROW_H));
+                truncated = place_row(ui, &theme, rect, &r, false, false, current);
+            });
+            let text: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some((text, shape.clip_rect)),
+                _ => None,
+            }).collect();
+            assert_eq!(text.len(), 2);
+            for ((text, clip), expected) in text.iter().zip([expected_name, expected_label]) {
+                assert_eq!(text.galley.elided, expected, "{}", text.galley.job.text);
+                assert!(text.pos.x + text.galley.size().x <= clip.right() + 1.0, "text must fit its allocated area");
+                if expected {
+                    assert_eq!(text.galley.rows.last().unwrap().glyphs.last().unwrap().chr, '…');
+                }
+            }
+            assert_eq!(truncated, expected_name || expected_label);
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn truncated_location_shows_full_name_and_label_on_hover() {
+        let ctx = Context::default();
+        let theme = Theme::light();
+        let name = "a-bucket-with-a-very-long-name-that-needs-to-be-shortened-to-fit-in-the-menu";
+        let label = "A long region label";
+        let mut place = Root::new("/bucket", name, root::NETWORK);
+        place.label = Some(label.into());
+        let mut menu = DriveMenu::default();
+        menu.loading(1, "S3");
+        menu.set(1, "Buckets".into(), vec![place]);
+        menu.finished(1);
+        menu.open(0, Rect::from_min_size(pos2(300.0, 10.0), vec2(20.0, 20.0)), (1, "/bucket".into()), false);
+        let input = |time, events| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let warmup = ctx.run_ui(input(0.0, vec![]), |ui| { menu.show(ui.ctx(), &theme); });
+        warmup.drop_without_applying_deltas();
+        let first = ctx.run_ui(input(0.1, vec![]), |ui| { menu.show(ui.ctx(), &theme); });
+        let position = first.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == name => {
+                Some(pos2(text.pos.x + 5.0, text.pos.y + text.galley.size().y / 2.0))
+            }
+            _ => None,
+        });
+        first.drop_without_applying_deltas();
+        let position = position.expect("location text was drawn");
+        let hovered = ctx.run_ui(input(1.0, vec![egui::Event::PointerMoved(position)]), |ui| { menu.show(ui.ctx(), &theme); });
+        hovered.drop_without_applying_deltas();
+        let settle = ctx.run_ui(input(2.0, vec![]), |ui| { menu.show(ui.ctx(), &theme); });
+        settle.drop_without_applying_deltas();
+        let output = ctx.run_ui(input(3.0, vec![]), |ui| { menu.show(ui.ctx(), &theme); });
+        let full = format!("{name}, {label}");
+        let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+            _ => None,
+        }).collect();
+        output.drop_without_applying_deltas();
+        assert!(texts.contains(&full), "tooltip must contain the complete name and label: {texts:?}");
+    }
 
     fn menu(places: &[(&str, &str)], current: &str) -> DriveMenu {
         let mut m = DriveMenu::default();

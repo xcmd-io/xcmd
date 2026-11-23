@@ -350,6 +350,7 @@ The local plugin offers the drives on Windows (`C:\` *Windows*,
 `D:\` *USB Drive*, `Z:\` *\\nas\share*…); on Linux and macOS `/`, the home
 folder and mounted volumes. The S3 plugin offers buckets. `Alt+F1` and
 `Alt+F2` open the menu of the left and right panel, as in Total Commander.
+Hover over a shortened name or label to see its full text.
 
 The place the panel is in has a dot and is lit when the menu opens. `↑`
 `↓` `Home` `End` move, `Enter` (or a click) shows the place in the
