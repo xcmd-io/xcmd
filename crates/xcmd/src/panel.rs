@@ -1058,8 +1058,9 @@ impl Panel {
                 i.pointer.button_double_clicked(PointerButton::Primary),
             )
         });
-        // Not while items or a tab are dragged across the header.
-        let free = dragged(&ctx).is_none() && !crate::tabs::dragging(&ctx);
+        // Nothing reacts while items, a tab or the splitter between the
+        // panels are dragged across the header.
+        let free = dragged(&ctx).is_none() && !crate::tabs::dragging(&ctx) && !crate::app::splitter_dragging(&ctx);
         let at = |v: f32| cols_rect.left() + v;
         let cells = &layout.cells;
         let name = cells.iter().position(|c| c.kind == ColumnType::Name).unwrap_or(0);
@@ -1205,7 +1206,7 @@ impl Panel {
                     0.0
                 };
                 let (x0, x1) = (cell.x0 + dx, cell.x1 + dx);
-                if hover && resp.hovered() && cell.sortable && self.col_drag.is_none() && over_handle.is_none() {
+                if free && hover && resp.hovered() && cell.sortable && self.col_drag.is_none() && over_handle.is_none() {
                     painter.rect_filled(highlight(x0, x1), 4.0, theme.hover);
                 }
                 label(cell, x0, x1);
@@ -1241,7 +1242,6 @@ impl Panel {
             header_painter.rect_filled(rect, 4.0, theme.panel);
             header_painter.rect_filled(rect, 4.0, theme.hover);
             label(cell, x0, x1);
-            ctx.set_cursor_icon(CursorIcon::Grabbing);
         }
 
         // The gap under the pointer, or being dragged, shows as a line.

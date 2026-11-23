@@ -187,6 +187,16 @@ const CONTAINER_PROVIDERS: &[ContainerProvider] = &[
 ];
 const MAX_MOUNT_DEPTH: usize = 8;
 
+fn splitter_drag_id() -> egui::Id {
+    egui::Id::unique("xcmd-splitter-drag")
+}
+
+/// The splitter between the panels is being dragged (known before the
+/// panels are drawn).
+pub(crate) fn splitter_dragging(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(splitter_drag_id())).unwrap_or(false)
+}
+
 /// A plugin's columns (`declared`, from its `hello`) with the user's
 /// settings for the plugin with this id applied.
 fn plugin_columns(settings: &Settings, key: &str, declared: Vec<ColumnDef>) -> Columns {
@@ -4143,7 +4153,7 @@ impl eframe::App for XcmdApp {
                     && ui.rect_contains_pointer(grip_rect)
                     && dragged.is_none()
                     && !crate::tabs::dragging(ui.ctx());
-                let drag_id = egui::Id::unique("xcmd-splitter-drag");
+                let drag_id = splitter_drag_id();
                 let mut dragging = down && ui.ctx().data(|d| d.get_temp::<bool>(drag_id)).unwrap_or(false);
                 if pressed && over {
                     dragging = true;
