@@ -120,7 +120,7 @@ view first.
 
 The viewer shows **Text** (`1` or `T`), **Hex** (`2` or `H`) or **Image**
 (`3` or `I`). Which one is chosen from the start of the file: images (PNG,
-JPEG, GIF, WebP, BMP, ICO) as images, text in UTF-8, UTF-16 (with or
+JPEG, GIF, WebP, BMP, ICO, SVG) as images, text in UTF-8, UTF-16 (with or
 without a byte order mark) or Windows-1252, and anything else as hex. A
 mode you pick stays for the files of the same kind that follow. `W` wraps
 long lines.
@@ -133,7 +133,9 @@ use the arrow keys, to move it. Images are decoded on a thread of their
 own, only the one the cursor stops on when moving through many, turned
 upright as their EXIF orientation says, and scaled down to what the
 graphics card takes. The last four local images decoded stay, so going back
-to one shows it at once. Files over 256 MB aren't decoded.
+to one shows it at once. Files over 256 MB aren't decoded. SVGs are rasterized
+at the current zoom level, up to the texture-size limit; embedded images are
+supported, but external image files are not loaded.
 
 The viewer has a cursor. `← → ↑ ↓ PgUp PgDn Home End` move it (`Home` and
 `End`: the start and end of the line; `Ctrl+Home`, `Ctrl+End`: of the

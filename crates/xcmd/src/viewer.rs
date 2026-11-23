@@ -158,6 +158,22 @@ struct ShownPicture {
     /// Its size in the file, in pixels.
     width: u32,
     height: u32,
+    svg: Option<Arc<resvg::usvg::Tree>>,
+    raster_side: u32,
+}
+
+fn upload_picture(ctx: &egui::Context, uid: u64, p: picture::Picture) -> Arc<ShownPicture> {
+    let raster_side = p.image.size[0].max(p.image.size[1]) as u32;
+    let mut options = egui::TextureOptions::LINEAR;
+    options.magnification = egui::TextureFilter::Nearest;
+    options.mipmap_mode = Some(egui::TextureFilter::Linear);
+    let texture = ctx.load_texture(format!("xcmd-viewer-{uid}"), p.image, options);
+    Arc::new(ShownPicture { texture, width: p.width, height: p.height, svg: p.svg, raster_side })
+}
+
+fn svg_raster_side(width: u32, height: u32, zoom: f32, texture_limit: usize) -> u32 {
+    let limit = texture_limit.clamp(1, 16 * 1024) as u32;
+    ((width.max(height) as f32 * zoom).ceil() as u32).clamp(1, limit)
 }
 
 /// A decoded image is reused for the same file, unchanged.
@@ -263,6 +279,8 @@ pub struct Viewer {
     /// the next decodes).
     picture: Option<Picture>,
     previous: Option<Arc<ShownPicture>>,
+    svg_pending: Option<(u32, Receiver<picture::Answer>)>,
+    svg_failed: Option<u32>,
     /// Images decoded recently, by path and modification time.
     pictures: Vec<(PictureKey, Arc<ShownPicture>)>,
     /// The zoom (1: one image pixel a screen pixel); `None`: fit to the view.
@@ -314,6 +332,8 @@ impl Viewer {
             decoder: None,
             picture: None,
             previous: None,
+            svg_pending: None,
+            svg_failed: None,
             pictures: Vec::new(),
             zoom: None,
             pan: Vec2::ZERO,
@@ -379,6 +399,8 @@ impl Viewer {
         if let Some(Picture::Ready(p)) = self.picture.take() {
             self.previous = Some(p);
         }
+        self.svg_pending = None;
+        self.svg_failed = None;
         self.zoom = None;
         self.pan = Vec2::ZERO;
     }
@@ -829,14 +851,9 @@ impl Viewer {
         if let Some(Picture::Decoding(rx, _)) = &self.picture {
             match rx.try_recv() {
                 Ok(Ok(p)) => {
-                    let mut options = egui::TextureOptions::LINEAR;
-                    // Smooth when shown smaller; sharp pixels when enlarged.
-                    options.magnification = egui::TextureFilter::Nearest;
-                    options.mipmap_mode = Some(egui::TextureFilter::Linear);
-                    let texture = ctx.load_texture(format!("xcmd-viewer-{}", self.uid), p.image, options);
-                    let shown = Arc::new(ShownPicture { texture, width: p.width, height: p.height });
+                    let shown = upload_picture(&ctx, self.uid, p);
                     if !view.is_remote() {
-                        self.pictures.push((key, shown.clone()));
+                        self.pictures.push((key.clone(), shown.clone()));
                         if self.pictures.len() > PICTURES {
                             self.pictures.remove(0);
                         }
@@ -852,7 +869,7 @@ impl Viewer {
         let ppp = ctx.pixels_per_point();
         let natural = |p: &ShownPicture| vec2(p.width as f32, p.height as f32) / ppp;
         let fit_of = |n: Vec2| (area.width() / n.x).min(area.height() / n.y).min(1.0);
-        let shown = match &self.picture {
+        let mut shown = match &self.picture {
             Some(Picture::Ready(p)) => p.clone(),
             Some(Picture::Failed(e)) => {
                 note(&painter, body, theme, "Can't show this image", e);
@@ -980,6 +997,47 @@ impl Viewer {
         pan = pan.clamp(-excess, excess);
         self.zoom = (!fitting).then_some(zoom);
         self.pan = pan;
+
+        if let Some(tree) = shown.svg.clone() {
+            let desired = svg_raster_side(shown.width, shown.height, zoom, ctx.input(|i| i.max_texture_side));
+            if self.svg_failed.is_some_and(|side| side != desired) {
+                self.svg_failed = None;
+            }
+            if self.svg_pending.as_ref().is_some_and(|(side, _)| *side != desired) {
+                self.svg_pending = None;
+            }
+            if let Some((side, rx)) = &self.svg_pending {
+                let result = match rx.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(TryRecvError::Disconnected) => Some(Err("The image could not be rasterized".into())),
+                    Err(TryRecvError::Empty) => None,
+                };
+                if let Some(result) = result {
+                    let side = *side;
+                    self.svg_pending = None;
+                    match result {
+                        Ok(p) => {
+                            shown = upload_picture(&ctx, self.uid, p);
+                            self.picture = Some(Picture::Ready(shown.clone()));
+                            self.previous = Some(shown.clone());
+                            if let Some((_, cached)) = self.pictures.iter_mut().find(|(k, _)| *k == key) {
+                                *cached = shown.clone();
+                            }
+                            self.svg_failed = None;
+                        }
+                        Err(error) => {
+                            self.svg_failed = Some(side);
+                            self.say(format!("Couldn't rasterize SVG: {error}"));
+                        }
+                    }
+                }
+            }
+            if self.svg_pending.is_none() && self.svg_failed != Some(desired) && shown.raster_side != desired {
+                let own = self.ctx.clone();
+                let decoder = self.decoder.get_or_insert_with(|| Decoder::new(Arc::new(move || own.request_repaint_of(egui::ViewportId::ROOT))));
+                self.svg_pending = Some((desired, decoder.rasterize_svg(tree, desired)));
+            }
+        }
 
         let rect = Rect::from_center_size(area.center() + pan, shown_size);
         painter.image(shown.texture.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
@@ -1818,6 +1876,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn svg_raster_size_respects_zoom_and_texture_limit() {
+        assert_eq!(svg_raster_side(200, 100, 2.5, 4096), 500);
+        assert_eq!(svg_raster_side(200, 100, 32.0, 1024), 1024);
+        assert_eq!(svg_raster_side(2000, 1000, 32.0, 32768), 16384);
+        assert_eq!(svg_raster_side(1, 1, 0.01, 4096), 1);
+    }
+
+    #[test]
     fn remote_image_is_read_and_decoded() {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
@@ -1845,6 +1911,64 @@ mod tests {
             assert!(Instant::now() < deadline, "remote image did not load");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn remote_svg_opens_as_image_and_can_be_shown_as_text() {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+        command.env("XCMD_TEST_PLUGIN", "remote");
+        let host = Arc::new(PluginHost::spawn(command, Arc::new(|| {})).unwrap());
+        let ctx = egui::Context::default();
+        let theme = Theme::current(&ctx);
+        let mut viewer = Viewer::new(&ctx);
+        viewer.follow(Target::RemoteFile { path: "/bucket/picture.svg".into(), name: "picture.svg".into(), host: RemoteHost(host) });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                viewer.show(ui, Look { theme: &theme, focused: true, in_window: true, attached: None });
+            });
+            output.drop_without_applying_deltas();
+            match &viewer.picture {
+                Some(Picture::Ready(p)) => {
+                    assert_eq!((p.width, p.height), (2, 1));
+                    assert_eq!(viewer.mode, Mode::Image);
+                    break;
+                }
+                Some(Picture::Failed(error)) => panic!("remote SVG failed: {error}"),
+                _ => {}
+            }
+            assert!(Instant::now() < deadline, "remote SVG did not load");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        viewer.zoom = Some(4.0);
+        loop {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                viewer.show(ui, Look { theme: &theme, focused: true, in_window: true, attached: None });
+            });
+            output.drop_without_applying_deltas();
+            match &viewer.picture {
+                Some(Picture::Ready(p)) if p.raster_side == 8 => break,
+                Some(Picture::Failed(error)) => panic!("remote SVG failed: {error}"),
+                _ => {}
+            }
+            assert!(Instant::now() < deadline, "zoomed SVG did not render at 8 pixels");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        viewer.zoom = Some(2.0);
+        loop {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                viewer.show(ui, Look { theme: &theme, focused: true, in_window: true, attached: None });
+            });
+            output.drop_without_applying_deltas();
+            if matches!(&viewer.picture, Some(Picture::Ready(p)) if p.raster_side == 4) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "zoomed-out SVG did not render at 4 pixels");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        viewer.set_mode(Mode::Text, viewer.shown_kind());
+        assert_eq!(viewer.mode, Mode::Text);
     }
 
     #[test]

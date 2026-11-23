@@ -3836,6 +3836,10 @@ mod key_tests {
                     Response::Data { id, size: 70, revision: "v1".into(), data: if length == 0 { "" } else { "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==" }.into() },
                     done(),
                 ],
+                Request::Read { path, offset: 0, length, .. } if path.ends_with("picture.svg") && (length == 0 || length == 106) => vec![
+                    Response::Data { id, size: 106, revision: "v1".into(), data: if length == 0 { "" } else { "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyIiBoZWlnaHQ9IjEiPjxyZWN0IHdpZHRoPSIyIiBoZWlnaHQ9IjEiIGZpbGw9InJlZCIvPjwvc3ZnPg==" }.into() },
+                    done(),
+                ],
                 Request::Read { offset: 0, length, .. } if length == 0 || length == 6 => vec![
                     Response::Data { id, size: 6, revision: "v1".into(), data: if length == 0 { "" } else { "aGVsbG8K" }.into() },
                     done(),

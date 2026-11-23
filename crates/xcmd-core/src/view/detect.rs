@@ -16,7 +16,7 @@ pub struct Detected {
     pub encoding: Encoding,
     /// Length of the byte order mark the text starts with (not shown).
     pub bom: usize,
-    /// An image format, by its signature ("PNG", "JPEG"…).
+    /// An image format ("PNG", "JPEG", "SVG"…).
     pub image: Option<&'static str>,
 }
 
@@ -25,7 +25,8 @@ pub const SAMPLE: usize = 8 * 1024;
 
 pub fn detect(head: &[u8]) -> Detected {
     let head = &head[..head.len().min(SAMPLE)];
-    let text = |encoding, bom| Detected { kind: Kind::Text, encoding, bom, image: None };
+    let svg = svg_image(head).then_some("SVG");
+    let text = |encoding, bom| Detected { kind: Kind::Text, encoding, bom, image: svg };
     if head.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return text(Encoding::Utf8, 3);
     }
@@ -55,6 +56,29 @@ pub fn detect(head: &[u8]) -> Detected {
         // Cut off in the middle of a character at the end of the sample.
         Err(e) if e.error_len().is_none() => text(Encoding::Utf8, 0),
         Err(_) => text(Encoding::Windows1252, 0),
+    }
+}
+
+fn svg_image(head: &[u8]) -> bool {
+    use quick_xml::events::Event;
+    use quick_xml::name::ResolveResult;
+
+    let head = head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head);
+    let mut reader = quick_xml::NsReader::from_reader(head);
+    loop {
+        match reader.read_resolved_event() {
+            Ok((ns, Event::Start(element) | Event::Empty(element))) => {
+                return element.local_name().as_ref() == b"svg"
+                    && match ns {
+                        ResolveResult::Bound(ns) => ns.as_ref() == b"http://www.w3.org/2000/svg",
+                        ResolveResult::Unbound => element.name().as_ref() == b"svg",
+                        ResolveResult::Unknown(_) => false,
+                    };
+            }
+            Ok((_, Event::Text(text))) if text.as_ref().iter().all(u8::is_ascii_whitespace) => {}
+            Ok((_, Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::DocType(_))) => {}
+            _ => return false,
+        }
     }
 }
 
@@ -137,5 +161,15 @@ mod tests {
         assert_eq!(detect(b"GIF89a\x01\x00").kind, Kind::Binary);
         assert_eq!(detect(b"RIFF\x10\0\0\0WEBPVP8 ").image, Some("WebP"));
         assert_eq!(detect(b"plain text").image, None);
+    }
+
+    #[test]
+    fn recognises_svg_without_losing_text_encoding() {
+        let d = detect(b"\xef\xbb\xbf<?xml version=\"1.0\"?>\n<!-- comment --><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\">");
+        assert_eq!((d.kind, d.encoding, d.bom, d.image), (Kind::Text, Encoding::Utf8, 3, Some("SVG")));
+        assert_eq!(detect(b"<s:svg xmlns:s=\"http://www.w3.org/2000/svg\"/>").image, Some("SVG"));
+        assert_eq!(detect(b"<html><svg/></html>").image, None);
+        assert_eq!(detect(b"<svg xmlns=\"https://example.com\"/>").image, None);
+        assert_eq!(detect(b"some text <svg/>").image, None);
     }
 }

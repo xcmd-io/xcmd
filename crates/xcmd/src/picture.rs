@@ -9,7 +9,7 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 
 use eframe::egui::ColorImage;
@@ -31,6 +31,8 @@ pub struct Picture {
     /// Its size in the file, in pixels (after turning it upright).
     pub width: u32,
     pub height: u32,
+    /// Parsed SVG, retained so zooming does not re-read the file.
+    pub svg: Option<Arc<resvg::usvg::Tree>>,
 }
 
 pub type Answer = Result<Picture, String>;
@@ -44,6 +46,7 @@ struct Job {
 enum Source {
     File(PathBuf),
     Bytes(Vec<u8>),
+    Svg(Arc<resvg::usvg::Tree>),
 }
 
 #[derive(Default)]
@@ -78,6 +81,7 @@ impl Decoder {
                 let answer = match job.source {
                     Source::File(path) => decode_file(&path, job.max_side),
                     Source::Bytes(bytes) => decode_bytes(&bytes, job.max_side),
+                    Source::Svg(tree) => rasterize_svg(tree, job.max_side),
                 };
                 // Nobody waits for it any more if another one was asked for.
                 if job.reply.send(answer).is_ok() {
@@ -96,6 +100,10 @@ impl Decoder {
 
     pub fn decode_data(&self, bytes: Vec<u8>, max_side: u32) -> Receiver<Answer> {
         self.submit(Source::Bytes(bytes), max_side)
+    }
+
+    pub fn rasterize_svg(&self, tree: Arc<resvg::usvg::Tree>, side: u32) -> Receiver<Answer> {
+        self.submit(Source::Svg(tree), side)
     }
 
     fn submit(&self, source: Source, max_side: u32) -> Receiver<Answer> {
@@ -127,6 +135,9 @@ fn decode_file(path: &Path, max_side: u32) -> Answer {
 }
 
 pub fn decode_bytes(bytes: &[u8], max_side: u32) -> Answer {
+    if xcmd_core::view::detect::detect(bytes).image == Some("SVG") {
+        return decode_svg(bytes, max_side);
+    }
     let failed = |e: image::ImageError| match e {
         image::ImageError::Unsupported(_) => "This kind of image can't be shown".to_owned(),
         image::ImageError::Limits(_) => "The image is too large".to_owned(),
@@ -148,7 +159,48 @@ pub fn decode_bytes(bytes: &[u8], max_side: u32) -> Answer {
     }
     let rgba = img.into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
-    Ok(Picture { image: ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), width, height })
+    Ok(Picture { image: ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), width, height, svg: None })
+}
+
+fn decode_svg(bytes: &[u8], max_side: u32) -> Answer {
+    static FONTS: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    let mut options = resvg::usvg::Options::default();
+    options.fontdb = FONTS.get_or_init(|| {
+        let mut fonts = resvg::usvg::fontdb::Database::new();
+        fonts.load_system_fonts();
+        Arc::new(fonts)
+    }).clone();
+    // SVGs from plugins must not read arbitrary files from the local machine.
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    let tree = Arc::new(resvg::usvg::Tree::from_data(bytes, &options)
+        .map_err(|error| format!("The image is damaged ({error})"))?);
+    let size = tree.size();
+    if size.width() > MAX_SIDE as f32 || size.height() > MAX_SIDE as f32 || max_side == 0 {
+        return Err("The image is too large".into());
+    }
+    let side = (size.width().max(size.height()).round().max(1.0) as u32).min(max_side);
+    rasterize_svg(tree, side)
+}
+
+fn rasterize_svg(tree: Arc<resvg::usvg::Tree>, side: u32) -> Answer {
+    if side == 0 {
+        return Err("The image is too large".into());
+    }
+    let size = tree.size();
+    let width = size.width().round().max(1.0) as u32;
+    let height = size.height().round().max(1.0) as u32;
+    let scale = side as f32 / size.width().max(size.height());
+    let raster_width = (size.width() * scale).round().max(1.0) as u32;
+    let raster_height = (size.height() * scale).round().max(1.0) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(raster_width, raster_height)
+        .ok_or_else(|| "The image is too large".to_owned())?;
+    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    Ok(Picture {
+        image: ColorImage::from_rgba_premultiplied([raster_width as usize, raster_height as usize], pixmap.data()),
+        width,
+        height,
+        svg: Some(tree),
+    })
 }
 
 #[cfg(test)]
@@ -177,6 +229,34 @@ mod tests {
         let decoder = Decoder::new(Arc::new(|| {}));
         let picture = decoder.decode_data(png(12, 8), 4096).recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
         assert_eq!((picture.width, picture.height), (12, 8));
+    }
+
+    #[test]
+    fn renders_svg_with_transparency_and_scales() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="100"><rect width="300" height="100" fill="#ff0000" opacity="0.5"/></svg>"##;
+        let picture = decode_bytes(svg, 150).unwrap();
+        assert_eq!((picture.width, picture.height), (300, 100));
+        assert_eq!(picture.image.size, [150, 50]);
+        let pixel = picture.image.pixels[0];
+        assert_eq!((pixel.r(), pixel.g(), pixel.b(), pixel.a()), (128, 0, 0, 128));
+        let zoomed = rasterize_svg(picture.svg.unwrap(), 600).unwrap();
+        assert_eq!((zoomed.width, zoomed.height), (300, 100));
+        assert_eq!(zoomed.image.size, [600, 200]);
+        assert_eq!(zoomed.image.pixels[0], pixel);
+        assert!(decode_bytes(br#"<svg width="999999" height="1"/>"#, 4096).is_err());
+        assert!(decode_bytes(br#"<svg width="10">"#, 4096).is_err());
+    }
+
+    #[test]
+    fn decodes_svg_from_a_local_file() {
+        let path = std::env::temp_dir().join(format!("xcmd-svg-{}.svg", std::process::id()));
+        std::fs::write(&path, br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10"><path d="M0 0h20v10H0z"/></svg>"#).unwrap();
+        let decoder = Decoder::new(Arc::new(|| {}));
+        let picture = decoder.decode(path.clone(), 4096).recv_timeout(std::time::Duration::from_secs(10)).unwrap().unwrap();
+        assert_eq!((picture.width, picture.height), (20, 10));
+        std::fs::remove_file(path).unwrap();
+        let zoomed = decoder.rasterize_svg(picture.svg.unwrap(), 100).recv_timeout(std::time::Duration::from_secs(10)).unwrap().unwrap();
+        assert_eq!(zoomed.image.size, [100, 50]);
     }
 
     #[test]
