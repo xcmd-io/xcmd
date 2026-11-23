@@ -152,6 +152,28 @@ drops the selection, and pressed again closes the viewer. The wheel, the
 scrollbar and `Ctrl+↑ ↓` scroll without moving the cursor; `Shift`+wheel
 scrolls lines that aren't wrapped sideways.
 
+**Search** (`Ctrl+F` or `F7`, in Text and Hex) opens a bar at the bottom of
+the viewer, filled with the selection if there is a short one. It searches
+as you type, from where the cursor was; `Enter`, `F3` or `↓` finds the next
+match, `Shift+Enter`, `Shift+F3` or `↑` the one before, going round the end
+(or the start) of the file once. Case doesn't matter unless **Aa** (`Alt+C`)
+is on. The text is looked for in the file's encoding (so UTF-16 and
+Windows-1252 files are searched as text too); in Hex, hex digits
+(`41 42 FF`) look for those bytes. With **.\*** (`Alt+R`) the text is a
+regular expression (Rust's `regex` syntax): `^` and `$` match at the start
+and end of lines (`\r\n` too), `\w`, `\d` and the like know Unicode, also
+in UTF-16 and Windows-1252 files, which are matched as text. In Hex a
+regular expression is matched against the bytes: `.` is any byte, `\xDE` a
+byte value. A match runs at most 64 KB past the megabyte it starts in.
+The bar remembers its text and options when it is closed; with a short
+selection, it opens with that (escaped, for a regular expression). The match is selected, and the other
+matches on screen are marked. `Tab` gives the keyboard back to the text
+with the bar staying (`F3` still finds the next one), `Esc` closes it.
+Searches run on a thread of their own, a megabyte at a time, so the file is
+never read whole and a long search shows how far it got; what they read
+also counts the file's lines, so after searching through a large file its
+line numbers are exact.
+
 Text and hex views read 64 KB blocks where you look
 (and one more on each side), on a thread of its own, so a 20 GB log opens
 as fast as a small file, and `End` shows its last lines at once. The

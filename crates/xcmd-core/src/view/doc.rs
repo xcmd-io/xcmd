@@ -133,25 +133,47 @@ impl Doc {
         if b >= self.n_blocks() || data.len() != self.block_len(b) {
             return; // the file changed size: not this document's block
         }
-        if !self.is_known(b) {
-            let nl = self.enc.count_newlines(&data);
-            if b + 1 == self.n_blocks() {
-                self.ends_with_newline = self.enc.prev_newline_end(&data, data.len()) == Some(data.len());
-            }
-            let weight = self.row_weight(b, nl);
-            self.newlines[b as usize] = nl;
-            self.known_bytes.add(b as usize, data.len() as u64);
-            self.rows.add(b as usize, weight);
-            self.lines.add(b as usize, u64::from(nl));
-            self.total_known_bytes += data.len() as u64;
-            self.total_known_rows += weight;
-        }
+        self.count(b, &data);
         self.tick += 1;
         self.cache.insert(b, (data, self.tick));
         if self.cache.len() * BLOCK > CACHE_BYTES {
             if let Some(&oldest) = self.cache.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k) {
                 self.cache.remove(&oldest);
             }
+        }
+    }
+
+    /// Counts the lines of a block that was read (for something else: a
+    /// search), without keeping it.
+    pub fn count(&mut self, b: u64, data: &[u8]) {
+        if b >= self.n_blocks() || data.len() != self.block_len(b) || self.is_known(b) {
+            return;
+        }
+        let nl = self.enc.count_newlines(data);
+        if b + 1 == self.n_blocks() {
+            self.ends_with_newline = self.enc.prev_newline_end(data, data.len()) == Some(data.len());
+        }
+        let weight = self.row_weight(b, nl);
+        self.newlines[b as usize] = nl;
+        self.known_bytes.add(b as usize, data.len() as u64);
+        self.rows.add(b as usize, weight);
+        self.lines.add(b as usize, u64::from(nl));
+        self.total_known_bytes += data.len() as u64;
+        self.total_known_rows += weight;
+    }
+
+    /// Counts the lines of the whole blocks in `data`, read at `at`.
+    pub fn count_range(&mut self, at: u64, data: &[u8]) {
+        let end = at + data.len() as u64;
+        let mut b = at.div_ceil(BLOCK as u64);
+        while b < self.n_blocks() {
+            let start = Self::block_start(b);
+            let stop = start + self.block_len(b) as u64;
+            if stop > end {
+                break;
+            }
+            self.count(b, &data[(start - at) as usize..(stop - at) as usize]);
+            b += 1;
         }
     }
 
@@ -534,6 +556,22 @@ mod tests {
         assert_eq!(d.bytes(0, 10), Err(Missing(0)));
         let last = data.len() as u64;
         assert_eq!(d.bytes(last - 3, last).unwrap(), b"\n\n\n");
+    }
+
+    #[test]
+    fn counts_what_a_search_read() {
+        let data = sample();
+        let n = data.len().div_ceil(BLOCK) as u64;
+        let mut d = Doc::new(data.len() as u64, Encoding::Utf8);
+        // Not aligned: only the whole blocks in it are counted.
+        d.count_range(1000, &data[1000..3 * BLOCK + 10]);
+        assert!(!d.is_known(0) && d.is_known(1) && d.is_known(2) && !d.is_known(3));
+        assert!(!d.is_cached(1), "counted, not kept");
+        d.count_range(0, &data);
+        assert!(d.fully_known());
+        let full = doc_with(&data, Encoding::Utf8, 0..n);
+        assert_eq!(d.total_rows(), full.total_rows());
+        assert_eq!(d.line_count(), full.line_count());
     }
 
     #[test]

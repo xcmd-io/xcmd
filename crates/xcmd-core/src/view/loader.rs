@@ -61,7 +61,8 @@ impl FileView {
         self.remote.is_some()
     }
 
-    fn open_source(&self) -> io::Result<Box<dyn ByteSource>> {
+    /// Opens the file again (for a search, which reads on a thread of its own).
+    pub fn open_source(&self) -> io::Result<Box<dyn ByteSource>> {
         match &self.remote {
             Some((host, path)) => Ok(Box::new(PluginFile::open(host.clone(), path.clone(), self.cancelled.clone())?)),
             None => Ok(Box::new(LocalFile::open(&self.path)?)),

@@ -3303,21 +3303,14 @@ impl XcmdApp {
             let mut actions = Vec::new();
             if let Some(pane) = &mut self.pane {
                 ctx.input_mut(|i| {
-                    i.events.retain(|e| match e {
-                        // Ctrl+C copies the viewer's selection, not files.
-                        egui::Event::Copy => {
-                            pane.viewer.copy();
+                    // Ctrl+C copies the viewer's selection, not files;
+                    // text typed goes to its search field, if open.
+                    i.events.retain(|e| match pane.viewer.input(e, false) {
+                        Some(a) => {
+                            actions.extend(a);
                             false
                         }
-                        egui::Event::Key { key, pressed: true, modifiers, .. } => match pane.viewer.key(*key, *modifiers, false) {
-                            Some(a) => {
-                                actions.extend(a);
-                                false
-                            }
-                            None => true,
-                        },
-                        egui::Event::Text(_) => false,
-                        _ => true,
+                        None => !matches!(e, egui::Event::Text(_) | egui::Event::Paste(_)),
                     })
                 });
             }

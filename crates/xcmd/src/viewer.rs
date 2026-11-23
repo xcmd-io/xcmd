@@ -20,11 +20,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use xcmd_core::edit::LineEdit;
 use xcmd_core::host::PluginHost;
 use xcmd_core::view::detect::{Detected, Kind};
 use xcmd_core::view::doc::{Doc, Missing, BLOCK};
 use xcmd_core::view::encoding::Encoding;
 use xcmd_core::view::loader::{FileState, FileView, Loader, MAX_READ};
+use xcmd_core::view::search::{self as find, Direction, Needle, Pattern, Running, Searcher};
 use xcmd_core::view::text::{self, RowLayout, TextPos};
 
 use crate::dialog::{DialogWindow, WindowEnv};
@@ -33,6 +35,8 @@ use crate::picture::{self, Decoder};
 use crate::theme::Theme;
 
 const HEADER_H: f32 = 38.0;
+/// The search bar's height: a footer's, like the list's search box.
+const FIND_H: f32 = 26.0;
 const FOOTER_H: f32 = 26.0;
 const LINE_H: f32 = 18.0;
 const FONT_SIZE: f32 = 13.0;
@@ -138,6 +142,9 @@ enum Op {
     Copy,
     /// Scroll the view, not the cursor.
     Lines(i64),
+    /// Search for the next match (`true`: from where typing started, the
+    /// text having changed).
+    Find(Direction, bool),
     Zoom(Zoom),
 }
 
@@ -185,6 +192,33 @@ enum Picture {
     Ready(Arc<ShownPicture>),
     Failed(String),
 }
+
+/// The search bar (Ctrl+F, F7).
+struct Find {
+    edit: LineEdit,
+    match_case: bool,
+    /// The text is a regular expression.
+    regex: bool,
+    /// The field has the keyboard (else the text has, the bar staying).
+    typing: bool,
+    /// What was last searched for, and its pattern, which also marks the
+    /// matches on screen.
+    needle: Option<(FindKey, Arc<Pattern>)>,
+    /// A search going on, its direction, and the file's size.
+    running: Option<(Running, Direction, u64)>,
+    /// "Not found"…, and whether it is bad news.
+    status: Option<(String, bool)>,
+    /// Typing searches from here: where the last match (or the cursor) was.
+    origin: u64,
+    /// Put the selection in the field once the file's bytes are at hand.
+    prefill: bool,
+    /// The match found last: outlined while it is the selection.
+    current: Option<(u64, u64)>,
+}
+
+/// What a search looks for: the text, Match case, a regular expression,
+/// in Hex.
+type FindKey = (String, bool, bool, bool);
 
 /// A copy being read.
 struct Copying {
@@ -287,6 +321,18 @@ pub struct Viewer {
     zoom: Option<f32>,
     /// Where the image's centre is from the view's centre.
     pan: Vec2,
+    /// The search bar, while open, and the thread searches run on.
+    find: Option<Find>,
+    searcher: Option<Searcher>,
+    /// The search text and options when the bar was closed (it opens with them).
+    last_find: (String, bool, bool),
+    /// The last key was an Alt shortcut (Alt+C…): the text Windows makes of
+    /// it ("c") is not typing.
+    after_alt: bool,
+    /// Text typed into the search field in this frame, and the field before
+    /// it: when the text of an Alt shortcut comes before its key, the
+    /// shortcut takes it out again.
+    just_typed: Option<(String, LineEdit)>,
     ctx: egui::Context,
 }
 
@@ -337,6 +383,11 @@ impl Viewer {
             pictures: Vec::new(),
             zoom: None,
             pan: Vec2::ZERO,
+            find: None,
+            searcher: None,
+            last_find: (String::new(), false, false),
+            after_alt: false,
+            just_typed: None,
             ctx: own,
         }
     }
@@ -381,6 +432,15 @@ impl Viewer {
         }
         self.shown = Some(view.clone());
         self.next = None;
+        // The search bar stays, for the next file, but nothing goes on.
+        if let Some(s) = &self.searcher {
+            s.stop();
+        }
+        if let Some(f) = &mut self.find {
+            f.running = None;
+            f.status = None;
+            f.origin = 0;
+        }
         self.top = TextPos::default();
         self.hex_top = 0;
         self.hscroll = 0;
@@ -445,6 +505,342 @@ impl Viewer {
             FileState::Open { detected, .. } => Some((detected.kind, detected.image.is_some())),
             _ => None,
         }
+    }
+
+    /// An input event, while the viewer has the keyboard: keys, and text
+    /// typed or pasted into the search field. `None`: not the viewer's.
+    pub fn input(&mut self, e: &egui::Event, in_window: bool) -> Option<Option<Action>> {
+        let typing = self.find.as_ref().is_some_and(|f| f.typing);
+        if let egui::Event::Text(_) = e {
+            if std::mem::take(&mut self.after_alt) {
+                return Some(None);
+            }
+        }
+        match e {
+            egui::Event::Key { key, pressed: true, modifiers: m, .. } => {
+                // AltGr (Ctrl+Alt) types characters as usual.
+                self.after_alt = m.alt && !m.command;
+                if !self.after_alt {
+                    self.just_typed = None;
+                }
+                if (m.command && !m.shift && !m.alt && *key == Key::F) || (m.is_none() && *key == Key::F7) {
+                    self.open_find();
+                    return Some(None);
+                }
+                if typing {
+                    return self.find_key(*key, *m);
+                }
+                if self.find.is_some() && !m.command && !m.alt {
+                    match key {
+                        // With the bar open, F3 finds the next match (Shift: the one before).
+                        Key::F3 => {
+                            let dir = if m.shift { Direction::Backward } else { Direction::Forward };
+                            self.ops.push(Op::Find(dir, false));
+                            return Some(None);
+                        }
+                        Key::Escape if !m.shift => {
+                            self.close_find();
+                            return Some(None);
+                        }
+                        _ => {}
+                    }
+                }
+                self.key(*key, *m, in_window)
+            }
+            egui::Event::Text(t) | egui::Event::Paste(t) if typing => {
+                let line: String = t.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
+                if let (egui::Event::Text(_), Some(f)) = (e, &self.find) {
+                    self.just_typed = Some((line.clone(), f.edit.clone()));
+                }
+                if !line.is_empty() {
+                    self.edit_find(|e| {
+                        e.insert(&line);
+                        true
+                    });
+                }
+                Some(None)
+            }
+            egui::Event::Copy => {
+                match self.find.as_ref().filter(|f| f.typing) {
+                    Some(f) => {
+                        if let Some(t) = f.edit.selected_text() {
+                            self.ctx.copy_text(t.to_owned());
+                        }
+                    }
+                    None => self.copy(),
+                }
+                Some(None)
+            }
+            egui::Event::Cut if typing => {
+                let mut cut = None;
+                self.edit_find(|e| {
+                    cut = e.cut();
+                    cut.is_some()
+                });
+                if let Some(t) = cut {
+                    self.ctx.copy_text(t);
+                }
+                Some(None)
+            }
+            _ => None,
+        }
+    }
+
+    /// Ctrl+F, F7: opens the search bar, or puts the keyboard back in it.
+    fn open_find(&mut self) {
+        if self.mode == Mode::Image {
+            return self.say("Search works in Text and Hex (1, 2)");
+        }
+        let origin = self.selection().0;
+        match &mut self.find {
+            Some(f) => {
+                f.typing = true;
+                f.edit.select_all();
+                f.origin = origin;
+                f.prefill = true;
+            }
+            None => {
+                let (text, match_case, regex) = self.last_find.clone();
+                let mut edit = LineEdit::new(&text);
+                edit.select_all();
+                self.find = Some(Find {
+                    edit,
+                    match_case,
+                    regex,
+                    typing: true,
+                    needle: None,
+                    running: None,
+                    status: None,
+                    origin,
+                    prefill: true,
+                    current: None,
+                })
+            }
+        }
+    }
+
+    fn close_find(&mut self) {
+        if let Some(s) = &self.searcher {
+            s.stop();
+        }
+        if let Some(f) = self.find.take() {
+            self.last_find = (f.edit.text().to_owned(), f.match_case, f.regex);
+        }
+    }
+
+    /// Changes the search text; if it changed, searches again from where the
+    /// typing started (so the match grows as more is typed).
+    fn edit_find(&mut self, f: impl FnOnce(&mut LineEdit) -> bool) {
+        let Some(find) = self.find.as_mut() else { return };
+        let before = find.edit.text().to_owned();
+        f(&mut find.edit);
+        if find.edit.text() != before {
+            self.restart_find();
+        }
+    }
+
+    fn restart_find(&mut self) {
+        let Some(find) = self.find.as_mut() else { return };
+        find.status = None;
+        if find.edit.is_empty() {
+            find.running = None;
+            find.needle = None;
+            if let Some(s) = &self.searcher {
+                s.stop();
+            }
+            // Back where it started.
+            let origin = find.origin;
+            (self.anchor, self.caret) = (origin, origin);
+            return;
+        }
+        self.ops.retain(|o| !matches!(o, Op::Find(..)));
+        self.ops.push(Op::Find(Direction::Forward, true));
+    }
+
+    /// A key while typing in the search field.
+    fn find_key(&mut self, key: Key, m: Modifiers) -> Option<Option<Action>> {
+        let dir = if m.shift { Direction::Backward } else { Direction::Forward };
+        let word = m.command;
+        match key {
+            Key::Enter | Key::F3 if !m.command => self.ops.push(Op::Find(dir, false)),
+            Key::ArrowDown if !m.command => self.ops.push(Op::Find(Direction::Forward, false)),
+            Key::ArrowUp if !m.command => self.ops.push(Op::Find(Direction::Backward, false)),
+            Key::Escape => self.close_find(),
+            // Tab: the keyboard to the text, the bar staying.
+            Key::Tab => {
+                if let Some(f) = &mut self.find {
+                    f.typing = false;
+                }
+            }
+            // Alt+C: Match case; Alt+R: a regular expression.
+            Key::C | Key::R if m.alt && !m.command => {
+                self.untype(if key == Key::C { 'c' } else { 'r' });
+                if let Some(f) = &mut self.find {
+                    if key == Key::C {
+                        f.match_case = !f.match_case;
+                    } else {
+                        f.regex = !f.regex;
+                    }
+                }
+                self.restart_find();
+            }
+            Key::Backspace => self.edit_find(|e| if word { e.delete_word_left() } else { e.backspace() }),
+            Key::Delete => self.edit_find(|e| if word { e.delete_word_right() } else { e.delete() }),
+            Key::A if m.command => self.edit_find(|e| {
+                e.select_all();
+                false
+            }),
+            Key::ArrowLeft | Key::ArrowRight | Key::Home | Key::End => self.edit_find(|e| {
+                match (key, word) {
+                    (Key::ArrowLeft, false) => e.left(m.shift),
+                    (Key::ArrowLeft, true) => e.word_left(m.shift),
+                    (Key::ArrowRight, false) => e.right(m.shift),
+                    (Key::ArrowRight, true) => e.word_right(m.shift),
+                    (Key::Home, _) => e.home(m.shift),
+                    _ => e.end(m.shift),
+                }
+                false
+            }),
+            // Ctrl+P and the like stay the app's.
+            _ if m.command || m.alt => return None,
+            _ => {}
+        }
+        Some(None)
+    }
+
+    /// The letter of an Alt shortcut, if it came as text just before the
+    /// key (in this frame): out of the search field again.
+    fn untype(&mut self, letter: char) {
+        let Some((typed, before)) = self.just_typed.take() else { return };
+        let mut chars = typed.chars();
+        if chars.next().is_some_and(|c| c.eq_ignore_ascii_case(&letter)) && chars.next().is_none() {
+            if let Some(f) = &mut self.find {
+                let changed = f.edit.text() != before.text();
+                f.edit = before;
+                if changed {
+                    self.restart_find();
+                }
+            }
+        }
+    }
+
+    /// Starts searching (see `Op::Find`).
+    fn start_find(&mut self, view: &Arc<FileView>, doc: &Doc, dir: Direction, from_origin: bool) {
+        let mode = self.mode;
+        let (s, e) = self.selection();
+        let caret = self.caret;
+        let Some(f) = self.find.as_mut() else { return };
+        let text = f.edit.text().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        // In Hex, hex digits are bytes (and a regular expression is matched
+        // against bytes); anything else is text.
+        let bytes = if mode == Mode::Hex && !f.regex { find::parse_hex(&text) } else { None };
+        let key: FindKey = (text, f.match_case, f.regex, mode == Mode::Hex);
+        let needle = match &f.needle {
+            Some((k, n)) if *k == key => n.clone(),
+            _ => {
+                let text = &key.0;
+                let made = if f.regex {
+                    let encoding = (mode != Mode::Hex).then(|| doc.encoding());
+                    find::Regex::new(text, encoding, f.match_case).map(Pattern::Regex)
+                } else {
+                    match &bytes {
+                        Some(b) => Needle::bytes(b),
+                        None => Needle::text(text, doc.encoding(), f.match_case),
+                    }
+                    .map(Pattern::Plain)
+                    .ok_or_else(|| format!("Can't be in {} text", doc.encoding().label()))
+                };
+                let n = match made {
+                    Ok(n) => Arc::new(n),
+                    Err(why) => {
+                        f.status = Some((why, true));
+                        f.needle = None;
+                        return;
+                    }
+                };
+                f.needle = Some((key, n.clone()));
+                n
+            }
+        };
+        let from = match dir {
+            Direction::Forward if from_origin => f.origin,
+            // Past the match shown (overlapping matches too).
+            Direction::Forward if s < e => s + 1,
+            Direction::Backward if s < e => s,
+            _ => caret,
+        };
+        let own = self.ctx.clone();
+        let searcher = self.searcher.get_or_insert_with(|| Searcher::new(Arc::new(move || own.request_repaint_of(egui::ViewportId::ROOT))));
+        let (opened, counted) = (view.clone(), view.clone());
+        let open: find::Open = Box::new(move || opened.open_source());
+        // What the search reads counts the lines it holds.
+        let on_chunk: find::OnChunk = Box::new(move |at, data| {
+            if let FileState::Open { doc, .. } = &mut *counted.state() {
+                doc.count_range(at, data);
+            }
+        });
+        f.running = Some((searcher.start(open, needle, from, dir, on_chunk), dir, doc.len()));
+        f.status = None;
+    }
+
+    /// A search that ended: its match is selected.
+    fn poll_find(&mut self, ctx: &egui::Context) {
+        let Some(f) = self.find.as_mut() else { return };
+        let Some((running, dir, of)) = &f.running else { return };
+        let (dir, of) = (*dir, *of);
+        let result = match running.rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => {
+                let done = running.searched.load(std::sync::atomic::Ordering::Relaxed);
+                if done > 0 && of > 0 {
+                    f.status = Some((format!("Searching…  {}%", (done * 100 / of).min(99)), false));
+                }
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            Err(TryRecvError::Disconnected) => Err(io::Error::new(io::ErrorKind::Interrupted, "")),
+        };
+        f.running = None;
+        match result {
+            Ok(Some(found)) => {
+                f.origin = found.start;
+                f.status = found.wrapped.then(|| {
+                    let from = if dir == Direction::Forward { "On from the start" } else { "On from the end" };
+                    (from.to_owned(), false)
+                });
+                f.current = Some((found.start, found.end));
+                (self.anchor, self.caret) = (found.start, found.end);
+                self.in_chars = false;
+                self.goal = None;
+                self.reveal = true;
+            }
+            Ok(None) => f.status = Some(("Not found".to_owned(), true)),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => f.status = Some((e.to_string(), true)),
+        }
+    }
+
+    /// The selection, if it is the match found last (it is outlined).
+    fn current_match(&self) -> Option<(u64, u64)> {
+        let m = self.find.as_ref()?.current?;
+        (self.selection() == m).then_some(m)
+    }
+
+    /// The matches of the search text in `from..` (what is read of the
+    /// next few blocks), to mark them on screen.
+    fn marks(&self, doc: &mut Doc, from: u64, max: u64) -> Vec<(u64, u64)> {
+        let Some((_, pattern)) = self.find.as_ref().and_then(|f| f.needle.as_ref()) else { return Vec::new() };
+        let limit = from.saturating_add(max).min(doc.len());
+        let mut to = from;
+        while to < limit && doc.is_cached(Doc::block_of(to)) {
+            to = (Doc::block_of(to) + 1) * BLOCK as u64;
+        }
+        let to = to.min(limit);
+        let Ok(bytes) = doc.bytes(from, to) else { return Vec::new() };
+        pattern.find_all(&bytes, from)
     }
 
     /// A key, while the viewer has the keyboard. `None`: not one of its keys.
@@ -589,7 +985,19 @@ impl Viewer {
         let footer = Rect::from_min_max(pos2(outer.left(), outer.bottom() - FOOTER_H), outer.max);
         painter.hline(outer.left() + 1.0..=outer.right() - 1.0, header.bottom(), Stroke::new(1.0_f32, theme.border));
         painter.hline(outer.left() + 1.0..=outer.right() - 1.0, footer.top(), Stroke::new(1.0_f32, theme.border));
-        let body = Rect::from_min_max(pos2(outer.left() + 1.0, header.bottom() + 1.0), pos2(outer.right() - 1.0, footer.top() - 1.0));
+        let mut body = Rect::from_min_max(pos2(outer.left() + 1.0, header.bottom() + 1.0), pos2(outer.right() - 1.0, footer.top() - 1.0));
+        let bar = self.find.is_some().then(|| {
+            let bar = Rect::from_min_max(pos2(body.left(), body.bottom() - FIND_H), body.max);
+            body.max.y = bar.top() - 1.0;
+            painter.hline(outer.left() + 1.0..=outer.right() - 1.0, bar.top() - 0.5, Stroke::new(1.0_f32, theme.border));
+            bar
+        });
+        // A click in the text takes the keyboard from the search field.
+        if ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(body) {
+            if let Some(f) = &mut self.find {
+                f.typing = false;
+            }
+        }
 
         let file = self.shown.clone();
         let detected = file.as_ref().and_then(|v| match &*v.state() {
@@ -628,6 +1036,9 @@ impl Viewer {
                 }
             },
         };
+        if let Some(bar) = bar {
+            self.find_bar(ui, bar, &look);
+        }
         let left = match &self.notice {
             Some((text, at)) if at.elapsed() < NOTICE => {
                 ui.ctx().request_repaint_after(NOTICE.saturating_sub(at.elapsed()));
@@ -640,7 +1051,98 @@ impl Viewer {
         let left_w = (footer.width() - right_w - 36.0).max(20.0);
         let galley = crate::panel::elide_end(ui, &left, font, theme.muted, left_w);
         painter.galley(pos2(footer.left() + 12.0, footer.center().y - galley.size().y / 2.0), galley, theme.muted);
+        // The text of a key comes in the same frame as the key (before or
+        // after it): neither of these lasts into the next.
+        self.just_typed = None;
+        self.after_alt = false;
         actions
+    }
+
+    /// The search bar: the field, Match case, ↑ ↓ (the match before /
+    /// after), how it went, ✕.
+    fn find_bar(&mut self, ui: &mut Ui, bar: Rect, look: &Look<'_>) {
+        let theme = look.theme;
+        let id = egui::Id::unique(("xcmd-viewer-find", self.uid));
+        let hex = self.mode == Mode::Hex;
+        let Some(f) = self.find.as_mut() else { return };
+        let painter = ui.painter().clone();
+        let y = bar.center().y;
+        let field = Rect::from_min_max(pos2(bar.left() + 6.0, bar.top() + 3.0), pos2(bar.left() + 6.0 + (bar.width() * 0.5).clamp(120.0, 360.0), bar.bottom() - 3.0));
+        let typing = f.typing && look.focused;
+        let border = if typing { Stroke::new(1.5_f32, theme.accent) } else { Stroke::new(1.0_f32, theme.border) };
+        painter.rect(field, 5.0, theme.raised, border, egui::StrokeKind::Inside);
+        let text_x = field.left() + 8.0;
+        let max_w = field.width() - 16.0;
+        let resp = ui.interact(field, id.with("field"), Sense::click_and_drag());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::Text);
+        }
+        if resp.is_pointer_button_down_on() {
+            f.typing = true;
+        }
+        crate::panel::field_mouse(ui, &resp, &mut f.edit, text_x, max_w);
+        let bad = f.status.as_ref().is_some_and(|(_, bad)| *bad);
+        if f.edit.is_empty() {
+            let hint = match (f.regex, hex) {
+                (true, false) => "Find: a regular expression",
+                (true, true) => "Find bytes: a regular expression (\\xDE.\\xBE)",
+                (false, true) => "Find text, or bytes: 41 42 FF",
+                (false, false) => "Find",
+            };
+            painter.text(pos2(text_x, y), Align2::LEFT_CENTER, hint, FontId::proportional(13.5), theme.faint);
+        }
+        let color = if bad && !f.edit.is_empty() { theme.error } else { theme.text };
+        crate::panel::draw_line_edit(ui, &painter, &f.edit, text_x, max_w, field, color, typing, theme);
+
+        let mut x = field.right() + 6.0;
+        let mut button = |ui: &mut Ui, key: &str, w: f32, on: bool, tip: &str| {
+            let r = Rect::from_min_size(pos2(x, y - 10.0), vec2(w, 20.0));
+            x += w + 2.0;
+            let resp = ui.interact(r, id.with(key), Sense::click());
+            if on {
+                ui.painter().rect_filled(r, 5.0, theme.selection_inactive);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(r, 5.0, theme.hover);
+            }
+            let clicked = resp.clicked();
+            resp.on_hover_text(tip);
+            (r, clicked)
+        };
+        let (r, case) = button(ui, "case", 28.0, f.match_case, "Match case (Alt+C)");
+        painter.text(r.center(), Align2::CENTER_CENTER, "Aa", FontId::proportional(13.0), theme.text);
+        let (r, regex) = button(ui, "regex", 28.0, f.regex, "Regular expression (Alt+R)");
+        painter.text(r.center(), Align2::CENTER_CENTER, ".*", FontId::monospace(13.0), theme.text);
+        let (r, up) = button(ui, "prev", 24.0, false, "The match before (Shift+Enter, Shift+F3)");
+        chevron(&painter, r.center(), true, theme.text);
+        let (r, down) = button(ui, "next", 24.0, false, "The next match (Enter, F3)");
+        chevron(&painter, r.center(), false, theme.text);
+        let close_r = Rect::from_min_size(pos2(bar.right() - 30.0, y - 10.0), vec2(24.0, 20.0));
+        let close = ui.interact(close_r, id.with("close"), Sense::click());
+        if close.hovered() {
+            painter.rect_filled(close_r, 5.0, theme.hover);
+        }
+        cross(&painter, close_r.center(), theme.muted);
+        if let Some((text, bad)) = &f.status {
+            let w = (close_r.left() - x - 16.0).max(10.0);
+            let galley = crate::panel::elide_end(ui, text, FontId::proportional(12.5), if *bad { theme.error } else { theme.muted }, w);
+            painter.galley(pos2(x + 8.0, y - galley.size().y / 2.0), galley, theme.muted);
+        }
+        if case || regex {
+            if case {
+                f.match_case = !f.match_case;
+            } else {
+                f.regex = !f.regex;
+            }
+            self.restart_find();
+        } else if up || down {
+            if let Some(f) = &mut self.find {
+                f.typing = true;
+            }
+            self.ops.push(Op::Find(if up { Direction::Backward } else { Direction::Forward }, false));
+        }
+        if close.on_hover_text("Close the search (Esc)").clicked() {
+            self.close_find();
+        }
     }
 
     /// The file's name, and the buttons: Text / Hex, Wrap, ⧉ (pane), ✕.
@@ -706,7 +1208,28 @@ impl Viewer {
         let color = if look.focused || look.in_window { theme.text } else { theme.muted };
         let max_w = (x - header.left() - 20.0).max(30.0);
         let galley = crate::panel::elide_end(ui, name, FontId::proportional(15.0), color, max_w);
-        painter.galley(pos2(header.left() + 12.0, y - galley.size().y / 2.0), galley, color);
+        let name_rect = Rect::from_min_size(pos2(header.left() + 12.0, y - galley.size().y / 2.0), galley.size());
+        painter.galley(name_rect.min, galley, color);
+        // The folder it is in: in a window nothing else says (the quick
+        // view has its list beside it). Shortened from the left if need be;
+        // the whole path shows when hovered, in both.
+        let (path, sep) = match &self.target {
+            Target::File { path, .. } => (path.as_str(), std::path::MAIN_SEPARATOR_STR),
+            Target::RemoteFile { path, .. } => (path.as_str(), "/"),
+            _ => return,
+        };
+        let mut hover = name_rect;
+        if look.in_window {
+            let folder = parent_of(path);
+            let room = max_w - name_rect.width() - 14.0;
+            if !folder.is_empty() && room > 40.0 {
+                let galley = crate::panel::elide_start(ui, folder, FontId::proportional(12.5), theme.muted, room, sep);
+                let at = pos2(name_rect.right() + 14.0, y - galley.size().y / 2.0);
+                hover = hover.union(Rect::from_min_size(at, galley.size()));
+                painter.galley(at, galley, theme.muted);
+            }
+        }
+        ui.interact(hover, id.with("path"), Sense::hover()).on_hover_text(path);
     }
 
     /// The mouse wheel over the viewer: 3 lines a notch; sideways scrolls
@@ -778,6 +1301,36 @@ impl Viewer {
         let len = doc.len();
         self.caret = self.caret.min(len);
         self.anchor = self.anchor.min(len);
+        // Search: the selection into the field when it opens; searches
+        // asked for; one that ended.
+        let (s, e) = self.selection();
+        let hex = self.mode == Mode::Hex;
+        if let Some(f) = self.find.as_mut().filter(|f| f.prefill) {
+            f.prefill = false;
+            if s < e && e - s <= 256 {
+                if let Ok(b) = doc.bytes(s, e) {
+                    let text = match (hex, f.regex) {
+                        (true, false) => b.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "),
+                        (true, true) => b.iter().map(|b| format!("\\x{b:02X}")).collect(),
+                        (false, false) => doc.encoding().decode(&b),
+                        (false, true) => find::escape(&doc.encoding().decode(&b)),
+                    };
+                    if !text.contains(['\n', '\r']) && text != f.edit.text() {
+                        f.edit = LineEdit::new(&text);
+                        f.needle = None;
+                    }
+                }
+            }
+            f.edit.select_all();
+        }
+        let finds: Vec<Op> = self.ops.iter().copied().filter(|o| matches!(o, Op::Find(..))).collect();
+        self.ops.retain(|o| !matches!(o, Op::Find(..)));
+        for op in finds {
+            if let Op::Find(dir, from_origin) = op {
+                self.start_find(view, doc, dir, from_origin);
+            }
+        }
+        self.poll_find(ui.ctx());
         let position = match self.mode {
             Mode::Text => self.text_body(ui, &p, doc, content, track, char_w, &font, theme, &mut want),
             Mode::Hex => self.hex_body(ui, &p, doc, content, track, char_w, &font, theme, &mut want),
@@ -942,7 +1495,7 @@ impl Viewer {
                     self.say("Copying images isn't possible yet");
                     continue;
                 }
-                Op::SelectAll => continue,
+                Op::SelectAll | Op::Find(..) => continue,
             }
             fitting = false;
         }
@@ -1141,6 +1694,9 @@ impl Viewer {
         // The lines on screen, with the selection and the cursor.
         let (sel_from, sel_to) = self.selection();
         let sel_color = if self.focused { theme.selection } else { theme.selection_inactive };
+        let mark_color = mark_color(theme);
+        let marks = self.marks(doc, self.top.row, 4 * BLOCK as u64);
+        let is_match = self.current_match().is_some();
         let max_chars = view_cols + 1;
         let mut lays: Vec<RowLayout> = Vec::new();
         let mut lines: Vec<TextLine> = Vec::new();
@@ -1174,9 +1730,25 @@ impl Viewer {
                     None => (self.hscroll.min(n), (self.hscroll + max_chars).min(n), self.hscroll),
                 };
                 let x_of = |idx: usize| content.left() + (idx as f32 - left as f32) * char_w;
+                for &(ma, mb) in &marks {
+                    // The current match is drawn as the selection.
+                    if is_match && (ma, mb) == (sel_from, sel_to) {
+                        continue;
+                    }
+                    if mb > row && ma < row + u64::from(lay.len) {
+                        let (a, b) = (index(ma).max(start), index(mb).min(stop));
+                        if a < b {
+                            p.rect_filled(Rect::from_min_max(pos2(x_of(a), y), pos2(x_of(b), y + LINE_H)), 2.0, mark_color);
+                        }
+                    }
+                }
                 let (a, b) = (sa.max(start), sb.min(stop));
                 if a < b {
-                    p.rect_filled(Rect::from_min_max(pos2(x_of(a), y), pos2(x_of(b), y + LINE_H)), 0.0, sel_color);
+                    let r = Rect::from_min_max(pos2(x_of(a), y), pos2(x_of(b), y + LINE_H));
+                    p.rect_filled(r, if is_match { 2.0 } else { 0.0 }, sel_color);
+                    if is_match {
+                        p.rect_stroke(r, 2.0, match_stroke(theme), egui::StrokeKind::Inside);
+                    }
                 }
                 if end_selected && k + 1 == count {
                     let x = x_of(n);
@@ -1265,7 +1837,7 @@ impl Viewer {
                 self.caret = doc.len();
                 return Ok(());
             }
-            Op::Copy | Op::Zoom(_) => return Ok(()), // copying: done in `file_body`
+            Op::Copy | Op::Zoom(_) | Op::Find(..) => return Ok(()), // done in `file_body`
         };
         let (from, to) = self.selection();
         let caret = self.caret;
@@ -1482,6 +2054,9 @@ impl Viewer {
         let (sel_from, sel_to) = self.selection();
         let sel_color = if self.focused { theme.selection } else { theme.selection_inactive };
         let caret = (self.focused && len > 0).then_some(self.caret.min(last));
+        let mark_color = mark_color(theme);
+        let marks = self.marks(doc, first, (visible as u64 + 1) * bpr as u64);
+        let is_match = self.current_match().is_some();
         let mut y = content.top();
         for r in 0..=visible as u64 {
             let off = first + r * bpr as u64;
@@ -1493,6 +2068,15 @@ impl Viewer {
             // 8) and the characters.
             for i in 0..n {
                 let b = off + i as u64;
+                let marked = marks.iter().any(|&(ma, mb)| b >= ma && b < mb);
+                if marked && !(b >= sel_from && b < sel_to) {
+                    let joined = i + 1 < n && marks.iter().any(|&(ma, mb)| b + 1 >= ma && b + 1 < mb) && (i + 1) % 8 != 0;
+                    let w = if joined { 3.0 } else { 2.0 };
+                    let x = hex_x + hex_col(i) as f32 * char_w;
+                    p.rect_filled(Rect::from_min_size(pos2(x, y), vec2(w * char_w, LINE_H)), 0.0, mark_color);
+                    let x = chars_x + i as f32 * char_w;
+                    p.rect_filled(Rect::from_min_size(pos2(x, y), vec2(char_w, LINE_H)), 0.0, mark_color);
+                }
                 if b >= sel_from && b < sel_to {
                     let joined = i + 1 < n && b + 1 < sel_to && (i + 1) % 8 != 0;
                     let w = if joined { 3.0 } else { 2.0 };
@@ -1501,6 +2085,15 @@ impl Viewer {
                     let x = chars_x + i as f32 * char_w;
                     p.rect_filled(Rect::from_min_size(pos2(x, y), vec2(char_w, LINE_H)), 0.0, sel_color);
                 }
+            }
+            // The current match: outlined, in both columns.
+            if is_match && sel_from < off + n as u64 && sel_to > off {
+                let a = (sel_from.max(off) - off) as usize;
+                let b = (sel_to.min(off + n as u64) - off) as usize;
+                let hex = Rect::from_min_max(pos2(hex_x + hex_col(a) as f32 * char_w, y), pos2(hex_x + (hex_col(b - 1) + 2) as f32 * char_w, y + LINE_H));
+                let chars = Rect::from_min_max(pos2(chars_x + a as f32 * char_w, y), pos2(chars_x + b as f32 * char_w, y + LINE_H));
+                p.rect_stroke(hex.expand2(vec2(1.0, 0.0)), 2.0, match_stroke(theme), egui::StrokeKind::Inside);
+                p.rect_stroke(chars, 2.0, match_stroke(theme), egui::StrokeKind::Inside);
             }
             p.text(pos2(content.left(), y + LINE_H / 2.0), Align2::LEFT_CENTER, format!("{off:0digits$X}"), font.clone(), theme.muted);
             match doc.bytes(off, off + n as u64) {
@@ -1563,7 +2156,7 @@ impl Viewer {
                     self.caret = len;
                     continue;
                 }
-                Op::Copy | Op::Zoom(_) => continue,
+                Op::Copy | Op::Zoom(_) | Op::Find(..) => continue,
             };
             let limit = if ext { len } else { last };
             let (from, to) = self.selection();
@@ -1741,6 +2334,17 @@ fn header_button(ui: &mut Ui, theme: &Theme, id: egui::Id, x: &mut f32, y: f32, 
     (r, clicked)
 }
 
+/// The folder part of a path (local or a plugin's): up to its last `/` or `\\`.
+fn parent_of(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    match trimmed.rfind(['/', '\\']) {
+        // Keep a root's separator: "C:\\", "/".
+        Some(i) if trimmed[..i].is_empty() || trimmed[..i].ends_with(':') => &trimmed[..=i],
+        Some(i) => &trimmed[..i],
+        None => "",
+    }
+}
+
 /// The footer's left part: what the file is.
 fn describe(d: &Detected, mode: Mode, len: u64, error: Option<&str>) -> String {
     let what = match (d.kind, d.image) {
@@ -1796,6 +2400,31 @@ fn note(p: &egui::Painter, body: Rect, theme: &Theme, title: &str, text: &str) {
     p.text(c + vec2(0.0, 12.0), Align2::CENTER_CENTER, text, FontId::proportional(13.0), theme.faint);
 }
 
+/// Matches of the search text, marked on screen (the current one is the selection).
+///
+/// Amber, as find highlights usually are, so they stand apart from the
+/// (blue) selection; translucent on dark, so the text stays readable.
+fn mark_color(theme: &Theme) -> Color32 {
+    if theme.dark {
+        Color32::from_rgba_unmultiplied(0xff, 0xb8, 0x00, 0x48)
+    } else {
+        Color32::from_rgb(0xff, 0xe5, 0x8f)
+    }
+}
+
+/// The outline round the current match.
+fn match_stroke(theme: &Theme) -> Stroke {
+    Stroke::new(1.5_f32, theme.accent)
+}
+
+/// ⌃ or ⌄.
+fn chevron(p: &egui::Painter, c: egui::Pos2, up: bool, color: Color32) {
+    let stroke = Stroke::new(1.4_f32, color);
+    let d = if up { -2.5 } else { 2.5 };
+    p.line_segment([c + vec2(-4.5, -d), c + vec2(0.0, d)], stroke);
+    p.line_segment([c + vec2(0.0, d), c + vec2(4.5, -d)], stroke);
+}
+
 fn cross(p: &egui::Painter, c: egui::Pos2, color: Color32) {
     let d = 4.0;
     let stroke = Stroke::new(1.3_f32, color);
@@ -1846,19 +2475,12 @@ impl ViewerWindow {
             if own_window {
                 let mut actions = Vec::new();
                 ui.input_mut(|i| {
-                    i.events.retain(|e| match e {
-                        egui::Event::Copy => {
-                            viewer.copy();
+                    i.events.retain(|e| match viewer.input(e, true) {
+                        Some(a) => {
+                            actions.extend(a);
                             false
                         }
-                        egui::Event::Key { key, pressed: true, modifiers, .. } => match viewer.key(*key, *modifiers, true) {
-                            Some(a) => {
-                                actions.extend(a);
-                                false
-                            }
-                            None => true,
-                        },
-                        _ => true,
+                        None => true,
                     })
                 });
                 close |= actions.contains(&Action::Close);
@@ -1969,6 +2591,17 @@ mod tests {
         }
         viewer.set_mode(Mode::Text, viewer.shown_kind());
         assert_eq!(viewer.mode, Mode::Text);
+    }
+
+    #[test]
+    fn folders_of_paths() {
+        assert_eq!(parent_of(r"C:\Users\me\notes.txt"), r"C:\Users\me");
+        assert_eq!(parent_of(r"C:\notes.txt"), r"C:\");
+        assert_eq!(parent_of("/home/me/a.log"), "/home/me");
+        assert_eq!(parent_of("/a.log"), "/");
+        assert_eq!(parent_of("bucket/dir/key.png"), "bucket/dir");
+        assert_eq!(parent_of("a.zip/inner/x.txt"), "a.zip/inner");
+        assert_eq!(parent_of("plain"), "");
     }
 
     #[test]

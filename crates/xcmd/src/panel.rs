@@ -1662,7 +1662,7 @@ fn caret_at(ui: &Ui, text: &str, x: f32) -> usize {
 /// The mouse in a field whose text starts at `text_x`: a press puts the
 /// caret there (with Shift it selects up to there), dragging selects, a
 /// double-click selects all.
-fn field_mouse(ui: &Ui, resp: &egui::Response, edit: &mut LineEdit, text_x: f32, max_w: f32) {
+pub(crate) fn field_mouse(ui: &Ui, resp: &egui::Response, edit: &mut LineEdit, text_x: f32, max_w: f32) {
     if resp.double_clicked() {
         edit.select_all();
         return;
@@ -1681,7 +1681,7 @@ fn field_mouse(ui: &Ui, resp: &egui::Response, edit: &mut LineEdit, text_x: f32,
 /// with the selection and caret if `with_caret`. Text too long for the
 /// field scrolls so the caret stays in view.
 #[allow(clippy::too_many_arguments)]
-fn draw_line_edit(ui: &Ui, painter: &Painter, edit: &LineEdit, x: f32, max_w: f32, field: Rect, color: Color32, with_caret: bool, theme: &Theme) {
+pub(crate) fn draw_line_edit(ui: &Ui, painter: &Painter, edit: &LineEdit, x: f32, max_w: f32, field: Rect, color: Color32, with_caret: bool, theme: &Theme) {
     let font = FontId::proportional(FIELD_FONT);
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(edit.text().to_owned(), font.clone(), color));
     let caret_x = text_width(ui, edit.before_caret(), &font);
