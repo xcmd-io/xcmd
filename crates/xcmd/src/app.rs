@@ -4022,6 +4022,9 @@ impl eframe::App for XcmdApp {
         let dragged = crate::panel::dragged(ctx);
         let mut dropped = dragged.clone();
         let mut split = self.settings.split;
+        // A press on the splitter only resizes: no panel (or the quick view)
+        // becomes the active one.
+        let mut splitter_pressed = false;
         let drives_side = self.drives.side();
         let mut drive_buttons = self.drive_buttons;
         egui::CentralPanel::default()
@@ -4048,23 +4051,46 @@ impl eframe::App for XcmdApp {
                     Rect::from_min_max(full.min, pos2(split_rect.left(), full.bottom())),
                     Rect::from_min_max(pos2(split_rect.right(), full.top()), full.max),
                 ];
-                // A little wider than the gap, so it's easy to hit.
-                let grip = ui.interact(split_rect.expand2(vec2(2.0, 0.0)), ui.scope_id().with("xcmd-splitter"), Sense::click_and_drag());
-                if grip.double_clicked() {
+                // The splitter: the gap and the panels' borders beside it.
+                // What it reacts to is worked out here, from exactly this
+                // area: egui also gives a widget presses a few points beside
+                // it, which made the grab area spill well over the panels.
+                let grip_rect = split_rect.expand2(vec2(2.0, 0.0));
+                let (pointer, pressed, down, double) = ui.input(|i| {
+                    (
+                        i.pointer.latest_pos(),
+                        i.pointer.primary_pressed(),
+                        i.pointer.primary_down(),
+                        i.pointer.button_double_clicked(egui::PointerButton::Primary),
+                    )
+                });
+                // Not while items or a tab are dragged across it.
+                let over = pointer.is_some_and(|p| grip_rect.contains(p))
+                    && ui.rect_contains_pointer(grip_rect)
+                    && dragged.is_none()
+                    && !crate::tabs::dragging(ui.ctx());
+                let drag_id = egui::Id::unique("xcmd-splitter-drag");
+                let mut dragging = down && ui.ctx().data(|d| d.get_temp::<bool>(drag_id)).unwrap_or(false);
+                if pressed && over {
+                    dragging = true;
+                    splitter_pressed = true;
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(drag_id, dragging));
+                if double && over {
                     split = DEFAULT_SPLIT;
-                } else if grip.dragged() {
-                    if let Some(p) = grip.interact_pointer_pos() {
+                } else if dragging {
+                    if let Some(p) = pointer {
                         let w = (p.x - full.left() - gap / 2.0).clamp(min_w, avail - min_w);
                         if avail > 0.0 {
                             split = (w / avail).clamp(MIN_SPLIT, MAX_SPLIT);
                         }
                     }
                 }
-                if grip.hovered() || grip.dragged() {
+                if over || dragging {
                     ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                     let x = split_rect.center().x;
                     // Same colours as the panel borders: inactive on hover, active while dragging.
-                    let color = if grip.dragged() { theme.border_active } else { theme.border };
+                    let color = if dragging { theme.border_active } else { theme.border };
                     ui.painter().vline(x, full.top() + 4.0..=full.bottom() - 4.0, Stroke::new(2.0_f32, color));
                 }
                 for (i, rect) in rects.into_iter().enumerate() {
@@ -4109,6 +4135,11 @@ impl eframe::App for XcmdApp {
                         actions.push((i, a));
                     }
                 }
+                // Claim presses on the splitter, last so it is on top of the
+                // panels' edges: they don't go to a row next to it (which
+                // would start dragging items) or anything else under it. What
+                // it does is decided above.
+                let _ = ui.interact(grip_rect, ui.scope_id().with("xcmd-splitter"), Sense::click_and_drag());
             });
         if self.cancel_moved_mounts() {
             ctx.request_repaint();
@@ -4140,8 +4171,12 @@ impl eframe::App for XcmdApp {
                 }
             }
         }
+        if splitter_pressed {
+            actions.retain(|(_, a)| !matches!(a, PanelAction::Focus));
+            pane_actions.retain(|a| *a != viewer::Action::Focus);
+        }
         // A click anywhere else takes the keyboard from the quick view.
-        if ctx.input(|i| i.pointer.any_pressed()) && !pane_actions.contains(&viewer::Action::Focus) {
+        if ctx.input(|i| i.pointer.any_pressed()) && !splitter_pressed && !pane_actions.contains(&viewer::Action::Focus) {
             self.viewer_focus = false;
         }
         for a in pane_actions {
