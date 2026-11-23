@@ -880,6 +880,12 @@ checksum = "fd307490d624467aa6f74b0eabb77633d1f758a7b25f12bceb0b22e08d9726f6"
 
 [[package]]
 name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
+name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
@@ -2486,7 +2492,7 @@ version = "0.1.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
 dependencies = [
- "base64",
+ "base64 0.23.1",
  "bytes",
  "futures-channel",
  "futures-util",
@@ -3798,6 +3804,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
+name = "rawzip"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebe3170012078772481d436f07d89252ed3334a1173de1ea99247459a2931313"
+
+[[package]]
 name = "read-fonts"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4998,7 +5010,7 @@ version = "0.50.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bdb896f04730b97805bbc3191fc57e4bf03face0f14577dd42e783c4d8c98802"
 dependencies = [
- "base64",
+ "base64 0.23.1",
  "data-url",
  "flate2",
  "fontdb 0.24.0",
@@ -5830,16 +5842,21 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 name = "xcmd"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "eframe",
  "fontdb 0.16.2",
  "image",
  "raw-window-handle",
+ "rawzip",
  "resvg",
+ "rustix 1.1.6",
  "skrifa 0.44.0",
+ "tempfile",
  "winresource",
  "xcmd-core",
  "xcmd-plugin-local",
+ "xcmd-plugin-zip",
  "xcmd-protocol",
 ]
 
@@ -5847,10 +5864,12 @@ dependencies = [
 name = "xcmd-core"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "base64 0.23.1",
+ "getrandom 0.3.4",
  "memchr",
  "quick-xml",
  "regex",
+ "tempfile",
  "xcmd-protocol",
 ]
 
@@ -5869,9 +5888,24 @@ dependencies = [
  "aws-config",
  "aws-sdk-s3",
  "aws-types",
- "base64",
+ "base64 0.23.1",
+ "rawzip",
+ "tempfile",
  "tokio",
  "urlencoding",
+ "xcmd-core",
+ "xcmd-plugin-zip",
+ "xcmd-protocol",
+]
+
+[[package]]
+name = "xcmd-plugin-zip"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "flate2",
+ "rawzip",
+ "tempfile",
  "xcmd-core",
  "xcmd-protocol",
 ]

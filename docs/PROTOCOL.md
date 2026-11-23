@@ -60,7 +60,7 @@ of drives (`C:\`, `D:\` …), whose parent is `""`.
 {"id":0,"op":"hello","protocol":1}
 ```
 
-Response:
+The plugin may send `progress` while initializing before its response:
 
 ```json
 {"id":0,"type":"hello","name":"Local files","protocol":1,"sep":"\\",
@@ -83,7 +83,7 @@ Response:
 | sep      | Path separator                                                  |
 | home     | Path to open first                                              |
 | columns  | The columns, in display order (see below)                      |
-| ops      | Optional operations the plugin implements: `read` for viewing remote files, `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots` if it offers places for the drive menu, and `size` if it can add up folder sizes |
+| ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for conditional staged writes, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots` if it offers places for the drive menu, and `size` if it can add up folder sizes |
 | names    | Which names it accepts for new and renamed items (see below)    |
 | local    | `true`: its paths are paths in this computer's file system (default `false`). xcmd then opens files with the system's default app itself, and lets items be dragged into other programs |
 
@@ -285,12 +285,63 @@ Plugins advertising `read` support the internal viewer. First request metadata:
 
 For bytes, send a nonzero `length` (at most 1 MiB), `offset` and the opaque
 `revision` returned by the metadata request. The range must fit within
-`size`. The plugin returns exactly one `data` response followed by `done`,
-or an `error`. `data` contains the complete requested bytes as standard
+`size`. The plugin may send `progress` while preparing the read, then returns
+exactly one `data` response followed by `done`, or an `error`. `data` contains
+the complete requested bytes as standard
 base64, along with the same `size` and `revision`. A changed file must
 produce an error instead of returning bytes from a different revision.
 `length:0` is reserved for metadata and requires offset zero and no revision.
-Requests may be cancelled with `cancel`.
+Requests may be cancelled with `cancel`. Progress indicates the request is
+still being prepared, even if its byte count has not changed.
+
+### `write` — staged conditional file write
+
+Plugins advertising `write` use one ID for the entire transaction:
+
+```json
+{"id":30,"op":"write_begin","path":"/bucket/file","size":3,"revision":"\"etag\""}
+{"id":30,"type":"write_ready","offset":0}
+{"id":30,"op":"write_chunk","offset":0,"data":"YWJj"}
+{"id":30,"type":"write_ready","offset":3}
+{"id":30,"op":"write_commit"}
+{"id":30,"type":"done"}
+```
+
+The `write_begin` and each `write_chunk` receive a `write_ready` response
+containing the next offset; wait for it before sending the next message.
+`done` or `error` ends the transaction; unrelated requests must not use that
+ID until it has ended. The nonempty `revision` must be the value from `read`; omit it to
+create a file only if no file exists at that path. Chunks contain nonempty
+standard base64, decode to at most 1 MiB, and must be consecutive starting at
+offset zero. Their total must equal `size`; an empty file needs no chunks.
+An incomplete commit fails and discards the transaction. An accepted
+complete commit changes the destination only if the expected
+revision still matches, or the destination is still absent for a creation.
+
+`{"id":30,"op":"write_abort"}` discards a transaction before commit and
+ends it with `done`; it may be sent while waiting for `write_ready`. Staged
+data is discarded when the plugin exits or the
+transaction fails. Clients should abort
+on errors and cancellation. A commit can have an **uncertain outcome** if the
+connection fails while the destination is being changed: do not retry blindly;
+inspect the destination. Cancelling a commit is best effort, and is not proof
+that it did not take effect. Interrupted multipart S3 writes may also leave an
+upload requiring cleanup.
+
+### `remove_if_revision` — conditional source removal
+
+Plugins advertising `remove_if_revision` accept both of these requests:
+
+```json
+{"id":31,"op":"remove_if_revision","path":"/bucket/file","revision":"\"etag\""}
+{"id":32,"op":"remove_empty_dir","path":"/bucket/folder"}
+```
+
+The first removes a file only if its revision from `read` still matches.
+The second removes only an empty folder; it must never remove children or
+discard data stored in a folder marker. Both return `done` or `error`.
+An interrupted request can have an uncertain outcome and must not be blindly
+retried as an unconditional deletion.
 
 ### `cancel` — stop a running request
 

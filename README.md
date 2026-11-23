@@ -3,7 +3,7 @@
 A modern, cross-platform, open-source dual-pane file manager written in Rust.
 
 * **Plugins are external processes.** Their content comes from plugins for the
-  local file system or S3; FTP and archives can follow. A plugin is
+  local file system, S3, or ZIP archives; FTP can follow. A plugin is
   any executable speaking a small JSON-lines protocol over stdin/stdout, so
   you can write one in any language ([protocol](docs/PROTOCOL.md),
   [Python example](examples/plugins/listdir.py)).
@@ -92,7 +92,9 @@ deselected, and `Ctrl+A` selects only the items shown.
 
 ## Opening files
 
-`Enter` or a double-click on a file opens it with the app your system uses
+`Enter` or a double-click on a ZIP file enters the archive in xcmd (see
+[ZIP archives](#zip-archives-in-development)). On other files, it opens the
+file with the app your system uses
 for that kind of file, as Explorer, Finder or your desktop's file manager
 would: documents in their app, programs are started. On Windows, a file
 type with no app gets the usual "How do you want to open this file?"
@@ -102,7 +104,8 @@ xcmd says why in the status bar.
 
 This works for plugins whose paths are local files (`"local":true` in their
 `hello`, see [the protocol](docs/PROTOCOL.md#hello--handshake-always-first-id-0)).
-Opening files from other plugins (archives, FTP…) will come with them.
+Opening other files from non-local plugins in external applications is not yet
+supported.
 
 ## Viewing files
 
@@ -248,6 +251,19 @@ Going to another folder clears the selection; refreshing keeps it.
   copied and its original deleted only once all of it was copied. When done,
   the destination panel shows what arrived (a single item under the cursor);
   moved items leave the source panel as each one finishes.
+
+  Between different plugins, `F5` copies files and folders to a local folder
+  or a plugin supporting staged writes (such as S3). The destination must be
+  absolute and existing items are not overwritten. A failed or stopped folder
+  copy may leave completed items at the destination. Moves from local files
+  (on Windows, Linux and macOS), writable ZIPs and plugins supporting
+  conditional source removal (such as S3) copy first and then remove the
+  source; if removal fails, the copies remain and source removal may be
+  partial. Local-source moves check the copied sources before removing them.
+  If a source change is detected, the move reports an error. Temporary staged sources
+  are normally removed or restored; if restoration fails, their paths are
+  reported for recovery. Other cross-plugin moves, symbolic links,
+  drag-and-drop and metadata preservation between plugins are not yet supported.
 * **Drag and drop:** drag an item, or the selection (drag one of the
   selected items), onto the other panel, onto a folder in either list
   (`..` included), or onto a tab: the Copy window opens with that folder
@@ -501,6 +517,42 @@ metadata-only change. Keys with empty, `.` or `..` path components or control
 characters cannot be represented, nor can a file and folder with the same
 name; the plugin reports an error instead of silently omitting them.
 
+### ZIP archives (in development)
+
+Enter a `.zip` file to browse it, including ZIP files inside other
+ZIP files, from local files or a plugin supporting `read`. Use `..` to return
+to the containing folder. The built-in ZIP provider runs in a separate process;
+a matching standalone `xcmd-plugin-zip` next to xcmd is used when present.
+While an archive is opening, the panel shows an indicator; press `Esc` or use
+the background tasks menu to cancel. Moving the cursor to another item also
+cancels the pending open.
+Local archives use a private snapshot. For plugin sources such as S3, browsing
+reads revision-pinned ranges for the ZIP directory and requested entries rather
+than downloading the entire archive. Reads use up to 256 KiB blocks and opening
+an archive reads its complete central directory, so small archives may be
+downloaded entirely and large directories still require multiple requests.
+Reading an entry decompresses and verifies the whole entry into a temporary
+file, including when it is a nested ZIP. This requires temporary disk space
+and may take time for large entries. Editing
+materializes the pinned archive in the background before writing it back.
+Files can be copied out with `F5`. Local archives and archives whose outermost
+source is a plugin supporting revision-conditional writes can also be edited: create folders,
+rename, delete, copy or move entries within the mounted archive, and copy files
+and folders into it from another plugin. Moves into an archive are supported
+from local files, writable ZIPs and plugins supporting conditional source
+removal. Existing destinations are not replaced. Nested
+archives are rewritten outward, and changes are rejected if the source has
+changed. Local edits temporarily stage the original alongside the archive
+before installing the replacement, then remove it on success. There is a brief
+interval when the original path is absent; an error reports any staged original
+that needs recovery. An interruption may leave an `.xcmd-stage-*` file or folder.
+Local filesystem metadata other than basic permissions may not be preserved. ZIP64 records are
+supported, including sizes and offsets beyond 4 GiB. Certain nonstandard ZIP
+layouts or metadata cannot be rewritten; such edits
+report an error without replacing the archive.
+After a restart, a tab inside an archive returns to the containing source
+folder rather than reopening the archive.
+
 ## Keys
 
 | Key                         | Action                         |
@@ -571,6 +623,7 @@ crates/
                      the viewer's model (block reads, line map)
   xcmd-plugin-local  local file system plugin (lib + standalone binary); PE version reader
   xcmd-plugin-s3     S3 and compatible object-store plugin
+  xcmd-plugin-zip    ZIP archive engine and read-only provider (in development)
   xcmd               the egui/eframe application
 docs/PROTOCOL.md     plugin protocol
 assets/              application icon: icon.svg (source), icon-small.svg (16–32 px),

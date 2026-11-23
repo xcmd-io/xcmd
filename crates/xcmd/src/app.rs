@@ -4,7 +4,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, pos2, vec2, CursorIcon, Key, Margin, Modifiers, Rect, Sense, Stroke, UiBuilder};
@@ -12,6 +15,7 @@ use xcmd_core::cache::DirCache;
 use xcmd_core::host::{HostEvent, PluginHost, Waker};
 use xcmd_core::listing::{split_ext, Columns, FolderSize, Listing, LoadState, Row, Sort};
 use xcmd_core::path;
+use xcmd_core::view::source::PluginFile;
 use xcmd_core::select::Pattern;
 use xcmd_protocol::{code, op, Entry, NameRules, Request, Response, Value};
 
@@ -37,14 +41,6 @@ const CACHE_BYTES: usize = 128 * 1024 * 1024;
 const LOCAL: usize = 0;
 const S3: usize = 1;
 const UNKNOWN: usize = 2;
-
-fn plugin_key(plugin: usize) -> &'static str {
-    match plugin {
-        S3 => "s3",
-        LOCAL => "local",
-        _ => "unknown",
-    }
-}
 
 /// Cache key: (plugin index, path in that plugin's path space).
 type CacheKey = (usize, String);
@@ -110,6 +106,10 @@ struct OpenOp {
     /// Tab it was started from, folder and items.
     uid: u64,
     plugin: usize,
+    destination_plugin: usize,
+    cross_cancel: Option<Arc<AtomicBool>>,
+    cross_move_source: Option<Arc<PluginHost>>,
+    cross_move_copied: bool,
     sep: String,
     dir: String,
     names: Vec<String>,
@@ -141,6 +141,80 @@ struct Pane {
     viewer: Viewer,
 }
 
+#[derive(Clone)]
+struct MountParent {
+    plugin: usize,
+    dir: String,
+    name: String,
+    display: String,
+    depth: usize,
+    revision: Option<String>,
+}
+
+struct MountResult {
+    uid: u64,
+    parent: MountParent,
+    provider: &'static str,
+    cancelled: Arc<AtomicBool>,
+    result: std::io::Result<PluginHost>,
+}
+
+struct Mounting {
+    cancelled: Arc<AtomicBool>,
+    name: String,
+    cursor: Option<String>,
+    started: Instant,
+}
+
+struct ArchiveEditResult {
+    id: u64,
+    root_mount: usize,
+    chain: Vec<(usize, Arc<PluginHost>)>,
+    name: Option<String>,
+    items: Vec<(String, Option<String>)>,
+    destination: Option<String>,
+    result: Result<(Vec<PluginHost>, String), crate::zip_writeback::Failure>,
+}
+
+struct ContainerProvider {
+    extension: &'static str,
+    key: &'static str,
+}
+
+const CONTAINER_PROVIDERS: &[ContainerProvider] = &[
+    ContainerProvider { extension: "zip", key: "zip" },
+];
+const MAX_MOUNT_DEPTH: usize = 8;
+
+fn container_provider(name: &str) -> Option<&'static ContainerProvider> {
+    let (_, extension) = name.rsplit_once('.')?;
+    CONTAINER_PROVIDERS.iter().find(|provider| extension.eq_ignore_ascii_case(provider.extension))
+}
+
+pub(crate) fn is_zip_file(name: &str) -> bool {
+    container_provider(name).is_some_and(|provider| provider.key == "zip")
+}
+
+fn container_command(provider: &ContainerProvider) -> std::io::Result<Command> {
+    let exe = std::env::current_exe()?;
+    #[cfg(test)]
+    if provider.key == "zip" {
+        let mut command = Command::new(exe);
+        command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture", "--"]);
+        command.env("XCMD_TEST_PLUGIN", "zip-fixture");
+        return Ok(command);
+    }
+    let dir = exe.parent().ok_or_else(|| std::io::Error::other("Cannot find plugin directory"))?;
+    let standalone = dir.join(format!("xcmd-plugin-{}{}", provider.key, std::env::consts::EXE_SUFFIX));
+    if standalone.is_file() {
+        Ok(Command::new(standalone))
+    } else {
+        let mut command = Command::new(exe);
+        command.args(["--plugin", provider.key]);
+        Ok(command)
+    }
+}
+
 impl Side {
     fn cur(&self) -> &Panel {
         &self.tabs[self.current]
@@ -151,16 +225,28 @@ impl Side {
 }
 
 pub struct XcmdApp {
-    hosts: [Option<Arc<PluginHost>>; 3],
-    plugin_errors: [Option<String>; 3],
-    columns: [Arc<Columns>; 3],
+    hosts: Vec<Option<Arc<PluginHost>>>,
+    plugin_errors: Vec<Option<String>>,
+    columns: Vec<Arc<Columns>>,
+    plugin_keys: Vec<String>,
+    mount_parents: Vec<Option<MountParent>>,
+    mount_tx: Sender<MountResult>,
+    mount_rx: Receiver<MountResult>,
+    transfer_tx: Sender<Response>,
+    transfer_rx: Receiver<Response>,
+    archive_edit_tx: Sender<ArchiveEditResult>,
+    archive_edit_rx: Receiver<ArchiveEditResult>,
+    archive_edits: HashMap<u64, (usize, String, Vec<usize>)>,
+    archive_cancel: HashMap<u64, Arc<AtomicBool>>,
+    mounting: HashMap<u64, Mounting>,
+    waker: Waker,
     cache: DirCache<CacheKey>,
     sides: [Side; 2],
     /// Side with the keyboard focus (0 = left).
     active: usize,
     next_uid: u64,
     /// Recently closed tabs: (side, path), newest last.
-    closed_tabs: Vec<(usize, SavedTab)>,
+    closed_tabs: Vec<(usize, SavedTab, usize)>,
     pending: HashMap<u64, Pending>,
     request_plugins: HashMap<u64, usize>,
     /// When each request in `pending` was sent (for the tasks list).
@@ -289,7 +375,7 @@ impl XcmdApp {
         ctx.set_zoom_factor(settings.zoom);
         let theme = Theme::current(ctx);
         let home = hosts[LOCAL].as_ref().map(|h| h.info.home.clone()).unwrap_or_default();
-        let columns = std::array::from_fn(|i| {
+        let columns: [Arc<Columns>; 3] = std::array::from_fn(|i| {
             Arc::new(Columns::new(hosts[i].as_ref().map(|h| h.info.columns.clone()).unwrap_or_default()))
         });
 
@@ -330,6 +416,11 @@ impl XcmdApp {
             Side { tabs, current, opener: None }
         });
         let active = settings.active_panel.min(1);
+        let (mount_tx, mount_rx) = mpsc::channel();
+        let (transfer_tx, transfer_rx) = mpsc::channel();
+        let (archive_edit_tx, archive_edit_rx) = mpsc::channel();
+        let context = ctx.clone();
+        let waker: Waker = Arc::new(move || context.request_repaint());
         // Only the tabs on screen are read now; the rest when first shown.
         let start: Vec<(usize, String)> = sides
             .iter_mut()
@@ -341,9 +432,21 @@ impl XcmdApp {
             .collect();
 
         let mut app = XcmdApp {
-            hosts: hosts.map(|host| host.map(Arc::new)),
-            plugin_errors,
-            columns,
+            hosts: hosts.into_iter().map(|host| host.map(Arc::new)).collect(),
+            plugin_errors: plugin_errors.into(),
+            columns: columns.into(),
+            plugin_keys: ["local", "s3", "unknown"].map(String::from).into(),
+            mount_parents: vec![None, None, None],
+            mount_tx,
+            mount_rx,
+            transfer_tx,
+            transfer_rx,
+            archive_edit_tx,
+            archive_edit_rx,
+            archive_edits: HashMap::new(),
+            archive_cancel: HashMap::new(),
+            mounting: HashMap::new(),
+            waker,
             cache: DirCache::new(CACHE_DIRS, CACHE_BYTES),
             sides,
             active,
@@ -448,17 +551,30 @@ impl XcmdApp {
     /// path, which replaces `path` everywhere (see `handle_response`).
     fn navigate_full(&mut self, idx: usize, tab: usize, path: String, base: Option<String>, select: Option<String>) {
         let plugin = self.sides[idx].tabs[tab].plugin;
-        let Some(host) = &self.hosts[plugin] else { return };
+        self.navigate_plugin(idx, tab, plugin, path, base, select);
+    }
+
+    fn navigate_plugin(&mut self, idx: usize, tab: usize, plugin: usize, path: String, base: Option<String>, select: Option<String>) {
+        let Some(host) = &self.hosts[plugin] else {
+            self.sides[idx].tabs[tab].history_nav = false;
+            self.toast(format!("{} plugin is not available", self.plugin_keys[plugin]));
+            return;
+        };
         let [s0, s1] = &mut self.sides;
         let (side, other_side) = if idx == 0 { (s0, s1) } else { (s1, s0) };
         let other = other_side.cur();
         let panel = &mut side.tabs[tab];
+        if let Some(mount) = self.mounting.remove(&panel.uid) {
+            mount.cancelled.store(true, Ordering::Release);
+        }
         panel.needs_load = false;
+        let old_plugin = panel.plugin;
+        let changed = old_plugin != plugin || panel.listing.path != path;
 
         // History: leaving a folder for another one (not a refresh, and not
         // a step back or forward, which moves the entries itself).
-        if !std::mem::take(&mut panel.history_nav) && panel.listing.path != path {
-            let entry = (panel.listing.path.clone(), panel.cursor_name());
+        if !std::mem::take(&mut panel.history_nav) && changed {
+            let entry = (old_plugin, panel.listing.path.clone(), panel.cursor_name());
             panel.back.push(entry);
             if panel.back.len() > HISTORY {
                 panel.back.remove(0);
@@ -468,14 +584,18 @@ impl XcmdApp {
 
         if let Some(old) = panel.list_req.take() {
             self.pending.remove(&old);
-            host.cancel(old);
+            if let Some(old_host) = &self.hosts[old_plugin] { old_host.cancel(old); }
         }
         // Folder sizes are added up for the folder shown, not for the next.
-        if panel.listing.path != path {
+        if changed {
             let uid = panel.uid;
             self.pending.retain(|&id, p| match p {
                 Pending::Size { uid: u, .. } if *u == uid => {
-                    host.cancel(id);
+                    if let Some(old_host) = &self.hosts[old_plugin] { old_host.cancel(id); }
+                    false
+                }
+                Pending::Details(u, ..) if *u == uid && old_plugin != plugin => {
+                    if let Some(old_host) = &self.hosts[old_plugin] { old_host.cancel(id); }
                     false
                 }
                 _ => true,
@@ -486,22 +606,33 @@ impl XcmdApp {
         let placeholder = Listing::new(path.clone(), None, panel.sort.clone(), self.show_hidden, self.columns[plugin].clone());
         let old = std::mem::replace(&mut panel.listing, placeholder);
         let worth_keeping = old.row_count() > 0 || old.state == LoadState::Complete;
-        let cached = if old.path == path {
+        let cached = if old_plugin == plugin && old.path == path {
             // Refresh: start from our own rows.
             worth_keeping.then(|| old.into_cached())
         } else {
-            let target = (panel.plugin, path.clone());
-            let cached = if other.plugin == panel.plugin && other.listing.path == path {
+            let target = (plugin, path.clone());
+            let cached = if other.plugin == plugin && other.listing.path == path {
                 Some(other.listing.to_cached()) // only copy: the other panel shows it
             } else {
                 self.cache.take(&target)
             };
             // Remember what we had (complete or partial) for next time.
             if worth_keeping {
-                self.cache.put((panel.plugin, old.path.clone()), old.into_cached());
+                self.cache.put((old_plugin, old.path.clone()), old.into_cached());
             }
             cached
         };
+        if old_plugin != plugin {
+            panel.selected.clear();
+            panel.search = None;
+            panel.filter = None;
+        }
+        panel.plugin = plugin;
+        panel.plugin_key = self.plugin_keys[plugin].clone();
+        panel.sep = host.info.sep.clone();
+        panel.mounted = self.mount_parents[plugin].is_some();
+        panel.mount_name = self.mount_parents[plugin].as_ref().map(|parent| parent.name.clone());
+        panel.mount_path = self.mount_parents[plugin].as_ref().map(|parent| parent.display.clone());
         let listing = Listing::new(path.clone(), cached, panel.sort.clone(), self.show_hidden, self.columns[plugin].clone());
         panel.reset(listing, select);
 
@@ -536,7 +667,7 @@ impl XcmdApp {
     fn new_tab_for_plugin(&mut self, side: usize, plugin: usize, path: String, sort: Option<Sort>, switch_to: bool, at_end: bool) {
         let s = &mut self.sides[side];
         let Some(host) = &self.hosts[plugin] else {
-            self.toast(format!("{} plugin is not available", plugin_key(plugin)));
+            self.toast(format!("{} plugin is not available", self.plugin_keys[plugin]));
             return;
         };
         let sep = host.info.sep.clone();
@@ -545,7 +676,10 @@ impl XcmdApp {
         let listing = Listing::new(path.clone(), None, sort.clone(), self.show_hidden, self.columns[plugin].clone());
         let mut tab = Panel::new(self.next_uid, listing, sep);
         tab.plugin = plugin;
-        tab.plugin_key = plugin_key(plugin).to_owned();
+        tab.plugin_key = self.plugin_keys[plugin].clone();
+        tab.mounted = self.mount_parents[plugin].is_some();
+        tab.mount_name = self.mount_parents[plugin].as_ref().map(|parent| parent.name.clone());
+        tab.mount_path = self.mount_parents[plugin].as_ref().map(|parent| parent.display.clone());
         tab.sort = sort;
         let at = if at_end { s.tabs.len() } else { s.current + 1 };
         let (new_uid, from_uid) = (tab.uid, s.cur().uid);
@@ -576,7 +710,7 @@ impl XcmdApp {
                 return;
             }
             let Some(host) = &self.hosts[plugin] else {
-                self.toast(format!("{} plugin is not available", plugin_key(plugin)));
+                self.toast(format!("{} plugin is not available", self.plugin_keys[plugin]));
                 return;
             };
             let sep = host.info.sep.clone();
@@ -597,7 +731,10 @@ impl XcmdApp {
             let listing = Listing::new(path.clone(), None, sort, self.show_hidden, self.columns[plugin].clone());
             let mut replacement = Panel::new(self.next_uid, listing, sep);
             replacement.plugin = plugin;
-            replacement.plugin_key = plugin_key(plugin).to_owned();
+            replacement.plugin_key = self.plugin_keys[plugin].clone();
+            replacement.mounted = self.mount_parents[plugin].is_some();
+            replacement.mount_name = self.mount_parents[plugin].as_ref().map(|parent| parent.name.clone());
+            replacement.mount_path = self.mount_parents[plugin].as_ref().map(|parent| parent.display.clone());
             let old = std::mem::replace(self.panel_mut(side), replacement);
             if old.listing.row_count() > 0 || old.listing.state == LoadState::Complete {
                 self.cache.put((old.plugin, old.listing.path.clone()), old.listing.into_cached());
@@ -613,6 +750,9 @@ impl XcmdApp {
             return;
         }
         let closed = self.sides[side].tabs.remove(tab);
+        if let Some(mount) = self.mounting.remove(&closed.uid) {
+            mount.cancelled.store(true, Ordering::Release);
+        }
         if let Some(id) = closed.list_req {
             if let Some(host) = &self.hosts[closed.plugin] {
                 host.cancel(id);
@@ -634,7 +774,7 @@ impl XcmdApp {
         if closed.listing.row_count() > 0 || closed.listing.state == LoadState::Complete {
             self.cache.put((closed.plugin, path.clone()), closed.listing.into_cached());
         }
-        self.closed_tabs.push((side, SavedTab::new(path, closed.sort.clone()).with_plugin(&closed.plugin_key)));
+        self.closed_tabs.push((side, SavedTab::new(path, closed.sort.clone()).with_plugin(&closed.plugin_key), closed.plugin));
         if self.closed_tabs.len() > CLOSED_TABS {
             self.closed_tabs.remove(0);
         }
@@ -664,13 +804,12 @@ impl XcmdApp {
 
     fn reopen_tab(&mut self) {
         match self.closed_tabs.pop() {
-            Some((side, tab)) => {
+            Some((side, tab, plugin)) => {
                 self.active = side;
                 // With the sort order it had when it was closed.
-                let plugin = match tab.plugin.as_str() { "local" => LOCAL, "s3" => S3, _ => UNKNOWN };
                 if self.hosts[plugin].is_none() {
                     let name = tab.plugin.clone();
-                    self.closed_tabs.push((side, tab));
+                    self.closed_tabs.push((side, tab, plugin));
                     self.toast(format!("{name} plugin is not available"));
                     return;
                 }
@@ -760,6 +899,12 @@ impl XcmdApp {
     /// Ctrl+Up / middle-click: the folder under the cursor in a new tab.
     fn open_in_new_tab(&mut self, side: usize, switch_to: bool) {
         let p = self.panel(side);
+        if matches!(p.item(p.cursor), Some(Item::Up)) && p.listing.path == p.sep {
+            if let Some(parent) = self.mount_parents[p.plugin].clone() {
+                self.new_tab_for_plugin(side, parent.plugin, parent.dir, None, switch_to, false);
+                return;
+            }
+        }
         let target = match p.item(p.cursor) {
             Some(Item::Up) => path::parent(&p.listing.path, &p.sep),
             Some(Item::Row(r)) if r.entry.is_dir() => Some(path::join(&p.listing.path, &r.entry.name, &p.sep)),
@@ -779,6 +924,9 @@ impl XcmdApp {
             Some(Item::Row(r)) => {
                 let (name, dir) = (r.entry.name.clone(), p.listing.path.clone());
                 let file = path::join(&dir, &name, &p.sep);
+                if let Some(provider) = container_provider(&name) {
+                    return self.enter_container(idx, file, dir, name, provider);
+                }
                 return self.open_file(file, dir, name);
             }
             None => return,
@@ -786,6 +934,140 @@ impl XcmdApp {
         match target {
             None => self.go_up(idx),
             Some(path) => self.navigate(idx, path, None),
+        }
+    }
+
+    fn enter_container(&mut self, idx: usize, file: String, dir: String, name: String, provider: &'static ContainerProvider) {
+        let command = match container_command(provider) {
+            Ok(command) => command,
+            Err(error) => return self.toast(format!("Cannot start archive provider: {error}")),
+        };
+        self.enter_container_with_command(idx, file, dir, name, provider, command);
+    }
+
+    fn enter_container_with_command(&mut self, idx: usize, file: String, dir: String, name: String, provider: &'static ContainerProvider, command: Command) {
+        let panel = self.panel(idx);
+        let uid = panel.uid;
+        let plugin = panel.plugin;
+        let cursor = panel.cursor_name();
+        let display = path::join(&panel.display_path(), &name, &panel.sep);
+        let Some(source_host) = self.hosts[plugin].clone() else {
+            return self.toast("Source plugin is not available");
+        };
+        if !source_host.info.local && !source_host.info.supports(op::READ) {
+            return self.toast("This plugin cannot read files for archive browsing");
+        }
+        let depth = self.mount_parents[plugin].as_ref().map_or(1, |parent| parent.depth + 1);
+        if depth > MAX_MOUNT_DEPTH {
+            return self.toast("Archive nesting limit reached");
+        }
+        if let Some(old) = self.mounting.remove(&uid) {
+            old.cancelled.store(true, Ordering::Release);
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.mounting.insert(uid, Mounting { cancelled: cancelled.clone(), name: name.clone(), cursor, started: Instant::now() });
+        let parent = MountParent { plugin, dir, name: name.clone(), display, depth, revision: None };
+        let tx = self.mount_tx.clone();
+        let waker = self.waker.clone();
+        let worker_cancelled = cancelled.clone();
+        let spawned = thread::Builder::new().name("xcmd-container-mount".into()).spawn(move || {
+            let mut parent = parent;
+            let result = (|| {
+                if source_host.info.local {
+                    let snapshot = xcmd_core::mount::local_snapshot(std::path::Path::new(&file), &worker_cancelled)?;
+                    parent.revision = Some("local".into());
+                    if worker_cancelled.load(Ordering::Acquire) {
+                        return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Mount cancelled"));
+                    }
+                    PluginHost::spawn_with_snapshot(command, snapshot, waker.clone())
+                } else {
+                    let source = PluginFile::open(source_host, file, worker_cancelled.clone())?;
+                    parent.revision = Some(source.revision().to_owned());
+                    if worker_cancelled.load(Ordering::Acquire) {
+                        return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Mount cancelled"));
+                    }
+                    PluginHost::spawn_with_ranges(command, source, worker_cancelled.clone(), waker.clone())
+                }
+            })();
+            let _ = tx.send(MountResult { uid, parent, provider: provider.key, cancelled: worker_cancelled, result });
+            waker();
+        });
+        if let Err(error) = spawned {
+            self.mounting.remove(&uid);
+            return self.toast(format!("Cannot start archive mount: {error}"));
+        }
+        self.announce(format!("Opening {name}"));
+    }
+
+    fn cancel_mount(&mut self, uid: u64) -> bool {
+        let Some(mount) = self.mounting.remove(&uid) else { return false };
+        mount.cancelled.store(true, Ordering::Release);
+        self.toast(format!("Opening {} cancelled", mount.name));
+        true
+    }
+
+    fn cancel_moved_mounts(&mut self) -> bool {
+        let moved: Vec<_> = self.sides.iter().flat_map(|side| side.tabs.iter())
+            .filter_map(|panel| self.mounting.get(&panel.uid)
+                .filter(|mount| mount.cursor != panel.cursor_name())
+                .map(|_| panel.uid))
+            .collect();
+        let changed = !moved.is_empty();
+        for uid in moved {
+            self.cancel_mount(uid);
+        }
+        changed
+    }
+
+    fn finish_mounts(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(mount) = self.mount_rx.try_recv() {
+            if !self.mounting.get(&mount.uid).is_some_and(|pending| Arc::ptr_eq(&pending.cancelled, &mount.cancelled)) {
+                continue;
+            }
+            self.mounting.remove(&mount.uid);
+            changed = true;
+            if mount.cancelled.load(Ordering::Acquire) {
+                continue;
+            }
+            let Some((side, tab)) = self.tab_index(mount.uid) else { continue };
+            if self.sides[side].tabs[tab].plugin != mount.parent.plugin
+                || self.sides[side].tabs[tab].listing.path != mount.parent.dir
+            {
+                continue;
+            }
+            match mount.result {
+                Ok(host) => {
+                    let plugin = self.hosts.len();
+                    let root = host.info.home.clone();
+                    let name = mount.parent.name.clone();
+                    self.columns.push(Arc::new(Columns::new(host.info.columns.clone())));
+                    self.hosts.push(Some(Arc::new(host)));
+                    self.plugin_errors.push(None);
+                    self.plugin_keys.push(mount.provider.into());
+                    self.mount_parents.push(Some(mount.parent));
+                    self.navigate_plugin(side, tab, plugin, root, None, None);
+                    let suffix = if self.archive_root(plugin).is_some() { "" } else { " read-only" };
+                    self.toast(format!("{name} opened{suffix}"));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => self.toast(format!("Cannot open archive: {error}")),
+            }
+        }
+        changed
+    }
+
+    fn finish_mounts_after_input(&mut self, ctx: &egui::Context) {
+        let interacting = ctx.input(|input| {
+            input.pointer.any_down() && input.pointer.interact_pos().is_some_and(|position| {
+                self.sides.iter().any(|side| {
+                    let panel = side.cur();
+                    self.mounting.contains_key(&panel.uid) && panel.last_rect.contains(position)
+                })
+            })
+        });
+        if !interacting && self.finish_mounts() {
+            ctx.request_repaint();
         }
     }
 
@@ -806,6 +1088,13 @@ impl XcmdApp {
     fn go_up(&mut self, idx: usize) {
         let p = self.panel(idx);
         let cur = p.listing.path.clone();
+        if cur == p.sep {
+            if let Some(parent) = self.mount_parents[p.plugin].clone() {
+                let tab = self.sides[idx].current;
+                self.navigate_plugin(idx, tab, parent.plugin, parent.dir, None, Some(parent.name));
+                return;
+            }
+        }
         // The plugin's parent (from `location`, available even while the
         // folder is still loading) wins; the textual one is a fallback.
         let Some(parent) = p.listing.parent.clone().or_else(|| path::parent(&cur, &p.sep)) else { return };
@@ -817,13 +1106,14 @@ impl XcmdApp {
     /// cursor on the item it was on then.
     fn go_history(&mut self, idx: usize, back: bool) {
         let p = self.panel_mut(idx);
-        let here = (p.listing.path.clone(), p.cursor_name());
+        let here = (p.plugin, p.listing.path.clone(), p.cursor_name());
         let (from, to) = if back { (&mut p.back, &mut p.forward) } else { (&mut p.forward, &mut p.back) };
         // Entries for the folder shown now (left and come back to) are skipped.
-        let Some((path, select)) = std::iter::from_fn(|| from.pop()).find(|(p, _)| *p != here.0) else { return };
+        let Some((plugin, path, select)) = std::iter::from_fn(|| from.pop()).find(|(plugin, path, _)| *plugin != here.0 || *path != here.1) else { return };
         to.push(here);
         p.history_nav = true;
-        self.navigate(idx, path, select);
+        let tab = self.sides[idx].current;
+        self.navigate_plugin(idx, tab, plugin, path, None, select);
     }
 
     fn refresh(&mut self, idx: usize) {
@@ -835,8 +1125,18 @@ impl XcmdApp {
     // ---------------------------------------------------------- plugin --
 
     fn process_events(&mut self) {
+        self.finish_archive_edits();
+        while let Ok(response) = self.transfer_rx.try_recv() {
+            if let Response::Done { id, path, .. } = &response {
+                if self.ops.iter().any(|o| o.req == Some(*id) && o.cross_move_source.is_some()) {
+                    self.finish_cross_move_copy(*id, path.clone(), false);
+                    continue;
+                }
+            }
+            self.handle_response(response);
+        }
         self.request_plugins.retain(|id, _| self.pending.contains_key(id));
-        for plugin in [LOCAL, S3] {
+        for plugin in 0..self.hosts.len() {
             let events = match &self.hosts[plugin] {
                 Some(h) => h.drain(),
                 None => continue,
@@ -849,11 +1149,13 @@ impl XcmdApp {
                     }
                 }
                 HostEvent::Exited => {
-                    let message = format!("The {} plugin stopped unexpectedly", plugin_key(plugin));
+                    let message = format!("The {} plugin stopped unexpectedly", self.plugin_keys[plugin]);
                     self.plugin_errors[plugin] = Some(message.clone());
                     self.hosts[plugin] = None;
                     let ids: Vec<_> = self.request_plugins.iter()
-                        .filter_map(|(&id, &p)| (p == plugin && self.pending.contains_key(&id)).then_some(id))
+                        .filter_map(|(&id, &p)| (p == plugin && self.pending.contains_key(&id)
+                            && !self.ops.iter().any(|o| o.req == Some(id) && o.cross_cancel.is_some())
+                            && !self.archive_edits.contains_key(&id)).then_some(id))
                         .collect();
                     for id in ids {
                         self.handle_response(Response::Error { id, message: message.clone(), code: None });
@@ -861,6 +1163,71 @@ impl XcmdApp {
                     self.drives.failed(plugin, message);
                 }
                 }
+            }
+        }
+        self.request_plugins.retain(|id, _| self.pending.contains_key(id));
+        self.collect_mounts();
+    }
+
+    fn finish_cross_move_copy(&mut self, id: u64, destination: Option<String>, cancelled: bool) {
+        let Some(k) = self.ops.iter().position(|op| op.req == Some(id)) else { return };
+        let o = &self.ops[k];
+        let plugin = o.plugin;
+        let dir = o.dir.clone();
+        let uid = o.uid;
+        let source = o.cross_move_source.as_ref().expect("cross move source").clone();
+        let stopped = cancelled || o.cross_cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire));
+        let same_snapshot = self.hosts[plugin].as_ref().is_some_and(|host| Arc::ptr_eq(host, &source));
+        let rename = o.dlg.dest.as_ref().and_then(|dest| dest.name.clone());
+        let items: Vec<_> = o.names.iter().map(|name| (name.clone(), Some(rename.clone().unwrap_or_else(|| name.clone())))).collect();
+        let paths = o.names.iter().map(|name| path::join(&dir, name, "/").trim_start_matches('/').to_owned()).collect();
+        self.ops[k].cross_move_copied = true;
+        if stopped || !same_snapshot {
+            let reason = if stopped { "Move stopped" } else { "Source archive changed during the copy" };
+            self.handle_response(Response::Error { id, code: None, message: format!("{reason}; items were copied but not removed from the source") });
+            return;
+        }
+        match self.start_archive_edit(plugin, crate::zip_writeback::Edit::Delete(paths), None, items, destination) {
+            Ok(edit_id) => {
+                self.pending.remove(&id);
+                self.request_plugins.remove(&id);
+                let o = &mut self.ops[k];
+                o.req = Some(edit_id);
+                o.cross_cancel = None;
+                o.cross_move_source = None;
+                self.pending.insert(edit_id, Pending::Op { uid, dir });
+                self.request_plugins.insert(edit_id, plugin);
+            }
+            Err(error) => {
+                self.handle_response(Response::Error {
+                    id, code: None, message: format!("{error}; items were copied but not removed from the source"),
+                });
+            }
+        }
+    }
+
+    fn collect_mounts(&mut self) {
+        let mut used = HashSet::new();
+        for panel in self.sides.iter().flat_map(|side| &side.tabs) {
+            used.insert(panel.plugin);
+            used.extend(panel.back.iter().chain(&panel.forward).map(|(plugin, _, _)| *plugin));
+        }
+        used.extend(self.closed_tabs.iter().map(|(_, _, plugin)| *plugin));
+        used.extend(self.request_plugins.values().copied());
+        used.extend(self.archive_edits.values().flat_map(|(_, _, plugins)| plugins.iter().copied()));
+        let mut ancestors: Vec<_> = used.iter().copied().collect();
+        while let Some(plugin) = ancestors.pop() {
+            if let Some(Some(parent)) = self.mount_parents.get(plugin) {
+                if used.insert(parent.plugin) {
+                    ancestors.push(parent.plugin);
+                }
+            }
+        }
+        for plugin in 3..self.mount_parents.len() {
+            if self.mount_parents[plugin].is_some() && !used.contains(&plugin) {
+                self.hosts[plugin] = None;
+                self.mount_parents[plugin] = None;
+                self.cache.retain(|(cached_plugin, _)| *cached_plugin != plugin);
             }
         }
     }
@@ -1028,7 +1395,7 @@ impl XcmdApp {
                     self.drives.set(plugin, group, items);
                 }
             }
-            Response::Hello { .. } | Response::Data { .. } => {}
+            Response::Hello { .. } | Response::Data { .. } | Response::WriteReady { .. } => {}
         }
     }
 
@@ -1067,7 +1434,7 @@ impl XcmdApp {
                     Err(e) => self.drives.failed(plugin, e.to_string()),
                 }
             } else if let Some(error) = &self.plugin_errors[plugin] {
-                self.drives.loading(plugin, plugin_key(plugin));
+                self.drives.loading(plugin, &self.plugin_keys[plugin]);
                 self.drives.failed(plugin, error.clone());
             }
         }
@@ -1363,7 +1730,155 @@ impl XcmdApp {
     }
 
     fn plugin_supports(&self, op: &str) -> bool {
-        self.hosts[self.panel(self.active).plugin].as_ref().is_some_and(|h| h.info.supports(op))
+        let plugin = self.panel(self.active).plugin;
+        self.hosts[plugin].as_ref().is_some_and(|h| h.info.supports(op))
+            || (matches!(op, op::MKDIR | op::RENAME | op::DELETE | op::COPY | op::MOVE) && self.archive_root(plugin).is_some())
+    }
+
+    fn archive_root(&self, mut plugin: usize) -> Option<(usize, usize, String, String)> {
+        loop {
+            if self.plugin_keys.get(plugin)?.as_str() != "zip" {
+                return None;
+            }
+            let parent = self.mount_parents.get(plugin)?.as_ref()?;
+            if self.mount_parents.get(parent.plugin)?.is_none() {
+                let host = self.hosts.get(parent.plugin)?.as_ref()?;
+                if !host.info.local && (!host.info.supports(op::WRITE) || !host.info.supports(op::READ)) {
+                    return None;
+                }
+                let path = path::join(&parent.dir, &parent.name, &host.info.sep);
+                return Some((plugin, parent.plugin, path, parent.revision.clone()?));
+            }
+            plugin = parent.plugin;
+        }
+    }
+
+    fn start_archive_edit(&mut self, plugin: usize, edit: crate::zip_writeback::Edit, name: Option<String>, items: Vec<(String, Option<String>)>, destination: Option<String>) -> std::io::Result<u64> {
+        let (root_mount, root_plugin, path, revision) = self.archive_root(plugin)
+            .ok_or_else(|| std::io::Error::other("Archive source does not support safe write-back"))?;
+        if self.archive_edits.values().any(|(source, target, _)| *source == root_plugin && *target == path) {
+            return Err(std::io::Error::other("An edit of this archive is already running"));
+        }
+        let root = self.hosts[root_plugin].as_ref().expect("checked archive source").clone();
+        let mut current = plugin;
+        let mut inner = None;
+        let mut layers = Vec::new();
+        let mut chain = Vec::new();
+        loop {
+            let host = self.hosts[current].as_ref().ok_or_else(|| std::io::Error::other("Archive provider is unavailable"))?.clone();
+            layers.push((host.clone(), inner));
+            chain.push((current, host));
+            let parent = self.mount_parents[current].as_ref().expect("checked archive chain");
+            if current == root_mount { break; }
+            inner = Some(path::join(&parent.dir, &parent.name, "/").trim_start_matches('/').to_owned());
+            current = parent.plugin;
+        }
+        let id = root.next_id();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = cancelled.clone();
+        let tx = self.archive_edit_tx.clone();
+        let waker = self.waker.clone();
+        let target_path = path.clone();
+        let mounted = chain.iter().map(|(plugin, _)| *plugin).collect();
+        thread::Builder::new().name("xcmd-archive-edit".into()).spawn(move || {
+            let result = layers.into_iter()
+                .map(|(host, inner)| Ok(crate::zip_writeback::Layer { snapshot: host.snapshot(worker_cancelled.clone())?, inner }))
+                .collect::<std::io::Result<Vec<_>>>()
+                .map_err(|error| crate::zip_writeback::Failure { error, may_have_changed: false })
+                .and_then(|layers| crate::zip_writeback::commit(layers, edit, root, &target_path, &revision, worker_cancelled.clone()))
+                .and_then(|(outputs, revision, removals)| {
+                    let mut hosts = Vec::with_capacity(outputs.len());
+                    for snapshot in outputs {
+                        let host = container_command(container_provider("file.zip").expect("ZIP provider"))
+                            .and_then(|cmd| PluginHost::spawn_with_snapshot(cmd, snapshot, waker.clone()))
+                            .map_err(|error| crate::zip_writeback::Failure { error, may_have_changed: true })?;
+                        hosts.push(host);
+                    }
+                    if let Some(removals) = removals {
+                        removals.remove(&worker_cancelled)
+                            .map_err(|error| {
+                                crate::zip_writeback::Failure {
+                                    error: std::io::Error::other(format!("{error}; archive was written, but source removal may be partial")),
+                                    may_have_changed: true,
+                                }
+                            })?;
+                    }
+                    Ok((hosts, revision))
+                });
+            if tx.send(ArchiveEditResult { id, root_mount, chain, name, items, destination, result }).is_ok() { waker(); }
+        })?;
+        self.archive_edits.insert(id, (root_plugin, path, mounted));
+        self.archive_cancel.insert(id, cancelled);
+        Ok(id)
+    }
+
+    fn finish_archive_edits(&mut self) {
+        while let Ok(edit) = self.archive_edit_rx.try_recv() {
+            self.archive_edits.remove(&edit.id);
+            let cancelled = self.archive_cancel.remove(&edit.id).is_some_and(|flag| flag.load(Ordering::Acquire));
+            match edit.result {
+                Ok((hosts, revision)) => {
+                    if edit.chain.iter().any(|(plugin, old)| !self.hosts[*plugin].as_ref().is_some_and(|current| Arc::ptr_eq(current, old))) {
+                        if let Some(parent) = self.mount_parents[edit.root_mount].as_mut() { parent.revision = None; }
+                        self.handle_response(Response::Error { id: edit.id, code: None, message: "Archive was written, but its view changed; reopen it".into() });
+                        continue;
+                    }
+                    let plugins: HashSet<usize> = edit.chain.iter().map(|(plugin, _)| *plugin).collect();
+                    let obsolete: Vec<_> = self.pending.iter().filter_map(|(&id, pending)| {
+                        let plugin = self.request_plugins.get(&id)?;
+                        (plugins.contains(plugin) && matches!(pending, Pending::List(_) | Pending::Details(..) | Pending::Size { .. })).then_some((id, *plugin))
+                    }).collect();
+                    for (id, plugin) in obsolete {
+                        if let Some(host) = &self.hosts[plugin] { host.cancel(id); }
+                        self.pending.remove(&id);
+                        self.started.remove(&id);
+                    }
+                    for ((plugin, _), host) in edit.chain.into_iter().zip(hosts) {
+                        self.hosts[plugin] = Some(Arc::new(host));
+                    }
+                    if let Some(parent) = self.mount_parents[edit.root_mount].as_mut() { parent.revision = Some(revision); }
+                    self.cache.retain(|(plugin, _)| !plugins.contains(plugin));
+                    if let Some(parent) = self.mount_parents[edit.root_mount].as_ref() {
+                        let (source, dir) = (parent.plugin, parent.dir.clone());
+                        self.reread_folder(source, &dir);
+                    }
+                    let cross_move = self.ops.iter().any(|op| op.req == Some(edit.id) && op.cross_move_source.is_some());
+                    if cross_move {
+                        let tabs: Vec<_> = self.sides.iter().enumerate().flat_map(|(side, value)| {
+                            value.tabs.iter().enumerate().filter(|(_, tab)| plugins.contains(&tab.plugin))
+                                .map(move |(tab, panel)| (side, tab, panel.listing.path.clone(), panel.cursor_name()))
+                        }).collect();
+                        for (side, tab, path, cursor) in tabs { self.navigate_tab(side, tab, path, cursor); }
+                        self.finish_cross_move_copy(edit.id, edit.destination, cancelled);
+                        continue;
+                    }
+                    for (name, to) in edit.items {
+                        self.handle_response(Response::Item { id: edit.id, name, to });
+                    }
+                    let tabs: Vec<_> = self.sides.iter().enumerate().flat_map(|(side, value)| {
+                        value.tabs.iter().enumerate().filter(|(_, tab)| plugins.contains(&tab.plugin))
+                            .map(move |(tab, panel)| (side, tab, panel.listing.path.clone(), panel.cursor_name()))
+                    }).collect();
+                    for (side, tab, path, cursor) in tabs { self.navigate_tab(side, tab, path, cursor); }
+                    self.handle_response(Response::Done { id: edit.id, path: edit.destination, parent: None, name: edit.name });
+                }
+                Err(failure) => {
+                    if failure.may_have_changed {
+                        if let Some(parent) = self.mount_parents[edit.root_mount].as_mut() { parent.revision = None; }
+                    }
+                    let message = if failure.may_have_changed {
+                        format!("{}; the archive may have changed, reopen it before editing", failure.error)
+                    } else { failure.error.to_string() };
+                    let message = if self.ops.iter().any(|op| op.req == Some(edit.id) && op.cross_move_copied) {
+                        format!("{message}; items were copied to the destination")
+                    } else { message };
+                    let code = (failure.error.kind() == std::io::ErrorKind::Interrupted && !failure.may_have_changed
+                        && !self.ops.iter().any(|op| op.req == Some(edit.id) && op.cross_move_copied))
+                        .then(|| code::CANCELLED.to_owned());
+                    self.handle_response(Response::Error { id: edit.id, code, message });
+                }
+            }
+        }
     }
 
     /// Side and position of the tab with this uid.
@@ -1513,6 +2028,38 @@ impl XcmdApp {
         // Renaming to the current name: nothing to do.
         if matches!(self.prompts.get(k), Some(OpenPrompt { what: PromptFor::Rename { old, .. }, .. }) if *old == text) {
             self.prompts.remove(k);
+            return;
+        }
+        let archive = self.prompts.get(k).and_then(|open| {
+            self.mount_parents.get(open.plugin)?.as_ref()?;
+            let relative = |dir: &str, name: &str| path::join(dir, name, "/").trim_start_matches('/').to_owned();
+            match &open.what {
+                PromptFor::NewFolder { uid, dir } => Some((
+                    open.plugin,
+                    crate::zip_writeback::Edit::Mkdir(relative(dir, &text)),
+                    text.split('/').next().unwrap_or(&text).to_owned(),
+                    Pending::Mkdir { uid: *uid, dir: dir.clone(), typed: text.clone() },
+                )),
+                PromptFor::Rename { uid, dir, old } => Some((
+                    open.plugin,
+                    crate::zip_writeback::Edit::Rename { from: relative(dir, old), to: relative(dir, &text) },
+                    text.clone(),
+                    Pending::Rename { uid: *uid, dir: dir.clone(), old: old.clone() },
+                )),
+                PromptFor::Select { .. } => None,
+            }
+        });
+        if let Some((plugin, edit, name, pending)) = archive {
+            match self.start_archive_edit(plugin, edit, Some(name), Vec::new(), None) {
+                Ok(id) => {
+                    let open = &mut self.prompts[k];
+                    open.prompt.busy = true;
+                    open.req = Some(id);
+                    self.pending.insert(id, pending);
+                    self.request_plugins.insert(id, plugin);
+                }
+                Err(error) => self.prompts[k].prompt.refused(error.to_string()),
+            }
             return;
         }
         let Some(open) = self.prompts.get_mut(k) else { return };
@@ -1801,7 +2348,7 @@ impl XcmdApp {
         };
         let win = self.new_window(ctx, title);
         let folders = targets.iter().filter(|(_, d)| *d).map(|(n, _)| n.clone()).collect();
-        self.ops.push(OpenOp { uid, plugin, sep, dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new() });
+        self.ops.push(OpenOp { uid, plugin, destination_plugin: plugin, cross_cancel: None, cross_move_source: None, cross_move_copied: false, sep, dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new() });
     }
 
     /// F5 (Copy), F6 (Move): the selection, or else the item under the
@@ -1811,9 +2358,6 @@ impl XcmdApp {
     fn start_transfer(&mut self, ctx: &egui::Context, which: Op, here: bool) {
         let (verb, past) = (which.verb(), which.past());
         let name_op = if which == Op::Move { op::MOVE } else { op::COPY };
-        if !self.plugin_supports(name_op) {
-            return self.toast(format!("Items can't be {past} here"));
-        }
         let p = self.panel(self.active);
         if p.listing.path.is_empty() {
             return self.toast(format!("Drives can't be {past}; open one to {} what is on it", verb.to_lowercase()));
@@ -1825,17 +2369,37 @@ impl XcmdApp {
         let (uid, dir, sep) = (p.uid, p.listing.path.clone(), p.sep.clone());
         // To the other panel's folder (if it shows one of the same plugin).
         let other = self.panel(1 - self.active);
-        if !here && other.plugin != p.plugin {
-            return self.toast("Transfers between plugins are not supported");
+        let destination_plugin = if here { p.plugin } else { other.plugin };
+        if destination_plugin != p.plugin {
+            let archive_source = self.archive_root(p.plugin).is_some();
+            let conditional_source = self.hosts[p.plugin].as_ref()
+                .is_some_and(|host| host.info.local || host.info.supports(op::REMOVE_IF_REVISION));
+            if which != Op::Copy && !archive_source && !conditional_source {
+                return self.toast("Moving between plugins is not supported");
+            }
+            let source = self.hosts[p.plugin].as_ref();
+            let destination = self.hosts[destination_plugin].as_ref();
+            if !source.is_some_and(|h| h.info.local || h.info.supports(op::READ))
+                || !(destination.is_some_and(|h| h.info.local || h.info.supports(op::WRITE))
+                    || self.archive_root(destination_plugin).is_some()) {
+                return self.toast("These plugins cannot transfer files");
+            }
+            if targets.iter().any(|(_, directory)| *directory)
+                && !(destination.is_some_and(|h| h.info.local || h.info.supports(op::MKDIR))
+                    || self.archive_root(destination_plugin).is_some()) {
+                return self.toast("The destination cannot create folders");
+            }
+        } else if !self.plugin_supports(name_op) {
+            return self.toast(format!("Items can't be {past} here"));
         }
         let to = if here {
             dir.clone()
-        } else if other.plugin == p.plugin && !other.listing.path.is_empty() {
+        } else if !other.listing.path.is_empty() {
             other.listing.path.clone()
         } else {
             String::new()
         };
-        self.open_transfer(ctx, which, uid, dir, &sep, targets, to);
+        self.open_transfer(ctx, which, uid, dir, &sep, targets, to, destination_plugin);
     }
 
     /// Items dragged from a panel left the window: the drag goes on in the
@@ -1939,7 +2503,7 @@ impl XcmdApp {
         let sep = std::path::MAIN_SEPARATOR.to_string();
         for (dir, items) in groups {
             let names: Vec<String> = items.iter().map(|(n, _)| n.clone()).collect();
-            self.open_transfer(ctx, which, uid, dir.clone(), &sep, items, dst.clone());
+            self.open_transfer(ctx, which, uid, dir.clone(), &sep, items, dst.clone(), plugin);
             if start {
                 let k = self.ops.iter().position(|o| o.plugin == plugin && o.dir == dir && o.names == names && o.dlg.op == which);
                 if let Some(k) = k.filter(|&k| self.ops[k].req.is_none()) {
@@ -2028,12 +2592,17 @@ impl XcmdApp {
         let which = drop_op(ctx.input(|i| i.modifiers));
         let name_op = if which == Op::Move { op::MOVE } else { op::COPY };
         let Some((s, t)) = self.tab_index(items.uid) else { return };
-        if !self.hosts[items.plugin].as_ref().is_some_and(|h| h.info.supports(name_op)) {
+        let destination_plugin = self.panel(side).plugin;
+        if destination_plugin != items.plugin {
+            return self.toast("Drag transfers between plugins are not supported; use F5");
+        }
+        if !self.hosts[items.plugin].as_ref().is_some_and(|h| h.info.supports(name_op))
+            && self.archive_root(items.plugin).is_none() {
             return self.toast(format!("Items can't be {} here", which.past()));
         }
         let sep = self.sides[s].tabs[t].sep.clone();
         self.active = side;
-        self.open_transfer(ctx, which, items.uid, items.dir.clone(), &sep, items.items.clone(), dst);
+        self.open_transfer(ctx, which, items.uid, items.dir.clone(), &sep, items.items.clone(), dst, destination_plugin);
     }
 
     /// Opens the Copy or Move dialog for `targets` of folder `dir` (in tab
@@ -2049,12 +2618,13 @@ impl XcmdApp {
         sep: &str,
         targets: Vec<(String, bool)>,
         to: String,
+        destination_plugin: usize,
     ) {
         let verb = which.verb();
         let names: Vec<String> = targets.iter().map(|(n, _)| n.clone()).collect();
         let Some((side, tab)) = self.tab_index(uid) else { return };
         let plugin = self.sides[side].tabs[tab].plugin;
-        if let Some(o) = self.ops.iter_mut().find(|o| o.plugin == plugin && o.dir == dir && o.names == names && o.dlg.op == which) {
+        if let Some(o) = self.ops.iter_mut().find(|o| o.plugin == plugin && o.destination_plugin == destination_plugin && o.dir == dir && o.names == names && o.dlg.op == which) {
             // Not started yet: to the new destination.
             if let (Stage::Confirm, Some(d)) = (&o.dlg.stage, &mut o.dlg.dest) {
                 d.dir = to;
@@ -2073,7 +2643,7 @@ impl XcmdApp {
         };
         let win = self.new_window(ctx, title).with_width(TRANSFER_WIDTH);
         let folders = targets.iter().filter(|(_, d)| *d).map(|(n, _)| n.clone()).collect();
-        self.ops.push(OpenOp { uid, plugin, sep: sep.to_owned(), dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new() });
+        self.ops.push(OpenOp { uid, plugin, destination_plugin, cross_cancel: None, cross_move_source: None, cross_move_copied: false, sep: sep.to_owned(), dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new() });
     }
 
     /// Draws the Delete dialogs and acts on what was done in them.
@@ -2082,12 +2652,43 @@ impl XcmdApp {
             return;
         }
         let mut actions = Vec::new();
+        let editable_archives: Vec<bool> = (0..self.mount_parents.len())
+            .map(|plugin| self.mount_parents[plugin].is_some() && self.archive_root(plugin).is_some())
+            .collect();
         for (k, o) in self.ops.iter_mut().enumerate() {
             let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
             let sep = &o.sep;
-            let rules = self.hosts[o.plugin].as_ref().map_or_else(|| NameRules::basic(sep), |h| h.info.names.clone());
+            let rules = self.hosts[o.destination_plugin].as_ref().map_or_else(|| NameRules::basic(sep), |h| h.info.names.clone());
             let (op, dir, names, folders) = (o.dlg.op, &o.dir, &o.names, &o.folders);
-            let check = |to: &str, name: Option<&str>| transfer_check(op, &rules, sep, dir, names, folders, to, name);
+            let cross = o.destination_plugin != o.plugin;
+            let archive = editable_archives[o.plugin];
+            let check = |to: &str, name: Option<&str>| {
+                if cross {
+                    if to.trim().is_empty() {
+                        return Err("Type the destination folder".to_owned());
+                    }
+                    if let Some(name) = name {
+                        rules.check(name)?;
+                    } else {
+                        for name in names {
+                            rules.check(name)?;
+                        }
+                    }
+                    Ok(None)
+                } else if archive && op.is_transfer() {
+                    if to.trim().is_empty() {
+                        return Err("Type the destination folder".to_owned());
+                    }
+                    let dest = crate::zip_writeback::normalize(to.trim(), dir).map_err(|error| error.to_string())?;
+                    if let Some(name) = name { rules.check(name)?; }
+                    if dest == *dir && name.is_none_or(|name| names.len() != 1 || name == names[0]) {
+                        return Err("Choose a different destination or name".to_owned());
+                    }
+                    Ok(None)
+                } else {
+                    transfer_check(op, &rules, sep, dir, names, folders, to, name)
+                }
+            };
             let dlg = &mut o.dlg;
             let shown = o.win.show(ctx, &env, |ui, own_window| dlg.ui(ui, theme, own_window, check));
             let action = if shown.close_requested {
@@ -2113,7 +2714,108 @@ impl XcmdApp {
             self.ops.remove(k);
             return;
         }
+        if matches!(action, OpAction::Stop) {
+            if let Some(flag) = self.ops[k].req.and_then(|id| self.archive_cancel.get(&id)) {
+                flag.store(true, Ordering::Release);
+                self.ops[k].dlg.stage = Stage::Stopping;
+                return;
+            }
+        }
+        if matches!(action, OpAction::Start)
+            && self.ops[k].plugin != self.ops[k].destination_plugin
+            && self.mount_parents[self.ops[k].destination_plugin].is_some()
+        {
+            let o = &self.ops[k];
+            let source_plugin = o.plugin;
+            let destination_plugin = o.destination_plugin;
+            let moving = o.dlg.op == Op::Move;
+            let move_source = self.hosts[source_plugin].clone();
+            let uid = o.uid;
+            let dir = o.dir.clone();
+            let prepared = (|| {
+                let source = self.hosts[source_plugin].clone().ok_or_else(|| std::io::Error::other("Source plugin is unavailable"))?;
+                let destination = o.dlg.dest.as_ref().ok_or_else(|| std::io::Error::other("Missing archive destination"))?;
+                if !destination.dir.trim().starts_with('/') {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Destination folder must be an absolute archive path"));
+                }
+                let dst = crate::zip_writeback::normalize(destination.dir.trim(), "/")?;
+                let mut files = Vec::new();
+                let mut items = Vec::new();
+                for name in &o.names {
+                    let target = destination.name.as_ref().unwrap_or(name);
+                    files.push((path::join(&dir, name, &source.info.sep), path::join(&dst, target, "/").trim_start_matches('/').to_owned(), o.folders.contains(name)));
+                    items.push((name.clone(), Some(target.clone())));
+                }
+                Ok((crate::zip_writeback::Edit::Import {
+                    source,
+                    items: files,
+                    moving: moving && self.mount_parents[source_plugin].is_none(),
+                }, items, dst))
+            })();
+            let result = prepared.and_then(|(edit, items, dst)| self.start_archive_edit(destination_plugin, edit, None, items, Some(dst)));
+            match result {
+                Ok(id) => {
+                    let o = &mut self.ops[k];
+                    o.cross_move_source = if moving && self.mount_parents[source_plugin].is_some() { move_source } else { None };
+                    o.cross_move_copied = false;
+                    o.req = Some(id);
+                    o.started = Instant::now();
+                    o.arrived.clear();
+                    o.dlg.stage = Stage::Running;
+                    self.pending.insert(id, Pending::Op { uid, dir });
+                    self.request_plugins.insert(id, source_plugin);
+                }
+                Err(error) => self.ops[k].dlg.refused(error.to_string()),
+            }
+            return;
+        }
+        if matches!(action, OpAction::Start) && self.mount_parents[self.ops[k].plugin].is_some()
+            && self.ops[k].destination_plugin == self.ops[k].plugin {
+            let o = &self.ops[k];
+            let plugin = o.plugin;
+            let dir = o.dir.clone();
+            let names = o.names.clone();
+            let uid = o.uid;
+            let relative = |dir: &str, name: &str| path::join(dir, name, "/").trim_start_matches('/').to_owned();
+            let prepared = match (o.dlg.op, &o.dlg.dest) {
+                (Op::Delete { .. }, _) => Ok((
+                    crate::zip_writeback::Edit::Delete(names.iter().map(|name| relative(&dir, name)).collect()),
+                    names.iter().map(|name| (name.clone(), None)).collect(),
+                    None,
+                )),
+                (op, Some(dest)) => crate::zip_writeback::normalize(dest.dir.trim(), &dir).map(|dst| {
+                    let items: Vec<_> = names.iter().map(|name| {
+                        let target = dest.name.as_ref().unwrap_or(name);
+                        (relative(&dir, name), relative(&dst, target))
+                    }).collect();
+                    let arrived = names.iter().map(|name| (name.clone(), Some(dest.name.clone().unwrap_or_else(|| name.clone())))).collect();
+                    (crate::zip_writeback::Edit::Copy { items, moving: op == Op::Move }, arrived, Some(dst))
+                }),
+                (_, None) => Err(std::io::Error::other("Missing archive destination")),
+            };
+            let result = prepared.and_then(|(edit, items, destination)| self.start_archive_edit(plugin, edit, None, items, destination));
+            match result {
+                Ok(id) => {
+                    let o = &mut self.ops[k];
+                    o.req = Some(id);
+                    o.started = Instant::now();
+                    o.arrived.clear();
+                    o.dlg.stage = Stage::Running;
+                    self.pending.insert(id, Pending::Op { uid, dir });
+                    self.request_plugins.insert(id, plugin);
+                }
+                Err(error) => self.ops[k].dlg.refused(error.to_string()),
+            }
+            return;
+        }
         let o = &mut self.ops[k];
+        if matches!(action, OpAction::Stop) {
+            if let Some(cancelled) = &o.cross_cancel {
+                cancelled.store(true, Ordering::Release);
+                o.dlg.stage = Stage::Stopping;
+                return;
+            }
+        }
         let Some(host) = &self.hosts[o.plugin] else {
             o.dlg.stage = Stage::Failed("The plugin is not available".into());
             return;
@@ -2123,6 +2825,48 @@ impl XcmdApp {
             OpAction::Start => {
                 let id = host.next_id();
                 let (path, names) = (o.dir.clone(), o.names.clone());
+                if o.destination_plugin != o.plugin {
+                    let Some(destination) = self.hosts[o.destination_plugin].clone() else {
+                        o.dlg.stage = Stage::Failed("The destination plugin is not available".into());
+                        return;
+                    };
+                    let Some(dest) = &o.dlg.dest else { return };
+                    let dst = dest.dir.trim().to_owned();
+                    let rename_to = dest.name.clone();
+                    let folders = o.folders.clone();
+                    let moving = o.dlg.op == Op::Move;
+                    let source = host.clone();
+                    o.cross_move_copied = false;
+                    if moving && self.mount_parents[o.plugin].is_some() {
+                        o.cross_move_source = Some(source.clone());
+                    } else {
+                        o.cross_move_source = None;
+                    }
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let worker_cancelled = cancelled.clone();
+                    let tx = self.transfer_tx.clone();
+                    let waker = self.waker.clone();
+                    let spawn = thread::Builder::new().name("xcmd-cross-transfer".into()).spawn(move || {
+                        crate::cross_transfer::copy(crate::cross_transfer::Copy {
+                            id, source, destination, dir: &path, dst: &dst, names: &names, folders: &folders,
+                            rename_to: rename_to.as_deref(), moving, cancelled: worker_cancelled,
+                        }, |response| {
+                            if tx.send(response).is_ok() { waker(); }
+                        });
+                    });
+                    if let Err(error) = spawn {
+                        o.dlg.stage = Stage::Failed(format!("Cannot start transfer: {error}"));
+                        return;
+                    }
+                    o.cross_cancel = Some(cancelled);
+                    o.req = Some(id);
+                    o.started = Instant::now();
+                    o.arrived.clear();
+                    o.dlg.stage = Stage::Running;
+                    self.pending.insert(id, Pending::Op { uid: o.uid, dir: o.dir.clone() });
+                    self.request_plugins.insert(id, o.plugin);
+                    return;
+                }
                 let req = match (o.dlg.op, &o.dlg.dest) {
                     (Op::Delete { trash }, _) => Request::Delete { id, path, names, trash },
                     (op, Some(d)) => {
@@ -2242,13 +2986,17 @@ impl XcmdApp {
         let op = o.dlg.op;
         let (names, arrived, done, skipped, is_dir) =
             (o.names.clone(), o.arrived.clone(), o.dlg.done, o.dlg.skipped, o.dlg.is_dir);
+        let refresh_source = op == Op::Move && o.plugin != o.destination_plugin
+            && self.hosts[o.plugin].as_ref().is_some_and(|host| host.info.local
+                || (error.is_some() && host.info.supports(op::REMOVE_IF_REVISION)));
+        let (source_plugin, source_sep) = (o.plugin, o.sep.clone());
         let dst = to.or_else(|| o.dlg.dest.as_ref().map(|d| d.dir.trim().to_owned())).unwrap_or_default();
         let past = op.past();
         let same_dir = dst == dir;
         // Show what arrived: re-read the destination wherever it is shown,
         // with the cursor on the item if it was one.
         if !dst.is_empty() {
-            let plugin = o.plugin;
+            let plugin = o.destination_plugin;
             self.cache.remove(&(plugin, dst.clone()));
             let showing: Vec<(usize, usize, Option<String>)> = self
                 .sides
@@ -2265,6 +3013,12 @@ impl XcmdApp {
                 };
                 self.navigate_tab(si, ti, dst.clone(), select);
             }
+        }
+        if refresh_source {
+            for name in &names {
+                self.forget_below(source_plugin, &source_sep, dir, name);
+            }
+            self.reread_folder(source_plugin, dir);
         }
         match error {
             None => {
@@ -2628,6 +3382,7 @@ impl XcmdApp {
             self.mouse_mode = false;
         }
         for (action, typed) in inputs {
+            self.cancel_moved_mounts();
             let a = self.active;
             let p = self.panel_mut(a);
             let boxed = p.search.is_some();
@@ -2749,6 +3504,9 @@ impl XcmdApp {
                         self.calculate_sizes(vec![name], true);
                     }
                 }
+                KeyAction::Escape if self.mounting.contains_key(&self.panel(a).uid) => {
+                    self.cancel_mount(self.panel(a).uid);
+                }
                 // With the quick view open, Esc in the list closes it.
                 KeyAction::Escape if self.pane.is_some() => self.close_quick_view(),
                 KeyAction::Escape => {
@@ -2820,7 +3578,15 @@ impl XcmdApp {
     /// Copies the open tabs into the settings (saved with the debounce).
     fn sync_tabs_setting(&mut self) {
         let tabs = [0, 1].map(|i| {
-            self.sides[i].tabs.iter().map(|p| SavedTab::new(p.listing.path.clone(), p.sort.clone()).with_plugin(&p.plugin_key)).collect::<Vec<_>>()
+            self.sides[i].tabs.iter().map(|p| {
+                let mut plugin = p.plugin;
+                let mut path = p.listing.path.clone();
+                while let Some(parent) = &self.mount_parents[plugin] {
+                    plugin = parent.plugin;
+                    path = parent.dir.clone();
+                }
+                SavedTab::new(path, p.sort.clone()).with_plugin(&self.plugin_keys[plugin])
+            }).collect::<Vec<_>>()
         });
         let current = [self.sides[0].current, self.sides[1].current];
         if tabs != self.settings.tabs || current != self.settings.current_tab || self.active != self.settings.active_panel {
@@ -2955,10 +3721,14 @@ impl XcmdApp {
         let theme = self.theme.clone();
         let tasks = self.tasks();
         let plugin_error = &self.plugin_errors[self.panel(self.active).plugin];
-        let message = match (plugin_error, &self.toast) {
-            (Some(err), _) => Some((err.as_str(), theme.error)),
-            (None, Some((msg, _))) => Some((msg.as_str(), theme.text)),
-            _ => None,
+        let opening = self.mounting.get(&self.panel(self.active).uid)
+            .map(|mount| format!("Opening {} — Esc to cancel", mount.name));
+        let message = if let Some(err) = plugin_error {
+            Some((err.as_str(), theme.error))
+        } else if let Some(message) = &opening {
+            Some((message.as_str(), theme.text))
+        } else {
+            self.toast.as_ref().map(|(message, _)| (message.as_str(), theme.text))
         };
         let view = StatusView {
             tasks: &tasks,
@@ -2968,8 +3738,8 @@ impl XcmdApp {
         for a in actions {
             match a {
                 StatusAction::Run(cmd) => self.run(ctx, cmd),
-                StatusAction::Cancel(id) => self.cancel_task(id),
-                StatusAction::CancelAll => self.cancel_all_tasks(),
+                StatusAction::Cancel(id) => { self.cancel_task(id); ctx.request_repaint(); }
+                StatusAction::CancelAll => { self.cancel_all_tasks(); ctx.request_repaint(); }
                 StatusAction::Announce(msg) => self.announce(msg),
             }
         }
@@ -3012,6 +3782,17 @@ impl XcmdApp {
                 };
                 let place =
                     if side.tabs.len() > 1 { format!("{side_name}, tab {}", ti + 1) } else { side_name.to_owned() };
+                if let Some(mount) = self.mounting.get(&p.uid) {
+                    out.push(TaskInfo {
+                        id: TaskId::Mount(p.uid),
+                        title: "Opening archive".to_owned(),
+                        path: path::join(&p.display_path(), &mount.name, &p.sep),
+                        sep: p.sep.clone(),
+                        place: place.clone(),
+                        progress: "Preparing".to_owned(),
+                        started: mount.started,
+                    });
+                }
                 if let Some(req) = p.list_req {
                     if let Some(&started) = self.started.get(&req) {
                         let s = p.listing.stats();
@@ -3096,6 +3877,7 @@ impl XcmdApp {
 
     fn cancel_task(&mut self, task: TaskId) {
         match task {
+            TaskId::Mount(uid) => { self.cancel_mount(uid); }
             TaskId::List(req) => {
                 let Some(Pending::List(uid)) = self.pending.remove(&req) else { return };
                 if let Some(host) = self.request_plugins.get(&req).and_then(|&p| self.hosts[p].as_ref()) { host.cancel(req); }
@@ -3203,6 +3985,7 @@ impl eframe::App for XcmdApp {
         }
         self.wheel_zoom(ctx);
         self.handle_keys(ctx);
+        self.cancel_moved_mounts();
         self.follow_cursor();
         let theme = self.theme.clone();
         // "Sort by …" for each sortable column of the plugin.
@@ -3251,6 +4034,7 @@ impl eframe::App for XcmdApp {
                 let active = self.active;
                 let hover = self.mouse_mode;
                 let sides = &mut self.sides;
+                let mounting = &self.mounting;
                 let pane = &mut self.pane;
                 // Two panels with a splitter in the gap between them: drag it
                 // to resize, double-click it to make them equal again.
@@ -3295,7 +4079,7 @@ impl eframe::App for XcmdApp {
                             drives: t.listing.path.is_empty(),
                             label: t.tab_label(),
                             path: t.display_path(),
-                            loading: t.listing.is_loading() && !t.needs_load,
+                            loading: (t.listing.is_loading() && !t.needs_load) || mounting.contains_key(&t.uid),
                             drop_ok: dragged.as_ref().is_some_and(|d| d.can_drop(t.plugin, &t.listing.path, &t.sep)),
                             drop_target: t.drop_target && (dragged.is_some() || t.external_drop),
                             filtered: t.listing.filter().is_some(),
@@ -3320,11 +4104,15 @@ impl eframe::App for XcmdApp {
                         continue;
                     }
                     let pos = (n > 1).then_some((side.current + 1, n));
-                    for a in side.cur_mut().show(col, i, pos, attached, list_active, hover, &theme) {
+                    let opening = mounting.contains_key(&side.cur().uid);
+                    for a in side.cur_mut().show(col, i, pos, attached, list_active, hover, opening, &theme) {
                         actions.push((i, a));
                     }
                 }
             });
+        if self.cancel_moved_mounts() {
+            ctx.request_repaint();
+        }
         self.drive_buttons = drive_buttons;
         if (split - self.settings.split).abs() > 1e-4 {
             self.settings.split = split;
@@ -3397,6 +4185,7 @@ impl eframe::App for XcmdApp {
             self.go_history(self.active, back);
         }
 
+        self.finish_mounts_after_input(ctx);
         if self.follow_cursor() {
             ctx.request_repaint();
         }
@@ -3791,8 +4580,19 @@ mod key_tests {
 
     #[test]
     fn plugin_fixture() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
         use std::io::{BufRead, Write};
         let Ok(name) = std::env::var("XCMD_TEST_PLUGIN") else { return };
+        if name == "zip-fixture" {
+            println!();
+            let path = std::env::args_os().last().unwrap();
+            if path == "--range" {
+                xcmd_plugin_zip::run_ranges().unwrap();
+            } else {
+                xcmd_plugin_zip::run(std::path::Path::new(&path)).unwrap();
+            }
+            return;
+        }
         let mut info = xcmd_plugin_local::info();
         info.name = name.clone();
         info.home = "/".into();
@@ -3804,6 +4604,20 @@ mod key_tests {
         if !info.local {
             info.ops.push(op::READ.into());
         }
+        if matches!(name.as_str(), "conditional-remote" | "conditional-stale") {
+            info.ops.push(op::REMOVE_IF_REVISION.into());
+        }
+        if matches!(name.as_str(), "write-remote" | "write-tree" | "write-change" | "archive-store") {
+            info.ops.push(op::WRITE.into());
+        }
+        let mut writes: HashMap<u64, (String, u64, String)> = HashMap::new();
+        let mut archive_write: Option<(u64, u64, Option<String>, Vec<u8>)> = None;
+        let archive_revision = |bytes: &[u8]| {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut hasher);
+            format!("{:x}", hasher.finish())
+        };
         let mut stdout = std::io::stdout().lock();
         writeln!(stdout).unwrap();
         stdout.flush().unwrap();
@@ -3824,6 +4638,20 @@ mod key_tests {
                     done(),
                 ],
                 Request::List { path, .. } if path == "/crash" => return,
+                Request::List { path, .. } if name.starts_with("conditional-") => vec![
+                    Response::Location { id, path: path.clone(), parent: None },
+                    Response::Items { id, items: if path == "/" {
+                        vec![item("folder".into())]
+                    } else if path == "/folder" {
+                        vec![
+                            item("empty".into()),
+                            Entry { name: "notes.txt".into(), kind: xcmd_protocol::Kind::File, hidden: false, link: false, values: vec![] },
+                        ]
+                    } else {
+                        vec![]
+                    } },
+                    done(),
+                ],
                 Request::List { path, .. } => vec![
                     Response::Location { id, path, parent: None },
                     Response::Items { id, items: vec![
@@ -3832,6 +4660,24 @@ mod key_tests {
                     ] },
                     done(),
                 ],
+                Request::Read { offset, length, revision, .. } if name == "archive-store" => {
+                    let bytes = std::fs::read(std::env::var_os("XCMD_TEST_ARCHIVE").unwrap()).unwrap();
+                    let current = archive_revision(&bytes);
+                    if let Some(path) = std::env::var_os("XCMD_TEST_ARCHIVE_READ_LOG") {
+                        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+                        writeln!(log, "{offset} {length}").unwrap();
+                    }
+                    if length > 0 && std::env::var_os("XCMD_TEST_ARCHIVE_SLOW").is_some() {
+                        std::thread::sleep(Duration::from_secs(3));
+                    }
+                    if revision.as_ref().is_some_and(|value| value != &current) {
+                        vec![Response::error(id, code::EXISTS, "source changed")]
+                    } else {
+                        let start = (offset as usize).min(bytes.len());
+                        let end = start.saturating_add(length as usize).min(bytes.len());
+                        vec![Response::Data { id, size: bytes.len() as u64, revision: current, data: STANDARD.encode(&bytes[start..end]) }, done()]
+                    }
+                }
                 Request::Read { path, offset: 0, length, .. } if path.ends_with("picture.png") && (length == 0 || length == 70) => vec![
                     Response::Data { id, size: 70, revision: "v1".into(), data: if length == 0 { "" } else { "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==" }.into() },
                     done(),
@@ -3844,6 +4690,67 @@ mod key_tests {
                     Response::Data { id, size: 6, revision: "v1".into(), data: if length == 0 { "" } else { "aGVsbG8K" }.into() },
                     done(),
                 ],
+                Request::WriteBegin { size, revision, .. } if name == "archive-store" => {
+                    archive_write = Some((id, size, revision, Vec::new()));
+                    vec![Response::WriteReady { id, offset: 0 }]
+                }
+                Request::WriteChunk { offset, data, .. } if name == "archive-store" => {
+                    let (write_id, _, _, bytes) = archive_write.as_mut().unwrap();
+                    assert_eq!((*write_id, bytes.len() as u64), (id, offset));
+                    bytes.extend(STANDARD.decode(data).unwrap());
+                    vec![Response::WriteReady { id, offset: bytes.len() as u64 }]
+                }
+                Request::WriteCommit { .. } if name == "archive-store" => {
+                    let (write_id, size, revision, bytes) = archive_write.take().unwrap();
+                    assert_eq!((write_id, bytes.len() as u64), (id, size));
+                    let path = std::env::var_os("XCMD_TEST_ARCHIVE").unwrap();
+                    let current = archive_revision(&std::fs::read(&path).unwrap());
+                    if revision.as_deref() != Some(&current) {
+                        vec![Response::error(id, code::EXISTS, "source changed")]
+                    } else {
+                        std::fs::write(path, bytes).unwrap();
+                        vec![done()]
+                    }
+                }
+                Request::WriteAbort { .. } if name == "archive-store" => {
+                    archive_write = None;
+                    vec![Response::error(id, code::CANCELLED, "cancelled")]
+                }
+                Request::RemoveIfRevision { path, revision, .. } if name.starts_with("conditional-") => {
+                    use std::fs::OpenOptions;
+                    let mut log = OpenOptions::new().create(true).append(true).open(std::env::var_os("XCMD_TEST_MOVE_LOG").unwrap()).unwrap();
+                    writeln!(log, "file {path} {revision}").unwrap();
+                    if name == "conditional-stale" {
+                        vec![Response::error(id, code::EXISTS, "source changed")]
+                    } else {
+                        vec![done()]
+                    }
+                }
+                Request::RemoveEmptyDir { path, .. } if name.starts_with("conditional-") => {
+                    use std::fs::OpenOptions;
+                    let mut log = OpenOptions::new().create(true).append(true).open(std::env::var_os("XCMD_TEST_MOVE_LOG").unwrap()).unwrap();
+                    writeln!(log, "dir {path}").unwrap();
+                    vec![done()]
+                }
+                Request::WriteBegin { path, size, .. } if matches!(name.as_str(), "write-remote" | "write-tree" | "write-change") => {
+                    writes.insert(id, (path, size, String::new()));
+                    vec![Response::WriteReady { id, offset: 0 }]
+                }
+                Request::WriteChunk { offset: 0, data, .. } if matches!(name.as_str(), "write-remote" | "write-tree" | "write-change") => {
+                    let (_, size, encoded) = writes.get_mut(&id).unwrap();
+                    *encoded = data;
+                    vec![Response::WriteReady { id, offset: *size }]
+                }
+                Request::WriteCommit { .. } if matches!(name.as_str(), "write-remote" | "write-tree" | "write-change") => {
+                    let (path, size, data) = writes.remove(&id).unwrap();
+                    assert_eq!(size, 8);
+                    assert_eq!(path, if name == "write-tree" { "/local-item/data.txt" } else { "/file.txt" });
+                    std::fs::write(std::env::var_os("XCMD_TEST_WRITE_OUTPUT").unwrap(), data).unwrap();
+                    if name == "write-change" {
+                        std::fs::write(std::env::var_os("XCMD_TEST_MOVE_SOURCE").unwrap(), b"changed").unwrap();
+                    }
+                    vec![done()]
+                }
                 Request::Mkdir { name, .. } => vec![
                     Response::Items { id, items: vec![item(name.clone())] },
                     Response::Done { id, path: None, parent: None, name: Some(name) },
@@ -3865,13 +4772,174 @@ mod key_tests {
         PluginHost::spawn(command, Arc::new(|| {})).unwrap()
     }
 
+    #[test]
+    fn conditional_cross_plugin_folder_moves_copy_before_removing() {
+        for (stale, blocked) in [(false, false), (true, false), (false, true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let log = temp.path().join("removals");
+            let destination = temp.path().join("destination");
+            std::fs::create_dir(&destination).unwrap();
+            if blocked {
+                std::fs::create_dir(destination.join("folder")).unwrap();
+            }
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+            command.env("XCMD_TEST_PLUGIN", if stale { "conditional-stale" } else { "conditional-remote" });
+            command.env("XCMD_TEST_MOVE_LOG", &log);
+            let source = Arc::new(PluginHost::spawn(command, Arc::new(|| {})).unwrap());
+            let destination_host = Arc::new(fixture_host("local"));
+            let names = vec!["folder".to_owned()];
+            let responses = std::cell::RefCell::new(Vec::new());
+            crate::cross_transfer::copy(crate::cross_transfer::Copy {
+                id: 100,
+                source,
+                destination: destination_host,
+                dir: "/",
+                dst: destination.to_str().unwrap(),
+                names: &names,
+                folders: &names,
+                rename_to: None,
+                moving: true,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            }, |response| responses.borrow_mut().push(response));
+            let responses = responses.into_inner();
+            if blocked {
+                assert!(matches!(responses.last(), Some(Response::Error { .. })));
+                assert!(!log.exists());
+                continue;
+            }
+            assert_eq!(std::fs::read(destination.join("folder").join("notes.txt")).unwrap(), b"hello\n");
+            assert!(destination.join("folder").join("empty").is_dir());
+            let log = std::fs::read_to_string(log).unwrap();
+            assert!(log.starts_with("file /folder/notes.txt v1\n"), "{log}");
+            if stale {
+                assert!(matches!(responses.last(), Some(Response::Error { message, .. }) if message.contains("source removal may be partial")));
+                assert_eq!(log.lines().count(), 1);
+            } else {
+                assert!(matches!(responses.last(), Some(Response::Done { .. })));
+                assert!(log.ends_with("dir /folder/empty\ndir /folder\n"), "{log}");
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_folder_move_into_zip_commits_before_removal() {
+        for stale in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let archive = temp.path().join("archive.zip");
+            let log = temp.path().join("removals");
+            std::fs::write(&archive, zip_data(&[("existing", b"existing")])).unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+            command.env("XCMD_TEST_PLUGIN", if stale { "conditional-stale" } else { "conditional-remote" });
+            command.env("XCMD_TEST_MOVE_LOG", &log);
+            let source = PluginHost::spawn(command, Arc::new(|| {})).unwrap();
+            let mut local = fixture_host("local");
+            local.info.sep = std::path::MAIN_SEPARATOR.to_string();
+            let ctx = egui::Context::default();
+            let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), [Some(local), Some(source), None], [None, None, None]);
+            let parent = temp.path().to_str().unwrap().to_owned();
+            app.navigate(0, parent.clone(), None);
+            app.select_plugin_place(1, S3, "/".into(), false);
+            finish_requests(&mut app);
+            app.enter_container_with_command(0, archive.to_str().unwrap().into(), parent, "archive.zip".into(), container_provider("archive.zip").unwrap(), zip_fixture_command());
+            finish_mount(&mut app);
+            let panel = app.panel_mut(1);
+            panel.cursor = panel.listing.position_of("folder").unwrap() + usize::from(panel.has_up());
+            app.active = 1;
+            app.start_transfer(&ctx, Op::Move, false);
+            assert_eq!(app.ops.len(), 1);
+            app.op_action(0, OpAction::Start);
+            finish_requests(&mut app);
+            let archive = xcmd_plugin_zip::open(std::fs::File::open(&archive).unwrap()).unwrap();
+            let mut bytes = Vec::new();
+            archive.read_file("folder/notes.txt", &mut bytes, 100).unwrap();
+            assert_eq!(bytes, b"hello\n");
+            assert!(archive.entries().any(|entry| entry.path == "folder/empty" && entry.directory));
+            let log = std::fs::read_to_string(log).unwrap();
+            assert!(log.starts_with("file /folder/notes.txt v1\n"), "{log}");
+            if stale {
+                assert_eq!(log.lines().count(), 1);
+                assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.as_ref().unwrap().contains("archive was written"));
+            } else {
+                assert!(app.ops.is_empty());
+                assert!(log.ends_with("dir /folder/empty\ndir /folder\n"), "{log}");
+            }
+        }
+    }
+
+    fn write_fixture_host(output: &std::path::Path) -> PluginHost {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+        command.env("XCMD_TEST_PLUGIN", "write-remote");
+        command.env("XCMD_TEST_WRITE_OUTPUT", output);
+        PluginHost::spawn(command, Arc::new(|| {})).unwrap()
+    }
+
+    fn archive_fixture_host(path: &std::path::Path) -> PluginHost {
+        archive_fixture_host_with_log(path, None)
+    }
+
+    fn archive_fixture_host_with_log(path: &std::path::Path, log: Option<&std::path::Path>) -> PluginHost {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+        command.env("XCMD_TEST_PLUGIN", "archive-store");
+        command.env("XCMD_TEST_ARCHIVE", path);
+        if let Some(log) = log { command.env("XCMD_TEST_ARCHIVE_READ_LOG", log); }
+        PluginHost::spawn(command, Arc::new(|| {})).unwrap()
+    }
+
     fn finish_requests(app: &mut XcmdApp) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !app.pending.is_empty() && Instant::now() < deadline {
+            app.finish_mounts();
             app.process_events();
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(app.pending.is_empty(), "plugin requests did not finish");
+    }
+
+    fn zip_fixture_command() -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture", "--"]);
+        command.env("XCMD_TEST_PLUGIN", "zip-fixture");
+        command
+    }
+
+    fn zip_data(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut bytes = Vec::new();
+        let mut writer = rawzip::ZipArchiveWriter::new(&mut bytes);
+        for (name, data) in entries {
+            if name.ends_with('/') {
+                writer.new_dir(*name).create().unwrap();
+                continue;
+            }
+            let (mut output, config) = writer.new_file(*name).start().unwrap();
+            let mut sink = config.wrap(&mut output);
+            sink.write_all(data).unwrap();
+            let (_, descriptor) = sink.finish().unwrap();
+            output.finish(descriptor).unwrap();
+        }
+        writer.finish().unwrap();
+        bytes
+    }
+
+    fn assert_no_move_or_archive_staging(dir: &std::path::Path) {
+        let artifacts: Vec<_> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with(".xcmd-")).collect();
+        assert!(artifacts.is_empty(), "unexpected staging artifacts: {artifacts:?}");
+    }
+
+    fn finish_mount(app: &mut XcmdApp) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !app.mounting.is_empty() && Instant::now() < deadline {
+            app.finish_mounts();
+            app.process_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.mounting.is_empty(), "archive mount did not finish");
+        finish_requests(app);
     }
 
     #[test]
@@ -3889,6 +4957,867 @@ mod key_tests {
         app.view_command(&ctx);
         assert!(app.pane.is_none());
         assert!(matches!(app.viewers.last().unwrap().viewer.target(), viewer::Target::RemoteFile { .. }));
+    }
+
+    #[test]
+    fn routes_events_from_additional_plugin_instances() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        finish_requests(&mut app);
+        let host = fixture_host("mounted");
+        let plugin = app.hosts.len();
+        app.columns.push(Arc::new(Columns::new(host.info.columns.clone())));
+        app.hosts.push(Some(Arc::new(host)));
+        app.plugin_errors.push(None);
+        app.plugin_keys.push("mounted".into());
+        app.mount_parents.push(None);
+        app.select_plugin_place(1, plugin, "/".into(), false);
+        finish_requests(&mut app);
+        assert!(app.panel(1).listing.row_by_name("mounted-item").is_some());
+        assert!(app.panel(0).listing.row_by_name("local-item").is_some());
+        app.navigate(1, "/crash".into(), None);
+        finish_requests(&mut app);
+        assert!(app.plugin_errors[plugin].is_some());
+        assert!(app.plugin_errors[LOCAL].is_none());
+    }
+
+    #[test]
+    fn navigates_between_archive_and_source_and_through_history() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        finish_requests(&mut app);
+        let uid = app.panel(0).uid;
+        let parent = MountParent { plugin: LOCAL, dir: "/".into(), name: "test.zip".into(), display: "/test.zip".into(), depth: 1, revision: None };
+        let flag = Arc::new(AtomicBool::new(false));
+        app.mounting.insert(uid, Mounting { cancelled: flag.clone(), name: "test.zip".into(), cursor: app.panel(0).cursor_name(), started: Instant::now() });
+        app.mount_tx.send(MountResult {
+            uid, parent, provider: "zip", cancelled: flag, result: Ok(fixture_host("archive")),
+        }).unwrap();
+        app.finish_mounts();
+        app.process_events();
+        finish_requests(&mut app);
+        let archive = app.panel(0).plugin;
+        assert_ne!(archive, LOCAL);
+        assert!(app.panel(0).has_up());
+        assert!(app.panel(0).listing.row_by_name("archive-item").is_some());
+        app.navigate(0, "/sub".into(), None);
+        finish_requests(&mut app);
+        app.go_up(0);
+        finish_requests(&mut app);
+        assert_eq!(app.panel(0).plugin, archive);
+        assert_eq!(app.panel(0).listing.path, "/");
+        app.go_up(0);
+        finish_requests(&mut app);
+        assert_eq!(app.panel(0).plugin, LOCAL);
+        app.go_history(0, true);
+        finish_requests(&mut app);
+        assert_eq!(app.panel(0).plugin, archive);
+        app.go_history(0, false);
+        finish_requests(&mut app);
+        assert_eq!(app.panel(0).plugin, LOCAL);
+    }
+
+    #[test]
+    fn pending_archive_open_is_visible_and_can_be_cancelled() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        finish_requests(&mut app);
+        let uid = app.panel(0).uid;
+        let flag = Arc::new(AtomicBool::new(false));
+        app.mounting.insert(uid, Mounting {
+            cancelled: flag.clone(), name: "archive.zip".into(), cursor: app.panel(0).cursor_name(), started: Instant::now(),
+        });
+        assert!(app.tasks().iter().any(|task| task.id == TaskId::Mount(uid) && task.path.ends_with("archive.zip")));
+        let output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0))),
+            ..Default::default()
+        }, |ui| {
+            app.status_bar(ui);
+            app.panel_mut(0).show(ui, 0, None, None, true, true, true, &Theme::light());
+        });
+        let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(texts.contains(&"Opening…"));
+        assert!(texts.iter().any(|text| text.contains("Opening archive.zip") && text.contains("Esc to cancel")));
+        output.drop_without_applying_deltas();
+
+        ctx.run_ui(egui::RawInput {
+            events: vec![egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+            ..Default::default()
+        }, |_| app.handle_keys(&ctx)).drop_without_applying_deltas();
+        assert!(flag.load(Ordering::Acquire));
+        assert!(!app.mounting.contains_key(&uid));
+
+        let another = Arc::new(AtomicBool::new(false));
+        app.mounting.insert(uid, Mounting {
+            cancelled: another.clone(), name: "archive.zip".into(), cursor: app.panel(0).cursor_name(), started: Instant::now(),
+        });
+        app.cancel_task(TaskId::Mount(uid));
+        assert!(another.load(Ordering::Acquire));
+        assert!(!app.mounting.contains_key(&uid));
+    }
+
+    #[test]
+    fn cursor_movement_cancels_even_a_completed_archive_open() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        finish_requests(&mut app);
+        app.panel_mut(0).move_cursor(Move::End);
+        let uid = app.panel(0).uid;
+        let original_cursor = app.panel(0).cursor_name();
+        let flag = Arc::new(AtomicBool::new(false));
+        app.mounting.insert(uid, Mounting {
+            cancelled: flag.clone(), name: "archive.zip".into(), cursor: original_cursor.clone(), started: Instant::now(),
+        });
+        let parent = MountParent { plugin: LOCAL, dir: app.panel(0).listing.path.clone(), name: "archive.zip".into(), display: "/archive.zip".into(), depth: 1, revision: None };
+        app.mount_tx.send(MountResult { uid, parent, provider: "zip", cancelled: flag.clone(), result: Ok(fixture_host("archive")) }).unwrap();
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        ctx.run_ui(egui::RawInput { events: vec![key(Key::Home), key(Key::End)], ..Default::default() }, |_| {
+            app.process_events();
+            app.handle_keys(&ctx);
+            app.cancel_moved_mounts();
+            app.finish_mounts();
+        }).drop_without_applying_deltas();
+        assert_eq!(app.panel(0).cursor_name(), original_cursor);
+        assert!(flag.load(Ordering::Acquire));
+        assert_eq!(app.panel(0).plugin, LOCAL);
+        assert_eq!(app.hosts.len(), 3);
+
+    }
+
+    #[test]
+    fn archive_completion_waits_for_a_pending_panel_click() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        finish_requests(&mut app);
+        app.panel_mut(0).move_cursor(Move::End);
+        app.panel_mut(0).last_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
+        let uid = app.panel(0).uid;
+        let flag = Arc::new(AtomicBool::new(false));
+        app.mounting.insert(uid, Mounting {
+            cancelled: flag.clone(), name: "archive.zip".into(), cursor: app.panel(0).cursor_name(), started: Instant::now(),
+        });
+        let parent = MountParent { plugin: LOCAL, dir: app.panel(0).listing.path.clone(), name: "archive.zip".into(), display: "/archive.zip".into(), depth: 1, revision: None };
+        app.mount_tx.send(MountResult { uid, parent, provider: "zip", cancelled: flag.clone(), result: Ok(fixture_host("archive")) }).unwrap();
+        let pos = pos2(20.0, 20.0);
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        ctx.run_ui(egui::RawInput { events: vec![egui::Event::PointerMoved(pos), button(true)], ..Default::default() }, |_| {
+            app.finish_mounts_after_input(&ctx);
+        }).drop_without_applying_deltas();
+        assert!(app.mounting.contains_key(&uid));
+        assert_eq!(app.panel(0).plugin, LOCAL);
+        ctx.run_ui(egui::RawInput { events: vec![button(false)], ..Default::default() }, |_| {
+            app.panel_mut(0).move_cursor(Move::Home);
+            app.cancel_moved_mounts();
+            app.finish_mounts_after_input(&ctx);
+        }).drop_without_applying_deltas();
+        assert!(flag.load(Ordering::Acquire));
+        assert_eq!(app.panel(0).plugin, LOCAL);
+        assert_eq!(app.hosts.len(), 3);
+
+        let next = Arc::new(AtomicBool::new(false));
+        app.mounting.insert(uid, Mounting {
+            cancelled: next.clone(), name: "archive.zip".into(), cursor: app.panel(0).cursor_name(), started: Instant::now(),
+        });
+        let parent = MountParent { plugin: LOCAL, dir: app.panel(0).listing.path.clone(), name: "archive.zip".into(), display: "/archive.zip".into(), depth: 1, revision: None };
+        app.mount_tx.send(MountResult { uid, parent, provider: "zip", cancelled: next, result: Ok(fixture_host("archive")) }).unwrap();
+        ctx.run_ui(egui::RawInput { events: vec![button(true)], ..Default::default() }, |_| {
+            app.finish_mounts_after_input(&ctx);
+        }).drop_without_applying_deltas();
+        assert_eq!(app.panel(0).plugin, LOCAL);
+        ctx.run_ui(egui::RawInput { events: vec![button(false)], ..Default::default() }, |_| {
+            app.finish_mounts_after_input(&ctx);
+        }).drop_without_applying_deltas();
+        assert_ne!(app.panel(0).plugin, LOCAL);
+    }
+
+    #[test]
+    fn mounts_local_and_nested_zip_sources() {
+        let inner = zip_data(&[("file.txt", b"nested")]);
+        let outer = zip_data(&[("inner.zip", &inner)]);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("outer.zip");
+        std::fs::write(&file, outer).unwrap();
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        let dir_name = dir.path().to_str().unwrap().to_owned();
+        app.navigate(0, dir_name.clone(), None);
+        finish_requests(&mut app);
+        let zip = container_provider("outer.zip").unwrap();
+        app.enter_container_with_command(0, file.to_str().unwrap().into(), dir_name, "outer.zip".into(), zip, zip_fixture_command());
+        finish_mount(&mut app);
+        assert!(app.panel(0).listing.row_by_name("inner.zip").is_some());
+        assert_eq!(app.panel(0).tab_label(), "outer.zip");
+        app.sync_tabs_setting();
+        assert_eq!(app.settings.tabs[0][0].plugin, "local");
+        assert_eq!(app.settings.tabs[0][0].path, dir.path().to_str().unwrap());
+        let parent = app.panel(0).plugin;
+        app.enter_container_with_command(0, "/inner.zip".into(), "/".into(), "inner.zip".into(), zip, zip_fixture_command());
+        finish_mount(&mut app);
+        assert!(app.panel(0).listing.row_by_name("file.txt").is_some());
+        assert!(app.panel(0).display_path().contains("outer.zip:/inner.zip:/"));
+        app.go_up(0);
+        finish_requests(&mut app);
+        assert_eq!(app.panel(0).plugin, parent);
+        assert!(app.panel(0).listing.row_by_name("inner.zip").is_some());
+    }
+
+    #[test]
+    fn remote_zip_browsing_reads_ranges_and_edit_stages_the_pinned_archive() {
+        use xcmd_core::view::source::ByteSource;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("remote.zip");
+        let log = dir.path().join("reads.log");
+        let filler = vec![37; 4 * 1024 * 1024];
+        let bytes = zip_data(&[("readme.txt", b"hello"), ("large.bin", &filler)]);
+        std::fs::write(&file, &bytes).unwrap();
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), Some(archive_fixture_host_with_log(&file, Some(&log))), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.select_plugin_place(0, S3, "/".into(), false);
+        finish_requests(&mut app);
+        app.enter_container_with_command(0, "/remote.zip".into(), "/".into(), "remote.zip".into(), container_provider("remote.zip").unwrap(), zip_fixture_command());
+        finish_mount(&mut app);
+        assert!(app.panel(0).listing.row_by_name("readme.txt").is_some());
+        let transferred = || -> u64 {
+            std::fs::read_to_string(&log).unwrap().lines()
+                .map(|line| line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap())
+                .sum()
+        };
+        assert!(transferred() < bytes.len() as u64 / 5);
+        let host = app.hosts[app.panel(0).plugin].as_ref().unwrap().clone();
+        let readers: Vec<_> = (0..4).map(|_| {
+            let host = host.clone();
+            std::thread::spawn(move || {
+                let mut source = PluginFile::open(host, "/readme.txt".into(), Arc::new(AtomicBool::new(false))).unwrap();
+                let mut data = [0; 5];
+                source.read_at(0, &mut data).unwrap();
+                data
+            })
+        }).collect();
+        for reader in readers { assert_eq!(&reader.join().unwrap(), b"hello"); }
+        assert!(transferred() < bytes.len() as u64 / 5);
+
+        app.start_new_folder(&ctx);
+        app.submit_prompt(0, "added".into());
+        finish_requests(&mut app);
+        assert!(app.prompts.is_empty());
+        assert!(transferred() >= bytes.len() as u64);
+        let archive = xcmd_plugin_zip::open(std::fs::File::open(&file).unwrap()).unwrap();
+        assert!(archive.entries().any(|entry| entry.path == "added" && entry.directory));
+    }
+
+    #[test]
+    fn remote_zip_range_reads_and_edit_reject_a_changed_source() {
+        use xcmd_core::view::source::ByteSource;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("remote.zip");
+        let filler = vec![5; 2 * 1024 * 1024];
+        std::fs::write(&file, zip_data(&[("readme.txt", b"hello"), ("large.bin", &filler)])).unwrap();
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), Some(archive_fixture_host(&file)), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.select_plugin_place(0, S3, "/".into(), false);
+        finish_requests(&mut app);
+        app.enter_container_with_command(0, "/remote.zip".into(), "/".into(), "remote.zip".into(), container_provider("remote.zip").unwrap(), zip_fixture_command());
+        finish_mount(&mut app);
+        let changed = zip_data(&[("external.txt", b"changed")]);
+        std::fs::write(&file, &changed).unwrap();
+        let host = app.hosts[app.panel(0).plugin].as_ref().unwrap().clone();
+        let mut source = PluginFile::open(host, "/readme.txt".into(), Arc::new(AtomicBool::new(false))).unwrap();
+        assert!(source.read_at(0, &mut [0; 5]).is_err());
+        app.start_new_folder(&ctx);
+        app.submit_prompt(0, "conflict".into());
+        finish_requests(&mut app);
+        assert_eq!(std::fs::read(&file).unwrap(), changed);
+        assert!(!app.prompts.is_empty());
+    }
+
+    #[test]
+    fn cancelling_a_remote_zip_mount_interrupts_an_inflight_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("remote.zip");
+        let log = dir.path().join("reads.log");
+        std::fs::write(&file, zip_data(&[("readme.txt", b"hello")])).unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+        command.env("XCMD_TEST_PLUGIN", "archive-store");
+        command.env("XCMD_TEST_ARCHIVE", &file);
+        command.env("XCMD_TEST_ARCHIVE_READ_LOG", &log);
+        command.env("XCMD_TEST_ARCHIVE_SLOW", "1");
+        let remote = PluginHost::spawn(command, Arc::new(|| {})).unwrap();
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), Some(remote), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.select_plugin_place(0, S3, "/".into(), false);
+        finish_requests(&mut app);
+        app.enter_container_with_command(0, "/remote.zip".into(), "/".into(), "remote.zip".into(), container_provider("remote.zip").unwrap(), zip_fixture_command());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(&log).is_ok_and(|content| content.lines().any(|line| !line.ends_with(" 0"))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(std::fs::read_to_string(&log).unwrap().lines().any(|line| !line.ends_with(" 0")));
+        let uid = app.panel(0).uid;
+        app.mounting[&uid].cancelled.store(true, Ordering::Release);
+        let start = Instant::now();
+        finish_mount(&mut app);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(app.panel(0).plugin, S3);
+    }
+
+    #[test]
+    fn writes_nested_local_zip_without_retaining_the_original() {
+        let inner = zip_data(&[("file.txt", b"nested")]);
+        let original = zip_data(&[("inner.zip", &inner)]);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("outer.zip");
+        std::fs::write(&file, &original).unwrap();
+        let ctx = egui::Context::default();
+        let mut local = fixture_host("local");
+        local.info.sep = std::path::MAIN_SEPARATOR.to_string();
+        let hosts = [Some(local), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        let directory = dir.path().to_str().unwrap().to_owned();
+        app.navigate(0, directory.clone(), None);
+        finish_requests(&mut app);
+        let zip = container_provider("outer.zip").unwrap();
+        app.enter_container_with_command(0, file.to_str().unwrap().into(), directory, "outer.zip".into(), zip, zip_fixture_command());
+        finish_mount(&mut app);
+        app.enter_container_with_command(0, "/inner.zip".into(), "/".into(), "inner.zip".into(), zip, zip_fixture_command());
+        finish_mount(&mut app);
+        app.start_new_folder(&ctx);
+        app.submit_prompt(0, "folder".into());
+        finish_requests(&mut app);
+        assert!(app.prompts.is_empty());
+        assert!(app.panel(0).listing.row_by_name("folder").is_some());
+        let outer = xcmd_plugin_zip::open(std::fs::File::open(&file).unwrap()).unwrap();
+        let mut data = Vec::new();
+        outer.read_file("inner.zip", &mut data, 1_000_000).unwrap();
+        let inner = xcmd_plugin_zip::open(std::io::Cursor::new(data)).unwrap();
+        assert!(inner.entries().any(|entry| entry.path == "folder" && entry.directory));
+        assert_no_move_or_archive_staging(dir.path());
+    }
+
+    #[test]
+    fn writes_nested_archive_edits_through_a_conditional_source() {
+        let inner = zip_data(&[("file.txt", b"nested")]);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("remote.zip");
+        std::fs::write(&file, zip_data(&[("inner.zip", &inner)])).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), b"imported").unwrap();
+        std::fs::create_dir_all(dir.path().join("local-item").join("empty")).unwrap();
+        std::fs::write(dir.path().join("local-item").join("data.txt"), b"folder data").unwrap();
+        let ctx = egui::Context::default();
+        let mut local = fixture_host("local");
+        local.info.sep = std::path::MAIN_SEPARATOR.to_string();
+        let hosts = [Some(local), Some(archive_fixture_host(&file)), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.select_plugin_place(0, S3, "/".into(), false);
+        finish_requests(&mut app);
+        let zip = container_provider("outer.zip").unwrap();
+        app.enter_container_with_command(0, "/outer.zip".into(), "/".into(), "outer.zip".into(), zip, zip_fixture_command());
+        finish_mount(&mut app);
+        app.enter_container_with_command(0, "/inner.zip".into(), "/".into(), "inner.zip".into(), zip, zip_fixture_command());
+        finish_mount(&mut app);
+        app.navigate(1, dir.path().to_str().unwrap().into(), None);
+        finish_requests(&mut app);
+        let panel = app.panel_mut(1);
+        panel.cursor = panel.listing.position_of("notes.txt").unwrap() + usize::from(panel.has_up());
+        app.active = 1;
+        app.start_transfer(&ctx, Op::Copy, false);
+        assert_eq!(app.ops.len(), 1);
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert!(app.ops.is_empty());
+        assert!(app.panel(0).listing.row_by_name("notes.txt").is_some());
+        app.start_transfer(&ctx, Op::Copy, false);
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.is_some());
+        app.op_action(0, OpAction::Close);
+        let panel = app.panel_mut(1);
+        panel.cursor = panel.listing.position_of("local-item").unwrap() + usize::from(panel.has_up());
+        app.start_transfer(&ctx, Op::Copy, false);
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert!(app.ops.is_empty());
+        assert!(app.panel(0).listing.row_by_name("local-item").is_some());
+        app.active = 0;
+        app.start_new_folder(&ctx);
+        app.submit_prompt(0, "folder".into());
+        finish_requests(&mut app);
+        assert!(app.prompts.is_empty());
+        assert!(app.panel(0).listing.row_by_name("folder").is_some());
+
+        let panel = app.panel_mut(0);
+        panel.cursor = panel.listing.position_of("file.txt").unwrap() + usize::from(panel.has_up());
+        app.start_rename(&ctx);
+        app.submit_prompt(0, "renamed.txt".into());
+        finish_requests(&mut app);
+        assert!(app.panel(0).listing.row_by_name("renamed.txt").is_some());
+
+        let panel = app.panel_mut(0);
+        panel.cursor = panel.listing.position_of("renamed.txt").unwrap() + usize::from(panel.has_up());
+        app.start_transfer(&ctx, Op::Copy, true);
+        app.ops[0].dlg.dest.as_mut().unwrap().name = Some("copy.txt".into());
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert!(app.ops.is_empty());
+        assert!(app.panel(0).listing.row_by_name("copy.txt").is_some());
+
+        let panel = app.panel_mut(0);
+        panel.cursor = panel.listing.position_of("copy.txt").unwrap() + usize::from(panel.has_up());
+        app.start_delete(&ctx, true);
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert!(app.ops.is_empty());
+        assert!(app.panel(0).listing.row_by_name("copy.txt").is_none());
+        let panel = app.panel_mut(0);
+        panel.cursor = panel.listing.position_of("renamed.txt").unwrap() + usize::from(panel.has_up());
+        app.start_transfer(&ctx, Op::Move, true);
+        app.ops[0].dlg.dest.as_mut().unwrap().dir = "/folder".into();
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert!(app.ops.is_empty());
+        let outer = xcmd_plugin_zip::open(std::fs::File::open(&file).unwrap()).unwrap();
+        let mut bytes = Vec::new();
+        outer.read_file("inner.zip", &mut bytes, 1_000_000).unwrap();
+        let rewritten = xcmd_plugin_zip::open(std::io::Cursor::new(bytes)).unwrap();
+        let mut contents = Vec::new();
+        rewritten.read_file("folder/renamed.txt", &mut contents, 100).unwrap();
+        assert_eq!(contents, b"nested");
+        contents.clear();
+        rewritten.read_file("notes.txt", &mut contents, 100).unwrap();
+        assert_eq!(contents, b"imported");
+        contents.clear();
+        rewritten.read_file("local-item/data.txt", &mut contents, 100).unwrap();
+        assert_eq!(contents, b"folder data");
+        assert!(rewritten.entries().any(|entry| entry.path == "local-item/empty" && entry.directory));
+        assert!(rewritten.entries().any(|entry| entry.path == "folder" && entry.directory));
+        assert!(!rewritten.entries().any(|entry| entry.path == "copy.txt"));
+
+        let changed = zip_data(&[("external.txt", b"changed")]);
+        std::fs::write(&file, &changed).unwrap();
+        app.start_new_folder(&ctx);
+        app.submit_prompt(0, "conflict".into());
+        finish_requests(&mut app);
+        assert_eq!(std::fs::read(&file).unwrap(), changed);
+        assert!(app.archive_root(app.panel(0).plugin).is_none());
+    }
+
+    #[test]
+    fn copies_a_zip_file_to_the_other_local_panel_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive.zip");
+        std::fs::write(&archive, zip_data(&[("file.txt", b"from zip")])).unwrap();
+        let destination = dir.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let ctx = egui::Context::default();
+        let mut local = fixture_host("local");
+        local.info.sep = std::path::MAIN_SEPARATOR.to_string();
+        let hosts = [Some(local), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        let parent = dir.path().to_str().unwrap().to_owned();
+        app.navigate(0, parent.clone(), None);
+        app.navigate(1, destination.to_str().unwrap().to_owned(), None);
+        finish_requests(&mut app);
+        app.enter_container_with_command(0, archive.to_str().unwrap().into(), parent, "archive.zip".into(), container_provider("archive.zip").unwrap(), zip_fixture_command());
+        finish_mount(&mut app);
+        let panel = app.panel_mut(0);
+        panel.cursor = panel.listing.position_of("file.txt").unwrap() + usize::from(panel.has_up());
+        app.active = 0;
+        app.start_transfer(&ctx, Op::Copy, false);
+        assert_eq!(app.ops.len(), 1);
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert_eq!(std::fs::read(destination.join("file.txt")).unwrap(), b"from zip");
+        assert!(app.ops.is_empty());
+
+        std::fs::write(destination.join("file.txt"), b"keep").unwrap();
+        app.start_transfer(&ctx, Op::Copy, false);
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert_eq!(std::fs::read(destination.join("file.txt")).unwrap(), b"keep");
+        assert_eq!(app.ops.len(), 1);
+        assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.is_some());
+    }
+
+    #[test]
+    fn copies_a_zip_folder_with_empty_subfolders_to_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive.zip");
+        let bytes = zip_data(&[("folder/data.txt", b"data"), ("folder/empty/", b"")]);
+        std::fs::write(&archive, bytes).unwrap();
+        let destination = dir.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let ctx = egui::Context::default();
+        let mut local = fixture_host("local");
+        local.info.sep = std::path::MAIN_SEPARATOR.to_string();
+        let hosts = [Some(local), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        let parent = dir.path().to_str().unwrap().to_owned();
+        app.navigate(0, parent.clone(), None);
+        app.navigate(1, destination.to_str().unwrap().to_owned(), None);
+        finish_requests(&mut app);
+        app.enter_container_with_command(0, archive.to_str().unwrap().into(), parent, "archive.zip".into(), container_provider("archive.zip").unwrap(), zip_fixture_command());
+        finish_mount(&mut app);
+        let panel = app.panel_mut(0);
+        panel.cursor = panel.listing.position_of("folder").unwrap() + usize::from(panel.has_up());
+        app.active = 0;
+        app.start_transfer(&ctx, Op::Copy, false);
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert!(app.ops.is_empty());
+        assert_eq!(std::fs::read(destination.join("folder").join("data.txt")).unwrap(), b"data");
+        assert!(destination.join("folder").join("empty").is_dir());
+        std::fs::write(destination.join("folder").join("data.txt"), b"keep").unwrap();
+        app.start_transfer(&ctx, Op::Copy, false);
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.is_some());
+        assert_eq!(std::fs::read(destination.join("folder").join("data.txt")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn moves_a_zip_folder_to_local_only_after_the_copy_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive.zip");
+        let original = zip_data(&[("folder/data.txt", b"data"), ("folder/empty/", b"")]);
+        std::fs::write(&archive, &original).unwrap();
+        let destination = dir.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let ctx = egui::Context::default();
+        let mut local = fixture_host("local");
+        local.info.sep = std::path::MAIN_SEPARATOR.to_string();
+        let hosts = [Some(local), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        let parent = dir.path().to_str().unwrap().to_owned();
+        app.navigate(0, parent.clone(), None);
+        app.navigate(1, destination.to_str().unwrap().to_owned(), None);
+        finish_requests(&mut app);
+        app.enter_container_with_command(0, archive.to_str().unwrap().into(), parent, "archive.zip".into(), container_provider("archive.zip").unwrap(), zip_fixture_command());
+        finish_mount(&mut app);
+        let panel = app.panel_mut(0);
+        panel.cursor = panel.listing.position_of("folder").unwrap() + usize::from(panel.has_up());
+        app.active = 0;
+        std::fs::create_dir(destination.join("folder")).unwrap();
+        app.start_transfer(&ctx, Op::Move, false);
+        assert_eq!(app.ops.len(), 1);
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.is_some());
+        assert_eq!(std::fs::read(&archive).unwrap(), original);
+        app.op_action(0, OpAction::Close);
+        std::fs::remove_dir(destination.join("folder")).unwrap();
+        app.start_transfer(&ctx, Op::Move, false);
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert!(app.ops.is_empty());
+        assert_eq!(std::fs::read(destination.join("folder").join("data.txt")).unwrap(), b"data");
+        assert!(destination.join("folder").join("empty").is_dir());
+        let updated = xcmd_plugin_zip::open(std::fs::File::open(&archive).unwrap()).unwrap();
+        assert!(!updated.entries().any(|entry| entry.path == "folder"));
+        assert_no_move_or_archive_staging(dir.path());
+    }
+
+    #[test]
+    fn moves_a_folder_between_zip_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.zip");
+        let destination = dir.path().join("destination.zip");
+        std::fs::write(&source, zip_data(&[("folder/data.txt", b"data"), ("folder/empty/", b"")])).unwrap();
+        std::fs::write(&destination, zip_data(&[("existing.txt", b"existing")])).unwrap();
+        let ctx = egui::Context::default();
+        let mut local = fixture_host("local");
+        local.info.sep = std::path::MAIN_SEPARATOR.to_string();
+        let hosts = [Some(local), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        let parent = dir.path().to_str().unwrap().to_owned();
+        app.navigate(0, parent.clone(), None);
+        app.navigate(1, parent.clone(), None);
+        finish_requests(&mut app);
+        let zip = container_provider("source.zip").unwrap();
+        app.enter_container_with_command(0, source.to_str().unwrap().into(), parent.clone(), "source.zip".into(), zip, zip_fixture_command());
+        finish_mount(&mut app);
+        app.enter_container_with_command(1, destination.to_str().unwrap().into(), parent, "destination.zip".into(), zip, zip_fixture_command());
+        finish_mount(&mut app);
+        let panel = app.panel_mut(0);
+        panel.cursor = panel.listing.position_of("folder").unwrap() + usize::from(panel.has_up());
+        app.active = 0;
+        app.start_transfer(&ctx, Op::Move, false);
+        assert_eq!(app.ops.len(), 1);
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert!(app.ops.is_empty());
+        let result = xcmd_plugin_zip::open(std::fs::File::open(&destination).unwrap()).unwrap();
+        let mut data = Vec::new();
+        result.read_file("folder/data.txt", &mut data, 100).unwrap();
+        assert_eq!(data, b"data");
+        assert!(result.entries().any(|entry| entry.path == "folder/empty" && entry.directory));
+        let result = xcmd_plugin_zip::open(std::fs::File::open(&source).unwrap()).unwrap();
+        assert!(!result.entries().any(|entry| entry.path == "folder"));
+    }
+
+    #[test]
+    fn move_keeps_changed_source_after_destination_was_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.zip");
+        let destination = dir.path().join("destination.zip");
+        std::fs::write(&source, zip_data(&[("folder/data.txt", b"data")])).unwrap();
+        std::fs::write(&destination, zip_data(&[("existing.txt", b"existing")])).unwrap();
+        let ctx = egui::Context::default();
+        let mut local = fixture_host("local");
+        local.info.sep = std::path::MAIN_SEPARATOR.to_string();
+        let hosts = [Some(local), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        let parent = dir.path().to_str().unwrap().to_owned();
+        app.navigate(0, parent.clone(), None);
+        app.navigate(1, parent.clone(), None);
+        finish_requests(&mut app);
+        let zip = container_provider("source.zip").unwrap();
+        app.enter_container_with_command(0, source.to_str().unwrap().into(), parent.clone(), "source.zip".into(), zip, zip_fixture_command());
+        finish_mount(&mut app);
+        app.enter_container_with_command(1, destination.to_str().unwrap().into(), parent, "destination.zip".into(), zip, zip_fixture_command());
+        finish_mount(&mut app);
+        let panel = app.panel_mut(0);
+        panel.cursor = panel.listing.position_of("folder").unwrap() + usize::from(panel.has_up());
+        app.active = 0;
+        app.start_transfer(&ctx, Op::Move, false);
+        app.op_action(0, OpAction::Start);
+        let changed = zip_data(&[("external.txt", b"external")]);
+        std::fs::write(&source, &changed).unwrap();
+        finish_requests(&mut app);
+        assert_eq!(std::fs::read(&source).unwrap(), changed);
+        assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.as_ref().unwrap().contains("copied"));
+        let result = xcmd_plugin_zip::open(std::fs::File::open(&destination).unwrap()).unwrap();
+        let mut data = Vec::new();
+        result.read_file("folder/data.txt", &mut data, 100).unwrap();
+        assert_eq!(data, b"data");
+    }
+
+    #[test]
+    fn copies_a_zip_file_to_a_write_capable_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive.zip");
+        let output = dir.path().join("written");
+        std::fs::write(&archive, zip_data(&[("file.txt", b"from zip")])).unwrap();
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), Some(write_fixture_host(&output)), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        let parent = dir.path().to_str().unwrap().to_owned();
+        app.navigate(0, parent.clone(), None);
+        app.select_plugin_place(1, S3, "/".into(), false);
+        finish_requests(&mut app);
+        app.enter_container_with_command(0, archive.to_str().unwrap().into(), parent, "archive.zip".into(), container_provider("archive.zip").unwrap(), zip_fixture_command());
+        finish_mount(&mut app);
+        let panel = app.panel_mut(0);
+        panel.cursor = panel.listing.position_of("file.txt").unwrap() + usize::from(panel.has_up());
+        app.active = 0;
+        app.start_transfer(&ctx, Op::Copy, false);
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert_eq!(std::fs::read_to_string(output).unwrap(), "ZnJvbSB6aXA=");
+        assert!(app.ops.is_empty());
+    }
+
+    #[test]
+    fn copies_a_local_file_to_a_write_capable_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("written");
+        std::fs::write(dir.path().join("notes.txt"), b"from zip").unwrap();
+        let ctx = egui::Context::default();
+        let mut local = fixture_host("local");
+        local.info.sep = std::path::MAIN_SEPARATOR.to_string();
+        let hosts = [Some(local), Some(write_fixture_host(&output)), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.navigate(0, dir.path().to_str().unwrap().into(), None);
+        app.select_plugin_place(1, S3, "/".into(), false);
+        finish_requests(&mut app);
+        let panel = app.panel_mut(0);
+        panel.cursor = panel.listing.position_of("notes.txt").unwrap() + usize::from(panel.has_up());
+        app.active = 0;
+        app.start_transfer(&ctx, Op::Copy, false);
+        app.ops[0].dlg.dest.as_mut().unwrap().name = Some("file.txt".into());
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert_eq!(std::fs::read_to_string(output).unwrap(), "ZnJvbSB6aXA=");
+        assert!(app.ops.is_empty());
+    }
+
+    #[test]
+    fn moves_a_local_file_to_a_write_capable_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("written");
+        std::fs::write(dir.path().join("notes.txt"), b"from zip").unwrap();
+        let ctx = egui::Context::default();
+        let mut local = fixture_host("local");
+        local.info.sep = std::path::MAIN_SEPARATOR.to_string();
+        let hosts = [Some(local), Some(write_fixture_host(&output)), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.navigate(0, dir.path().to_str().unwrap().into(), None);
+        app.select_plugin_place(1, S3, "/".into(), false);
+        finish_requests(&mut app);
+        let panel = app.panel_mut(0);
+        panel.cursor = panel.listing.position_of("notes.txt").unwrap() + usize::from(panel.has_up());
+        app.active = 0;
+        app.start_transfer(&ctx, Op::Move, false);
+        assert_eq!(app.ops.len(), 1);
+        app.ops[0].dlg.dest.as_mut().unwrap().name = Some("file.txt".into());
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert!(app.ops.is_empty(), "move failed: {:?}", app.ops.first().and_then(|op| op.dlg.dest.as_ref()).and_then(|dest| dest.error.as_ref()));
+        assert_eq!(std::fs::read_to_string(output).unwrap(), "ZnJvbSB6aXA=");
+        assert!(!dir.path().join("notes.txt").exists());
+        assert_no_move_or_archive_staging(dir.path());
+    }
+
+    #[test]
+    fn keeps_a_local_file_changed_during_destination_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("notes.txt");
+        let output = dir.path().join("written");
+        std::fs::write(&source, b"from zip").unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+        command.env("XCMD_TEST_PLUGIN", "write-change");
+        command.env("XCMD_TEST_WRITE_OUTPUT", &output);
+        command.env("XCMD_TEST_MOVE_SOURCE", &source);
+        let remote = PluginHost::spawn(command, Arc::new(|| {})).unwrap();
+        let mut local = fixture_host("local");
+        local.info.sep = std::path::MAIN_SEPARATOR.to_string();
+        let ctx = egui::Context::default();
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), [Some(local), Some(remote), None], [None, None, None]);
+        app.navigate(0, dir.path().to_str().unwrap().into(), None);
+        app.select_plugin_place(1, S3, "/".into(), false);
+        finish_requests(&mut app);
+        let panel = app.panel_mut(0);
+        panel.cursor = panel.listing.position_of("notes.txt").unwrap() + usize::from(panel.has_up());
+        app.active = 0;
+        app.start_transfer(&ctx, Op::Move, false);
+        app.ops[0].dlg.dest.as_mut().unwrap().name = Some("file.txt".into());
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.as_ref().unwrap().contains("changed"));
+        assert_eq!(std::fs::read(&source).unwrap(), b"changed");
+        assert_eq!(std::fs::read_to_string(output).unwrap(), "ZnJvbSB6aXA=");
+    }
+
+    #[test]
+    fn moves_a_local_folder_into_zip_and_rejects_an_archive_inside_it() {
+        for inside in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("local-item");
+            std::fs::create_dir_all(source.join("empty")).unwrap();
+            std::fs::write(source.join("data.txt"), b"data").unwrap();
+            let archive = if inside { source.join("archive.zip") } else { dir.path().join("archive.zip") };
+            let original = zip_data(&[("existing", b"existing")]);
+            std::fs::write(&archive, &original).unwrap();
+            let ctx = egui::Context::default();
+            let mut local = fixture_host("local");
+            local.info.sep = std::path::MAIN_SEPARATOR.to_string();
+            let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), [Some(local), None, None], [None, None, None]);
+            let parent = dir.path().to_str().unwrap().to_owned();
+            let archive_parent = archive.parent().unwrap().to_str().unwrap().to_owned();
+            app.navigate(0, archive_parent.clone(), None);
+            app.navigate(1, parent, None);
+            finish_requests(&mut app);
+            app.enter_container_with_command(0, archive.to_str().unwrap().into(), archive_parent, "archive.zip".into(), container_provider("archive.zip").unwrap(), zip_fixture_command());
+            finish_mount(&mut app);
+            let panel = app.panel_mut(1);
+            panel.cursor = panel.listing.position_of("local-item").unwrap() + usize::from(panel.has_up());
+            app.active = 1;
+            app.start_transfer(&ctx, Op::Move, false);
+            assert_eq!(app.ops.len(), 1);
+            app.op_action(0, OpAction::Start);
+            finish_requests(&mut app);
+            if inside {
+                assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.as_ref().unwrap().contains("inside a source"));
+                assert_eq!(std::fs::read(&archive).unwrap(), original);
+                assert_eq!(std::fs::read(source.join("data.txt")).unwrap(), b"data");
+            } else {
+                assert!(app.ops.is_empty());
+                assert!(!source.exists());
+                let result = xcmd_plugin_zip::open(std::fs::File::open(&archive).unwrap()).unwrap();
+                let mut data = Vec::new();
+                result.read_file("local-item/data.txt", &mut data, 100).unwrap();
+                assert_eq!(data, b"data");
+                assert!(result.entries().any(|entry| entry.path == "local-item/empty" && entry.directory));
+                assert_no_move_or_archive_staging(dir.path());
+            }
+        }
+    }
+
+    #[test]
+    fn moves_a_local_folder_to_a_write_capable_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("written");
+        let source = dir.path().join("local-item");
+        std::fs::create_dir_all(source.join("empty")).unwrap();
+        std::fs::write(source.join("data.txt"), b"from zip").unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+        command.env("XCMD_TEST_PLUGIN", "write-tree");
+        command.env("XCMD_TEST_WRITE_OUTPUT", &output);
+        let remote = PluginHost::spawn(command, Arc::new(|| {})).unwrap();
+        let mut local = fixture_host("local");
+        local.info.sep = std::path::MAIN_SEPARATOR.to_string();
+        let ctx = egui::Context::default();
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), [Some(local), Some(remote), None], [None, None, None]);
+        app.navigate(0, dir.path().to_str().unwrap().into(), None);
+        app.select_plugin_place(1, S3, "/".into(), false);
+        finish_requests(&mut app);
+        let panel = app.panel_mut(0);
+        panel.cursor = panel.listing.position_of("local-item").unwrap() + usize::from(panel.has_up());
+        app.active = 0;
+        app.start_transfer(&ctx, Op::Move, false);
+        assert_eq!(app.ops.len(), 1);
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert!(app.ops.is_empty(), "move failed: {:?}", app.ops.first().and_then(|op| op.dlg.dest.as_ref()).and_then(|dest| dest.error.as_ref()));
+        assert_eq!(std::fs::read_to_string(output).unwrap(), "ZnJvbSB6aXA=");
+        assert!(!source.exists());
+        assert_no_move_or_archive_staging(dir.path());
+    }
+
+    #[test]
+    fn failed_and_stale_mounts_do_not_change_the_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("broken.zip");
+        std::fs::write(&file, b"not a zip").unwrap();
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        let directory = dir.path().to_str().unwrap().to_owned();
+        app.navigate(0, directory.clone(), None);
+        finish_requests(&mut app);
+        app.enter_container_with_command(0, file.to_str().unwrap().into(), directory, "broken.zip".into(), container_provider("broken.zip").unwrap(), zip_fixture_command());
+        finish_mount(&mut app);
+        assert_eq!(app.panel(0).plugin, LOCAL);
+        assert!(app.toast.as_ref().is_some_and(|(message, _)| message.contains("Cannot open archive")));
+
+        let uid = app.panel(0).uid;
+        let flag = Arc::new(AtomicBool::new(false));
+        app.mounting.insert(uid, Mounting { cancelled: flag.clone(), name: "broken.zip".into(), cursor: app.panel(0).cursor_name(), started: Instant::now() });
+        let parent = MountParent { plugin: LOCAL, dir: app.panel(0).listing.path.clone(), name: "broken.zip".into(), display: file.to_str().unwrap().into(), depth: 1, revision: None };
+        app.navigate(0, "/elsewhere".into(), None);
+        assert!(flag.load(Ordering::Acquire));
+        app.mount_tx.send(MountResult { uid, parent, provider: "zip", cancelled: flag, result: Ok(fixture_host("stale")) }).unwrap();
+        app.finish_mounts();
+        app.process_events();
+        finish_requests(&mut app);
+        assert_eq!(app.panel(0).plugin, LOCAL);
+        assert_eq!(app.hosts.len(), 3);
     }
 
     #[test]
@@ -3910,7 +5839,7 @@ mod key_tests {
         app.active = 0;
         app.start_transfer(&ctx, Op::Move, false);
         assert!(app.ops.is_empty());
-        assert!(app.toast.as_ref().is_some_and(|(message, _)| message.contains("between plugins")));
+        assert!(app.toast.as_ref().is_some_and(|(message, _)| message.contains("cannot transfer")));
 
         app.select_plugin_place(0, S3, "/".into(), true);
         finish_requests(&mut app);

@@ -202,10 +202,15 @@ pub struct Panel {
     last_refresh: Instant,
     /// Folders shown before / after this one (Alt+← / Alt+→), with the item
     /// the cursor was on; the nearest last.
-    pub back: Vec<(String, Option<String>)>,
-    pub forward: Vec<(String, Option<String>)>,
+    pub back: Vec<(usize, String, Option<String>)>,
+    pub forward: Vec<(usize, String, Option<String>)>,
     /// The next navigation moves through the history: not recorded in it.
     pub history_nav: bool,
+    /// The current provider is mounted inside a file in another provider.
+    pub mounted: bool,
+    /// Archive name and its display path in the containing provider.
+    pub mount_name: Option<String>,
+    pub mount_path: Option<String>,
     autoscroll: Option<Autoscroll>,
     /// The click that ended a sticky autoscroll: its release must not also
     /// select or open a row.
@@ -261,6 +266,9 @@ impl Panel {
             back: Vec::new(),
             forward: Vec::new(),
             history_nav: false,
+            mounted: false,
+            mount_name: None,
+            mount_path: None,
             autoscroll: None,
             swallow_click: false,
             drop_row: None,
@@ -302,6 +310,7 @@ impl Panel {
 
     pub fn has_up(&self) -> bool {
         path::parent(&self.listing.path, &self.sep).is_some()
+            || (self.mounted && self.listing.path == self.sep)
     }
 
     fn up_offset(&self) -> usize {
@@ -797,6 +806,11 @@ impl Panel {
     /// Short name for the tab: the folder's own name.
     pub fn tab_label(&self) -> String {
         let p = &self.listing.path;
+        if p == &self.sep {
+            if let Some(name) = &self.mount_name {
+                return name.clone();
+            }
+        }
         if p.is_empty() {
             return "Drives".to_owned();
         }
@@ -809,7 +823,9 @@ impl Panel {
     }
 
     pub fn display_path(&self) -> String {
-        if self.listing.path.is_empty() {
+        if let Some(mount) = &self.mount_path {
+            format!("{mount}:{}", self.listing.path)
+        } else if self.listing.path.is_empty() {
             "Drives".to_owned()
         } else {
             self.listing.path.clone()
@@ -829,6 +845,7 @@ impl Panel {
         attached: Option<(f32, f32)>,
         active: bool,
         hover: bool,
+        opening: bool,
         theme: &Theme,
     ) -> Vec<PanelAction> {
         let mut actions = Vec::new();
@@ -862,7 +879,11 @@ impl Panel {
         let galley = elide_start(ui, &self.display_path(), FontId::proportional(15.0), path_color, path_w, &self.sep);
         painter.galley(pos2(header.left() + 12.0, header.center().y - galley.size().y / 2.0), galley, path_color);
         let status_pos = pos2(header.right() - 12.0, header.center().y);
-        if self.listing.is_loading() {
+        if opening {
+            let text = painter.text(status_pos, Align2::RIGHT_CENTER, "Opening…", FontId::proportional(12.0), theme.muted);
+            spinner(&painter, pos2(text.left() - 10.0, status_pos.y), 6.0, theme.accent, ui.input(|i| i.time));
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        } else if self.listing.is_loading() {
             spinner(&painter, status_pos - vec2(6.0, 0.0), 6.0, theme.accent, ui.input(|i| i.time));
             ui.ctx().request_repaint_after(Duration::from_millis(33));
         } else {
@@ -1393,11 +1414,7 @@ impl Panel {
         for (c, cell) in layout.cells.iter().enumerate() {
             let (x0, x1) = (left + cell.x0, left + cell.x1);
             if cell.kind == ColumnType::Name {
-                if is_dir {
-                    folder_icon(&painter, pos2(x0 + 7.0, cy), theme.folder, theme.folder_edge);
-                } else {
-                    file_icon(&painter, pos2(x0 + 7.0, cy), theme.file_icon);
-                }
+                item_icon(&painter, pos2(x0 + 7.0, cy), theme, &name, is_dir);
                 let text = cells.get(c).map_or(name.as_str(), String::as_str);
                 let name_x = x0 + 22.0;
                 let galley = layout_line_styled(ui, text, FontId::proportional(13.5), text_color, hidden, (x1 - name_x).max(10.0));
@@ -1752,11 +1769,37 @@ pub fn folder_icon(p: &Painter, c: Pos2, color: Color32, edge: Option<Color32>) 
     }
 }
 
-pub fn file_icon(p: &Painter, c: Pos2, color: Color32) {
+pub(crate) fn item_icon(p: &Painter, c: Pos2, theme: &Theme, name: &str, is_dir: bool) {
+    if is_dir {
+        folder_icon(p, c, theme.folder, theme.folder_edge);
+    } else if crate::app::is_zip_file(name) {
+        zip_icon(p, c, theme.accent);
+    } else {
+        file_icon(p, c, theme.file_icon);
+    }
+}
+
+fn file_icon(p: &Painter, c: Pos2, color: Color32) {
     let r = Rect::from_center_size(c, vec2(10.0, 13.0));
     p.rect_stroke(r, 2.0, Stroke::new(1.2_f32, color), egui::StrokeKind::Middle);
     p.hline(r.left() + 2.5..=r.right() - 2.5, r.top() + 4.5, Stroke::new(1.0_f32, color.gamma_multiply(0.7)));
     p.hline(r.left() + 2.5..=r.right() - 2.5, r.top() + 7.5, Stroke::new(1.0_f32, color.gamma_multiply(0.7)));
+}
+
+fn zip_icon(p: &Painter, c: Pos2, color: Color32) {
+    let r = Rect::from_center_size(c, vec2(10.0, 13.0));
+    p.rect_stroke(r, 2.0, Stroke::new(1.2_f32, color), egui::StrokeKind::Middle);
+    p.add(Shape::line(
+        vec![
+            c + vec2(-1.0, -4.5),
+            c + vec2(1.0, -3.0),
+            c + vec2(-1.0, -1.5),
+            c + vec2(1.0, 0.0),
+            c + vec2(-1.0, 1.5),
+        ],
+        Stroke::new(1.0_f32, color),
+    ));
+    p.rect_filled(Rect::from_center_size(c + vec2(0.0, 3.5), vec2(2.5, 2.5)), 0.5, color);
 }
 
 /// Rounding of the panel's corners.
@@ -1824,6 +1867,64 @@ mod tests {
         listing.finish(Some("/".to_owned()));
         listing.refresh_view();
         Panel::new(1, listing, "/".to_owned())
+    }
+
+    #[test]
+    fn zip_files_have_distinct_icons_even_with_separate_extension_column() {
+        let columns = Arc::new(Columns::new(vec![
+            ColumnDef::new("name", "Name", ColumnType::Name),
+            ColumnDef::new("ext", "Ext", ColumnType::Ext),
+        ]));
+        let mut listing = Listing::new("/x".to_owned(), None, Sort::default(), true, columns);
+        listing.apply_items(
+            [
+                (".zip", Kind::File, true),
+                ("archive.ZIP", Kind::File, false),
+                ("archive.zip.bak", Kind::File, false),
+                ("folder.zip", Kind::Dir, false),
+                ("notes.txt", Kind::File, false),
+            ]
+            .into_iter()
+            .map(|(name, kind, hidden)| Entry {
+                name: name.into(),
+                kind,
+                hidden,
+                link: false,
+                values: Vec::new(),
+            })
+            .collect(),
+        );
+        listing.finish(None);
+        listing.refresh_view();
+        let mut panel = Panel::new(1, listing, "/".to_owned());
+        let ctx = egui::Context::default();
+        let theme = Theme::light();
+        let mut rows = Vec::new();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                panel.show(ui, 0, None, None, true, true, false, &theme);
+                for name in [".zip", "archive.ZIP", "archive.zip.bak", "folder.zip", "notes.txt"] {
+                    let rect = ctx.read_response(Id::unique(("xcmd-row", 0_usize, 1_u64, name))).unwrap().rect;
+                    rows.push((name, rect));
+                }
+            },
+        );
+        for (name, row) in rows {
+            let has_zip_icon = output.shapes.iter().any(|clipped| match &clipped.shape {
+                Shape::Rect(rect) => {
+                    rect.stroke.color == theme.accent
+                        && rect.rect.size() == vec2(10.0, 13.0)
+                        && row.contains(rect.rect.center())
+                }
+                _ => false,
+            });
+            assert_eq!(has_zip_icon, matches!(name, ".zip" | "archive.ZIP"), "{name}");
+        }
+        output.drop_without_applying_deltas();
     }
 
     #[test]
@@ -1989,7 +2090,7 @@ mod tests {
 
         let mut row_rects = None;
         let output = ctx.run_ui(input(), |ui| {
-            panel.show(ui, 0, None, None, true, true, &Theme::light());
+            panel.show(ui, 0, None, None, true, true, false, &Theme::light());
             let first = ctx.read_response(Id::unique(("xcmd-row", 0_usize, 1_u64, "file00"))).unwrap().rect;
             let second = ctx.read_response(Id::unique(("xcmd-row", 0_usize, 1_u64, "file01"))).unwrap().rect;
             row_rects = Some((first, second));
@@ -2008,7 +2109,7 @@ mod tests {
 
         panel.move_cursor(Move::End);
         ctx.run_ui(input(), |ui| {
-            panel.show(ui, 0, None, None, true, true, &Theme::light());
+            panel.show(ui, 0, None, None, true, true, false, &Theme::light());
             let last = ctx.read_response(Id::unique(("xcmd-row", 0_usize, 1_u64, "file39"))).unwrap().rect;
             assert!(last.bottom() <= panel.last_rect.bottom() - FOOTER_H);
         })

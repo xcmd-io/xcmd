@@ -1,0 +1,17 @@
+[package]
+name = "xcmd-plugin-zip"
+description = "ZIP archive support for Cross Commander"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rawzip = "0.5"
+flate2 = "1"
+base64 = "0.23"
+xcmd-protocol = { path = "../xcmd-protocol" }
+tempfile = "3"
+
+[dev-dependencies]
+xcmd-core = { path = "../xcmd-core" }

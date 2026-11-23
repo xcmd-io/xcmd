@@ -14,3 +14,5 @@ regex = "1"
 # Finding newlines in the viewer (also used by regex).
 memchr = "2"
 quick-xml = "0.41"
+tempfile = "3"
+getrandom = "0.3"

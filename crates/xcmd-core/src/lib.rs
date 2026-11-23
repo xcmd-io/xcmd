@@ -16,9 +16,12 @@ pub mod cache;
 pub mod edit;
 pub mod host;
 pub mod listing;
+pub mod mount;
+mod range;
 pub mod path;
 pub mod search;
 pub mod select;
+pub mod transfer;
 pub mod view;
 
 pub use xcmd_protocol as protocol;

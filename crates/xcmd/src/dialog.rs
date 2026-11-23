@@ -15,7 +15,7 @@ use eframe::egui::{
 };
 
 use crate::owner;
-use crate::panel::{file_icon, folder_icon};
+use crate::panel::item_icon;
 use crate::theme::Theme;
 
 /// Width of dialog windows, in points.
@@ -257,11 +257,7 @@ pub fn context_box(ui: &mut Ui, theme: &Theme, path: &str, is_dir: bool) {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
                 let (icon, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
-                if is_dir {
-                    folder_icon(ui.painter(), icon.center(), theme.folder, theme.folder_edge);
-                } else {
-                    file_icon(ui.painter(), icon.center(), theme.file_icon);
-                }
+                item_icon(ui.painter(), icon.center(), theme, path, is_dir);
                 ui.vertical(|ui| {
                     let path = RichText::new(path).size(13.5).color(theme.text);
                     ui.add(egui::Label::new(path).wrap().selectable(true));
@@ -413,6 +409,27 @@ pub fn focus_ring(ui: &Ui, r: &Response, theme: &Theme) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zip_context_uses_archive_icon_but_zip_folders_do_not() {
+        let theme = Theme::dark();
+        for (is_dir, expected) in [(false, true), (true, false)] {
+            let ctx = Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 200.0))),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                context_box(ui, &theme, r"C:\folder\archive.ZIP", is_dir);
+            });
+            let has_zip_icon = output.shapes.iter().any(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => rect.stroke.color == theme.accent && rect.rect.size() == vec2(10.0, 13.0),
+                _ => false,
+            });
+            assert_eq!(has_zip_icon, expected);
+            output.drop_without_applying_deltas();
+        }
+    }
 
     #[test]
     fn embedded_viewport_shows_dialog_contents() {

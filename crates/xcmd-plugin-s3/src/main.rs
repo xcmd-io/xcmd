@@ -12,6 +12,7 @@ use xcmd_protocol::{
 };
 
 type Jobs = Arc<Mutex<HashMap<u64, Arc<Job>>>>;
+type Writes = Arc<Mutex<HashMap<u64, s3::StagedWrite>>>;
 type Answer = (u64, String, bool);
 
 struct Job {
@@ -77,6 +78,8 @@ fn info() -> PluginInfo {
             op::MOVE,
             op::ROOTS,
             op::READ,
+            op::WRITE,
+            op::REMOVE_IF_REVISION,
         ]
         .map(String::from)
         .to_vec(),
@@ -91,6 +94,7 @@ fn main() -> io::Result<()> {
         .build()?;
     let client = s3::Clients::default();
     let jobs: Jobs = Arc::default();
+    let writes: Writes = Arc::default();
     let stdin = io::stdin();
     for line in stdin.lock().lines() {
         let line = line?;
@@ -112,6 +116,8 @@ fn main() -> io::Result<()> {
             Request::Cancel { target, .. } => {
                 if let Some(job) = jobs.lock().unwrap().get(&target) {
                     job.cancel();
+                } else if writes.lock().unwrap().remove(&target).is_some() {
+                    send(Response::error(target, code::CANCELLED, "Cancelled"));
                 }
             }
             Request::Answer {
@@ -127,8 +133,35 @@ fn main() -> io::Result<()> {
                     }
                 }
             }
+            Request::WriteBegin {
+                id,
+                path,
+                size,
+                revision,
+            } => match s3::stage_write(&writes, id, path, size, revision) {
+                Ok(()) => send(Response::WriteReady { id, offset: 0 }),
+                Err(error) => send(error.response(id)),
+            },
+            Request::WriteChunk {
+                id,
+                offset,
+                data,
+            } => match s3::stage_chunk(&writes, id, offset, &data) {
+                Ok(offset) => send(Response::WriteReady { id, offset }),
+                Err(error) => send(error.response(id)),
+            },
+            Request::WriteAbort { id } => match s3::abort_write(&writes, id) {
+                Ok(()) => send(Response::Done {
+                    id,
+                    path: None,
+                    parent: None,
+                    name: None,
+                }),
+                Err(error) => send(error.response(id)),
+            },
             request => {
                 let id = request.id();
+                let committing = matches!(request, Request::WriteCommit { .. });
                 let (answers, receiver) = mpsc::unbounded_channel();
                 let job = Arc::new(Job {
                     cancelled: AtomicBool::new(false),
@@ -149,12 +182,15 @@ fn main() -> io::Result<()> {
                 }
                 let jobs = jobs.clone();
                 let client = client.clone();
+                let writes = writes.clone();
                 runtime.spawn(async move {
-                    let result = s3::handle(request, client, job, receiver).await;
-                    if let Err(error) = result {
-                        send(error.response(id));
-                    }
+                    let result = s3::handle(request, client, writes, job, receiver).await;
                     jobs.lock().unwrap().remove(&id);
+                    match result {
+                        Err(error) => send(error.response(id)),
+                        Ok(()) if committing => send(Response::Done { id, path: None, parent: None, name: None }),
+                        Ok(()) => {}
+                    }
                 });
             }
         }

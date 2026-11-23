@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use xcmd_core::host::{HostEvent, PluginHost};
 use xcmd_core::view::loader::{FileState, Loader};
-use xcmd_core::view::source::{ByteSource, PluginFile};
+use xcmd_core::view::source::{ByteSource, MemSource, PluginFile};
 use xcmd_protocol::{code, op, Request, Response, MAX_READ_BYTES};
 
 type Store = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
@@ -108,6 +109,131 @@ fn etag(data: &[u8]) -> String {
     )
 }
 
+#[test]
+fn zip_range_fixture() {
+    if std::env::var_os("XCMD_TEST_ZIP_RANGES").is_some() {
+        println!();
+        xcmd_plugin_zip::run_ranges().unwrap();
+        std::process::exit(0);
+    }
+}
+
+#[test]
+fn zip_browsing_over_s3_fetches_only_pinned_ranges() {
+    let filler = vec![19u8; 2 * 1024 * 1024];
+    let mut bytes = Vec::new();
+    {
+        let mut writer = rawzip::ZipArchiveWriter::new(&mut bytes);
+        for (name, data) in [("first.txt", b"first".as_slice()), ("padding.bin", filler.as_slice()), ("later.txt", b"later".as_slice()), ("more.bin", filler.as_slice())] {
+            let (mut output, config) = writer.new_file(name).start().unwrap();
+            let mut sink = config.wrap(&mut output);
+            sink.write_all(data).unwrap();
+            let (_, descriptor) = sink.finish().unwrap();
+            output.finish(descriptor).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let s3 = FakeS3::new();
+    s3.put("archive.zip", &bytes);
+    let source_host = Arc::new(s3.start());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let source = PluginFile::open(source_host, "/@default/bucket/archive.zip".into(), cancelled.clone()).unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "zip_range_fixture", "--nocapture", "--"]);
+    command.env("XCMD_TEST_ZIP_RANGES", "1");
+    let host = Arc::new(PluginHost::spawn_with_ranges(command, source, cancelled, Arc::new(|| {})).unwrap());
+    let id = host.next_id();
+    let mut replies = host.request(&Request::List { id, path: "/".into(), base: None }).unwrap();
+    let mut found = false;
+    loop {
+        match replies.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Response::Items { items, .. } => found |= items.iter().any(|entry| entry.name == "first.txt"),
+            Response::Done { .. } => break,
+            Response::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    assert!(found);
+    let transferred = || -> u64 {
+        s3.requests.lock().unwrap().iter().filter(|(method, path, _)| method == "GET" && path.split('?').next() == Some("/bucket/archive.zip"))
+            .map(|(_, _, headers)| {
+                assert_eq!(headers.get("if-match"), Some(&etag(&bytes)));
+                let (start, end) = headers.get("range").unwrap().strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                end.parse::<u64>().unwrap() - start.parse::<u64>().unwrap() + 1
+            }).sum()
+    };
+    assert!(transferred() > 0 && transferred() < bytes.len() as u64 / 5);
+    let mut first = PluginFile::open(host.clone(), "/first.txt".into(), Arc::new(AtomicBool::new(false))).unwrap();
+    let mut data = [0; 5];
+    first.read_at(0, &mut data).unwrap();
+    assert_eq!(&data, b"first");
+    assert!(transferred() < bytes.len() as u64 / 5);
+
+    s3.put("archive.zip", b"changed");
+    let mut later = PluginFile::open(host, "/later.txt".into(), Arc::new(AtomicBool::new(false))).unwrap();
+    assert!(later.read_at(0, &mut data).is_err());
+}
+
+#[test]
+fn zip_with_many_entries_uses_few_s3_range_requests() {
+    let mut bytes = Vec::new();
+    {
+        let mut writer = rawzip::ZipArchiveWriter::new(&mut bytes);
+        let (mut output, config) = writer.new_file("payload.bin").start().unwrap();
+        let mut sink = config.wrap(&mut output);
+        sink.write_all(&vec![19; 6 * 1024 * 1024]).unwrap();
+        let (_, descriptor) = sink.finish().unwrap();
+        output.finish(descriptor).unwrap();
+        for index in 0..12_000 {
+            let (mut output, config) = writer
+                .new_file(format!("folder/file{index:05}.txt"))
+                .start()
+                .unwrap();
+            let (_, descriptor) = config.wrap(&mut output).finish().unwrap();
+            output.finish(descriptor).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let s3 = FakeS3::new();
+    s3.put("many.zip", &bytes);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let source = PluginFile::open(
+        Arc::new(s3.start()),
+        "/@default/bucket/many.zip".into(),
+        cancelled.clone(),
+    ).unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "zip_range_fixture", "--nocapture", "--"]);
+    command.env("XCMD_TEST_ZIP_RANGES", "1");
+    let _host =
+        PluginHost::spawn_with_ranges(command, source, cancelled, Arc::new(|| {})).unwrap();
+    let requests = s3.requests.lock().unwrap();
+    let ranges: Vec<_> = requests
+        .iter()
+        .filter(|(method, path, _)| {
+            method == "GET" && path.split('?').next() == Some("/bucket/many.zip")
+        })
+        .collect();
+    println!("ZIP opening used {} S3 range requests", ranges.len());
+    assert!(ranges.len() <= 7, "opening required {} S3 range requests", ranges.len());
+    let revision = etag(&bytes);
+    let transferred: u64 = ranges
+        .iter()
+        .map(|(_, _, headers)| {
+            assert_eq!(headers.get("if-match"), Some(&revision));
+            let (start, end) = headers
+                .get("range")
+                .unwrap()
+                .strip_prefix("bytes=")
+                .unwrap()
+                .split_once('-')
+                .unwrap();
+            end.parse::<u64>().unwrap() - start.parse::<u64>().unwrap() + 1
+        })
+        .sum();
+    assert!(transferred > 0 && transferred < bytes.len() as u64 / 3);
+}
+
 fn xml(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -160,7 +286,44 @@ fn serve(mut stream: TcpStream, store: &Store, requests: &Requests, uploads: &Up
         assert_ne!(count, 0);
         bytes.extend_from_slice(&buffer[..count]);
     }
-    let body = &bytes[header_end..header_end + body_len];
+    let encoded_body = &bytes[header_end..header_end + body_len];
+    let decoded;
+    let body = if headers
+        .get("content-encoding")
+        .is_some_and(|v| v.contains("aws-chunked"))
+    {
+        let mut offset = 0;
+        let mut result = Vec::new();
+        loop {
+            let end = offset
+                + encoded_body[offset..]
+                    .windows(2)
+                    .position(|w| w == b"\r\n")
+                    .unwrap();
+            let line = std::str::from_utf8(&encoded_body[offset..end]).unwrap();
+            let length = usize::from_str_radix(line.split(';').next().unwrap(), 16).unwrap();
+            offset = end + 2;
+            if length == 0 {
+                break;
+            }
+            result.extend_from_slice(&encoded_body[offset..offset + length]);
+            offset += length;
+            assert_eq!(&encoded_body[offset..offset + 2], b"\r\n");
+            offset += 2;
+        }
+        assert_eq!(
+            headers
+                .get("x-amz-decoded-content-length")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap(),
+            result.len()
+        );
+        decoded = result;
+        decoded.as_slice()
+    } else {
+        encoded_body
+    };
     let (path, raw_query) = uri.split_once('?').unwrap_or((uri, ""));
     let path = urlencoding::decode(path).unwrap().into_owned();
     let query: HashMap<String, String> = raw_query
@@ -245,7 +408,15 @@ fn serve(mut stream: TcpStream, store: &Store, requests: &Requests, uploads: &Up
                 if key == "slow.txt" {
                     thread::sleep(Duration::from_secs(3));
                 }
+                if headers.get("if-match").is_some_and(|expected| *expected != etag(value)) {
+                    return {
+                        let _ = write!(stream, "HTTP/1.1 412 test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    };
+                }
                 extra = format!("ETag: {}\r\nContent-Length: {}\r\nLast-Modified: Mon, 01 Jan 2024 00:00:00 GMT\r\n", etag(value), mock_size(key, value));
+                if key == "race.zip" && headers.contains_key("if-match") {
+                    data.insert(key.to_owned(), b"concurrent".to_vec());
+                }
                 (200, String::new())
             }
             None => (404, String::new()),
@@ -267,10 +438,17 @@ fn serve(mut stream: TcpStream, store: &Store, requests: &Requests, uploads: &Up
             }
         }
         ("POST", _) if path.starts_with("/bucket/") && query.contains_key("uploadId") => {
-            assert_eq!(headers.get("if-none-match").map(String::as_str), Some("*"));
-            let value = uploads.lock().unwrap().remove(key).unwrap_or_else(|| data.get("large").unwrap().clone());
-            data.insert(key.to_owned(), value);
-            (200, "<CompleteMultipartUploadResult><ETag>&quot;complete&quot;</ETag></CompleteMultipartUploadResult>".into())
+            let existing = data.get(key);
+            let precondition_ok = headers.get("if-none-match").map_or(true, |_| existing.is_none())
+                && headers.get("if-match").map_or(true, |expected| existing.is_some_and(|v| etag(v) == *expected));
+            assert!(headers.contains_key("if-none-match") || headers.contains_key("if-match"));
+            if precondition_ok {
+                let value = uploads.lock().unwrap().remove(key).unwrap_or_else(|| data.get("large").unwrap().clone());
+                data.insert(key.to_owned(), value);
+                (200, "<CompleteMultipartUploadResult><ETag>&quot;complete&quot;</ETag></CompleteMultipartUploadResult>".into())
+            } else {
+                (412, "<Error><Code>PreconditionFailed</Code><Message>Changed</Message></Error>".into())
+            }
         }
         ("PUT", _) if path.starts_with("/bucket/") => {
             let source = headers.get("x-amz-copy-source").map(|source| {
@@ -337,7 +515,7 @@ fn collect(host: &PluginHost, id: u64, answer: Option<&str>) -> Vec<Response> {
                     })
                     .unwrap();
                 }
-                let done = matches!(response, Response::Done { .. } | Response::Error { .. });
+                let done = matches!(response, Response::Done { .. } | Response::Error { .. } | Response::WriteReady { .. });
                 result.push(response);
                 if done {
                     return result;
@@ -365,6 +543,216 @@ fn success(responses: &[Response]) {
         matches!(responses.last(), Some(Response::Done { .. })),
         "{responses:?}"
     );
+}
+
+#[test]
+fn conditional_removal_preserves_changed_files_and_nonempty_folders() {
+    let s3 = FakeS3::new();
+    s3.put("file", b"before");
+    s3.put("empty/", b"");
+    s3.put("populated/", b"");
+    s3.put("populated/child", b"child");
+    s3.put("marker/", b"marker data");
+    let host = s3.start();
+    assert!(host.info.supports(op::REMOVE_IF_REVISION));
+
+    let wildcard = request(&host, |id| Request::RemoveIfRevision {
+        id, path: "/@default/bucket/file".into(), revision: "*".into(),
+    }, None);
+    assert!(matches!(wildcard.last(), Some(Response::Error { .. })));
+    assert_eq!(s3.store.lock().unwrap()["file"], b"before");
+    s3.put("file", b"after");
+    let stale = request(&host, |id| Request::RemoveIfRevision {
+        id, path: "/@default/bucket/file".into(), revision: etag(b"before"),
+    }, None);
+    assert!(matches!(stale.last(), Some(Response::Error { .. })));
+    assert_eq!(s3.store.lock().unwrap()["file"], b"after");
+    success(&request(&host, |id| Request::RemoveIfRevision {
+        id, path: "/@default/bucket/file".into(), revision: etag(b"after"),
+    }, None));
+    success(&request(&host, |id| Request::RemoveEmptyDir {
+        id, path: "/@default/bucket/empty".into(),
+    }, None));
+    for folder in ["populated", "marker"] {
+        let response = request(&host, |id| Request::RemoveEmptyDir {
+            id, path: format!("/@default/bucket/{folder}"),
+        }, None);
+        assert!(matches!(response.last(), Some(Response::Error { .. })), "{response:?}");
+    }
+    let store = s3.store.lock().unwrap();
+    assert!(!store.contains_key("file"));
+    assert!(!store.contains_key("empty/"));
+    assert!(store.contains_key("populated/child"));
+    assert_eq!(store["marker/"], b"marker data");
+}
+
+#[test]
+fn staged_writes_are_conditional_and_reject_invalid_sequences() {
+    let s3 = FakeS3::new();
+    s3.put("old.zip", b"old");
+    s3.put("race.zip", b"old");
+    let host = s3.start();
+    assert!(host.info.supports(op::WRITE));
+
+    let begin = |path: &str, size, revision: Option<String>| {
+        let id = host.next_id();
+        host.send(&Request::WriteBegin {
+            id,
+            path: format!("/@default/bucket/{path}"),
+            size,
+            revision,
+        })
+        .unwrap();
+        assert!(matches!(collect(&host, id, None).last(), Some(Response::WriteReady { offset: 0, .. })));
+        id
+    };
+    let chunk = |target, offset, data: &str| {
+        host.send(&Request::WriteChunk { id: target, offset, data: data.into() }).unwrap();
+        collect(&host, target, None)
+    };
+    let commit = |target| {
+        host.send(&Request::WriteCommit { id: target }).unwrap();
+        collect(&host, target, None)
+    };
+    let abort = |target| {
+        host.send(&Request::WriteAbort { id: target }).unwrap();
+        collect(&host, target, None)
+    };
+
+    let id = begin("old.zip", 3, Some(etag(b"old")));
+    assert!(matches!(
+        chunk(id, 0, "not base64").last(),
+        Some(Response::Error { .. })
+    ));
+    let id = begin("old.zip", 3, Some(etag(b"old")));
+    assert!(matches!(
+        chunk(id, 0, "").last(),
+        Some(Response::Error { .. })
+    ));
+    let id = begin("old.zip", 3, Some(etag(b"old")));
+    assert!(matches!(
+        chunk(id, 1, "bmV3").last(),
+        Some(Response::Error { .. })
+    ));
+    let id = begin("old.zip", 3, Some(etag(b"old")));
+    assert!(matches!(commit(id).last(), Some(Response::Error { .. })));
+    let id = begin("old.zip", 3, Some(etag(b"old")));
+    assert!(matches!(chunk(id, 0, "bmV3").last(), Some(Response::WriteReady { offset: 3, .. })));
+    success(&commit(id));
+    assert_eq!(s3.store.lock().unwrap().get("old.zip").unwrap(), b"new");
+
+    let id = begin("race.zip", 3, Some(etag(b"old")));
+    assert!(matches!(chunk(id, 0, "bmV3").last(), Some(Response::WriteReady { offset: 3, .. })));
+    assert!(
+        matches!(commit(id).last(), Some(Response::Error { code: Some(code), .. }) if code == xcmd_protocol::code::EXISTS)
+    );
+    assert_eq!(
+        s3.store.lock().unwrap().get("race.zip").unwrap(),
+        b"concurrent"
+    );
+
+    let id = begin("old.zip", 0, Some(etag(b"old")));
+    assert!(matches!(commit(id).last(), Some(Response::Error { .. })));
+    assert_eq!(s3.store.lock().unwrap().get("old.zip").unwrap(), b"new");
+
+    let id = begin("created", 0, None);
+    success(&commit(id));
+    assert_eq!(s3.store.lock().unwrap().get("created").unwrap(), b"");
+    let id = begin("created", 0, None);
+    assert!(matches!(commit(id).last(), Some(Response::Error { .. })));
+
+    let id = begin("aborted", 3, None);
+    assert!(matches!(chunk(id, 0, "bmV3").last(), Some(Response::WriteReady { offset: 3, .. })));
+    success(&abort(id));
+    assert!(matches!(commit(id).last(), Some(Response::Error { .. })));
+    assert!(!s3.store.lock().unwrap().contains_key("aborted"));
+}
+
+#[test]
+fn staged_writes_use_conditional_multipart_completion() {
+    let s3 = FakeS3::new();
+    s3.put("large.zip", b"old");
+    let host = s3.start();
+    let size = 16 * 1024 * 1024 + 17;
+    let transaction = host.next_id();
+    host.send(&Request::WriteBegin {
+        id: transaction,
+        path: "/@default/bucket/large.zip".into(),
+        size: size as u64,
+        revision: Some(etag(b"old")),
+    })
+    .unwrap();
+    assert!(matches!(collect(&host, transaction, None).last(), Some(Response::WriteReady { offset: 0, .. })));
+    let contents = vec![37u8; size];
+    for (index, bytes) in contents
+        .chunks(xcmd_protocol::MAX_WRITE_BYTES as usize)
+        .enumerate()
+    {
+        let offset = (index as u64) * xcmd_protocol::MAX_WRITE_BYTES;
+        host.send(&Request::WriteChunk { id: transaction, offset, data: STANDARD.encode(bytes) }).unwrap();
+        assert!(matches!(collect(&host, transaction, None).last(), Some(Response::WriteReady { offset: actual, .. }) if *actual == offset + bytes.len() as u64));
+    }
+    host.send(&Request::WriteCommit { id: transaction }).unwrap();
+    success(&collect(&host, transaction, None));
+    assert_eq!(
+        s3.store.lock().unwrap().get("large.zip").unwrap(),
+        &contents
+    );
+    assert!(s3
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(method, uri, headers)| {
+            method == "POST"
+                && uri.contains("uploadId=")
+                && headers.get("if-match") == Some(&etag(b"old"))
+        }));
+}
+
+#[test]
+fn host_streams_conditional_writes_and_aborts_failed_sources() {
+    let s3 = FakeS3::new();
+    s3.put("file", b"before");
+    let host = Arc::new(s3.start());
+    let cancelled = AtomicBool::new(false);
+    let mut source = MemSource(vec![5; xcmd_protocol::MAX_WRITE_BYTES as usize + 19]);
+    xcmd_core::transfer::write(
+        &host, "/@default/bucket/file", Some(&etag(b"before")), &mut source, &cancelled,
+    ).unwrap();
+    assert_eq!(s3.store.lock().unwrap()["file"], source.0);
+    let mut source = MemSource(b"unexpected".to_vec());
+    assert!(xcmd_core::transfer::write(
+        &host, "/@default/bucket/file", Some(&etag(b"before")), &mut source, &cancelled,
+    ).is_err());
+    assert_ne!(s3.store.lock().unwrap()["file"], source.0);
+
+    struct ShortSource;
+    impl ByteSource for ShortSource {
+        fn len(&self) -> u64 { 1 }
+        fn read_at(&mut self, _: u64, _: &mut [u8]) -> std::io::Result<usize> { Ok(0) }
+    }
+    let error = xcmd_core::transfer::write(
+        &host, "/@default/bucket/failed", None, &mut ShortSource, &cancelled,
+    ).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert!(!s3.store.lock().unwrap().contains_key("failed"));
+
+    struct CancellingSource<'a>(&'a AtomicBool);
+    impl ByteSource for CancellingSource<'_> {
+        fn len(&self) -> u64 { 1 }
+        fn read_at(&mut self, _: u64, buffer: &mut [u8]) -> std::io::Result<usize> {
+            buffer[0] = 9;
+            self.0.store(true, Ordering::Release);
+            Ok(1)
+        }
+    }
+    let cancelled = AtomicBool::new(false);
+    let error = xcmd_core::transfer::write(
+        &host, "/@default/bucket/cancelled", None, &mut CancellingSource(&cancelled), &cancelled,
+    ).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+    assert!(!s3.store.lock().unwrap().contains_key("cancelled"));
 }
 
 #[test]

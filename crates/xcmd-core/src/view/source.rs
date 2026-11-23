@@ -1,7 +1,7 @@
 //! Reading a file's bytes at any offset, without reading what is before.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use crate::host::PluginHost;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use xcmd_protocol::{code, Request, Response, MAX_READ_BYTES};
+
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Where a viewer's bytes come from. Used from the viewer's background
 /// thread only.
@@ -23,6 +25,39 @@ pub trait ByteSource: Send {
     /// Reads at `offset` until `buf` is full or the end is reached; returns
     /// how many bytes were read.
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
+}
+
+/// Adapts a version-pinned positional source to consumers that require seeking.
+pub struct SeekableSource<S> {
+    source: S,
+    position: u64,
+}
+
+impl<S: ByteSource> SeekableSource<S> {
+    pub fn new(source: S) -> Self {
+        Self { source, position: 0 }
+    }
+}
+
+impl<S: ByteSource> Read for SeekableSource<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.source.read_at(self.position, buf)?;
+        self.position = self.position.checked_add(count as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Read position overflow"))?;
+        Ok(count)
+    }
+}
+
+impl<S: ByteSource> Seek for SeekableSource<S> {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let position = match from {
+            SeekFrom::Start(position) => Some(position),
+            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+            SeekFrom::End(offset) => self.source.len().checked_add_signed(offset),
+        }.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid seek position"))?;
+        self.position = position;
+        Ok(position)
+    }
 }
 
 /// A file in this computer's file system, read with positional reads.
@@ -38,6 +73,14 @@ pub struct LocalFile {
 
 impl LocalFile {
     pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_with_sharing(path, false)
+    }
+
+    pub(crate) fn open_for_snapshot(path: &Path) -> io::Result<Self> {
+        Self::open_with_sharing(path, true)
+    }
+
+    fn open_with_sharing(path: &Path, snapshot: bool) -> io::Result<Self> {
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(windows)]
@@ -46,14 +89,20 @@ impl LocalFile {
             const FILE_SHARE_READ: u32 = 1;
             const FILE_SHARE_WRITE: u32 = 2;
             const FILE_SHARE_DELETE: u32 = 4;
-            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+            options.share_mode(if snapshot { FILE_SHARE_READ } else { FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE });
         }
+        #[cfg(not(windows))]
+        let _ = snapshot;
         let file = options.open(path)?;
         let meta = file.metadata()?;
         if meta.is_dir() {
             return Err(io::Error::other("This is a folder"));
         }
         Ok(LocalFile { len: meta.len(), file })
+    }
+
+    pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        self.file.metadata()
     }
 }
 
@@ -68,16 +117,36 @@ pub struct PluginFile {
 
 impl PluginFile {
     pub fn open(host: Arc<PluginHost>, path: String, cancelled: Arc<AtomicBool>) -> io::Result<Self> {
-        let (len, revision, data) = Self::request(&host, &path, 0, 0, None, &cancelled)?;
+        let (len, revision, data) = Self::request(
+            &host, &path, 0, 0, None, &cancelled, &mut || Ok(()), READ_TIMEOUT,
+        )?;
         if revision.is_empty() || !data.is_empty() {
             return Err(io::Error::other("Plugin returned invalid file metadata"));
         }
+
         Ok(Self { host, path, len, revision, cancelled })
+    }
+
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
+    /// Reuses the pinned version with an independent cancellation flag.
+    pub fn with_cancellation(&self, cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            host: self.host.clone(),
+            path: self.path.clone(),
+            len: self.len,
+            revision: self.revision.clone(),
+            cancelled,
+        }
     }
 
     fn request(
         host: &Arc<PluginHost>, path: &str, offset: u64, length: u64,
         revision: Option<&str>, cancelled: &AtomicBool,
+        on_progress: &mut impl FnMut() -> io::Result<()>,
+        timeout: Duration,
     ) -> io::Result<(u64, String, Vec<u8>)> {
         if cancelled.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Viewer request cancelled"));
@@ -86,7 +155,7 @@ impl PluginFile {
         let mut replies = host.request(&Request::Read {
             id, path: path.to_owned(), offset, length, revision: revision.map(str::to_owned),
         })?;
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut deadline = Instant::now() + timeout;
         let mut data = None;
         loop {
             if cancelled.load(Ordering::Acquire) {
@@ -96,6 +165,10 @@ impl PluginFile {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "Plugin read timed out"));
             }
             match replies.recv_timeout(Duration::from_millis(100)) {
+                Ok(Response::Progress { .. }) if data.is_none() => {
+                    on_progress()?;
+                    deadline = Instant::now() + timeout;
+                }
                 Ok(Response::Data { size, revision, data: encoded, .. }) if data.is_none() => {
                     if encoded.len() > (length as usize).div_ceil(3) * 4 {
                         return Err(io::Error::other("Plugin returned too much data"));
@@ -121,18 +194,20 @@ impl PluginFile {
             }
         }
     }
-}
 
-impl ByteSource for PluginFile {
-    fn len(&self) -> u64 { self.len }
-
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    pub(crate) fn read_at_with_progress(
+        &mut self,
+        offset: u64,
+        buf: &mut [u8],
+        on_progress: &mut impl FnMut() -> io::Result<()>,
+    ) -> io::Result<usize> {
         let wanted = (self.len.saturating_sub(offset)).min(buf.len() as u64) as usize;
         let mut done = 0;
         while done < wanted {
             let length = (wanted - done).min(MAX_READ_BYTES as usize);
             let (size, revision, bytes) = Self::request(
-                &self.host, &self.path, offset + done as u64, length as u64, Some(&self.revision), &self.cancelled,
+                &self.host, &self.path, offset + done as u64, length as u64,
+                Some(&self.revision), &self.cancelled, on_progress, READ_TIMEOUT,
             )?;
             if size != self.len || revision != self.revision || bytes.len() != length {
                 return Err(io::Error::other("The file changed or the plugin returned an incomplete read"));
@@ -141,6 +216,14 @@ impl ByteSource for PluginFile {
             done += length;
         }
         Ok(done)
+    }
+}
+
+impl ByteSource for PluginFile {
+    fn len(&self) -> u64 { self.len }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_at_with_progress(offset, buf, &mut || Ok(()))
     }
 }
 
@@ -198,6 +281,60 @@ impl ByteSource for MemSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn read_progress_extends_timeout_but_silent_reads_still_expire() {
+        let host = |mode: &str| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args([
+                "--exact", "range::tests::progress_source_fixture", "--nocapture", "--",
+            ]);
+            command.env("XCMD_TEST_PROGRESS_SOURCE", "1");
+            command.env("XCMD_TEST_PROGRESS_MODE", mode);
+            Arc::new(PluginHost::spawn(command, Arc::new(|| {})).unwrap())
+        };
+        let timeout = Duration::from_millis(400);
+        let cancelled = AtomicBool::new(false);
+        let mut progress = 0;
+        let start = Instant::now();
+        let (_, _, bytes) = PluginFile::request(
+            &host("progress"), "/file", 0, 4, Some("revision"), &cancelled,
+            &mut || {
+                progress += 1;
+                Ok(())
+            }, timeout,
+        )
+        .unwrap();
+        assert_eq!(bytes, b"data");
+        assert!(progress > 1 && start.elapsed() > timeout);
+
+        let error = PluginFile::request(
+            &host("silent"), "/file", 0, 4, Some("revision"), &cancelled,
+            &mut || Ok(()), timeout,
+        ).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn positional_source_can_be_read_and_sought() {
+        let mut source = SeekableSource::new(MemSource(b"abcdef".to_vec()));
+        let mut bytes = [0; 3];
+        source.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"abc");
+        assert_eq!(source.seek(SeekFrom::Current(-1)).unwrap(), 2);
+        source.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"cde");
+        assert_eq!(source.seek(SeekFrom::End(-2)).unwrap(), 4);
+        assert_eq!(source.read(&mut bytes).unwrap(), 2);
+        assert_eq!(&bytes[..2], b"ef");
+        assert_eq!(source.seek(SeekFrom::Start(100)).unwrap(), 100);
+        assert_eq!(source.read(&mut bytes).unwrap(), 0);
+        assert!(source.seek(SeekFrom::End(-7)).is_err());
+        assert_eq!(source.stream_position().unwrap(), 100);
+        assert!(source.seek(SeekFrom::Current(i64::MAX)).is_ok());
+        assert!(source.seek(SeekFrom::Current(i64::MAX)).is_err());
+    }
 
     #[test]
     fn reads_a_local_file_at_offsets() {

@@ -1,0 +1,382 @@
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rawzip::{CompressionMethod, ZipArchiveWriter};
+use tempfile::NamedTempFile;
+use xcmd_core::host::PluginHost;
+use xcmd_core::mount;
+use xcmd_core::view::source::{ByteSource, PluginFile};
+use xcmd_protocol::{code, op, Kind, Request, Response};
+
+fn snapshot() -> NamedTempFile {
+    let mut file = NamedTempFile::new().unwrap();
+    {
+        let mut archive = ZipArchiveWriter::new(&mut file);
+        for (name, data) in [
+            ("folder/one.txt", b"one".as_slice()),
+            ("two.txt", b"two".as_slice()),
+        ] {
+            let (mut output, config) = archive
+                .new_file(name)
+                .compression_method(CompressionMethod::STORE)
+                .start()
+                .unwrap();
+            let mut output_data = config.wrap(&mut output);
+            output_data.write_all(data).unwrap();
+            let (_, descriptor) = output_data.finish().unwrap();
+            output.finish(descriptor).unwrap();
+        }
+        archive.finish().unwrap();
+    }
+    file.flush().unwrap();
+    file
+}
+
+fn provider(file: &NamedTempFile) -> Arc<PluginHost> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_xcmd-plugin-zip"));
+    command.arg(file.path());
+    Arc::new(PluginHost::spawn(command, Arc::new(|| {})).unwrap())
+}
+
+fn responses(host: &Arc<PluginHost>, request: Request) -> Vec<Response> {
+    let mut replies = host.request(&request).unwrap();
+    let mut responses = Vec::new();
+    loop {
+        let response = replies.recv_timeout(Duration::from_secs(10)).unwrap();
+        let finished = matches!(response, Response::Done { .. } | Response::Error { .. });
+        responses.push(response);
+        if finished {
+            return responses;
+        }
+    }
+}
+
+#[test]
+fn lists_folders_and_reads_with_the_existing_plugin_source() {
+    let snapshot = snapshot();
+    let host = provider(&snapshot);
+    assert!(host.info.supports(op::READ));
+    assert!(!host.info.supports(op::DELETE));
+    let id = host.next_id();
+    let root = responses(
+        &host,
+        Request::List {
+            id,
+            path: "/".into(),
+            base: None,
+        },
+    );
+    assert!(matches!(&root[0], Response::Location { path, parent: None, .. } if path == "/"));
+    let items = root
+        .iter()
+        .find_map(|r| match r {
+            Response::Items { items, .. } => Some(items),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| (item.name.as_str(), item.kind))
+            .collect::<Vec<_>>(),
+        [("folder", Kind::Dir), ("two.txt", Kind::File)]
+    );
+    let id = host.next_id();
+    let folder = responses(
+        &host,
+        Request::List {
+            id,
+            path: "folder/.".into(),
+            base: Some("/".into()),
+        },
+    );
+    assert!(
+        matches!(&folder[0], Response::Location { path, parent: Some(parent), .. } if path == "/folder" && parent == "/")
+    );
+    assert!(folder
+        .iter()
+        .any(|r| matches!(r, Response::Items { items, .. } if items[0].name == "one.txt")));
+
+    let mut file = PluginFile::open(
+        host.clone(),
+        "/folder/one.txt".into(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let mut bytes = [0; 2];
+    assert_eq!(file.read_at(1, &mut bytes).unwrap(), 2);
+    assert_eq!(&bytes, b"ne");
+    assert_eq!(file.read_at(0, &mut bytes).unwrap(), 2);
+    assert_eq!(&bytes, b"on");
+}
+
+#[test]
+fn corrupt_entries_are_not_returned_to_the_client() {
+    let mut snapshot = snapshot();
+    let bytes = std::fs::read(snapshot.path()).unwrap();
+    let name_len = u16::from_le_bytes(bytes[26..28].try_into().unwrap()) as u64;
+    let extra_len = u16::from_le_bytes(bytes[28..30].try_into().unwrap()) as u64;
+    let data_offset = 30 + name_len + extra_len;
+    snapshot.seek(SeekFrom::Start(data_offset)).unwrap();
+    snapshot.write_all(b"X").unwrap();
+    snapshot.flush().unwrap();
+    let host = provider(&snapshot);
+    let mut file = PluginFile::open(
+        host,
+        "/folder/one.txt".into(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert!(file.read_at(0, &mut [0; 3]).is_err());
+}
+
+#[test]
+fn mismatched_entry_size_is_rejected() {
+    let mut snapshot = snapshot();
+    let bytes = std::fs::read(snapshot.path()).unwrap();
+    let central = bytes
+        .windows(4)
+        .position(|w| w == [0x50, 0x4b, 0x01, 0x02])
+        .unwrap();
+    snapshot
+        .seek(SeekFrom::Start((central + 24) as u64))
+        .unwrap();
+    snapshot
+        .write_all(&(256u32 * 1024 * 1024 + 1).to_le_bytes())
+        .unwrap();
+    snapshot.flush().unwrap();
+    let host = provider(&snapshot);
+    let mut file = PluginFile::open(
+        host,
+        "/folder/one.txt".into(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert!(file.read_at(0, &mut [0; 1]).is_err());
+}
+
+#[test]
+fn reads_and_mounts_an_entry_larger_than_256_mib() {
+    let mut inner = NamedTempFile::new().unwrap();
+    {
+        let mut writer = ZipArchiveWriter::new(&mut inner);
+        let (mut output, config) = writer.new_file("large.bin").start().unwrap();
+        let mut data = config.wrap(&mut output);
+        let block = vec![37; 1024 * 1024];
+        for _ in 0..256 {
+            data.write_all(&block).unwrap();
+        }
+        data.write_all(b"last").unwrap();
+        let (_, descriptor) = data.finish().unwrap();
+        output.finish(descriptor).unwrap();
+        writer.finish().unwrap();
+    }
+    let size = inner.as_file().metadata().unwrap().len();
+    assert!(size > 256 * 1024 * 1024);
+    inner.seek(SeekFrom::Start(0)).unwrap();
+    let mut outer = NamedTempFile::new().unwrap();
+    {
+        let mut writer = ZipArchiveWriter::new(&mut outer);
+        let (mut output, config) = writer
+            .new_file("inner.zip")
+            .compression_method(CompressionMethod::DEFLATE)
+            .start()
+            .unwrap();
+        let encoder = flate2::write::DeflateEncoder::new(&mut output, flate2::Compression::fast());
+        let mut data = config.wrap(encoder);
+        std::io::copy(&mut inner, &mut data).unwrap();
+        let (encoder, descriptor) = data.finish().unwrap();
+        encoder.finish().unwrap();
+        output.finish(descriptor).unwrap();
+        writer.finish().unwrap();
+    }
+    outer.flush().unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut source =
+        PluginFile::open(provider(&outer), "/inner.zip".into(), cancelled.clone()).unwrap();
+    let mut header = [0; 4];
+    source.read_at(0, &mut header).unwrap();
+    assert_eq!(&header, b"PK\x03\x04");
+
+    let destination = tempfile::tempdir().unwrap();
+    let extracted = destination.path().join("inner.zip");
+    xcmd_core::transfer::create_local(&extracted, &mut source, &cancelled).unwrap();
+    assert_eq!(std::fs::metadata(&extracted).unwrap().len(), size);
+    inner.seek(SeekFrom::Start(0)).unwrap();
+    let mut extracted = std::fs::File::open(extracted).unwrap();
+    let mut expected = vec![0; 1024 * 1024];
+    let mut actual = vec![0; expected.len()];
+    loop {
+        let count = inner.read(&mut expected).unwrap();
+        if count == 0 {
+            break;
+        }
+        extracted.read_exact(&mut actual[..count]).unwrap();
+        assert_eq!(&actual[..count], &expected[..count]);
+    }
+
+    let source =
+        PluginFile::open(provider(&outer), "/inner.zip".into(), cancelled.clone()).unwrap();
+    let command = Command::new(env!("CARGO_BIN_EXE_xcmd-plugin-zip"));
+    let host = Arc::new(
+        PluginHost::spawn_with_ranges(command, source, cancelled, Arc::new(|| {})).unwrap(),
+    );
+    let mut file =
+        PluginFile::open(host, "/large.bin".into(), Arc::new(AtomicBool::new(false))).unwrap();
+    let mut tail = [0; 4];
+    file.read_at(256 * 1024 * 1024, &mut tail).unwrap();
+    assert_eq!(&tail, b"last");
+}
+
+#[test]
+fn nested_archive_can_be_mounted_from_a_plugin_read() {
+    let mut inner_bytes = Vec::new();
+    {
+        let mut writer = ZipArchiveWriter::new(&mut inner_bytes);
+        let (mut output, config) = writer
+            .new_file("nested.txt")
+            .compression_method(CompressionMethod::STORE)
+            .start()
+            .unwrap();
+        let mut data = config.wrap(&mut output);
+        data.write_all(b"nested content").unwrap();
+        let (_, descriptor) = data.finish().unwrap();
+        output.finish(descriptor).unwrap();
+        writer.finish().unwrap();
+    }
+    let mut outer = NamedTempFile::new().unwrap();
+    {
+        let mut writer = ZipArchiveWriter::new(&mut outer);
+        let (mut output, config) = writer
+            .new_file("inner.zip")
+            .compression_method(CompressionMethod::DEFLATE)
+            .start()
+            .unwrap();
+        let encoder =
+            flate2::write::DeflateEncoder::new(&mut output, flate2::Compression::default());
+        let mut data = config.wrap(encoder);
+        data.write_all(&inner_bytes).unwrap();
+        let (encoder, descriptor) = data.finish().unwrap();
+        encoder.finish().unwrap();
+        output.finish(descriptor).unwrap();
+        writer.finish().unwrap();
+    }
+    outer.flush().unwrap();
+    let outer_host = provider(&outer);
+    let mut source = PluginFile::open(
+        outer_host,
+        "/inner.zip".into(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let staged = mount::snapshot(&mut source, &AtomicBool::new(false)).unwrap();
+    let staged_path = staged.path().to_owned();
+    let command = Command::new(env!("CARGO_BIN_EXE_xcmd-plugin-zip"));
+    let inner_host =
+        Arc::new(PluginHost::spawn_with_snapshot(command, staged, Arc::new(|| {})).unwrap());
+    let mut file = PluginFile::open(
+        inner_host.clone(),
+        "/nested.txt".into(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let mut content = [0; 14];
+    assert_eq!(file.read_at(0, &mut content).unwrap(), content.len());
+    assert_eq!(&content, b"nested content");
+    drop(inner_host);
+    assert!(staged_path.exists());
+    drop(file);
+    assert!(!staged_path.exists());
+}
+
+#[test]
+fn standalone_provider_mounts_a_nested_zip_through_ranges() {
+    let inner = std::fs::read(snapshot().path()).unwrap();
+    let mut outer = NamedTempFile::new().unwrap();
+    {
+        let mut writer = ZipArchiveWriter::new(&mut outer);
+        let (mut output, config) = writer.new_file("inner.zip").start().unwrap();
+        let mut data = config.wrap(&mut output);
+        data.write_all(&inner).unwrap();
+        let (_, descriptor) = data.finish().unwrap();
+        output.finish(descriptor).unwrap();
+        writer.finish().unwrap();
+    }
+    outer.flush().unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let source =
+        PluginFile::open(provider(&outer), "/inner.zip".into(), cancelled.clone()).unwrap();
+    let command = Command::new(env!("CARGO_BIN_EXE_xcmd-plugin-zip"));
+    let host = Arc::new(
+        PluginHost::spawn_with_ranges(command, source, cancelled, Arc::new(|| {})).unwrap(),
+    );
+    let mut file =
+        PluginFile::open(host, "/two.txt".into(), Arc::new(AtomicBool::new(false))).unwrap();
+    let mut bytes = [0; 3];
+    file.read_at(0, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"two");
+}
+
+#[test]
+fn failed_provider_start_discards_the_snapshot() {
+    let staged = mount::snapshot(
+        &mut xcmd_core::view::source::MemSource(b"not a zip".to_vec()),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let path = staged.path().to_owned();
+    let command = Command::new(env!("CARGO_BIN_EXE_xcmd-plugin-zip"));
+    assert!(PluginHost::spawn_with_snapshot(command, staged, Arc::new(|| {})).is_err());
+    assert!(!path.exists());
+}
+
+#[test]
+fn rejects_invalid_paths_revisions_and_ranges() {
+    let snapshot = snapshot();
+    let host = provider(&snapshot);
+    let id = host.next_id();
+    let bad_path = responses(
+        &host,
+        Request::List {
+            id,
+            path: "../../outside".into(),
+            base: Some("/".into()),
+        },
+    );
+    assert!(
+        matches!(&bad_path[0], Response::Error { code: Some(code), .. } if code == code::INVALID_PATH)
+    );
+
+    let id = host.next_id();
+    let metadata = responses(
+        &host,
+        Request::Read {
+            id,
+            path: "/two.txt".into(),
+            offset: 0,
+            length: 0,
+            revision: None,
+        },
+    );
+    let revision = match &metadata[0] {
+        Response::Data { revision, .. } => revision.clone(),
+        _ => panic!("missing metadata"),
+    };
+    for (offset, length, revision) in [(0, 1, "wrong".to_owned()), (2, 2, revision)] {
+        let id = host.next_id();
+        let result = responses(
+            &host,
+            Request::Read {
+                id,
+                path: "/two.txt".into(),
+                offset,
+                length,
+                revision: Some(revision),
+            },
+        );
+        assert!(matches!(&result[0], Response::Error { .. }));
+    }
+}

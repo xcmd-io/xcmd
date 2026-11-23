@@ -35,6 +35,8 @@ const CLICK: Sense = Sense::CLICK;
 /// Identifies a background task for cancelling.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum TaskId {
+    /// Opening a container, by its tab uid.
+    Mount(u64),
     /// Reading a folder: the `list` request id.
     List(u64),
     /// Reading lazy column values (e.g. Version) for a tab, by its uid.

@@ -1,0 +1,599 @@
+//! Read-only protocol provider for a snapshot or revision-pinned archive source.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, TryLockError};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use rawzip::ReaderAt;
+use xcmd_protocol::{
+    code, op, ColumnDef, ColumnType, Entry, Kind, NameRules, PluginInfo, Request, Response, Value,
+    MAX_READ_BYTES, PROTOCOL_VERSION,
+};
+
+use crate::Archive;
+
+const BATCH_SIZE: usize = 256;
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+type Jobs = Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>;
+
+fn info() -> PluginInfo {
+    PluginInfo {
+        name: "ZIP archive".into(),
+        protocol: PROTOCOL_VERSION,
+        sep: "/".into(),
+        home: "/".into(),
+        columns: vec![
+            ColumnDef::new("name", "Name", ColumnType::Name),
+            ColumnDef::new("ext", "Ext", ColumnType::Ext),
+            ColumnDef::new("size", "Size", ColumnType::Size),
+        ],
+        ops: vec![op::READ.into()],
+        names: NameRules::basic("/"),
+        local: false,
+    }
+}
+
+fn send(response: Response) {
+    let mut stdout = io::stdout().lock();
+    if writeln!(stdout, "{}", response.to_line())
+        .and_then(|_| stdout.flush())
+        .is_err()
+    {
+        std::process::exit(0);
+    }
+}
+
+fn done(id: u64, path: Option<String>, parent: Option<String>) -> Response {
+    Response::Done {
+        id,
+        path,
+        parent,
+        name: None,
+    }
+}
+
+fn cancelled(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"))
+    } else {
+        Ok(())
+    }
+}
+
+fn error(id: u64, error: io::Error) -> Response {
+    let code = match error.kind() {
+        io::ErrorKind::Interrupted => Some(code::CANCELLED),
+        io::ErrorKind::NotFound => Some(code::NOT_FOUND),
+        io::ErrorKind::PermissionDenied => Some(code::ACCESS_DENIED),
+        io::ErrorKind::Unsupported => Some(code::UNSUPPORTED),
+        io::ErrorKind::InvalidInput => Some(code::INVALID_PATH),
+        _ => None,
+    };
+    Response::Error {
+        id,
+        message: error.to_string(),
+        code: code.map(str::to_owned),
+    }
+}
+
+fn normalize(path: &str, base: Option<&str>) -> io::Result<String> {
+    if path.contains(['\\', '\0']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid archive path",
+        ));
+    }
+    let mut parts = Vec::new();
+    if !path.starts_with('/') {
+        let base = base.unwrap_or("/");
+        if !base.starts_with('/') || base.contains(['\\', '\0']) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid archive base path",
+            ));
+        }
+        for part in base.split('/').filter(|part| !part.is_empty()) {
+            if matches!(part, "." | "..") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid archive base path",
+                ));
+            }
+            parts.push(part);
+        }
+    }
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Archive path escapes its root",
+                    ));
+                }
+            }
+            _ => parts.push(part),
+        }
+    }
+    Ok(format!("/{}", parts.join("/")))
+}
+
+fn parent(path: &str) -> Option<String> {
+    if path == "/" {
+        None
+    } else {
+        let index = path.rfind('/').expect("normalized archive path");
+        Some(if index == 0 {
+            "/".into()
+        } else {
+            path[..index].into()
+        })
+    }
+}
+
+fn list<R: ReaderAt>(
+    archive: &Archive<R>,
+    id: u64,
+    path: &str,
+    base: Option<&str>,
+    cancel: &AtomicBool,
+    send: &impl Fn(Response),
+) -> io::Result<()> {
+    let path = normalize(path, base)?;
+    let parent = parent(&path);
+    send(Response::Location {
+        id,
+        path: path.clone(),
+        parent: parent.clone(),
+    });
+    let relative = path.trim_start_matches('/');
+    if !relative.is_empty()
+        && !archive
+            .entries
+            .get(relative)
+            .is_some_and(|entry| entry.directory)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Archive folder not found",
+        ));
+    }
+    let prefix = if relative.is_empty() {
+        String::new()
+    } else {
+        format!("{relative}/")
+    };
+    let mut items = Vec::with_capacity(BATCH_SIZE);
+    for entry in archive
+        .entries
+        .range(prefix.clone()..)
+        .map(|(_, entry)| entry)
+    {
+        cancelled(cancel)?;
+        let Some(name) = entry.path.strip_prefix(&prefix) else {
+            break;
+        };
+        if name.is_empty() || name.contains('/') {
+            continue;
+        }
+        let size = i64::try_from(entry.size).map_err(|_| {
+            io::Error::new(io::ErrorKind::Unsupported, "ZIP entry is too large to list")
+        })?;
+        items.push(Entry {
+            name: name.into(),
+            kind: if entry.directory {
+                Kind::Dir
+            } else {
+                Kind::File
+            },
+            hidden: name.starts_with('.'),
+            link: false,
+            values: vec![if entry.directory {
+                Value::Null
+            } else {
+                Value::Int(size)
+            }],
+        });
+        if items.len() == BATCH_SIZE {
+            send(Response::Items {
+                id,
+                items: std::mem::take(&mut items),
+            });
+        }
+    }
+    if !items.is_empty() {
+        send(Response::Items { id, items });
+    }
+    cancelled(cancel)?;
+    send(done(id, Some(path), parent));
+    Ok(())
+}
+
+struct CachedEntry {
+    path: String,
+    file: File,
+}
+
+struct CancelWriter<'a> {
+    file: &'a mut File,
+    cancel: &'a AtomicBool,
+    progress: &'a AtomicU64,
+}
+
+impl Write for CancelWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        cancelled(self.cancel)?;
+        let written = self.file.write(data)?;
+        self.progress.fetch_add(written as u64, Ordering::Relaxed);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        cancelled(self.cancel)?;
+        self.file.flush()
+    }
+}
+
+fn progress(id: u64, path: Option<&str>, bytes: u64, total_bytes: Option<u64>) -> Response {
+    Response::Progress {
+        id,
+        done: 0,
+        total: None,
+        bytes,
+        total_bytes,
+        current: path.map(str::to_owned),
+        skipped: 0,
+        waiting: None,
+    }
+}
+
+fn with_progress<T>(
+    id: u64,
+    path: Option<&str>,
+    total_bytes: Option<u64>,
+    interval: Duration,
+    send: &(impl Fn(Response) + Sync),
+    work: impl FnOnce(&AtomicU64) -> io::Result<T>,
+) -> io::Result<T> {
+    let bytes = AtomicU64::new(0);
+    thread::scope(|scope| {
+        let (stop, receiver) = mpsc::channel::<()>();
+        let progress_bytes = &bytes;
+        let reporter = thread::Builder::new()
+            .name("zip-read-progress".into())
+            .spawn_scoped(scope, move || {
+                while receiver.recv_timeout(interval) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    send(progress(
+                        id,
+                        path,
+                        progress_bytes.load(Ordering::Relaxed),
+                        total_bytes,
+                    ));
+                }
+            })?;
+        let result = work(&bytes);
+        drop(stop);
+        reporter
+            .join()
+            .map_err(|_| io::Error::other("ZIP progress reporter failed"))?;
+        result
+    })
+}
+
+fn read<R: ReaderAt>(
+    archive: &Archive<R>,
+    id: u64,
+    path: &str,
+    offset: u64,
+    length: u64,
+    revision: Option<&str>,
+    snapshot_revision: &str,
+    cache: &Mutex<Option<CachedEntry>>,
+    cancel: &AtomicBool,
+    send: &(impl Fn(Response) + Sync),
+) -> io::Result<()> {
+    if length > MAX_READ_BYTES || (length == 0 && (offset != 0 || revision.is_some())) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid archive read request",
+        ));
+    }
+    let path = normalize(path, None)?;
+    let entry = archive
+        .entries
+        .get(path.trim_start_matches('/'))
+        .filter(|entry| !entry.directory)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Archive file not found"))?;
+    if entry.size > i64::MAX as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "ZIP entry is too large to read",
+        ));
+    }
+    let expected_revision = format!("{snapshot_revision}:{path}");
+    if length != 0 && revision != Some(expected_revision.as_str()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Archive file revision does not match",
+        ));
+    }
+    let end = offset
+        .checked_add(length)
+        .filter(|end| *end <= entry.size)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Archive read range exceeds file size",
+            )
+        })?;
+    cancelled(cancel)?;
+    let mut bytes = Vec::new();
+    if length != 0 {
+        let mut last_progress = Instant::now();
+        let mut cache = loop {
+            cancelled(cancel)?;
+            match cache.try_lock() {
+                Ok(cache) => break cache,
+                Err(TryLockError::WouldBlock) => {
+                    if last_progress.elapsed() >= PROGRESS_INTERVAL {
+                        send(progress(id, Some(&path), 0, Some(entry.size)));
+                        last_progress = Instant::now();
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err(io::Error::other("ZIP read cache failed"))
+                }
+            }
+        };
+        if !cache
+            .as_ref()
+            .is_some_and(|cached| cached.path == entry.path)
+        {
+            let mut file = tempfile::tempfile()?;
+            with_progress(
+                id,
+                Some(&path),
+                Some(entry.size),
+                PROGRESS_INTERVAL,
+                send,
+                |progress| {
+                    archive.read_file(
+                        &entry.path,
+                        &mut CancelWriter {
+                            file: &mut file,
+                            cancel,
+                            progress,
+                        },
+                        u64::MAX,
+                    )
+                },
+            )?;
+            *cache = Some(CachedEntry {
+                path: entry.path.clone(),
+                file,
+            });
+        }
+        let file = &mut cache.as_mut().expect("cache populated").file;
+        file.seek(SeekFrom::Start(offset))?;
+        bytes.resize((end - offset) as usize, 0);
+        file.read_exact(&mut bytes)?;
+    }
+    cancelled(cancel)?;
+    send(Response::Data {
+        id,
+        size: entry.size,
+        revision: expected_revision,
+        data: STANDARD.encode(bytes),
+    });
+    send(done(id, None, None));
+    Ok(())
+}
+
+/// Serves a read-only ZIP provider from a privately owned, immutable snapshot.
+/// The caller must keep the snapshot unchanged until this process exits.
+pub fn run(snapshot: &Path) -> io::Result<()> {
+    let stdin = io::stdin();
+    serve(stdin.lock().lines(), || File::open(snapshot))
+}
+
+/// Serves a ZIP over a private range connection supplied by xcmd.
+pub fn run_ranges() -> io::Result<()> {
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+    let config = lines
+        .next()
+        .ok_or_else(|| io::Error::other("Missing ZIP range configuration"))??;
+    serve(lines, || crate::range::RangeSource::connect(&config))
+}
+
+fn serve<R, F>(
+    mut lines: impl Iterator<Item = io::Result<String>>,
+    open_source: F,
+) -> io::Result<()>
+where
+    R: Read + Seek + Send + 'static,
+    F: FnOnce() -> io::Result<R>,
+{
+    let hello_id = loop {
+        let Some(line) = lines.next() else {
+            return Ok(());
+        };
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        match Request::from_line(&line) {
+            Ok(Request::Hello { id, .. }) => break id,
+            Ok(request) => {
+                send(Response::error(
+                    request.id(),
+                    code::UNSUPPORTED,
+                    "Hello must be the first request",
+                ));
+                return Ok(());
+            }
+            Err(error) => eprintln!("xcmd-plugin-zip: bad request: {error}"),
+        }
+    };
+    let opened = with_progress(hello_id, None, None, PROGRESS_INTERVAL, &send, |_| {
+        open_source().and_then(crate::open)
+    });
+    let archive = match opened {
+        Ok(archive) => Arc::new(archive),
+        Err(failure) => {
+            send(error(hello_id, failure));
+            return Ok(());
+        }
+    };
+    let timestamp = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(time) => time.as_nanos(),
+        Err(failure) => {
+            send(error(
+                hello_id,
+                io::Error::other(format!("Cannot create ZIP revision: {failure}")),
+            ));
+            return Ok(());
+        }
+    };
+    send(Response::Hello {
+        id: hello_id,
+        info: Box::new(info()),
+    });
+    let revision = Arc::new(format!("zip-{}-{timestamp}", std::process::id()));
+    let cache = Arc::new(Mutex::new(None));
+    let jobs: Jobs = Arc::default();
+    for line in lines {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let request = match Request::from_line(&line) {
+            Ok(request) => request,
+            Err(error) => {
+                eprintln!("xcmd-plugin-zip: bad request: {error}");
+                continue;
+            }
+        };
+        match request {
+            Request::Hello { id, .. } => send(Response::Hello {
+                id,
+                info: Box::new(info()),
+            }),
+            Request::Cancel { target, .. } => {
+                if let Some(flag) = jobs.lock().unwrap().get(&target) {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            Request::Answer { .. } => {}
+            Request::List { .. } | Request::Read { .. } => {
+                let id = request.id();
+                let cancel = Arc::new(AtomicBool::new(false));
+                {
+                    let mut running = jobs.lock().unwrap();
+                    if running.contains_key(&id) {
+                        send(Response::error(
+                            id,
+                            code::INVALID_PATH,
+                            "Request ID is already in use",
+                        ));
+                        continue;
+                    }
+                    running.insert(id, cancel.clone());
+                }
+                let archive = archive.clone();
+                let revision = revision.clone();
+                let cache = cache.clone();
+                let running = jobs.clone();
+                let spawned = thread::Builder::new()
+                    .name(format!("zip-{id}"))
+                    .spawn(move || {
+                        let result = match request {
+                            Request::List { path, base, .. } => {
+                                list(&archive, id, &path, base.as_deref(), &cancel, &send)
+                            }
+                            Request::Read {
+                                path,
+                                offset,
+                                length,
+                                revision: requested,
+                                ..
+                            } => read(
+                                &archive,
+                                id,
+                                &path,
+                                offset,
+                                length,
+                                requested.as_deref(),
+                                &revision,
+                                &cache,
+                                &cancel,
+                                &send,
+                            ),
+                            _ => unreachable!(),
+                        };
+                        if let Err(failure) = result {
+                            send(error(id, failure));
+                        }
+                        running.lock().unwrap().remove(&id);
+                    });
+                if let Err(failure) = spawned {
+                    jobs.lock().unwrap().remove(&id);
+                    send(error(id, failure));
+                }
+            }
+            other => send(Response::error(
+                other.id(),
+                code::UNSUPPORTED,
+                "Operation is not supported by the ZIP provider",
+            )),
+        }
+    }
+    for flag in jobs.lock().unwrap().values() {
+        flag.store(true, Ordering::Release);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_work_reports_progress_before_returning() {
+        let responses = Mutex::new(Vec::new());
+        with_progress(
+            42,
+            Some("/large"),
+            Some(100),
+            Duration::from_millis(10),
+            &|response| {
+                responses.lock().unwrap().push(response);
+            },
+            |bytes| {
+                bytes.store(25, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(80));
+                Ok(())
+            },
+        )
+        .unwrap();
+        let responses = responses.lock().unwrap();
+        assert!(responses.iter().any(|response| matches!(
+            response,
+            Response::Progress {
+                id: 42,
+                bytes: 25,
+                total_bytes: Some(100),
+                ..
+            }
+        )));
+    }
+}

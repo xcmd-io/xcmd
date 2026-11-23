@@ -1,0 +1,315 @@
+//! File copies between independent plugin path spaces.
+
+use std::collections::HashSet;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use xcmd_core::host::PluginHost;
+use xcmd_core::path;
+use xcmd_core::view::source::{ByteSource, LocalFile, PluginFile};
+use xcmd_protocol::{code, op, Entry, Kind, Request, Response};
+
+pub struct Copy<'a> {
+    pub id: u64,
+    pub source: Arc<PluginHost>,
+    pub destination: Arc<PluginHost>,
+    pub dir: &'a str,
+    pub dst: &'a str,
+    pub names: &'a [String],
+    pub folders: &'a [String],
+    pub rename_to: Option<&'a str>,
+    pub moving: bool,
+    pub cancelled: Arc<AtomicBool>,
+}
+
+pub struct TreeEntry {
+    pub source: String,
+    pub destination: String,
+    pub directory: bool,
+}
+
+pub(crate) enum Removal {
+    File { path: String, revision: String },
+    Directory { path: String },
+}
+
+pub(crate) fn remove_copied(host: &Arc<PluginHost>, entries: Vec<Removal>, cancel: &AtomicBool) -> io::Result<()> {
+    for entry in entries.into_iter().rev() {
+        cancelled(cancel)?;
+        let id = host.next_id();
+        let request = match entry {
+            Removal::File { path, revision } => Request::RemoveIfRevision { id, path, revision },
+            Removal::Directory { path } => Request::RemoveEmptyDir { id, path },
+        };
+        let mut replies = host.request(&request)?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(io::Error::other("Move cancelled while removing a source; removal outcome may be uncertain"));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "Source removal timed out; its outcome may be uncertain"));
+            }
+            match replies.recv_timeout(Duration::from_millis(100)) {
+                Ok(Response::Done { .. }) => break,
+                Ok(Response::Error { message, .. }) => return Err(io::Error::other(message)),
+                Ok(_) => return Err(io::Error::other("Unexpected source removal response; its outcome may be uncertain")),
+                Err(RecvTimeoutError::Disconnected) => return Err(io::Error::other("Plugin stopped during source removal; its outcome may be uncertain")),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cancelled(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        Err(io::Error::new(io::ErrorKind::Interrupted, "Transfer cancelled"))
+    } else {
+        Ok(())
+    }
+}
+
+fn list(host: &Arc<PluginHost>, dir: &str, cancel: &AtomicBool) -> io::Result<Vec<Entry>> {
+    if host.info.local {
+        return std::fs::read_dir(dir)?.map(|entry| {
+            cancelled(cancel)?;
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if !kind.is_file() && !kind.is_dir() && !kind.is_symlink() {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "Copying special files between plugins is not supported"));
+            }
+            let name = entry.file_name().into_string()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Filename is not Unicode"))?;
+            Ok(Entry {
+                name,
+                kind: if kind.is_dir() { Kind::Dir } else { Kind::File },
+                hidden: false,
+                link: kind.is_symlink(),
+                values: Vec::new(),
+            })
+        }).collect();
+    }
+    let id = host.next_id();
+    let mut replies = host.request(&Request::List { id, path: dir.to_owned(), base: None })?;
+    let mut entries = Vec::new();
+    let mut deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        cancelled(cancel)?;
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "Plugin folder listing timed out"));
+        }
+        match replies.recv_timeout(Duration::from_millis(100)) {
+            Ok(Response::Items { items, .. }) => {
+                entries.extend(items);
+                deadline = Instant::now() + Duration::from_secs(30);
+            }
+            Ok(Response::Location { .. }) => {}
+            Ok(Response::Done { .. }) => return Ok(entries),
+            Ok(Response::Error { message, .. }) => return Err(io::Error::other(message)),
+            Ok(_) => return Err(io::Error::other("Unexpected folder listing response")),
+            Err(RecvTimeoutError::Disconnected) => return Err(io::Error::other("Plugin stopped while listing a folder")),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+fn check_component(name: &str, sep: &str, rules: &xcmd_protocol::NameRules) -> io::Result<()> {
+    rules.check(name).map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    if !sep.is_empty() && name.contains(sep) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Filename contains a path separator"));
+    }
+    Ok(())
+}
+
+/// Enumerates before writing, rejecting links and ambiguous plugin listings.
+pub fn tree(
+    host: &Arc<PluginHost>,
+    dir: &str,
+    name: &str,
+    destination: &str,
+    destination_sep: &str,
+    rules: &xcmd_protocol::NameRules,
+    cancel: &AtomicBool,
+) -> io::Result<Vec<TreeEntry>> {
+    let entries = list(host, dir, cancel)?;
+    let mut roots = entries.into_iter().filter(|entry| entry.name == name);
+    let root = roots.next().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Source item no longer exists"))?;
+    if roots.next().is_some() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Source listing contains duplicate names"));
+    }
+    let mut pending = vec![(path::join(dir, name, &host.info.sep), destination.to_owned(), root)];
+    let mut tree = Vec::new();
+    while let Some((source, destination, entry)) = pending.pop() {
+        cancelled(cancel)?;
+        check_component(&entry.name, &host.info.sep, &host.info.names)?;
+        if entry.link {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "Copying symbolic links between plugins is not supported"));
+        }
+        let directory = entry.is_dir();
+        if directory {
+            let children = list(host, &source, cancel)?;
+            let mut seen = HashSet::new();
+            for child in children.into_iter().rev() {
+                check_component(&child.name, &host.info.sep, &host.info.names)?;
+                check_component(&child.name, destination_sep, rules)?;
+                if !seen.insert(child.name.clone()) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Source listing contains duplicate names"));
+                }
+                pending.push((path::join(&source, &child.name, &host.info.sep), path::join(&destination, &child.name, destination_sep), child));
+            }
+        }
+        tree.push(TreeEntry { source, destination, directory });
+    }
+    Ok(tree)
+}
+
+fn create_directory(host: &Arc<PluginHost>, path: &str, cancel: &AtomicBool) -> io::Result<()> {
+    cancelled(cancel)?;
+    if host.info.local {
+        return std::fs::create_dir(path);
+    }
+    if !host.info.supports(op::MKDIR) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "Destination plugin cannot create folders"));
+    }
+    let parent = xcmd_core::path::parent(path, &host.info.sep)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Destination has no parent"))?;
+    let name = xcmd_core::path::file_name(path, &host.info.sep);
+    if name.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Destination has no name"));
+    }
+    let id = host.next_id();
+    let mut replies = host.request(&Request::Mkdir { id, path: parent, name })?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        cancelled(cancel)?;
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "Creating a destination folder timed out"));
+        }
+        match replies.recv_timeout(Duration::from_millis(100)) {
+            Ok(Response::Done { .. }) => return Ok(()),
+            Ok(Response::Error { message, .. }) => return Err(io::Error::other(message)),
+            Ok(Response::Items { .. }) => {}
+            Ok(_) => return Err(io::Error::other("Unexpected create-folder response")),
+            Err(RecvTimeoutError::Disconnected) => return Err(io::Error::other("Plugin stopped while creating a folder")),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+pub fn copy(request: Copy<'_>, send: impl Fn(Response)) {
+    let mut partially_written = false;
+    let conditional_move = request.moving && request.source.info.supports(op::REMOVE_IF_REVISION);
+    let mut local_move = (request.moving && request.source.info.local).then(crate::local_move::LocalMove::new);
+    let result = (|| {
+        if request.destination.info.local && !Path::new(request.dst).is_absolute() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Destination folder must be an absolute path"));
+        }
+        if !request.destination.info.local && !request.dst.starts_with(&request.destination.info.sep) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Destination folder must be an absolute plugin path"));
+        }
+        let mut bytes = 0u64;
+        let mut removals = Vec::new();
+        for (index, name) in request.names.iter().enumerate() {
+            if request.cancelled.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Transfer cancelled"));
+            }
+            let target = request.rename_to.unwrap_or(name);
+            check_component(target, &request.destination.info.sep, &request.destination.info.names)?;
+            let target_path = path::join(request.dst, target, &request.destination.info.sep);
+            let entries = tree(&request.source, request.dir, name, &target_path, &request.destination.info.sep, &request.destination.info.names, &request.cancelled)?;
+            if entries[0].directory != request.folders.contains(name) {
+                return Err(io::Error::other("Source item changed type before copying"));
+            }
+            if let Some(local) = &mut local_move {
+                local.add_root(Path::new(&entries[0].source));
+                if request.destination.info.local {
+                    local.check_destination(Path::new(request.dst))?;
+                }
+            }
+            for entry in entries {
+                cancelled(&request.cancelled)?;
+                if entry.directory {
+                    create_directory(&request.destination, &entry.destination, &request.cancelled)?;
+                    partially_written = true;
+                    if conditional_move {
+                        removals.push(Removal::Directory { path: entry.source });
+                    } else if let Some(local) = &mut local_move {
+                        local.add(Path::new(&entry.source), None)?;
+                    }
+                    continue;
+                }
+                let snapshot;
+                let mut source: Box<dyn ByteSource> = if request.source.info.local {
+                    snapshot = xcmd_core::mount::local_snapshot(Path::new(&entry.source), &request.cancelled)?;
+                    if let Some(local) = &mut local_move {
+                        local.add(Path::new(&entry.source), Some(snapshot.reopen()?))?;
+                    }
+                    Box::new(LocalFile::open(snapshot.path())?)
+                } else {
+                    let file = PluginFile::open(request.source.clone(), entry.source.clone(), request.cancelled.clone())?;
+                    if conditional_move {
+                        removals.push(Removal::File { path: entry.source, revision: file.revision().to_owned() });
+                    }
+                    Box::new(file)
+                };
+                if request.destination.info.local {
+                    xcmd_core::transfer::create_local(Path::new(&entry.destination), source.as_mut(), &request.cancelled)?;
+                } else {
+                    xcmd_core::transfer::write(&request.destination, &entry.destination, None, source.as_mut(), &request.cancelled)?;
+                }
+                bytes = bytes.saturating_add(source.len());
+                partially_written = true;
+            }
+            if !request.moving {
+                send(Response::Item { id: request.id, name: name.clone(), to: Some(target.to_owned()) });
+            }
+            send(Response::Progress {
+                id: request.id,
+                done: index as u64 + 1,
+                total: Some(request.names.len() as u64),
+                bytes,
+                total_bytes: None,
+                current: Some(name.clone()),
+                skipped: 0,
+                waiting: None,
+            });
+        }
+        if conditional_move || local_move.is_some() {
+            if let Some(local) = local_move {
+                local.remove(&request.cancelled)
+                    .map_err(|error| io::Error::other(format!("{error}; copied items remain at the destination")))?;
+            } else {
+                remove_copied(&request.source, removals, &request.cancelled)
+                    .map_err(|error| io::Error::other(format!("{error}; copied items remain at the destination and source removal may be partial")))?;
+            }
+            for name in request.names {
+                send(Response::Item { id: request.id, name: name.clone(), to: Some(request.rename_to.unwrap_or(name).to_owned()) });
+            }
+        }
+        Ok(())
+    })();
+    send(match result {
+        Ok(()) => Response::Done { id: request.id, path: Some(request.dst.to_owned()), parent: None, name: None },
+        Err(error) => Response::Error {
+            id: request.id,
+            code: match error.kind() {
+                io::ErrorKind::Interrupted if partially_written => None,
+                io::ErrorKind::Interrupted => Some(code::CANCELLED.into()),
+                io::ErrorKind::AlreadyExists => Some(code::EXISTS.into()),
+                io::ErrorKind::NotFound => Some(code::NOT_FOUND.into()),
+                io::ErrorKind::PermissionDenied => Some(code::ACCESS_DENIED.into()),
+                _ => None,
+            },
+            message: if partially_written {
+                format!("{error}; the destination may contain partially copied items")
+            } else {
+                error.to_string()
+            },
+        },
+    });
+}

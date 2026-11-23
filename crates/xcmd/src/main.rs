@@ -2,6 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod cross_transfer;
+mod local_move;
+mod zip_writeback;
 mod op_dlg;
 mod os_drag;
 mod os_open;
@@ -37,10 +40,29 @@ fn main() -> Result<(), eframe::Error> {
     // `xcmd --plugin local` turns this executable into the local file system
     // plugin process. The app uses this when the standalone
     // `xcmd-plugin-local` executable is not installed next to it.
-    let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("--plugin") {
-        match args.get(2).map(String::as_str) {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|arg| arg == "--plugin") {
+        match args.get(2).and_then(|arg| arg.to_str()) {
             Some("local") => xcmd_plugin_local::run(),
+            Some("zip") => {
+                match args.get(3) {
+                    Some(path) if args.len() == 4 => {
+                        let result = if path == "--range" {
+                            xcmd_plugin_zip::run_ranges()
+                        } else {
+                            xcmd_plugin_zip::run(std::path::Path::new(path))
+                        };
+                        if let Err(error) = result {
+                            eprintln!("xcmd: cannot open ZIP snapshot: {error}");
+                            std::process::exit(1);
+                        }
+                    }
+                    _ => {
+                        eprintln!("xcmd: ZIP plugin requires one snapshot path");
+                        std::process::exit(1);
+                    }
+                }
+            }
             other => eprintln!("xcmd: unknown built-in plugin {other:?}"),
         }
         return Ok(());

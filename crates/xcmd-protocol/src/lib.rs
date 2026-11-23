@@ -38,6 +38,10 @@ pub mod code {
 pub mod op {
     /// Read bytes of a file (`read`).
     pub const READ: &str = "read";
+    /// Stage and conditionally commit file bytes (`write_*`).
+    pub const WRITE: &str = "write";
+    /// Remove a file only if its revision matches, and remove empty folders.
+    pub const REMOVE_IF_REVISION: &str = "remove_if_revision";
     /// Create a folder (`mkdir`).
     pub const MKDIR: &str = "mkdir";
     /// Rename an item within its folder (`rename`).
@@ -58,6 +62,8 @@ pub mod op {
 
 /// Maximum bytes requested in a single `read`.
 pub const MAX_READ_BYTES: u64 = 1024 * 1024;
+/// Maximum decoded bytes in a single `write_chunk`.
+pub const MAX_WRITE_BYTES: u64 = 1024 * 1024;
 
 /// Kinds of [`Root`]: what a place is. (xcmd shows every place as a
 /// folder; the kind is for later uses, such as ejecting a USB stick.)
@@ -702,6 +708,18 @@ pub enum Request {
     Size { id: u64, path: String, names: Vec<String> },
     /// Reads a bounded range, or metadata alone when `length` is zero.
     Read { id: u64, path: String, offset: u64, length: u64, revision: Option<String> },
+    /// Starts a staged write. The request id identifies the transaction.
+    WriteBegin { id: u64, path: String, size: u64, revision: Option<String> },
+    /// Appends base64-encoded bytes at the current staged offset.
+    WriteChunk { id: u64, offset: u64, data: String },
+    /// Atomically commits a completed staged write.
+    WriteCommit { id: u64 },
+    /// Discards an uncommitted staged write.
+    WriteAbort { id: u64 },
+    /// Removes exactly the file revision that was copied.
+    RemoveIfRevision { id: u64, path: String, revision: String },
+    /// Removes an empty folder without deleting its children.
+    RemoveEmptyDir { id: u64, path: String },
     /// Any op this version does not know; plugins answer with an `error`.
     Unknown { id: u64, op: String },
 }
@@ -721,6 +739,12 @@ impl Request {
             | Request::Roots { id }
             | Request::Size { id, .. }
             | Request::Read { id, .. }
+            | Request::WriteBegin { id, .. }
+            | Request::WriteChunk { id, .. }
+            | Request::WriteCommit { id, .. }
+            | Request::WriteAbort { id, .. }
+            | Request::RemoveIfRevision { id, .. }
+            | Request::RemoveEmptyDir { id, .. }
             | Request::Unknown { id, .. } => id,
         }
     }
@@ -798,6 +822,34 @@ impl Request {
                     o.str("revision", revision);
                 }
             }
+            Request::WriteBegin { path, size, revision, .. } => {
+                o.str("op", "write_begin");
+                o.str("path", path);
+                o.int("size", *size as i64);
+                if let Some(revision) = revision {
+                    o.str("revision", revision);
+                }
+            }
+            Request::WriteChunk { offset, data, .. } => {
+                o.str("op", "write_chunk");
+                o.int("offset", *offset as i64);
+                o.str("data", data);
+            }
+            Request::WriteCommit { .. } => {
+                o.str("op", "write_commit");
+            }
+            Request::WriteAbort { .. } => {
+                o.str("op", "write_abort");
+            }
+            Request::RemoveIfRevision { path, revision, .. } => {
+                o.str("op", "remove_if_revision");
+                o.str("path", path);
+                o.str("revision", revision);
+            }
+            Request::RemoveEmptyDir { path, .. } => {
+                o.str("op", "remove_empty_dir");
+                o.str("path", path);
+            }
             Request::Unknown { op, .. } => {
                 o.str("op", op);
             }
@@ -871,6 +923,29 @@ impl Request {
                     _ => return Err("invalid \"revision\"".into()),
                 },
             },
+            "write_begin" => Request::WriteBegin {
+                id,
+                path: s("path").ok_or("missing \"path\"")?,
+                size: v.get("size").and_then(Json::as_u64).ok_or("invalid \"size\"")?,
+                revision: match v.get("revision") {
+                    None | Some(Json::Null) => None,
+                    Some(Json::Str(value)) if !value.is_empty() => Some(value.clone()),
+                    _ => return Err("invalid \"revision\"".into()),
+                },
+            },
+            "write_chunk" => Request::WriteChunk {
+                id,
+                offset: v.get("offset").and_then(Json::as_u64).ok_or("invalid \"offset\"")?,
+                data: s("data").ok_or("missing \"data\"")?,
+            },
+            "write_commit" => Request::WriteCommit { id },
+            "write_abort" => Request::WriteAbort { id },
+            "remove_if_revision" => Request::RemoveIfRevision {
+                id,
+                path: s("path").ok_or("missing \"path\"")?,
+                revision: s("revision").filter(|revision| !revision.is_empty()).ok_or("invalid \"revision\"")?,
+            },
+            "remove_empty_dir" => Request::RemoveEmptyDir { id, path: s("path").ok_or("missing \"path\"")? },
             other => Request::Unknown { id, op: other.to_owned() },
         })
     }
@@ -947,6 +1022,8 @@ pub enum Response {
     Size { id: u64, name: String, bytes: u64, files: u64, folders: u64, complete: bool },
     /// Metadata and base64-encoded bytes from a `read` request.
     Data { id: u64, size: u64, revision: String, data: String },
+    /// A staged write is ready for its next chunk at `offset`.
+    WriteReady { id: u64, offset: u64 },
     /// `{"id":1,"type":"error","code":"access_denied","message":"Access denied"}`
     /// — ends a request. `code` is optional, see [`code`].
     Error { id: u64, message: String, code: Option<String> },
@@ -979,6 +1056,7 @@ impl Response {
             | Response::Roots { id, .. }
             | Response::Size { id, .. }
             | Response::Data { id, .. }
+            | Response::WriteReady { id, .. }
             | Response::Error { id, .. } => id,
         }
     }
@@ -1145,6 +1223,10 @@ impl Response {
                 o.str("revision", revision);
                 o.str("data", data);
             }
+            Response::WriteReady { offset, .. } => {
+                o.str("type", "write_ready");
+                o.int("offset", *offset as i64);
+            }
             Response::Error { message, code, .. } => {
                 o.str("type", "error");
                 if let Some(c) = code {
@@ -1261,6 +1343,10 @@ impl Response {
                 revision: s("revision").ok_or("data without \"revision\"")?,
                 data: s("data").ok_or("data without \"data\"")?,
             },
+            "write_ready" => Response::WriteReady {
+                id,
+                offset: v.get("offset").and_then(Json::as_u64).ok_or("write_ready without valid \"offset\"")?,
+            },
             "roots" => Response::Roots {
                 id,
                 group: s("group").unwrap_or_default(),
@@ -1367,6 +1453,13 @@ mod tests {
             Request::Roots { id: 9 },
             Request::Size { id: 10, path: "/x".into(), names: vec!["a".into(), "b c".into()] },
             Request::Read { id: 11, path: "/bucket/key".into(), offset: 2, length: 3, revision: Some("\"etag\"".into()) },
+            Request::WriteBegin { id: 12, path: "/bucket/key".into(), size: 3, revision: Some("\"etag\"".into()) },
+            Request::WriteBegin { id: 13, path: "/bucket/new".into(), size: 0, revision: None },
+            Request::WriteChunk { id: 12, offset: 0, data: "YWJj".into() },
+            Request::WriteCommit { id: 12 },
+            Request::WriteAbort { id: 13 },
+            Request::RemoveIfRevision { id: 14, path: "/bucket/file".into(), revision: "\"etag\"".into() },
+            Request::RemoveEmptyDir { id: 15, path: "/bucket/folder".into() },
             Request::Copy {
                 id: 8,
                 path: "C:\\a".into(),
@@ -1391,6 +1484,15 @@ mod tests {
         assert!(Request::from_line(r#"{"id":1,"op":"read","path":"/x","offset":0,"length":0,"revision":42}"#).is_err());
         assert!(Response::from_line(r#"{"id":1,"type":"data","size":-1,"revision":"v","data":""}"#).is_err());
         assert!(Response::from_line(r#"{"id":1,"type":"data","size":1,"data":""}"#).is_err());
+    }
+
+    #[test]
+    fn write_messages_reject_invalid_fields() {
+        assert!(Request::from_line(r#"{"id":1,"op":"write_begin","path":"/x","size":-1}"#).is_err());
+        assert!(Request::from_line(r#"{"id":1,"op":"write_begin","path":"/x","size":0,"revision":""}"#).is_err());
+        assert!(Request::from_line(r#"{"id":1,"op":"write_chunk","offset":-1,"data":"AA=="}"#).is_err());
+        assert!(Request::from_line(r#"{"id":1,"op":"remove_if_revision","path":"/x","revision":""}"#).is_err());
+        assert!(Response::from_line(r#"{"id":1,"type":"write_ready","offset":-1}"#).is_err());
     }
 
     #[test]
@@ -1446,6 +1548,7 @@ mod tests {
             Response::Location { id: 1, path: "C:\\Users".into(), parent: Some("C:\\".into()) },
             Response::Location { id: 1, path: "/".into(), parent: None },
             Response::Data { id: 11, size: 3, revision: "\"etag\"".into(), data: "AP8=".into() },
+            Response::WriteReady { id: 12, offset: 3 },
             Response::Done { id: 1, path: Some("/".into()), parent: None, name: None },
             Response::Done { id: 1, path: Some("/a".into()), parent: Some("/".into()), name: None },
             Response::Done { id: 4, path: None, parent: None, name: Some("src".into()) },

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
+use std::io::{Seek, SeekFrom, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,113 @@ use xcmd_protocol::{
     ask, code, root, Choice, Entry, Kind, NameRules, Request, Response, Root, Value,
 };
 
-use crate::{paths, send, Answer, Job};
+use crate::{paths, send, Answer, Job, Writes};
+
+pub struct StagedWrite {
+    path: String,
+    size: u64,
+    revision: Option<String>,
+    received: u64,
+    file: std::fs::File,
+}
+
+pub(crate) fn stage_write(
+    writes: &Writes,
+    id: u64,
+    path: String,
+    size: u64,
+    revision: Option<String>,
+) -> Result<(), Failure> {
+    let mut writes = writes
+        .lock()
+        .map_err(|_| Failure::other("Write staging failed"))?;
+    if writes.remove(&id).is_some() {
+        return Err(Failure::other("Write transaction ID is already in use"));
+    }
+    const MAX_S3_SIZE: u64 = 5 * 1024 * 1024 * 1024 * 1024;
+    if size > MAX_S3_SIZE {
+        return Err(Failure::other("Object exceeds the maximum S3 object size"));
+    }
+    let (_, _, prefix) = location(&path)?;
+    if prefix.strip_suffix('/').is_none_or(str::is_empty) {
+        return Err(Failure::new(code::INVALID_PATH, "A bucket is not a file"));
+    }
+    if revision.as_deref() == Some("") {
+        return Err(Failure::other("A revision must not be empty"));
+    }
+    let file =
+        tempfile::tempfile().map_err(|e| Failure::other(format!("Cannot stage S3 write: {e}")))?;
+    writes.insert(
+        id,
+        StagedWrite {
+            path,
+            size,
+            revision,
+            received: 0,
+            file,
+        },
+    );
+    Ok(())
+}
+
+pub(crate) fn stage_chunk(
+    writes: &Writes,
+    target: u64,
+    offset: u64,
+    data: &str,
+) -> Result<u64, Failure> {
+    let mut writes = writes
+        .lock()
+        .map_err(|_| Failure::other("Write staging failed"))?;
+    let mut stage = writes
+        .remove(&target)
+        .ok_or_else(|| Failure::new(code::NOT_FOUND, "Write transaction not found"))?;
+    let limit = xcmd_protocol::MAX_WRITE_BYTES as usize;
+    if data.len() > limit.div_ceil(3) * 4 {
+        return Err(Failure::other("Write chunk is too large"));
+    }
+    let bytes = STANDARD
+        .decode(data)
+        .map_err(|_| Failure::other("Invalid write chunk encoding"))?;
+    if bytes.is_empty() || bytes.len() > limit {
+        return Err(Failure::other("Invalid write chunk size"));
+    }
+    let end = offset
+        .checked_add(bytes.len() as u64)
+        .filter(|end| offset == stage.received && *end <= stage.size)
+        .ok_or_else(|| Failure::other("Invalid write chunk offset or length"))?;
+    stage.file.write_all(&bytes).map_err(|error| Failure::other(format!("Cannot stage S3 write: {error}")))?;
+    stage.received = end;
+    writes.insert(target, stage);
+    Ok(end)
+}
+
+fn take_write(writes: &Writes, target: u64) -> Result<StagedWrite, Failure> {
+    let mut writes = writes
+        .lock()
+        .map_err(|_| Failure::other("Write staging failed"))?;
+    let stage = writes
+        .remove(&target)
+        .ok_or_else(|| Failure::new(code::NOT_FOUND, "Write transaction not found"))?;
+    let mut stage = stage;
+    if stage.received != stage.size {
+        return Err(Failure::other("Write transaction is incomplete"));
+    }
+    stage
+        .file
+        .flush()
+        .map_err(|e| Failure::other(format!("Cannot flush staged S3 write: {e}")))?;
+    Ok(stage)
+}
+
+pub(crate) fn abort_write(writes: &Writes, target: u64) -> Result<(), Failure> {
+    writes
+        .lock()
+        .map_err(|_| Failure::other("Write staging failed"))?
+        .remove(&target)
+        .ok_or_else(|| Failure::new(code::NOT_FOUND, "Write transaction not found"))?;
+    Ok(())
+}
 
 pub struct Failure {
     code: Option<&'static str>,
@@ -784,6 +891,241 @@ async fn read(
     });
     done(id, None, None, None);
     Ok(())
+}
+
+#[allow(deprecated)]
+async fn commit_write(clients: &Clients, job: &Job, stage: StagedWrite) -> Result<(), Failure> {
+    const PART_SIZE: u64 = 16 * 1024 * 1024;
+    let (_, bucket, prefix) = location(&stage.path)?;
+    let key = prefix
+        .strip_suffix('/')
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| Failure::new(code::INVALID_PATH, "A bucket is not a file"))?;
+    let client = bucket_client(
+        &cancellable(job, client(clients, &stage.path)).await?,
+        job,
+        &bucket,
+    )
+    .await?;
+    validate_destination(&client, job, &bucket, key).await?;
+    let (metadata, tags) = if let Some(revision) = stage.revision.as_deref() {
+        let head = cancellable(job, async {
+            client
+                .head_object()
+                .bucket(&bucket)
+                .key(key)
+                .if_match(revision)
+                .send()
+                .await
+                .map_err(sdk_error)
+        })
+        .await?;
+        if head.e_tag() != Some(revision) {
+            return Err(Failure::other("S3 object changed before the write"));
+        }
+        if head.expires_string().is_some() && head.expires().is_none() {
+            return Err(Failure::other("Cannot preserve the S3 object's expiry"));
+        }
+        let tags = cancellable(job, async {
+            client
+                .get_object_tagging()
+                .bucket(&bucket)
+                .key(key)
+                .send()
+                .await
+                .map_err(sdk_error)
+        })
+        .await?
+        .tag_set()
+        .iter()
+        .map(|tag| {
+            format!(
+                "{}={}",
+                urlencoding::encode(tag.key()),
+                urlencoding::encode(tag.value())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+        (Some(head), (!tags.is_empty()).then_some(tags))
+    } else {
+        (None, None)
+    };
+
+    if stage.size <= PART_SIZE {
+        let body = staged_body(&stage.file, 0, stage.size).await?;
+        let mut put = client.put_object().bucket(&bucket).key(key).body(body);
+        if let Some(head) = &metadata {
+            put = put
+                .set_metadata(head.metadata().cloned())
+                .set_content_type(head.content_type().map(str::to_owned))
+                .set_content_encoding(head.content_encoding().map(str::to_owned))
+                .set_content_language(head.content_language().map(str::to_owned))
+                .set_content_disposition(head.content_disposition().map(str::to_owned))
+                .set_cache_control(head.cache_control().map(str::to_owned))
+                .set_expires(head.expires().cloned())
+                .set_website_redirect_location(head.website_redirect_location().map(str::to_owned))
+                .set_server_side_encryption(head.server_side_encryption().cloned())
+                .set_ssekms_key_id(head.ssekms_key_id().map(str::to_owned))
+                .set_object_lock_mode(head.object_lock_mode().cloned())
+                .set_object_lock_retain_until_date(head.object_lock_retain_until_date().cloned())
+                .set_object_lock_legal_hold_status(head.object_lock_legal_hold_status().cloned())
+                .set_tagging(tags);
+        }
+        put = match &stage.revision {
+            Some(revision) => put.if_match(revision),
+            None => put.if_none_match("*"),
+        };
+        job.check()?;
+        return put.send().await.map(|_| ()).map_err(|error| {
+            let status = error.raw_response().map(|r| r.status().as_u16());
+            let failure = sdk_error(error);
+            if matches!(status, Some(409 | 412)) {
+                failure
+            } else {
+                Failure::other(format!(
+                    "S3 write outcome is uncertain; check the destination: {}",
+                    failure.message
+                ))
+            }
+        });
+    }
+
+    let mut create = client.create_multipart_upload().bucket(&bucket).key(key);
+    if let Some(head) = &metadata {
+        create = create
+            .set_metadata(head.metadata().cloned())
+            .set_content_type(head.content_type().map(str::to_owned))
+            .set_content_encoding(head.content_encoding().map(str::to_owned))
+            .set_content_language(head.content_language().map(str::to_owned))
+            .set_content_disposition(head.content_disposition().map(str::to_owned))
+            .set_cache_control(head.cache_control().map(str::to_owned))
+            .set_expires(head.expires().cloned())
+            .set_website_redirect_location(head.website_redirect_location().map(str::to_owned))
+            .set_server_side_encryption(head.server_side_encryption().cloned())
+            .set_ssekms_key_id(head.ssekms_key_id().map(str::to_owned))
+            .set_object_lock_mode(head.object_lock_mode().cloned())
+            .set_object_lock_retain_until_date(head.object_lock_retain_until_date().cloned())
+            .set_object_lock_legal_hold_status(head.object_lock_legal_hold_status().cloned())
+            .set_tagging(tags);
+    }
+    job.check()?;
+    let upload = create.send().await.map_err(|error| {
+        let failure = sdk_error(error);
+        Failure::other(format!(
+            "Cannot start S3 multipart upload; an upload may require cleanup: {}",
+            failure.message
+        ))
+    })?;
+    let upload_id = upload
+        .upload_id()
+        .ok_or_else(|| Failure::other("S3 omitted the multipart upload ID"))?;
+    let mut committing = false;
+    let result: Result<(), Failure> = async {
+        let part_size = PART_SIZE.max(stage.size.div_ceil(10_000));
+        let mut offset = 0;
+        let mut parts = Vec::new();
+        while offset < stage.size {
+            let length = part_size.min(stage.size - offset);
+            let body = staged_body(&stage.file, offset, length).await?;
+            let number = parts.len() as i32 + 1;
+            let part = cancellable(job, async {
+                client
+                    .upload_part()
+                    .bucket(&bucket)
+                    .key(key)
+                    .upload_id(upload_id)
+                    .part_number(number)
+                    .body(body)
+                    .send()
+                    .await
+                    .map_err(sdk_error)
+            })
+            .await?;
+            let etag = part
+                .e_tag()
+                .ok_or_else(|| Failure::other("S3 omitted the multipart upload ETag"))?;
+            parts.push(
+                CompletedPart::builder()
+                    .part_number(number)
+                    .e_tag(etag)
+                    .build(),
+            );
+            offset += length;
+        }
+        let mut complete = client
+            .complete_multipart_upload()
+            .bucket(&bucket)
+            .key(key)
+            .upload_id(upload_id)
+            .multipart_upload(
+                CompletedMultipartUpload::builder()
+                    .set_parts(Some(parts))
+                    .build(),
+            );
+        complete = match &stage.revision {
+            Some(revision) => complete.if_match(revision),
+            None => complete.if_none_match("*"),
+        };
+        job.check()?;
+        committing = true;
+        complete.send().await.map_err(|error| {
+            let status = error.raw_response().map(|r| r.status().as_u16());
+            let failure = sdk_error(error);
+            if matches!(status, Some(409 | 412)) {
+                committing = false;
+                failure
+            } else {
+                Failure::other(format!(
+                    "S3 write outcome is uncertain; check the destination: {}",
+                    failure.message
+                ))
+            }
+        })?;
+        Ok(())
+    }
+    .await;
+    if let Err(failure) = result {
+        if committing {
+            return Err(failure);
+        }
+        if let Err(error) = client
+            .abort_multipart_upload()
+            .bucket(&bucket)
+            .key(key)
+            .upload_id(upload_id)
+            .send()
+            .await
+        {
+            return Err(Failure::other(format!(
+                "{}; cannot abort multipart upload: {}",
+                failure.message,
+                sdk_error(error).message
+            )));
+        }
+        return Err(failure);
+    }
+    Ok(())
+}
+
+async fn staged_body(
+    file: &std::fs::File,
+    offset: u64,
+    length: u64,
+) -> Result<aws_sdk_s3::primitives::ByteStream, Failure> {
+    use aws_sdk_s3::primitives::{ByteStream, Length};
+    let mut file = file
+        .try_clone()
+        .map_err(|e| Failure::other(format!("Cannot read staged S3 write: {e}")))?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| Failure::other(format!("Cannot seek staged S3 write: {e}")))?;
+    ByteStream::read_from()
+        .file(tokio::fs::File::from_std(file))
+        .offset(offset)
+        .length(Length::Exact(length))
+        .build()
+        .await
+        .map_err(|e| Failure::other(format!("Cannot read staged S3 write: {e}")))
 }
 
 async fn ensure_folder(
@@ -1762,6 +2104,7 @@ async fn transfer(
 pub async fn handle(
     request: Request,
     clients: Clients,
+    writes: Writes,
     job: Arc<Job>,
     mut answers: mpsc::UnboundedReceiver<Answer>,
 ) -> Result<(), Failure> {
@@ -1789,6 +2132,73 @@ pub async fn handle(
                 revision.as_deref(),
             )
             .await
+        }
+        Request::WriteCommit { .. } => {
+            let stage = take_write(&writes, id)?;
+            job.check()?;
+            commit_write(&clients, &job, stage).await?;
+            Ok(())
+        }
+        Request::WriteBegin { .. } | Request::WriteChunk { .. } | Request::WriteAbort { .. } => {
+            Err(Failure::other("Unexpected write staging request"))
+        }
+        Request::RemoveIfRevision { path, revision, .. } => {
+            let bytes = revision.as_bytes();
+            if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"'
+                || !bytes[1..bytes.len() - 1]
+                    .iter()
+                    .all(|&b| b == 0x21 || (0x23..=0x7e).contains(&b) || b >= 0x80)
+            {
+                return Err(Failure::other("Invalid S3 object revision"));
+            }
+            let (_, bucket, prefix) = location(&path)?;
+            let key = prefix
+                .strip_suffix('/')
+                .filter(|key| !key.is_empty())
+                .ok_or_else(|| Failure::new(code::INVALID_PATH, "A bucket is not a file"))?;
+            let client = bucket_client(
+                &cancellable(&job, client(&clients, &path)).await?,
+                &job,
+                &bucket,
+            )
+            .await?;
+            job.check()?;
+            client
+                .delete_object()
+                .bucket(&bucket)
+                .key(key)
+                .if_match(revision)
+                .send()
+                .await
+                .map_err(sdk_error)?;
+            done(id, None, None, None);
+            Ok(())
+        }
+        Request::RemoveEmptyDir { path, .. } => {
+            let (_, bucket, prefix) = location(&path)?;
+            if prefix.is_empty() {
+                return Err(Failure::new(code::INVALID_PATH, "A bucket is not a folder"));
+            }
+            let client = bucket_client(
+                &cancellable(&job, client(&clients, &path)).await?,
+                &job,
+                &bucket,
+            )
+            .await?;
+            let found = objects(&client, &job, &bucket, &prefix).await?;
+            if found.iter().any(|object| object.key != prefix || object.size != 0) {
+                return Err(Failure::other(
+                    "Source folder is no longer empty or has a nonempty marker",
+                ));
+            }
+            if let Some(marker) = found.first() {
+                delete_object(&client, &job, &bucket, marker).await?;
+            }
+            if prefix_exists(&client, &job, &bucket, &prefix).await? {
+                return Err(Failure::other("Source folder changed while it was being removed"));
+            }
+            done(id, None, None, None);
+            Ok(())
         }
         Request::Roots { .. } => {
             let items = profiles()
