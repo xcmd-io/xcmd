@@ -244,7 +244,10 @@ impl State {
             if query.is_empty() { Vec::new() } else { entries.iter().filter(|e| matches(e, &query)).collect() };
 
         // Sidebar.
-        let side = Rect::from_min_max(full.min, pos2(full.left() + SIDEBAR_W, full.bottom()));
+        // Narrower when the window is small in points (zoomed in: the window
+        // keeps its size, so its contents adapt), the body keeping most room.
+        let side_w = SIDEBAR_W.min((full.width() * 0.32).max(110.0));
+        let side = Rect::from_min_max(full.min, pos2(full.left() + side_w, full.bottom()));
         ui.painter().rect_filled(side, 0.0, theme.panel);
         ui.painter().vline(side.right(), side.y_range(), Stroke::new(1.0_f32, theme.border));
         let mut search_focused = false;
@@ -268,36 +271,39 @@ impl State {
                 b.set_label("Settings sections");
             });
             ui.spacing_mut().item_spacing.y = 2.0;
-            ui.scope_builder(UiBuilder::new().accessibility_parent(list_id), |ui| {
-                for (i, s) in Section::ALL.into_iter().enumerate() {
-                    let hits = found.iter().filter(|e| e.section == s).count();
-                    let selected = query.is_empty() && self.section == s;
-                    let dim = !query.is_empty() && hits == 0;
-                    let resp = section_row(
-                        ui,
-                        theme,
-                        s.label(),
-                        selected,
-                        dim,
-                        (!query.is_empty() && hits > 0).then_some(hits),
-                    );
-                    ctx.accesskit_node_builder(resp.id, |b| {
-                        b.set_role(accesskit::Role::Tab);
-                        b.set_label(if query.is_empty() {
-                            s.label().to_owned()
-                        } else {
-                            format!("{}, {}", s.label(), crate::fmt::plural(hits, "result", "results"))
+            // Scrolls when the sections don't fit (zoomed in a lot).
+            egui::ScrollArea::vertical().id_salt("xcmd-settings-sections").auto_shrink([false, false]).show(ui, |ui| {
+                ui.scope_builder(UiBuilder::new().accessibility_parent(list_id), |ui| {
+                    for (i, s) in Section::ALL.into_iter().enumerate() {
+                        let hits = found.iter().filter(|e| e.section == s).count();
+                        let selected = query.is_empty() && self.section == s;
+                        let dim = !query.is_empty() && hits == 0;
+                        let resp = section_row(
+                            ui,
+                            theme,
+                            s.label(),
+                            selected,
+                            dim,
+                            (!query.is_empty() && hits > 0).then_some(hits),
+                        );
+                        ctx.accesskit_node_builder(resp.id, |b| {
+                            b.set_role(accesskit::Role::Tab);
+                            b.set_label(if query.is_empty() {
+                                s.label().to_owned()
+                            } else {
+                                format!("{}, {}", s.label(), crate::fmt::plural(hits, "result", "results"))
+                            });
+                            b.set_selected(selected);
+                            b.set_position_in_set(i + 1);
+                            b.set_size_of_set(Section::ALL.len());
+                            b.add_action(accesskit::Action::Click);
                         });
-                        b.set_selected(selected);
-                        b.set_position_in_set(i + 1);
-                        b.set_size_of_set(Section::ALL.len());
-                        b.add_action(accesskit::Action::Click);
-                    });
-                    if resp.clicked() {
-                        self.section = s;
-                        self.query.clear();
+                        if resp.clicked() {
+                            self.section = s;
+                            self.query.clear();
+                        }
                     }
-                }
+                });
             });
         });
 

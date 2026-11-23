@@ -3617,38 +3617,7 @@ impl XcmdApp {
     /// pinch zooms smoothly. egui itself already keeps Ctrl+wheel from
     /// scrolling the lists.
     fn wheel_zoom(&mut self, ctx: &egui::Context) {
-        let (notches, pinch) = ctx.input(|i| {
-            let (mut notches, mut pinch) = (0.0_f32, 1.0_f32);
-            for e in &i.events {
-                match e {
-                    egui::Event::MouseWheel { unit, delta, modifiers, .. } if modifiers.command || modifiers.ctrl => {
-                        notches += match unit {
-                            egui::MouseWheelUnit::Line => delta.y,
-                            egui::MouseWheelUnit::Page => delta.y * 3.0,
-                            egui::MouseWheelUnit::Point => delta.y / 50.0,
-                        };
-                    }
-                    egui::Event::Zoom(f) => pinch *= f,
-                    _ => {}
-                }
-            }
-            (notches, pinch)
-        });
-        if notches == 0.0 && pinch == 1.0 {
-            return;
-        }
-        // Computed here and set once: egui's zoom value only updates next frame.
-        let mut zoom = ctx.zoom_factor();
-        self.zoom_wheel += notches;
-        let steps = self.zoom_wheel.trunc();
-        if steps != 0.0 {
-            self.zoom_wheel -= steps;
-            zoom = ((zoom + 0.1 * steps) * 10.0).round() / 10.0;
-        }
-        zoom = (zoom * pinch).clamp(MIN_ZOOM, MAX_ZOOM);
-        if (zoom - ctx.zoom_factor()).abs() > 1e-4 {
-            ctx.set_zoom_factor(zoom);
-        }
+        wheel_zoom(ctx, &mut self.zoom_wheel);
     }
 
     fn save_zoom_if_changed(&mut self, ctx: &egui::Context) {
@@ -4542,6 +4511,45 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
         Key::End => M(Move::End),
         _ => return None,
     })
+}
+
+/// Ctrl+mouse wheel in a window (`ctx` while drawing it): one notch = one
+/// 10 % step, like Ctrl+Plus/Minus (and browsers). Pixel-precise
+/// wheels/touchpads step every ~50 px; a touchpad pinch zooms smoothly.
+/// `acc`: wheel movement not yet turned into a step.
+pub fn wheel_zoom(ctx: &egui::Context, acc: &mut f32) {
+    let (notches, pinch) = ctx.input(|i| {
+        let (mut notches, mut pinch) = (0.0_f32, 1.0_f32);
+        for e in &i.events {
+            match e {
+                egui::Event::MouseWheel { unit, delta, modifiers, .. } if modifiers.command || modifiers.ctrl => {
+                    notches += match unit {
+                        egui::MouseWheelUnit::Line => delta.y,
+                        egui::MouseWheelUnit::Page => delta.y * 3.0,
+                        egui::MouseWheelUnit::Point => delta.y / 50.0,
+                    };
+                }
+                egui::Event::Zoom(f) => pinch *= f,
+                _ => {}
+            }
+        }
+        (notches, pinch)
+    });
+    if notches == 0.0 && pinch == 1.0 {
+        return;
+    }
+    // Computed here and set once: egui's zoom value only updates next frame.
+    let mut zoom = ctx.zoom_factor();
+    *acc += notches;
+    let steps = acc.trunc();
+    if steps != 0.0 {
+        *acc -= steps;
+        zoom = ((zoom + 0.1 * steps) * 10.0).round() / 10.0;
+    }
+    zoom = (zoom * pinch).clamp(MIN_ZOOM, MAX_ZOOM);
+    if (zoom - ctx.zoom_factor()).abs() > 1e-4 {
+        ctx.set_zoom_factor(zoom);
+    }
 }
 
 fn update_title(ctx: &egui::Context, path: &str) {

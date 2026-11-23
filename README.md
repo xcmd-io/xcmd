@@ -426,7 +426,9 @@ than the monitor.
 * **Not by colour alone:** the cursor row has an outline as well as a fill,
   hidden files are italic as well as dimmed, and errors start with "Error:".
 * **Text size:** `Ctrl++`, `Ctrl+-`, `Ctrl+0` and `Ctrl`+mouse wheel zoom the whole UI (also in
-  the palette). The zoom level is saved in `settings.ini`.
+  the palette), in whichever window has the keyboard. Dialogs (Settings, Copy, Rename…) grow
+  and shrink with it around their centre, within the screen; the main window and the viewer
+  keep their size, and their contents adapt. The zoom level is saved in `settings.ini`.
 
 Known gaps: Windows High Contrast colours aren't picked up yet, and
 animations (loading spinner, tab-strip scrolling) ignore the OS "reduce

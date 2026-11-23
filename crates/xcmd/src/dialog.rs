@@ -40,18 +40,13 @@ pub struct DialogWindow {
     /// A window the user sizes (with this minimum size), filled edge to
     /// edge by its contents, instead of one that follows their height.
     resizable: Option<Vec2>,
+    /// The zoom factor the window was last sized at (see `show`).
+    zoom: f32,
+    /// Ctrl+wheel movement in the window not yet turned into a zoom step.
+    zoom_wheel: f32,
     /// A window of its own: in the taskbar, can be minimized and maximized,
     /// and not kept in front of the main window.
     standalone: bool,
-    /// A resizable window's size as the user left it, in points.
-    current: Vec2,
-    /// The zoom factor `size` / `current` are measured at. Zooming while the
-    /// window is open resizes it, so it keeps its size in points and its
-    /// contents still fit.
-    zoom: f32,
-    /// When the window was last resized for a zoom change (seconds): its
-    /// reported size is stale until it has followed.
-    rezoomed: Option<f64>,
     /// Frames drawn so far. A new window opens hidden and is shown once
     /// its first frame has been painted, so it never appears empty (white
     /// or black) for a moment, nor at a height that is still adjusting to
@@ -90,10 +85,9 @@ impl DialogWindow {
             owned: false,
             embedded: false,
             resizable: None,
-            standalone: false,
-            current: size,
             zoom: ctx.zoom_factor(),
-            rezoomed: None,
+            zoom_wheel: 0.0,
+            standalone: false,
             frames: 0,
         }
     }
@@ -103,7 +97,6 @@ impl DialogWindow {
     pub fn resizable(mut self, size: Vec2, min: Vec2) -> Self {
         self = self.with_width(size.x);
         self.size = size;
-        self.current = size;
         self.resizable = Some(min);
         self
     }
@@ -133,22 +126,42 @@ impl DialogWindow {
     /// any more, the window closes.
     pub fn show<R>(&mut self, ctx: &Context, env: &WindowEnv<'_>, mut contents: impl FnMut(&mut Ui, bool) -> R) -> Shown<R> {
         let theme = env.theme;
-        let now = ctx.input(|i| i.time);
-        // Never larger than the screen (when zoomed in a lot).
+        // Never larger than the screen (when zoomed in a lot). Applied when
+        // the window opens and when a dialog is resized for a zoom change,
+        // not to every frame: the screen's size in points shrinks as the zoom
+        // grows, and the window would follow it.
         let screen = ctx.input(|i| i.viewport().monitor_size).map(|m| m * 0.95);
         let fit = |v: Vec2| screen.map_or(v, |m| v.min(m));
-        // Zoomed while open: an open window keeps its size in pixels, so in
-        // points it would shrink (or grow) under its contents. Resize it to
-        // the same size in points, as far as the screen allows.
+        if self.frames == 0 {
+            self.size = fit(self.size);
+            self.resizable = self.resizable.map(fit);
+        }
+        // Zoomed while open. A dialog is sized by the app for its contents,
+        // so it scales with them: the same size in points, around its
+        // centre. A window the user arranges (the viewer) keeps its size, as
+        // the main window does, and its contents adapt.
         let zoom = ctx.zoom_factor();
-        if !self.embedded && (zoom - self.zoom).abs() > 1e-4 {
+        if (zoom - self.zoom).abs() > 1e-4 {
+            let ratio = self.zoom / zoom; // old points to new points
             self.zoom = zoom;
-            let size = fit(if self.resizable.is_some() { self.current } else { self.size });
-            ctx.send_viewport_cmd_to(self.viewport, egui::ViewportCommand::InnerSize(size));
-            if let Some(min) = self.resizable {
-                ctx.send_viewport_cmd_to(self.viewport, egui::ViewportCommand::MinInnerSize(fit(min)));
+            if !self.embedded && !self.standalone {
+                // As last reported, in the old zoom's points.
+                let (outer, inner) = ctx.input_for(self.viewport, |i| (i.viewport().outer_rect, i.viewport().inner_rect));
+                let size = fit(match (self.resizable, inner) {
+                    (Some(_), Some(inner)) => inner.size(),
+                    _ => self.size,
+                });
+                ctx.send_viewport_cmd_to(self.viewport, egui::ViewportCommand::InnerSize(size));
+                if let Some(min) = self.resizable {
+                    ctx.send_viewport_cmd_to(self.viewport, egui::ViewportCommand::MinInnerSize(fit(min)));
+                }
+                if let (Some(outer), Some(inner)) = (outer, inner) {
+                    let centre = outer.center().to_vec2() * ratio;
+                    let chrome = (outer.size() - inner.size()) * ratio;
+                    let pos = (centre - (size + chrome) / 2.0).to_pos2();
+                    ctx.send_viewport_cmd_to(self.viewport, egui::ViewportCommand::OuterPosition(pos));
+                }
             }
-            self.rezoomed = Some(now);
         }
         // Hidden until a frame has been painted (see `frames`). A dialog
         // whose height follows its contents gets one more frame, the first
@@ -167,7 +180,7 @@ impl DialogWindow {
             .with_visible(visible)
             .with_title(self.title.clone())
             .with_icon(env.icon.clone())
-            .with_inner_size(fit(self.size))
+            .with_inner_size(self.size)
             .with_resizable(self.resizable.is_some())
             .with_minimize_button(self.standalone)
             .with_maximize_button(self.standalone)
@@ -176,33 +189,28 @@ impl DialogWindow {
             builder = builder.with_position(pos);
         }
         if let Some(min) = self.resizable {
-            builder = builder.with_min_inner_size(fit(min));
+            builder = builder.with_min_inner_size(min);
         }
         let resizable = self.resizable.is_some();
-        let (shown, embedded, height, inner) = ctx.show_viewport_immediate(self.viewport, builder, |ui, class| {
+        let mut zoom_wheel = self.zoom_wheel;
+        let (shown, embedded, height) = ctx.show_viewport_immediate(self.viewport, builder, |ui, class| {
             if class == egui::ViewportClass::EmbeddedWindow {
-                return (Shown { inner: Some(contents(ui, false)), close_requested: false }, true, 0.0, None);
+                return (Shown { inner: Some(contents(ui, false)), close_requested: false }, true, 0.0);
             }
+            // The app's zoom works here too: Ctrl+wheel (Ctrl+Plus / Minus /
+            // 0 egui already handles at the end of every window's frame).
+            crate::app::wheel_zoom(ui.ctx(), &mut zoom_wheel);
             let close_requested = ui.ctx().input(|i| i.viewport().close_requested());
             if resizable {
                 let frame = egui::Frame::NONE.fill(theme.raised);
                 let r = egui::CentralPanel::default().frame(frame).show(ui, |ui| contents(ui, true)).inner;
-                let inner = ui.ctx().input(|i| i.viewport().inner_rect).map(|r| r.size());
-                return (Shown { inner: Some(r), close_requested }, false, 0.0, inner);
+                return (Shown { inner: Some(r), close_requested }, false, 0.0);
             }
             let (r, height) = fill_window(ui, theme, |ui| contents(ui, true));
-            (Shown { inner: Some(r), close_requested }, false, height, None)
+            (Shown { inner: Some(r), close_requested }, false, height)
         });
         self.embedded = embedded;
-        // Follow the user resizing it, except while it is still being resized
-        // for a zoom change (up to half a second).
-        if let Some(inner) = inner {
-            let following = self.rezoomed.is_some_and(|t| now - t < 0.5 && (inner - self.current).length() > 2.0);
-            if !following {
-                self.rezoomed = None;
-                self.current = inner;
-            }
-        }
+        self.zoom_wheel = zoom_wheel;
         // Grow or shrink to the contents (a long path, an error, a question).
         if !embedded && height > 0.0 && (height - self.size.y).abs() > 1.0 {
             self.size.y = height;
