@@ -16,6 +16,8 @@ pub struct Settings {
     pub theme: ThemeMode,
     pub show_hidden: bool,
     pub show_terminal: bool,
+    /// The terminal's height below the panels, in rows (1: one line).
+    pub terminal_lines: u16,
     /// UI scale (Ctrl+Plus / Ctrl+Minus / Ctrl+0), 1.0 = 100 %.
     pub zoom: f32,
     /// Last normal (not maximized) window geometry.
@@ -74,6 +76,7 @@ pub const MAX_ZOOM: f32 = 4.0;
 pub const DEFAULT_SPLIT: f32 = 0.5;
 pub const MIN_SPLIT: f32 = 0.05;
 pub const MAX_SPLIT: f32 = 0.95;
+pub const MAX_TERMINAL_LINES: u16 = 500;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -81,6 +84,7 @@ impl Default for Settings {
             theme: ThemeMode::System,
             show_hidden: false,
             show_terminal: true,
+            terminal_lines: 1,
             zoom: 1.0,
             window: None,
             maximized: false,
@@ -193,6 +197,9 @@ impl Settings {
         if let Some(theme) = string("theme").and_then(ThemeMode::parse) { s.theme = theme; }
         if let Some(v) = app.get("show_hidden").and_then(toml::Value::as_bool) { s.show_hidden = v; }
         if let Some(v) = app.get("show_terminal").and_then(toml::Value::as_bool) { s.show_terminal = v; }
+        if let Some(v) = app.get("terminal_lines").and_then(toml::Value::as_integer) {
+            s.terminal_lines = v.clamp(1, MAX_TERMINAL_LINES as i64) as u16;
+        }
         if let Some(v) = app.get("maximized").and_then(toml::Value::as_bool) { s.maximized = v; }
         s.window = string("window").and_then(WindowGeometry::parse);
         let number = |key: &str| app.get(key).and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)));
@@ -222,6 +229,7 @@ impl Settings {
         app.insert("theme".into(), self.theme.as_str().into());
         app.insert("show_hidden".into(), self.show_hidden.into());
         app.insert("show_terminal".into(), self.show_terminal.into());
+        app.insert("terminal_lines".into(), i64::from(self.terminal_lines).into());
         app.insert("zoom".into(), (self.zoom as f64).into());
         if let Some(window) = self.window { app.insert("window".into(), window.to_setting().into()); }
         app.insert("maximized".into(), self.maximized.into());
@@ -254,6 +262,11 @@ impl Settings {
                 "theme" => s.theme = ThemeMode::parse(value).unwrap_or(s.theme),
                 "show_hidden" => s.show_hidden = matches!(value, "true" | "1" | "yes"),
                 "show_terminal" => s.show_terminal = matches!(value, "true" | "1" | "yes"),
+                "terminal_lines" => {
+                    if let Ok(n) = value.parse::<i64>() {
+                        s.terminal_lines = n.clamp(1, MAX_TERMINAL_LINES as i64) as u16;
+                    }
+                }
                 "window" => s.window = WindowGeometry::parse(value),
                 "maximized" => s.maximized = matches!(value, "true" | "1" | "yes"),
                 // One line per tab, in order, each optionally followed by
@@ -305,10 +318,11 @@ impl Settings {
     #[cfg(test)]
     fn to_text(&self) -> String {
         let mut s = format!(
-            "# Cross Commander settings\n# theme = system | light | dark\ntheme = {}\nshow_hidden = {}\nshow_terminal = {}\nzoom = {:.2}\n",
+            "# Cross Commander settings\n# theme = system | light | dark\ntheme = {}\nshow_hidden = {}\nshow_terminal = {}\nterminal_lines = {}\nzoom = {:.2}\n",
             self.theme.as_str(),
             self.show_hidden,
             self.show_terminal,
+            self.terminal_lines,
             self.zoom
         );
         if let Some(w) = &self.window {
@@ -356,6 +370,7 @@ mod tests {
             theme: ThemeMode::Light,
             show_hidden: true,
             show_terminal: false,
+            terminal_lines: 6,
             zoom: 1.25,
             window,
             maximized: true,
@@ -390,6 +405,9 @@ mod tests {
         assert_eq!(Settings::parse("zoom = NaN").zoom, 1.0);
         assert_eq!(Settings::parse("split = 2").split, MAX_SPLIT);
         assert_eq!(Settings::parse("split = inf").split, DEFAULT_SPLIT);
+        assert_eq!(Settings::parse("terminal_lines = 0").terminal_lines, 1);
+        assert_eq!(Settings::parse("terminal_lines = 99999").terminal_lines, MAX_TERMINAL_LINES);
+        assert_eq!(Settings::parse("terminal_lines = many").terminal_lines, 1);
         assert_eq!(Settings::parse("theme = purple"), Settings::default());
         // Empty column lines, and lines for no plugin, are no settings.
         assert_eq!(Settings::parse("columns_local =\ncolumns_ = name\n"), Settings::default());

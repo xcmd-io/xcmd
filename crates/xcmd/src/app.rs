@@ -59,6 +59,97 @@ const CLOSED_TABS: usize = 20;
 /// Panels never get narrower than this by dragging the splitter (unless the
 /// window itself is too narrow).
 const MIN_PANEL_W: f32 = 160.0;
+/// The panels keep at least this height above the terminal; dragging the
+/// terminal's splitter higher gives the terminal the whole window.
+const MIN_PANELS_H: f32 = 160.0;
+/// The terminal's buttons (pop out / put back, close), at its top right.
+const TERMINAL_BUTTON: f32 = 26.0;
+const TERMINAL_BUTTONS_W: f32 = 2.0 * TERMINAL_BUTTON + 4.0 + 8.0;
+
+/// What a terminal button asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TerminalAction {
+    PopOut,
+    Close,
+}
+
+/// A terminal popped out into a window of its own: it has its own shell,
+/// which no longer follows the panels (their tabs and folders).
+struct TerminalWindow {
+    win: DialogWindow,
+    shell: crate::terminal::LocalTerminal,
+    /// The plugin whose shell it is (None: the local one): it goes with
+    /// that plugin's instance.
+    plugin: Option<usize>,
+}
+
+/// A splitter's input this frame, worked out from exactly its rectangle:
+/// egui also gives a widget presses a few points beside it, which would
+/// let the grab area spill over what is next to it. (A widget claiming the
+/// rectangle is added on top, after what it lies over; see `update`.)
+struct Split {
+    over: bool,
+    pressed: bool,
+    dragging: bool,
+    double: bool,
+    pointer: Option<egui::Pos2>,
+}
+
+fn splitter_input(ui: &egui::Ui, rect: Rect, key: &'static str, blocked: bool) -> Split {
+    let (pointer, pressed, down, double) = ui.input(|i| {
+        (
+            i.pointer.latest_pos(),
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.button_double_clicked(egui::PointerButton::Primary),
+        )
+    });
+    let over = !blocked && pointer.is_some_and(|p| rect.contains(p)) && ui.rect_contains_pointer(rect);
+    let id = egui::Id::unique(key);
+    let mut dragging = down && ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let pressed = pressed && over;
+    if pressed {
+        dragging = true;
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(id, dragging));
+    Split { over, pressed, dragging, double: double && over, pointer }
+}
+
+/// The terminal's buttons, at the top right of its frame `rect`, right to
+/// left: close and pop out. They look like the quick view's (same icons,
+/// size and spacing).
+fn terminal_buttons(ui: &mut egui::Ui, rect: Rect, buttons: &[TerminalAction], theme: &Theme) -> Option<TerminalAction> {
+    // Centred on the top row (the only one of the one-line terminal).
+    let cy = rect.top() + crate::terminal::line_height(ui) / 2.0;
+    let mut x = rect.right() - 4.0;
+    let mut action = None;
+    for &act in buttons {
+        let r = Rect::from_min_size(pos2(x - TERMINAL_BUTTON, cy - 12.0), vec2(TERMINAL_BUTTON, 24.0));
+        x -= TERMINAL_BUTTON + 4.0;
+        let label = match act {
+            TerminalAction::Close => "Close the terminal (Ctrl+`)",
+            TerminalAction::PopOut => "Open in a window",
+        };
+        let resp = ui.interact(r, egui::Id::unique(("xcmd-terminal-button", label)), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(r, 5.0, theme.hover);
+        }
+        match act {
+            TerminalAction::Close => crate::viewer::cross(ui.painter(), r.center(), theme.muted),
+            TerminalAction::PopOut => crate::viewer::pop_out_icon(ui.painter(), r.center(), theme.muted),
+        }
+        ui.ctx().accesskit_node_builder(resp.id, |b| {
+            b.set_role(egui::accesskit::Role::Button);
+            b.set_label(label);
+            b.add_action(egui::accesskit::Action::Click);
+        });
+        if resp.clicked() {
+            action = Some(act);
+        }
+        resp.on_hover_text(label);
+    }
+    action
+}
 
 /// Requests in flight, routed back to the tab (by its uid) that made them.
 enum Pending {
@@ -336,6 +427,10 @@ pub struct XcmdApp {
     terminal_focus: bool,
     terminal_panel: Option<(u64, String)>,
     terminal_start_error: Option<String>,
+    /// Terminals popped out into windows of their own.
+    terminal_windows: Vec<TerminalWindow>,
+    /// Numbers their windows (each window needs its own id).
+    next_terminal_window: u64,
 }
 
 /// Finds the local plugin: the standalone executable next to xcmd if
@@ -522,6 +617,8 @@ impl XcmdApp {
             terminal_focus: false,
             terminal_panel: None,
             terminal_start_error: None,
+            terminal_windows: Vec::new(),
+            next_terminal_window: 0,
         };
         for (side, path) in start {
             app.navigate(side, path, None);
@@ -1304,12 +1401,18 @@ impl XcmdApp {
         }
     }
 
-    fn show_terminal(&mut self, ui: &mut egui::Ui, expanded: bool, theme: &Theme) {
+    /// Draws the terminal `lines` rows high (None: filling the space), with
+    /// its buttons. Returns what a button asks for.
+    /// `grow`: show at least this many rows, for a command that doesn't fit
+    /// (the shell's size stays as `lines` makes it).
+    fn show_terminal(&mut self, ui: &mut egui::Ui, lines: Option<u16>, grow: u16, theme: &Theme) -> Option<TerminalAction> {
         let enabled = self.terminal_enabled();
         let focused = self.terminal_focus;
+        let mut frame = None;
         if enabled {
             if let Some(terminal) = self.active_terminal() {
-                let response = terminal.show(ui, expanded, focused, theme);
+                let response = terminal.show_lines(ui, lines, grow, focused, theme, TERMINAL_BUTTONS_W);
+                frame = Some(response.rect);
                 if response.clicked() {
                     self.terminal_focus = true;
                 }
@@ -1320,17 +1423,118 @@ impl XcmdApp {
                         egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
                     ));
                 }
-                return;
             }
         }
-        let start_error = if self.local_terminal_enabled() { self.terminal_start_error.as_ref() }
-            else { self.plugin_terminal_key().and_then(|key| self.plugin_terminal_errors.get(&key)) };
-        let text = if !enabled {
-            "Terminal unavailable for this location"
-        } else {
-            start_error.map(String::as_str).unwrap_or("Starting terminal…")
+        let frame = match frame {
+            Some(rect) => rect,
+            None => {
+                let start_error = if self.local_terminal_enabled() { self.terminal_start_error.as_ref() }
+                    else { self.plugin_terminal_key().and_then(|key| self.plugin_terminal_errors.get(&key)) };
+                let text = if !enabled {
+                    "Terminal unavailable for this location"
+                } else {
+                    start_error.map(String::as_str).unwrap_or("Starting terminal…")
+                };
+                crate::terminal::show_message_lines(ui, lines, text, theme)
+            }
         };
-        crate::terminal::show_message(ui, expanded, text, theme);
+        // Pop out only a shell (not a message).
+        let buttons: &[TerminalAction] =
+            if enabled && self.active_terminal().is_some() { &[TerminalAction::Close, TerminalAction::PopOut] } else { &[TerminalAction::Close] };
+        terminal_buttons(ui, frame, buttons, theme)
+    }
+
+    /// Pops the terminal out into a window of its own, or closes it (hides
+    /// it; the shell goes on).
+    fn terminal_action(&mut self, ctx: &egui::Context, action: TerminalAction) {
+        match action {
+            TerminalAction::PopOut => {
+                // Its shell goes with it, and stops following the panels.
+                let taken = if self.local_terminal_enabled() {
+                    self.terminal_panel = None;
+                    self.terminal.take().map(|t| (t, None))
+                } else {
+                    self.plugin_terminal_key()
+                        .and_then(|key| self.plugin_terminals.remove(&key).map(|t| (t, Some(key.0))))
+                };
+                let Some((shell, plugin)) = taken else { return };
+                let title = match shell.cwd.as_deref() {
+                    Some(dir) => format!("Terminal — {dir}"),
+                    None => "Terminal".to_owned(),
+                };
+                self.next_terminal_window += 1;
+                let win = DialogWindow::new(ctx, u64::MAX - 1000 - self.next_terminal_window, title)
+                    .resizable(vec2(900.0, 520.0), vec2(360.0, 160.0))
+                    .standalone();
+                self.terminal_windows.push(TerminalWindow { win, shell, plugin });
+                // Below the panels it is gone; Ctrl+` brings a new one.
+                self.terminal_expanded = false;
+                self.terminal_focus = false;
+                if self.settings.show_terminal {
+                    self.settings.show_terminal = false;
+                    self.settings.save();
+                }
+            }
+            TerminalAction::Close => {
+                self.terminal_expanded = false;
+                self.terminal_focus = false;
+                if self.settings.show_terminal {
+                    self.settings.show_terminal = false;
+                    self.settings.save();
+                }
+            }
+        }
+    }
+
+    /// The popped-out terminals' windows. Each has its own shell: it gets
+    /// the window's keys while that is the focused window, and closing the
+    /// window ends it.
+    fn show_terminal_windows(&mut self, ctx: &egui::Context, theme: &Theme) {
+        if self.terminal_windows.is_empty() {
+            return;
+        }
+        let icon = self.icon.clone();
+        let env = WindowEnv { theme, icon: &icon, main_window: self.main_window };
+        let mut errors = Vec::new();
+        let mut windows = std::mem::take(&mut self.terminal_windows);
+        windows.retain_mut(|w| {
+            let _ = w.shell.poll(); // its output; it no longer follows a folder
+            errors.extend(w.shell.error.take());
+            let shell = &mut w.shell;
+            let shown = w.win.show(ctx, &env, |ui, _| {
+                egui::Frame::NONE.fill(theme.bg).inner_margin(Margin::same(4)).show(ui, |ui| {
+                    let focused = ui.ctx().input(|i| i.viewport().focused).unwrap_or(false);
+                    if focused {
+                        let events = ui.ctx().input_mut(|input| {
+                            let mut events = Vec::new();
+                            input.events.retain(|event| {
+                                let take = matches!(event, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy
+                                    | egui::Event::Cut | egui::Event::Key { .. });
+                                if take {
+                                    events.push(event.clone());
+                                }
+                                !take
+                            });
+                            events
+                        });
+                        if !events.is_empty() {
+                            if let Err(error) = shell.input(&events) {
+                                errors.push(error);
+                            }
+                        }
+                    }
+                    // No buttons: the window has its own close button (as
+                    // the quick view's window does).
+                    let _ = shell.show_lines(ui, None, 1, focused, theme, 0.0);
+                });
+            });
+            !shown.close_requested
+        });
+        windows.append(&mut self.terminal_windows);
+        self.terminal_windows = windows;
+        for error in errors {
+            self.toast(error);
+        }
     }
 
     fn go_up(&mut self, idx: usize) {
@@ -1411,6 +1615,7 @@ impl XcmdApp {
                 }
                 HostEvent::Exited => {
                     self.plugin_terminals.retain(|(owner, _), _| *owner != plugin);
+                    self.terminal_windows.retain(|w| w.plugin != Some(plugin));
                     self.plugin_terminal_errors.retain(|(owner, _), _| *owner != plugin);
                     self.plugin_forms.retain(|f| !Arc::ptr_eq(&f.host, &host));
                     let message = format!("The {} plugin stopped unexpectedly", self.plugin_keys[plugin]);
@@ -1490,6 +1695,7 @@ impl XcmdApp {
         for plugin in 3..self.mount_parents.len() {
             if self.mount_parents[plugin].is_some() && !used.contains(&plugin) {
                 self.plugin_terminals.retain(|(owner, _), _| *owner != plugin);
+                self.terminal_windows.retain(|w| w.plugin != Some(plugin));
                 self.plugin_terminal_errors.retain(|(owner, _), _| *owner != plugin);
                 self.hosts[plugin] = None;
                 self.mount_parents[plugin] = None;
@@ -4356,11 +4562,75 @@ impl eframe::App for XcmdApp {
         }
         self.status_bar(ui);
         self.update_terminal(ctx);
+        self.show_terminal_windows(ctx, &theme);
+        // A press on a splitter only resizes: no panel (or the quick view)
+        // becomes the active one.
+        let mut splitter_pressed = false;
+        // The panels and the terminal share what is above the status bar.
+        let region = ui.available_rect_before_wrap();
+        // The splitter between them: the gap between the panels and the
+        // terminal (with the window's top edge when the terminal fills it).
+        let mut terminal_grip: Option<Rect> = None;
+        let mut terminal_action = None;
         if self.settings.show_terminal && !self.terminal_expanded {
-            egui::Panel::bottom("terminal-line").show_separator_line(false)
-                .frame(egui::Frame::NONE.fill(theme.bg).inner_margin(Margin { left: 4, right: 4, top: 2, bottom: 2 })).show(ui, |ui| {
-                self.show_terminal(ui, false, &theme);
-            });
+            // As many rows as asked for, while the panels keep their minimum.
+            let room = region.height() - MIN_PANELS_H;
+            let mut fits = crate::terminal::lines_for_height(ui, room);
+            if fits > 1 && crate::terminal::height_for_lines(ui, fits) > room {
+                fits -= 1;
+            }
+            let lines = self.settings.terminal_lines.min(fits).max(1);
+            // A command being typed that doesn't fit: shown whole for now,
+            // as far as there is room; back to the set size on Enter.
+            let grow = if self.terminal_enabled() { self.active_terminal().map_or(1, |t| t.command_rows()) } else { 1 };
+            let grow = grow.min(fits).max(1);
+            // Exactly the terminal's height and the margins (2 + 2).
+            let height = crate::terminal::height_for_lines(ui, lines.max(grow)) + 4.0;
+            let shown = egui::Panel::bottom("terminal-line").show_separator_line(false).exact_size(height)
+                .frame(egui::Frame::NONE.fill(theme.bg).inner_margin(Margin { left: 4, right: 4, top: 2, bottom: 2 }))
+                .show(ui, |ui| self.show_terminal(ui, Some(lines), grow, &theme));
+            terminal_action = shown.inner;
+            let top = shown.response.rect.top();
+            terminal_grip = Some(Rect::from_min_max(pos2(region.left(), top - 4.0), pos2(region.right(), top + 4.0)));
+        } else if self.terminal_expanded {
+            terminal_grip = Some(Rect::from_min_max(region.min, pos2(region.right(), region.top() + 6.0)));
+        }
+        let mut terminal_line = None;
+        if let Some(grip) = terminal_grip {
+            let blocked = crate::panel::dragged(ctx).is_some() || crate::tabs::dragging(ctx);
+            let split = splitter_input(ui, grip, "xcmd-terminal-splitter-drag", blocked);
+            splitter_pressed |= split.pressed;
+            if split.double {
+                // Back to one line.
+                self.terminal_expanded = false;
+                if self.settings.terminal_lines != 1 {
+                    self.settings.terminal_lines = 1;
+                    self.mark_settings_dirty();
+                }
+            } else if let (true, Some(p)) = (split.dragging, split.pointer) {
+                // The terminal's height with its top edge at the pointer, in
+                // whole rows; past the panels' minimum, the whole window.
+                let height = region.bottom() - 2.0 - p.y;
+                if height > region.height() - MIN_PANELS_H {
+                    if !self.terminal_expanded {
+                        self.terminal_expanded = true;
+                        self.terminal_focus = self.terminal_enabled();
+                    }
+                } else {
+                    self.terminal_expanded = false;
+                    let n = crate::terminal::lines_for_height(ui, height).min(crate::settings::MAX_TERMINAL_LINES);
+                    if n != self.settings.terminal_lines {
+                        self.settings.terminal_lines = n;
+                        self.mark_settings_dirty();
+                    }
+                }
+            }
+            if split.over || split.dragging {
+                ctx.set_cursor_icon(CursorIcon::ResizeVertical);
+                // Same colours as the panel borders: inactive on hover, active while dragging.
+                let color = if split.dragging { theme.border_active } else { theme.border };
+                terminal_line = Some((grip.center().y, color));
+            }
         }
 
         let mut actions: Vec<(usize, PanelAction)> = Vec::new();
@@ -4378,15 +4648,13 @@ impl eframe::App for XcmdApp {
         let dragged = crate::panel::dragged(ctx);
         let mut dropped = dragged.clone();
         let mut split = self.settings.split;
-        // A press on the splitter only resizes: no panel (or the quick view)
-        // becomes the active one.
-        let mut splitter_pressed = false;
         let drives_side = self.drives.side();
         let mut drive_buttons = self.drive_buttons;
         if self.terminal_expanded {
-            egui::CentralPanel::default()
+            let shown = egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(theme.bg).inner_margin(Margin { left: 4, right: 4, top: 4, bottom: 2 }))
-                .show(ui, |ui| self.show_terminal(ui, true, &theme));
+                .show(ui, |ui| self.show_terminal(ui, None, 1, &theme));
+            terminal_action = terminal_action.or(shown.inner);
         } else {
             egui::CentralPanel::default()
                 .frame(
@@ -4502,6 +4770,17 @@ impl eframe::App for XcmdApp {
                     // it does is decided above.
                     let _ = ui.interact(grip_rect, ui.scope_id().with("xcmd-splitter"), Sense::click_and_drag());
                 });
+        }
+        // The terminal's splitter: drawn and claimed after the panels, so it
+        // is on top of their edges (see the panels' splitter).
+        if let Some(grip) = terminal_grip {
+            if let Some((y, color)) = terminal_line {
+                ui.painter().hline(region.left() + 4.0..=region.right() - 4.0, y, Stroke::new(2.0_f32, color));
+            }
+            let _ = ui.interact(grip, egui::Id::unique("xcmd-terminal-splitter"), Sense::click_and_drag());
+        }
+        if let Some(action) = terminal_action {
+            self.terminal_action(ctx, action);
         }
         if self.cancel_moved_mounts() {
             ctx.request_repaint();
@@ -5091,7 +5370,7 @@ mod key_tests {
         assert_eq!(app.plugin_terminals.len(), 2);
         let output = ctx.run_ui(egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), ..Default::default()
-        }, |ui| app.show_terminal(ui, false, &Theme::dark()));
+        }, |ui| { app.show_terminal(ui, Some(1), 1, &Theme::dark()); });
         let unavailable = output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Terminal unavailable for this location"));
         output.drop_without_applying_deltas();
         assert!(unavailable);

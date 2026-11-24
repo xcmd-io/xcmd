@@ -30,6 +30,28 @@ line can be shown or hidden with Ctrl+`, in Settings, or from the command
 palette. Ctrl+` also hides the expanded terminal. The expanded
 terminal keeps the cursor line at the bottom and reveals the screen above it;
 use the mouse wheel to browse the buffer.
+
+Drag the gap between the panels and the terminal to make the terminal
+taller or shorter, a whole row at a time; drag it to the top of the window
+to give the terminal the whole window, and back down to bring the panels
+back. Double-click the gap to go back to one line. The height is
+remembered. A taller terminal shows that many rows, which is then also the
+shell's size, so full-screen programs fit it.
+
+A command that doesn't fit while you type it (a long one that wraps, or one
+of several lines) makes the terminal taller for the moment, as far as the
+panels keep their minimum, so all of it shows; it goes back to its size when
+you press Enter. This needs the shell to report its prompts, as it does for
+following folders.
+
+The buttons at the terminal's top right close it, like Ctrl+`, and open it
+in a window of its own. Its shell goes with it: from then on it is a
+separate terminal, no longer following the panels' tabs and folders, and
+the window's keys go to it while that is the active window. The terminal
+below the panels is closed then; Ctrl+` opens a new one, which follows the
+panels again. Several terminals can be popped out this way. Closing a
+terminal's window ends its shell.
+
 After exiting the shell, use **Restart terminal shell** in the command
 palette to start another one.
 

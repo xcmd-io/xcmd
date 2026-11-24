@@ -3216,15 +3216,16 @@ fn chevron(p: &egui::Painter, c: egui::Pos2, up: bool, color: Color32) {
     p.line_segment([c + vec2(0.0, d), c + vec2(4.5, -d)], stroke);
 }
 
-fn cross(p: &egui::Painter, c: egui::Pos2, color: Color32) {
+/// A close button's ✕ (also the terminal's).
+pub(crate) fn cross(p: &egui::Painter, c: egui::Pos2, color: Color32) {
     let d = 4.0;
     let stroke = Stroke::new(1.3_f32, color);
     p.line_segment([c + vec2(-d, -d), c + vec2(d, d)], stroke);
     p.line_segment([c + vec2(-d, d), c + vec2(d, -d)], stroke);
 }
 
-/// A window with an arrow out of its corner.
-fn pop_out_icon(p: &egui::Painter, c: egui::Pos2, color: Color32) {
+/// A window with an arrow out of its corner (also the terminal's).
+pub(crate) fn pop_out_icon(p: &egui::Painter, c: egui::Pos2, color: Color32) {
     let stroke = Stroke::new(1.3_f32, color);
     let r = Rect::from_center_size(c + vec2(-1.0, 1.0), vec2(10.0, 10.0));
     p.line_segment([r.left_top(), pos2(r.center().x, r.top())], stroke);

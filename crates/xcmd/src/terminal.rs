@@ -200,6 +200,13 @@ pub struct LocalTerminal {
     started: Instant,
     prompt_seen: bool,
     prompt_warning: bool,
+    /// The row (stable: it keeps its number as the screen scrolls) of the
+    /// shell's latest prompt, while the command after it is being typed.
+    /// Cleared by Enter: what follows is the command's output.
+    prompt_row: Option<isize>,
+    /// A prompt was reported in this batch of output: its row is noted once
+    /// the batch is on the screen (the cursor is on the prompt then).
+    prompt_reported: bool,
 }
 
 impl LocalTerminal {
@@ -283,6 +290,8 @@ impl LocalTerminal {
             started: Instant::now(),
             prompt_seen: false,
             prompt_warning: false,
+            prompt_row: None,
+            prompt_reported: false,
         })
     }
 
@@ -415,6 +424,8 @@ impl LocalTerminal {
             started: Instant::now(),
             prompt_seen: false,
             prompt_warning: false,
+            prompt_row: None,
+            prompt_reported: false,
         })
     }
 
@@ -517,10 +528,30 @@ impl LocalTerminal {
             self.prompt_warning = true;
             self.error = Some("Shell has not reported a prompt; terminal directory synchronization is unavailable".into());
         }
+        if std::mem::take(&mut self.prompt_reported) {
+            let cursor = self.terminal.cursor_pos();
+            self.prompt_row = Some(self.terminal.screen().visible_row_to_stable_row(cursor.y));
+        }
         changed
     }
 
+    /// How many rows the command being typed takes, from the prompt's row to
+    /// the cursor (or the command's last row below it): more than one when
+    /// a long command wraps or a command has several lines. One while a
+    /// command runs, in a full-screen program, or without a known prompt.
+    pub fn command_rows(&self) -> u16 {
+        let Some(stable) = self.prompt_row else { return 1 };
+        if self.terminal.is_alt_screen_active() {
+            return 1;
+        }
+        let screen = self.terminal.screen();
+        let Some(start) = screen.stable_row_to_phys(stable) else { return 1 };
+        let end = content_bottom(screen, self.terminal.cursor_pos().y);
+        command_rows_between(start, end)
+    }
+
     fn prompt(&mut self, path: String) -> Option<String> {
+        self.prompt_reported = true;
         if self.prompt_seen && !self.ready {
             self.dirty = false;
         }
@@ -659,6 +690,13 @@ impl LocalTerminal {
     }
 
     pub fn input(&mut self, events: &[egui::Event]) -> Result<(), String> {
+        // Enter runs the command: what follows is its output, not the command
+        // (Shift+Enter adds a line to it in PowerShell).
+        if events.iter().any(|e| {
+            matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if !modifiers.shift)
+        }) {
+            self.prompt_row = None;
+        }
         if self.plugin.as_ref().is_some_and(|p| p.finished) {
             return Err("Terminal shell has exited; restart the terminal".into());
         }
@@ -753,6 +791,9 @@ impl LocalTerminal {
         Ok(())
     }
 
+    /// The one-line terminal (`expanded`: filling the space it is given).
+    /// For the tests; the app uses [`Self::show_lines`].
+    #[cfg(test)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -760,26 +801,46 @@ impl LocalTerminal {
         focused: bool,
         theme: &crate::theme::Theme,
     ) -> egui::Response {
+        self.show_lines(ui, if expanded { None } else { Some(1) }, 1, focused, theme, 0.0)
+    }
+
+    /// The terminal, `lines` rows high (None: filling the space it is
+    /// given). One line shows the shell's current line, like a command line
+    /// below the panels; more show that many rows, which is then also the
+    /// shell's size. `grow`: show at least this many rows (a command that
+    /// doesn't fit, see [`Self::command_rows`]) without changing the shell's
+    /// size. `reserve_right`: room kept free at the right edge (for
+    /// buttons), not used for text.
+    pub fn show_lines(
+        &mut self,
+        ui: &mut egui::Ui,
+        lines: Option<u16>,
+        grow: u16,
+        focused: bool,
+        theme: &crate::theme::Theme,
+        reserve_right: f32,
+    ) -> egui::Response {
         let font = font();
         let cell_w = ui.fonts_mut(|f| f.glyph_width(&font, 'M')).max(1.0);
         let cell_h = cell_height(ui);
         let available = ui.available_size();
-        let height = if expanded {
-            available.y
-        } else {
-            line_height(ui)
+        let shown = lines.map(|n| n.max(grow));
+        let height = match shown {
+            None => available.y,
+            Some(n) => height_for_lines(ui, n),
         };
+        // Several rows: shown like the full window (scrolling, from the
+        // bottom of the content); one: the cursor's line.
+        let expanded = shown != Some(1);
         let (rect, response) =
             ui.allocate_exact_size(egui::vec2(available.x, height), egui::Sense::click());
-        let cols = ((rect.width() - 2.0 * SIDE_PADDING) / cell_w)
+        let cols = ((rect.width() - 2.0 * SIDE_PADDING - reserve_right) / cell_w)
             .floor()
             .clamp(1.0, u16::MAX as f32) as u16;
-        let rows = if expanded {
-            ((height - 2.0 * LINE_PADDING) / cell_h)
-                .floor()
-                .clamp(1.0, u16::MAX as f32) as u16
-        } else {
-            self.rows
+        let rows = match lines {
+            None => ((height - 2.0 * LINE_PADDING) / cell_h).floor().clamp(1.0, u16::MAX as f32) as u16,
+            Some(1) => self.rows,
+            Some(n) => n,
         };
         if let Err(error) = self.resize(cols, rows) {
             self.error = Some(error);
@@ -815,7 +876,10 @@ impl LocalTerminal {
             }
             self.scroll = self.scroll.clamp(-(below_bottom as isize), bottom as isize);
         }
-        let count = if expanded { rows as usize } else { 1 };
+        let count = match shown {
+            None => rows as usize,
+            Some(n) => n as usize,
+        };
         let (start, end, padding) =
             displayed_rows(screen, cursor.y, expanded, alternate, count, self.scroll);
         let lines = screen.lines_in_phys_range(start..end);
@@ -924,7 +988,35 @@ fn cell_height(ui: &egui::Ui) -> f32 {
 
 /// Height of the collapsed terminal line, including its padding.
 pub fn line_height(ui: &egui::Ui) -> f32 {
-    cell_height(ui) + 2.0 * LINE_PADDING
+    height_for_lines(ui, 1)
+}
+
+/// Height of the terminal `n` rows high, including its padding.
+pub fn height_for_lines(ui: &egui::Ui, n: u16) -> f32 {
+    rows_height(cell_height(ui), n)
+}
+
+/// The number of whole rows closest to `height` (at least one).
+pub fn lines_for_height(ui: &egui::Ui, height: f32) -> u16 {
+    rows_for(cell_height(ui), height)
+}
+
+/// Rows from `start` to `end` (physical rows), both included; one if `end`
+/// is above `start` (the prompt's row has gone).
+fn command_rows_between(start: usize, end: usize) -> u16 {
+    if end < start {
+        1
+    } else {
+        (end - start + 1).min(u16::MAX as usize) as u16
+    }
+}
+
+fn rows_height(cell_h: f32, n: u16) -> f32 {
+    n as f32 * cell_h + 2.0 * LINE_PADDING
+}
+
+fn rows_for(cell_h: f32, height: f32) -> u16 {
+    ((height - 2.0 * LINE_PADDING) / cell_h).round().clamp(1.0, u16::MAX as f32) as u16
 }
 
 /// Where to place text in a cell so its visible ink looks centred vertically
@@ -938,11 +1030,12 @@ fn text_offset(painter: &egui::Painter, cell_h: f32) -> f32 {
 
 /// The terminal's frame with a message instead of a shell, in the same
 /// position as the terminal's cursor line.
-pub fn show_message(ui: &mut egui::Ui, expanded: bool, text: &str, theme: &crate::theme::Theme) {
-    let height = if expanded {
-        ui.available_height()
-    } else {
-        line_height(ui)
+/// The terminal is `lines` rows high (None: filling the space). Returns the
+/// frame's rectangle.
+pub fn show_message_lines(ui: &mut egui::Ui, lines: Option<u16>, text: &str, theme: &crate::theme::Theme) -> egui::Rect {
+    let height = match lines {
+        None => ui.available_height(),
+        Some(n) => height_for_lines(ui, n),
     };
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), height),
@@ -965,6 +1058,7 @@ pub fn show_message(ui: &mut egui::Ui, expanded: bool, text: &str, theme: &crate
         font(),
         theme.muted,
     );
+    rect
 }
 
 fn displayed_rows(
@@ -1871,5 +1965,31 @@ mod tests {
             term.cwd,
             term.error
         );
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::{command_rows_between, rows_for, rows_height, LINE_PADDING};
+
+    #[test]
+    fn command_rows_count_from_the_prompt() {
+        assert_eq!(command_rows_between(10, 10), 1);
+        assert_eq!(command_rows_between(10, 13), 4);
+        assert_eq!(command_rows_between(10, 9), 1);
+    }
+
+    #[test]
+    fn heights_and_rows_round_trip() {
+        let cell = 17.0;
+        assert_eq!(rows_height(cell, 1), cell + 2.0 * LINE_PADDING);
+        for n in [1, 2, 7, 40] {
+            assert_eq!(rows_for(cell, rows_height(cell, n)), n);
+        }
+        // Dragging snaps to the nearest whole row, never below one.
+        assert_eq!(rows_for(cell, rows_height(cell, 3) + 8.0), 3);
+        assert_eq!(rows_for(cell, rows_height(cell, 3) + 9.0), 4);
+        assert_eq!(rows_for(cell, 0.0), 1);
+        assert_eq!(rows_for(cell, -50.0), 1);
     }
 }
