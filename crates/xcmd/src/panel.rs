@@ -1015,6 +1015,10 @@ impl Panel {
             // `clip_rect_margin` (3 pt), which lets rows spill over the
             // column header line and the footer line. Keep them inside.
             ui.set_clip_rect(list_rect.intersect(ui.clip_rect()));
+            // No fade at the top and bottom edges (egui's hint that there is
+            // more): the last row shown stays as readable as the others, and
+            // the scroll bar already tells there is more.
+            ui.spacing_mut().scroll.fade.strength = 0.0;
             self.drop_row = None;
             let out = scroll.show_rows(ui, ROW_H, n, |ui, range| {
                 self.visible = range.clone();

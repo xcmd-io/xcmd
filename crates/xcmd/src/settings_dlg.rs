@@ -293,38 +293,41 @@ impl State {
                 b.set_label("Settings sections");
             });
             ui.spacing_mut().item_spacing.y = 2.0;
-            // Scrolls when the sections don't fit (zoomed in a lot).
-            egui::ScrollArea::vertical().id_salt("xcmd-settings-sections").auto_shrink([false, false]).show(ui, |ui| {
-                ui.scope_builder(UiBuilder::new().accessibility_parent(list_id), |ui| {
-                    for (i, s) in Section::ALL.into_iter().enumerate() {
-                        let hits = found.iter().filter(|e| e.section == s).count();
-                        let selected = query.is_empty() && self.section == s;
-                        let dim = !query.is_empty() && hits == 0;
-                        let resp = section_row(
-                            ui,
-                            theme,
-                            s.label(),
-                            selected,
-                            dim,
-                            (!query.is_empty() && hits > 0).then_some(hits),
-                        );
-                        ctx.accesskit_node_builder(resp.id, |b| {
-                            b.set_role(accesskit::Role::Tab);
-                            b.set_label(if query.is_empty() {
-                                s.label().to_owned()
-                            } else {
-                                format!("{}, {}", s.label(), crate::fmt::plural(hits, "result", "results"))
+            // Scrolls when the sections don't fit (zoomed in a lot). In a
+            // frame of the sidebar's colour, which egui fades the edges to.
+            egui::Frame::NONE.fill(theme.panel).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("xcmd-settings-sections").auto_shrink([false, false]).show(ui, |ui| {
+                    ui.scope_builder(UiBuilder::new().accessibility_parent(list_id), |ui| {
+                        for (i, s) in Section::ALL.into_iter().enumerate() {
+                            let hits = found.iter().filter(|e| e.section == s).count();
+                            let selected = query.is_empty() && self.section == s;
+                            let dim = !query.is_empty() && hits == 0;
+                            let resp = section_row(
+                                ui,
+                                theme,
+                                s.label(),
+                                selected,
+                                dim,
+                                (!query.is_empty() && hits > 0).then_some(hits),
+                            );
+                            ctx.accesskit_node_builder(resp.id, |b| {
+                                b.set_role(accesskit::Role::Tab);
+                                b.set_label(if query.is_empty() {
+                                    s.label().to_owned()
+                                } else {
+                                    format!("{}, {}", s.label(), crate::fmt::plural(hits, "result", "results"))
+                                });
+                                b.set_selected(selected);
+                                b.set_position_in_set(i + 1);
+                                b.set_size_of_set(Section::ALL.len());
+                                b.add_action(accesskit::Action::Click);
                             });
-                            b.set_selected(selected);
-                            b.set_position_in_set(i + 1);
-                            b.set_size_of_set(Section::ALL.len());
-                            b.add_action(accesskit::Action::Click);
-                        });
-                        if resp.clicked() {
-                            self.section = s;
-                            self.query.clear();
+                            if resp.clicked() {
+                                self.section = s;
+                                self.query.clear();
+                            }
                         }
-                    }
+                    });
                 });
             });
         });
