@@ -10,6 +10,7 @@
 pub mod json;
 
 use json::{write_string, Json};
+use std::collections::{BTreeMap, HashSet};
 
 /// Version of the protocol described by this crate.
 pub const PROTOCOL_VERSION: i64 = 1;
@@ -189,6 +190,16 @@ impl Choice {
     pub fn new(key: &str, label: &str) -> Self {
         Choice { key: key.into(), label: label.into() }
     }
+}
+
+/// One editable field in a plugin form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormField {
+    pub key: String,
+    pub label: String,
+    pub value: String,
+    pub secret: bool,
+    pub required: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -699,6 +710,8 @@ pub enum Request {
     /// answer later questions of the same kind the same way. No response of
     /// its own.
     Answer { id: u64, target: u64, q: u64, choice: String, all: bool },
+    /// Answer to a form; it has no response of its own.
+    FormAnswer { id: u64, target: u64, q: u64, choice: String, values: BTreeMap<String, String> },
     /// `{"id":9,"op":"roots"}` — the places to start from (drives…), for
     /// the drive menu. Answered with `roots`, then `done`.
     Roots { id: u64 },
@@ -736,6 +749,7 @@ impl Request {
             | Request::Delete { id, .. }
             | Request::Copy { id, .. }
             | Request::Answer { id, .. }
+            | Request::FormAnswer { id, .. }
             | Request::Roots { id }
             | Request::Size { id, .. }
             | Request::Read { id, .. }
@@ -806,6 +820,21 @@ impl Request {
                 o.int("q", *q as i64);
                 o.str("choice", choice);
                 o.raw("all", if *all { "true" } else { "false" });
+            }
+            Request::FormAnswer { target, q, choice, values, .. } => {
+                o.str("op", "form_answer");
+                o.int("target", *target as i64);
+                o.int("q", *q as i64);
+                o.str("choice", choice);
+                let out = o.key("values");
+                out.push('{');
+                for (i, (key, value)) in values.iter().enumerate() {
+                    if i != 0 { out.push(','); }
+                    write_string(out, key);
+                    out.push(':');
+                    write_string(out, value);
+                }
+                out.push('}');
             }
             Request::Roots { .. } => o.str("op", "roots"),
             Request::Size { path, names, .. } => {
@@ -910,6 +939,24 @@ impl Request {
                 choice: s("choice").ok_or("missing \"choice\"")?,
                 all: v.get("all").and_then(Json::as_bool).unwrap_or(false),
             },
+            "form_answer" => {
+                let mut values = BTreeMap::new();
+                if let Some(raw) = v.get("values") {
+                    for (key, value) in raw.as_object().ok_or("invalid \"values\"")? {
+                        let value = value.as_str().ok_or("invalid form value")?;
+                        if values.insert(key.clone(), value.to_owned()).is_some() {
+                            return Err("duplicate form value".into());
+                        }
+                    }
+                }
+                Request::FormAnswer {
+                    id,
+                    target: v.get("target").and_then(Json::as_u64).ok_or("missing \"target\"")?,
+                    q: v.get("q").and_then(Json::as_u64).ok_or("missing \"q\"")?,
+                    choice: s("choice").ok_or("missing \"choice\"")?,
+                    values,
+                }
+            },
             "roots" => Request::Roots { id },
             "size" => Request::Size { id, path: s("path").unwrap_or_default(), names: str_array(v.get("names")) },
             "read" => Request::Read {
@@ -1010,12 +1057,15 @@ pub enum Response {
         src: Option<ItemInfo>,
         dst: Option<ItemInfo>,
     },
+    /// A request-scoped form, possibly without fields for a confirmation.
+    Form { id: u64, q: u64, title: String, message: String, fields: Vec<FormField>, choices: Vec<Choice> },
     /// `{"id":9,"type":"roots","group":"Drives","items":[{"path":"C:\\","name":"C:","label":"Windows","kind":"drive"}]}`
     /// — the answer to `roots`: the places to start from, under a heading
     /// of the plugin's choosing. Each `roots` is the whole list so far; a
     /// later one replaces it (the plugin may send a quick list first, then
-    /// one with volume labels that take longer to read).
-    Roots { id: u64, group: String, items: Vec<Root> },
+    /// one with volume labels that take longer to read). Optional `path`
+    /// makes the heading selectable, including when there are no places.
+    Roots { id: u64, group: String, path: Option<String>, items: Vec<Root> },
     /// `{"id":10,"type":"size","name":"src","bytes":81920,"files":12,"folders":3,"complete":true}`
     /// — how much is in folder `name` of a `size` request: the total so
     /// far while it is being added up, then (`complete`) the whole.
@@ -1053,6 +1103,7 @@ impl Response {
             | Response::Progress { id, .. }
             | Response::Item { id, .. }
             | Response::Ask { id, .. }
+            | Response::Form { id, .. }
             | Response::Roots { id, .. }
             | Response::Size { id, .. }
             | Response::Data { id, .. }
@@ -1196,9 +1247,39 @@ impl Response {
                     i.write_json(o.key("dst"));
                 }
             }
-            Response::Roots { group, items, .. } => {
+            Response::Form { q, title, message, fields, choices, .. } => {
+                o.str("type", "form");
+                o.int("q", *q as i64);
+                o.str("title", title);
+                o.str("message", message);
+                let out = o.key("fields");
+                out.push('[');
+                for (i, field) in fields.iter().enumerate() {
+                    if i != 0 { out.push(','); }
+                    let mut f = ObjWriter::new(String::new());
+                    f.str("key", &field.key);
+                    f.str("label", &field.label);
+                    f.str("value", &field.value);
+                    f.raw("secret", if field.secret { "true" } else { "false" });
+                    f.raw("required", if field.required { "true" } else { "false" });
+                    out.push_str(&f.finish());
+                }
+                out.push(']');
+                let out = o.key("choices");
+                out.push('[');
+                for (i, choice) in choices.iter().enumerate() {
+                    if i != 0 { out.push(','); }
+                    let mut c = ObjWriter::new(String::new());
+                    c.str("key", &choice.key);
+                    c.str("label", &choice.label);
+                    out.push_str(&c.finish());
+                }
+                out.push(']');
+            }
+            Response::Roots { group, path, items, .. } => {
                 o.str("type", "roots");
                 o.str("group", group);
+                if let Some(path) = path { o.str("path", path); }
                 let out = o.key("items");
                 out.push('[');
                 for (i, r) in items.iter().enumerate() {
@@ -1328,6 +1409,42 @@ impl Response {
                 src: ItemInfo::from_json(v.get("src")),
                 dst: ItemInfo::from_json(v.get("dst")),
             },
+            "form" => {
+                let mut keys = HashSet::new();
+                let fields = v.get("fields").and_then(Json::as_array).ok_or("invalid \"fields\"")?
+                    .iter().map(|field| {
+                        field.as_object().ok_or("invalid form field")?;
+                        let key = field.get("key").and_then(Json::as_str).filter(|s| !s.is_empty()).ok_or("invalid field key")?;
+                        if !keys.insert(key.to_owned()) { return Err("duplicate field key"); }
+                        let label = field.get("label").and_then(Json::as_str).ok_or("invalid field label")?;
+                        let value = match field.get("value") {
+                            None => "",
+                            Some(v) => v.as_str().ok_or("invalid field value")?,
+                        };
+                        let flag = |name| match field.get(name) {
+                            None => Ok(false),
+                            Some(v) => v.as_bool().ok_or("invalid field flag"),
+                        };
+                        Ok(FormField { key: key.into(), label: label.into(), value: value.into(), secret: flag("secret")?, required: flag("required")? })
+                    }).collect::<Result<Vec<_>, &str>>()?;
+                let mut keys = HashSet::new();
+                let choices = v.get("choices").and_then(Json::as_array).ok_or("invalid \"choices\"")?
+                    .iter().map(|choice| {
+                        choice.as_object().ok_or("invalid form choice")?;
+                        let key = choice.get("key").and_then(Json::as_str).filter(|s| !s.is_empty()).ok_or("invalid choice key")?;
+                        if !keys.insert(key.to_owned()) { return Err("duplicate choice key"); }
+                        let label = choice.get("label").and_then(Json::as_str).ok_or("invalid choice label")?;
+                        Ok(Choice::new(key, label))
+                    }).collect::<Result<Vec<_>, &str>>()?;
+                if choices.is_empty() { return Err("form has no choices".into()); }
+                Response::Form {
+                    id,
+                    q: v.get("q").and_then(Json::as_u64).ok_or("missing \"q\"")?,
+                    title: s("title").ok_or("missing \"title\"")?,
+                    message: s("message").ok_or("missing \"message\"")?,
+                    fields, choices,
+                }
+            },
             "done" => Response::Done { id, path: s("path"), parent: s("parent"), name: s("name") },
             "size" => Response::Size {
                 id,
@@ -1350,6 +1467,7 @@ impl Response {
             "roots" => Response::Roots {
                 id,
                 group: s("group").unwrap_or_default(),
+                path: s("path"),
                 items: v.get("items").and_then(Json::as_array).unwrap_or_default().iter().filter_map(Root::from_json).collect(),
             },
             "error" => Response::Error {
@@ -1427,6 +1545,34 @@ impl ObjWriter {
 mod tests {
     use super::*;
 
+    #[test]
+    fn forms_round_trip_and_default_optional_values() {
+        let form = Response::Form {
+            id: 8, q: 2, title: "Connect".into(), message: "Credentials".into(),
+            fields: vec![FormField { key: "password".into(), label: "Password".into(), value: "x\"y".into(), secret: true, required: true }],
+            choices: vec![Choice::new("ok", "Connect")],
+        };
+        assert_eq!(Response::from_line(&form.to_line()).unwrap(), form);
+        let answer = Request::FormAnswer { id: 9, target: 8, q: 2, choice: "ok".into(), values: BTreeMap::from([("password".into(), "x\"y".into())]) };
+        assert_eq!(Request::from_line(&answer.to_line()).unwrap(), answer);
+        let form = Response::from_line(r#"{"id":1,"type":"form","q":1,"title":"Confirm","message":"","fields":[{"key":"x","label":"X"}],"choices":[{"key":"ok","label":"OK"}]}"#).unwrap();
+        let Response::Form { fields, .. } = form else { panic!("expected form") };
+        assert_eq!(fields[0].value, "");
+        assert!(!fields[0].secret && !fields[0].required);
+        assert!(matches!(Request::from_line(r#"{"id":2,"op":"form_answer","target":1,"q":1,"choice":"ok"}"#), Ok(Request::FormAnswer { values, .. }) if values.is_empty()));
+        assert!(Response::from_line(r#"{"id":1,"type":"form","q":1,"title":"Confirm","message":"","fields":[],"choices":[{"key":"ok","label":"OK"}]}"#).is_ok());
+    }
+
+    #[test]
+    fn malformed_form_fields_and_answers_are_rejected() {
+        for field in [r#"{"key":"x","label":"X","secret":"yes"}"#, r#"{"key":"x","label":"X","value":12}"#, r#"{"key":"x"}"#, r#"null"#] {
+            let line = format!(r#"{{"id":1,"type":"form","q":1,"title":"T","message":"","fields":[{field}],"choices":[{{"key":"ok","label":"OK"}}]}}"#);
+            assert!(Response::from_line(&line).is_err(), "{field}");
+        }
+        assert!(Response::from_line(r#"{"id":1,"type":"form","q":1,"title":"T","message":"","fields":[{"key":"x","label":"X"},{"key":"x","label":"Y"}],"choices":[{"key":"ok","label":"OK"}]}"#).is_err());
+        assert!(Request::from_line(r#"{"id":2,"op":"form_answer","target":1,"q":1,"choice":"ok","values":{"x":2}}"#).is_err());
+    }
+
     fn entry(name: &str, kind: Kind) -> Entry {
         Entry {
             name: name.into(),
@@ -1498,8 +1644,9 @@ mod tests {
     #[test]
     fn roots_with_only_a_path() {
         let line = r#"{"id":9,"type":"roots","group":"Places","items":[{"path":"/"},{"name":"no path"},{"path":"/home/me","name":"Home","kind":"home","x":1}]}"#;
-        let Response::Roots { group, items, .. } = Response::from_line(line).unwrap() else { panic!() };
+        let Response::Roots { group, path, items, .. } = Response::from_line(line).unwrap() else { panic!() };
         assert_eq!(group, "Places");
+        assert_eq!(path, None);
         assert_eq!(items, [Root { path: "/".into(), name: "/".into(), label: None, kind: None }, Root::new("/home/me", "Home", root::HOME)]);
         assert_eq!(Request::from_line(r#"{"id":9,"op":"roots"}"#).unwrap(), Request::Roots { id: 9 });
     }
@@ -1601,12 +1748,14 @@ mod tests {
             Response::Roots {
                 id: 9,
                 group: "Drives".into(),
+                path: Some(String::new()),
                 items: vec![
                     Root { label: Some("Windows".into()), ..Root::new("C:\\", "C:", root::DRIVE) },
                     Root { path: "\\\\nas\\share".into(), name: "share".into(), label: None, kind: None },
                 ],
             },
-            Response::Roots { id: 9, group: String::new(), items: vec![] },
+            Response::Roots { id: 9, group: "SFTP".into(), path: Some("/".into()), items: vec![] },
+            Response::Roots { id: 9, group: String::new(), path: None, items: vec![] },
             Response::Size { id: 10, name: "src".into(), bytes: 81920, files: 12, folders: 3, complete: true },
             Response::Size { id: 10, name: "a b".into(), bytes: 0, files: 0, folders: 0, complete: false },
             Response::Error { id: 1, message: "Folder not found".into(), code: Some(code::NOT_FOUND.into()) },

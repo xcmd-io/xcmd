@@ -28,6 +28,7 @@ tempfile = "3"
 portable-pty = "0.9"
 wezterm-term = { git = "https://github.com/wezterm/wezterm", rev = "89e01990a5ad0b30e67d84d68b2fc4ad4eb71276" }
 base64 = "0.22"
+toml = "0.9"
 
 [dev-dependencies]
 rawzip = "0.5"

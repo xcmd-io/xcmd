@@ -16,6 +16,7 @@
 
 pub mod cache;
 pub mod columns;
+pub mod config;
 pub mod edit;
 pub mod host;
 pub mod listing;

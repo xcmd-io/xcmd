@@ -6,6 +6,7 @@ mod cross_transfer;
 mod local_move;
 mod zip_writeback;
 mod op_dlg;
+mod plugin_form;
 mod os_drag;
 mod os_open;
 mod dialog;

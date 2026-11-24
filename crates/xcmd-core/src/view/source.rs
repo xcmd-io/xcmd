@@ -161,6 +161,7 @@ impl PluginFile {
             if cancelled.load(Ordering::Acquire) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "Viewer request cancelled"));
             }
+            replies.extend_deadline_for_form(&mut deadline, timeout);
             if Instant::now() >= deadline {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "Plugin read timed out"));
             }
@@ -281,7 +282,72 @@ impl ByteSource for MemSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, Write};
     use std::process::Command;
+    use crate::host::HostEvent;
+    use xcmd_protocol::{op, Choice, NameRules, PluginInfo, PROTOCOL_VERSION};
+
+    #[test]
+    fn form_source_fixture() {
+        let Some(mode) = std::env::var_os("XCMD_TEST_FORM_SOURCE") else { return };
+        println!();
+        let emit = |response: Response| {
+            println!("{}", response.to_line());
+            io::stdout().flush().unwrap();
+        };
+        for line in io::stdin().lock().lines() {
+            match Request::from_line(&line.unwrap()).unwrap() {
+                Request::Hello { id, .. } => emit(Response::Hello { id, info: Box::new(PluginInfo {
+                    name: "Form fixture".into(), protocol: PROTOCOL_VERSION, sep: "/".into(),
+                    home: "/".into(), columns: vec![], ops: vec![op::READ.into()],
+                    names: NameRules::basic("/"), local: false,
+                }) }),
+                Request::Read { id, .. } => emit(Response::Form {
+                    id, q: 1, title: "Test".into(), message: String::new(),
+                    fields: vec![], choices: vec![Choice::new("ok", "OK")],
+                }),
+                Request::FormAnswer { target, .. } if mode != "stall" => {
+                    emit(Response::Data { id: target, size: 4, revision: "revision".into(), data: "ZGF0YQ==".into() });
+                    emit(Response::Done { id: target, path: None, parent: None, name: None });
+                }
+                Request::Cancel { target, .. } => emit(Response::error(target, code::CANCELLED, "Cancelled")),
+                _ => {}
+            }
+        }
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn forms_pause_read_deadline_but_not_cancellation_or_later_silence() {
+        for mode in ["answer", "stall", "cancel"] {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "view::source::tests::form_source_fixture", "--nocapture", "--"]);
+            command.env("XCMD_TEST_FORM_SOURCE", mode);
+            let host = Arc::new(PluginHost::spawn(command, Arc::new(|| {})).unwrap());
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let worker_host = host.clone();
+            let worker_cancelled = cancelled.clone();
+            let worker = std::thread::spawn(move || PluginFile::request(
+                &worker_host, "/file", 0, 4, None, &worker_cancelled,
+                &mut || Ok(()), Duration::from_millis(150),
+            ));
+            let Some(HostEvent::Response(Response::Form { id, q, .. })) = host.wait(Duration::from_secs(3)) else { panic!("form not delivered") };
+            std::thread::sleep(Duration::from_millis(350));
+            assert!(host.is_form_active(id, q), "form timed out while waiting");
+            if mode == "cancel" {
+                cancelled.store(true, Ordering::Release);
+            } else {
+                host.send(&Request::FormAnswer { id: host.next_id(), target: id, q, choice: "ok".into(), values: Default::default() }).unwrap();
+            }
+            let result = worker.join().unwrap();
+            match mode {
+                "answer" => assert_eq!(result.unwrap().2, b"data"),
+                "stall" => assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut),
+                _ => assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted),
+            }
+            assert!(!host.is_form_active(id, q));
+        }
+    }
 
     #[test]
     fn read_progress_extends_timeout_but_silent_reads_still_expire() {

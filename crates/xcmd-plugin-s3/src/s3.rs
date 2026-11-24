@@ -2215,6 +2215,7 @@ pub async fn handle(
             send(Response::Roots {
                 id,
                 group: "AWS S3".into(),
+                path: Some("/".into()),
                 items,
             });
             done(id, None, None, None);
@@ -2275,7 +2276,7 @@ pub async fn handle(
             )
             .await
         }
-        Request::Details { .. } | Request::Size { .. } => Err(Failure::new(
+        Request::Details { .. } | Request::Size { .. } | Request::FormAnswer { .. } => Err(Failure::new(
             code::UNSUPPORTED,
             "Operation is not supported",
         )),

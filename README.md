@@ -386,11 +386,12 @@ You choose which columns are shown, in what order and how wide:
 
 Column settings belong to the plugin: every tab of it, in both panels, shows
 the same columns, and all ZIP archives share theirs. They are saved in
-`settings.ini`, one line per plugin, keys in display order, `-` for hidden
+`settings.toml`, one entry per plugin, keys in display order, `-` for hidden
 and `:width` for a width you set:
 
-```ini
-columns_local = name ext size:84 modified:140 -version
+```toml
+[plugin.local]
+columns = "name ext size:84 modified:140 -version"
 ```
 
 A column a plugin adds later shows as the plugin declares it, after the
@@ -437,8 +438,12 @@ Right after a tab strip's **+** is **▾**, as in Windows Terminal: it opens
 a menu of the places to start from, grouped under a heading per plugin.
 The local plugin offers the drives on Windows (`C:\` *Windows*,
 `D:\` *USB Drive*, `Z:\` *\\nas\share*…); on Linux and macOS `/`, the home
-folder and mounted volumes. The S3 plugin offers AWS profiles. `Alt+F1` and
+folder and mounted volumes. The S3 plugin offers AWS profiles, and SFTP
+offers saved connections. Select the **Drives**, **AWS S3**, or **SFTP**
+heading to open that plugin's root, even when its list is empty. `Alt+F1` and
 `Alt+F2` open the menu of the left and right panel, as in Total Commander.
+The menu grows to fit its entries, up to the available window height below
+the pane header; longer lists scroll.
 Hover over a shortened name or label to see its full text.
 
 The place the panel is in has a dot and is lit when the menu opens. `↑`
@@ -461,11 +466,18 @@ setting, including when you switch the OS theme while xcmd is running. Use
 the palette (`Theme: follow system / light / dark` or `Toggle light / dark
 theme`) to pick one.
 The choice, whether hidden files are shown, the zoom level, the panel width, the open tabs, the
-columns and the window's size, position and maximized state are saved in `settings.ini`:
+columns and the window's size, position and maximized state are saved in `settings.toml`:
 
-* Windows: `%APPDATA%\xcmd\settings.ini`
-* macOS: `~/Library/Application Support/xcmd/settings.ini`
-* Linux: `$XDG_CONFIG_HOME/xcmd/settings.ini` (default `~/.config/xcmd/`)
+* Windows: `%APPDATA%\xcmd\settings.toml`
+* macOS: `~/Library/Application Support/xcmd/settings.toml`
+* Linux: `$XDG_CONFIG_HOME/xcmd/settings.toml` (default `~/.config/xcmd/`)
+
+Application settings live in `[app]`; plugin-owned configuration lives in
+`[plugin.<plugin-id>]`, including each plugin's column preferences alongside
+its other configuration. Saving application settings preserves plugin
+configuration. Updates are locked and written atomically. An existing
+`settings.ini` is imported when no TOML file exists, and left untouched as a
+backup. Malformed TOML is reported and is not overwritten.
 
 If the saved window position can't be used, because its monitor was
 unplugged or the resolution dropped, Windows centres the window on the
@@ -499,7 +511,7 @@ than the monitor.
 * **Text size:** `Ctrl++`, `Ctrl+-`, `Ctrl+0` and `Ctrl`+mouse wheel zoom the whole UI (also in
   the palette), in whichever window has the keyboard. Dialogs (Settings, Copy, Rename…) grow
   and shrink with it around their centre, within the screen; the main window and the viewer
-  keep their size, and their contents adapt. The zoom level is saved in `settings.ini`.
+  keep their size, and their contents adapt. The zoom level is saved in `settings.toml`.
 
 Known gaps: Windows High Contrast colours aren't picked up yet, and
 animations (loading spinner, tab-strip scrolling) ignore the OS "reduce
@@ -532,6 +544,85 @@ To try a different plugin for local files:
 ```sh
 XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 ```
+
+### SFTP plugin
+
+Build the standalone plugin alongside xcmd (use the same debug/release
+profile for both):
+
+```powershell
+cargo build --release -p xcmd-plugin-sftp
+cargo run --release
+```
+
+Restart xcmd, open **Alt+F1** or **Alt+F2**, and choose the **SFTP** heading
+to manage connections, or a saved connection below it to connect directly.
+The plugin's root lists saved connections as directories. Press **F7**, give
+the connection a name, then fill in the plugin-provided form: hostname,
+port (22 by default), and username. Enter a saved connection to browse the
+server's root; paths are `/connection-name/remote/path`. **F2** renames a
+connection (or use **F6** within `/` to change its name), and **F8** removes
+the bookmark, not the server's files. Connection bookmarks cannot be copied
+or moved into a remote directory.
+Set `XCMD_SFTP_PLUGIN` to the executable's full path to load it from
+somewhere else.
+
+On first connection, the plugin asks you to verify the server's SHA-256 SSH
+host-key fingerprint. Verify it independently before trusting it. The key is
+pinned in the connection configuration; a changed key is rejected before
+credentials are sent. Passwords are requested only if the server requires
+password authentication, and saved after successful authentication in
+Windows Credential Manager, macOS Keychain, or the desktop Secret Service
+on Linux/BSD. If saving fails after authentication succeeds, the plugin
+offers **Continue without saving** or **Cancel**. Continuing keeps the
+authenticated connection usable, but you may need to enter the password
+again when reconnecting. The error is reported, never silently ignored or
+replaced with plaintext storage. Keyboard-interactive authentication also supports
+server-provided forms (including OTP challenges); only an unambiguous
+password challenge is persisted. SSH agent/private-key authentication is
+not yet supported.
+
+Connection details are owned by the plugin:
+
+```toml
+[plugin.sftp]
+columns = "name ext size modified"
+
+[plugin.sftp.connections."My server"]
+host = "sftp.example.com"
+port = 22
+username = "alice"
+# host_key is added after you approve the server's fingerprint.
+```
+
+No passwords are written to TOML. Renaming a connection keeps its password;
+removing the last bookmark for an account removes its saved password.
+The app only displays generic plugin forms and has no SFTP-specific
+configuration or authentication UI. These forms use the same styling as
+copy/move/delete dialogs, with masked password fields and required-field
+validation. **Enter** submits from an input field; **Escape** cancels.
+Questions without input fields initially focus **Cancel**, so trusting a
+server requires an explicit choice.
+
+The native Windows credential-store integration test is opt-in:
+`cargo test -p xcmd-plugin-sftp native_password -- --ignored`. It requires
+working Credential Manager access. Regular SFTP tests use a loopback SSH
+server and an isolated test credential store without touching saved passwords.
+
+The plugin supports browsing, the internal viewer, folder creation, rename,
+permanent recursive deletion, and copies/moves within one connection.
+Copies to/from local files and other plugins use staged transfers. Uploads
+use a temporary remote file followed by a non-overwriting SFTP rename;
+existing destinations are not overwritten. Failed directory operations may
+leave completed items. Cross-connection copies within SFTP currently need
+an intermediate local folder.
+
+SFTP v3 has no atomic compare-and-replace/delete operation, so overwriting a
+particular revision, editing existing files in place, and cross-plugin moves
+from SFTP are not supported. Range reads check file size and modification
+time before and after reading; SFTP's seconds-resolution metadata cannot
+detect a same-size rewrite that preserves that timestamp. Terminal support
+for remote plugins remains disabled.
 
 ### S3 plugin
 
@@ -696,6 +787,7 @@ crates/
                      the viewer's model (block reads, line map)
   xcmd-plugin-local  local file system plugin (lib + standalone binary); PE version reader
   xcmd-plugin-s3     S3 and compatible object-store plugin
+  xcmd-plugin-sftp   SSH/SFTP plugin with saved connections and OS credentials
   xcmd-plugin-zip    ZIP archive engine and read-only provider (in development)
   xcmd               the egui/eframe application
 docs/PROTOCOL.md     plugin protocol

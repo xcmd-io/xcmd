@@ -217,10 +217,10 @@ heading per plugin: the local drives, an FTP plugin's saved sites…
 Responses: one or more `roots`, then `done`:
 
 ```json
-{"id":9,"type":"roots","group":"Drives","items":[
+{"id":9,"type":"roots","group":"Drives","path":"","items":[
   {"path":"C:\\","name":"C:\\","label":"Local Disk","kind":"drive"},
   {"path":"Z:\\","name":"Z:\\","label":"Network Drive","kind":"network"}]}
-{"id":9,"type":"roots","group":"Drives","items":[
+{"id":9,"type":"roots","group":"Drives","path":"","items":[
   {"path":"C:\\","name":"C:\\","label":"Windows","kind":"drive"},
   {"path":"Z:\\","name":"Z:\\","label":"\\\\nas\\share","kind":"network"}]}
 {"id":9,"type":"done","parent":null}
@@ -229,6 +229,7 @@ Responses: one or more `roots`, then `done`:
 | member | meaning                                                         |
 |--------|-----------------------------------------------------------------|
 | group  | The heading the menu shows over these places (the plugin's `name` if empty) |
+| path   | Optional location to `list` when the heading is selected; omit it for a nonselectable heading |
 | items  | The places, in the order to show them                           |
 
 | item member | meaning                                                    | default |
@@ -241,6 +242,12 @@ Responses: one or more `roots`, then `done`:
 Each `roots` is the whole list so far and replaces the one before, so a
 plugin can answer at once with what it knows and again when something
 slow (a volume label, a sleeping network drive) has been read.
+
+The heading's `path` is independent of the item paths and remains available
+when `items` is empty. It uses the same selection and new-tab shortcuts as
+places. The local plugin uses `""` on Windows and `/` elsewhere; S3 and
+SFTP use `/` to show their profiles or saved connections. SFTP's items are
+the saved connections themselves, with paths such as `/My server`.
 
 The local plugin's places: on Windows the drives (heading "Drives"), with
 their kind at once and their volume labels (for network drives the share)
@@ -527,6 +534,30 @@ The answer:
 
 `answer` has no response of its own. A `cancel` while a question is open
 ends the request with `cancelled`.
+
+### Forms
+
+Any request, including `roots`, `list`, and `read`, may pause for a generic
+form. The question number `q` is scoped to the original request:
+
+```json
+{"id":20,"type":"form","q":2,"title":"Connect","message":"Enter credentials",
+ "fields":[{"key":"user","label":"User","value":"","required":true},
+           {"key":"password","label":"Password","secret":true,"required":true}],
+ "choices":[{"key":"connect","label":"Connect"}]}
+{"id":21,"op":"form_answer","target":20,"q":2,"choice":"connect",
+ "values":{"user":"alice","password":"..."}}
+```
+
+Fields and choices have unique, nonempty string keys and string labels.
+`value` defaults to an empty string; `secret` and `required` default to
+false. Secret fields are masked, not encrypted. Required fields must be
+nonempty before a choice can be submitted. An empty `fields` array supports
+confirmation questions; `choices` must contain at least one choice. Values
+are strings keyed by field key; missing `values` means an empty object.
+`form_answer` has no response of its own. Cancel closes the form and sends
+`cancel` for its target; the original request eventually ends with `done` or
+`error`. Plugins must not log secrets.
 
 ## Errors
 

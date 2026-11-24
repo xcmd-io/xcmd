@@ -6,6 +6,7 @@ members = [
     "crates/xcmd-protocol",
     "crates/xcmd-plugin-local",
     "crates/xcmd-plugin-s3",
+    "crates/xcmd-plugin-sftp",
     "crates/xcmd-plugin-zip",
 ]
 # `cargo run` / `cargo build` at the root build the app (which embeds the

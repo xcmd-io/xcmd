@@ -25,6 +25,7 @@ struct Group {
     plugin: usize,
     /// The heading, as the plugin names it (until it answers: its name).
     name: String,
+    path: Option<String>,
     places: Vec<Root>,
     state: State,
 }
@@ -36,16 +37,24 @@ enum State {
     Failed(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row {
+    Heading(usize),
+    Place(usize, usize),
+}
+
 struct Open {
     side: usize,
     /// The ▾ button the menu hangs from.
     anchor: Rect,
-    /// The row lit for the keyboard: (group, place).
-    lit: Option<(usize, usize)>,
+    /// The heading or place lit for the keyboard.
+    lit: Option<Row>,
     /// Where the panel is now, to mark its place (and light it first).
     current: (usize, String),
     /// The keyboard is used: lit rows take the focus (for screen readers).
     keyboard: bool,
+    /// Reveal a newly selected row without fighting manual scrolling.
+    scroll: bool,
     /// Just opened: the click that opened it is not a click outside.
     fresh: bool,
 }
@@ -75,7 +84,7 @@ impl DriveMenu {
     /// Opens the menu of `side` under `anchor`. `current`: the plugin and
     /// path the side shows.
     pub fn open(&mut self, side: usize, anchor: Rect, current: (usize, String), keyboard: bool) {
-        self.open = Some(Open { side, anchor, lit: None, current, keyboard, fresh: true });
+        self.open = Some(Open { side, anchor, lit: None, current, keyboard, scroll: true, fresh: true });
         self.light_current();
     }
 
@@ -88,32 +97,40 @@ impl DriveMenu {
         match self.groups.iter_mut().find(|g| g.plugin == plugin) {
             Some(g) => g.state = State::Loading,
             None => {
-                self.groups.push(Group { plugin, name: name.to_owned(), places: Vec::new(), state: State::Loading });
+                self.groups.push(Group { plugin, name: name.to_owned(), path: None, places: Vec::new(), state: State::Loading });
                 self.groups.sort_by_key(|g| g.plugin);
             }
         }
     }
 
     /// Its places (each answer replaces the last).
-    pub fn set(&mut self, plugin: usize, heading: String, places: Vec<Root>) {
+    pub fn set(&mut self, plugin: usize, heading: String, path: Option<String>, places: Vec<Root>) {
         let lit_place = self.open.as_ref().and_then(|o| o.lit)
-            .and_then(|(g, p)| Some((self.groups.get(g)?.plugin, self.groups.get(g)?.places.get(p)?.path.clone())));
+            .and_then(|row| match row {
+                Row::Heading(g) => Some((self.groups.get(g)?.plugin, None)),
+                Row::Place(g, p) => Some((self.groups.get(g)?.plugin, Some(self.groups.get(g)?.places.get(p)?.path.clone()))),
+            });
         if let Some(g) = self.groups.iter_mut().find(|g| g.plugin == plugin) {
             if !heading.is_empty() {
                 g.name = heading;
             }
+            g.path = path;
             g.places = places;
         }
         // Keep the same place lit, or light the current one.
         let found = lit_place.and_then(|(plugin, path)| {
             self.groups.iter().enumerate().find_map(|(gi, group)| {
-                (group.plugin == plugin).then(|| group.places.iter().position(|r| r.path == path))
-                    .flatten().map(|pi| (gi, pi))
+                if group.plugin != plugin { return None; }
+                match &path {
+                    None => group.path.as_ref().map(|_| Row::Heading(gi)),
+                    Some(path) => group.places.iter().position(|r| r.path == *path).map(|pi| Row::Place(gi, pi)),
+                }
             })
         });
         match (found, self.open.is_some()) {
             (Some(at), true) => {
                 if let Some(o) = self.open.as_mut() {
+                    o.scroll |= o.lit != Some(at);
                     o.lit = Some(at);
                 }
             }
@@ -131,12 +148,6 @@ impl DriveMenu {
         if let Some(g) = self.groups.iter_mut().find(|g| g.plugin == plugin) {
             g.state = State::Failed(message);
         }
-    }
-
-    #[cfg(test)]
-    fn lit_place(&self) -> Option<&Root> {
-        let (g, p) = self.open.as_ref()?.lit?;
-        self.groups.get(g)?.places.get(p)
     }
 
     /// The place the panel is in: the one whose path is the longest start
@@ -160,21 +171,28 @@ impl DriveMenu {
     }
 
     fn light_current(&mut self) {
-        let at = self.current_place().or_else(|| self.all().next());
+        let at = self.current_place().map(|(g, p)| Row::Place(g, p)).or_else(|| {
+            let plugin = self.open.as_ref()?.current.0;
+            self.groups.iter().position(|g| g.plugin == plugin && g.path.is_some()).map(Row::Heading)
+        }).or_else(|| self.all().next());
         if let Some(o) = self.open.as_mut() {
+            o.scroll |= o.lit != at;
             o.lit = at;
         }
     }
 
-    /// Every place, in menu order.
-    fn all(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.groups.iter().enumerate().flat_map(|(gi, g)| (0..g.places.len()).map(move |pi| (gi, pi)))
+    /// Every selectable heading and place, in menu order.
+    fn all(&self) -> impl Iterator<Item = Row> + '_ {
+        self.groups.iter().enumerate().flat_map(|(gi, g)| {
+            g.path.as_ref().map(|_| Row::Heading(gi)).into_iter()
+                .chain((0..g.places.len()).map(move |pi| Row::Place(gi, pi)))
+        })
     }
 
     /// ↑ / ↓ / Home / End: `step` places on, wrapping round (`isize::MIN`:
     /// the first, `isize::MAX`: the last).
     fn step(&mut self, step: isize) {
-        let all: Vec<(usize, usize)> = self.all().collect();
+        let all: Vec<Row> = self.all().collect();
         if all.is_empty() {
             return;
         }
@@ -189,16 +207,20 @@ impl DriveMenu {
         };
         o.lit = Some(all[next as usize]);
         o.keyboard = true;
+        o.scroll = true;
     }
 
     /// A letter typed: the places whose name starts with it (`c` for `C:`).
     /// One: chosen at once, as in Total Commander's Alt+F1; several: the
     /// next of them is lit.
-    fn letter(&mut self, c: char) -> Option<(usize, usize)> {
+    fn letter(&mut self, c: char) -> Option<Row> {
         let c = c.to_lowercase().next()?;
-        let hits: Vec<(usize, usize)> = self
+        let hits: Vec<Row> = self
             .all()
-            .filter(|&(g, p)| self.groups[g].places[p].name.to_lowercase().starts_with(c))
+            .filter(|row| match *row {
+                Row::Heading(g) => self.groups[g].name.to_lowercase().starts_with(c),
+                Row::Place(g, p) => self.groups[g].places[p].name.to_lowercase().starts_with(c),
+            })
             .collect();
         let o = self.open.as_mut()?;
         o.keyboard = true;
@@ -208,16 +230,24 @@ impl DriveMenu {
             _ => {
                 let after = o.lit.and_then(|l| hits.iter().position(|&h| h == l)).map_or(0, |i| (i + 1) % hits.len());
                 o.lit = Some(hits[after]);
+                o.scroll = true;
                 None
             }
         }
     }
 
-    fn go(&mut self, at: (usize, usize), new_tab: bool) -> Option<DriveAction> {
+    fn destination(&self, row: Row) -> Option<(usize, &str)> {
+        let (g, path) = match row {
+            Row::Heading(g) => (self.groups.get(g)?, self.groups.get(g)?.path.as_deref()?),
+            Row::Place(g, p) => (self.groups.get(g)?, self.groups.get(g)?.places.get(p)?.path.as_str()),
+        };
+        Some((g.plugin, path))
+    }
+
+    fn go(&mut self, at: Row, new_tab: bool) -> Option<DriveAction> {
         let side = self.open.as_ref()?.side;
-        let g = self.groups.get(at.0)?;
-        let r = g.places.get(at.1)?;
-        let action = DriveAction::Go { side, plugin: g.plugin, path: r.path.clone(), new_tab };
+        let (plugin, path) = self.destination(at)?;
+        let action = DriveAction::Go { side, plugin, path: path.to_owned(), new_tab };
         self.close();
         Some(action)
     }
@@ -294,13 +324,15 @@ impl DriveMenu {
         // The menu.
         let Some(o) = self.open.as_mut() else { return actions };
         let fresh = std::mem::replace(&mut o.fresh, false);
+        let scroll = std::mem::replace(&mut o.scroll, false);
         let (anchor, keyboard, side) = (o.anchor, o.keyboard, o.side);
         let screen = ctx.viewport_rect();
+        let max_height = (screen.bottom() - anchor.bottom() - 24.0).max(100.0);
         // Hangs from ▾ with its right edge under ▾'s, as in Windows Terminal.
         let x = (anchor.right() - WIDTH).min(screen.right() - WIDTH - 8.0).max(screen.left() + 8.0);
         let current = self.current_place();
-        let mut chosen: Option<((usize, usize), bool)> = None;
-        let mut hovered: Option<(usize, usize)> = None;
+        let mut chosen: Option<(Row, bool)> = None;
+        let mut hovered: Option<Row> = None;
         let menu_id = Id::unique(("xcmd-drive-menu", side));
         let area = egui::Area::new(Id::unique("xcmd-drive-menu-area"))
             .order(Order::Foreground)
@@ -308,12 +340,15 @@ impl DriveMenu {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).fill(theme.raised).corner_radius(10).inner_margin(Margin::same(6)).show(ui, |ui| {
                     ui.set_width(WIDTH - 12.0);
+                    // ScrollArea also respects the parent Area's cached available height.
+                    ui.set_max_height(max_height);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ctx.accesskit_node_builder(menu_id, |b| {
                         b.set_role(accesskit::Role::Menu);
                         b.set_label(if side == 0 { "Left panel: drives and places" } else { "Right panel: drives and places" });
                     });
                     ui.scope_builder(egui::UiBuilder::new().accessibility_parent(menu_id), |ui| {
+                      egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
                         if self.groups.is_empty() {
                             note(ui, theme, "No places to show");
                         }
@@ -321,28 +356,40 @@ impl DriveMenu {
                             if gi > 0 {
                                 ui.add_space(4.0);
                             }
-                            heading(ui, theme, &g.name, g.state == State::Loading);
+                            let at = Row::Heading(gi);
+                            let selected = lit == Some(at);
+                            let resp = heading(ui, theme, &g.name, g.state == State::Loading, selected, selected && keyboard, g.path.is_some());
+                            if g.path.is_some() {
+                                if resp.hovered() { hovered = Some(at); }
+                                if selected && keyboard {
+                                    resp.request_focus();
+                                }
+                                if selected && scroll { resp.scroll_to_me(None); }
+                                let new_tab = resp.middle_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.command));
+                                if resp.clicked() || resp.middle_clicked() { chosen = Some((at, new_tab)); }
+                            }
                             match &g.state {
                                 State::Failed(msg) => note(ui, theme, &format!("Error: {msg}")),
                                 State::Done if g.places.is_empty() => note(ui, theme, "Nothing here"),
                                 _ => {}
                             }
                             for (pi, r) in g.places.iter().enumerate() {
-                                let at = (gi, pi);
+                                let at = Row::Place(gi, pi);
                                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
                                 let lit = lit == Some(at);
                                 if resp.hovered() {
                                     hovered = Some(at);
                                 }
-                                let elided = place_row(ui, theme, rect, r, lit || resp.hovered(), lit && keyboard, current == Some(at));
+                                let elided = place_row(ui, theme, rect, r, lit || resp.hovered(), lit && keyboard, current == Some((gi, pi)));
                                 if lit && keyboard {
                                     resp.request_focus();
                                 }
+                                if lit && scroll { resp.scroll_to_me(None); }
                                 let spoken = match &r.label {
                                     Some(l) => format!("{}, {l}", r.name),
                                     None => r.name.clone(),
                                 };
-                                let is_current = current == Some(at);
+                                let is_current = current == Some((gi, pi));
                                 ctx.accesskit_node_builder(resp.id, |b| {
                                     b.set_role(accesskit::Role::MenuItem);
                                     b.set_label(if is_current { format!("{spoken}, current") } else { spoken.clone() });
@@ -357,6 +404,7 @@ impl DriveMenu {
                                 }
                             }
                         }
+                      });
                     });
                 });
             });
@@ -385,9 +433,13 @@ impl DriveMenu {
 
 /// A group's heading: a drive icon and the plugin's name for the group,
 /// lined up with the icons and names of its places.
-fn heading(ui: &mut egui::Ui, theme: &Theme, text: &str, loading: bool) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), HEADING_H), Sense::hover());
+fn heading(ui: &mut egui::Ui, theme: &Theme, text: &str, loading: bool, lit: bool, focused: bool, selectable: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), HEADING_H), if selectable { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
+    if lit || (selectable && resp.hovered()) { p.rect_filled(rect, 6.0, theme.selection); }
+    if focused {
+        p.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
+    }
     // The same drive as on a tab showing the drives.
     crate::tabs::drive_icon(p, pos2(rect.left() + 18.0, rect.center().y), theme.file_icon);
     let x = rect.left() + 34.0;
@@ -395,7 +447,7 @@ fn heading(ui: &mut egui::Ui, theme: &Theme, text: &str, loading: bool) {
     let g = crate::panel::elide_end(ui, text, FontId::proportional(FONT), theme.muted, (right - x).max(0.0));
     let end = x + g.size().x;
     if g.elided {
-        resp.on_hover_text(text);
+        resp.clone().on_hover_text(text);
     }
     let clip = Rect::from_min_max(pos2(x, rect.top()), pos2(right.max(x), rect.bottom()));
     p.with_clip_rect(clip).galley(pos2(x, rect.center().y - g.size().y / 2.0), g, theme.muted);
@@ -403,10 +455,12 @@ fn heading(ui: &mut egui::Ui, theme: &Theme, text: &str, loading: bool) {
         crate::panel::spinner(p, pos2(end.min(right) + 12.0, rect.center().y), 4.5, theme.accent, ui.input(|i| i.time));
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
     }
-    ui.ctx().accesskit_node_builder(Id::unique(("xcmd-drive-heading", text)), |b| {
-        b.set_role(accesskit::Role::Label);
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(if selectable { accesskit::Role::MenuItem } else { accesskit::Role::Label });
         b.set_label(text);
+        if selectable { b.add_action(accesskit::Action::Click); }
     });
+    resp
 }
 
 fn note(ui: &mut egui::Ui, theme: &Theme, text: &str) {
@@ -508,7 +562,7 @@ mod tests {
         place.label = Some(label.into());
         let mut menu = DriveMenu::default();
         menu.loading(1, "S3");
-        menu.set(1, "Buckets".into(), vec![place]);
+        menu.set(1, "Buckets".into(), None, vec![place]);
         menu.finished(1);
         menu.open(0, Rect::from_min_size(pos2(300.0, 10.0), vec2(20.0, 20.0)), (1, "/bucket".into()), false);
         let input = |time, events| egui::RawInput {
@@ -545,13 +599,13 @@ mod tests {
     fn menu(places: &[(&str, &str)], current: &str) -> DriveMenu {
         let mut m = DriveMenu::default();
         m.loading(0, "Local files");
-        m.set(0, "Drives".into(), places.iter().map(|(p, n)| Root::new(*p, *n, root::DRIVE)).collect());
+        m.set(0, "Drives".into(), None, places.iter().map(|(p, n)| Root::new(*p, *n, root::DRIVE)).collect());
         m.open(0, Rect::NOTHING, (0, current.into()), true);
         m
     }
 
     fn lit_path(m: &DriveMenu) -> Option<String> {
-        m.lit_place().map(|r| r.path.clone())
+        m.destination(m.open.as_ref()?.lit?).map(|(_, path)| path.to_owned())
     }
 
     #[test]
@@ -594,7 +648,7 @@ mod tests {
     fn groups_by_plugin_and_keeps_places_between_openings() {
         let mut m = menu(&[("C:\\", "C:")], "C:\\");
         m.loading(1, "FTP");
-        m.set(1, String::new(), vec![Root::new("ftp://example.org/", "example.org", root::NETWORK)]);
+        m.set(1, String::new(), None, vec![Root::new("ftp://example.org/", "example.org", root::NETWORK)]);
         assert_eq!(m.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Drives", "FTP"], "no heading given: the plugin's name");
         m.step(1);
         assert_eq!(lit_path(&m).as_deref(), Some("ftp://example.org/"), "↓ goes on into the next group");
@@ -610,10 +664,149 @@ mod tests {
     fn keeps_the_selected_plugin_when_places_share_a_path() {
         let mut m = menu(&[("/", "Local")], "/");
         m.loading(1, "S3");
-        m.set(1, "Buckets".into(), vec![Root::new("/", "S3 root", root::NETWORK)]);
+        m.set(1, "Buckets".into(), None, vec![Root::new("/", "S3 root", root::NETWORK)]);
         m.step(1);
-        m.set(0, "Drives".into(), vec![Root::new("/", "Local", root::DRIVE)]);
+        m.set(0, "Drives".into(), None, vec![Root::new("/", "Local", root::DRIVE)]);
         assert!(matches!(m.go(m.open.as_ref().unwrap().lit.unwrap(), false),
             Some(DriveAction::Go { plugin: 1, path, .. }) if path == "/"));
+    }
+
+    #[test]
+    fn empty_group_heading_is_selectable_and_stays_selected_after_refresh() {
+        let mut m = menu(&[("C:\\", "C:")], "C:\\");
+        m.loading(3, "SFTP");
+        m.set(3, "SFTP".into(), Some("/".into()), vec![]);
+        m.finished(3);
+        m.open(1, Rect::NOTHING, (3, "/".into()), true);
+        assert_eq!(lit_path(&m).as_deref(), Some("/"));
+        let at = m.letter('s').unwrap();
+        m.set(3, "SFTP".into(), Some("/".into()), vec![Root::new("/saved", "Saved", root::NETWORK)]);
+        assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::Heading(1)));
+        assert!(matches!(m.go(at, true),
+            Some(DriveAction::Go { side: 1, plugin: 3, path, new_tab: true }) if path == "/"));
+    }
+
+    #[test]
+    fn keyboard_moves_through_headings_and_places() {
+        let mut m = menu(&[("C:\\", "C:")], "C:\\");
+        m.set(0, "Drives".into(), Some(String::new()), vec![Root::new("C:\\", "C:", root::DRIVE)]);
+        m.loading(1, "S3");
+        m.set(1, "AWS S3".into(), Some("/".into()), vec![Root::new("/work", "Work", root::NETWORK)]);
+        m.step(-1);
+        assert_eq!(lit_path(&m).as_deref(), Some(""));
+        m.step(1);
+        assert_eq!(lit_path(&m).as_deref(), Some("C:\\"));
+        m.step(1);
+        assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::Heading(1)));
+        m.set(0, "Drives".into(), Some(String::new()), vec![Root::new("C:\\", "C:", root::DRIVE)]);
+        assert!(matches!(m.go(m.open.as_ref().unwrap().lit.unwrap(), false),
+            Some(DriveAction::Go { plugin: 1, path, .. }) if path == "/"));
+    }
+
+    #[test]
+    fn clicking_empty_group_heading_opens_its_root() {
+        let ctx = Context::default();
+        let theme = Theme::light();
+        let mut m = DriveMenu::default();
+        m.loading(3, "SFTP");
+        m.set(3, "SFTP".into(), Some("/".into()), vec![]);
+        m.finished(3);
+        m.open(0, Rect::from_min_size(pos2(300.0, 20.0), vec2(30.0, 30.0)), (0, String::new()), false);
+        let mut pointer = pos2(0.0, 0.0);
+        let mut actions = Vec::new();
+        for frame in 0..5 {
+            let events = if frame < 2 {
+                vec![]
+            } else if frame == 2 {
+                vec![egui::Event::PointerMoved(pointer)]
+            } else {
+                vec![egui::Event::PointerButton { pos: pointer, button: egui::PointerButton::Primary, pressed: frame == 3, modifiers: Default::default() }]
+            };
+            let output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                events, ..Default::default()
+            }, |ui| { actions.extend(m.show(ui.ctx(), &theme)); });
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    if text.galley.text() == "SFTP" { pointer = text.pos + text.galley.size() / 2.0; }
+                }
+            }
+            output.drop_without_applying_deltas();
+        }
+        assert!(actions.iter().any(|action| matches!(action,
+            DriveAction::Go { side: 0, plugin: 3, path, new_tab: false } if path == "/")));
+    }
+
+    #[test]
+    fn menu_grows_when_more_places_arrive_and_the_window_gets_taller() {
+        let ctx = Context::default();
+        let theme = Theme::dark();
+        let mut m = DriveMenu::default();
+        m.loading(0, "Local");
+        m.set(0, "Drives".into(), Some(String::new()), vec![Root::new("/drive0", "Drive 0", root::DRIVE)]);
+        m.loading(3, "SFTP");
+        m.set(3, "SFTP".into(), Some("/".into()), vec![]);
+        m.open(0, Rect::from_min_size(pos2(300.0, 20.0), vec2(30.0, 30.0)), (0, "/drive0".into()), true);
+        for (stage, height) in [800.0, 800.0, 400.0, 800.0].into_iter().enumerate() {
+            if stage == 1 {
+                m.set(0, "Drives".into(), Some(String::new()),
+                    (0..18).map(|i| Root::new(format!("/drive{i}"), format!("Drive {i}"), root::DRIVE)).collect());
+            }
+            let mut first_visible = false;
+            let mut heading_visible = false;
+            for frame in 0..4 {
+                let output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, height))),
+                    time: Some((stage * 4 + frame) as f64),
+                    ..Default::default()
+                }, |ui| { m.show(ui.ctx(), &theme); });
+                first_visible = false;
+                heading_visible = false;
+                for shape in &output.shapes {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        let visible = shape.clip_rect.contains(text.pos + text.galley.size() / 2.0)
+                            && text.pos.y < height;
+                        if text.galley.text() == "Drive 0" { first_visible = visible; }
+                        if text.galley.text() == "SFTP" { heading_visible = visible; }
+                    }
+                }
+                output.drop_without_applying_deltas();
+            }
+            assert!(first_visible);
+            assert_eq!(heading_visible, height == 800.0, "stage {stage}: scroll only when the list exceeds the available height");
+        }
+    }
+
+    #[test]
+    fn keyboard_reveals_a_heading_below_a_long_list() {
+        let ctx = Context::default();
+        let theme = Theme::dark();
+        let mut m = DriveMenu::default();
+        m.loading(0, "Local");
+        m.set(0, "Drives".into(), Some(String::new()),
+            (0..30).map(|i| Root::new(format!("/drive{i}"), format!("Drive {i}"), root::DRIVE)).collect());
+        m.loading(3, "SFTP");
+        m.set(3, "SFTP".into(), Some("/".into()), vec![]);
+        m.open(0, Rect::from_min_size(pos2(300.0, 20.0), vec2(30.0, 30.0)), (0, "/drive0".into()), true);
+        let mut visible = false;
+        for frame in 0..6 {
+            let events = if frame == 2 {
+                vec![egui::Event::Key { key: Key::End, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]
+            } else { vec![] };
+            let output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 400.0))),
+                time: Some(frame as f64),
+                events, ..Default::default()
+            }, |ui| { m.show(ui.ctx(), &theme); });
+            visible = output.shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Text(text) => text.galley.text() == "SFTP"
+                    && shape.clip_rect.contains(text.pos + text.galley.size() / 2.0)
+                    && text.pos.y < 400.0,
+                _ => false,
+            });
+            output.drop_without_applying_deltas();
+        }
+        assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::Heading(1)));
+        assert!(visible, "Keyboard navigation must reveal the selected heading");
     }
 }

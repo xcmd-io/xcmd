@@ -7,7 +7,7 @@
 //! while nothing happens and still react immediately.
 
 use std::io::{self, BufRead, BufReader, Write};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -23,6 +23,18 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Default)]
+struct Questions {
+    cancelled: HashSet<u64>,
+    forms: HashMap<u64, FormState>,
+}
+
+struct FormState {
+    q: u64,
+    active: bool,
+    changed: Instant,
+}
+
 struct StartingChild(Option<Child>);
 
 impl Drop for StartingChild {
@@ -37,6 +49,8 @@ impl Drop for StartingChild {
 #[derive(Debug)]
 pub enum HostEvent {
     Response(Response),
+    /// A subscribed or cancelled request can no longer have an open form.
+    RequestFinished(u64),
     /// The plugin closed its stdout (crashed or exited).
     Exited,
 }
@@ -46,8 +60,11 @@ pub struct PluginHost {
     stdin: Mutex<ChildStdin>,
     child: Mutex<Child>,
     events: Mutex<Receiver<HostEvent>>,
+    event_tx: Sender<HostEvent>,
+    waker: Waker,
     wake_pending: Arc<AtomicBool>,
     replies: Arc<Mutex<HashMap<u64, Sender<Response>>>>,
+    questions: Arc<Mutex<Questions>>,
     snapshot: Option<NamedTempFile>,
     ranges: Option<crate::range::RangeServer>,
 }
@@ -65,14 +82,25 @@ impl Replies {
         self.finished = matches!(response, Response::Done { .. } | Response::Error { .. });
         Ok(response)
     }
+
+    /// Pause a worker's inactivity deadline while the user is answering a
+    /// form, and grant a fresh interval after it has been answered.
+    pub fn extend_deadline_for_form(&self, deadline: &mut Instant, timeout: Duration) {
+        let questions = self.host.questions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(form) = questions.forms.get(&self.id) {
+            let since = if form.active { Instant::now() } else { form.changed };
+            *deadline = (*deadline).max(since + timeout);
+        }
+    }
 }
 
 impl Drop for Replies {
     fn drop(&mut self) {
-        self.host.replies.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
         if !self.finished {
             self.host.cancel(self.id);
         }
+        self.host.replies.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        self.host.questions.lock().unwrap_or_else(|e| e.into_inner()).forms.remove(&self.id);
     }
 }
 
@@ -97,8 +125,12 @@ impl PluginHost {
         let stdout = process.stdout.take().ok_or_else(|| io::Error::other("plugin stdout unavailable"))?;
 
         let (tx, rx) = mpsc::channel();
+        let event_tx = tx.clone();
+        let host_waker = waker.clone();
         let replies: Arc<Mutex<HashMap<u64, Sender<Response>>>> = Arc::default();
         let subscriptions = replies.clone();
+        let questions = Arc::new(Mutex::new(Questions::default()));
+        let reader_questions = questions.clone();
         let wake_pending = Arc::new(AtomicBool::new(false));
         let pending = wake_pending.clone();
         thread::Builder::new().name("xcmd-plugin-reader".into()).spawn(move || {
@@ -117,9 +149,37 @@ impl PluginHost {
                 }
                 match Response::from_line(line) {
                     Ok(r) => {
+                        if let Response::Form { id, q, .. } = &r {
+                            let mut questions = reader_questions.lock().unwrap_or_else(|e| e.into_inner());
+                            if !questions.cancelled.contains(id) {
+                                questions.forms.insert(*id, FormState { q: *q, active: true, changed: Instant::now() });
+                                if tx.send(HostEvent::Response(r)).is_err() { return; }
+                                if !pending.swap(true, Ordering::AcqRel) { waker(); }
+                            }
+                            continue;
+                        }
                         let subscriptions = subscriptions.lock().unwrap_or_else(|e| e.into_inner());
+                        if matches!(r, Response::Done { .. } | Response::Error { .. }) {
+                            let mut questions = reader_questions.lock().unwrap_or_else(|e| e.into_inner());
+                            questions.cancelled.remove(&r.id());
+                            if subscriptions.contains_key(&r.id()) {
+                                if let Some(form) = questions.forms.get_mut(&r.id()) {
+                                    form.active = false;
+                                    form.changed = Instant::now();
+                                }
+                            } else {
+                                questions.forms.remove(&r.id());
+                            }
+                        }
                         if let Some(sender) = subscriptions.get(&r.id()) {
+                            let finished = matches!(r, Response::Done { .. } | Response::Error { .. });
+                            let id = r.id();
                             let _ = sender.send(r);
+                            drop(subscriptions);
+                            if finished {
+                                let _ = tx.send(HostEvent::RequestFinished(id));
+                                if !pending.swap(true, Ordering::AcqRel) { waker(); }
+                            }
                             continue;
                         }
                         drop(subscriptions);
@@ -166,7 +226,7 @@ impl PluginHost {
                 Ok(HostEvent::Response(Response::Error { message, .. })) => {
                     return Err(io::Error::other(format!("plugin refused hello: {message}")));
                 }
-                Ok(HostEvent::Response(_)) => continue,
+                Ok(HostEvent::Response(_)) | Ok(HostEvent::RequestFinished(_)) => continue,
                 Ok(HostEvent::Exited) | Err(RecvTimeoutError::Disconnected) => {
                     return Err(io::Error::other("plugin exited during handshake"));
                 }
@@ -179,8 +239,11 @@ impl PluginHost {
             stdin: Mutex::new(stdin),
             child: Mutex::new(child.0.take().expect("starting child")),
             events: Mutex::new(rx),
+            event_tx,
+            waker: host_waker,
             wake_pending,
             replies,
+            questions,
             snapshot: None,
             ranges: None,
         })
@@ -227,8 +290,25 @@ impl PluginHost {
         let mut line = req.to_line();
         line.push('\n');
         let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
-        stdin.write_all(line.as_bytes())?;
-        stdin.flush()
+        let result = stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush());
+        if result.is_ok() {
+            if let Request::FormAnswer { target, q, .. } = req {
+                let mut questions = self.questions.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(form) = questions.forms.get_mut(target).filter(|form| form.q == *q && form.active) {
+                    form.active = false;
+                    form.changed = Instant::now();
+                }
+            }
+        }
+        if matches!(req, Request::FormAnswer { .. }) {
+            // Best effort: clear the serialized copy even when the pipe fails.
+            unsafe {
+                for byte in line.as_bytes_mut() {
+                    std::ptr::write_volatile(byte, 0);
+                }
+            }
+        }
+        result
     }
 
     /// Sends a request whose responses are consumed by a background worker.
@@ -250,7 +330,21 @@ impl PluginHost {
 
     /// Sends a `cancel` for request `target` (best effort).
     pub fn cancel(&self, target: u64) {
+        let mut questions = self.questions.lock().unwrap_or_else(|e| e.into_inner());
+        questions.cancelled.insert(target);
+        questions.forms.remove(&target);
+        let _ = self.event_tx.send(HostEvent::RequestFinished(target));
+        drop(questions);
         let _ = self.send(&Request::Cancel { id: self.next_id(), target });
+        if !self.wake_pending.swap(true, Ordering::AcqRel) {
+            (self.waker)();
+        }
+    }
+
+    /// Whether a queued form is still current for this request.
+    pub fn is_form_active(&self, target: u64, q: u64) -> bool {
+        self.questions.lock().unwrap_or_else(|e| e.into_inner())
+            .forms.get(&target).is_some_and(|form| form.active && form.q == q)
     }
 
     /// Takes all responses received so far.

@@ -2,7 +2,6 @@
 //! plugins, a shared directory cache and the command palette.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -41,6 +40,7 @@ const CACHE_DIRS: usize = 400;
 const CACHE_BYTES: usize = 128 * 1024 * 1024;
 const LOCAL: usize = 0;
 const S3: usize = 1;
+const SFTP: usize = 3;
 const UNKNOWN: usize = 2;
 
 /// Cache key: (plugin index, path in that plugin's path space).
@@ -269,6 +269,7 @@ pub struct XcmdApp {
     closed_tabs: Vec<(usize, SavedTab, usize)>,
     pending: HashMap<u64, Pending>,
     request_plugins: HashMap<u64, usize>,
+    plugin_forms: Vec<crate::plugin_form::PluginForm>,
     /// When each request in `pending` was sent (for the tasks list).
     started: HashMap<u64, Instant>,
     palette: Palette,
@@ -347,23 +348,19 @@ fn local_plugin_command() -> Option<Command> {
             return Some(cmd);
         }
     }
+    if let Some(command) = standalone_plugin_command("local") { return Some(command); }
     let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent().map(PathBuf::from).unwrap_or_default();
-    let standalone = dir.join(format!("xcmd-plugin-local{}", std::env::consts::EXE_SUFFIX));
-    if standalone.is_file() {
-        return Some(Command::new(standalone));
-    }
     let mut cmd = Command::new(exe);
     cmd.args(["--plugin", "local"]);
     Some(cmd)
 }
 
-fn s3_plugin_command() -> Option<Command> {
-    if let Some(spec) = std::env::var_os("XCMD_S3_PLUGIN") {
+fn standalone_plugin_command(id: &str) -> Option<Command> {
+    if let Some(spec) = std::env::var_os(format!("XCMD_{}_PLUGIN", id.to_ascii_uppercase())) {
         return Some(Command::new(spec));
     }
     let exe = std::env::current_exe().ok()?;
-    let plugin = exe.parent()?.join(format!("xcmd-plugin-s3{}", std::env::consts::EXE_SUFFIX));
+    let plugin = exe.parent()?.join(format!("xcmd-plugin-{id}{}", std::env::consts::EXE_SUFFIX));
     plugin.is_file().then(|| Command::new(plugin))
 }
 
@@ -378,33 +375,39 @@ impl XcmdApp {
             },
             None => (None, Some("Local file system plugin not found".to_owned())),
         };
-        let (s3, s3_error) = match s3_plugin_command() {
-            Some(cmd) => match PluginHost::spawn(cmd, waker) {
+        let spawn = |id: &str| match standalone_plugin_command(id) {
+            Some(cmd) => match PluginHost::spawn(cmd, waker.clone()) {
                 Ok(h) => (Some(h), None),
-                Err(e) => (None, Some(format!("Could not start the S3 plugin: {e}"))),
+                Err(e) => (None, Some(format!("Could not start the {id} plugin: {e}"))),
             },
             None => (None, None),
         };
-        Self::with_hosts(&cc.egui_ctx, settings, restorer, [local, s3, None], [local_error, s3_error, None])
+        let (s3, s3_error) = spawn("s3");
+        let (sftp, sftp_error) = spawn("sftp");
+        Self::with_hosts(&cc.egui_ctx, settings, restorer, [local, s3, None, sftp], [local_error, s3_error, None, sftp_error])
     }
 
-    fn with_hosts(
+    fn with_hosts<const N: usize>(
         ctx: &egui::Context,
         settings: Settings,
         restorer: Restorer,
-        hosts: [Option<PluginHost>; 3],
-        plugin_errors: [Option<String>; 3],
+        hosts: [Option<PluginHost>; N],
+        plugin_errors: [Option<String>; N],
     ) -> Self {
+        let mut hosts: Vec<_> = hosts.into_iter().collect();
+        let mut plugin_errors: Vec<_> = plugin_errors.into_iter().collect();
+        hosts.resize_with(4, || None);
+        plugin_errors.resize_with(4, || None);
         crate::fonts::install(ctx);
         Theme::install(ctx, settings.theme);
         ctx.set_zoom_factor(settings.zoom);
         let theme = Theme::current(ctx);
         let home = hosts[LOCAL].as_ref().map(|h| h.info.home.clone()).unwrap_or_default();
-        let plugin_keys = ["local", "s3", "unknown"];
-        let columns: [Arc<Columns>; 3] = std::array::from_fn(|i| {
+        let plugin_keys = ["local", "s3", "unknown", "sftp"];
+        let columns: Vec<Arc<Columns>> = (0..plugin_keys.len()).map(|i| {
             let declared = hosts[i].as_ref().map(|h| h.info.columns.clone()).unwrap_or_default();
             Arc::new(plugin_columns(&settings, plugin_keys[i], declared))
-        });
+        }).collect();
 
         // Restore the saved tabs (or one tab at home per side).
         let mut next_uid = 1;
@@ -416,11 +419,7 @@ impl XcmdApp {
             let tabs = saved
                 .into_iter()
                 .map(|SavedTab { path, sort, plugin }| {
-                    let plugin_index = match plugin.as_str() {
-                        "local" => LOCAL,
-                        "s3" => S3,
-                        _ => UNKNOWN,
-                    };
+                    let plugin_index = plugin_keys.iter().position(|key| *key == plugin).unwrap_or(UNKNOWN);
                     let error = plugin_errors[plugin_index].clone().or_else(|| {
                         hosts[plugin_index].is_none().then(|| format!("{plugin} plugin is not available"))
                     });
@@ -430,7 +429,7 @@ impl XcmdApp {
                     };
                     next_uid += 1;
                     let sep = hosts[plugin_index].as_ref().map(|h| h.info.sep.clone())
-                        .unwrap_or_else(|| if plugin_index == S3 { "/".into() } else { std::path::MAIN_SEPARATOR.to_string() });
+                        .unwrap_or_else(|| if plugin_index != LOCAL && plugin_index != UNKNOWN { "/".into() } else { std::path::MAIN_SEPARATOR.to_string() });
                     let mut p = Panel::new(next_uid, listing, sep.clone());
                     p.plugin = plugin_index;
                     p.plugin_key = plugin;
@@ -463,7 +462,7 @@ impl XcmdApp {
             plugin_errors: plugin_errors.into(),
             columns: columns.into(),
             plugin_keys: plugin_keys.map(String::from).into(),
-            mount_parents: vec![None, None, None],
+            mount_parents: vec![None; 4],
             mount_tx,
             mount_rx,
             transfer_tx,
@@ -481,6 +480,7 @@ impl XcmdApp {
             closed_tabs: Vec::new(),
             pending: HashMap::new(),
             request_plugins: HashMap::new(),
+            plugin_forms: Vec::new(),
             started: HashMap::new(),
             palette: Palette::new(),
             prompts: Vec::new(),
@@ -1316,18 +1316,32 @@ impl XcmdApp {
         }
         self.request_plugins.retain(|id, _| self.pending.contains_key(id));
         for plugin in 0..self.hosts.len() {
-            let events = match &self.hosts[plugin] {
-                Some(h) => h.drain(),
+            let host = match &self.hosts[plugin] {
+                Some(h) => h.clone(),
                 None => continue,
             };
+            let events = host.drain();
             for ev in events {
                 match ev {
                 HostEvent::Response(r) => {
+                    if let Response::Form { id, q, title, message, fields, choices } = r {
+                        if !host.is_form_active(id, q) { continue; }
+                        self.plugin_forms.retain(|f| !(Arc::ptr_eq(&f.host, &host) && f.target == id));
+                        self.plugin_forms.push(crate::plugin_form::PluginForm::new(host.clone(), id, q, title, message, fields, choices));
+                        continue;
+                    }
+                    if matches!(r, Response::Done { .. } | Response::Error { .. }) {
+                        self.plugin_forms.retain(|f| !(Arc::ptr_eq(&f.host, &host) && f.target == r.id()));
+                    }
                     if self.request_plugins.get(&r.id()) == Some(&plugin) {
                         self.handle_response(r);
                     }
                 }
+                HostEvent::RequestFinished(id) => {
+                    self.plugin_forms.retain(|f| !(Arc::ptr_eq(&f.host, &host) && f.target == id));
+                }
                 HostEvent::Exited => {
+                    self.plugin_forms.retain(|f| !Arc::ptr_eq(&f.host, &host));
                     let message = format!("The {} plugin stopped unexpectedly", self.plugin_keys[plugin]);
                     self.plugin_errors[plugin] = Some(message.clone());
                     self.hosts[plugin] = None;
@@ -1569,12 +1583,12 @@ impl XcmdApp {
                     self.announce(msg);
                 }
             }
-            Response::Roots { id, group, items } => {
+            Response::Roots { id, group, path, items } => {
                 if let Some(&Pending::Roots(plugin)) = self.pending.get(&id) {
-                    self.drives.set(plugin, group, items);
+                    self.drives.set(plugin, group, path, items);
                 }
             }
-            Response::Hello { .. } | Response::Data { .. } | Response::WriteReady { .. } => {}
+            Response::Hello { .. } | Response::Data { .. } | Response::WriteReady { .. } | Response::Form { .. } => {}
         }
     }
 
@@ -1591,7 +1605,7 @@ impl XcmdApp {
         let p = self.panel(side);
         let current = (p.plugin, p.listing.path.clone());
         self.drives.open(side, self.drive_buttons[side], current, keyboard);
-        for plugin in [LOCAL, S3] {
+        for plugin in [LOCAL, S3, SFTP] {
             if let Some(host) = &self.hosts[plugin] {
                 if !host.info.supports(op::ROOTS) {
                     continue;
@@ -3906,10 +3920,10 @@ impl XcmdApp {
     /// Draws the Settings window, if open, and applies what was changed in it.
     fn show_settings(&mut self, ctx: &egui::Context, theme: &Theme) {
         let Some(w) = &mut self.settings_win else { return };
-        let plugins = [LOCAL, S3].into_iter().map(|index| {
+        let plugins = [LOCAL, S3, SFTP].into_iter().map(|index| {
             let host = self.hosts[index].as_ref();
             PluginView {
-                name: host.map_or(if index == LOCAL { "Local file system" } else { "Amazon S3" }, |h| h.info.name.as_str()),
+                name: host.map_or(match index { LOCAL => "Local file system", S3 => "Amazon S3", _ => "SFTP" }, |h| h.info.name.as_str()),
                 protocol: host.map(|h| h.info.protocol),
                 columns: host.map_or_else(Vec::new, |h| h.info.columns.iter().map(|c| c.label.as_str()).filter(|l| !l.is_empty()).collect()),
                 ops: host.map_or(&[], |h| &h.info.ops),
@@ -4246,6 +4260,8 @@ impl eframe::App for XcmdApp {
 
         self.show_prompts(ctx, &theme);
         self.show_ops(ctx, &theme);
+        let form_env = WindowEnv { theme: &theme, icon: &self.icon, main_window: self.main_window };
+        self.plugin_forms.retain_mut(|form| form.show(ctx, &form_env));
         self.show_settings(ctx, &theme);
         self.show_viewers(ctx, &theme);
         if let Some(v) = self.focus_viewport.take() {
@@ -5089,12 +5105,16 @@ mod key_tests {
                 Request::Hello { .. } => vec![Response::Hello { id, info: Box::new(info.clone()) }],
                 Request::Roots { .. } => vec![
                     Response::Roots {
-                        id, group: name.clone(),
+                        id, group: name.clone(), path: Some("/".into()),
                         items: vec![xcmd_protocol::Root::new("/", &name, xcmd_protocol::root::NETWORK)],
                     },
                     done(),
                 ],
                 Request::List { path, .. } if path == "/crash" => return,
+                Request::List { path, .. } if name == "forms-sequence" && path == "/auth" => vec![Response::Form {
+                    id, q: 7, title: "Trust".into(), message: "Verify host key".into(),
+                    fields: vec![], choices: vec![xcmd_protocol::Choice::new("trust", "Trust")],
+                }],
                 Request::List { path, .. } if name.starts_with("conditional-") => vec![
                     Response::Location { id, path: path.clone(), parent: None },
                     Response::Items { id, items: if path == "/" {
@@ -5208,9 +5228,33 @@ mod key_tests {
                     }
                     vec![done()]
                 }
+                Request::Mkdir { .. } if name == "forms-sequence" => vec![Response::Form {
+                    id, q: 7, title: "Trust".into(), message: "Verify host key".into(),
+                    fields: vec![], choices: vec![xcmd_protocol::Choice::new("trust", "Trust")],
+                }],
                 Request::Mkdir { name, .. } => vec![
                     Response::Items { id, items: vec![item(name.clone())] },
                     Response::Done { id, path: None, parent: None, name: Some(name) },
+                ],
+                Request::Read { .. } if name == "forms" => vec![Response::Form {
+                    id, q: 7, title: "Test".into(), message: String::new(),
+                    fields: vec![], choices: vec![xcmd_protocol::Choice::new("ok", "OK")],
+                }],
+                Request::Read { .. } if name == "late-form" => vec![],
+                Request::FormAnswer { target, .. } if name == "forms" =>
+                    vec![Response::Done { id: target, path: None, parent: None, name: None }],
+                Request::FormAnswer { target, q: 7, .. } if name == "forms-sequence" => vec![Response::Form {
+                    id: target, q: 8, title: "Credentials".into(), message: String::new(),
+                    fields: vec![xcmd_protocol::FormField { key: "password".into(), label: "Password".into(), value: String::new(), secret: true, required: true }],
+                    choices: vec![xcmd_protocol::Choice::new("connect", "Connect")],
+                }],
+                Request::FormAnswer { target, q: 8, .. } if name == "forms-sequence" =>
+                    vec![Response::Done { id: target, path: Some("/auth".into()), parent: None, name: Some("new".into()) }],
+                Request::Cancel { target, .. } if name == "forms" =>
+                    vec![Response::error(target, code::CANCELLED, "Cancelled")],
+                Request::Cancel { target, .. } if name == "late-form" => vec![
+                    Response::Form { id: target, q: 1, title: "Too late".into(), message: String::new(), fields: vec![], choices: vec![xcmd_protocol::Choice::new("ok", "OK")] },
+                    Response::error(target, code::CANCELLED, "Cancelled"),
                 ],
                 Request::Cancel { .. } => vec![],
                 _ => vec![Response::error(id, code::UNSUPPORTED, "unsupported")],
@@ -5227,6 +5271,197 @@ mod key_tests {
         command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
         command.env("XCMD_TEST_PLUGIN", name);
         PluginHost::spawn(command, Arc::new(|| {})).unwrap()
+    }
+
+    #[test]
+    fn plugin_forms_focus_cancel_and_gate_enter_submission() {
+        for (with_field, key) in [(false, egui::Key::Enter), (true, egui::Key::Enter), (true, egui::Key::Escape)] {
+            let ctx = egui::Context::default();
+            let host = Arc::new(fixture_host("forms"));
+            let id = host.next_id();
+            let mut replies = host.request(&Request::Read { id, path: "/file".into(), offset: 0, length: 1, revision: None }).unwrap();
+            let mut form = loop {
+                let event = host.wait(Duration::from_secs(3)).expect("plugin form");
+                if let HostEvent::Response(Response::Form { id, q, title, message, mut fields, choices }) = event {
+                    if with_field {
+                        fields.push(xcmd_protocol::FormField {
+                            key: "password".into(), label: "Password".into(), value: String::new(), secret: true, required: true,
+                        });
+                    }
+                    break crate::plugin_form::PluginForm::new(host.clone(), id, q, title, message, fields, choices);
+                }
+            };
+            let theme = Theme::light();
+            let icon = Arc::new(egui::IconData { rgba: Vec::new(), width: 0, height: 0 });
+            let env = WindowEnv { theme: &theme, icon: &icon, main_window: None };
+            let press = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+            let frames = if with_field {
+                vec![vec![], vec![], vec![press(egui::Key::Enter)], vec![egui::Event::Text("test".into())], vec![press(key)]]
+            } else {
+                vec![vec![], vec![], vec![press(egui::Key::Enter)]]
+            };
+            let last = frames.len() - 1;
+            for (frame, events) in frames.into_iter().enumerate() {
+                let mut open = false;
+                let output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                    events, ..Default::default()
+                }, |ui| { open = form.show(ui.ctx(), &env); });
+                output.drop_without_applying_deltas();
+                assert_eq!(open, frame != last, "frame {frame}, field {with_field}, key {key:?}");
+            }
+            let reply = replies.recv_timeout(Duration::from_secs(3)).unwrap();
+            if with_field && key == egui::Key::Enter {
+                assert!(matches!(reply, Response::Done { .. }));
+                assert_eq!(form.fields[0].value, "test");
+            } else {
+                assert!(matches!(reply, Response::Error { code: ref c, .. } if c.as_deref() == Some(xcmd_protocol::code::CANCELLED)));
+            }
+        }
+    }
+
+    #[test]
+    fn subscribed_forms_are_routed_and_finished_without_request_mapping() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), Some(fixture_host("forms")), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        let host = app.hosts[S3].as_ref().unwrap().clone();
+        let id = host.next_id();
+        let mut replies = host.request(&Request::Read { id, path: "/file".into(), offset: 0, length: 1, revision: None }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.plugin_forms.is_empty() && Instant::now() < deadline {
+            app.process_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.plugin_forms.len(), 1);
+        assert!(Arc::ptr_eq(&app.plugin_forms[0].host, &host));
+        assert_eq!(app.plugin_forms[0].target, id);
+        assert!(replies.recv_timeout(Duration::from_millis(20)).is_err());
+        host.send(&Request::FormAnswer { id: host.next_id(), target: id, q: 7, choice: "ok".into(), values: Default::default() }).unwrap();
+        assert!(matches!(replies.recv_timeout(Duration::from_secs(3)), Ok(Response::Done { .. })));
+        while !app.plugin_forms.is_empty() && Instant::now() < deadline {
+            app.process_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.plugin_forms.is_empty());
+
+        let id = host.next_id();
+        let replies = host.request(&Request::Read { id, path: "/file".into(), offset: 0, length: 1, revision: None }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.plugin_forms.is_empty() && Instant::now() < deadline {
+            app.process_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.plugin_forms.len(), 1);
+        drop(replies);
+        app.process_events();
+        assert!(app.plugin_forms.is_empty());
+
+        let id = host.next_id();
+        let _replies = host.request(&Request::Read { id, path: "/file".into(), offset: 0, length: 1, revision: None }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.plugin_forms.is_empty() && Instant::now() < deadline {
+            app.process_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.plugin_forms.len(), 1);
+        host.send(&Request::List { id: host.next_id(), path: "/crash".into(), base: None }).unwrap();
+        while !app.plugin_forms.is_empty() && Instant::now() < deadline {
+            app.process_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.plugin_forms.is_empty());
+    }
+
+    #[test]
+    fn forms_continue_while_list_and_new_folder_are_pending() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), Some(fixture_host("forms-sequence")), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.select_plugin_place(0, S3, "/".into(), false);
+        finish_requests(&mut app);
+        app.navigate(0, "/auth".into(), None);
+        app.start_new_folder(&ctx);
+        app.submit_prompt(0, "new".into());
+        assert_eq!(app.prompts.len(), 1);
+        let mkdir = app.prompts[0].req.expect("mkdir pending");
+        let host = app.hosts[S3].as_ref().unwrap().clone();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.plugin_forms.len() < 2 && Instant::now() < deadline {
+            app.process_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.plugin_forms.len(), 2);
+        assert!(app.pending.values().any(|p| matches!(p, Pending::List(_))));
+        assert!(app.plugin_forms.iter().any(|f| f.target == mkdir && f.q == 7 && f.fields.is_empty()));
+        host.send(&Request::FormAnswer { id: host.next_id(), target: mkdir, q: 7, choice: "trust".into(), values: Default::default() }).unwrap();
+        while !app.plugin_forms.iter().any(|f| f.target == mkdir && f.q == 8) && Instant::now() < deadline {
+            app.process_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let credentials = app.plugin_forms.iter().find(|f| f.target == mkdir).expect("password form");
+        assert_eq!(credentials.q, 8);
+        assert!(credentials.fields[0].secret && credentials.fields[0].required);
+        assert_eq!(app.prompts.len(), 1);
+        host.send(&Request::FormAnswer { id: host.next_id(), target: mkdir, q: 8, choice: "connect".into(), values: [("password".into(), "test".into())].into() }).unwrap();
+        while app.prompts.len() == 1 && Instant::now() < deadline {
+            app.process_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.prompts.is_empty());
+        assert!(app.plugin_forms.iter().all(|f| f.target != mkdir));
+    }
+
+    #[test]
+    fn sftp_tabs_save_and_restore_to_the_registered_host() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), None, None, Some(fixture_host("sftp"))];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None, None]);
+        app.select_plugin_place(0, SFTP, "/".into(), false);
+        finish_requests(&mut app);
+        app.sync_tabs_setting();
+        assert_eq!(app.settings.tabs[0][0].plugin, "sftp");
+        let settings = app.settings.clone();
+        drop(app);
+        let hosts = [Some(fixture_host("local")), None, None, Some(fixture_host("sftp"))];
+        let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None, None]);
+        finish_requests(&mut app);
+        assert_eq!(app.panel(0).plugin, SFTP);
+        assert_eq!(app.panel(0).plugin_key, "sftp");
+        assert!(app.panel(0).listing.row_by_name("sftp-item").is_some());
+    }
+
+    #[test]
+    fn cancelled_request_ignores_late_form_and_keeps_subscriber_error() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), Some(fixture_host("late-form")), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        let host = app.hosts[S3].as_ref().unwrap().clone();
+        let id = host.next_id();
+        let mut replies = host.request(&Request::Read { id, path: "/file".into(), offset: 0, length: 1, revision: None }).unwrap();
+        host.cancel(id);
+        assert!(matches!(replies.recv_timeout(Duration::from_secs(3)), Ok(Response::Error { .. })));
+        app.process_events();
+        assert!(app.plugin_forms.is_empty());
+    }
+
+    #[test]
+    fn cancelled_request_discards_already_queued_form() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), Some(fixture_host("forms")), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        let host = app.hosts[S3].as_ref().unwrap().clone();
+        let id = host.next_id();
+        let mut replies = host.request(&Request::Read { id, path: "/file".into(), offset: 0, length: 1, revision: None }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !host.is_form_active(id, 7) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(host.is_form_active(id, 7));
+        host.cancel(id);
+        app.process_events();
+        assert!(app.plugin_forms.is_empty());
+        assert!(matches!(replies.recv_timeout(Duration::from_secs(3)), Ok(Response::Error { .. })));
     }
 
     #[test]
@@ -5577,7 +5812,7 @@ mod key_tests {
         assert_eq!(app.panel(0).cursor_name(), original_cursor);
         assert!(flag.load(Ordering::Acquire));
         assert_eq!(app.panel(0).plugin, LOCAL);
-        assert_eq!(app.hosts.len(), 3);
+        assert_eq!(app.hosts.len(), 4);
 
     }
 
@@ -5610,7 +5845,7 @@ mod key_tests {
         }).drop_without_applying_deltas();
         assert!(flag.load(Ordering::Acquire));
         assert_eq!(app.panel(0).plugin, LOCAL);
-        assert_eq!(app.hosts.len(), 3);
+        assert_eq!(app.hosts.len(), 4);
 
         let next = Arc::new(AtomicBool::new(false));
         app.mounting.insert(uid, Mounting {
@@ -6307,7 +6542,7 @@ mod key_tests {
         app.process_events();
         finish_requests(&mut app);
         assert_eq!(app.panel(0).plugin, LOCAL);
-        assert_eq!(app.hosts.len(), 3);
+        assert_eq!(app.hosts.len(), 4);
     }
 
     #[test]

@@ -46,11 +46,12 @@ pub(crate) fn remove_copied(host: &Arc<PluginHost>, entries: Vec<Removal>, cance
             Removal::Directory { path } => Request::RemoveEmptyDir { id, path },
         };
         let mut replies = host.request(&request)?;
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if cancel.load(Ordering::Acquire) {
                 return Err(io::Error::other("Move cancelled while removing a source; removal outcome may be uncertain"));
             }
+            replies.extend_deadline_for_form(&mut deadline, Duration::from_secs(30));
             if Instant::now() >= deadline {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "Source removal timed out; its outcome may be uncertain"));
             }
@@ -100,6 +101,7 @@ fn list(host: &Arc<PluginHost>, dir: &str, cancel: &AtomicBool) -> io::Result<Ve
     let mut deadline = Instant::now() + Duration::from_secs(30);
     loop {
         cancelled(cancel)?;
+        replies.extend_deadline_for_form(&mut deadline, Duration::from_secs(30));
         if Instant::now() >= deadline {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "Plugin folder listing timed out"));
         }
@@ -184,9 +186,10 @@ fn create_directory(host: &Arc<PluginHost>, path: &str, cancel: &AtomicBool) -> 
     }
     let id = host.next_id();
     let mut replies = host.request(&Request::Mkdir { id, path: parent, name })?;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut deadline = Instant::now() + Duration::from_secs(30);
     loop {
         cancelled(cancel)?;
+        replies.extend_deadline_for_form(&mut deadline, Duration::from_secs(30));
         if Instant::now() >= deadline {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "Creating a destination folder timed out"));
         }

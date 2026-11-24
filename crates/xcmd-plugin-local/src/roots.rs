@@ -15,10 +15,11 @@ const GROUP: &str = if cfg!(windows) { "Drives" } else { "Places" };
 
 pub fn run(id: u64) {
     let quick = imp::quick();
-    send(&Response::Roots { id, group: GROUP.into(), items: quick.clone() });
+    let path = Some(if cfg!(windows) { "" } else { "/" }.to_owned());
+    send(&Response::Roots { id, group: GROUP.into(), path: path.clone(), items: quick.clone() });
     let full = imp::with_labels(quick.clone());
     if full != quick {
-        send(&Response::Roots { id, group: GROUP.into(), items: full });
+        send(&Response::Roots { id, group: GROUP.into(), path, items: full });
     }
     send(&Response::Done { id, path: None, parent: None, name: None });
 }

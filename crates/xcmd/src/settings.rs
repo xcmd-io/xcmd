@@ -1,15 +1,9 @@
-//! User settings, stored as `key = value` lines in `settings.ini`:
-//!
-//! * Windows: `%APPDATA%\xcmd\settings.ini`
-//! * macOS:   `~/Library/Application Support/xcmd/settings.ini`
-//! * Linux:   `$XDG_CONFIG_HOME/xcmd/settings.ini` (default `~/.config/xcmd/`)
-//!
-//! Unknown keys and malformed lines are ignored; a missing file means
-//! defaults. Saving is best effort — failing to write settings never stops
-//! the app.
+//! Application settings in the shared `settings.toml`. Legacy `settings.ini`
+//! is migrated on first load, and retained as a backup.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use xcmd_core::columns::ColumnPrefs;
 use xcmd_core::listing::Sort;
@@ -35,9 +29,8 @@ pub struct Settings {
     pub active_panel: usize,
     /// Left panel's share of the width between the panels (0.5 = equal).
     pub split: f32,
-    /// Column settings of each plugin, by plugin id (`local`, `s3`, `zip`):
-    /// `columns_local = name ext size:84 -version`. A plugin without a line
-    /// shows its own columns.
+    /// Column settings of each plugin, by plugin id (`local`, `s3`, `zip`).
+    /// A plugin without settings shows its own columns.
     pub columns: BTreeMap<String, ColumnPrefs>,
 }
 
@@ -102,20 +95,150 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load() -> Settings {
-        match config_file().and_then(|p| std::fs::read_to_string(p).ok()) {
-            Some(text) => Settings::parse(&text),
-            None => Settings::default(),
+        let Some(path) = config_file() else {
+            eprintln!("xcmd: cannot load settings: configuration directory unavailable");
+            return Settings::default();
+        };
+        match Self::load_at(&path) {
+            Ok(settings) => settings,
+            Err(e) => {
+                eprintln!("xcmd: cannot load settings from {}: {e}", path.display());
+                Settings::default()
+            }
         }
     }
 
     pub fn save(&self) {
-        let Some(path) = config_file() else { return };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Err(e) = std::fs::write(&path, self.to_text()) {
+        let Some(path) = config_file() else {
+            eprintln!("xcmd: cannot save settings: configuration directory unavailable");
+            return;
+        };
+        if let Err(e) = self.save_at(&path) {
             eprintln!("xcmd: cannot save settings to {}: {e}", path.display());
         }
+    }
+
+    fn load_at(path: &Path) -> io::Result<Settings> {
+        if !path.try_exists()? {
+            let legacy_path = path.with_file_name("settings.ini");
+            match std::fs::read_to_string(legacy_path) {
+                Ok(text) => {
+                    let legacy = Self::parse(&text);
+                    xcmd_core::config::update_at(path, |table| {
+                        // Another process may have created TOML while we read the INI.
+                        if !path.try_exists()? {
+                            table.insert("app".into(), toml::Value::Table(legacy.to_table()));
+                            legacy.update_columns(table)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let table = xcmd_core::config::load_from(path)?;
+        Self::from_config(&table)
+    }
+
+    fn save_at(&self, path: &Path) -> io::Result<()> {
+        xcmd_core::config::update_at(path, |table| {
+            self.update_columns(table)?;
+            table.insert("app".into(), toml::Value::Table(self.to_table()));
+            Ok(())
+        })
+    }
+
+    fn from_config(table: &toml::Table) -> io::Result<Settings> {
+        let mut settings = table.get("app").and_then(toml::Value::as_table).map(Self::from_table).unwrap_or_default();
+        settings.columns = Self::read_columns(table)?;
+        Ok(settings)
+    }
+
+    fn read_columns(table: &toml::Table) -> io::Result<BTreeMap<String, ColumnPrefs>> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid plugin configuration: expected tables and column strings");
+        let mut columns = BTreeMap::new();
+        let Some(plugin) = table.get("plugin") else { return Ok(columns) };
+        for (id, value) in plugin.as_table().ok_or_else(invalid)? {
+            let config = value.as_table().ok_or_else(invalid)?;
+            if let Some(value) = config.get("columns") {
+                let prefs = ColumnPrefs::parse(value.as_str().ok_or_else(invalid)?);
+                if !id.is_empty() && !prefs.is_empty() { columns.insert(id.clone(), prefs); }
+            }
+        }
+        Ok(columns)
+    }
+
+    fn update_columns(&self, table: &mut toml::Table) -> io::Result<()> {
+        // Validate before editing, so malformed plugin configuration is never replaced.
+        Self::read_columns(table)?;
+        let has_columns = self.columns.iter().any(|(id, prefs)| !id.is_empty() && !prefs.is_empty());
+        if !has_columns && !table.contains_key("plugin") { return Ok(()); }
+        let plugins = table.entry("plugin").or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut().expect("validated plugin table");
+        for (_, value) in plugins.iter_mut() {
+            value.as_table_mut().expect("validated plugin configuration").remove("columns");
+        }
+        for (id, prefs) in self.columns.iter().filter(|(id, prefs)| !id.is_empty() && !prefs.is_empty()) {
+            plugins.entry(id.clone()).or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut().expect("validated plugin configuration")
+                .insert("columns".into(), prefs.to_setting().into());
+        }
+        Ok(())
+    }
+
+    fn from_table(app: &toml::Table) -> Settings {
+        let mut s = Settings::default();
+        let string = |key: &str| app.get(key).and_then(toml::Value::as_str);
+        if let Some(theme) = string("theme").and_then(ThemeMode::parse) { s.theme = theme; }
+        if let Some(v) = app.get("show_hidden").and_then(toml::Value::as_bool) { s.show_hidden = v; }
+        if let Some(v) = app.get("show_terminal").and_then(toml::Value::as_bool) { s.show_terminal = v; }
+        if let Some(v) = app.get("maximized").and_then(toml::Value::as_bool) { s.maximized = v; }
+        s.window = string("window").and_then(WindowGeometry::parse);
+        let number = |key: &str| app.get(key).and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)));
+        if let Some(v) = number("zoom").filter(|v| v.is_finite()) { s.zoom = v.clamp(MIN_ZOOM as f64, MAX_ZOOM as f64) as f32; }
+        if let Some(v) = number("split").filter(|v| v.is_finite()) { s.split = v.clamp(MIN_SPLIT as f64, MAX_SPLIT as f64) as f32; }
+        s.active_panel = usize::from(string("active_panel") == Some("right"));
+        for (side, name) in [(0, "left"), (1, "right")] {
+            let index = format!("{name}_current_tab");
+            if let Some(v) = app.get(&index).and_then(toml::Value::as_integer).and_then(|n| usize::try_from(n).ok()) {
+                s.current_tab[side] = v;
+            }
+            let tabs = format!("{name}_tabs");
+            if let Some(values) = app.get(&tabs).and_then(toml::Value::as_array) {
+                for tab in values.iter().filter_map(toml::Value::as_table) {
+                    let Some(path) = tab.get("path").and_then(toml::Value::as_str) else { continue };
+                    let sort = tab.get("sort").and_then(toml::Value::as_str).and_then(parse_sort).unwrap_or_default();
+                    let plugin = tab.get("plugin").and_then(toml::Value::as_str).unwrap_or("local");
+                    s.tabs[side].push(SavedTab::new(path, sort).with_plugin(plugin));
+                }
+            }
+        }
+        s
+    }
+
+    fn to_table(&self) -> toml::Table {
+        let mut app = toml::Table::new();
+        app.insert("theme".into(), self.theme.as_str().into());
+        app.insert("show_hidden".into(), self.show_hidden.into());
+        app.insert("show_terminal".into(), self.show_terminal.into());
+        app.insert("zoom".into(), (self.zoom as f64).into());
+        if let Some(window) = self.window { app.insert("window".into(), window.to_setting().into()); }
+        app.insert("maximized".into(), self.maximized.into());
+        app.insert("active_panel".into(), (if self.active_panel == 1 { "right" } else { "left" }).into());
+        app.insert("split".into(), (self.split as f64).into());
+        for (side, name) in [(0, "left"), (1, "right")] {
+            let tabs = self.tabs[side].iter().map(|tab| {
+                let mut t = toml::Table::new();
+                t.insert("path".into(), tab.path.clone().into());
+                t.insert("plugin".into(), tab.plugin.clone().into());
+                t.insert("sort".into(), sort_to_setting(&tab.sort).into());
+                toml::Value::Table(t)
+            }).collect();
+            app.insert(format!("{name}_tabs"), toml::Value::Array(tabs));
+            app.insert(format!("{name}_current_tab"), i64::try_from(self.current_tab[side]).unwrap_or(i64::MAX).into());
+        }
+        app
     }
 
     fn parse(text: &str) -> Settings {
@@ -179,6 +302,7 @@ impl Settings {
         s
     }
 
+    #[cfg(test)]
     fn to_text(&self) -> String {
         let mut s = format!(
             "# Cross Commander settings\n# theme = system | light | dark\ntheme = {}\nshow_hidden = {}\nshow_terminal = {}\nzoom = {:.2}\n",
@@ -217,15 +341,7 @@ impl Settings {
 
 /// Where the settings are stored (shown in the settings popup).
 pub fn config_file() -> Option<PathBuf> {
-    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let base = if cfg!(windows) {
-        env("APPDATA")
-    } else if cfg!(target_os = "macos") {
-        env("HOME").map(|h| h.join("Library").join("Application Support"))
-    } else {
-        env("XDG_CONFIG_HOME").or_else(|| env("HOME").map(|h| h.join(".config")))
-    }?;
-    Some(base.join("xcmd").join("settings.ini"))
+    xcmd_core::config::config_file()
 }
 
 #[cfg(test)]
@@ -260,6 +376,11 @@ mod tests {
             .into(),
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
+        let mut table = toml::Table::new();
+        table.insert("app".into(), s.to_table().into());
+        s.update_columns(&mut table).unwrap();
+        assert_eq!(Settings::from_config(&table).unwrap(), s);
+        assert!(!table["app"].as_table().unwrap().contains_key("columns"));
         let messy = "garbage\n theme =  DARK \n; comment\nshow_hidden=no\nfuture_key = 1\nzoom = 99\n";
         assert_eq!(
             Settings::parse(messy),
@@ -296,5 +417,106 @@ mod tests {
         assert_eq!(settings.tabs[1][0].plugin, "local");
         settings.tabs[1].push(SavedTab::new("/another", Sort::default()).with_plugin("s3"));
         assert_eq!(Settings::parse(&settings.to_text()).tabs, settings.tabs);
+    }
+
+    #[test]
+    fn migration_keeps_ini_and_merges_plugin_columns() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("settings.toml");
+        let ini = dir.path().join("settings.ini");
+        let legacy = "theme = dark\nshow_hidden = yes\nshow_terminal = no\nzoom = 99\n\
+            window = 10,20,1216,799,1200,760,1.5\nmaximized = 1\n\
+            left_tab = C:\\Users\\me\nleft_tab_plugin = sftp\nleft_tab_sort = size desc\n\
+            right_tab = /home/me\nright_tab_sort = modified asc\nleft_current_tab = 2\n\
+            right_current_tab = 1\nactive_panel = right\nsplit = 0.3\ncolumns_sftp = name size:84 -ext\n";
+        std::fs::write(&ini, legacy).unwrap();
+        let expected = Settings::parse(legacy);
+        assert_eq!(Settings::load_at(&path).unwrap(), expected);
+        assert_eq!(std::fs::read_to_string(&ini).unwrap(), legacy);
+        let migrated = xcmd_core::config::load_from(&path).unwrap();
+        assert_eq!(migrated["plugin"]["sftp"]["columns"].as_str(), Some("name size:84 -ext"));
+        assert!(!migrated["app"].as_table().unwrap().contains_key("columns"));
+        xcmd_core::config::update_at(&path, |table| {
+            table["plugin"]["sftp"].as_table_mut().unwrap().insert(
+                "connections".into(), toml::from_str::<toml::Table>("[server]\nhost = 'example'\n").unwrap().into()
+            );
+            Ok(())
+        }).unwrap();
+        let mut changed = expected.clone();
+        changed.theme = ThemeMode::Light;
+        changed.save_at(&path).unwrap();
+        assert_eq!(Settings::load_at(&path).unwrap(), changed);
+        assert_eq!(xcmd_core::config::load_from(&path).unwrap()["plugin"]["sftp"]["connections"]["server"]["host"].as_str(), Some("example"));
+        std::fs::write(&ini, "theme = dark\n").unwrap();
+        assert_eq!(Settings::load_at(&path).unwrap(), changed);
+    }
+
+    #[test]
+    fn invalid_toml_is_not_overwritten_and_clamps_are_applied() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("settings.toml");
+        let malformed = "[plugin.sftp]\npassword = 'secret";
+        std::fs::write(&path, malformed).unwrap();
+        assert!(!Settings::load_at(&path).unwrap_err().to_string().contains("secret"));
+        assert!(Settings::default().save_at(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
+        std::fs::write(&path, "[app]\nzoom = 99\nsplit = -2.0\n").unwrap();
+        let settings = Settings::load_at(&path).unwrap();
+        assert_eq!(settings.zoom, MAX_ZOOM);
+        assert_eq!(settings.split, MIN_SPLIT);
+    }
+
+    #[test]
+    fn existing_plugin_configuration_prevents_ini_migration() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(dir.path().join("settings.ini"), "theme = dark\n").unwrap();
+        let existing = "[plugin.sftp]\nhost = 'example'\n";
+        std::fs::write(&path, existing).unwrap();
+        assert_eq!(Settings::load_at(&path).unwrap(), Settings::default());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), existing);
+    }
+
+    #[test]
+    fn clearing_columns_preserves_other_plugin_configuration() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("settings.toml");
+        let original = "[plugin.local]\ncolumns = 'name size:84'\ncustom = 'keep'\n\
+            [plugin.sftp]\ncolumns = 'name -ext'\n[plugin.sftp.connections.server]\nhost = 'example'\n";
+        std::fs::write(&path, original).unwrap();
+        let mut settings = Settings::load_at(&path).unwrap();
+        assert_eq!(settings.columns["local"], ColumnPrefs::parse("name size:84"));
+        assert_eq!(settings.columns["sftp"], ColumnPrefs::parse("name -ext"));
+        settings.columns.remove("local");
+        settings.columns.insert("sftp".into(), ColumnPrefs::parse("size name"));
+        settings.save_at(&path).unwrap();
+        let saved = xcmd_core::config::load_from(&path).unwrap();
+        assert_eq!(saved["plugin"]["local"]["custom"].as_str(), Some("keep"));
+        assert!(!saved["plugin"]["local"].as_table().unwrap().contains_key("columns"));
+        assert_eq!(saved["plugin"]["sftp"]["columns"].as_str(), Some("size name"));
+        assert_eq!(saved["plugin"]["sftp"]["connections"]["server"]["host"].as_str(), Some("example"));
+        settings.columns.clear();
+        settings.save_at(&path).unwrap();
+        let cleared = xcmd_core::config::load_from(&path).unwrap();
+        assert!(!cleared["plugin"]["sftp"].as_table().unwrap().contains_key("columns"));
+        assert_eq!(cleared["plugin"]["sftp"]["connections"]["server"]["host"].as_str(), Some("example"));
+    }
+
+    #[test]
+    fn malformed_plugin_tables_are_not_overwritten() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("settings.toml");
+        for invalid in [
+            "plugin = 'secret'\n",
+            "[plugin]\nsftp = 'secret'\n",
+            "[plugin.sftp]\ncolumns = ['secret']\n",
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            let err = Settings::load_at(&path).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(!err.to_string().contains("secret"));
+            assert_eq!(Settings::default().save_at(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        }
     }
 }

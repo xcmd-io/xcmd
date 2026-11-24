@@ -113,6 +113,8 @@ pub fn run() {
                     let _ = tx.send((q, choice, all));
                 }
             }
+            Request::FormAnswer { id, .. } =>
+                send(&Response::error(id, code::UNSUPPORTED, "unsupported operation \"form_answer\"")),
             Request::Cancel { target, .. } => {
                 if let Some(flag) = jobs.lock().unwrap().get(&target) {
                     flag.store(true, Ordering::Relaxed);

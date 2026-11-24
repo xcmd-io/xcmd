@@ -1,0 +1,1143 @@
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine;
+use russh::client;
+use russh_sftp::client::SftpSession;
+use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use xcmd_protocol::{
+    code, op, Choice, ColumnDef, ColumnType, Entry, Kind, NameRules, PluginInfo, Request, Response,
+    Root, Value, MAX_READ_BYTES, MAX_WRITE_BYTES, PROTOCOL_VERSION,
+};
+
+use crate::connections::{self, Connection};
+use crate::{send, Failure, Job, Result};
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+type Writes = Mutex<HashMap<u64, StagedWrite>>;
+
+pub fn info() -> PluginInfo {
+    PluginInfo {
+        name: "SFTP".into(),
+        protocol: PROTOCOL_VERSION,
+        sep: "/".into(),
+        home: "/".into(),
+        columns: vec![
+            ColumnDef::new("name", "Name", ColumnType::Name),
+            ColumnDef::new("ext", "Ext", ColumnType::Ext),
+            ColumnDef::new("size", "Size", ColumnType::Size),
+            ColumnDef::new("modified", "Modified", ColumnType::DateTime),
+        ],
+        ops: [
+            op::ROOTS,
+            op::READ,
+            op::WRITE,
+            op::MKDIR,
+            op::RENAME,
+            op::DELETE,
+            op::COPY,
+            op::MOVE,
+        ]
+        .map(String::from)
+        .to_vec(),
+        names: NameRules::basic("/"),
+        local: false,
+    }
+}
+
+impl From<russh_sftp::client::error::Error> for Failure {
+    fn from(error: russh_sftp::client::error::Error) -> Self {
+        let code = match &error {
+            russh_sftp::client::error::Error::Status(status) => match status.status_code {
+                StatusCode::NoSuchFile => code::NOT_FOUND,
+                StatusCode::PermissionDenied => code::ACCESS_DENIED,
+                StatusCode::OpUnsupported => code::UNSUPPORTED,
+                _ => "sftp",
+            },
+            _ => "sftp",
+        };
+        Self::new(code, error.to_string())
+    }
+}
+
+async fn network<T>(
+    future: impl std::future::Future<Output = std::result::Result<T, russh::Error>>,
+) -> Result<T> {
+    tokio::time::timeout(TIMEOUT, future)
+        .await
+        .map_err(|_| Failure::new("connection", "SSH operation timed out"))?
+        .map_err(|error| Failure::new("connection", error.to_string()))
+}
+
+struct ServerKey {
+    keys: mpsc::UnboundedSender<(String, oneshot::Sender<bool>)>,
+    accepted: Option<String>,
+}
+
+impl client::Handler for ServerKey {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        key: &russh::keys::PublicKeyOrCertificate,
+    ) -> std::result::Result<bool, Self::Error> {
+        let fingerprint = key
+            .public_key()
+            .fingerprint(russh::keys::HashAlg::Sha256)
+            .to_string();
+        // Re-keying must not replace the key approved at initial connection.
+        if let Some(accepted) = &self.accepted {
+            return Ok(accepted == &fingerprint);
+        }
+        let (reply, receiver) = oneshot::channel();
+        if self.keys.send((fingerprint.clone(), reply)).is_err() {
+            return Ok(false);
+        }
+        let accepted = receiver.await.unwrap_or(false);
+        if accepted {
+            self.accepted = Some(fingerprint);
+        }
+        Ok(accepted)
+    }
+}
+
+struct Session {
+    ssh: client::Handle<ServerKey>,
+    sftp: SftpSession,
+    connection: Connection,
+}
+
+#[derive(Default)]
+pub struct Clients {
+    sessions: AsyncMutex<HashMap<String, Arc<AsyncMutex<Option<Session>>>>>,
+}
+
+impl Clients {
+    async fn slot(&self, name: &str) -> Arc<AsyncMutex<Option<Session>>> {
+        self.sessions
+            .lock()
+            .await
+            .entry(name.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    async fn forget(&self, name: &str) {
+        self.sessions.lock().await.remove(name);
+    }
+}
+
+async fn connect(name: &str, connection: &Connection, job: &mut Job) -> Result<Session> {
+    job.check()?;
+    let stream = tokio::time::timeout(
+        TIMEOUT,
+        tokio::net::TcpStream::connect((connection.host.as_str(), connection.port)),
+    )
+    .await
+    .map_err(|_| Failure::new("connection", "SFTP connection timed out"))??;
+    let (keys, mut receiver) = mpsc::unbounded_channel();
+    let config = client::Config {
+        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_max: 3,
+        ..Default::default()
+    };
+    let handshake = client::connect_stream(
+        Arc::new(config),
+        stream,
+        ServerKey {
+            keys,
+            accepted: None,
+        },
+    );
+    tokio::pin!(handshake);
+    let mut trusted = connection.clone();
+    let mut deadline = tokio::time::Instant::now() + TIMEOUT;
+    let mut ssh = loop {
+        tokio::select! {
+            result = &mut handshake => break result.map_err(|error| Failure::new("connection", error.to_string()))?,
+            Some((fingerprint, reply)) = receiver.recv() => {
+                match &connection.host_key {
+                    Some(expected) if *expected != fingerprint => {
+                        let _ = reply.send(false);
+                        return Err(Failure::new("host_key_changed", format!(
+                            "SSH host key changed for {}. Expected {expected}, received {fingerprint}. No credentials were sent. Verify the change independently before updating the saved host key.",
+                            connection.credential_id(),
+                        )));
+                    }
+                    Some(_) => {}
+                    None => {
+                        let answer = job.form(
+                            "Verify SFTP server",
+                            format!("{}\nSSH host key: {fingerprint}\nVerify this fingerprint with the server administrator before trusting it.", connection.credential_id()),
+                            Vec::new(), vec![Choice::new("trust", "Trust and connect")],
+                        ).await?;
+                        if answer.choice != "trust" {
+                            return Err(Failure::new(code::CANCELLED, "Cancelled"));
+                        }
+                        connections::trust(name, connection, &fingerprint)?;
+                        trusted.host_key = Some(fingerprint);
+                    }
+                }
+                let _ = reply.send(true);
+                deadline = tokio::time::Instant::now() + TIMEOUT;
+            }
+            _ = job.cancelled.changed() => return Err(Failure::new(code::CANCELLED, "Cancelled")),
+            _ = tokio::time::sleep_until(deadline) => return Err(Failure::new("connection", "SSH handshake timed out")),
+        }
+    };
+    authenticate(&mut ssh, &trusted, job).await?;
+    job.check()?;
+    let channel = network(ssh.channel_open_session()).await?;
+    network(channel.request_subsystem(true, "sftp")).await?;
+    let sftp = SftpSession::new(channel.into_stream()).await?;
+    sftp.set_timeout(TIMEOUT.as_secs());
+    Ok(Session {
+        ssh,
+        sftp,
+        connection: trusted,
+    })
+}
+
+async fn authenticate(
+    ssh: &mut client::Handle<ServerKey>,
+    connection: &Connection,
+    job: &mut Job,
+) -> Result<()> {
+    let mut methods = match network(ssh.authenticate_none(&connection.username)).await? {
+        client::AuthResult::Success => return Ok(()),
+        client::AuthResult::Failure {
+            remaining_methods, ..
+        } => remaining_methods,
+    };
+    let mut pending_password = None;
+    if methods.contains(&russh::MethodKind::Password) {
+        let cached = connections::password(connection).await?;
+        let had_cached = cached.is_some();
+        let mut password = match cached {
+            Some(password) => password,
+            None => {
+                connections::ask_password(connection, "Enter the account password.", job).await?
+            }
+        };
+        let mut result =
+            network(ssh.authenticate_password(&connection.username, password.as_str())).await?;
+        if matches!(
+            result,
+            client::AuthResult::Failure {
+                partial_success: false,
+                ..
+            }
+        ) {
+            password = connections::ask_password(
+                connection,
+                if had_cached {
+                    "The saved password was rejected. Enter a new password."
+                } else {
+                    "Authentication failed. Enter the password again."
+                },
+                job,
+            )
+            .await?;
+            result =
+                network(ssh.authenticate_password(&connection.username, password.as_str())).await?;
+        }
+        match result {
+            client::AuthResult::Success => {
+                connections::save_password_or_confirm(connection, &password, job).await?;
+                return Ok(());
+            }
+            client::AuthResult::Failure {
+                partial_success: true,
+                remaining_methods,
+            } => {
+                methods = remaining_methods;
+                pending_password = Some(password);
+            }
+            client::AuthResult::Failure { .. } => {
+                return Err(Failure::new(
+                    code::ACCESS_DENIED,
+                    "SFTP authentication failed",
+                ));
+            }
+        }
+    }
+    if !methods.contains(&russh::MethodKind::KeyboardInteractive) {
+        return Err(Failure::new(
+            code::UNSUPPORTED,
+            "This server requires an authentication method other than password or keyboard-interactive",
+        ));
+    }
+    let mut response =
+        network(ssh.authenticate_keyboard_interactive_start(&connection.username, None)).await?;
+    let mut retried = false;
+    loop {
+        job.check()?;
+        match response {
+            client::KeyboardInteractiveAuthResponse::Success => {
+                if let Some(password) = pending_password {
+                    connections::save_password_or_confirm(connection, &password, job).await?;
+                }
+                return Ok(());
+            }
+            client::KeyboardInteractiveAuthResponse::Failure { .. } if !retried => {
+                retried = true;
+                response = network(
+                    ssh.authenticate_keyboard_interactive_start(&connection.username, None),
+                )
+                .await?;
+            }
+            client::KeyboardInteractiveAuthResponse::Failure { .. } => {
+                return Err(Failure::new(
+                    code::ACCESS_DENIED,
+                    "SFTP authentication failed",
+                ));
+            }
+            client::KeyboardInteractiveAuthResponse::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => {
+                // Only an unambiguous password challenge is persisted/reused;
+                // OTPs and other secret responses must never become a password.
+                let password_prompt = prompts.len() == 1
+                    && !prompts[0].echo
+                    && prompts[0]
+                        .prompt
+                        .trim()
+                        .to_ascii_lowercase()
+                        .trim_end_matches(':')
+                        == "password";
+                let cached = if password_prompt && !retried {
+                    connections::password(connection).await?
+                } else {
+                    None
+                };
+                let answers = if let Some(password) = cached {
+                    vec![password.to_string()]
+                } else if prompts.is_empty() {
+                    Vec::new()
+                } else {
+                    let fields = prompts
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| crate::FormField {
+                            key: i.to_string(),
+                            label: p.prompt.clone(),
+                            value: String::new(),
+                            secret: !p.echo,
+                            required: false,
+                        })
+                        .collect();
+                    let mut answer = job
+                        .form(
+                            "SFTP authentication",
+                            format!("{}\n{name}\n{instructions}", connection.credential_id()),
+                            fields,
+                            vec![Choice::new("respond", "Continue")],
+                        )
+                        .await?;
+                    if answer.choice != "respond" {
+                        return Err(Failure::new(code::CANCELLED, "Cancelled"));
+                    }
+                    (0..prompts.len())
+                        .map(|i| {
+                            answer.values.remove(&i.to_string()).ok_or_else(|| {
+                                Failure::new(
+                                    code::INVALID_NAME,
+                                    "Authentication response is missing",
+                                )
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                };
+                if password_prompt {
+                    pending_password = Some(zeroize::Zeroizing::new(answers[0].clone()));
+                }
+                response = network(ssh.authenticate_keyboard_interactive_respond(answers)).await?;
+            }
+        }
+    }
+}
+
+fn normalize(path: &str, base: Option<&str>) -> Result<String> {
+    if path.contains('\0') {
+        return Err(Failure::new(
+            code::INVALID_PATH,
+            "A path cannot contain NUL",
+        ));
+    }
+    let combined = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("{}/{path}", base.unwrap_or("/"))
+    };
+    let mut parts = Vec::new();
+    for part in combined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    Ok(format!("/{}", parts.join("/")))
+}
+
+fn split(path: &str) -> Result<(&str, &str)> {
+    let path = path
+        .strip_prefix('/')
+        .ok_or_else(|| Failure::new(code::INVALID_PATH, "Expected an absolute SFTP path"))?;
+    let (name, remote) = path.split_once('/').unwrap_or((path, ""));
+    connections::validate_name(name)?;
+    Ok((name, remote))
+}
+
+fn remote_path(remote: &str) -> String {
+    format!("/{remote}")
+}
+
+fn parent(path: &str) -> Option<String> {
+    (path != "/").then(|| {
+        path.rsplit_once('/')
+            .map_or("/", |(p, _)| if p.is_empty() { "/" } else { p })
+            .to_owned()
+    })
+}
+
+fn child_name(name: &str) -> Result<()> {
+    connections::validate_name(name)
+}
+
+fn child(path: &str, name: &str) -> Result<String> {
+    child_name(name)?;
+    normalize(&format!("{}/{name}", path.trim_end_matches('/')), None)
+}
+
+fn entry(name: String, attrs: &FileAttributes) -> Entry {
+    Entry {
+        hidden: name.starts_with('.'),
+        name,
+        kind: if attrs.is_dir() {
+            Kind::Dir
+        } else {
+            Kind::File
+        },
+        link: false,
+        values: vec![
+            attrs
+                .size
+                .filter(|_| !attrs.is_dir())
+                .map_or(Value::Null, |s| Value::Int(s.min(i64::MAX as u64) as i64)),
+            attrs
+                .mtime
+                .map_or(Value::Null, |m| Value::Int(i64::from(m))),
+        ],
+    }
+}
+
+fn revision(connection: &Connection, path: &str, attrs: &FileAttributes) -> Result<String> {
+    let size = attrs
+        .size
+        .ok_or_else(|| Failure::new(code::UNSUPPORTED, "SFTP server omitted file size"))?;
+    let modified = attrs.mtime.ok_or_else(|| {
+        Failure::new(
+            code::UNSUPPORTED,
+            "SFTP server omitted file modification time",
+        )
+    })?;
+    let data = format!(
+        "{}\n{:?}\n{path}\n{size}\n{modified}\n{:?}\n{:?}",
+        connection.credential_id(),
+        connection.host_key,
+        attrs.uid,
+        attrs.permissions
+    );
+    Ok(format!("sftp-v1:{:x}", Sha256::digest(data.as_bytes())))
+}
+
+pub struct StagedWrite {
+    path: String,
+    size: u64,
+    offset: u64,
+    file: NamedTempFile,
+}
+
+pub fn stage_write(
+    writes: &Writes,
+    id: u64,
+    path: String,
+    size: u64,
+    revision: Option<String>,
+) -> Result<()> {
+    if revision.is_some() {
+        return Err(Failure::new(
+            code::UNSUPPORTED,
+            "SFTP cannot atomically replace a specific revision; save to a new filename instead",
+        ));
+    }
+    split(&normalize(&path, None)?)?;
+    let mut writes = writes.lock().unwrap();
+    if writes.contains_key(&id) {
+        return Err(Failure::new(
+            code::EXISTS,
+            "Write transaction already exists",
+        ));
+    }
+    writes.insert(
+        id,
+        StagedWrite {
+            path,
+            size,
+            offset: 0,
+            file: NamedTempFile::new()?,
+        },
+    );
+    Ok(())
+}
+
+pub fn stage_chunk(writes: &Writes, id: u64, offset: u64, data: &str) -> Result<u64> {
+    if data.len() as u64 > MAX_WRITE_BYTES.div_ceil(3) * 4 {
+        return Err(Failure::new(
+            code::INVALID_PATH,
+            "Write chunk exceeds the protocol limit",
+        ));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|_| Failure::new(code::INVALID_PATH, "Invalid base64 write chunk"))?;
+    if bytes.len() as u64 > MAX_WRITE_BYTES {
+        return Err(Failure::new(
+            code::INVALID_PATH,
+            "Write chunk exceeds the protocol limit",
+        ));
+    }
+    let mut writes = writes.lock().unwrap();
+    let stage = writes
+        .get_mut(&id)
+        .ok_or_else(|| Failure::new(code::NOT_FOUND, "Write transaction not found"))?;
+    if stage.offset != offset || bytes.len() as u64 > stage.size.saturating_sub(offset) {
+        return Err(Failure::new(
+            code::INVALID_PATH,
+            "Write offset or size does not match the transaction",
+        ));
+    }
+    stage.file.write_all(&bytes)?;
+    stage.offset += bytes.len() as u64;
+    Ok(stage.offset)
+}
+
+async fn exists(sftp: &SftpSession, path: &str) -> Result<bool> {
+    match sftp.symlink_metadata(path).await {
+        Ok(_) => Ok(true),
+        Err(russh_sftp::client::error::Error::Status(status))
+            if status.status_code == StatusCode::NoSuchFile =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn read_file(
+    session: &Session,
+    id: u64,
+    path: &str,
+    offset: u64,
+    length: u64,
+    expected: Option<&str>,
+) -> Result<Response> {
+    if length > MAX_READ_BYTES {
+        return Err(Failure::new(
+            code::INVALID_PATH,
+            "Read exceeds the protocol limit",
+        ));
+    }
+    let mut file = session.sftp.open(path).await?;
+    let attrs = file.metadata().await?;
+    if !attrs.is_regular() {
+        return Err(Failure::new(
+            code::UNSUPPORTED,
+            "Only regular SFTP files can be viewed",
+        ));
+    }
+    let revision = revision(&session.connection, path, &attrs)?;
+    if expected.is_some_and(|expected| expected != revision) {
+        return Err(Failure::new("changed", "SFTP file changed"));
+    }
+    let size = attrs.size.unwrap();
+    let count = length.min(size.saturating_sub(offset)) as usize;
+    let mut bytes = vec![0; count];
+    if count > 0 {
+        file.seek(SeekFrom::Start(offset)).await?;
+        file.read_exact(&mut bytes).await?;
+    }
+    let after = file.metadata().await?;
+    if revision != self::revision(&session.connection, path, &after)? {
+        return Err(Failure::new("changed", "SFTP file changed while reading"));
+    }
+    file.shutdown().await?;
+    Ok(Response::Data {
+        id,
+        size,
+        revision,
+        data: base64::engine::general_purpose::STANDARD.encode(bytes),
+    })
+}
+
+async fn upload(
+    sftp: &SftpSession,
+    path: &str,
+    stage: &mut NamedTempFile,
+    job: &Job,
+) -> Result<()> {
+    if exists(sftp, path).await? {
+        return Err(Failure::new(
+            code::EXISTS,
+            "Destination already exists; SFTP uploads must use a new filename",
+        ));
+    }
+    let (dir, _) = path
+        .rsplit_once('/')
+        .ok_or_else(|| Failure::new(code::INVALID_PATH, "Invalid destination"))?;
+    let token = stage
+        .path()
+        .file_name()
+        .ok_or_else(|| Failure::new("io", "Temporary filename unavailable"))?
+        .to_string_lossy();
+    let temporary = format!("{dir}/.xcmd-upload-{token}");
+    let mut target = sftp
+        .open_with_flags(
+            &temporary,
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+        )
+        .await?;
+    let result = async {
+        stage.seek(SeekFrom::Start(0))?;
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            job.check()?;
+            let n = stage.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            target.write_all(&buffer[..n]).await?;
+        }
+        target.shutdown().await?;
+        job.check()?;
+        // Standard SFTP v3 rename fails if the destination exists. Never use
+        // OpenSSH's posix-rename extension, which would overwrite it.
+        sftp.rename(&temporary, path).await?;
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        if let Err(error) = sftp.remove_file(&temporary).await {
+            return Err(Failure::new(
+                "sftp",
+                format!("Upload failed; temporary file {temporary} could not be removed: {error}"),
+            ));
+        }
+    }
+    result
+}
+
+async fn delete_tree(sftp: &SftpSession, path: String, job: &Job) -> Result<()> {
+    let mut stack = vec![(path, false)];
+    while let Some((path, visited)) = stack.pop() {
+        job.check()?;
+        let metadata = sftp.symlink_metadata(&path).await?;
+        if metadata.is_dir() {
+            if visited {
+                sftp.remove_dir(&path).await?;
+            } else {
+                stack.push((path.clone(), true));
+                for item in sftp.read_dir(&path).await? {
+                    child_name(&item.file_name())?;
+                    stack.push((
+                        format!("{}/{}", path.trim_end_matches('/'), item.file_name()),
+                        false,
+                    ));
+                }
+            }
+        } else {
+            sftp.remove_file(&path).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn copy_tree(
+    sftp: &SftpSession,
+    source: String,
+    destination: String,
+    job: &Job,
+) -> Result<()> {
+    let mut stack = vec![(source, destination)];
+    while let Some((source, destination)) = stack.pop() {
+        job.check()?;
+        if exists(sftp, &destination).await? {
+            return Err(Failure::new(code::EXISTS, "Destination already exists"));
+        }
+        let attrs = sftp.symlink_metadata(&source).await?;
+        if attrs.is_symlink() {
+            let target = sftp.read_link(&source).await?;
+            sftp.symlink(&destination, target).await?;
+        } else if attrs.is_dir() {
+            sftp.create_dir(&destination).await?;
+            for item in sftp.read_dir(&source).await? {
+                let name = item.file_name();
+                child_name(&name)?;
+                stack.push((
+                    format!("{}/{name}", source.trim_end_matches('/')),
+                    format!("{}/{name}", destination.trim_end_matches('/')),
+                ));
+            }
+        } else if attrs.is_regular() {
+            let before = attrs;
+            let mut file = sftp.open(&source).await?;
+            let mut stage = NamedTempFile::new()?;
+            let mut buffer = vec![0u8; 64 * 1024];
+            loop {
+                job.check()?;
+                let n = file.read(&mut buffer).await?;
+                if n == 0 {
+                    break;
+                }
+                stage.write_all(&buffer[..n])?;
+            }
+            let after = file.metadata().await?;
+            if before.size != after.size || before.mtime != after.mtime {
+                return Err(Failure::new("changed", "Source changed while copying"));
+            }
+            file.shutdown().await?;
+            upload(sftp, &destination, &mut stage, job).await?;
+        } else {
+            return Err(Failure::new(
+                code::UNSUPPORTED,
+                "Cannot copy a special SFTP file",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub async fn handle(
+    request: Request,
+    clients: &Clients,
+    writes: &Writes,
+    job: &mut Job,
+) -> Result<()> {
+    job.check()?;
+    let id = request.id();
+    match &request {
+        Request::Roots { .. } => {
+            send(Response::Roots {
+                id,
+                group: "SFTP".into(),
+                path: Some("/".into()),
+                items: connections::load()?
+                    .into_keys()
+                    .map(|name| Root::new(format!("/{name}"), name, xcmd_protocol::root::NETWORK))
+                    .collect(),
+            });
+            done(id, None, None);
+            return Ok(());
+        }
+        Request::List { path, base, .. } if normalize(path, base.as_deref())? == "/" => {
+            send(Response::Location {
+                id,
+                path: "/".into(),
+                parent: None,
+            });
+            let entries = connections::load()?
+                .into_keys()
+                .map(|name| Entry {
+                    name,
+                    kind: Kind::Dir,
+                    hidden: false,
+                    link: false,
+                    values: Vec::new(),
+                })
+                .collect();
+            send(Response::Items { id, items: entries });
+            done(id, Some("/".into()), None);
+            return Ok(());
+        }
+        Request::Mkdir { path, name, .. } if normalize(path, None)? == "/" => {
+            connections::create(name, job).await?;
+            done(id, Some("/".into()), Some(name.clone()));
+            return Ok(());
+        }
+        Request::Rename { path, name, to, .. } if normalize(path, None)? == "/" => {
+            connections::rename(name, to)?;
+            clients.forget(name).await;
+            done(id, Some("/".into()), Some(to.clone()));
+            return Ok(());
+        }
+        Request::Copy {
+            path,
+            names,
+            dst,
+            rename_to,
+            move_items,
+            ..
+        } if normalize(path, None)? == "/" => {
+            if !move_items {
+                return Err(Failure::new(
+                    code::UNSUPPORTED,
+                    "SFTP connection bookmarks cannot be copied",
+                ));
+            }
+            let dst = normalize(dst, Some("/"))?;
+            if dst != "/" {
+                return Err(Failure::new(
+                    code::UNSUPPORTED,
+                    "SFTP connection bookmarks can only be moved within the connections root",
+                ));
+            }
+            if rename_to.is_some() && names.len() != 1 {
+                return Err(Failure::new(
+                    code::INVALID_NAME,
+                    "A renamed move requires exactly one item",
+                ));
+            }
+            for name in names {
+                let to = rename_to.as_deref().unwrap_or(name);
+                if to == name {
+                    return Err(Failure::new(
+                        code::INVALID_PATH,
+                        "Cannot move an item into itself",
+                    ));
+                }
+                connections::rename(name, to)?;
+                clients.forget(name).await;
+                send(Response::Item {
+                    id,
+                    name: name.clone(),
+                    to: Some(to.to_owned()),
+                });
+            }
+            done(id, Some(dst), None);
+            return Ok(());
+        }
+        Request::Delete {
+            path, names, trash, ..
+        } if normalize(path, None)? == "/" => {
+            if *trash {
+                return Err(Failure::new(
+                    code::UNSUPPORTED,
+                    "SFTP connections have no trash",
+                ));
+            }
+            for name in names {
+                job.check()?;
+                connections::remove(name).await?;
+                clients.forget(name).await;
+                send(Response::Item {
+                    id,
+                    name: name.clone(),
+                    to: None,
+                });
+            }
+            done(id, Some("/".into()), None);
+            return Ok(());
+        }
+        Request::Details { .. } => {
+            send(Response::Details {
+                id,
+                items: Vec::new(),
+            });
+            done(id, None, None);
+            return Ok(());
+        }
+        _ => {}
+    }
+    let mut staged = if matches!(request, Request::WriteCommit { .. }) {
+        Some(
+            writes
+                .lock()
+                .unwrap()
+                .remove(&id)
+                .ok_or_else(|| Failure::new(code::NOT_FOUND, "Write transaction not found"))?,
+        )
+    } else {
+        None
+    };
+    let virtual_path = match &request {
+        Request::List { path, base, .. } => normalize(path, base.as_deref())?,
+        Request::Mkdir { path, .. }
+        | Request::Rename { path, .. }
+        | Request::Delete { path, .. }
+        | Request::Copy { path, .. }
+        | Request::Read { path, .. }
+        | Request::RemoveEmptyDir { path, .. } => normalize(path, None)?,
+        Request::WriteCommit { .. } => normalize(&staged.as_ref().unwrap().path, None)?,
+        _ => {
+            return Err(Failure::new(
+                code::UNSUPPORTED,
+                "Operation is not supported by SFTP",
+            ));
+        }
+    };
+    let (name, remote) = split(&virtual_path)?;
+    let connection = connections::load()?
+        .remove(name)
+        .ok_or_else(|| Failure::new(code::NOT_FOUND, "SFTP connection not found"))?;
+    let slot = clients.slot(name).await;
+    let mut session_guard = tokio::select! {
+        session = slot.lock() => session,
+        _ = job.cancelled.changed() => return Err(Failure::new(code::CANCELLED, "Cancelled")),
+    };
+    if session_guard
+        .as_ref()
+        .is_some_and(|s| s.ssh.is_closed() || s.connection != connection)
+    {
+        *session_guard = None;
+    }
+    if session_guard.is_none() {
+        *session_guard = Some(connect(name, &connection, job).await?);
+    }
+    let session = session_guard.as_ref().unwrap();
+    let sftp = &session.sftp;
+    let remote = remote_path(remote);
+    let result: Result<()> = async {
+        match request {
+            Request::List { .. } => {
+                let canonical = sftp.canonicalize(&remote).await?;
+                let normalized = normalize(&format!("/{name}/{canonical}"), None)?;
+                send(Response::Location {
+                    id,
+                    path: normalized.clone(),
+                    parent: parent(&normalized),
+                });
+                let mut entries = Vec::new();
+                for item in sftp.read_dir(&canonical).await? {
+                    job.check()?;
+                    let filename = item.file_name();
+                    child_name(&filename)?;
+                    let mut attrs = item.metadata();
+                    let link = attrs.is_symlink();
+                    if attrs.is_symlink() {
+                        match sftp
+                            .metadata(format!("{}/{filename}", canonical.trim_end_matches('/')))
+                            .await
+                        {
+                            Ok(target) => attrs = target,
+                            Err(russh_sftp::client::error::Error::Status(status))
+                                if status.status_code == StatusCode::NoSuchFile => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    let mut item = entry(filename, &attrs);
+                    item.link = link;
+                    entries.push(item);
+                    if entries.len() == 256 {
+                        send(Response::Items {
+                            id,
+                            items: std::mem::take(&mut entries),
+                        });
+                    }
+                }
+                if !entries.is_empty() {
+                    send(Response::Items { id, items: entries });
+                }
+                done(id, Some(normalized), None);
+            }
+            Request::Read {
+                offset,
+                length,
+                revision: expected,
+                ..
+            } => {
+                send(read_file(session, id, &remote, offset, length, expected.as_deref()).await?);
+                done(id, None, None);
+            }
+            Request::Mkdir { name: new, .. } => {
+                let parts: Vec<_> = new.split('/').collect();
+                for part in &parts {
+                    child_name(part)?;
+                }
+                let mut path = remote.trim_end_matches('/').to_owned();
+                for (i, part) in parts.iter().enumerate() {
+                    job.check()?;
+                    path.push('/');
+                    path.push_str(part);
+                    if exists(sftp, &path).await? {
+                        if i + 1 == parts.len() {
+                            return Err(Failure::new(code::EXISTS, "Folder already exists"));
+                        }
+                        if !sftp.metadata(&path).await?.is_dir() {
+                            return Err(Failure::new(
+                                code::INVALID_PATH,
+                                "A parent is not a directory",
+                            ));
+                        }
+                    } else {
+                        sftp.create_dir(&path).await?;
+                    }
+                }
+                done(
+                    id,
+                    Some(virtual_path.clone()),
+                    parts.first().map(|n| (*n).into()),
+                );
+            }
+            Request::Rename { name: from, to, .. } => {
+                let source = child(&remote, &from)?;
+                let destination = child(&remote, &to)?;
+                if exists(sftp, &destination).await? {
+                    return Err(Failure::new(code::EXISTS, "Destination already exists"));
+                }
+                sftp.rename(source, destination).await?;
+                done(id, Some(virtual_path.clone()), Some(to));
+            }
+            Request::Delete { names, trash, .. } => {
+                if trash {
+                    return Err(Failure::new(code::UNSUPPORTED, "SFTP has no trash"));
+                }
+                for name in names {
+                    delete_tree(sftp, child(&remote, &name)?, job).await?;
+                    send(Response::Item { id, name, to: None });
+                }
+                done(id, Some(virtual_path.clone()), None);
+            }
+            Request::Copy {
+                names,
+                dst,
+                rename_to,
+                move_items,
+                ..
+            } => {
+                let dst = normalize(&dst, Some(&virtual_path))?;
+                let (destination_connection, destination) = split(&dst)?;
+                if destination_connection != name {
+                    return Err(Failure::new(
+                        code::UNSUPPORTED,
+                        "Copy between SFTP connections via a local folder",
+                    ));
+                }
+                if rename_to.is_some() && names.len() != 1 {
+                    return Err(Failure::new(
+                        code::INVALID_NAME,
+                        "A renamed copy requires exactly one item",
+                    ));
+                }
+                for source_name in names {
+                    let to = rename_to.as_deref().unwrap_or(&source_name);
+                    let source = child(&remote, &source_name)?;
+                    let destination = child(&remote_path(destination), to)?;
+                    if destination == source || destination.starts_with(&format!("{source}/")) {
+                        return Err(Failure::new(
+                            code::INVALID_PATH,
+                            "Cannot copy or move an item into itself",
+                        ));
+                    }
+                    if exists(sftp, &destination).await? {
+                        return Err(Failure::new(code::EXISTS, "Destination already exists"));
+                    }
+                    job.check()?;
+                    if move_items {
+                        sftp.rename(&source, &destination).await?;
+                    } else {
+                        copy_tree(sftp, source, destination, job).await?;
+                    }
+                    send(Response::Item {
+                        id,
+                        name: source_name.clone(),
+                        to: (to != source_name).then(|| to.to_owned()),
+                    });
+                }
+                done(id, Some(dst), None);
+            }
+            Request::WriteCommit { .. } => {
+                let stage = staged.as_mut().unwrap();
+                if stage.offset != stage.size {
+                    return Err(Failure::new(
+                        code::INVALID_PATH,
+                        "Write transaction is incomplete",
+                    ));
+                }
+                upload(sftp, &remote, &mut stage.file, job).await?;
+                done(id, None, None);
+            }
+            Request::RemoveEmptyDir { .. } => {
+                sftp.remove_dir(remote).await?;
+                done(id, None, None);
+            }
+            _ => {
+                return Err(Failure::new(
+                    code::UNSUPPORTED,
+                    "Operation is not supported by SFTP",
+                ));
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if result
+        .as_ref()
+        .is_err_and(|error| matches!(error.code, "sftp" | "connection"))
+    {
+        // Reconnect on the next request, never replay a possibly completed mutation.
+        *session_guard = None;
+    }
+    result
+}
+
+fn done(id: u64, path: Option<String>, name: Option<String>) {
+    let parent = path.as_deref().and_then(parent);
+    send(Response::Done {
+        id,
+        path,
+        parent,
+        name,
+    });
+}
+
+#[cfg(test)]
+#[path = "fixture.rs"]
+mod fixture;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_stay_in_virtual_namespace_and_child_names_are_safe() {
+        assert_eq!(
+            normalize("../other", Some("/server/home")).unwrap(),
+            "/server/other"
+        );
+        assert_eq!(normalize("/../../server", None).unwrap(), "/server");
+        assert_eq!(split("/server/home/user").unwrap(), ("server", "home/user"));
+        assert_eq!(remote_path(""), "/");
+        assert!(child("/", "../escape").is_err());
+        assert!(child("/", "nested/name").is_err());
+        assert_eq!(parent("/server"), Some("/".into()));
+    }
+
+    #[test]
+    fn staged_writes_reject_overwrite_bad_offsets_and_excess_data() {
+        let writes = Writes::default();
+        assert!(stage_write(
+            &writes,
+            1,
+            "/server/file".into(),
+            1,
+            Some("revision".into())
+        )
+        .is_err());
+        stage_write(&writes, 1, "/server/file".into(), 1, None).unwrap();
+        assert!(stage_chunk(&writes, 1, 1, "YQ==").is_err());
+        assert!(stage_chunk(&writes, 1, 0, "YWI=").is_err());
+        assert_eq!(stage_chunk(&writes, 1, 0, "YQ==").unwrap(), 1);
+        assert!(stage_chunk(&writes, 1, 1, "YQ==").is_err());
+    }
+}

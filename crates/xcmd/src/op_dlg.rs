@@ -11,7 +11,7 @@
 //! or stops an operation that is running.
 
 use eframe::egui::{
-    self, pos2, text::CCursor, text::CCursorRange, vec2, Align2, FontId, Id, Key, Margin, Modifiers, Response, RichText,
+    self, pos2, vec2, Align2, FontId, Id, Key, Margin, Modifiers, Response, RichText,
     CornerRadius, Sense, Stroke, Ui,
 };
 use xcmd_protocol::{ask, Choice, ItemInfo};
@@ -566,31 +566,7 @@ fn sep_of(path: &str) -> String {
 /// A one-line text field in an inset frame; the accent border shows the
 /// focus. `select` is applied once the field exists.
 fn text_field(ui: &mut Ui, theme: &Theme, id: Id, text: &mut String, select: &mut Option<(usize, usize)>) -> Response {
-    let ctx = ui.ctx().clone();
-    let focused = ctx.memory(|m| m.has_focus(id));
-    let (border, width) = if focused { (theme.accent, 1.5_f32) } else { (theme.border, 1.0_f32) };
-    egui::Frame::NONE
-        .fill(theme.panel)
-        .stroke(Stroke::new(width, border))
-        .corner_radius(6)
-        .inner_margin(Margin::symmetric(9, 7))
-        .show(ui, |ui| {
-            let out = egui::TextEdit::singleline(text)
-                .id(id)
-                .font(FontId::proportional(14.0))
-                .text_color(theme.text)
-                .frame(egui::Frame::NONE)
-                .desired_width(f32::INFINITY)
-                .show(ui);
-            if let Some((a, b)) = select.take() {
-                let mut state = out.state;
-                state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
-                state.store(&ctx, out.response.id);
-                ctx.request_repaint();
-            }
-            out.response.response
-        })
-        .inner
+    crate::dialog::text_field(ui, theme, id, text, select, false)
 }
 
 /// The line under a form: a problem (red, with a mark), or a preview.

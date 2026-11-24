@@ -48,11 +48,12 @@ fn ready(
     expected: u64,
     cancelled: &AtomicBool,
 ) -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if cancelled.load(Ordering::Acquire) {
             return Err(abort(host, replies, id, io::Error::new(io::ErrorKind::Interrupted, "Transfer cancelled")));
         }
+        replies.extend_deadline_for_form(&mut deadline, Duration::from_secs(30));
         if Instant::now() >= deadline {
             return Err(abort(host, replies, id, io::Error::new(io::ErrorKind::TimedOut, "Plugin write timed out")));
         }
@@ -124,13 +125,14 @@ pub fn write(
         return Err(abort(host, &mut replies, id, io::Error::new(io::ErrorKind::Interrupted, "Transfer cancelled")));
     }
     host.send(&Request::WriteCommit { id }).map_err(|error| io::Error::other(format!("Could not send write commit; its outcome is uncertain: {error}")))?;
-    let deadline = Instant::now() + Duration::from_secs(30 * 60);
+    let mut deadline = Instant::now() + Duration::from_secs(30 * 60);
     let mut cancel_sent = false;
     loop {
         if cancelled.load(Ordering::Acquire) && !cancel_sent {
             host.cancel(id);
             cancel_sent = true;
         }
+        replies.extend_deadline_for_form(&mut deadline, Duration::from_secs(30 * 60));
         if Instant::now() >= deadline {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "Write commit timed out; its outcome is uncertain"));
         }

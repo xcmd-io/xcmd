@@ -75,7 +75,7 @@ fn svg_image(head: &[u8]) -> bool {
                         ResolveResult::Unknown(_) => false,
                     };
             }
-            Ok((_, Event::Text(text))) if text.as_ref().iter().all(u8::is_ascii_whitespace) => {}
+            Ok((_, Event::Text(text))) if text.iter().all(u8::is_ascii_whitespace) => {}
             Ok((_, Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::DocType(_))) => {}
             _ => return false,
         }

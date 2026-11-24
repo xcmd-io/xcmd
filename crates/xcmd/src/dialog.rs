@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use eframe::egui::{
     self, pos2, vec2, Align, Color32, Context, IconData, Layout, Margin, Pos2, Response, RichText, CornerRadius,
-    Sense, Stroke, Ui, Vec2, ViewportId,
+    Sense, Stroke, Ui, Vec2, ViewportId, FontId, Id, text::{CCursor, CCursorRange},
 };
 
 use crate::owner;
@@ -251,6 +251,43 @@ pub fn caption(ui: &mut Ui, theme: &Theme, text: &str) {
 pub fn heading(ui: &mut Ui, theme: &Theme, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).size(15.0).strong().color(theme.text)).wrap());
     ui.add_space(10.0);
+}
+
+/// A padded, full-width input with the same focus border in every dialog.
+pub fn text_field(
+    ui: &mut Ui,
+    theme: &Theme,
+    id: Id,
+    text: &mut String,
+    select: &mut Option<(usize, usize)>,
+    secret: bool,
+) -> Response {
+    let ctx = ui.ctx().clone();
+    let focused = ctx.memory(|m| m.has_focus(id));
+    let (border, width) = if focused { (theme.accent, 1.5_f32) } else { (theme.border, 1.0_f32) };
+    egui::Frame::NONE
+        .fill(theme.panel)
+        .stroke(Stroke::new(width, border))
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(9, 7))
+        .show(ui, |ui| {
+            let out = egui::TextEdit::singleline(text)
+                .id(id)
+                .font(FontId::proportional(14.0))
+                .text_color(theme.text)
+                .frame(egui::Frame::NONE)
+                .desired_width(f32::INFINITY)
+                .password(secret)
+                .show(ui);
+            if let Some((a, b)) = select.take() {
+                let mut state = out.state;
+                state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
+                state.store(&ctx, out.response.id);
+                ctx.request_repaint();
+            }
+            out.response.response
+        })
+        .inner
 }
 
 /// The file or folder a dialog acts on, in full: an inset box with its
