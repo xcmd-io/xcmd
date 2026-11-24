@@ -215,6 +215,20 @@ never read whole and a long search shows how far it got; what they read
 also counts the file's lines, so after searching through a large file its
 line numbers are exact.
 
+**Go to** (`Ctrl+G`) asks where: a line number (`120 000`), an offset
+(`0x1F00`; in Hex any number is a hex offset) or a percentage (`50%`). The
+cursor goes there, with the view round it. Lines are counted from what has
+already been read, on the search thread, showing how far it got; what
+it counts makes the line numbers exact from then on. A line past the end
+goes to the last line and says how many there are.
+
+The **encoding** in the footer (in Text) is a button: it, or `E`, opens a
+menu to read the file in another encoding: UTF-8, UTF-16 LE or BE, Windows-1252 (Western),
+Windows-1250, ISO-8859-2 and DOS 852 (Central European), Windows-1251 and
+KOI8-R (Cyrillic), or DOS 437. A choice stays for the files that follow
+(the footer shows it with a dot) until **Automatic** is chosen again.
+Search looks for text in the encoding chosen.
+
 Text and hex views read 64 KB blocks where you look
 (and one more on each side), on a thread of its own, so a 20 GB log opens
 as fast as a small file, and `End` shows its last lines at once. The
@@ -223,6 +237,15 @@ more precise as you read on; line numbers show as `~48 200` until
 everything before them has been read. Files up to 4 MB are read to the end
 in the background, so for them the numbers are exact. A viewed file can
 still be renamed or deleted (on Windows too).
+
+The viewer notices when a local file changes: it looks at its size and
+modification time every second. A file that grew (a log being written)
+keeps what was read of it, and if its end was on screen the view follows
+the new lines, as `tail -f` does. A file that was rewritten or replaced
+(an editor saving it) is read again, keeping the place as far as it goes,
+and the footer says "The file changed"; a deleted one stays on screen,
+saying so, until it comes back. Files of plugins (ZIP, S3, SFTP) aren't
+watched.
 
 The viewer also supports S3 and other plugins that advertise `read`. Remote
 reads use a version token so changes are reported rather than mixing bytes

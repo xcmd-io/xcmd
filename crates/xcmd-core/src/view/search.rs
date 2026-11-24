@@ -11,7 +11,7 @@
 //! line numbers exact.
 //!
 //! [`Searcher`] runs searches on a thread of its own; starting another
-//! stops the one before.
+//! stops the one before. It also counts lines for "Go to" ([`find_line`]).
 
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use memchr::{memchr, memchr2, memchr3, memmem};
 use regex::bytes::RegexBuilder;
 
-use super::encoding::{windows_1252, Encoding};
+use super::encoding::Encoding;
 use super::source::ByteSource;
 use crate::host::Waker;
 
@@ -319,7 +319,7 @@ fn encode(c: char, encoding: Encoding) -> Option<Vec<u8>> {
         Encoding::Utf8 => Some(c.encode_utf8(&mut [0; 4]).as_bytes().to_vec()),
         Encoding::Utf16Le => Some(c.encode_utf16(&mut [0; 2]).iter().flat_map(|u| u.to_le_bytes()).collect()),
         Encoding::Utf16Be => Some(c.encode_utf16(&mut [0; 2]).iter().flat_map(|u| u.to_be_bytes()).collect()),
-        Encoding::Windows1252 => (0..=255u8).find(|&b| windows_1252(b) == c).map(|b| vec![b]),
+        e => e.byte_of(c).map(|b| vec![b]),
     }
 }
 
@@ -427,6 +427,90 @@ pub fn search(
     Ok(None)
 }
 
+/// Where line `target` starts, counting from `from`, which is in line
+/// `line` (and before `target`'s start): the offset after its line's
+/// `target - line`-th newline. If the file ends first: an offset in its
+/// last line (counted from `from`), and that line's number.
+pub fn find_line(
+    src: &mut dyn ByteSource,
+    encoding: Encoding,
+    from: u64,
+    line: u64,
+    target: u64,
+    mut step: impl FnMut(u64, u64, &[u8]) -> bool,
+) -> io::Result<(u64, u64)> {
+    if target <= line {
+        return Ok((from, line));
+    }
+    let len = src.len();
+    let mut need = target - line;
+    let mut pos = from;
+    // The ends of the last two newlines seen (the starts of the lines after them).
+    let (mut before_last, mut last): (Option<u64>, Option<u64>) = (None, None);
+    let mut searched = 0;
+    let mut buf = Vec::new();
+    while pos < len {
+        let stop = ((pos / CHUNK + 1) * CHUNK).min(len);
+        buf.resize((stop - pos) as usize, 0);
+        let n = src.read_at(pos, &mut buf)?;
+        buf.truncate(n);
+        let count = u64::from(encoding.count_newlines(&buf));
+        if count >= need {
+            let mut at = 0;
+            for _ in 0..need {
+                before_last = last;
+                at = encoding.next_newline_end(&buf, at).expect("counted");
+                last = Some(pos + at as u64);
+            }
+            if pos + (at as u64) < len {
+                return Ok((pos + at as u64, target));
+            }
+            need = 0; // that newline ends the file: on to the end below
+        } else {
+            // The last two newlines of this piece.
+            if let Some(e1) = encoding.prev_newline_end(&buf, buf.len()) {
+                let e0 = encoding.prev_newline_end(&buf, e1 - encoding.unit());
+                before_last = e0.map(|e0| pos + e0 as u64).or(last);
+                last = Some(pos + e1 as u64);
+            }
+            need -= count;
+        }
+        searched += stop - pos;
+        if !step(searched, pos, &buf) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Stopped"));
+        }
+        if n == 0 || need == 0 {
+            break;
+        }
+        pos = stop;
+    }
+    // The end of the file: its last line (a newline at the very end starts none).
+    let reached = target - need;
+    Ok(match last {
+        Some(l) if l >= len => (before_last.unwrap_or(from), reached - 1),
+        Some(l) => (l, reached),
+        None => (from, reached),
+    })
+}
+
+/// What a job on the search thread does.
+pub enum Task {
+    /// Searches from an offset.
+    Find(Arc<Pattern>, u64, Direction),
+    /// Counts to a line (see [`find_line`]): from this offset, which is in
+    /// this line, to that line.
+    Line { encoding: Encoding, from: u64, line: u64, target: u64 },
+}
+
+/// How a job ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Outcome {
+    Found(Option<Found>),
+    /// The offset of the line, and its number (less than asked for if the
+    /// file has fewer lines).
+    Line(u64, u64),
+}
+
 /// Opens the file to search (on the search thread).
 pub type Open = Box<dyn FnOnce() -> io::Result<Box<dyn ByteSource>> + Send>;
 /// Gets every piece read: its offset and bytes.
@@ -434,12 +518,10 @@ pub type OnChunk = Box<dyn FnMut(u64, &[u8]) + Send>;
 
 struct Job {
     open: Open,
-    pattern: Arc<Pattern>,
-    from: u64,
-    dir: Direction,
+    task: Task,
     on_chunk: OnChunk,
     searched: Arc<AtomicU64>,
-    reply: mpsc::Sender<io::Result<Option<Found>>>,
+    reply: mpsc::Sender<io::Result<Outcome>>,
     generation: u64,
 }
 
@@ -452,7 +534,7 @@ struct Shared {
 
 /// A search going on.
 pub struct Running {
-    pub rx: Receiver<io::Result<Option<Found>>>,
+    pub rx: Receiver<io::Result<Outcome>>,
     /// Bytes searched so far.
     pub searched: Arc<AtomicU64>,
 }
@@ -481,20 +563,24 @@ impl Searcher {
                         guard = s.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                     }
                 };
-                let Job { open, pattern, from, dir, mut on_chunk, searched, reply, generation } = job;
+                let Job { open, task, mut on_chunk, searched, reply, generation } = job;
                 let current = || s.generation.load(Ordering::Acquire) == generation;
                 let mut woken = Instant::now();
-                let result = open().and_then(|mut src| {
-                    search(src.as_mut(), &pattern, from, dir, |n, at, chunk| {
-                        searched.store(n, Ordering::Relaxed);
-                        on_chunk(at, chunk);
-                        // Progress, a few times a second.
-                        if woken.elapsed() > Duration::from_millis(100) {
-                            woken = Instant::now();
-                            waker();
-                        }
-                        current()
-                    })
+                let mut step = |n: u64, at: u64, chunk: &[u8]| {
+                    searched.store(n, Ordering::Relaxed);
+                    on_chunk(at, chunk);
+                    // Progress, a few times a second.
+                    if woken.elapsed() > Duration::from_millis(100) {
+                        woken = Instant::now();
+                        waker();
+                    }
+                    current()
+                };
+                let result = open().and_then(|mut src| match task {
+                    Task::Find(pattern, from, dir) => search(src.as_mut(), &pattern, from, dir, &mut step).map(Outcome::Found),
+                    Task::Line { encoding, from, line, target } => {
+                        find_line(src.as_mut(), encoding, from, line, target, &mut step).map(|(at, l)| Outcome::Line(at, l))
+                    }
                 });
                 if current() && reply.send(result).is_ok() {
                     waker();
@@ -506,10 +592,15 @@ impl Searcher {
 
     /// Starts a search, stopping the one before.
     pub fn start(&self, open: Open, pattern: Arc<Pattern>, from: u64, dir: Direction, on_chunk: OnChunk) -> Running {
+        self.run(open, Task::Find(pattern, from, dir), on_chunk)
+    }
+
+    /// Starts a job, stopping the one before.
+    pub fn run(&self, open: Open, task: Task, on_chunk: OnChunk) -> Running {
         let (reply, rx) = mpsc::channel();
         let searched = Arc::new(AtomicU64::new(0));
         let generation = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let job = Job { open, pattern, from, dir, on_chunk, searched: searched.clone(), reply, generation };
+        let job = Job { open, task, on_chunk, searched: searched.clone(), reply, generation };
         self.shared.job.lock().unwrap_or_else(|e| e.into_inner()).0 = Some(job);
         self.shared.cv.notify_one();
         Running { rx, searched }
@@ -707,6 +798,31 @@ mod tests {
     }
 
     #[test]
+    fn counts_to_a_line() {
+        let c = CHUNK as usize;
+        // Lines of 100 bytes; line n starts at (n - 1) * 100.
+        let data = format!("{}\n", "x".repeat(99)).repeat(3 * c / 100).into_bytes();
+        let lines = data.len() as u64 / 100;
+        let mut src = MemSource(data.clone());
+        let mut go = |from, line, target| find_line(&mut src, Encoding::Utf8, from, line, target, |_, _, _| true).unwrap();
+        assert_eq!(go(0, 1, 1), (0, 1));
+        assert_eq!(go(0, 1, 2), (100, 2));
+        assert_eq!(go(0, 1, 20_000), (1_999_900, 20_000), "across pieces");
+        // From further on (a block start, mid-line), knowing its line.
+        let from = 3 * 65536u64;
+        let line = 1 + from / 100;
+        assert_eq!(go(from, line, 20_000), (1_999_900, 20_000));
+        // Past the end: the last line.
+        assert_eq!(go(0, 1, lines + 50), ((lines - 1) * 100, lines));
+        assert_eq!(go(0, 1, lines + 1), ((lines - 1) * 100, lines), "a newline at the end starts no line");
+        // UTF-16.
+        let le: Vec<u8> = "a\nbb\nccc".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut src = MemSource(le);
+        assert_eq!(find_line(&mut src, Encoding::Utf16Le, 0, 1, 3, |_, _, _| true).unwrap(), (10, 3));
+        assert_eq!(find_line(&mut src, Encoding::Utf16Le, 0, 1, 9, |_, _, _| true).unwrap(), (10, 3));
+    }
+
+    #[test]
     fn the_thread_finds_and_the_newest_wins() {
         let data = Arc::new(file(5 * CHUNK as usize, &[CHUNK as usize], b"MARK"));
         let s = Searcher::new(Arc::new(|| {}));
@@ -741,7 +857,7 @@ mod tests {
                 c.fetch_add(chunk.len() as u64, Ordering::Relaxed);
             }),
         );
-        let found = second.rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap().unwrap();
+        let Outcome::Found(Some(found)) = second.rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap() else { panic!("not found") };
         assert_eq!((found.start, found.end, found.wrapped), (CHUNK, CHUNK + 4, true));
         assert_eq!(counted.load(Ordering::Relaxed), 3 * CHUNK, "the pieces searched (4, 3, 2) were handed on");
         assert!(first.rx.recv_timeout(Duration::from_millis(200)).is_err(), "the first one was dropped");

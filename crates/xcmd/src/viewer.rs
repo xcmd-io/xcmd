@@ -24,9 +24,10 @@ use xcmd_core::edit::LineEdit;
 use xcmd_core::host::PluginHost;
 use xcmd_core::view::detect::{Detected, Kind};
 use xcmd_core::view::doc::{Doc, Missing, BLOCK};
-use xcmd_core::view::encoding::Encoding;
-use xcmd_core::view::loader::{FileState, FileView, Loader, MAX_READ};
-use xcmd_core::view::search::{self as find, Direction, Needle, Pattern, Running, Searcher};
+use xcmd_core::view::encoding::{self, Encoding};
+use xcmd_core::view::loader::{Change, FileState, FileView, Loader, MAX_READ};
+use xcmd_core::view::goto;
+use xcmd_core::view::search::{self as find, Direction, Needle, Outcome, Pattern, Running, Searcher, Task};
 use xcmd_core::view::text::{self, RowLayout, TextPos};
 
 use crate::dialog::{DialogWindow, WindowEnv};
@@ -145,6 +146,11 @@ enum Op {
     /// Search for the next match (`true`: from where typing started, the
     /// text having changed).
     Find(Direction, bool),
+    /// Go to what the Go to bar says.
+    Go,
+    /// Put the cursor at this offset (`true`: at the start of its line),
+    /// with the view round it.
+    GoTo(u64, bool),
     Zoom(Zoom),
 }
 
@@ -216,9 +222,17 @@ struct Find {
     current: Option<(u64, u64)>,
 }
 
+/// The Go to bar (Ctrl+G): a line, an offset or a percentage.
+struct GoTo {
+    edit: LineEdit,
+    /// Counting lines to the one asked for, and the file's size.
+    running: Option<(Running, u64)>,
+    status: Option<(String, bool)>,
+}
+
 /// What a search looks for: the text, Match case, a regular expression,
 /// in Hex.
-type FindKey = (String, bool, bool, bool);
+type FindKey = (String, bool, bool, bool, Encoding);
 
 /// A copy being read.
 struct Copying {
@@ -277,6 +291,11 @@ pub struct Viewer {
     pending: i64,
     /// Go to the end once the last blocks are read.
     to_end: bool,
+    /// The end of the file is on screen: if the file grows, the view
+    /// follows it (as `tail -f` does).
+    at_end: bool,
+    /// The file's changes seen so far (see `loader::Change`).
+    seen_version: u64,
     /// Show the row this offset is in once its block is read.
     jump: Option<u64>,
     /// Wheel movement not yet a whole line.
@@ -324,6 +343,14 @@ pub struct Viewer {
     /// The search bar, while open, and the thread searches run on.
     find: Option<Find>,
     searcher: Option<Searcher>,
+    goto: Option<GoTo>,
+    /// The encoding chosen by hand (it stays for the files that follow);
+    /// `None`: the one detected.
+    encoding: Option<Encoding>,
+    /// The encoding menu, while open: the row lit (0: Automatic, then
+    /// `encoding::ALL`), and where its button is.
+    enc_menu: Option<usize>,
+    enc_button: Rect,
     /// The search text and options when the bar was closed (it opens with them).
     last_find: (String, bool, bool),
     /// The last key was an Alt shortcut (Alt+C…): the text Windows makes of
@@ -358,6 +385,8 @@ impl Viewer {
             hscroll: 0,
             pending: 0,
             to_end: false,
+            at_end: false,
+            seen_version: 0,
             jump: None,
             wheel: Vec2::ZERO,
             asked: Vec::new(),
@@ -385,6 +414,10 @@ impl Viewer {
             pan: Vec2::ZERO,
             find: None,
             searcher: None,
+            goto: None,
+            encoding: None,
+            enc_menu: None,
+            enc_button: Rect::NOTHING,
             last_find: (String::new(), false, false),
             after_alt: false,
             just_typed: None,
@@ -450,6 +483,8 @@ impl Viewer {
         self.asked.clear();
         self.mode_set = false;
         self.grab = None;
+        self.at_end = false;
+        self.seen_version = 0;
         self.caret = 0;
         self.anchor = 0;
         self.goal = None;
@@ -510,6 +545,12 @@ impl Viewer {
     /// An input event, while the viewer has the keyboard: keys, and text
     /// typed or pasted into the search field. `None`: not the viewer's.
     pub fn input(&mut self, e: &egui::Event, in_window: bool) -> Option<Option<Action>> {
+        if self.enc_menu.is_some() {
+            return self.menu_input(e);
+        }
+        if self.goto.is_some() {
+            return self.goto_input(e);
+        }
         let typing = self.find.as_ref().is_some_and(|f| f.typing);
         if let egui::Event::Text(_) = e {
             if std::mem::take(&mut self.after_alt) {
@@ -525,6 +566,10 @@ impl Viewer {
                 }
                 if (m.command && !m.shift && !m.alt && *key == Key::F) || (m.is_none() && *key == Key::F7) {
                     self.open_find();
+                    return Some(None);
+                }
+                if m.command && !m.shift && !m.alt && *key == Key::G {
+                    self.open_goto();
                     return Some(None);
                 }
                 if typing {
@@ -657,10 +702,294 @@ impl Viewer {
         self.ops.push(Op::Find(Direction::Forward, true));
     }
 
+    /// Keys while the encoding menu is open: ↑ ↓ Home End, Enter, Esc.
+    fn menu_input(&mut self, e: &egui::Event) -> Option<Option<Action>> {
+        let lit = self.enc_menu?;
+        let rows = encoding::ALL.len() + 1;
+        match e {
+            egui::Event::Key { key, pressed: true, .. } => match key {
+                Key::ArrowDown => self.enc_menu = Some((lit + 1) % rows),
+                Key::ArrowUp => self.enc_menu = Some((lit + rows - 1) % rows),
+                Key::Home | Key::PageUp => self.enc_menu = Some(0),
+                Key::End | Key::PageDown => self.enc_menu = Some(rows - 1),
+                Key::Enter | Key::Space => self.choose_encoding(lit),
+                Key::Escape | Key::E | Key::Tab => self.enc_menu = None,
+                _ => return None,
+            },
+            egui::Event::Text(_) => {}
+            _ => return None,
+        }
+        Some(None)
+    }
+
+    /// Row `i` of the encoding menu: 0 is Automatic.
+    fn choose_encoding(&mut self, i: usize) {
+        self.encoding = i.checked_sub(1).map(|k| encoding::ALL[k]);
+        self.enc_menu = None;
+        self.say(match self.encoding {
+            Some(e) => format!("Read as {} (for the files that follow too)", e.label()),
+            None => "The encoding is detected again".to_owned(),
+        });
+    }
+
+    /// E: opens the encoding menu (in Text).
+    fn open_encoding_menu(&mut self) {
+        if self.mode != Mode::Text || self.shown.is_none() {
+            return;
+        }
+        let lit = self.encoding.and_then(|e| encoding::ALL.iter().position(|a| *a == e)).map_or(0, |k| k + 1);
+        self.enc_menu = Some(lit);
+    }
+
+    /// The encoding menu, above its button.
+    fn encoding_menu(&mut self, ctx: &egui::Context, theme: &Theme, detected: Encoding) {
+        let Some(lit) = self.enc_menu else { return };
+        const W: f32 = 290.0;
+        const ROW: f32 = 26.0;
+        let screen = ctx.viewport_rect();
+        let x = (self.enc_button.left() - 6.0).min(screen.right() - W - 8.0).max(screen.left() + 8.0);
+        let mut chosen = None;
+        let mut hovered = None;
+        let area = egui::Area::new(egui::Id::unique(("xcmd-viewer-encodings", self.uid)))
+            .order(egui::Order::Foreground)
+            // Above its button, in the footer.
+            .pivot(Align2::LEFT_BOTTOM)
+            .fixed_pos(pos2(x, self.enc_button.top() - 2.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).fill(theme.raised).corner_radius(10).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                    ui.set_width(W - 12.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let current = self.encoding;
+                    let items = std::iter::once(None).chain(encoding::ALL.iter().copied().map(Some));
+                    for (i, e) in items.enumerate() {
+                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+                        if resp.hovered() {
+                            hovered = Some(i);
+                        }
+                        if i == lit {
+                            ui.painter().rect_filled(r, 6.0, theme.selection);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(r, 6.0, theme.hover);
+                        }
+                        if e == current {
+                            let c = pos2(r.left() + 12.0, r.center().y);
+                            let stroke = Stroke::new(1.6_f32, theme.text);
+                            ui.painter().line_segment([c + vec2(-4.0, 0.0), c + vec2(-1.0, 3.5)], stroke);
+                            ui.painter().line_segment([c + vec2(-1.0, 3.5), c + vec2(5.0, -4.0)], stroke);
+                        }
+                        let (name, about) = match e {
+                            None => ("Automatic".to_owned(), format!("detected: {}", detected.label())),
+                            Some(e) => (e.label().to_owned(), e.description().to_owned()),
+                        };
+                        let font = FontId::proportional(13.5);
+                        let w = ui.painter().text(pos2(r.left() + 26.0, r.center().y), Align2::LEFT_CENTER, name, font, theme.text).width();
+                        ui.painter().text(pos2(r.left() + 34.0 + w, r.center().y), Align2::LEFT_CENTER, about, FontId::proportional(12.0), theme.faint);
+                        if resp.clicked() {
+                            chosen = Some(i);
+                        }
+                    }
+                });
+            });
+        if let Some(i) = hovered {
+            if ctx.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                self.enc_menu = Some(i);
+            }
+        }
+        if let Some(i) = chosen {
+            self.choose_encoding(i);
+        } else if ctx.input(|i| i.pointer.any_pressed())
+            && !area.response.rect.contains(ctx.input(|i| i.pointer.interact_pos()).unwrap_or_default())
+            && !self.enc_button.contains(ctx.input(|i| i.pointer.interact_pos()).unwrap_or_default())
+        {
+            // A click elsewhere closes it.
+            self.enc_menu = None;
+        }
+    }
+
+    /// Ctrl+G: the Go to bar (in place of the search bar, while it is open).
+    fn open_goto(&mut self) {
+        if self.mode == Mode::Image {
+            return self.say("Go to works in Text and Hex (1, 2)");
+        }
+        self.goto = Some(GoTo { edit: LineEdit::new(""), running: None, status: None });
+    }
+
+    fn close_goto(&mut self) {
+        if self.goto.as_ref().is_some_and(|g| g.running.is_some()) {
+            if let Some(s) = &self.searcher {
+                s.stop();
+            }
+        }
+        self.goto = None;
+    }
+
+    /// Input while the Go to bar is open: it has the keyboard.
+    fn goto_input(&mut self, e: &egui::Event) -> Option<Option<Action>> {
+        let g = self.goto.as_mut()?;
+        match e {
+            egui::Event::Key { key, pressed: true, modifiers: m, .. } => match key {
+                Key::Enter => self.ops.push(Op::Go),
+                Key::Escape => self.close_goto(),
+                Key::G if m.command => self.close_goto(),
+                _ => match edit_key(&mut g.edit, *key, *m) {
+                    Some(changed) => {
+                        if changed {
+                            g.status = None;
+                        }
+                    }
+                    // Ctrl+P and the like stay the app's.
+                    None if m.command || m.alt => return None,
+                    None => {}
+                },
+            },
+            egui::Event::Text(t) | egui::Event::Paste(t) => {
+                let line: String = t.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
+                g.edit.insert(&line);
+                g.status = None;
+            }
+            egui::Event::Copy => {
+                if let Some(t) = g.edit.selected_text() {
+                    self.ctx.copy_text(t.to_owned());
+                }
+            }
+            egui::Event::Cut => {
+                if let Some(t) = g.edit.cut() {
+                    self.ctx.copy_text(t);
+                }
+            }
+            _ => return None,
+        }
+        Some(None)
+    }
+
+    /// Goes where the Go to bar says (see `Op::Go`).
+    fn start_goto(&mut self, view: &Arc<FileView>, doc: &Doc) {
+        let hex = self.mode == Mode::Hex;
+        let len = doc.len();
+        let Some(g) = self.goto.as_mut() else { return };
+        let place = match goto::parse(g.edit.text(), hex) {
+            Ok(p) => p,
+            Err(why) => {
+                g.status = Some((why.to_owned(), true));
+                return;
+            }
+        };
+        let at = match place {
+            goto::Place::Offset(o) if o >= len.max(1) => {
+                g.status = Some((format!("The file has {} bytes ({:X} is the last offset)", grouped(len), len.saturating_sub(1)), true));
+                return;
+            }
+            goto::Place::Offset(o) => Some((o, false)),
+            goto::Place::Percent(p) => Some(((len as f64 * p / 100.0) as u64, !hex)),
+            goto::Place::Line(1) => Some((0, true)),
+            goto::Place::Line(_) => None,
+        };
+        if let Some((offset, line_start)) = at {
+            self.ops.push(Op::GoTo(offset.min(len.saturating_sub(1)), line_start));
+            self.goto = None;
+            return;
+        }
+        let goto::Place::Line(target) = place else { return };
+        // Counted from what has been read: often nothing is left to count.
+        let (from, line) = doc.count_start(target);
+        let own = self.ctx.clone();
+        let searcher = self.searcher.get_or_insert_with(|| Searcher::new(Arc::new(move || own.request_repaint_of(egui::ViewportId::ROOT))));
+        let (opened, counted) = (view.clone(), view.clone());
+        let open: find::Open = Box::new(move || opened.open_source());
+        let on_chunk: find::OnChunk = Box::new(move |at, data| {
+            if let FileState::Open { doc, .. } = &mut *counted.state() {
+                doc.count_range(at, data);
+            }
+        });
+        let task = Task::Line { encoding: doc.encoding(), from, line, target };
+        g.running = Some((searcher.run(open, task, on_chunk), len));
+        g.status = None;
+    }
+
+    /// Counting to a line ended: the cursor goes there.
+    fn poll_goto(&mut self, ctx: &egui::Context) {
+        let Some(g) = self.goto.as_mut() else { return };
+        let Some((running, of)) = &g.running else { return };
+        let of = *of;
+        let result = match running.rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => {
+                let done = running.searched.load(std::sync::atomic::Ordering::Relaxed);
+                if done > 0 && of > 0 {
+                    g.status = Some((format!("Counting lines…  {}%", (done * 100 / of).min(99)), false));
+                }
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            Err(TryRecvError::Disconnected) => Err(io::Error::new(io::ErrorKind::Interrupted, "")),
+        };
+        g.running = None;
+        let target = goto::parse(g.edit.text(), false).ok();
+        match result {
+            Ok(Outcome::Line(at, line)) => {
+                self.ops.push(Op::GoTo(at, true));
+                if let Some(goto::Place::Line(t)) = target {
+                    if line < t {
+                        self.say(format!("The file has {} lines", grouped(line)));
+                    }
+                }
+                self.goto = None;
+            }
+            Ok(Outcome::Found(_)) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => g.status = Some((e.to_string(), true)),
+        }
+    }
+
+    /// The Go to bar: the field, what to type, ✕.
+    fn goto_bar(&mut self, ui: &mut Ui, bar: Rect, look: &Look<'_>) {
+        let theme = look.theme;
+        let id = egui::Id::unique(("xcmd-viewer-goto", self.uid));
+        let hex = self.mode == Mode::Hex;
+        let Some(g) = self.goto.as_mut() else { return };
+        let painter = ui.painter().clone();
+        let y = bar.center().y;
+        painter.text(pos2(bar.left() + 10.0, y), Align2::LEFT_CENTER, "Go to", FontId::proportional(13.0), theme.muted);
+        let left = bar.left() + 56.0;
+        let field = Rect::from_min_max(pos2(left, bar.top() + 3.0), pos2(left + (bar.width() * 0.35).clamp(120.0, 260.0), bar.bottom() - 3.0));
+        let typing = look.focused;
+        let border = if typing { Stroke::new(1.5_f32, theme.accent) } else { Stroke::new(1.0_f32, theme.border) };
+        painter.rect(field, 5.0, theme.raised, border, egui::StrokeKind::Inside);
+        let text_x = field.left() + 8.0;
+        let max_w = field.width() - 16.0;
+        let resp = ui.interact(field, id.with("field"), Sense::click_and_drag());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::Text);
+        }
+        crate::panel::field_mouse(ui, &resp, &mut g.edit, text_x, max_w);
+        if g.edit.is_empty() {
+            let hint = if hex { "Offset (hex), or 50%" } else { "Line, 0x offset, or 50%" };
+            painter.text(pos2(text_x, y), Align2::LEFT_CENTER, hint, FontId::proportional(13.5), theme.faint);
+        }
+        let bad = g.status.as_ref().is_some_and(|(_, bad)| *bad);
+        let color = if bad && !g.edit.is_empty() { theme.error } else { theme.text };
+        crate::panel::draw_line_edit(ui, &painter, &g.edit, text_x, max_w, field, color, typing, theme);
+        let close_r = Rect::from_min_size(pos2(bar.right() - 30.0, y - 10.0), vec2(24.0, 20.0));
+        let close = ui.interact(close_r, id.with("close"), Sense::click());
+        if close.hovered() {
+            painter.rect_filled(close_r, 5.0, theme.hover);
+        }
+        cross(&painter, close_r.center(), theme.muted);
+        let (text, bad) = match &g.status {
+            Some((t, bad)) => (t.as_str(), *bad),
+            None => ("Enter: go there · Esc: close", false),
+        };
+        let w = (close_r.left() - field.right() - 20.0).max(10.0);
+        let galley = crate::panel::elide_end(ui, text, FontId::proportional(12.5), if bad { theme.error } else { theme.faint }, w);
+        painter.galley(pos2(field.right() + 12.0, y - galley.size().y / 2.0), galley, theme.muted);
+        if close.on_hover_text("Close (Esc)").clicked() {
+            self.close_goto();
+        }
+    }
+
     /// A key while typing in the search field.
     fn find_key(&mut self, key: Key, m: Modifiers) -> Option<Option<Action>> {
         let dir = if m.shift { Direction::Backward } else { Direction::Forward };
-        let word = m.command;
         match key {
             Key::Enter | Key::F3 if !m.command => self.ops.push(Op::Find(dir, false)),
             Key::ArrowDown if !m.command => self.ops.push(Op::Find(Direction::Forward, false)),
@@ -684,26 +1013,18 @@ impl Viewer {
                 }
                 self.restart_find();
             }
-            Key::Backspace => self.edit_find(|e| if word { e.delete_word_left() } else { e.backspace() }),
-            Key::Delete => self.edit_find(|e| if word { e.delete_word_right() } else { e.delete() }),
-            Key::A if m.command => self.edit_find(|e| {
-                e.select_all();
-                false
-            }),
-            Key::ArrowLeft | Key::ArrowRight | Key::Home | Key::End => self.edit_find(|e| {
-                match (key, word) {
-                    (Key::ArrowLeft, false) => e.left(m.shift),
-                    (Key::ArrowLeft, true) => e.word_left(m.shift),
-                    (Key::ArrowRight, false) => e.right(m.shift),
-                    (Key::ArrowRight, true) => e.word_right(m.shift),
-                    (Key::Home, _) => e.home(m.shift),
-                    _ => e.end(m.shift),
+            _ => {
+                let mut handled = false;
+                self.edit_find(|e| {
+                    let changed = edit_key(e, key, m);
+                    handled = changed.is_some();
+                    changed == Some(true)
+                });
+                // Ctrl+P and the like stay the app's.
+                if !handled && (m.command || m.alt) {
+                    return None;
                 }
-                false
-            }),
-            // Ctrl+P and the like stay the app's.
-            _ if m.command || m.alt => return None,
-            _ => {}
+            }
         }
         Some(None)
     }
@@ -737,7 +1058,7 @@ impl Viewer {
         // In Hex, hex digits are bytes (and a regular expression is matched
         // against bytes); anything else is text.
         let bytes = if mode == Mode::Hex && !f.regex { find::parse_hex(&text) } else { None };
-        let key: FindKey = (text, f.match_case, f.regex, mode == Mode::Hex);
+        let key: FindKey = (text, f.match_case, f.regex, mode == Mode::Hex, doc.encoding());
         let needle = match &f.needle {
             Some((k, n)) if *k == key => n.clone(),
             _ => {
@@ -804,6 +1125,10 @@ impl Viewer {
             Err(TryRecvError::Disconnected) => Err(io::Error::new(io::ErrorKind::Interrupted, "")),
         };
         f.running = None;
+        let result = result.map(|o| match o {
+            Outcome::Found(f) => f,
+            Outcome::Line(..) => None,
+        });
         match result {
             Ok(Some(found)) => {
                 f.origin = found.start;
@@ -902,6 +1227,10 @@ impl Viewer {
                     self.toggle_wrap();
                     None
                 }
+                Key::E => {
+                    self.open_encoding_menu();
+                    None
+                }
                 // Esc drops the selection first.
                 Key::Escape if self.caret != self.anchor => {
                     self.anchor = self.caret;
@@ -986,7 +1315,7 @@ impl Viewer {
         painter.hline(outer.left() + 1.0..=outer.right() - 1.0, header.bottom(), Stroke::new(1.0_f32, theme.border));
         painter.hline(outer.left() + 1.0..=outer.right() - 1.0, footer.top(), Stroke::new(1.0_f32, theme.border));
         let mut body = Rect::from_min_max(pos2(outer.left() + 1.0, header.bottom() + 1.0), pos2(outer.right() - 1.0, footer.top() - 1.0));
-        let bar = self.find.is_some().then(|| {
+        let bar = (self.find.is_some() || self.goto.is_some()).then(|| {
             let bar = Rect::from_min_max(pos2(body.left(), body.bottom() - FIND_H), body.max);
             body.max.y = bar.top() - 1.0;
             painter.hline(outer.left() + 1.0..=outer.right() - 1.0, bar.top() - 0.5, Stroke::new(1.0_f32, theme.border));
@@ -1015,6 +1344,25 @@ impl Viewer {
         }
 
         let is_image = detected.is_some_and(|d| d.image.is_some());
+        // The encoding chosen by hand, or (back to) the one detected.
+        let shown_encoding = file.as_ref().and_then(|v| match &mut *v.state() {
+            FileState::Open { doc, detected, .. } => {
+                let wanted = self.encoding.unwrap_or(detected.encoding);
+                if self.mode == Mode::Text && doc.encoding() != wanted {
+                    let relines = !(doc.encoding().ascii_newlines() && wanted.ascii_newlines());
+                    doc.set_encoding(wanted);
+                    if relines {
+                        // Lines start elsewhere (UTF-16 has two-byte units).
+                        self.jump = Some(self.top.row - self.top.row % wanted.unit() as u64);
+                        self.caret -= self.caret % wanted.unit() as u64;
+                        self.anchor = self.caret;
+                        self.asked.clear();
+                    }
+                }
+                Some(doc.encoding())
+            }
+            _ => None,
+        });
         self.header(ui, header, &look, detected.is_some(), is_image, &mut actions);
         if over && self.mode != Mode::Image {
             self.wheel_input(ui);
@@ -1037,7 +1385,11 @@ impl Viewer {
             },
         };
         if let Some(bar) = bar {
-            self.find_bar(ui, bar, &look);
+            if self.goto.is_some() {
+                self.goto_bar(ui, bar, &look);
+            } else {
+                self.find_bar(ui, bar, &look);
+            }
         }
         let left = match &self.notice {
             Some((text, at)) if at.elapsed() < NOTICE => {
@@ -1047,10 +1399,47 @@ impl Viewer {
             _ => left,
         };
         let font = FontId::proportional(12.0);
-        let right_w = painter.text(pos2(footer.right() - 12.0, footer.center().y), Align2::RIGHT_CENTER, right, font.clone(), theme.muted).width();
-        let left_w = (footer.width() - right_w - 36.0).max(20.0);
+        let y = footer.center().y;
+        let right_w = painter.text(pos2(footer.right() - 12.0, y), Align2::RIGHT_CENTER, right, font.clone(), theme.muted).width();
+        let mut x = footer.left() + 12.0;
+        // In Text: the encoding, a button that opens the menu of encodings
+        // (as editors have it in their status bar).
+        self.enc_button = Rect::NOTHING;
+        let text_file = self.mode == Mode::Text && matches!(self.target, Target::File { .. } | Target::RemoteFile { .. });
+        if let (Some(e), true) = (shown_encoding, text_file) {
+            x += painter.text(pos2(x, y), Align2::LEFT_CENTER, "Text  ·", font.clone(), theme.muted).width() + 4.0;
+            let label = format!("{}{}", e.label(), if self.encoding.is_some() { " •" } else { "" });
+            let w = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), theme.text)).size().x;
+            let r = Rect::from_min_size(pos2(x, y - 10.0), vec2(w + 14.0, 20.0));
+            let resp = ui.interact(r, egui::Id::unique(("xcmd-viewer-encoding", self.uid)), Sense::click());
+            let open = self.enc_menu.is_some();
+            if open {
+                painter.rect_filled(r, 5.0, theme.selection_inactive);
+            } else if resp.hovered() {
+                painter.rect_filled(r, 5.0, theme.hover);
+            }
+            painter.text(pos2(r.left() + 7.0, y), Align2::LEFT_CENTER, label, font.clone(), theme.text);
+            let tip = if self.encoding.is_some() { "Encoding, chosen by hand (E)" } else { "Encoding, detected (E)" };
+            if resp.on_hover_text(tip).clicked() {
+                if open {
+                    self.enc_menu = None;
+                } else {
+                    self.open_encoding_menu();
+                }
+            }
+            self.enc_button = r;
+            x = r.right() + 4.0;
+            if !left.is_empty() {
+                x += painter.text(pos2(x, y), Align2::LEFT_CENTER, "·  ", font.clone(), theme.muted).width();
+            }
+        }
+        let left_w = (footer.right() - right_w - 24.0 - x).max(20.0);
         let galley = crate::panel::elide_end(ui, &left, font, theme.muted, left_w);
-        painter.galley(pos2(footer.left() + 12.0, footer.center().y - galley.size().y / 2.0), galley, theme.muted);
+        painter.galley(pos2(x, y - galley.size().y / 2.0), galley, theme.muted);
+        match detected {
+            Some(d) if text_file => self.encoding_menu(ui.ctx(), theme, d.encoding),
+            _ => self.enc_menu = None,
+        }
         // The text of a key comes in the same frame as the key (before or
         // after it): neither of these lasts into the next.
         self.just_typed = None;
@@ -1146,7 +1535,16 @@ impl Viewer {
     }
 
     /// The file's name, and the buttons: Text / Hex, Wrap, ⧉ (pane), ✕.
-    fn header(&mut self, ui: &mut Ui, header: Rect, look: &Look<'_>, has_file: bool, is_image: bool, actions: &mut Vec<Action>) {
+    #[allow(clippy::too_many_arguments)]
+    fn header(
+        &mut self,
+        ui: &mut Ui,
+        header: Rect,
+        look: &Look<'_>,
+        has_file: bool,
+        is_image: bool,
+        actions: &mut Vec<Action>,
+    ) {
         let theme = look.theme;
         let painter = ui.painter().clone();
         let mut x = header.right() - 8.0;
@@ -1279,8 +1677,32 @@ impl Viewer {
             note(&painter, body, theme, "Can't show this file", &message);
             return (String::new(), String::new());
         }
-        let FileState::Open { doc, detected, error, modified } = &mut *state else { return (String::new(), String::new()) };
+        let FileState::Open { doc, detected, error, modified, version, change } = &mut *state else { return (String::new(), String::new()) };
         let (detected, error) = (*detected, error.clone());
+
+        // The file changed on disk: it grew (follow it, if its end was on
+        // screen), or it is new (keep the place, as far as it goes).
+        if *version != self.seen_version {
+            self.seen_version = *version;
+            self.asked.clear();
+            match *change {
+                Change::Grew => {}
+                Change::Replaced => {
+                    if self.mode == Mode::Text {
+                        self.jump = Some(self.top.row);
+                    }
+                    self.pending = 0;
+                    self.say("The file changed");
+                }
+                Change::None => {}
+            }
+            if self.at_end && *change != Change::None {
+                self.to_end = true;
+            }
+            if self.mode == Mode::Image {
+                self.picture = None;
+            }
+        }
         if self.mode == Mode::Image {
             let (len, modified) = (doc.len(), *modified);
             drop(state);
@@ -1331,12 +1753,27 @@ impl Viewer {
             }
         }
         self.poll_find(ui.ctx());
+        if self.ops.contains(&Op::Go) {
+            self.ops.retain(|o| *o != Op::Go);
+            self.start_goto(view, doc);
+        }
+        self.poll_goto(ui.ctx());
         let position = match self.mode {
             Mode::Text => self.text_body(ui, &p, doc, content, track, char_w, &font, theme, &mut want),
             Mode::Hex => self.hex_body(ui, &p, doc, content, track, char_w, &font, theme, &mut want),
             Mode::Image => String::new(), // see `image_body`
         };
-        let mut left = describe(&detected, self.mode, doc.len(), error.as_deref());
+        let mut left = match self.mode {
+            // "Text · <encoding button>" come first (see `show`).
+            Mode::Text => {
+                let mut l = fmt::size(doc.len());
+                if let Some(e) = error.as_deref() {
+                    l.push_str(&format!("  ·  {e}"));
+                }
+                l
+            }
+            _ => describe(&detected, doc.encoding(), self.mode, doc.len(), error.as_deref()),
+        };
         let (s, e) = self.selection();
         if s < e {
             left.push_str(&format!("  ·  {} selected", fmt::size(e - s)));
@@ -1495,7 +1932,7 @@ impl Viewer {
                     self.say("Copying images isn't possible yet");
                     continue;
                 }
-                Op::SelectAll | Op::Find(..) => continue,
+                Op::SelectAll | Op::Find(..) | Op::Go | Op::GoTo(..) => continue,
             }
             fitting = false;
         }
@@ -1703,6 +2140,7 @@ impl Viewer {
         let mut pos = self.top;
         let mut y = content.top();
         let mut end = self.top.row;
+        self.at_end = false;
         'rows: while lines.len() <= visible {
             let lay = match text::row_layout(doc, pos.row) {
                 Ok(l) => l,
@@ -1777,6 +2215,7 @@ impl Viewer {
                 }
                 Ok(None) => {
                     end = doc.len();
+                    self.at_end = true;
                     break;
                 }
                 Err(m) => {
@@ -1837,7 +2276,30 @@ impl Viewer {
                 self.caret = doc.len();
                 return Ok(());
             }
-            Op::Copy | Op::Zoom(_) | Op::Find(..) => return Ok(()), // done in `file_body`
+            Op::GoTo(x, line_start) => {
+                let x = x.min(doc.len());
+                let new = if line_start || doc.is_empty() {
+                    text::line_bounds(doc, x.min(doc.len().saturating_sub(1)))?.0
+                } else {
+                    // At a character's start.
+                    let at = text::place(doc, x, cols)?;
+                    text::offset_in(doc, at.pos, at.col, cols)?
+                };
+                // A third of the way down the view, with what comes before above it.
+                let at = text::place(doc, new, cols)?;
+                let s = text::scroll(doc, at.pos, -(page / 3), cols);
+                if let Some(m) = s.missing {
+                    return Err(m);
+                }
+                (self.anchor, self.caret) = (new, new);
+                self.top = s.pos;
+                self.pending = 0;
+                self.to_end = false;
+                self.jump = None;
+                self.goal = None;
+                return Ok(());
+            }
+            Op::Copy | Op::Zoom(_) | Op::Find(..) | Op::Go => return Ok(()), // done in `file_body`
         };
         let (from, to) = self.selection();
         let caret = self.caret;
@@ -2024,6 +2486,7 @@ impl Viewer {
         }
         self.hex_top = (self.hex_top as i64 + self.pending).clamp(0, max_top as i64) as u64;
         self.pending = 0;
+        self.at_end = self.hex_top >= max_top;
         let last = len.saturating_sub(1);
         if self.reveal {
             let row = self.caret.min(last) / bpr as u64;
@@ -2156,7 +2619,16 @@ impl Viewer {
                     self.caret = len;
                     continue;
                 }
-                Op::Copy | Op::Zoom(_) | Op::Find(..) => continue,
+                Op::GoTo(x, _) => {
+                    let new = x.min(last);
+                    (self.anchor, self.caret) = (new, new);
+                    let row = new / bpr;
+                    self.hex_top = row.saturating_sub(visible as u64 / 3);
+                    self.pending = 0;
+                    self.to_end = false;
+                    continue;
+                }
+                Op::Copy | Op::Zoom(_) | Op::Find(..) | Op::Go => continue,
             };
             let limit = if ext { len } else { last };
             let (from, to) = self.selection();
@@ -2334,6 +2806,39 @@ fn header_button(ui: &mut Ui, theme: &Theme, id: egui::Id, x: &mut f32, y: f32, 
     (r, clicked)
 }
 
+/// The editing keys of a one-line field: Backspace, Delete (with Ctrl, a
+/// word), ← → Home End (with Shift, selecting; with Ctrl, by words), Ctrl+A.
+/// `Some(changed)` if it was one of them.
+fn edit_key(e: &mut LineEdit, key: Key, m: Modifiers) -> Option<bool> {
+    let word = m.command;
+    let before = e.text().to_owned();
+    match key {
+        Key::Backspace => {
+            if word {
+                e.delete_word_left();
+            } else {
+                e.backspace();
+            }
+        }
+        Key::Delete => {
+            if word {
+                e.delete_word_right();
+            } else {
+                e.delete();
+            }
+        }
+        Key::A if m.command => e.select_all(),
+        Key::ArrowLeft if word => e.word_left(m.shift),
+        Key::ArrowLeft => e.left(m.shift),
+        Key::ArrowRight if word => e.word_right(m.shift),
+        Key::ArrowRight => e.right(m.shift),
+        Key::Home => e.home(m.shift),
+        Key::End => e.end(m.shift),
+        _ => return None,
+    }
+    Some(e.text() != before)
+}
+
 /// The folder part of a path (local or a plugin's): up to its last `/` or `\\`.
 fn parent_of(path: &str) -> &str {
     let trimmed = path.trim_end_matches(['/', '\\']);
@@ -2346,11 +2851,11 @@ fn parent_of(path: &str) -> &str {
 }
 
 /// The footer's left part: what the file is.
-fn describe(d: &Detected, mode: Mode, len: u64, error: Option<&str>) -> String {
+fn describe(d: &Detected, encoding: Encoding, mode: Mode, len: u64, error: Option<&str>) -> String {
     let what = match (d.kind, d.image) {
         (_, Some(format)) => format!("{format} image"),
-        (Kind::Binary, None) => "Binary".to_owned(),
-        (Kind::Text, None) => d.encoding.label().to_owned(),
+        (Kind::Binary, None) if mode != Mode::Text || encoding == d.encoding => "Binary".to_owned(),
+        _ => encoding.label().to_owned(),
     };
     let mode = match mode {
         Mode::Text => "Text",

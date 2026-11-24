@@ -9,6 +9,11 @@
 //! When it has nothing else to do, the thread reads small files (up to
 //! [`INDEX_ALL`]) to the end, so their line counts are exact. Larger files
 //! are only read where the viewer looks.
+//!
+//! It also looks at a local file's size and modification time every
+//! [`WATCH`]. A file that grew with its old end unchanged keeps what was
+//! read of it ([`Change::Grew`]); any other change starts again from the
+//! new contents ([`Change::Replaced`]). Files of plugins are not watched.
 
 use std::collections::VecDeque;
 use std::io;
@@ -17,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::detect::{detect, Detected};
 use super::doc::{Doc, BLOCK};
@@ -26,6 +31,20 @@ use crate::host::{PluginHost, Waker};
 
 /// Files up to this size are read to the end in the background.
 pub const INDEX_ALL: u64 = 4 * 1024 * 1024;
+/// How often a local file is looked at for changes.
+pub const WATCH: Duration = Duration::from_secs(1);
+/// How much of a file's end is compared to tell growing from rewriting.
+const TAIL: u64 = 4096;
+
+/// What happened to the file last.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Change {
+    None,
+    /// It grew; what was there before is unchanged.
+    Grew,
+    /// It was rewritten or replaced (or shrank): read again from the start.
+    Replaced,
+}
 
 /// One file opened in a viewer.
 pub struct FileView {
@@ -44,6 +63,9 @@ pub enum FileState {
         modified: Option<SystemTime>,
         /// A block could not be read (shown, the rest goes on).
         error: Option<String>,
+        /// Counts the changes seen since it was opened; the last one.
+        version: u64,
+        change: Change,
     },
     Failed(String),
 }
@@ -93,7 +115,7 @@ impl Loader {
         let (tx, rx) = mpsc::channel();
         thread::Builder::new()
             .name("xcmd-viewer".into())
-            .spawn(move || Worker { rx, waker, file: None, queue: VecDeque::new() }.run())
+            .spawn(move || Worker { rx, waker, file: None, queue: VecDeque::new(), watch: None }.run())
             .expect("viewer thread");
         Loader { tx, current: Mutex::new(Weak::new()) }
     }
@@ -151,6 +173,35 @@ struct Worker {
     waker: Waker,
     file: Option<(Arc<FileView>, Box<dyn ByteSource>)>,
     queue: VecDeque<u64>,
+    /// The local file open, as it was when last looked at.
+    watch: Option<Watch>,
+}
+
+struct Watch {
+    len: u64,
+    modified: Option<SystemTime>,
+    /// Its last bytes (up to [`TAIL`]).
+    tail: Vec<u8>,
+    /// When to look again.
+    next: Instant,
+    /// It was gone last time.
+    gone: bool,
+}
+
+impl Watch {
+    fn of(src: &mut dyn ByteSource, modified: Option<SystemTime>) -> Watch {
+        let len = src.len();
+        let tail = read_at(src, len.saturating_sub(TAIL), len).unwrap_or_default();
+        Watch { len, modified, tail, next: Instant::now() + WATCH, gone: false }
+    }
+}
+
+/// Bytes `from..to` of `src` (fewer at its end).
+fn read_at(src: &mut dyn ByteSource, from: u64, to: u64) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0; to.saturating_sub(from) as usize];
+    let n = src.read_at(from, &mut buf)?;
+    buf.truncate(n);
+    Ok(buf)
 }
 
 impl Worker {
@@ -158,10 +209,22 @@ impl Worker {
         loop {
             // Wait for work, unless there is some.
             let idle = self.queue.is_empty() && self.index_next().is_none();
+            if self.watch.as_ref().is_some_and(|w| Instant::now() >= w.next) {
+                self.check();
+                continue;
+            }
             let msg = if idle {
-                match self.rx.recv() {
-                    Ok(m) => Some(m),
-                    Err(_) => return,
+                // Waiting, but not past the next look at the file.
+                match self.watch.as_ref().map(|w| w.next.saturating_duration_since(Instant::now())) {
+                    Some(wait) => match self.rx.recv_timeout(wait) {
+                        Ok(m) => Some(m),
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    },
+                    None => match self.rx.recv() {
+                        Ok(m) => Some(m),
+                        Err(_) => return,
+                    },
                 }
             } else {
                 match self.rx.try_recv() {
@@ -218,6 +281,7 @@ impl Worker {
     fn open(&mut self, view: Arc<FileView>) {
         self.file = None;
         self.queue.clear();
+        self.watch = None;
         let opened = view.open_source().and_then(|mut f| {
             let len = f.len();
             let mut head = vec![0; (len as usize).min(BLOCK)];
@@ -233,7 +297,11 @@ impl Worker {
                 if !head.is_empty() {
                     doc.insert(0, head.into());
                 }
-                *view.state() = FileState::Open { doc, detected, modified, error: None };
+                *view.state() = FileState::Open { doc, detected, modified, error: None, version: 0, change: Change::None };
+                let mut f = f;
+                if !view.is_remote() {
+                    self.watch = Some(Watch::of(f.as_mut(), modified));
+                }
                 self.file = Some((view, f));
             }
             Err(e) => *view.state() = FileState::Failed(message(&e)),
@@ -259,6 +327,61 @@ impl Worker {
         let n = src.read_at(from, &mut buf)?;
         buf.truncate(n);
         Ok(buf)
+    }
+
+    /// Looks at the local file open: if it changed, the viewer sees the new
+    /// contents.
+    fn check(&mut self) {
+        let (Some(w), Some((view, _))) = (self.watch.as_mut(), self.file.as_ref()) else { return };
+        w.next = Instant::now() + WATCH;
+        let view = view.clone();
+        let meta = match std::fs::metadata(&view.path) {
+            Ok(m) => m,
+            Err(e) => {
+                // Gone (or not readable now): what was read stays shown.
+                if !w.gone {
+                    w.gone = true;
+                    if let FileState::Open { error, .. } = &mut *view.state() {
+                        *error = Some(if e.kind() == io::ErrorKind::NotFound { "The file was deleted".into() } else { message(&e) });
+                    }
+                    (self.waker)();
+                }
+                return;
+            }
+        };
+        let modified = meta.modified().ok();
+        if !w.gone && meta.len() == w.len && modified == w.modified {
+            return;
+        }
+        // Open it again: an editor may have saved it as a new file.
+        let Ok(mut src) = view.open_source() else { return };
+        let len = src.len();
+        let old_len = w.len;
+        let grew = len > old_len && read_at(src.as_mut(), old_len.saturating_sub(w.tail.len() as u64), old_len).is_ok_and(|t| t == w.tail);
+        let head = if grew { None } else { read_at(src.as_mut(), 0, len.min(BLOCK as u64)).ok() };
+        {
+            let mut state = view.state();
+            let FileState::Open { doc, detected, modified: m, error, version, change } = &mut *state else { return };
+            if grew {
+                doc.grow(len);
+                *change = Change::Grew;
+            } else {
+                let head = head.unwrap_or_default();
+                *detected = detect(&head);
+                *doc = Doc::new(len, detected.encoding);
+                if !head.is_empty() {
+                    doc.insert(0, head.into());
+                }
+                *change = Change::Replaced;
+            }
+            *m = modified;
+            *error = None;
+            *version += 1;
+        }
+        self.queue.clear();
+        self.watch = Some(Watch::of(src.as_mut(), modified));
+        self.file = Some((view, src));
+        (self.waker)();
     }
 
     /// The next block to read for the line count of a small file.
@@ -381,4 +504,57 @@ mod tests {
         assert!(opened < 200, "files passed over are skipped ({opened} opened)");
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn watches_the_file() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("xcmd-view-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("grows.log");
+        std::fs::write(&path, "a\n".repeat(10)).unwrap();
+        let loader = Loader::new(Arc::new(|| {}));
+        let v = loader.open(path.clone());
+        wait_for(&v, |s| matches!(s, FileState::Open { .. }));
+        let wait_version = |n: u64| {
+            for _ in 0..80 {
+                if let FileState::Open { version, .. } = &*v.state() {
+                    if *version >= n {
+                        return;
+                    }
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            panic!("no change {n} seen");
+        };
+        // Grows.
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"b\n".repeat(5).as_slice()).unwrap();
+        wait_version(1);
+        if let FileState::Open { doc, change, error, .. } = &*v.state() {
+            assert_eq!((*change, doc.len(), error.clone()), (Change::Grew, 30, None));
+        }
+        // Rewritten (same length, other bytes).
+        std::fs::write(&path, "c\n".repeat(15)).unwrap();
+        wait_version(2);
+        if let FileState::Open { doc, change, .. } = &mut *v.state() {
+            assert_eq!(*change, Change::Replaced);
+            assert_eq!(doc.bytes(0, 2).unwrap(), b"c\n", "read again from the start");
+        }
+        // Shrinks.
+        std::fs::write(&path, "d\n").unwrap();
+        wait_version(3);
+        if let FileState::Open { doc, change, .. } = &*v.state() {
+            assert_eq!((*change, doc.len()), (Change::Replaced, 2));
+        }
+        // Deleted: what was read stays, with a word about it.
+        std::fs::remove_file(&path).unwrap();
+        wait_for(&v, |s| matches!(s, FileState::Open { error: Some(e), .. } if e == "The file was deleted"));
+        // And back.
+        std::fs::write(&path, "e\n").unwrap();
+        wait_version(4);
+        if let FileState::Open { error, change, .. } = &*v.state() {
+            assert_eq!((error.clone(), *change), (None, Change::Replaced));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
 }

@@ -16,11 +16,13 @@
 //! * [`loader`] — the background thread that opens and reads files.
 //! * [`text`] — scrolling through text, wrapped or not.
 //! * [`search`] — finding text or bytes, on a thread of its own.
+//! * [`goto`] — reading where "Go to" should go.
 
 pub mod detect;
 pub mod doc;
 pub mod encoding;
 pub mod fenwick;
+pub mod goto;
 pub mod loader;
 pub mod search;
 pub mod source;

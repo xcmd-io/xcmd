@@ -83,6 +83,57 @@ impl Doc {
         self.len
     }
 
+    /// Reads the file in another encoding. Between encodings whose lines end
+    /// the same way (all but UTF-16) nothing changes but how characters are
+    /// shown; otherwise the lines are counted again, from the blocks still
+    /// kept.
+    pub fn set_encoding(&mut self, enc: Encoding) {
+        if enc == self.enc {
+            return;
+        }
+        if enc.ascii_newlines() && self.enc.ascii_newlines() {
+            self.enc = enc;
+            return;
+        }
+        let mut d = Doc::new(self.len, enc);
+        for (&b, (data, _)) in &self.cache {
+            d.insert(b, data.clone());
+        }
+        *self = d;
+    }
+
+    /// The file grew to `len` (what was there is unchanged). What was read
+    /// of it is kept, but for its last block if that was not whole: it is
+    /// read again.
+    pub fn grow(&mut self, len: u64) {
+        if len <= self.len {
+            return;
+        }
+        let mut grown = Doc::new(len, self.enc);
+        let whole = Self::block_of(self.len) as usize; // blocks entirely within the old length
+        for b in 0..whole.min(self.newlines.len()) {
+            let nl = self.newlines[b];
+            if nl == UNKNOWN {
+                continue;
+            }
+            // Its row starts can change now that it isn't the last block.
+            let weight = grown.row_weight(b as u64, nl);
+            grown.newlines[b] = nl;
+            grown.known_bytes.add(b, BLOCK as u64);
+            grown.rows.add(b, weight);
+            grown.lines.add(b, u64::from(nl));
+            grown.total_known_bytes += BLOCK as u64;
+            grown.total_known_rows += weight;
+        }
+        for (&b, (data, tick)) in &self.cache {
+            if (b as usize) < whole {
+                grown.cache.insert(b, (data.clone(), *tick));
+            }
+        }
+        grown.tick = self.tick;
+        *self = grown;
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -325,6 +376,37 @@ impl Doc {
         let data = self.block(b).ok()?;
         let local = (x - Self::block_start(b)) as usize;
         Some(1 + self.lines.prefix(b as usize) + u64::from(self.enc.count_newlines(&data[..local])))
+    }
+
+    /// Where counting lines to line `line` (from 1) can start, from what has
+    /// been read: an offset at or before that line's start, and the line
+    /// it is in. (The start of the last block before it, with every block
+    /// before that one read.)
+    pub fn count_start(&self, line: u64) -> (u64, u64) {
+        let n = self.n_blocks();
+        // Blocks 0..k have all been read.
+        let (mut lo, mut hi) = (0u64, n);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if self.known_bytes.prefix(mid as usize) == Self::block_start(mid).min(self.len) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let k = lo;
+        // The last block start up to `k` with fewer than `line - 1` newlines before it.
+        let before = line.saturating_sub(1);
+        let (mut lo, mut hi) = (0u64, k.min(n.saturating_sub(1)));
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if self.lines.prefix(mid as usize) < before {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        (Self::block_start(lo), self.lines.prefix(lo as usize) + 1)
     }
 
     /// Lines in the file, if all of it has been read (a newline at the very
@@ -572,6 +654,70 @@ mod tests {
         let full = doc_with(&data, Encoding::Utf8, 0..n);
         assert_eq!(d.total_rows(), full.total_rows());
         assert_eq!(d.line_count(), full.line_count());
+    }
+
+    #[test]
+    fn grows_keeping_what_was_read() {
+        let data = sample();
+        let n = data.len().div_ceil(BLOCK) as u64;
+        // Read as a shorter file: 2.5 blocks, all of it.
+        let short = &data[..2 * BLOCK + BLOCK / 2];
+        let mut d = doc_with(short, Encoding::Utf8, 0..3);
+        assert!(d.fully_known());
+        d.grow(data.len() as u64);
+        assert_eq!(d.len(), data.len() as u64);
+        assert!(d.is_known(0) && d.is_known(1) && d.is_cached(1), "whole blocks are kept");
+        assert!(!d.is_known(2) && !d.is_cached(2), "the old last block is read again");
+        for b in 2..n {
+            let s = b as usize * BLOCK;
+            d.insert(b, data[s..(s + BLOCK).min(data.len())].into());
+        }
+        let full = doc_with(&data, Encoding::Utf8, 0..n);
+        assert_eq!(d.total_rows(), full.total_rows());
+        assert_eq!(d.line_count(), full.line_count());
+        // A block that was the last (and whole) is counted as one that isn't.
+        let mut d = doc_with(&data[..BLOCK], Encoding::Utf8, [0]);
+        d.grow(data.len() as u64);
+        for b in 1..n {
+            let s = b as usize * BLOCK;
+            d.insert(b, data[s..(s + BLOCK).min(data.len())].into());
+        }
+        assert_eq!(d.total_rows(), full.total_rows());
+        d.grow(10);
+        assert_eq!(d.len(), data.len() as u64, "it never shrinks");
+    }
+
+    #[test]
+    fn where_to_count_lines_from() {
+        let line = format!("{}\n", "z".repeat(99)); // 100 bytes a line: 655.36 lines a block
+        let data = line.repeat(5000).into_bytes();
+        let mut d = Doc::new(data.len() as u64, Encoding::Utf8);
+        assert_eq!(d.count_start(4000), (0, 1), "nothing read: from the start");
+        for b in 0..3u64 {
+            let s = b as usize * BLOCK;
+            d.insert(b, data[s..s + BLOCK].into());
+        }
+        d.insert(6, data[6 * BLOCK..7 * BLOCK].into()); // not after a gap
+        let (at, l) = d.count_start(4000);
+        assert_eq!(at, 3 * BLOCK as u64, "where what was read without a gap ends");
+        assert_eq!(l, 1 + data[..at as usize].iter().filter(|&&b| b == b'\n').count() as u64);
+        let (at, l) = d.count_start(700);
+        assert_eq!((at, l), (BLOCK as u64, 656), "the block line 700 is in");
+        assert_eq!(d.count_start(1), (0, 1));
+    }
+
+    #[test]
+    fn another_encoding() {
+        let data = sample();
+        let n = data.len().div_ceil(BLOCK) as u64;
+        let mut d = doc_with(&data, Encoding::Utf8, 0..n);
+        let rows = d.total_rows();
+        d.set_encoding(Encoding::Windows1250);
+        assert_eq!((d.encoding(), d.total_rows(), d.fully_known()), (Encoding::Windows1250, rows, true), "the same lines");
+        d.set_encoding(Encoding::Utf16Le);
+        assert_eq!(d.encoding(), Encoding::Utf16Le);
+        assert!(d.total_rows() != rows, "counted again");
+        assert!(d.is_cached(n - 1), "from the blocks kept");
     }
 
     #[test]
