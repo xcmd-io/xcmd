@@ -1,0 +1,1444 @@
+//! Interactive local shell and its terminal screen.
+
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use base64::{engine::general_purpose::STANDARD, Engine};
+use eframe::egui;
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use wezterm_term::{
+    Alert, AlertHandler, KeyCode, KeyModifiers, Terminal, TerminalConfiguration, TerminalSize,
+};
+
+#[derive(Debug)]
+struct Config;
+
+impl TerminalConfiguration for Config {
+    fn color_palette(&self) -> wezterm_term::color::ColorPalette {
+        Default::default()
+    }
+}
+
+struct Alerts(mpsc::Sender<Alert>);
+
+impl AlertHandler for Alerts {
+    fn alert(&mut self, alert: Alert) {
+        if self.0.send(alert).is_err() {
+            eprintln!("xcmd: terminal alert receiver closed");
+        }
+    }
+}
+
+enum Output {
+    Data(Vec<u8>),
+    End(Result<(), String>),
+    WriteError(String),
+}
+
+struct PtyWriter {
+    input: mpsc::SyncSender<Vec<u8>>,
+    output: mpsc::SyncSender<Output>,
+    ctx: egui::Context,
+}
+
+impl Write for PtyWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.input
+            .try_send(data.to_vec())
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, "terminal input queue is full")
+                }
+                mpsc::TrySendError::Disconnected(_) => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "terminal input closed")
+                }
+            })
+            .map_err(|error| {
+                let _ = self.output.send(Output::WriteError(error.to_string()));
+                self.ctx.request_repaint();
+                error
+            })?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct CmdPrompt {
+    prefix: Vec<u8>,
+    buffer: Vec<u8>,
+}
+
+impl CmdPrompt {
+    fn new(marker: &str) -> Self {
+        Self {
+            prefix: format!("\x1b]7;file://{marker}/").into_bytes(),
+            buffer: Vec::new(),
+        }
+    }
+
+    fn feed(&mut self, data: &[u8]) -> Vec<String> {
+        self.buffer.extend_from_slice(data);
+        let mut paths = Vec::new();
+        loop {
+            let Some(start) = self
+                .buffer
+                .windows(self.prefix.len())
+                .position(|w| w == self.prefix)
+            else {
+                let keep = self.buffer.len().min(self.prefix.len() - 1);
+                self.buffer.drain(..self.buffer.len() - keep);
+                break;
+            };
+            if start != 0 {
+                self.buffer.drain(..start);
+            }
+            let body = self.prefix.len();
+            let end = (body..self.buffer.len()).find_map(|i| {
+                if self.buffer[i] == 7 {
+                    Some((i, 1))
+                } else if self.buffer[i] == 27 && self.buffer.get(i + 1) == Some(&b'\\') {
+                    Some((i, 2))
+                } else {
+                    None
+                }
+            });
+            let Some((end, terminator)) = end else {
+                if self.buffer.len() > 32768 {
+                    self.buffer.clear();
+                }
+                break;
+            };
+            if let Ok(path) = std::str::from_utf8(&self.buffer[body..end]) {
+                paths.push(path.to_owned());
+            }
+            self.buffer.drain(..end + terminator);
+        }
+        paths
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shell {
+    PowerShell,
+    Cmd,
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl Shell {
+    fn detect(program: &Path) -> Result<Self, String> {
+        let name = program
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match name.as_str() {
+            "pwsh" | "powershell" => Ok(Self::PowerShell),
+            "cmd" => Ok(Self::Cmd),
+            "bash" => Ok(Self::Bash),
+            "zsh" => Ok(Self::Zsh),
+            "fish" => Ok(Self::Fish),
+            _ => Err(format!("Unsupported terminal shell: {}", program.display())),
+        }
+    }
+}
+
+fn shell_program() -> PathBuf {
+    if let Some(program) = std::env::var_os("XCMD_SHELL").filter(|p| !p.is_empty()) {
+        return program.into();
+    }
+    if cfg!(windows) {
+        "powershell.exe".into()
+    } else {
+        std::env::var_os("SHELL")
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "/bin/sh".into())
+            .into()
+    }
+}
+
+pub struct LocalTerminal {
+    master: Box<dyn MasterPty + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    terminal: Terminal,
+    output: mpsc::Receiver<Output>,
+    alerts: mpsc::Receiver<Alert>,
+    shell: Shell,
+    integration: tempfile::TempDir,
+    marker: String,
+    cmd_prompt: CmdPrompt,
+    rows: u16,
+    cols: u16,
+    ready: bool,
+    dirty: bool,
+    pub cwd: Option<String>,
+    pub pending: Option<String>,
+    sent: Option<String>,
+    pub error: Option<String>,
+    scroll: isize,
+    ctx: egui::Context,
+    started: Instant,
+    prompt_seen: bool,
+    prompt_warning: bool,
+}
+
+impl LocalTerminal {
+    pub fn spawn(dir: &str, ctx: egui::Context) -> Result<Self, String> {
+        Self::spawn_shell(dir, ctx, shell_program())
+    }
+
+    pub(crate) fn spawn_shell(
+        dir: &str,
+        ctx: egui::Context,
+        program: PathBuf,
+    ) -> Result<Self, String> {
+        let shell = Shell::detect(&program)?;
+        let integration =
+            tempfile::tempdir().map_err(|e| format!("Cannot create shell integration: {e}"))?;
+        let marker = format!(
+            "XCMD_{}",
+            integration
+                .path()
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .replace('.', "_")
+        );
+        let mut cmd = CommandBuilder::new(program);
+        cmd.cwd(dir);
+        cmd.env("TERM", "xterm-256color");
+        configure_shell(&mut cmd, shell, integration.path(), &marker)?;
+        let size = PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let pair = native_pty_system()
+            .openpty(size)
+            .map_err(|e| format!("Cannot create terminal: {e:#}"))?;
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| format!("Cannot read terminal: {e:#}"))?;
+        let mut writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| format!("Cannot write to terminal: {e:#}"))?;
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| format!("Cannot start shell: {e:#}"))?;
+        drop(pair.slave);
+        let (output_tx, output) = mpsc::sync_channel(32);
+        let (input_tx, input_rx) = mpsc::sync_channel::<Vec<u8>>(64);
+        let writer_output = output_tx.clone();
+        let terminal_output = output_tx.clone();
+        let writer_ctx = ctx.clone();
+        thread::spawn(move || {
+            for bytes in input_rx {
+                if let Err(error) = writer.write_all(&bytes).and_then(|_| writer.flush()) {
+                    let _ = writer_output.send(Output::WriteError(error.to_string()));
+                    writer_ctx.request_repaint();
+                    break;
+                }
+            }
+        });
+        let reader_ctx = ctx.clone();
+        thread::spawn(move || {
+            let mut buffer = [0; 8192];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => {
+                        let _ = output_tx.send(Output::End(Ok(())));
+                        reader_ctx.request_repaint();
+                        break;
+                    }
+                    Ok(n) => {
+                        if output_tx.send(Output::Data(buffer[..n].to_vec())).is_err() {
+                            break;
+                        }
+                        reader_ctx.request_repaint();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        let _ = output_tx.send(Output::End(Err(e.to_string())));
+                        reader_ctx.request_repaint();
+                        break;
+                    }
+                }
+            }
+        });
+        let terminal_writer = PtyWriter {
+            input: input_tx,
+            output: terminal_output,
+            ctx: ctx.clone(),
+        };
+        let mut terminal = Terminal::new(
+            TerminalSize::default(),
+            Arc::new(Config),
+            "xcmd",
+            env!("CARGO_PKG_VERSION"),
+            Box::new(terminal_writer),
+        );
+        if cfg!(windows) {
+            terminal.enable_conpty_quirks();
+        }
+        let (alerts_tx, alerts) = mpsc::channel();
+        terminal.set_notification_handler(Box::new(Alerts(alerts_tx)));
+        ctx.request_repaint_after(Duration::from_secs(10));
+        Ok(Self {
+            master: pair.master,
+            child,
+            terminal,
+            output,
+            alerts,
+            shell,
+            integration,
+            cmd_prompt: CmdPrompt::new(&marker),
+            marker,
+            rows: 24,
+            cols: 80,
+            ready: false,
+            dirty: false,
+            cwd: None,
+            pending: None,
+            sent: None,
+            error: None,
+            scroll: 0,
+            ctx,
+            started: Instant::now(),
+            prompt_seen: false,
+            prompt_warning: false,
+        })
+    }
+
+    pub fn poll(&mut self) -> Option<String> {
+        let mut changed = None;
+        let mut drained = 0;
+        for _ in 0..32 {
+            let Ok(event) = self.output.try_recv() else {
+                break;
+            };
+            drained += 1;
+            match event {
+                Output::Data(bytes) => {
+                    if self.shell == Shell::Cmd {
+                        for path in self.cmd_prompt.feed(&bytes) {
+                            if let Some(path) = self.prompt(path) {
+                                changed = Some(path);
+                            }
+                        }
+                    }
+                    self.terminal.advance_bytes(bytes);
+                }
+                Output::End(Ok(())) => self.error = Some("Terminal shell exited".into()),
+                Output::End(Err(e)) => self.error = Some(format!("Terminal read failed: {e}")),
+                Output::WriteError(e) => self.error = Some(format!("Terminal write failed: {e}")),
+            }
+            while let Ok(alert) = self.alerts.try_recv() {
+                if let Alert::SetUserVar { name, value } = alert {
+                    if name == self.marker {
+                        if let Some(path) = self.prompt(value) {
+                            changed = Some(path);
+                        }
+                    }
+                }
+            }
+        }
+        if drained == 32 {
+            self.ctx.request_repaint();
+        }
+        if !self.prompt_seen
+            && !self.prompt_warning
+            && self.started.elapsed() >= Duration::from_secs(10)
+        {
+            self.prompt_warning = true;
+            self.error = Some("Shell has not reported a prompt; terminal directory synchronization is unavailable".into());
+        }
+        changed
+    }
+
+    fn prompt(&mut self, path: String) -> Option<String> {
+        self.ready = true;
+        self.prompt_seen = true;
+        if path.is_empty() {
+            return None;
+        }
+        self.cwd = Some(path.clone());
+        let sent = self.sent.take();
+        if let Some(sent) = &sent {
+            if self.pending.as_ref() == Some(sent) {
+                self.pending = None;
+                if !same_path(sent, &path) {
+                    self.error = Some(format!("Shell could not change directory to {sent}"));
+                }
+            }
+        }
+        sent.is_none().then_some(path)
+    }
+
+    pub fn sync(&mut self) -> Result<(), String> {
+        if !self.ready || self.dirty {
+            return Ok(());
+        }
+        let Some(path) = self.pending.clone() else {
+            return Ok(());
+        };
+        if self.cwd.as_deref().is_some_and(|cwd| same_path(cwd, &path)) {
+            self.pending = None;
+            return Ok(());
+        }
+        let encoded = STANDARD.encode(path.as_bytes());
+        let decode = if cfg!(target_os = "macos") {
+            "-D"
+        } else {
+            "-d"
+        };
+        let command = match self.shell {
+            Shell::PowerShell => format!("Set-Location -LiteralPath ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))"),
+            Shell::Bash | Shell::Zsh => format!(
+                "__xcmd_dir=$(printf %s '{encoded}' | command base64 {decode}; printf .); cd -- \"${{__xcmd_dir%.}}\"; unset __xcmd_dir"
+            ),
+            Shell::Fish => format!(
+                "set -l __xcmd_dir (printf %s '{encoded}' | command base64 {decode} | string collect -N); cd -- \"$__xcmd_dir\""
+            ),
+            Shell::Cmd => {
+                if path.chars().any(char::is_control) || path.contains('"') {
+                    return Err("Cannot synchronize this directory with cmd.exe".into());
+                }
+                let script = self.integration.path().join("change-directory.cmd");
+                let old_cp = format!("{}_CP", self.marker);
+                std::fs::write(
+                    &script,
+                    format!(
+                        "@for /f \"tokens=2 delims=:\" %%C in ('chcp') do @set \"{old_cp}=%%C\"\r\n\
+                         @chcp 65001 >nul || exit /b 1\r\n\
+                         @cd /d \"{}\"\r\n\
+                         @chcp %{old_cp}% >nul\r\n\
+                         @set \"{old_cp}=\"\r\n",
+                        path.replace('%', "%%")
+                    ),
+                )
+                .map_err(|e| format!("Cannot prepare terminal directory change: {e}"))?;
+                "\"%XCMD_TERMINAL_CD%\"".to_owned()
+            }
+        };
+        self.dirty = true;
+        self.terminal
+            .send_paste(&command)
+            .map_err(|e| format!("Cannot change shell directory: {e:#}"))?;
+        self.terminal
+            .key_down(KeyCode::Enter, KeyModifiers::NONE)
+            .map_err(|e| format!("Cannot submit shell directory change: {e:#}"))?;
+        self.ready = false;
+        self.dirty = false;
+        self.sent = Some(path);
+        Ok(())
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), String> {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        if (cols, rows) != (self.cols, self.rows) {
+            self.master
+                .resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|e| format!("Cannot resize terminal: {e:#}"))?;
+            self.terminal.resize(TerminalSize {
+                rows: rows as usize,
+                cols: cols as usize,
+                ..Default::default()
+            });
+            self.cols = cols;
+            self.rows = rows;
+        }
+        Ok(())
+    }
+
+    pub fn input(&mut self, events: &[egui::Event]) -> Result<(), String> {
+        let reset_scroll = events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Text(_)
+                    | egui::Event::Paste(_)
+                    | egui::Event::Copy
+                    | egui::Event::Cut
+                    | egui::Event::Key { pressed: true, .. }
+            )
+        });
+        let mut events = events.iter().peekable();
+        while let Some(event) = events.next() {
+            match event {
+                egui::Event::Text(text) => {
+                    self.dirty = true;
+                    for ch in text.chars() {
+                        self.terminal
+                            .key_down(KeyCode::Char(ch), KeyModifiers::NONE)
+                            .map_err(|e| format!("Terminal input failed: {e:#}"))?;
+                    }
+                }
+                egui::Event::Paste(text) => {
+                    self.dirty = true;
+                    self.terminal
+                        .send_paste(text)
+                        .map_err(|e| format!("Terminal paste failed: {e:#}"))?;
+                }
+                egui::Event::Copy => {
+                    self.terminal
+                        .key_down(KeyCode::Char('c'), KeyModifiers::CTRL)
+                        .map_err(|e| format!("Terminal input failed: {e:#}"))?;
+                    self.ready = false;
+                    self.dirty = false;
+                }
+                egui::Event::Cut => {
+                    self.terminal
+                        .key_down(KeyCode::Char('x'), KeyModifiers::CTRL)
+                        .map_err(|e| format!("Terminal input failed: {e:#}"))?;
+                    self.dirty = true;
+                }
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    if let Some(code) = terminal_key(*key, *modifiers) {
+                        if modifiers.alt
+                            && !modifiers.ctrl
+                            && !modifiers.mac_cmd
+                            && matches!(code, KeyCode::Char(_))
+                            && matches!(events.peek(), Some(egui::Event::Text(_)))
+                        {
+                            events.next();
+                        }
+                        let mut mods = KeyModifiers::NONE;
+                        if modifiers.ctrl {
+                            mods |= KeyModifiers::CTRL;
+                        }
+                        if modifiers.alt {
+                            mods |= KeyModifiers::ALT;
+                        }
+                        if modifiers.shift {
+                            mods |= KeyModifiers::SHIFT;
+                        }
+                        if modifiers.mac_cmd {
+                            mods |= KeyModifiers::SUPER;
+                        }
+                        self.terminal
+                            .key_down(code, mods)
+                            .map_err(|e| format!("Terminal input failed: {e:#}"))?;
+                        if *key == egui::Key::Enter {
+                            self.ready = false;
+                            self.dirty = false;
+                        } else {
+                            self.dirty = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if reset_scroll {
+            self.scroll = 0;
+        }
+        Ok(())
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        expanded: bool,
+        focused: bool,
+        theme: &crate::theme::Theme,
+    ) -> egui::Response {
+        let font = font();
+        let cell_w = ui.fonts_mut(|f| f.glyph_width(&font, 'M')).max(1.0);
+        let cell_h = cell_height(ui);
+        let available = ui.available_size();
+        let height = if expanded {
+            available.y
+        } else {
+            line_height(ui)
+        };
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(available.x, height), egui::Sense::click());
+        let cols = ((rect.width() - 2.0 * SIDE_PADDING) / cell_w)
+            .floor()
+            .clamp(1.0, u16::MAX as f32) as u16;
+        let rows = if expanded {
+            ((height - 2.0 * LINE_PADDING) / cell_h)
+                .floor()
+                .clamp(1.0, u16::MAX as f32) as u16
+        } else {
+            self.rows
+        };
+        if let Err(error) = self.resize(cols, rows) {
+            self.error = Some(error);
+        }
+        let painter = ui.painter().with_clip_rect(rect);
+        crate::panel::outline(
+            &painter,
+            rect,
+            None,
+            theme.panel,
+            egui::Stroke::new(
+                1.0,
+                if focused {
+                    theme.border_active
+                } else {
+                    theme.border
+                },
+            ),
+        );
+        let screen = self.terminal.screen();
+        let cursor = self.terminal.cursor_pos();
+        let alternate = self.terminal.is_alt_screen_active();
+        if expanded && !alternate && response.hovered() {
+            let delta = ui.input(|i| i.smooth_scroll_delta.y);
+            let bottom = content_bottom(screen, cursor.y);
+            let below_bottom = screen.scrollback_rows().saturating_sub(bottom + 1);
+            if delta > 0.0 {
+                self.scroll = self.scroll.saturating_add((delta / cell_h).ceil() as isize);
+            } else if delta < 0.0 {
+                self.scroll = self
+                    .scroll
+                    .saturating_sub((-delta / cell_h).ceil() as isize);
+            }
+            self.scroll = self.scroll.clamp(-(below_bottom as isize), bottom as isize);
+        }
+        let count = if expanded { rows as usize } else { 1 };
+        let (start, end, padding) =
+            displayed_rows(screen, cursor.y, expanded, alternate, count, self.scroll);
+        let lines = screen.lines_in_phys_range(start..end);
+        let top = rect.bottom() - LINE_PADDING - count as f32 * cell_h;
+        let text_offset = text_offset(&painter, cell_h);
+        let current_line = screen
+            .lines_in_phys_range(screen.phys_row(cursor.y)..screen.phys_row(cursor.y) + 1)
+            .first()
+            .map(|line| line.as_str().to_string())
+            .unwrap_or_default();
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_role(egui::accesskit::Role::Terminal);
+            node.set_label("Terminal");
+            node.set_value(current_line);
+        });
+        let palette = self.terminal.palette();
+        let mut readable_colors = std::collections::HashMap::new();
+        for (row, line) in lines.iter().enumerate() {
+            for cell in line.visible_cells() {
+                let attrs = cell.attrs();
+                let color = |c: wezterm_term::color::SrgbaTuple| {
+                    egui::Color32::from_rgba_unmultiplied(
+                        (c.0 * 255.0) as u8,
+                        (c.1 * 255.0) as u8,
+                        (c.2 * 255.0) as u8,
+                        (c.3 * 255.0) as u8,
+                    )
+                };
+                let mut fg = if attrs.foreground() == wezterm_term::color::ColorAttribute::Default {
+                    theme.text
+                } else {
+                    color(palette.resolve_fg(attrs.foreground()))
+                };
+                let mut bg = if attrs.background() == wezterm_term::color::ColorAttribute::Default {
+                    theme.panel
+                } else {
+                    color(palette.resolve_bg(attrs.background()))
+                };
+                if attrs.reverse() {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                let pos = rect.min
+                    + egui::vec2(
+                        SIDE_PADDING + cell.cell_index() as f32 * cell_w,
+                        top - rect.top() + (padding + row) as f32 * cell_h,
+                    );
+                let cell_rect = egui::Rect::from_min_size(
+                    pos,
+                    egui::vec2(cell_w * cell.width() as f32, cell_h),
+                );
+                if bg != theme.panel {
+                    painter.rect_filled(cell_rect, 0.0, bg);
+                }
+                if !attrs.invisible() {
+                    if attrs.background() == wezterm_term::color::ColorAttribute::Default
+                        && !attrs.reverse()
+                    {
+                        fg = *readable_colors
+                            .entry(fg)
+                            .or_insert_with(|| readable_foreground(fg, bg, theme.text));
+                    }
+                    painter.text(
+                        pos + egui::vec2(0.0, text_offset),
+                        egui::Align2::LEFT_TOP,
+                        cell.str(),
+                        font.clone(),
+                        fg,
+                    );
+                }
+            }
+        }
+        let cursor_phys = screen.phys_row(cursor.y);
+        if focused
+            && cursor.visibility == Default::default()
+            && cursor_phys >= start
+            && cursor_phys < end
+        {
+            let pos = rect.min
+                + egui::vec2(
+                    SIDE_PADDING + cursor.x as f32 * cell_w,
+                    top - rect.top() + (padding + cursor_phys - start) as f32 * cell_h,
+                );
+            painter.rect_stroke(
+                egui::Rect::from_min_size(pos, egui::vec2(cell_w, cell_h)),
+                0.0,
+                egui::Stroke::new(1.0, theme.text),
+                egui::StrokeKind::Inside,
+            );
+        }
+        response
+    }
+}
+
+/// Space above and below the terminal text inside its border.
+const LINE_PADDING: f32 = 6.0;
+/// Space left and right of the terminal text inside its border.
+const SIDE_PADDING: f32 = 10.0;
+
+fn font() -> egui::FontId {
+    egui::FontId::monospace(14.0)
+}
+
+fn cell_height(ui: &egui::Ui) -> f32 {
+    ui.fonts_mut(|f| f.row_height(&font())).max(1.0)
+}
+
+/// Height of the collapsed terminal line, including its padding.
+pub fn line_height(ui: &egui::Ui) -> f32 {
+    cell_height(ui) + 2.0 * LINE_PADDING
+}
+
+/// Where to place text in a cell so its visible ink looks centred vertically
+/// (the font's line box has more room above the glyphs than below). The
+/// extra pixel compensates for "Mg" descenders, which make the measured ink
+/// sit lower than typical text does.
+fn text_offset(painter: &egui::Painter, cell_h: f32) -> f32 {
+    let reference = painter.layout_no_wrap("Mg".to_owned(), font(), egui::Color32::WHITE);
+    (cell_h - reference.mesh_bounds.height()) / 2.0 - reference.mesh_bounds.min.y + 1.0
+}
+
+/// The terminal's frame with a message instead of a shell, in the same
+/// position as the terminal's cursor line.
+pub fn show_message(ui: &mut egui::Ui, expanded: bool, text: &str, theme: &crate::theme::Theme) {
+    let height = if expanded {
+        ui.available_height()
+    } else {
+        line_height(ui)
+    };
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter().with_clip_rect(rect);
+    crate::panel::outline(
+        &painter,
+        rect,
+        None,
+        theme.panel,
+        egui::Stroke::new(1.0, theme.border),
+    );
+    let cell_h = cell_height(ui);
+    let top = rect.bottom() - LINE_PADDING - cell_h + text_offset(&painter, cell_h);
+    painter.text(
+        egui::pos2(rect.left() + SIDE_PADDING, top),
+        egui::Align2::LEFT_TOP,
+        text,
+        font(),
+        theme.muted,
+    );
+}
+
+fn displayed_rows(
+    screen: &wezterm_term::Screen,
+    cursor_y: i64,
+    expanded: bool,
+    alternate: bool,
+    count: usize,
+    scroll: isize,
+) -> (usize, usize, usize) {
+    let cursor = screen.phys_row(cursor_y);
+    if !expanded {
+        (cursor, cursor + 1, 0)
+    } else {
+        let end = if alternate {
+            screen.scrollback_rows()
+        } else {
+            (content_bottom(screen, cursor_y) + 1)
+                .saturating_add_signed(-scroll)
+                .clamp(1, screen.scrollback_rows())
+        };
+        let start = end.saturating_sub(count);
+        (start, end, count - (end - start))
+    }
+}
+
+/// The lowest physical row the expanded view must show: the cursor's row,
+/// or the last row below it with content. Full-screen programs move the
+/// cursor around while drawing, and on Windows ConPTY does not report their
+/// alternate screen, so following only the cursor would make the view jump.
+fn content_bottom(screen: &wezterm_term::Screen, cursor_y: i64) -> usize {
+    let cursor = screen.phys_row(cursor_y);
+    screen
+        .lines_in_phys_range(cursor + 1..screen.scrollback_rows())
+        .iter()
+        .rposition(|line| {
+            line.visible_cells().any(|cell| {
+                !cell.str().trim().is_empty()
+                    || cell.attrs().background() != wezterm_term::color::ColorAttribute::Default
+            })
+        })
+        .map_or(cursor, |index| cursor + 1 + index)
+}
+
+fn readable_foreground(
+    foreground: egui::Color32,
+    background: egui::Color32,
+    fallback: egui::Color32,
+) -> egui::Color32 {
+    let contrast = |color| contrast_ratio(color, background);
+    if contrast(foreground) >= 4.5 {
+        return foreground;
+    }
+    let mix = |amount: f32| {
+        let channel = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * amount).round() as u8;
+        egui::Color32::from_rgb(
+            channel(foreground.r(), fallback.r()),
+            channel(foreground.g(), fallback.g()),
+            channel(foreground.b(), fallback.b()),
+        )
+    };
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..12 {
+        let middle = (low + high) / 2.0;
+        if contrast(mix(middle)) >= 4.5 {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    mix(high)
+}
+
+fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f32 {
+    fn luminance(color: egui::Color32) -> f32 {
+        let channel = |value: u8| {
+            let value = value as f32 / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+    }
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.replace('/', "\\")
+            .eq_ignore_ascii_case(&b.replace('/', "\\"))
+    } else {
+        a == b
+    }
+}
+
+fn terminal_key(key: egui::Key, modifiers: egui::Modifiers) -> Option<KeyCode> {
+    use egui::Key;
+    Some(match key {
+        Key::Enter => KeyCode::Enter,
+        Key::Tab => KeyCode::Tab,
+        Key::Escape => KeyCode::Escape,
+        Key::Backspace => KeyCode::Backspace,
+        Key::Delete => KeyCode::Delete,
+        Key::Insert => KeyCode::Insert,
+        Key::ArrowUp => KeyCode::UpArrow,
+        Key::ArrowDown => KeyCode::DownArrow,
+        Key::ArrowLeft => KeyCode::LeftArrow,
+        Key::ArrowRight => KeyCode::RightArrow,
+        Key::Home => KeyCode::Home,
+        Key::End => KeyCode::End,
+        Key::PageUp => KeyCode::PageUp,
+        Key::PageDown => KeyCode::PageDown,
+        Key::F1 => KeyCode::Function(1),
+        Key::F2 => KeyCode::Function(2),
+        Key::F3 => KeyCode::Function(3),
+        Key::F4 => KeyCode::Function(4),
+        Key::F5 => KeyCode::Function(5),
+        Key::F6 => KeyCode::Function(6),
+        Key::F7 => KeyCode::Function(7),
+        Key::F8 => KeyCode::Function(8),
+        Key::F9 => KeyCode::Function(9),
+        Key::F10 => KeyCode::Function(10),
+        Key::F11 => KeyCode::Function(11),
+        Key::F12 => KeyCode::Function(12),
+        _ if modifiers.ctrl || modifiers.alt || modifiers.mac_cmd => {
+            let name = key.name();
+            let mut chars = name.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            KeyCode::Char(ch.to_ascii_lowercase())
+        }
+        _ => return None,
+    })
+}
+
+impl Drop for LocalTerminal {
+    fn drop(&mut self) {
+        match self.child.try_wait() {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                if let Err(e) = self.child.kill() {
+                    eprintln!("xcmd: cannot stop terminal shell: {e}");
+                }
+            }
+            Err(e) => eprintln!("xcmd: cannot inspect terminal shell: {e}"),
+        }
+    }
+}
+
+fn configure_shell(
+    cmd: &mut CommandBuilder,
+    shell: Shell,
+    dir: &Path,
+    marker: &str,
+) -> Result<(), String> {
+    match shell {
+        Shell::PowerShell => {
+            let script = format!(
+                "$global:__xcmd_prompt=(Get-Item function:prompt).ScriptBlock; function global:prompt {{ \
+                 $text=& $global:__xcmd_prompt; \
+                 $p=$ExecutionContext.SessionState.Path.CurrentLocation; $v=''; \
+                 if ($p.Provider.Name -eq 'FileSystem') {{ $v=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($p.ProviderPath)) }}; \
+                 [Console]::Write(\"$([char]27)]1337;SetUserVar={marker}=$v$([char]7)\"); $text }}"
+            );
+            cmd.args(["-NoLogo", "-NoExit", "-Command", &script]);
+        }
+        Shell::Cmd => {
+            cmd.args(["/d", "/v:off", "/q"]);
+            cmd.env("PROMPT", format!("$E]7;file://{marker}/$P$E\\$P$G "));
+            cmd.env("XCMD_TERMINAL_CD", dir.join("change-directory.cmd"));
+        }
+        Shell::Bash => {
+            let cwd = if cfg!(windows) {
+                "cygpath -w -- \"$PWD\" | tr -d '\\n'"
+            } else {
+                "printf %s \"$PWD\""
+            };
+            let script = format!(
+                "if [ -f \"$HOME/.bashrc\" ]; then . \"$HOME/.bashrc\"; fi\n\
+                 __xcmd_prompt() {{ local s=$?; printf '\\033]1337;SetUserVar={marker}=%s\\007' \"$({cwd} | base64 | tr -d '\\n')\"; return \"$s\"; }}\n\
+                 case \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" in\n\
+                   'declare -a '*) PROMPT_COMMAND+=(__xcmd_prompt) ;;\n\
+                   *) PROMPT_COMMAND=\"${{PROMPT_COMMAND:+$PROMPT_COMMAND; }}__xcmd_prompt\" ;;\n\
+                 esac\n"
+            );
+            let rc = dir.join("bashrc");
+            std::fs::write(&rc, script)
+                .map_err(|e| format!("Cannot prepare bash integration: {e}"))?;
+            cmd.arg("--rcfile");
+            cmd.arg(rc);
+            cmd.arg("-i");
+        }
+        Shell::Zsh => {
+            let original = std::env::var_os("ZDOTDIR")
+                .or_else(|| std::env::var_os("HOME"))
+                .unwrap_or_default();
+            cmd.env("XCMD_ZDOTDIR", original);
+            cmd.env("ZDOTDIR", dir);
+            std::fs::write(dir.join(".zshenv"), "if [[ -f \"$XCMD_ZDOTDIR/.zshenv\" ]]; then source \"$XCMD_ZDOTDIR/.zshenv\"; fi\nZDOTDIR=${XCMD_INTEGRATION_DIR}\n")
+                .map_err(|e| format!("Cannot prepare zsh integration: {e}"))?;
+            cmd.env("XCMD_INTEGRATION_DIR", dir);
+            let script = format!(
+                "ZDOTDIR=$XCMD_ZDOTDIR\nif [[ -f \"$ZDOTDIR/.zshrc\" ]]; then source \"$ZDOTDIR/.zshrc\"; fi\n\
+                 __xcmd_prompt() {{ local s=$?; printf '\\033]1337;SetUserVar={marker}=%s\\007' \"$(printf %s \"$PWD\" | base64 | tr -d '\\n')\"; return \"$s\"; }}\n\
+                 precmd_functions+=(__xcmd_prompt)\n"
+            );
+            std::fs::write(dir.join(".zshrc"), script)
+                .map_err(|e| format!("Cannot prepare zsh integration: {e}"))?;
+            cmd.arg("-i");
+        }
+        Shell::Fish => {
+            let script = format!(
+                "function __xcmd_prompt --on-event fish_prompt; set -l s $status; printf '\\e]1337;SetUserVar={marker}=%s\\a' (printf %s $PWD | base64 | string join ''); return $s; end"
+            );
+            cmd.args(["-i", "-C", &script]);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn cmd_prompt_accepts_split_sequences_and_literal_percent() {
+        let mut prompt = CmdPrompt::new("xcmd");
+        assert!(prompt.feed(b"text\x1b]7;file://xc").is_empty());
+        assert!(prompt.feed(b"md/C:\\%PATH% & folder\x1b").is_empty());
+        assert_eq!(prompt.feed(b"\\more"), ["C:\\%PATH% & folder"]);
+    }
+
+    #[test]
+    fn collapsed_terminal_shows_the_cursor_row() {
+        let mut terminal = Terminal::new(
+            TerminalSize {
+                rows: 4,
+                cols: 40,
+                ..Default::default()
+            },
+            Arc::new(Config),
+            "xcmd",
+            "test",
+            Box::new(io::sink()),
+        );
+        terminal.advance_bytes(b"first\r\nsecond\r\nthird\x1b[2;1H");
+        let screen = terminal.screen();
+        let (row, _, _) = displayed_rows(screen, terminal.cursor_pos().y, false, false, 1, 0);
+        assert!(screen.lines_in_phys_range(row..row + 1)[0]
+            .as_str()
+            .starts_with("second"));
+    }
+
+    #[test]
+    fn expanded_view_shows_history_above_cursor_and_preserves_alternate_screen() {
+        let mut terminal = Terminal::new(
+            TerminalSize {
+                rows: 4,
+                cols: 40,
+                ..Default::default()
+            },
+            Arc::new(Config),
+            "xcmd",
+            "test",
+            Box::new(io::sink()),
+        );
+        terminal.advance_bytes(b"first\r\nsecond\r\nthird\x1b[2;1H");
+        let screen = terminal.screen();
+        let (start, end, padding) =
+            displayed_rows(screen, terminal.cursor_pos().y, true, false, 4, 0);
+        let lines = screen.lines_in_phys_range(start..end);
+        assert_eq!(padding, 1);
+        assert!(lines[0].as_str().starts_with("first"));
+        assert!(lines[1].as_str().starts_with("second"));
+        assert!(lines[2].as_str().starts_with("third"));
+        let (start, end, _) = displayed_rows(screen, terminal.cursor_pos().y, true, false, 4, 1);
+        assert_eq!(end - start, 2);
+        assert!(screen.lines_in_phys_range(start..end)[1]
+            .as_str()
+            .starts_with("second"));
+        let (start, end, _) = displayed_rows(screen, terminal.cursor_pos().y, true, false, 4, -1);
+        assert!(screen.lines_in_phys_range(start..end)[2]
+            .as_str()
+            .starts_with("third"));
+        let (start, end, padding) =
+            displayed_rows(screen, terminal.cursor_pos().y, true, true, 4, 0);
+        assert_eq!(padding, 0);
+        assert!(screen.lines_in_phys_range(start..end)[2]
+            .as_str()
+            .starts_with("third"));
+    }
+
+    #[test]
+    fn terminal_colors_are_readable_on_both_themes() {
+        let palette = wezterm_term::color::ColorPalette::default();
+        for theme in [crate::theme::Theme::dark(), crate::theme::Theme::light()] {
+            for color in &palette.colors.0 {
+                let foreground = egui::Color32::from_rgb(
+                    (color.0 * 255.0) as u8,
+                    (color.1 * 255.0) as u8,
+                    (color.2 * 255.0) as u8,
+                );
+                let adjusted = readable_foreground(foreground, theme.panel, theme.text);
+                assert!(
+                    contrast_ratio(adjusted, theme.panel) >= 4.5,
+                    "{foreground:?} -> {adjusted:?}"
+                );
+                if contrast_ratio(foreground, theme.panel) >= 4.5 {
+                    assert_eq!(adjusted, foreground);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn terminal_widget_paints_only_the_cursor_row_when_collapsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut term = LocalTerminal::spawn_shell(
+            dir.path().to_str().unwrap(),
+            ctx.clone(),
+            "powershell.exe".into(),
+        )
+        .unwrap();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(600.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        ctx.run_ui(input(), |ui| {
+            term.show(ui, false, false, &crate::theme::Theme::dark());
+        })
+        .drop_without_applying_deltas();
+        term.terminal
+            .advance_bytes(b"first\r\nsecond\r\nthird\x1b[2;1H");
+        let output = ctx.run_ui(input(), |ui| {
+            term.show(ui, false, false, &crate::theme::Theme::dark());
+        });
+        let text: String = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        assert!(text.contains("second"), "{text:?}");
+        assert!(
+            !text.contains("first") && !text.contains("third"),
+            "{text:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn expanded_widget_keeps_cursor_line_at_same_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut term = LocalTerminal::spawn_shell(
+            dir.path().to_str().unwrap(),
+            ctx.clone(),
+            "powershell.exe".into(),
+        )
+        .unwrap();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(600.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let bounds = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(600.0, 390.0));
+        ctx.run_ui(input(), |ui| {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
+            term.show(&mut child, false, true, &crate::theme::Theme::dark());
+        })
+        .drop_without_applying_deltas();
+        term.terminal.advance_bytes(b"first\r\nsecond\x1b[2;1H");
+        let draw = |term: &mut LocalTerminal, expanded: bool| {
+            let rect = if expanded {
+                bounds
+            } else {
+                egui::Rect::from_min_max(egui::pos2(0.0, 350.0), bounds.max)
+            };
+            let output = ctx.run_ui(input(), |ui| {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                if !expanded {
+                    child.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                        term.show(ui, false, true, &crate::theme::Theme::dark());
+                    });
+                } else {
+                    term.show(&mut child, true, true, &crate::theme::Theme::dark());
+                }
+            });
+            let text: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some((text.galley.job.text.clone(), text.pos.y)),
+                    _ => None,
+                })
+                .collect();
+            output.drop_without_applying_deltas();
+            text
+        };
+        let collapsed = draw(&mut term, false);
+        let expanded = draw(&mut term, true);
+        let line_y = |lines: &[(String, f32)]| {
+            lines
+                .iter()
+                .find_map(|(text, y)| text.contains('e').then_some(*y))
+                .unwrap()
+        };
+        assert_eq!(line_y(&collapsed), line_y(&expanded));
+        assert!(expanded
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<String>()
+            .contains("first"));
+        term.scroll = 1;
+        term.input(&[]).unwrap();
+        assert_eq!(term.scroll, 1);
+        term.terminal.advance_bytes(b"\x1b[2J\x1b[1;1HMg");
+        let theme = crate::theme::Theme::dark();
+        let output = ctx.run_ui(input(), |ui| {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
+            child.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                term.show(ui, false, true, &theme);
+            });
+        });
+        let mut ink = egui::Rect::NOTHING;
+        let mut cursor = None;
+        for shape in &output.shapes {
+            match &shape.shape {
+                egui::Shape::Text(text) => ink |= text.visual_bounding_rect(),
+                egui::Shape::Rect(rect) if rect.stroke.color == theme.text => {
+                    cursor = Some(rect.rect)
+                }
+                _ => {}
+            }
+        }
+        output.drop_without_applying_deltas();
+        let offset = ink.center().y - cursor.unwrap().center().y;
+        assert!((0.3..1.7).contains(&offset), "text offset: {offset}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn alt_key_does_not_duplicate_following_text_event() {
+        struct Capture(mpsc::Sender<Vec<u8>>);
+        impl Write for Capture {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0
+                    .send(data.to_vec())
+                    .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))?;
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut term = LocalTerminal::spawn_shell(
+            dir.path().to_str().unwrap(),
+            egui::Context::default(),
+            "powershell.exe".into(),
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        term.terminal = Terminal::new(
+            TerminalSize::default(),
+            Arc::new(Config),
+            "xcmd",
+            "test",
+            Box::new(Capture(sender)),
+        );
+        term.input(&[
+            egui::Event::Key {
+                key: egui::Key::X,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+            },
+            egui::Event::Text("x".into()),
+        ])
+        .unwrap();
+        let mut captured = Vec::new();
+        while captured.len() < 2 {
+            captured.extend(receiver.recv_timeout(Duration::from_secs(2)).unwrap());
+        }
+        while let Ok(bytes) = receiver.recv_timeout(Duration::from_millis(100)) {
+            captured.extend(bytes);
+        }
+        assert_eq!(captured, b"\x1bx");
+    }
+
+    fn wait_for(terminal: &mut LocalTerminal, predicate: impl Fn(&LocalTerminal) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            terminal.poll();
+            if predicate(terminal) {
+                return;
+            }
+            if let Some(error) = &terminal.error {
+                panic!("{error}");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let screen = terminal.terminal.screen();
+        let text: Vec<_> = screen
+            .lines_in_phys_range(0..screen.scrollback_rows() + screen.physical_rows)
+            .iter()
+            .map(|line| line.as_str().to_string())
+            .collect();
+        panic!(
+            "Timed out waiting for shell; cwd={:?}, ready={}, screen={text:?}",
+            terminal.cwd, terminal.ready
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_sync_waits_until_command_finishes() {
+        let base = tempfile::tempdir().unwrap();
+        let target = base.path().join("quotes' ! %PATH% & folder");
+        std::fs::create_dir(&target).unwrap();
+        let mut term = LocalTerminal::spawn_shell(
+            base.path().to_str().unwrap(),
+            egui::Context::default(),
+            "powershell.exe".into(),
+        )
+        .unwrap();
+        wait_for(&mut term, |term| term.ready);
+        term.input(&[egui::Event::Text("Start-Sleep -Seconds 2".into())])
+            .unwrap();
+        term.pending = Some(target.to_str().unwrap().to_owned());
+        term.sync().unwrap();
+        assert!(term.ready);
+        assert!(term.sent.is_none(), "must not overwrite unfinished input");
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        term.input(&[enter.clone()]).unwrap();
+        term.sync().unwrap();
+        assert!(!term.ready);
+        assert!(term.sent.is_none());
+        wait_for(&mut term, |term| term.ready);
+        term.sync().unwrap();
+        wait_for(&mut term, |term| term.ready && term.sent.is_none());
+        assert!(
+            same_path(term.cwd.as_deref().unwrap(), target.to_str().unwrap()),
+            "cwd={:?}, error={:?}",
+            term.cwd,
+            term.error
+        );
+        assert!(term.pending.is_none());
+        let encoded = STANDARD.encode(base.path().to_str().unwrap());
+        let command = format!("Set-Location -LiteralPath ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))");
+        term.input(&[egui::Event::Paste(command), enter]).unwrap();
+        wait_for(&mut term, |term| term.ready);
+        assert!(same_path(
+            term.cwd.as_deref().unwrap(),
+            base.path().to_str().unwrap()
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cmd_sync_handles_metacharacters() {
+        let base = tempfile::tempdir().unwrap();
+        let target = base
+            .path()
+            .join("percent%PATH% ! & \u{17d}lu\u{165} \u{1f600} folder");
+        std::fs::create_dir(&target).unwrap();
+        let mut term = LocalTerminal::spawn_shell(
+            base.path().to_str().unwrap(),
+            egui::Context::default(),
+            "cmd.exe".into(),
+        )
+        .unwrap();
+        wait_for(&mut term, |term| term.ready);
+        term.input(&[
+            egui::Event::Paste("chcp 437 >nul".into()),
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ])
+        .unwrap();
+        wait_for(&mut term, |term| term.ready);
+        term.pending = Some(target.to_str().unwrap().to_owned());
+        term.sync().unwrap();
+        wait_for(&mut term, |term| term.ready && term.sent.is_none());
+        assert!(
+            same_path(term.cwd.as_deref().unwrap(), target.to_str().unwrap()),
+            "cwd={:?}, target={target:?}, error={:?}",
+            term.cwd,
+            term.error
+        );
+        assert!(term.pending.is_none());
+        term.input(&[
+            egui::Event::Paste("chcp".into()),
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ])
+        .unwrap();
+        wait_for(&mut term, |term| term.ready);
+        let screen = term.terminal.screen();
+        let lines = screen
+            .lines_in_phys_range(0..screen.scrollback_rows() + screen.physical_rows)
+            .iter()
+            .map(|line| line.as_str().to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            lines.iter().any(|line| line.trim_end().ends_with("437")),
+            "cmd code page was not restored: {lines:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bash_sync_handles_metacharacters() {
+        let bash = PathBuf::from(r"C:\Program Files\Git\bin\bash.exe");
+        if !bash.is_file() {
+            return;
+        }
+        let base = tempfile::tempdir().unwrap();
+        let target = base.path().join("quotes' ! %PATH% & folder");
+        std::fs::create_dir(&target).unwrap();
+        let mut term = LocalTerminal::spawn_shell(
+            base.path().to_str().unwrap(),
+            egui::Context::default(),
+            bash,
+        )
+        .unwrap();
+        wait_for(&mut term, |term| term.ready);
+        term.pending = Some(target.to_str().unwrap().to_owned());
+        term.sync().unwrap();
+        wait_for(&mut term, |term| term.ready && term.sent.is_none());
+        assert!(
+            same_path(term.cwd.as_deref().unwrap(), target.to_str().unwrap()),
+            "cwd={:?}, error={:?}",
+            term.cwd,
+            term.error
+        );
+    }
+}

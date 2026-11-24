@@ -327,6 +327,11 @@ pub struct XcmdApp {
     viewer_focus: bool,
     /// Viewer windows (F3), each showing one file.
     viewers: Vec<ViewerWindow>,
+    terminal: Option<crate::terminal::LocalTerminal>,
+    terminal_expanded: bool,
+    terminal_focus: bool,
+    terminal_panel: Option<(u64, String)>,
+    terminal_start_error: Option<String>,
 }
 
 /// Finds the local plugin: the standalone executable next to xcmd if
@@ -506,6 +511,11 @@ impl XcmdApp {
             pane: None,
             viewer_focus: false,
             viewers: Vec::new(),
+            terminal: None,
+            terminal_expanded: false,
+            terminal_focus: false,
+            terminal_panel: None,
+            terminal_start_error: None,
         };
         for (side, path) in start {
             app.navigate(side, path, None);
@@ -1176,6 +1186,82 @@ impl XcmdApp {
     /// Are the plugin's paths paths in this computer's file system?
     fn plugin_is_local(&self) -> bool {
         self.hosts[self.panel(self.active).plugin].as_ref().is_some_and(|h| h.info.local)
+    }
+
+    fn terminal_enabled(&self) -> bool {
+        self.panel(self.active).plugin == LOCAL && self.plugin_is_local() && !self.panel(self.active).listing.path.is_empty()
+    }
+
+    fn update_terminal(&mut self, ctx: &egui::Context) {
+        let enabled = self.terminal_enabled();
+        if !enabled {
+            self.terminal_focus = false;
+            self.terminal_panel = None;
+        }
+        if enabled && self.terminal.is_none() && self.terminal_start_error.is_none()
+            && (self.settings.show_terminal || self.terminal_expanded)
+        {
+            let path = self.panel(self.active).listing.path.clone();
+            match crate::terminal::LocalTerminal::spawn(&path, ctx.clone()) {
+                Ok(terminal) => self.terminal = Some(terminal),
+                Err(error) => {
+                    self.terminal_start_error = Some(error.clone());
+                    self.toast(error);
+                }
+            }
+        }
+        let current = enabled.then(|| (self.panel(self.active).uid, self.panel(self.active).listing.path.clone()));
+        if current != self.terminal_panel {
+            self.terminal_panel = current.clone();
+            if let (Some((_, path)), Some(terminal)) = (&current, &mut self.terminal) {
+                terminal.pending = Some(path.clone());
+            }
+        }
+        let Some(terminal) = &mut self.terminal else { return };
+        let changed = terminal.poll();
+        let path = changed.filter(|_| enabled && terminal.pending.is_none());
+        if enabled {
+            if let Err(error) = terminal.sync() {
+                terminal.error = Some(error);
+                terminal.pending = None;
+            }
+        }
+        let error = terminal.error.take();
+        if let Some(path) = path {
+            if self.panel(self.active).listing.path != path {
+                self.terminal_panel = Some((self.panel(self.active).uid, path.clone()));
+                self.navigate(self.active, path, None);
+            }
+        }
+        if let Some(error) = error {
+            self.toast(error);
+        }
+    }
+
+    fn show_terminal(&mut self, ui: &mut egui::Ui, expanded: bool, theme: &Theme) {
+        let enabled = self.terminal_enabled();
+        if enabled {
+            if let Some(terminal) = &mut self.terminal {
+                let response = terminal.show(ui, expanded, self.terminal_focus, theme);
+                if response.clicked() {
+                    self.terminal_focus = true;
+                }
+                if self.terminal_focus {
+                    response.request_focus();
+                    ui.ctx().memory_mut(|m| m.set_focus_lock_filter(
+                        response.id,
+                        egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
+                    ));
+                }
+                return;
+            }
+        }
+        let text = if !enabled {
+            "Terminal unavailable for this location"
+        } else {
+            self.terminal_start_error.as_deref().unwrap_or("Starting terminal…")
+        };
+        crate::terminal::show_message(ui, expanded, text, theme);
     }
 
     fn go_up(&mut self, idx: usize) {
@@ -3331,6 +3417,23 @@ impl XcmdApp {
                 self.settings.show_hidden = self.show_hidden;
                 self.settings.save();
             }
+            CommandId::ToggleTerminal => {
+                self.settings.show_terminal = !self.settings.show_terminal;
+                self.terminal_start_error = None;
+                self.settings.save();
+                if !self.settings.show_terminal && !self.terminal_expanded {
+                    self.terminal_focus = false;
+                }
+            }
+            CommandId::ExpandTerminal => {
+                self.terminal_expanded = !self.terminal_expanded;
+                self.terminal_focus = self.terminal_expanded && self.terminal_enabled();
+            }
+            CommandId::RestartTerminal => {
+                self.terminal = None;
+                self.terminal_panel = None;
+                self.terminal_start_error = None;
+            }
             CommandId::ToggleColumn(c) => {
                 if let Some(key) = self.columns[self.panel(a).plugin].defs.get(c).map(|d| d.key.clone()) {
                     self.toggle_column(a, &key);
@@ -3387,12 +3490,64 @@ impl XcmdApp {
         if self.overlay_open() {
             return;
         }
-        // While a tab is dragged, keys don't act on the panels; Esc puts the
-        // tab back.
         if crate::tabs::dragging(ctx) {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 crate::tabs::cancel_drag(ctx);
             }
+            return;
+        }
+        let terminal_shortcuts = ctx.input_mut(|input| {
+            let mut shortcuts = Vec::new();
+            input.events.retain(|event| {
+                match event {
+                    egui::Event::Key { key, pressed: true, repeat, modifiers, .. }
+                        if matches!(key, Key::O | Key::Backtick) && modifiers.ctrl && !modifiers.alt && !modifiers.shift => {
+                            if *key == Key::O || !repeat {
+                                shortcuts.push(*key);
+                            }
+                            false
+                        }
+                    _ => true,
+                }
+            });
+            shortcuts
+        });
+        for key in terminal_shortcuts {
+            if key == Key::O {
+                self.run(ctx, CommandId::ExpandTerminal);
+            } else if self.terminal_expanded {
+                self.terminal_expanded = false;
+                self.terminal_focus = false;
+                if self.settings.show_terminal {
+                    self.run(ctx, CommandId::ToggleTerminal);
+                }
+            } else {
+                self.run(ctx, CommandId::ToggleTerminal);
+            }
+        }
+        if self.terminal_focus && self.terminal_enabled() {
+            let events = ctx.input_mut(|input| {
+                let mut events = Vec::new();
+                input.events.retain(|event| {
+                    if matches!(event, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy
+                        | egui::Event::Cut | egui::Event::Key { .. })
+                    {
+                        events.push(event.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                events
+            });
+            if let Some(terminal) = &mut self.terminal {
+                if let Err(error) = terminal.input(&events) {
+                    self.toast(error);
+                }
+            }
+            return;
+        }
+        if self.terminal_expanded {
             return;
         }
         // The quick view has the keyboard: its keys are its own, and typing
@@ -3625,7 +3780,7 @@ impl XcmdApp {
     /// cursor. The focus lock stops egui from moving focus itself on
     /// arrows/Tab/Escape — those keys are xcmd's.
     fn keep_focus_on_cursor(&self, ctx: &egui::Context) {
-        if self.overlay_open() {
+        if self.overlay_open() || self.terminal_focus {
             return;
         }
         if let Some(id) = self.panel(self.active).cursor_row_id {
@@ -3774,6 +3929,7 @@ impl XcmdApp {
         let view = SettingsView {
             theme_mode: self.settings.theme,
             show_hidden: self.show_hidden,
+            show_terminal: self.settings.show_terminal,
             zoom: ctx.zoom_factor(),
             config_file: crate::settings::config_file(),
             plugins,
@@ -4096,12 +4252,25 @@ impl eframe::App for XcmdApp {
             ctx.send_viewport_cmd_to(v, egui::ViewportCommand::Focus);
         }
         self.status_bar(ui);
+        self.update_terminal(ctx);
+        if self.settings.show_terminal && !self.terminal_expanded {
+            egui::Panel::bottom("terminal-line").show_separator_line(false)
+                .frame(egui::Frame::NONE.fill(theme.bg).inner_margin(Margin { left: 4, right: 4, top: 2, bottom: 2 })).show(ui, |ui| {
+                self.show_terminal(ui, false, &theme);
+            });
+        }
 
         let mut actions: Vec<(usize, PanelAction)> = Vec::new();
         let mut tab_actions: Vec<(usize, TabAction)> = Vec::new();
         let mut pane_actions: Vec<viewer::Action> = Vec::new();
         let viewer_focus = self.viewer_focus;
-        self.external_drops(ctx);
+        if self.terminal_expanded {
+            for side in 0..2 {
+                self.panel_mut(side).external_drop = false;
+            }
+        } else {
+            self.external_drops(ctx);
+        }
         // Items dragged from a panel, if any (a drop onto a tab takes them).
         let dragged = crate::panel::dragged(ctx);
         let mut dropped = dragged.clone();
@@ -4111,120 +4280,126 @@ impl eframe::App for XcmdApp {
         let mut splitter_pressed = false;
         let drives_side = self.drives.side();
         let mut drive_buttons = self.drive_buttons;
-        egui::CentralPanel::default()
-            .frame(
-                // Little room below: the status bar's own margin is the rest
-                // of the gap (see `status::BAR_H`).
-                egui::Frame::NONE.fill(theme.bg).inner_margin(Margin { left: 4, right: 4, top: 4, bottom: 2 }),
-            )
-            .show(ui, |ui| {
-                let active = self.active;
-                let hover = self.mouse_mode;
-                let sides = &mut self.sides;
-                let mounting = &self.mounting;
-                let pane = &mut self.pane;
-                // Two panels with a splitter in the gap between them: drag it
-                // to resize, double-click it to make them equal again.
-                let full = ui.available_rect_before_wrap();
-                let gap = 4.0;
-                let avail = (full.width() - gap).max(0.0);
-                let min_w = MIN_PANEL_W.min(avail / 2.0);
-                let left_w = (avail * split).clamp(min_w, avail - min_w);
-                let split_rect = Rect::from_min_max(pos2(full.left() + left_w, full.top()), pos2(full.left() + left_w + gap, full.bottom()));
-                let rects = [
-                    Rect::from_min_max(full.min, pos2(split_rect.left(), full.bottom())),
-                    Rect::from_min_max(pos2(split_rect.right(), full.top()), full.max),
-                ];
-                // The splitter: the gap and the panels' borders beside it.
-                // What it reacts to is worked out here, from exactly this
-                // area: egui also gives a widget presses a few points beside
-                // it, which made the grab area spill well over the panels.
-                let grip_rect = split_rect.expand2(vec2(2.0, 0.0));
-                let (pointer, pressed, down, double) = ui.input(|i| {
-                    (
-                        i.pointer.latest_pos(),
-                        i.pointer.primary_pressed(),
-                        i.pointer.primary_down(),
-                        i.pointer.button_double_clicked(egui::PointerButton::Primary),
-                    )
-                });
-                // Not while items or a tab are dragged across it.
-                let over = pointer.is_some_and(|p| grip_rect.contains(p))
-                    && ui.rect_contains_pointer(grip_rect)
-                    && dragged.is_none()
-                    && !crate::tabs::dragging(ui.ctx());
-                let drag_id = splitter_drag_id();
-                let mut dragging = down && ui.ctx().data(|d| d.get_temp::<bool>(drag_id)).unwrap_or(false);
-                if pressed && over {
-                    dragging = true;
-                    splitter_pressed = true;
-                }
-                ui.ctx().data_mut(|d| d.insert_temp(drag_id, dragging));
-                if double && over {
-                    split = DEFAULT_SPLIT;
-                } else if dragging {
-                    if let Some(p) = pointer {
-                        let w = (p.x - full.left() - gap / 2.0).clamp(min_w, avail - min_w);
-                        if avail > 0.0 {
-                            split = (w / avail).clamp(MIN_SPLIT, MAX_SPLIT);
+        if self.terminal_expanded {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(theme.bg).inner_margin(Margin { left: 4, right: 4, top: 4, bottom: 2 }))
+                .show(ui, |ui| self.show_terminal(ui, true, &theme));
+        } else {
+            egui::CentralPanel::default()
+                .frame(
+                    // Little room below: the status bar's own margin is the rest
+                    // of the gap (see `status::BAR_H`).
+                    egui::Frame::NONE.fill(theme.bg).inner_margin(Margin { left: 4, right: 4, top: 4, bottom: 2 }),
+                )
+                .show(ui, |ui| {
+                    let active = self.active;
+                    let hover = self.mouse_mode;
+                    let sides = &mut self.sides;
+                    let mounting = &self.mounting;
+                    let pane = &mut self.pane;
+                    // Two panels with a splitter in the gap between them: drag it
+                    // to resize, double-click it to make them equal again.
+                    let full = ui.available_rect_before_wrap();
+                    let gap = 4.0;
+                    let avail = (full.width() - gap).max(0.0);
+                    let min_w = MIN_PANEL_W.min(avail / 2.0);
+                    let left_w = (avail * split).clamp(min_w, avail - min_w);
+                    let split_rect = Rect::from_min_max(pos2(full.left() + left_w, full.top()), pos2(full.left() + left_w + gap, full.bottom()));
+                    let rects = [
+                        Rect::from_min_max(full.min, pos2(split_rect.left(), full.bottom())),
+                        Rect::from_min_max(pos2(split_rect.right(), full.top()), full.max),
+                    ];
+                    // The splitter: the gap and the panels' borders beside it.
+                    // What it reacts to is worked out here, from exactly this
+                    // area: egui also gives a widget presses a few points beside
+                    // it, which made the grab area spill well over the panels.
+                    let grip_rect = split_rect.expand2(vec2(2.0, 0.0));
+                    let (pointer, pressed, down, double) = ui.input(|i| {
+                        (
+                            i.pointer.latest_pos(),
+                            i.pointer.primary_pressed(),
+                            i.pointer.primary_down(),
+                            i.pointer.button_double_clicked(egui::PointerButton::Primary),
+                        )
+                    });
+                    // Not while items or a tab are dragged across it.
+                    let over = pointer.is_some_and(|p| grip_rect.contains(p))
+                        && ui.rect_contains_pointer(grip_rect)
+                        && dragged.is_none()
+                        && !crate::tabs::dragging(ui.ctx());
+                    let drag_id = splitter_drag_id();
+                    let mut dragging = down && ui.ctx().data(|d| d.get_temp::<bool>(drag_id)).unwrap_or(false);
+                    if pressed && over {
+                        dragging = true;
+                        splitter_pressed = true;
+                    }
+                    ui.ctx().data_mut(|d| d.insert_temp(drag_id, dragging));
+                    if double && over {
+                        split = DEFAULT_SPLIT;
+                    } else if dragging {
+                        if let Some(p) = pointer {
+                            let w = (p.x - full.left() - gap / 2.0).clamp(min_w, avail - min_w);
+                            if avail > 0.0 {
+                                split = (w / avail).clamp(MIN_SPLIT, MAX_SPLIT);
+                            }
                         }
                     }
-                }
-                if over || dragging {
-                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-                    let x = split_rect.center().x;
-                    // Same colours as the panel borders: inactive on hover, active while dragging.
-                    let color = if dragging { theme.border_active } else { theme.border };
-                    ui.painter().vline(x, full.top() + 4.0..=full.bottom() - 4.0, Stroke::new(2.0_f32, color));
-                }
-                for (i, rect) in rects.into_iter().enumerate() {
-                    let mut col = ui.new_child(UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
-                    let col = &mut col;
-                    let side = &mut sides[i];
-                    let n = side.tabs.len();
-                    let infos: Vec<TabInfo> = side
-                        .tabs
-                        .iter()
-                        .map(|t| TabInfo {
-                            drives: t.listing.path.is_empty(),
-                            label: t.tab_label(),
-                            path: t.display_path(),
-                            loading: (t.listing.is_loading() && !t.needs_load) || mounting.contains_key(&t.uid),
-                            drop_ok: dragged.as_ref().is_some_and(|d| d.can_drop(t.plugin, &t.listing.path, &t.sep)),
-                            drop_target: t.drop_target && (dragged.is_some() || t.external_drop),
-                            filtered: t.listing.filter().is_some(),
-                        })
-                        .collect();
-                    // Under the quick view no tab is the current one: none is
-                    // drawn joined to the viewer.
-                    let covered = pane.as_ref().is_some_and(|p| p.side == i);
-                    let current = if covered { usize::MAX } else { side.current };
-                    // The list with the keyboard is drawn active: not while
-                    // the quick view has it.
-                    let list_active = i == active && !viewer_focus;
-                    let bar = tab_bar(col, i, &infos, current, list_active, hover, drives_side == Some(i), &theme);
-                    tab_actions.extend(bar.actions.into_iter().map(|a| (i, a)));
-                    drive_buttons[i] = bar.drives_button;
-                    let attached = bar.attached;
-                    side.cur_mut().tab_target = bar.current_target;
-                    // The quick view covers this side's list.
-                    if let Some(pane) = pane.as_mut().filter(|p| p.side == i) {
-                        let look = Look { theme: &theme, focused: viewer_focus, in_window: false, attached: None };
-                        pane_actions.extend(pane.viewer.show(col, look));
-                        continue;
+                    if over || dragging {
+                        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                        let x = split_rect.center().x;
+                        // Same colours as the panel borders: inactive on hover, active while dragging.
+                        let color = if dragging { theme.border_active } else { theme.border };
+                        ui.painter().vline(x, full.top() + 4.0..=full.bottom() - 4.0, Stroke::new(2.0_f32, color));
                     }
-                    let pos = (n > 1).then_some((side.current + 1, n));
-                    let opening = mounting.contains_key(&side.cur().uid);
-                    for a in side.cur_mut().show(col, i, pos, attached, list_active, hover, opening, &theme) {
-                        actions.push((i, a));
+                    for (i, rect) in rects.into_iter().enumerate() {
+                        let mut col = ui.new_child(UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                        let col = &mut col;
+                        let side = &mut sides[i];
+                        let n = side.tabs.len();
+                        let infos: Vec<TabInfo> = side
+                            .tabs
+                            .iter()
+                            .map(|t| TabInfo {
+                                drives: t.listing.path.is_empty(),
+                                label: t.tab_label(),
+                                path: t.display_path(),
+                                loading: (t.listing.is_loading() && !t.needs_load) || mounting.contains_key(&t.uid),
+                                drop_ok: dragged.as_ref().is_some_and(|d| d.can_drop(t.plugin, &t.listing.path, &t.sep)),
+                                drop_target: t.drop_target && (dragged.is_some() || t.external_drop),
+                                filtered: t.listing.filter().is_some(),
+                            })
+                            .collect();
+                        // Under the quick view no tab is the current one: none is
+                        // drawn joined to the viewer.
+                        let covered = pane.as_ref().is_some_and(|p| p.side == i);
+                        let current = if covered { usize::MAX } else { side.current };
+                        // The list with the keyboard is drawn active: not while
+                        // the quick view has it.
+                        let list_active = i == active && !viewer_focus;
+                        let bar = tab_bar(col, i, &infos, current, list_active, hover, drives_side == Some(i), &theme);
+                        tab_actions.extend(bar.actions.into_iter().map(|a| (i, a)));
+                        drive_buttons[i] = bar.drives_button;
+                        let attached = bar.attached;
+                        side.cur_mut().tab_target = bar.current_target;
+                        // The quick view covers this side's list.
+                        if let Some(pane) = pane.as_mut().filter(|p| p.side == i) {
+                            let look = Look { theme: &theme, focused: viewer_focus, in_window: false, attached: None };
+                            pane_actions.extend(pane.viewer.show(col, look));
+                            continue;
+                        }
+                        let pos = (n > 1).then_some((side.current + 1, n));
+                        let opening = mounting.contains_key(&side.cur().uid);
+                        for a in side.cur_mut().show(col, i, pos, attached, list_active, hover, opening, &theme) {
+                            actions.push((i, a));
+                        }
                     }
-                }
-                // Claim presses on the splitter, last so it is on top of the
-                // panels' edges: they don't go to a row next to it (which
-                // would start dragging items) or anything else under it. What
-                // it does is decided above.
-                let _ = ui.interact(grip_rect, ui.scope_id().with("xcmd-splitter"), Sense::click_and_drag());
-            });
+                    // Claim presses on the splitter, last so it is on top of the
+                    // panels' edges: they don't go to a row next to it (which
+                    // would start dragging items) or anything else under it. What
+                    // it does is decided above.
+                    let _ = ui.interact(grip_rect, ui.scope_id().with("xcmd-splitter"), Sense::click_and_drag());
+                });
+        }
         if self.cancel_moved_mounts() {
             ctx.request_repaint();
         }
@@ -4237,6 +4412,7 @@ impl eframe::App for XcmdApp {
         for (i, a) in tab_actions {
             self.active = i;
             self.viewer_focus = false;
+            self.terminal_focus = false;
             match a {
                 TabAction::Activate(t) => self.activate_tab(i, t),
                 TabAction::Close(t) => self.close_tab(i, t),
@@ -4264,9 +4440,11 @@ impl eframe::App for XcmdApp {
             self.viewer_focus = false;
         }
         for a in pane_actions {
+            self.terminal_focus = false;
             self.pane_action(ctx, a);
         }
         for (i, a) in actions {
+            self.terminal_focus = false;
             self.viewer_focus = false;
             match a {
                 PanelAction::Focus => self.active = i,
@@ -4311,7 +4489,7 @@ impl eframe::App for XcmdApp {
         let (back, fwd) = ctx.input(|i| {
             (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2))
         });
-        if (back || fwd) && !self.overlay_open() {
+        if (back || fwd) && !self.overlay_open() && !self.terminal_expanded {
             self.go_history(self.active, back);
         }
 
@@ -4746,6 +4924,106 @@ fn transfer_check(
 #[cfg(test)]
 mod key_tests {
     use super::*;
+
+    #[test]
+    fn terminal_shortcut_and_remote_location() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        let toggle = || egui::Event::Key {
+            key: Key::O, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::CTRL,
+        };
+        ctx.run_ui(egui::RawInput { events: vec![toggle()], ..Default::default() }, |_| app.handle_keys(&ctx))
+            .drop_without_applying_deltas();
+        assert!(app.terminal_expanded);
+        assert!(app.terminal_focus);
+        app.panel_mut(app.active).plugin = S3;
+        app.update_terminal(&ctx);
+        assert!(!app.terminal_focus);
+        assert!(app.terminal.is_none());
+        ctx.run_ui(egui::RawInput { events: vec![toggle()], ..Default::default() }, |_| app.handle_keys(&ctx))
+            .drop_without_applying_deltas();
+        assert!(!app.terminal_expanded);
+    }
+
+    #[test]
+    fn terminal_visibility_shortcut() {
+        const CHILD: &str = "XCMD_TEST_TERMINAL_VISIBILITY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let config = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "app::key_tests::terminal_visibility_shortcut", "--nocapture"])
+                .env(CHILD, "1")
+                .env("APPDATA", config.path())
+                .env("XDG_CONFIG_HOME", config.path())
+                .env("HOME", config.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        let press = |app: &mut XcmdApp, modifiers: Modifiers| {
+            let event = |pressed| egui::Event::Key {
+                key: Key::Backtick, physical_key: None, pressed, repeat: false, modifiers,
+            };
+            ctx.run_ui(egui::RawInput { events: vec![event(true), event(false)], ..Default::default() }, |_| {
+                app.handle_keys(&ctx);
+            }).drop_without_applying_deltas();
+        };
+        app.terminal_focus = true;
+        press(&mut app, Modifiers::CTRL);
+        assert!(!app.settings.show_terminal && !app.terminal_focus);
+        press(&mut app, Modifiers::CTRL);
+        assert!(app.settings.show_terminal);
+        press(&mut app, Modifiers::NONE);
+        assert!(app.settings.show_terminal);
+        let held = |pressed| egui::Event::Key {
+            key: Key::Backtick, physical_key: None, pressed, repeat: false, modifiers: Modifiers::CTRL,
+        };
+        for pressed in [true, true, false] {
+            ctx.run_ui(egui::RawInput { events: vec![held(pressed)], ..Default::default() }, |_| app.handle_keys(&ctx))
+                .drop_without_applying_deltas();
+            assert!(!app.settings.show_terminal);
+        }
+        press(&mut app, Modifiers::CTRL);
+        assert!(app.settings.show_terminal);
+        app.terminal_expanded = true;
+        app.terminal_focus = true;
+        press(&mut app, Modifiers::CTRL);
+        assert!(!app.terminal_expanded && !app.terminal_focus && !app.settings.show_terminal);
+        app.terminal_expanded = true;
+        press(&mut app, Modifiers::CTRL);
+        assert!(!app.terminal_expanded && !app.settings.show_terminal);
+        assert!(!Settings::load().show_terminal);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remote_panel_preserves_the_local_terminal() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        let dir = tempfile::tempdir().unwrap();
+        app.panel_mut(0).listing.path = dir.path().to_str().unwrap().to_owned();
+        app.terminal = Some(crate::terminal::LocalTerminal::spawn_shell(
+            dir.path().to_str().unwrap(), ctx.clone(), "powershell.exe".into(),
+        ).unwrap());
+        app.update_terminal(&ctx);
+        assert!(app.terminal.is_some(), "{:?}", app.terminal_start_error);
+        let shell = app.terminal.as_ref().map(std::ptr::from_ref);
+        app.panel_mut(0).plugin = S3;
+        app.terminal_focus = true;
+        app.update_terminal(&ctx);
+        assert!(!app.terminal_focus);
+        assert_eq!(shell, app.terminal.as_ref().map(std::ptr::from_ref));
+        app.panel_mut(0).plugin = LOCAL;
+        app.update_terminal(&ctx);
+        assert_eq!(shell, app.terminal.as_ref().map(std::ptr::from_ref));
+    }
 
     #[test]
     fn plugin_fixture() {

@@ -25,10 +25,12 @@ resvg = "0.50"
 # The main window's native handle, to keep dialog windows above it (owner.rs).
 raw-window-handle = "0.6"
 tempfile = "3"
+portable-pty = "0.9"
+wezterm-term = { git = "https://github.com/wezterm/wezterm", rev = "89e01990a5ad0b30e67d84d68b2fc4ad4eb71276" }
+base64 = "0.22"
 
 [dev-dependencies]
 rawzip = "0.5"
-base64 = "0.22"
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", target_os = "redox"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }

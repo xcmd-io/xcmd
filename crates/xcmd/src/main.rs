@@ -22,6 +22,7 @@ mod settings;
 mod settings_dlg;
 mod status;
 mod tabs;
+mod terminal;
 mod theme;
 mod viewer;
 

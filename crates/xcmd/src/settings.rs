@@ -21,6 +21,7 @@ use crate::theme::ThemeMode;
 pub struct Settings {
     pub theme: ThemeMode,
     pub show_hidden: bool,
+    pub show_terminal: bool,
     /// UI scale (Ctrl+Plus / Ctrl+Minus / Ctrl+0), 1.0 = 100 %.
     pub zoom: f32,
     /// Last normal (not maximized) window geometry.
@@ -86,6 +87,7 @@ impl Default for Settings {
         Settings {
             theme: ThemeMode::System,
             show_hidden: false,
+            show_terminal: true,
             zoom: 1.0,
             window: None,
             maximized: false,
@@ -128,6 +130,7 @@ impl Settings {
             match key.trim() {
                 "theme" => s.theme = ThemeMode::parse(value).unwrap_or(s.theme),
                 "show_hidden" => s.show_hidden = matches!(value, "true" | "1" | "yes"),
+                "show_terminal" => s.show_terminal = matches!(value, "true" | "1" | "yes"),
                 "window" => s.window = WindowGeometry::parse(value),
                 "maximized" => s.maximized = matches!(value, "true" | "1" | "yes"),
                 // One line per tab, in order, each optionally followed by
@@ -178,9 +181,10 @@ impl Settings {
 
     fn to_text(&self) -> String {
         let mut s = format!(
-            "# Cross Commander settings\n# theme = system | light | dark\ntheme = {}\nshow_hidden = {}\nzoom = {:.2}\n",
+            "# Cross Commander settings\n# theme = system | light | dark\ntheme = {}\nshow_hidden = {}\nshow_terminal = {}\nzoom = {:.2}\n",
             self.theme.as_str(),
             self.show_hidden,
+            self.show_terminal,
             self.zoom
         );
         if let Some(w) = &self.window {
@@ -235,6 +239,7 @@ mod tests {
         let s = Settings {
             theme: ThemeMode::Light,
             show_hidden: true,
+            show_terminal: false,
             zoom: 1.25,
             window,
             maximized: true,

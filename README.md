@@ -22,6 +22,28 @@ show or hide hidden files, light and dark themes. Now also: create folders,
 rename and delete items, select several items, copy and move, open files,
 search and filter.
 
+## Terminal
+
+The terminal line is below the panels; click it to type, or press `Ctrl+O`
+to expand it over the panels and press `Ctrl+O` again to restore them. The
+line can be shown or hidden with Ctrl+`, in Settings, or from the command
+palette. Ctrl+` also hides the expanded terminal. The expanded
+terminal keeps the cursor line at the bottom and reveals the screen above it;
+use the mouse wheel to browse the buffer.
+After exiting the shell, use **Restart local terminal shell** in the command
+palette to start another one.
+
+The terminal follows the active local folder, and changing directory in the
+shell navigates the active panel. A panel change waits for a shell prompt if a
+command is running or there is unfinished input. The local shell continues
+running when an S3 or ZIP panel is active, but terminal input is disabled there.
+
+Windows uses PowerShell by default. On Linux and macOS xcmd uses `$SHELL`.
+To choose a different supported shell, set `XCMD_SHELL` before starting xcmd
+to the executable name or path: PowerShell or cmd.exe on Windows; bash, zsh
+or fish on Linux and macOS.
+Shell prompt integration requires `base64` on Unix.
+
 ## Search and filter
 
 In a list, just start typing a name (or press `Ctrl+S` first): a box opens

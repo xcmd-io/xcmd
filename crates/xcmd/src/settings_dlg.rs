@@ -93,6 +93,7 @@ pub struct ColumnsView<'a> {
 pub struct SettingsView<'a> {
     pub theme_mode: ThemeMode,
     pub show_hidden: bool,
+    pub show_terminal: bool,
     pub zoom: f32,
     pub config_file: Option<PathBuf>,
     pub plugins: Vec<PluginView<'a>>,
@@ -111,6 +112,7 @@ enum Item {
     Theme,
     Zoom,
     Hidden,
+    Terminal,
     Columns,
     /// Index into `COMMANDS`.
     Shortcut(usize),
@@ -148,6 +150,7 @@ fn entries() -> Vec<Entry> {
             words: "scale size text font larger smaller",
         },
         Entry { item: Item::Hidden, section: Section::Panels, title: "Show hidden files", words: "dot files system" },
+        Entry { item: Item::Terminal, section: Section::Panels, title: "Show terminal line", words: "shell console command prompt" },
         Entry {
             item: Item::Columns,
             section: Section::Panels,
@@ -563,6 +566,14 @@ fn item(
             |ui| {
                 if switch(ui, theme, v.show_hidden, e.title).clicked() {
                     actions.push(SettingsAction::Run(CommandId::ToggleHidden));
+                }
+            },
+        ),
+        Item::Terminal => row(
+            ui, theme, first, e.title, "Show the shell below the panels. Ctrl+O expands or collapses it.", 40.0,
+            |ui| {
+                if switch(ui, theme, v.show_terminal, e.title).clicked() {
+                    actions.push(SettingsAction::Run(CommandId::ToggleTerminal));
                 }
             },
         ),
