@@ -183,15 +183,19 @@ supported, but external image files are not loaded.
 
 The viewer has a cursor. `← → ↑ ↓ PgUp PgDn Home End` move it (`Home` and
 `End`: the start and end of the line; `Ctrl+Home`, `Ctrl+End`: of the
-file), and with `Shift` they select. A click puts the cursor there,
-`Shift+click` selects to it, dragging selects, and a double-click selects a
-word. `Ctrl+A` selects everything and `Ctrl+C` copies the selection, up to
-64 MB, read on the viewer's thread like everything else. In Hex the cursor
+file; `Ctrl+← →`: by words, in Hex by groups of 8 bytes), and with `Shift`
+they select. A click puts the cursor there, `Shift+click` selects to it,
+dragging selects, a double-click selects a word and a triple-click the
+line's text, without its line end (in Hex, the row). `Ctrl+A` selects everything and `Ctrl+C` copies the
+selection, up to 64 MB, read on the viewer's thread like everything else. In Hex the cursor
 moves a byte at a time; what is copied are the hex digits (`41 42 FF`), or
 the text when the selection was made in the characters' column. `Esc`
 drops the selection, and pressed again closes the viewer. The wheel, the
 scrollbar and `Ctrl+↑ ↓` scroll without moving the cursor; `Shift`+wheel
-scrolls lines that aren't wrapped sideways.
+scrolls lines that aren't wrapped sideways. So does the middle button: held
+and moved away from where it was pressed, it scrolls that way, faster the
+further the mouse goes, until it is let go; clicked without moving, it keeps
+scrolling until the next click or key (`Esc` only stops it).
 
 **Search** (`Ctrl+F` or `F7`, in Text and Hex) opens a bar at the bottom of
 the viewer, filled with the selection if there is a short one. It searches

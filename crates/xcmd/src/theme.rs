@@ -184,6 +184,7 @@ impl Theme {
         style.text_styles.insert(TextStyle::Button, FontId::proportional(14.0));
         style.text_styles.insert(TextStyle::Small, FontId::proportional(11.5));
         style.spacing.item_spacing = egui::vec2(8.0, 4.0);
+        crate::caret::style(&mut style);
         style
     }
 }

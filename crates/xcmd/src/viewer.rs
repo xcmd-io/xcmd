@@ -60,7 +60,7 @@ const ZOOM_STEP: f32 = 1.25;
 /// Points the arrow keys move a zoomed-in image by.
 const PAN_STEP: f32 = 60.0;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Mode {
     Text,
     Hex,
@@ -131,7 +131,28 @@ enum Motion {
     /// The start / end of the file.
     Start,
     End,
+    /// Ctrl+← / →: by words (hex: by groups of 8 bytes).
+    WordLeft,
+    WordRight,
 }
+
+/// Scrolling by the middle button: held and moved away from where it was
+/// pressed, faster the further; clicked without moving, until the next
+/// click or key.
+struct Autoscroll {
+    origin: Pos2,
+    since: Instant,
+    /// Still held since the press (not latched by a quick click).
+    held: bool,
+    /// Moved out of the still zone since the press.
+    moved: bool,
+    /// The lines and columns not scrolled yet.
+    acc: Vec2,
+}
+
+/// How far the mouse can be from where the middle button was pressed
+/// without scrolling.
+const AUTO_STILL: f32 = 6.0;
 
 /// What a key asked for, done when the file's state is at hand (and the
 /// blocks it needs are read).
@@ -306,8 +327,13 @@ pub struct Viewer {
     visible: usize,
     cols: Option<usize>,
     bpr: usize,
-    /// While the thumb is dragged: where in the thumb it was grabbed.
+    /// While the thumb is dragged: where in the thumb it was grabbed (of the
+    /// scrollbar down the side, and of the one along the bottom).
     grab: Option<f32>,
+    hgrab: Option<f32>,
+    /// Text without wrapping: a line on screen is wider than the view, so
+    /// there is a scrollbar along the bottom (from the frame before).
+    hbar: bool,
     /// The cursor, as a byte offset, and where the selection started: the
     /// selection is the bytes between them.
     caret: u64,
@@ -320,6 +346,10 @@ pub struct Viewer {
     ops: Vec<Op>,
     /// Selecting with the mouse; in Hex, from this byte.
     selecting: Option<u64>,
+    autoscroll: Option<Autoscroll>,
+    /// A press ended scrolling by the middle button: the mouse does nothing
+    /// else until its buttons are up.
+    swallow: bool,
     /// Hex: the cursor is in the characters' column (copying copies text).
     in_chars: bool,
     copying: Option<Copying>,
@@ -340,6 +370,9 @@ pub struct Viewer {
     zoom: Option<f32>,
     /// Where the image's centre is from the view's centre.
     pan: Vec2,
+    /// The image's scrollbars last frame, down and across: their room is
+    /// taken from the view.
+    img_bars: (bool, bool),
     /// The search bar, while open, and the thread searches run on.
     find: Option<Find>,
     searcher: Option<Searcher>,
@@ -394,12 +427,16 @@ impl Viewer {
             cols: None,
             bpr: 16,
             grab: None,
+            hgrab: None,
+            hbar: false,
             caret: 0,
             anchor: 0,
             goal: None,
             reveal: false,
             ops: Vec::new(),
             selecting: None,
+            autoscroll: None,
+            swallow: false,
             in_chars: false,
             copying: None,
             notice: None,
@@ -412,6 +449,7 @@ impl Viewer {
             pictures: Vec::new(),
             zoom: None,
             pan: Vec2::ZERO,
+            img_bars: (false, false),
             find: None,
             searcher: None,
             goto: None,
@@ -491,6 +529,7 @@ impl Viewer {
         self.reveal = false;
         self.ops.clear();
         self.selecting = None;
+        self.autoscroll = None;
         if let Some(Picture::Ready(p)) = self.picture.take() {
             self.previous = Some(p);
         }
@@ -498,6 +537,12 @@ impl Viewer {
         self.svg_failed = None;
         self.zoom = None;
         self.pan = Vec2::ZERO;
+    }
+
+    /// The text cursor is drawn: the viewer has the keyboard, not its
+    /// search or Go to bar or the encodings' menu.
+    fn shows_caret(&self) -> bool {
+        self.focused && !self.find.as_ref().is_some_and(|f| f.typing) && self.goto.is_none() && self.enc_menu.is_none()
     }
 
     /// The selected bytes.
@@ -528,6 +573,7 @@ impl Viewer {
             _ => {}
         }
         self.pending = 0;
+        self.autoscroll = None;
         self.mode = mode;
         if let Some(kind) = kind {
             self.chosen = Some((kind, mode));
@@ -1173,6 +1219,10 @@ impl Viewer {
         if m.alt {
             return None;
         }
+        // A key ends scrolling by the middle button; Esc does only that.
+        if self.autoscroll.take().is_some() && key == Key::Escape {
+            return Some(None);
+        }
         let ext = m.shift;
         let mv = |motion| Some(Op::Move(motion, ext));
         if self.mode == Mode::Image && !m.command {
@@ -1193,6 +1243,8 @@ impl Viewer {
                 Key::Home => mv(Motion::Start),
                 Key::End => mv(Motion::End),
                 Key::A if !ext => Some(Op::SelectAll),
+                Key::ArrowLeft => mv(Motion::WordLeft),
+                Key::ArrowRight => mv(Motion::WordRight),
                 // Scroll without moving the cursor.
                 Key::ArrowUp if !ext => Some(Op::Lines(-1)),
                 Key::ArrowDown if !ext => Some(Op::Lines(1)),
@@ -1293,7 +1345,8 @@ impl Viewer {
     pub fn show(&mut self, ui: &mut Ui, look: Look<'_>) -> Vec<Action> {
         let theme = look.theme;
         let mut actions = Vec::new();
-        self.focused = look.focused;
+        // In a window in the background, it isn't (it is drawn inactive).
+        self.focused = look.focused && ui.input(|i| i.focused);
         self.promote(ui.ctx());
         self.finish_copy(ui.ctx());
         let outer = ui.available_rect_before_wrap();
@@ -1710,8 +1763,12 @@ impl Viewer {
         }
         let font = FontId::monospace(FONT_SIZE);
         let char_w = ui.fonts_mut(|f| f.layout_no_wrap("0123456789".to_owned(), font.clone(), Color32::WHITE)).size().x / 10.0;
-        let content = Rect::from_min_max(pos2(body.left() + PAD, body.top() + 4.0), pos2(body.right() - BAR_W - 4.0, body.bottom()));
-        let track = Rect::from_min_max(pos2(body.right() - BAR_W - 1.0, body.top() + 2.0), pos2(body.right() - 2.0, body.bottom() - 2.0));
+        // A scrollbar along the bottom (Text, not wrapped, a line wider than the view).
+        let across = self.mode == Mode::Text && !self.wrap && self.hbar;
+        let bottom = if across { body.bottom() - BAR_W - 1.0 } else { body.bottom() };
+        let content = Rect::from_min_max(pos2(body.left() + PAD, body.top() + 4.0), pos2(body.right() - BAR_W - 4.0, bottom));
+        let track = Rect::from_min_max(pos2(body.right() - BAR_W - 1.0, body.top() + 2.0), pos2(body.right() - 2.0, bottom - 2.0));
+        let htrack = across.then(|| Rect::from_min_max(pos2(body.left() + 2.0, bottom), pos2(track.left() - 2.0, body.bottom() - 1.0)));
         let visible = ((content.height() / LINE_H).floor() as usize).max(1);
         self.visible = visible;
         let p = painter.with_clip_rect(body.intersect(painter.clip_rect()));
@@ -1759,7 +1816,7 @@ impl Viewer {
         }
         self.poll_goto(ui.ctx());
         let position = match self.mode {
-            Mode::Text => self.text_body(ui, &p, doc, content, track, char_w, &font, theme, &mut want),
+            Mode::Text => self.text_body(ui, &p, doc, content, track, htrack, char_w, &font, theme, &mut want),
             Mode::Hex => self.hex_body(ui, &p, doc, content, track, char_w, &font, theme, &mut want),
             Mode::Image => String::new(), // see `image_body`
         };
@@ -1855,10 +1912,19 @@ impl Viewer {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        let area = body.shrink(8.0);
+        // The view less the room of the scrollbars shown; Fit is measured on
+        // all of it, so a fitted image never has them.
+        let full = body;
+        let room = |(down, across): (bool, bool)| {
+            Rect::from_min_max(
+                full.min,
+                full.max - vec2(if down { BAR_W + 1.0 } else { 0.0 }, if across { BAR_W + 1.0 } else { 0.0 }),
+            )
+        };
+        let mut area = room(self.img_bars);
         let ppp = ctx.pixels_per_point();
         let natural = |p: &ShownPicture| vec2(p.width as f32, p.height as f32) / ppp;
-        let fit_of = |n: Vec2| (area.width() / n.x).min(area.height() / n.y).min(1.0);
+        let fit_of = |n: Vec2| (full.width() / n.x).min(full.height() / n.y).min(1.0);
         let mut shown = match &self.picture {
             Some(Picture::Ready(p)) => p.clone(),
             Some(Picture::Failed(e)) => {
@@ -1871,7 +1937,7 @@ impl Viewer {
                 match &self.previous {
                     Some(prev) if since.elapsed() < KEEP_PREVIOUS * 2 => {
                         let n = natural(prev);
-                        let rect = Rect::from_center_size(area.center(), n * fit_of(n));
+                        let rect = Rect::from_center_size(full.center(), n * fit_of(n));
                         painter.image(prev.texture.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                         ctx.request_repaint_after(KEEP_PREVIOUS * 2 - since.elapsed());
                     }
@@ -1913,6 +1979,8 @@ impl Viewer {
                 Op::Move(m, _) => {
                     let page = area.height() * 0.9;
                     pan += match m {
+                        Motion::WordLeft => vec2(area.width() * 0.9, 0.0),
+                        Motion::WordRight => vec2(-area.width() * 0.9, 0.0),
                         Motion::Left => vec2(PAN_STEP, 0.0),
                         Motion::Right => vec2(-PAN_STEP, 0.0),
                         Motion::Up => vec2(0.0, PAN_STEP),
@@ -1937,8 +2005,8 @@ impl Viewer {
             fitting = false;
         }
 
-        // The mouse.
-        let resp = ui.interact(body, egui::Id::unique(("xcmd-viewer-image", self.uid)), Sense::click_and_drag());
+        // The mouse, on the image only: not in the scrollbars' room.
+        let resp = ui.interact(area, egui::Id::unique(("xcmd-viewer-image", self.uid)), Sense::click_and_drag());
         let hover = resp.hover_pos();
         if let Some(at) = hover {
             let notches = ui.input(|i| {
@@ -1981,8 +2049,22 @@ impl Viewer {
             zoom = fit;
             pan = Vec2::ZERO;
         }
-        // No empty space beside an image larger than the view.
+        // The bars this size needs; one can make room short for the other.
         let shown_size = size * zoom;
+        let mut bars = (false, false);
+        for _ in 0..2 {
+            let r = room(bars);
+            bars = (shown_size.y > r.height() + 0.25, shown_size.x > r.width() + 0.25);
+        }
+        if bars != self.img_bars {
+            // Keeps the image's centre where it was on the screen.
+            let before = area.center();
+            self.img_bars = bars;
+            area = room(bars);
+            pan += before - area.center();
+            ctx.request_repaint();
+        }
+        // No empty space beside an image larger than the view.
         let excess = ((shown_size - area.size()) / 2.0).max(Vec2::ZERO);
         pan = pan.clamp(-excess, excess);
         self.zoom = (!fitting).then_some(zoom);
@@ -2030,11 +2112,49 @@ impl Viewer {
         }
 
         let rect = Rect::from_center_size(area.center() + pan, shown_size);
-        painter.image(shown.texture.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        painter.with_clip_rect(area.intersect(painter.clip_rect())).image(shown.texture.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        self.image_scrollbars(ui, body, area, shown_size, theme);
         left.push_str(&format!("  ·  {} × {}", grouped(u64::from(shown.width)), grouped(u64::from(shown.height))));
         let percent = (zoom * 100.0).round();
         let right = if fitting { format!("Fit  ·  {percent}%") } else { format!("{percent}%") };
         (left, right)
+    }
+
+    /// Scrollbars along the sides where a zoomed image is larger than the
+    /// view: where it is, and to move it (as dragging the image does).
+    fn image_scrollbars(&mut self, ui: &mut Ui, body: Rect, area: Rect, size: Vec2, theme: &Theme) {
+        let excess = ((size - area.size()) / 2.0).max(Vec2::ZERO);
+        let (down, across) = (excess.y > 0.25, excess.x > 0.25);
+        let before = self.pan;
+        if down {
+            let track = Rect::from_min_max(
+                pos2(area.right(), body.top() + 2.0),
+                pos2(body.right() - 2.0, area.bottom() - 2.0),
+            );
+            // The pan is `excess` with the image's top at the view's top.
+            let fraction = ((excess.y - self.pan.y) / (2.0 * excess.y)) as f64;
+            match self.bar(ui, track, fraction, f64::from(area.height() / size.y), theme, false) {
+                Some(ScrollTo::Fraction(f)) => self.pan.y = excess.y - f as f32 * 2.0 * excess.y,
+                Some(ScrollTo::Page(n)) => self.pan.y -= n as f32 * area.height() * 0.9,
+                None => {}
+            }
+        }
+        if across {
+            let track = Rect::from_min_max(
+                pos2(body.left() + 2.0, area.bottom()),
+                pos2(area.right() - 2.0, body.bottom() - 2.0),
+            );
+            let fraction = ((excess.x - self.pan.x) / (2.0 * excess.x)) as f64;
+            match self.bar(ui, track, fraction, f64::from(area.width() / size.x), theme, true) {
+                Some(ScrollTo::Fraction(f)) => self.pan.x = excess.x - f as f32 * 2.0 * excess.x,
+                Some(ScrollTo::Page(n)) => self.pan.x -= n as f32 * area.width() * 0.9,
+                None => {}
+            }
+        }
+        self.pan = self.pan.clamp(-excess, excess);
+        if self.pan != before {
+            ui.ctx().request_repaint();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2045,6 +2165,7 @@ impl Viewer {
         doc: &mut Doc,
         content: Rect,
         track: Rect,
+        htrack: Option<Rect>,
         char_w: f32,
         font: &FontId,
         theme: &Theme,
@@ -2134,6 +2255,8 @@ impl Viewer {
         let mark_color = mark_color(theme);
         let marks = self.marks(doc, self.top.row, 4 * BLOCK as u64);
         let is_match = self.current_match().is_some();
+        // Drawn this frame, blinking (see `caret`).
+        let blink_on = self.shows_caret() && crate::caret::visible(ui.ctx(), (self.uid, self.caret, self.anchor, self.mode));
         let max_chars = view_cols + 1;
         let mut lays: Vec<RowLayout> = Vec::new();
         let mut lines: Vec<TextLine> = Vec::new();
@@ -2161,7 +2284,7 @@ impl Viewer {
             let line_end = row + u64::from(lay.content);
             let end_selected = sel_from <= line_end && sel_to > line_end && lay.len > lay.content;
             let last_row = row + u64::from(lay.len) >= doc.len();
-            let caret = (self.focused && self.caret >= row && (self.caret < row + u64::from(lay.len) || last_row)).then(|| index(self.caret));
+            let caret = (blink_on && self.caret >= row && (self.caret < row + u64::from(lay.len) || last_row)).then(|| index(self.caret));
             for k in pos.sub..count {
                 let (start, stop, left) = match cols {
                     Some(c) => ((k * c).min(n), ((k + 1) * c).min(n), k * c),
@@ -2224,6 +2347,28 @@ impl Viewer {
                 }
             }
         }
+        // Sideways: as far as the widest line on screen goes (the rest of the
+        // file isn't known without reading it all).
+        let widest = lays.iter().map(|l| l.cells.len()).max().unwrap_or(0);
+        self.hbar = !self.wrap && (widest > view_cols || self.hscroll > 0);
+        if let Some(htrack) = htrack.filter(|_| self.hbar) {
+            let total = widest.max(self.hscroll + view_cols);
+            let max = total - view_cols;
+            let fraction = if max > 0 { self.hscroll as f64 / max as f64 } else { 0.0 };
+            let before = self.hscroll;
+            match self.bar(ui, htrack, fraction, view_cols as f64 / total as f64, theme, true) {
+                Some(ScrollTo::Fraction(f)) => self.hscroll = (f * max as f64).round() as usize,
+                Some(ScrollTo::Page(n)) => {
+                    let page = view_cols.saturating_sub(H_MARGIN).max(1) as i64;
+                    self.hscroll = (self.hscroll as i64 + n * page).clamp(0, max as i64) as usize;
+                }
+                None => {}
+            }
+            if self.hscroll != before {
+                ui.ctx().request_repaint();
+            }
+        }
+        self.autoscroll(ui, p, content, !self.wrap, theme);
         self.text_mouse(ui, content, char_w, &lines, &lays);
         // Read ahead: a block before and after what is on screen.
         for b in doc.missing(self.top.row.saturating_sub(BLOCK as u64), end.saturating_add(BLOCK as u64)) {
@@ -2318,6 +2463,8 @@ impl Viewer {
             Motion::Right if !ext && from < to => to,
             Motion::Left => text::left(doc, caret)?,
             Motion::Right => text::right(doc, caret)?,
+            Motion::WordLeft => text::word_left(doc, caret)?,
+            Motion::WordRight => text::word_right(doc, caret)?,
             Motion::Up => text::vertical(doc, caret, -1, goal.unwrap_or(0), cols)?,
             Motion::Down => text::vertical(doc, caret, 1, goal.unwrap_or(0), cols)?,
             Motion::PageUp => {
@@ -2385,9 +2532,12 @@ impl Viewer {
     }
 
     /// Clicking places the cursor (Shift+click: selects to it), dragging
-    /// selects, a double-click selects a word.
+    /// selects, a double-click selects a word, a triple-click the line.
     fn text_mouse(&mut self, ui: &mut Ui, content: Rect, char_w: f32, lines: &[TextLine], lays: &[RowLayout]) {
         let resp = ui.interact(content, egui::Id::unique(("xcmd-viewer-text", self.uid)), Sense::click_and_drag());
+        if self.autoscroll.is_some() || self.swallow {
+            return;
+        }
         if resp.hovered() || self.selecting.is_some() {
             ui.ctx().set_cursor_icon(CursorIcon::Text);
         }
@@ -2426,6 +2576,16 @@ impl Viewer {
             }
             self.selecting = None;
         }
+        if resp.triple_clicked() {
+            // The line's text, not its end: copied, it pastes as one line.
+            if let Some((_, li, _)) = pointer.and_then(under) {
+                let lay = &lays[li];
+                let row = lines.iter().find(|l| l.lay == li).map_or(0, |l| l.row);
+                self.anchor = row + u64::from(lay.rel_at(0));
+                self.caret = row + u64::from(lay.content);
+            }
+            self.selecting = None;
+        }
         if self.selecting.is_some() {
             if !down {
                 self.selecting = None;
@@ -2449,6 +2609,98 @@ impl Viewer {
                 ui.ctx().request_repaint();
             }
         }
+    }
+
+    /// The middle button: pressed over the text, scrolls towards where the
+    /// mouse is (`sideways` too, for text that isn't wrapped), faster the
+    /// further it is. Let go after moving, it stops; a click without moving
+    /// keeps it on until the next click or key.
+    fn autoscroll(&mut self, ui: &mut Ui, p: &egui::Painter, content: Rect, sideways: bool, theme: &Theme) {
+        let (middle_pressed, middle_released, pressed, any_down, pos, dt) = ui.input(|i| {
+            (
+                i.pointer.button_pressed(egui::PointerButton::Middle),
+                i.pointer.button_released(egui::PointerButton::Middle),
+                i.pointer.any_pressed(),
+                i.pointer.any_down(),
+                i.pointer.latest_pos(),
+                i.stable_dt.min(0.1),
+            )
+        });
+        if self.swallow && !any_down {
+            self.swallow = false;
+        }
+        let Some(a) = &mut self.autoscroll else {
+            let over = pos.is_some_and(|p| content.contains(p)) && ui.rect_contains_pointer(content) && self.enc_menu.is_none();
+            if middle_pressed && over && self.selecting.is_none() {
+                self.autoscroll =
+                    Some(Autoscroll { origin: pos.unwrap_or_default(), since: Instant::now(), held: true, moved: false, acc: Vec2::ZERO });
+                ui.ctx().request_repaint();
+            }
+            return;
+        };
+        if !a.held && pressed {
+            self.autoscroll = None;
+            self.swallow = true;
+            return;
+        }
+        let d = pos.map_or(Vec2::ZERO, |p| p - a.origin);
+        let d = if sideways { d } else { vec2(0.0, d.y) };
+        a.moved |= d.length() > AUTO_STILL;
+        if a.held && middle_released {
+            if a.moved || a.since.elapsed() > Duration::from_millis(400) {
+                self.autoscroll = None;
+                return;
+            }
+            a.held = false;
+        }
+        // Lines (columns) a second: a little at first, a lot far away.
+        let speed = |d: f32, unit: f32| {
+            let e = (d.abs() - AUTO_STILL).max(0.0) / unit;
+            d.signum() * (4.0 * e + 0.25 * e * e)
+        };
+        a.acc += vec2(speed(d.x, LINE_H) * 2.0, speed(d.y, LINE_H)) * dt;
+        let (down, right) = (a.acc.y.trunc(), a.acc.x.trunc());
+        a.acc -= vec2(right, down);
+        let origin = a.origin;
+        self.pending += down as i64;
+        if right != 0.0 {
+            self.hscroll = (self.hscroll as i64 + right as i64).max(0) as usize;
+        }
+        ui.ctx().request_repaint();
+
+        // Where it was pressed: a disc with arrows; the pointer shows the way.
+        let fg = theme.muted;
+        p.circle(origin, 11.0, theme.panel, Stroke::new(1.0_f32, fg));
+        let arrow = |dir: Vec2| {
+            let tip = origin + dir * 8.0;
+            let side = vec2(-dir.y, dir.x) * 3.0;
+            p.add(egui::Shape::convex_polygon(vec![tip, tip - dir * 3.5 + side, tip - dir * 3.5 - side], fg, Stroke::NONE));
+        };
+        arrow(vec2(0.0, -1.0));
+        arrow(vec2(0.0, 1.0));
+        if sideways {
+            arrow(vec2(-1.0, 0.0));
+            arrow(vec2(1.0, 0.0));
+        }
+        p.circle_filled(origin, 1.5, fg);
+        let icon = if d.length() <= AUTO_STILL {
+            if sideways {
+                CursorIcon::AllScroll
+            } else {
+                CursorIcon::ResizeVertical
+            }
+        } else if d.y.abs() >= d.x.abs() {
+            if d.y < 0.0 {
+                CursorIcon::ResizeNorth
+            } else {
+                CursorIcon::ResizeSouth
+            }
+        } else if d.x < 0.0 {
+            CursorIcon::ResizeWest
+        } else {
+            CursorIcon::ResizeEast
+        };
+        ui.ctx().set_cursor_icon(icon);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2516,7 +2768,8 @@ impl Viewer {
         let first = self.hex_top * bpr as u64;
         let (sel_from, sel_to) = self.selection();
         let sel_color = if self.focused { theme.selection } else { theme.selection_inactive };
-        let caret = (self.focused && len > 0).then_some(self.caret.min(last));
+        let blink_on = self.shows_caret() && crate::caret::visible(ui.ctx(), (self.uid, self.caret, self.anchor, self.mode));
+        let caret = (blink_on && len > 0).then_some(self.caret.min(last));
         let mark_color = mark_color(theme);
         let marks = self.marks(doc, first, (visible as u64 + 1) * bpr as u64);
         let is_match = self.current_match().is_some();
@@ -2590,6 +2843,7 @@ impl Viewer {
             }
             y += LINE_H;
         }
+        self.autoscroll(ui, p, content, false, theme);
         self.hex_mouse(ui, content, char_w, hex_x, chars_x, first, bpr, len);
         let end = first + (visible as u64 + 1) * bpr as u64;
         for b in doc.missing(first.saturating_sub(BLOCK as u64), end.saturating_add(BLOCK as u64).min(len)) {
@@ -2639,6 +2893,9 @@ impl Viewer {
                 Motion::Right if !ext && from < to => to.min(last),
                 Motion::Left => c.saturating_sub(1),
                 Motion::Right => (c + 1).min(limit),
+                // The group's start; at it, the one before.
+                Motion::WordLeft => c.saturating_sub(1) / 8 * 8,
+                Motion::WordRight => ((c / 8 + 1) * 8).min(limit),
                 Motion::Up => c.saturating_sub(bpr),
                 Motion::Down => (c + bpr).min(limit),
                 Motion::PageUp => {
@@ -2668,7 +2925,7 @@ impl Viewer {
     #[allow(clippy::too_many_arguments)]
     fn hex_mouse(&mut self, ui: &mut Ui, content: Rect, char_w: f32, hex_x: f32, chars_x: f32, first: u64, bpr: usize, len: u64) {
         let resp = ui.interact(content, egui::Id::unique(("xcmd-viewer-hex", self.uid)), Sense::click_and_drag());
-        if len == 0 {
+        if len == 0 || self.autoscroll.is_some() || self.swallow {
             return;
         }
         let (pressed, down, shift, pointer) =
@@ -2694,6 +2951,14 @@ impl Viewer {
                 self.caret = b;
                 self.anchor = origin;
             }
+        }
+        if resp.triple_clicked() {
+            // The row's bytes.
+            if let Some(p) = pointer {
+                let row = under(p).0 / bpr as u64 * bpr as u64;
+                (self.anchor, self.caret) = (row, (row + bpr as u64).min(len));
+            }
+            self.selecting = None;
         }
         let Some(origin) = self.selecting else { return };
         if !down {
@@ -2721,35 +2986,51 @@ impl Viewer {
     /// Draws the scrollbar with its thumb `fraction` of the way down and
     /// `thumb` of the track long; returns what the mouse asked for.
     fn scrollbar(&mut self, ui: &mut Ui, track: Rect, fraction: f64, thumb: f64, theme: &Theme) -> Option<ScrollTo> {
-        if thumb >= 1.0 && self.grab.is_none() {
+        self.bar(ui, track, fraction, thumb, theme, false)
+    }
+
+    /// A scrollbar, down the side or (`across`) along the bottom.
+    fn bar(&mut self, ui: &mut Ui, track: Rect, fraction: f64, thumb: f64, theme: &Theme, across: bool) -> Option<ScrollTo> {
+        let mut grab = if across { self.hgrab } else { self.grab };
+        if thumb >= 1.0 && grab.is_none() {
             return None; // all of it fits
         }
-        let id = egui::Id::unique(("xcmd-viewer-scrollbar", self.uid));
-        let thumb_h = (track.height() * thumb as f32).max(MIN_THUMB).min(track.height());
-        let room = (track.height() - thumb_h).max(1.0);
+        let id = egui::Id::unique(("xcmd-viewer-scrollbar", self.uid, across));
+        // Along the bar's length.
+        let (start, len) = if across { (track.left(), track.width()) } else { (track.top(), track.height()) };
+        let along = |p: Pos2| if across { p.x } else { p.y };
+        let thumb_len = (len * thumb as f32).max(MIN_THUMB).min(len);
+        let room = (len - thumb_len).max(1.0);
         let resp = ui.interact(track, id, Sense::click_and_drag());
         let pointer = resp.interact_pointer_pos();
         // Not dragging: the thumb eases to where the text is (the estimate
-        // can change as blocks are read).
-        let shown = if self.grab.is_some() {
-            fraction as f32
-        } else {
-            ui.ctx().animate_value_with_time(id.with("thumb"), fraction as f32, 0.12)
+        // can change as blocks are read). Dragging: it is where the mouse
+        // put it, and the easing follows at once, so letting go doesn't send
+        // the thumb back to where the drag began.
+        let eased = ui.ctx().animate_value_with_time(id.with("thumb"), fraction as f32, if grab.is_some() { 0.0 } else { 0.12 });
+        let shown = if grab.is_some() { fraction as f32 } else { eased };
+        let thumb_rect = |f: f32| {
+            if across {
+                Rect::from_min_size(pos2(track.left() + room * f, track.top() + 2.0), vec2(thumb_len, track.height() - 4.0))
+            } else {
+                Rect::from_min_size(pos2(track.left() + 2.0, track.top() + room * f), vec2(track.width() - 4.0, thumb_len))
+            }
         };
-        let thumb_rect = |f: f32| Rect::from_min_size(pos2(track.left() + 2.0, track.top() + room * f), vec2(track.width() - 4.0, thumb_h));
+        let thumb_start = |r: Rect| if across { r.left() } else { r.top() };
+        let thumb_end = |r: Rect| if across { r.right() } else { r.bottom() };
         let mut out = None;
         if resp.drag_started() {
             if let Some(p) = pointer {
                 let r = thumb_rect(shown);
                 // Grabbed on the thumb: it keeps that spot under the pointer.
                 // Elsewhere: the thumb's middle jumps there.
-                self.grab = Some(if r.contains(p) { p.y - r.top() } else { thumb_h / 2.0 });
+                grab = Some(if r.contains(p) { along(p) - thumb_start(r) } else { thumb_len / 2.0 });
             }
         }
         let mut drawn = shown;
-        if let (Some(grab), Some(p)) = (self.grab, pointer) {
+        if let (Some(g), Some(p)) = (grab, pointer) {
             if resp.dragged() {
-                let f = ((p.y - grab - track.top()) / room).clamp(0.0, 1.0);
+                let f = ((along(p) - g - start) / room).clamp(0.0, 1.0);
                 drawn = f;
                 if (f - fraction as f32).abs() > 1e-6 {
                     out = Some(ScrollTo::Fraction(f as f64));
@@ -2757,23 +3038,23 @@ impl Viewer {
             }
         }
         if !resp.dragged() && !resp.drag_started() {
-            self.grab = None;
+            grab = None;
             if resp.clicked() {
                 if let Some(p) = pointer {
                     let r = thumb_rect(shown);
-                    if p.y < r.top() {
+                    if along(p) < thumb_start(r) {
                         out = Some(ScrollTo::Page(-1));
-                    } else if p.y > r.bottom() {
+                    } else if along(p) > thumb_end(r) {
                         out = Some(ScrollTo::Page(1));
                     }
                 }
             }
         }
-        let hot = resp.hovered() || self.grab.is_some();
+        let hot = resp.hovered() || grab.is_some();
         if hot {
             ui.ctx().set_cursor_icon(CursorIcon::Default);
         }
-        let color = if self.grab.is_some() {
+        let color = if grab.is_some() {
             theme.muted
         } else if hot {
             theme.faint
@@ -2781,8 +3062,13 @@ impl Viewer {
             theme.border
         };
         ui.painter().rect_filled(thumb_rect(drawn), 4.0, color);
-        if self.grab.is_some() || (shown - fraction as f32).abs() > 1e-4 {
+        if grab.is_some() || (shown - fraction as f32).abs() > 1e-4 {
             ui.ctx().request_repaint();
+        }
+        if across {
+            self.hgrab = grab;
+        } else {
+            self.grab = grab;
         }
         out
     }

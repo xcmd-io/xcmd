@@ -1944,13 +1944,13 @@ pub(crate) fn draw_line_edit(ui: &Ui, painter: &Painter, edit: &LineEdit, x: f32
         p.rect_filled(band, 2.0, theme.accent.gamma_multiply(if theme.dark { 0.45 } else { 0.25 }));
     }
     p.galley(pos2(x0, field.center().y - galley.size().y / 2.0), galley, color);
-    if with_caret {
+    // Blinking as the system says; anything that moves it starts it on.
+    if with_caret && crate::caret::visible(ui.ctx(), (field.min.x as i32, field.min.y as i32, edit.text(), edit.caret())) {
         caret(&p, x0 + caret_x, field, theme);
     }
 }
 
-/// The text cursor of a field we draw ourselves: a steady bar (no
-/// blinking, which also suits "reduce motion").
+/// The text cursor of a field we draw ourselves.
 fn caret(painter: &Painter, x: f32, field: Rect, theme: &Theme) {
     let h = 15.0_f32.min(field.height() - 8.0);
     painter.vline(x, field.center().y - h / 2.0..=field.center().y + h / 2.0, Stroke::new(1.5_f32, theme.accent));

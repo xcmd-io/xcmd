@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod caret;
 mod cross_transfer;
 mod local_move;
 mod zip_writeback;

@@ -296,6 +296,59 @@ pub fn right(doc: &mut Doc, x: u64) -> Result<u64, Missing> {
     })
 }
 
+/// What a character is for moving by words: space, a word's (letters,
+/// digits, `_`), or anything else (punctuation and symbols, each run of
+/// them a word of its own).
+fn class(c: char) -> u8 {
+    if c.is_whitespace() {
+        0
+    } else if c.is_alphanumeric() || c == '_' {
+        1
+    } else {
+        2
+    }
+}
+
+/// Ctrl+→: the start of the next word after `x` (past the word and the
+/// spaces after it); at a line's end, the next line's start.
+pub fn word_right(doc: &mut Doc, x: u64) -> Result<u64, Missing> {
+    let (row, lay, rel) = locate(doc, x)?;
+    let (cells, mut i) = (&lay.cells, lay.index_of(rel));
+    if i >= cells.len() {
+        return right(doc, x);
+    }
+    let k = class(cells[i].ch);
+    if k != 0 {
+        while i < cells.len() && class(cells[i].ch) == k {
+            i += 1;
+        }
+    }
+    while i < cells.len() && class(cells[i].ch) == 0 {
+        i += 1;
+    }
+    Ok(row + u64::from(lay.rel_at(i)))
+}
+
+/// Ctrl+←: the start of the word before `x` (back over spaces, then the
+/// word); at a line's start, the previous line's end.
+pub fn word_left(doc: &mut Doc, x: u64) -> Result<u64, Missing> {
+    let (row, lay, rel) = locate(doc, x)?;
+    let (cells, mut i) = (&lay.cells, lay.index_of(rel));
+    if i == 0 {
+        return left(doc, x);
+    }
+    while i > 0 && class(cells[i - 1].ch) == 0 {
+        i -= 1;
+    }
+    if i > 0 {
+        let k = class(cells[i - 1].ch);
+        while i > 0 && class(cells[i - 1].ch) == k {
+            i -= 1;
+        }
+    }
+    Ok(row + u64::from(lay.rel_at(i)))
+}
+
 /// The start and the end of the text of the line `x` is in.
 pub fn line_bounds(doc: &mut Doc, x: u64) -> Result<(u64, u64), Missing> {
     let (row, lay, _) = locate(doc, x)?;
@@ -404,6 +457,36 @@ mod tests {
         assert_eq!(vertical(&mut d, 11, 1, 1, cols), Ok(15));
         assert_eq!(vertical(&mut d, 13, 1, 3, cols), Ok(17));
         assert_eq!(offset_in(&mut d, TextPos { row: 10, sub: 0 }, 9, cols), Ok(13), "the last cell of a line that wraps on");
+    }
+
+    #[test]
+    fn moves_by_words() {
+        let data = "one, two_2  (three)\n  four\n".as_bytes();
+        let mut d = doc_of(data);
+        let at = |s: &str| data.windows(s.len()).position(|w| w == s.as_bytes()).unwrap() as u64;
+        let mut x = 0;
+        let mut stops = vec![];
+        loop {
+            let n = word_right(&mut d, x).unwrap();
+            if n == x {
+                break;
+            }
+            stops.push(n);
+            x = n;
+        }
+        let want = [at(","), at("two"), at("(t"), at("three"), at(")"), at("\n  "), at("\n  ") + 1, at("four"), at("four") + 4];
+        assert_eq!(stops, want);
+        // And back, to the same stops before them.
+        let mut back = vec![];
+        loop {
+            let n = word_left(&mut d, x).unwrap();
+            if n == x {
+                break;
+            }
+            back.push(n);
+            x = n;
+        }
+        assert_eq!(back, [at("four"), at("\n  ") + 1, at("\n  "), at(")"), at("three"), at("(t"), at("two"), at(","), 0]);
     }
 
     #[test]
