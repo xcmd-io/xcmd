@@ -54,6 +54,13 @@ struct Job {
     cancelled: watch::Receiver<bool>,
     answers: mpsc::UnboundedReceiver<Answer>,
     q: u64,
+    commands: Option<mpsc::Receiver<Request>>,
+}
+
+struct Running {
+    cancelled: watch::Sender<bool>,
+    answers: mpsc::UnboundedSender<Answer>,
+    commands: Option<mpsc::Sender<Request>>,
 }
 
 impl Job {
@@ -117,8 +124,7 @@ fn main() -> io::Result<()> {
         .build()?;
     let clients = Arc::new(sftp::Clients::default());
     let writes = Arc::new(Mutex::new(HashMap::new()));
-    let mut jobs: HashMap<u64, (watch::Sender<bool>, mpsc::UnboundedSender<Answer>)> =
-        HashMap::new();
+    let mut jobs: HashMap<u64, Running> = HashMap::new();
     let (finished_tx, finished_rx) = std::sync::mpsc::channel();
     for line in io::stdin().lock().lines() {
         let line = zeroize::Zeroizing::new(line?);
@@ -136,6 +142,32 @@ fn main() -> io::Result<()> {
             }
         };
         match request {
+            request @ (Request::ShellInput { .. }
+            | Request::ShellResize { .. }
+            | Request::ShellCd { .. }) => {
+                let id = request.id();
+                if let Some(running) = jobs.get(&id) {
+                    if let Some(commands) = &running.commands {
+                        if commands.blocking_send(request).is_err() {
+                            let _ = running.cancelled.send(true);
+                            send(Response::error(id, "shell", "Shell control channel closed"));
+                        }
+                    } else {
+                        let _ = running.cancelled.send(true);
+                        send(Response::error(
+                            id,
+                            code::UNSUPPORTED,
+                            "Request is not a shell session",
+                        ));
+                    }
+                } else {
+                    send(Response::error(
+                        id,
+                        code::NOT_FOUND,
+                        "Shell session not found",
+                    ));
+                }
+            }
             Request::Hello { id, protocol } => {
                 if protocol != xcmd_protocol::PROTOCOL_VERSION {
                     send(Response::error(
@@ -151,8 +183,8 @@ fn main() -> io::Result<()> {
                 }
             }
             Request::Cancel { target, .. } => {
-                if let Some((cancelled, _)) = jobs.get(&target) {
-                    let _ = cancelled.send(true);
+                if let Some(running) = jobs.get(&target) {
+                    let _ = running.cancelled.send(true);
                 } else if writes.lock().unwrap().remove(&target).is_some() {
                     send(Response::error(target, code::CANCELLED, "Cancelled"));
                 }
@@ -164,8 +196,8 @@ fn main() -> io::Result<()> {
                 values,
                 ..
             } => {
-                if let Some((_, answers)) = jobs.get(&target) {
-                    if answers.send(Answer { q, choice, values }).is_err() {
+                if let Some(running) = jobs.get(&target) {
+                    if running.answers.send(Answer { q, choice, values }).is_err() {
                         eprintln!("xcmd-plugin-sftp: request {target} no longer accepts answers");
                     }
                 }
@@ -216,7 +248,16 @@ fn main() -> io::Result<()> {
                 }
                 let (cancelled, cancellation) = watch::channel(false);
                 let (answers, receiver) = mpsc::unbounded_channel();
-                jobs.insert(id, (cancelled, answers));
+                let (commands, command_receiver) = mpsc::channel(64);
+                let is_shell = matches!(request, Request::ShellOpen { .. });
+                jobs.insert(
+                    id,
+                    Running {
+                        cancelled,
+                        answers,
+                        commands: is_shell.then_some(commands),
+                    },
+                );
                 let clients = clients.clone();
                 let writes = writes.clone();
                 let finished = finished_tx.clone();
@@ -226,6 +267,7 @@ fn main() -> io::Result<()> {
                         cancelled: cancellation,
                         answers: receiver,
                         q: 0,
+                        commands: is_shell.then_some(command_receiver),
                     };
                     // Dropping an in-flight mutation can hide its result. Network operations
                     // finish first; cancellation is checked between operations instead.
@@ -237,8 +279,8 @@ fn main() -> io::Result<()> {
             }
         }
     }
-    for (cancelled, _) in jobs.values() {
-        let _ = cancelled.send(true);
+    for running in jobs.values() {
+        let _ = running.cancelled.send(true);
     }
     runtime.shutdown_timeout(std::time::Duration::from_secs(5));
     Ok(())

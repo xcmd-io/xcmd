@@ -35,6 +35,18 @@ struct FormState {
     changed: Instant,
 }
 
+#[derive(Clone)]
+enum Subscriber {
+    Worker(Sender<Response>),
+    Shell(mpsc::SyncSender<Response>),
+}
+
+impl Subscriber {
+    fn send(&self, response: Response) -> Result<(), mpsc::SendError<Response>> {
+        match self { Self::Worker(tx) => tx.send(response), Self::Shell(tx) => tx.send(response) }
+    }
+}
+
 struct StartingChild(Option<Child>);
 
 impl Drop for StartingChild {
@@ -63,7 +75,7 @@ pub struct PluginHost {
     event_tx: Sender<HostEvent>,
     waker: Waker,
     wake_pending: Arc<AtomicBool>,
-    replies: Arc<Mutex<HashMap<u64, Sender<Response>>>>,
+    replies: Arc<Mutex<HashMap<u64, Subscriber>>>,
     questions: Arc<Mutex<Questions>>,
     snapshot: Option<NamedTempFile>,
     ranges: Option<crate::range::RangeServer>,
@@ -72,13 +84,13 @@ pub struct PluginHost {
 pub struct Replies {
     host: Arc<PluginHost>,
     id: u64,
-    receiver: Receiver<Response>,
+    receiver: Option<Receiver<Response>>,
     finished: bool,
 }
 
 impl Replies {
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Response, RecvTimeoutError> {
-        let response = self.receiver.recv_timeout(timeout)?;
+        let response = self.receiver.as_ref().expect("active reply receiver").recv_timeout(timeout)?;
         self.finished = matches!(response, Response::Done { .. } | Response::Error { .. });
         Ok(response)
     }
@@ -96,6 +108,8 @@ impl Replies {
 
 impl Drop for Replies {
     fn drop(&mut self) {
+        // Release stream backpressure before acquiring the plugin's input lock.
+        drop(self.receiver.take());
         if !self.finished {
             self.host.cancel(self.id);
         }
@@ -127,7 +141,7 @@ impl PluginHost {
         let (tx, rx) = mpsc::channel();
         let event_tx = tx.clone();
         let host_waker = waker.clone();
-        let replies: Arc<Mutex<HashMap<u64, Sender<Response>>>> = Arc::default();
+        let replies: Arc<Mutex<HashMap<u64, Subscriber>>> = Arc::default();
         let subscriptions = replies.clone();
         let questions = Arc::new(Mutex::new(Questions::default()));
         let reader_questions = questions.clone();
@@ -171,15 +185,16 @@ impl PluginHost {
                                 questions.forms.remove(&r.id());
                             }
                         }
-                        if let Some(sender) = subscriptions.get(&r.id()) {
+                        if let Some(sender) = subscriptions.get(&r.id()).cloned() {
                             let finished = matches!(r, Response::Done { .. } | Response::Error { .. });
+                            let wake = finished || matches!(r, Response::ShellData { .. } | Response::ShellCwd { .. });
                             let id = r.id();
-                            let _ = sender.send(r);
                             drop(subscriptions);
+                            let _ = sender.send(r);
                             if finished {
                                 let _ = tx.send(HostEvent::RequestFinished(id));
-                                if !pending.swap(true, Ordering::AcqRel) { waker(); }
                             }
+                            if wake && !pending.swap(true, Ordering::AcqRel) { waker(); }
                             continue;
                         }
                         drop(subscriptions);
@@ -314,7 +329,13 @@ impl PluginHost {
     /// Sends a request whose responses are consumed by a background worker.
     pub fn request(self: &Arc<Self>, req: &Request) -> io::Result<Replies> {
         let id = req.id();
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = if matches!(req, Request::ShellOpen { .. }) {
+            let (tx, rx) = mpsc::sync_channel(32);
+            (Subscriber::Shell(tx), rx)
+        } else {
+            let (tx, rx) = mpsc::channel();
+            (Subscriber::Worker(tx), rx)
+        };
         let mut replies = self.replies.lock().unwrap_or_else(|e| e.into_inner());
         if replies.contains_key(&id) {
             return Err(io::Error::other("Plugin request ID is already in use"));
@@ -325,7 +346,7 @@ impl PluginHost {
             self.replies.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return Err(error);
         }
-        Ok(Replies { host: self.clone(), id, receiver, finished: false })
+        Ok(Replies { host: self.clone(), id, receiver: Some(receiver), finished: false })
     }
 
     /// Sends a `cancel` for request `target` (best effort).

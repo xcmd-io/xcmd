@@ -1,4 +1,4 @@
-//! Interactive local shell and its terminal screen.
+//! Interactive local and plugin-owned shells and their terminal screens.
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,16 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 use wezterm_term::{
     Alert, AlertHandler, KeyCode, KeyModifiers, Terminal, TerminalConfiguration, TerminalSize,
 };
+use xcmd_core::host::{PluginHost, Replies};
+use xcmd_protocol::{Request, Response};
+
+struct PluginPty {
+    host: Arc<PluginHost>,
+    replies: Replies,
+    id: u64,
+    finished: bool,
+    data_seen: bool,
+}
 
 #[derive(Debug)]
 struct Config;
@@ -125,6 +135,7 @@ impl CmdPrompt {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shell {
+    Plugin,
     PowerShell,
     Cmd,
     Bash,
@@ -165,13 +176,14 @@ fn shell_program() -> PathBuf {
 }
 
 pub struct LocalTerminal {
-    master: Box<dyn MasterPty + Send>,
-    child: Box<dyn Child + Send + Sync>,
+    master: Option<Box<dyn MasterPty + Send>>,
+    child: Option<Box<dyn Child + Send + Sync>>,
+    plugin: Option<PluginPty>,
     terminal: Terminal,
     output: mpsc::Receiver<Output>,
     alerts: mpsc::Receiver<Alert>,
     shell: Shell,
-    integration: tempfile::TempDir,
+    integration: Option<tempfile::TempDir>,
     marker: String,
     cmd_prompt: CmdPrompt,
     rows: u16,
@@ -180,6 +192,7 @@ pub struct LocalTerminal {
     dirty: bool,
     pub cwd: Option<String>,
     pub pending: Option<String>,
+    pub desired: Option<String>,
     sent: Option<String>,
     pub error: Option<String>,
     scroll: isize,
@@ -190,6 +203,89 @@ pub struct LocalTerminal {
 }
 
 impl LocalTerminal {
+    pub fn spawn_plugin(
+        host: Arc<PluginHost>,
+        path: &str,
+        ctx: egui::Context,
+    ) -> Result<Self, String> {
+        let id = host.next_id();
+        let replies = host
+            .request(&Request::ShellOpen {
+                id,
+                path: path.into(),
+                cols: 80,
+                rows: 24,
+            })
+            .map_err(|e| format!("Cannot start plugin shell: {e}"))?;
+        let (output_tx, output) = mpsc::sync_channel(32);
+        let (input_tx, input_rx) = mpsc::sync_channel::<Vec<u8>>(64);
+        let input_host = host.clone();
+        let input_ctx = ctx.clone();
+        let errors = output_tx.clone();
+        thread::Builder::new()
+            .name("xcmd-plugin-terminal-input".into())
+            .spawn(move || {
+                for bytes in input_rx {
+                    for chunk in bytes.chunks(8192) {
+                        if let Err(error) = input_host.send(&Request::ShellInput {
+                            id,
+                            data: STANDARD.encode(chunk),
+                        }) {
+                            let _ = errors.send(Output::WriteError(error.to_string()));
+                            input_ctx.request_repaint();
+                            return;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("Cannot start terminal input worker: {e}"))?;
+        let mut terminal = Terminal::new(
+            TerminalSize::default(),
+            Arc::new(Config),
+            "xcmd",
+            env!("CARGO_PKG_VERSION"),
+            Box::new(PtyWriter {
+                input: input_tx,
+                output: output_tx,
+                ctx: ctx.clone(),
+            }),
+        );
+        let (alerts_tx, alerts) = mpsc::channel();
+        terminal.set_notification_handler(Box::new(Alerts(alerts_tx)));
+        Ok(Self {
+            master: None,
+            child: None,
+            plugin: Some(PluginPty {
+                host,
+                replies,
+                id,
+                finished: false,
+                data_seen: false,
+            }),
+            terminal,
+            output,
+            alerts,
+            shell: Shell::Plugin,
+            integration: None,
+            marker: String::new(),
+            cmd_prompt: CmdPrompt::new("unused"),
+            rows: 24,
+            cols: 80,
+            ready: false,
+            dirty: false,
+            cwd: None,
+            pending: None,
+            desired: Some(path.into()),
+            sent: None,
+            error: None,
+            scroll: 0,
+            ctx,
+            started: Instant::now(),
+            prompt_seen: false,
+            prompt_warning: false,
+        })
+    }
+
     pub fn spawn(dir: &str, ctx: egui::Context) -> Result<Self, String> {
         Self::spawn_shell(dir, ctx, shell_program())
     }
@@ -295,13 +391,14 @@ impl LocalTerminal {
         terminal.set_notification_handler(Box::new(Alerts(alerts_tx)));
         ctx.request_repaint_after(Duration::from_secs(10));
         Ok(Self {
-            master: pair.master,
-            child,
+            master: Some(pair.master),
+            child: Some(child),
+            plugin: None,
             terminal,
             output,
             alerts,
             shell,
-            integration,
+            integration: Some(integration),
             cmd_prompt: CmdPrompt::new(&marker),
             marker,
             rows: 24,
@@ -310,6 +407,7 @@ impl LocalTerminal {
             dirty: false,
             cwd: None,
             pending: None,
+            desired: None,
             sent: None,
             error: None,
             scroll: 0,
@@ -322,6 +420,61 @@ impl LocalTerminal {
 
     pub fn poll(&mut self) -> Option<String> {
         let mut changed = None;
+        for _ in 0..32 {
+            let Some(plugin) = &mut self.plugin else {
+                break;
+            };
+            if plugin.finished {
+                break;
+            }
+            let response = match plugin.replies.recv_timeout(Duration::ZERO) {
+                Ok(response) => response,
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    plugin.finished = true;
+                    self.error = Some("Plugin shell connection closed".into());
+                    break;
+                }
+            };
+            match response {
+                Response::ShellData { data, .. } => {
+                    if !plugin.data_seen {
+                        plugin.data_seen = true;
+                        self.started = Instant::now();
+                        self.ctx.request_repaint_after(Duration::from_secs(10));
+                    }
+                    match (data.len() <= 16384).then(|| STANDARD.decode(data)) {
+                        Some(Ok(bytes)) if bytes.len() <= 8192 => {
+                            self.terminal.advance_bytes(bytes)
+                        }
+                        _ => {
+                            plugin.host.cancel(plugin.id);
+                            plugin.finished = true;
+                            self.error = Some("Plugin sent invalid terminal output".into());
+                        }
+                    }
+                }
+                Response::ShellCwd { path, .. } => {
+                    if let Some(path) = self.prompt(path) {
+                        changed = Some(path);
+                    }
+                }
+                Response::Done { .. } => {
+                    plugin.finished = true;
+                    self.error = Some("Terminal shell exited".into());
+                }
+                Response::Error { message, .. } => {
+                    plugin.finished = true;
+                    self.error = Some(message);
+                }
+                _ => {
+                    plugin.host.cancel(plugin.id);
+                    plugin.finished = true;
+                    self.error = Some("Plugin sent an unexpected shell response".into());
+                }
+            }
+            self.ctx.request_repaint();
+        }
         let mut drained = 0;
         for _ in 0..32 {
             let Ok(event) = self.output.try_recv() else {
@@ -343,12 +496,12 @@ impl LocalTerminal {
                 Output::End(Err(e)) => self.error = Some(format!("Terminal read failed: {e}")),
                 Output::WriteError(e) => self.error = Some(format!("Terminal write failed: {e}")),
             }
-            while let Ok(alert) = self.alerts.try_recv() {
-                if let Alert::SetUserVar { name, value } = alert {
-                    if name == self.marker {
-                        if let Some(path) = self.prompt(value) {
-                            changed = Some(path);
-                        }
+        }
+        while let Ok(alert) = self.alerts.try_recv() {
+            if let Alert::SetUserVar { name, value } = alert {
+                if self.plugin.is_none() && name == self.marker {
+                    if let Some(path) = self.prompt(value) {
+                        changed = Some(path);
                     }
                 }
             }
@@ -356,7 +509,8 @@ impl LocalTerminal {
         if drained == 32 {
             self.ctx.request_repaint();
         }
-        if !self.prompt_seen
+        if self.plugin.as_ref().is_none_or(|p| p.data_seen)
+            && !self.prompt_seen
             && !self.prompt_warning
             && self.started.elapsed() >= Duration::from_secs(10)
         {
@@ -367,6 +521,9 @@ impl LocalTerminal {
     }
 
     fn prompt(&mut self, path: String) -> Option<String> {
+        if self.prompt_seen && !self.ready {
+            self.dirty = false;
+        }
         self.ready = true;
         self.prompt_seen = true;
         if path.is_empty() {
@@ -377,7 +534,7 @@ impl LocalTerminal {
         if let Some(sent) = &sent {
             if self.pending.as_ref() == Some(sent) {
                 self.pending = None;
-                if !same_path(sent, &path) {
+                if !self.same_directory(sent, &path) {
                     self.error = Some(format!("Shell could not change directory to {sent}"));
                 }
             }
@@ -392,7 +549,11 @@ impl LocalTerminal {
         let Some(path) = self.pending.clone() else {
             return Ok(());
         };
-        if self.cwd.as_deref().is_some_and(|cwd| same_path(cwd, &path)) {
+        if self
+            .cwd
+            .as_deref()
+            .is_some_and(|cwd| self.same_directory(cwd, &path))
+        {
             self.pending = None;
             return Ok(());
         }
@@ -403,6 +564,15 @@ impl LocalTerminal {
             "-d"
         };
         let command = match self.shell {
+            Shell::Plugin => {
+                let plugin = self.plugin.as_ref().expect("plugin terminal transport");
+                if plugin.finished { return Err("Plugin shell has exited; restart the terminal".into()); }
+                plugin.host.send(&Request::ShellCd { id: plugin.id, path: path.clone() })
+                    .map_err(|e| format!("Cannot change shell directory: {e}"))?;
+                self.ready = false;
+                self.sent = Some(path);
+                return Ok(());
+            }
             Shell::PowerShell => format!("Set-Location -LiteralPath ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))"),
             Shell::Bash | Shell::Zsh => format!(
                 "__xcmd_dir=$(printf %s '{encoded}' | command base64 {decode}; printf .); cd -- \"${{__xcmd_dir%.}}\"; unset __xcmd_dir"
@@ -414,7 +584,7 @@ impl LocalTerminal {
                 if path.chars().any(char::is_control) || path.contains('"') {
                     return Err("Cannot synchronize this directory with cmd.exe".into());
                 }
-                let script = self.integration.path().join("change-directory.cmd");
+                let script = self.integration.as_ref().expect("local shell integration").path().join("change-directory.cmd");
                 let old_cp = format!("{}_CP", self.marker);
                 std::fs::write(
                     &script,
@@ -448,14 +618,27 @@ impl LocalTerminal {
         let cols = cols.max(1);
         let rows = rows.max(1);
         if (cols, rows) != (self.cols, self.rows) {
-            self.master
-                .resize(PtySize {
-                    rows,
-                    cols,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                })
-                .map_err(|e| format!("Cannot resize terminal: {e:#}"))?;
+            if let Some(master) = &self.master {
+                master
+                    .resize(PtySize {
+                        rows,
+                        cols,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    })
+                    .map_err(|e| format!("Cannot resize terminal: {e:#}"))?;
+            } else if let Some(plugin) = &self.plugin {
+                if !plugin.finished {
+                    plugin
+                        .host
+                        .send(&Request::ShellResize {
+                            id: plugin.id,
+                            cols,
+                            rows,
+                        })
+                        .map_err(|e| format!("Cannot resize plugin terminal: {e}"))?;
+                }
+            }
             self.terminal.resize(TerminalSize {
                 rows: rows as usize,
                 cols: cols as usize,
@@ -467,7 +650,21 @@ impl LocalTerminal {
         Ok(())
     }
 
+    fn same_directory(&self, a: &str, b: &str) -> bool {
+        if self.plugin.is_some() {
+            a == b
+        } else {
+            same_path(a, b)
+        }
+    }
+
     pub fn input(&mut self, events: &[egui::Event]) -> Result<(), String> {
+        if self.plugin.as_ref().is_some_and(|p| p.finished) {
+            return Err("Terminal shell has exited; restart the terminal".into());
+        }
+        if self.plugin.is_some() && !self.prompt_seen {
+            return Err("Plugin shell is still starting; wait for its prompt".into());
+        }
         let reset_scroll = events.iter().any(|event| {
             matches!(
                 event,
@@ -910,10 +1107,11 @@ fn terminal_key(key: egui::Key, modifiers: egui::Modifiers) -> Option<KeyCode> {
 
 impl Drop for LocalTerminal {
     fn drop(&mut self) {
-        match self.child.try_wait() {
+        let Some(child) = &mut self.child else { return };
+        match child.try_wait() {
             Ok(Some(_)) => {}
             Ok(None) => {
-                if let Err(e) = self.child.kill() {
+                if let Err(e) = child.kill() {
                     eprintln!("xcmd: cannot stop terminal shell: {e}");
                 }
             }
@@ -929,6 +1127,7 @@ fn configure_shell(
     marker: &str,
 ) -> Result<(), String> {
     match shell {
+        Shell::Plugin => return Err("Plugin shells are configured by their plugin".into()),
         Shell::PowerShell => {
             let script = format!(
                 "$global:__xcmd_prompt=(Get-Item function:prompt).ScriptBlock; function global:prompt {{ \
@@ -945,19 +1144,7 @@ fn configure_shell(
             cmd.env("XCMD_TERMINAL_CD", dir.join("change-directory.cmd"));
         }
         Shell::Bash => {
-            let cwd = if cfg!(windows) {
-                "cygpath -w -- \"$PWD\" | tr -d '\\n'"
-            } else {
-                "printf %s \"$PWD\""
-            };
-            let script = format!(
-                "if [ -f \"$HOME/.bashrc\" ]; then . \"$HOME/.bashrc\"; fi\n\
-                 __xcmd_prompt() {{ local s=$?; printf '\\033]1337;SetUserVar={marker}=%s\\007' \"$({cwd} | base64 | tr -d '\\n')\"; return \"$s\"; }}\n\
-                 case \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" in\n\
-                   'declare -a '*) PROMPT_COMMAND+=(__xcmd_prompt) ;;\n\
-                   *) PROMPT_COMMAND=\"${{PROMPT_COMMAND:+$PROMPT_COMMAND; }}__xcmd_prompt\" ;;\n\
-                 esac\n"
-            );
+            let script = xcmd_core::shell::bashrc(marker, cfg!(windows));
             let rc = dir.join("bashrc");
             std::fs::write(&rc, script)
                 .map_err(|e| format!("Cannot prepare bash integration: {e}"))?;
@@ -971,22 +1158,16 @@ fn configure_shell(
                 .unwrap_or_default();
             cmd.env("XCMD_ZDOTDIR", original);
             cmd.env("ZDOTDIR", dir);
-            std::fs::write(dir.join(".zshenv"), "if [[ -f \"$XCMD_ZDOTDIR/.zshenv\" ]]; then source \"$XCMD_ZDOTDIR/.zshenv\"; fi\nZDOTDIR=${XCMD_INTEGRATION_DIR}\n")
+            std::fs::write(dir.join(".zshenv"), xcmd_core::shell::ZSHENV)
                 .map_err(|e| format!("Cannot prepare zsh integration: {e}"))?;
             cmd.env("XCMD_INTEGRATION_DIR", dir);
-            let script = format!(
-                "ZDOTDIR=$XCMD_ZDOTDIR\nif [[ -f \"$ZDOTDIR/.zshrc\" ]]; then source \"$ZDOTDIR/.zshrc\"; fi\n\
-                 __xcmd_prompt() {{ local s=$?; printf '\\033]1337;SetUserVar={marker}=%s\\007' \"$(printf %s \"$PWD\" | base64 | tr -d '\\n')\"; return \"$s\"; }}\n\
-                 precmd_functions+=(__xcmd_prompt)\n"
-            );
+            let script = xcmd_core::shell::zshrc(marker);
             std::fs::write(dir.join(".zshrc"), script)
                 .map_err(|e| format!("Cannot prepare zsh integration: {e}"))?;
             cmd.arg("-i");
         }
         Shell::Fish => {
-            let script = format!(
-                "function __xcmd_prompt --on-event fish_prompt; set -l s $status; printf '\\e]1337;SetUserVar={marker}=%s\\a' (printf %s $PWD | base64 | string join ''); return $s; end"
-            );
+            let script = xcmd_core::shell::fish_init(marker);
             cmd.args(["-i", "-C", &script]);
         }
     }
@@ -1305,6 +1486,66 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn returning_from_interactive_program_restores_directory_sync() {
+        let base = tempfile::tempdir().unwrap();
+        let target = base.path().join("after program");
+        std::fs::create_dir(&target).unwrap();
+        let mut term = LocalTerminal::spawn_shell(
+            base.path().to_str().unwrap(),
+            egui::Context::default(),
+            "powershell.exe".into(),
+        )
+        .unwrap();
+        term.terminal = Terminal::new(
+            TerminalSize::default(),
+            Arc::new(Config),
+            "xcmd",
+            "test",
+            Box::new(io::sink()),
+        );
+        term.prompt(base.path().to_str().unwrap().to_owned());
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        term.input(&[
+            key(egui::Key::Enter),
+            key(egui::Key::ArrowDown),
+            key(egui::Key::F10),
+        ])
+        .unwrap();
+        term.pending = Some(target.to_str().unwrap().to_owned());
+        term.sync().unwrap();
+        assert!(term.sent.is_none(), "must wait for the program to return");
+        term.prompt(base.path().to_str().unwrap().to_owned());
+        term.sync().unwrap();
+        assert_eq!(term.sent.as_deref(), target.to_str());
+        term.prompt(target.to_str().unwrap().to_owned());
+        assert!(
+            term.pending.is_none(),
+            "program input must not block synchronization"
+        );
+        assert!(same_path(
+            term.cwd.as_deref().unwrap(),
+            target.to_str().unwrap()
+        ));
+        term.input(&[egui::Event::Text("unfinished".into())])
+            .unwrap();
+        term.prompt(target.to_str().unwrap().to_owned());
+        term.pending = Some(base.path().to_str().unwrap().to_owned());
+        term.sync().unwrap();
+        assert!(
+            term.sent.is_none(),
+            "prompt redraw must not discard unfinished input"
+        );
+        assert!(term.pending.is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn powershell_sync_waits_until_command_finishes() {
         let base = tempfile::tempdir().unwrap();
         let target = base.path().join("quotes' ! %PATH% & folder");
@@ -1401,17 +1642,207 @@ mod tests {
             },
         ])
         .unwrap();
-        wait_for(&mut term, |term| term.ready);
-        let screen = term.terminal.screen();
-        let lines = screen
-            .lines_in_phys_range(0..screen.scrollback_rows() + screen.physical_rows)
-            .iter()
-            .map(|line| line.as_str().to_string())
-            .collect::<Vec<_>>();
-        assert!(
-            lines.iter().any(|line| line.trim_end().ends_with("437")),
-            "cmd code page was not restored: {lines:?}"
-        );
+        wait_for(&mut term, |term| {
+            let screen = term.terminal.screen();
+            screen
+                .lines_in_phys_range(0..screen.scrollback_rows() + screen.physical_rows)
+                .iter()
+                .any(|line| line.as_str().trim_end().ends_with("437"))
+        });
+    }
+
+    #[test]
+    fn remote_bash_changes_directory_without_echo_or_history() {
+        let bash = PathBuf::from(if cfg!(windows) {
+            r"C:\Program Files\Git\bin\bash.exe"
+        } else {
+            "/bin/bash"
+        });
+        if !bash.is_file() {
+            eprintln!("Skipping remote Bash PTY test: bash unavailable");
+            return;
+        }
+        struct StopChild(Box<dyn Child + Send + Sync>);
+        impl Drop for StopChild {
+            fn drop(&mut self) {
+                if self.0.try_wait().unwrap().is_none() {
+                    self.0.kill().unwrap();
+                }
+            }
+        }
+        for vi in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            if vi {
+                std::fs::write(home.path().join(".bashrc"), "set -o vi\n").unwrap();
+            }
+            let target = home.path().join("quiet ' quote $HOME");
+            std::fs::create_dir(&target).unwrap();
+            let target = target.to_str().unwrap().replace('\\', "/");
+            let pair = native_pty_system()
+                .openpty(PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .unwrap();
+            let mut command = CommandBuilder::new(&bash);
+            command.args(["-c", &xcmd_core::shell::remote_command("/", "test")]);
+            command.cwd(home.path());
+            command.env("TERM", "xterm-256color");
+            command.env("HOME", home.path().to_str().unwrap().replace('\\', "/"));
+            command.env("SHELL", "/bin/bash");
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let mut writer = pair.master.take_writer().unwrap();
+            let mut child = StopChild(pair.slave.spawn_command(command).unwrap());
+            drop(pair.slave);
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let mut bytes = [0; 8192];
+                loop {
+                    match reader.read(&mut bytes) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if tx.send(bytes[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = tx.send(format!("PTY read error: {error}").into_bytes());
+                            break;
+                        }
+                    }
+                }
+            });
+            let mut cwd = xcmd_core::shell::Prompt::new("test");
+            let mut control = xcmd_core::shell::Prompt::new("test_CD");
+            let mut output = Vec::new();
+            let mut quiet = false;
+            if cfg!(windows) {
+                // Raw PTY tests must answer ConPTY's inherited-cursor handshake.
+                writer.write_all(b"\x1b[1;1R").unwrap();
+                writer.flush().unwrap();
+            }
+            loop {
+                let bytes = rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "Initial remote Bash prompt: {error}; child={:?}; {}",
+                            child.0.try_wait().unwrap(),
+                            String::from_utf8_lossy(&output)
+                        )
+                    });
+                output.extend_from_slice(&bytes);
+                quiet |= control
+                    .feed(&bytes)
+                    .iter()
+                    .any(|value| STANDARD.decode(value).unwrap() == b"bash");
+                if !cwd.feed(&bytes).is_empty() {
+                    break;
+                }
+            }
+            assert!(
+                quiet,
+                "Bash must advertise its installed quiet binding: {}",
+                String::from_utf8_lossy(&output)
+            );
+            let encoded = STANDARD.encode(&target);
+            writer
+                .write_all(&xcmd_core::shell::bash_cd(&target))
+                .unwrap();
+            writer.flush().unwrap();
+            loop {
+                let bytes = rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "Directory change prompt: {error}; {}",
+                            String::from_utf8_lossy(&output)
+                        )
+                    });
+                output.extend_from_slice(&bytes);
+                if let Some(path) = cwd.feed(&bytes).last() {
+                    let path = String::from_utf8(STANDARD.decode(path).unwrap()).unwrap();
+                    assert!(path.ends_with("/quiet ' quote $HOME"), "{path}");
+                    break;
+                }
+            }
+            writer
+                .write_all(&xcmd_core::shell::bash_cd(&format!("{target}/missing")))
+                .unwrap();
+            writer.flush().unwrap();
+            loop {
+                let bytes = rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "Failed directory change prompt: {error}; {}",
+                            String::from_utf8_lossy(&output)
+                        )
+                    });
+                output.extend_from_slice(&bytes);
+                if let Some(path) = cwd.feed(&bytes).last() {
+                    let path = String::from_utf8(STANDARD.decode(path).unwrap()).unwrap();
+                    assert!(path.ends_with("/quiet ' quote $HOME"), "{path}");
+                    break;
+                }
+            }
+            writer
+                .write_all(b"printf '\\nXCMD_RESULT=%s\\n' \"$PWD\"; history; exit\r")
+                .unwrap();
+            writer.flush().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let status = loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    break status;
+                }
+                if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(100)) {
+                    output.extend_from_slice(&bytes);
+                }
+                assert!(Instant::now() < deadline, "Remote Bash did not exit");
+            };
+            assert!(status.success());
+            drop(pair.master);
+            while let Ok(bytes) = rx.recv_timeout(Duration::from_secs(1)) {
+                output.extend_from_slice(&bytes);
+            }
+            let mut terminal = Terminal::new(
+                TerminalSize {
+                    rows: 24,
+                    cols: 200,
+                    ..Default::default()
+                },
+                Arc::new(Config),
+                "xcmd",
+                "test",
+                Box::new(io::sink()),
+            );
+            terminal.advance_bytes(&output);
+            let screen = terminal.screen();
+            let output = screen
+                .lines_in_phys_range(0..screen.scrollback_rows() + screen.physical_rows)
+                .iter()
+                .map(|line| line.as_str().to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                output.contains("XCMD_RESULT=") && output.contains("/quiet ' quote $HOME"),
+                "{output}"
+            );
+            assert!(
+                !output.contains(&encoded),
+                "Control payload was echoed: {output}"
+            );
+            assert!(
+                !output.contains("cd --"),
+                "Directory command was echoed or added to history: {output}"
+            );
+            assert!(
+                output.contains("No such file or directory"),
+                "Directory errors must remain visible: {output}"
+            );
+        }
     }
 
     #[cfg(windows)]

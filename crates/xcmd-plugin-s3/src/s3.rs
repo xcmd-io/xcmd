@@ -2276,7 +2276,8 @@ pub async fn handle(
             )
             .await
         }
-        Request::Details { .. } | Request::Size { .. } | Request::FormAnswer { .. } => Err(Failure::new(
+        Request::Details { .. } | Request::Size { .. } | Request::FormAnswer { .. }
+        | Request::ShellOpen { .. } | Request::ShellInput { .. } | Request::ShellResize { .. } | Request::ShellCd { .. } => Err(Failure::new(
             code::UNSUPPORTED,
             "Operation is not supported",
         )),

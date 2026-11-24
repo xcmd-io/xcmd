@@ -83,7 +83,7 @@ The plugin may send `progress` while initializing before its response:
 | sep      | Path separator                                                  |
 | home     | Path to open first                                              |
 | columns  | The columns, in display order (see below)                      |
-| ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for conditional staged writes, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots` if it offers places for the drive menu, and `size` if it can add up folder sizes |
+| ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for conditional staged writes, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots` if it offers places for the drive menu, `shell` for plugin-owned interactive PTYs, and `size` if it can add up folder sizes |
 | names    | Which names it accepts for new and renamed items (see below)    |
 | local    | `true`: its paths are paths in this computer's file system (default `false`). xcmd then opens files with the system's default app itself, and lets items be dragged into other programs |
 
@@ -390,6 +390,46 @@ Responses: the new item (the first level, if there are several) as one
 If the whole path already exists the answer is an `exists` error. (xcmd then
 puts the cursor on that folder.) A file in the way of a level is `exists`
 too.
+
+### Plugin-owned interactive shells
+
+Announce `"shell"` in the `hello` response's `ops`. During each `list`,
+after `location`, send a shell selection for that normalized path:
+
+```json
+{"id":1,"type":"shell_context","path":"/server/docs","key":"opaque-connection-key"}
+{"id":2,"type":"shell_context","path":"/"}
+```
+
+The opaque key is scoped to the plugin instance and selects a retained
+terminal; omitting it (or setting it to `null`) disables the terminal at that
+location. The plugin controls how locations share a shell, and should change
+the key when connection configuration changes. Older plugins without this
+capability keep their existing behavior.
+
+```json
+{"id":80,"op":"shell_open","path":"/server/docs","cols":120,"rows":40}
+{"id":80,"type":"shell_data","data":"JCA="}
+{"id":80,"type":"shell_cwd","path":"/server/docs"}
+{"id":80,"op":"shell_input","data":"bHMN"}
+{"id":80,"op":"shell_resize","cols":100,"rows":30}
+{"id":80,"op":"shell_cd","path":"/server/src"}
+{"id":81,"op":"cancel","target":80}
+```
+
+`shell_open` stays active until `done` or `error`. Input, resize, and directory
+controls reuse that shell's id, with no separate acknowledgment; failures end
+the shell with `error`. Dimensions are positive 16-bit integers. Input and
+output are base64-encoded byte chunks of at most 8192 decoded bytes.
+`shell_cwd` reports a ready prompt and its current directory in the plugin's
+path syntax, allowing xcmd to navigate the active pane. xcmd sends `shell_cd`
+only at a ready prompt with no unfinished input, and waits for the next
+directory report before considering the change complete.
+
+The plugin owns authentication, connection selection, PTY creation, and
+directory translation. Cancellation closes only the shell, not other work
+using its connection. xcmd uses the same terminal renderer and shortcuts as
+for local shells.
 
 ### `rename` — rename an item in its folder
 

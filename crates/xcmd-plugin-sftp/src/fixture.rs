@@ -68,6 +68,12 @@ struct Fixture {
     files: Arc<Mutex<BTreeMap<String, Option<Vec<u8>>>>>,
     passwords: Arc<AtomicUsize>,
     reads: Arc<AtomicUsize>,
+    shell_commands: Arc<Mutex<Vec<String>>>,
+    shell_input: Arc<Mutex<Vec<Vec<u8>>>>,
+    pty_sizes: Arc<Mutex<Vec<(u32, u32)>>>,
+    shell_started: Arc<tokio::sync::Notify>,
+    users: Arc<Mutex<Vec<String>>>,
+    native_auth: Arc<AtomicBool>,
 }
 
 impl russh::server::Server for Fixture {
@@ -88,12 +94,22 @@ struct Ssh {
 impl russh::server::Handler for Ssh {
     type Error = russh::Error;
 
+    async fn auth_none(&mut self, user: &str) -> std::result::Result<Auth, Self::Error> {
+        Ok(if self.fixture.native_auth.load(Ordering::Relaxed) {
+            self.fixture.users.lock().unwrap().push(user.into());
+            Auth::Accept
+        } else {
+            Auth::reject()
+        })
+    }
+
     async fn auth_password(
         &mut self,
-        _: &str,
+        user: &str,
         password: &str,
     ) -> std::result::Result<Auth, Self::Error> {
         self.fixture.passwords.fetch_add(1, Ordering::Relaxed);
+        self.fixture.users.lock().unwrap().push(user.into());
         Ok(if password == "fixture-password" {
             Auth::Accept
         } else {
@@ -126,6 +142,93 @@ impl russh::server::Handler for Ssh {
             listed: HashSet::new(),
         };
         tokio::spawn(russh_sftp::server::run(channel.into_stream(), handler));
+        Ok(())
+    }
+
+    async fn pty_request(
+        &mut self,
+        id: ChannelId,
+        term: &str,
+        cols: u32,
+        rows: u32,
+        _: u32,
+        _: u32,
+        _: &[(russh::Pty, u32)],
+        session: &mut SshSession,
+    ) -> std::result::Result<(), Self::Error> {
+        assert_eq!(term, "xterm-256color");
+        self.fixture.pty_sizes.lock().unwrap().push((cols, rows));
+        session.channel_success(id)?;
+        Ok(())
+    }
+
+    async fn window_change_request(
+        &mut self,
+        _: ChannelId,
+        cols: u32,
+        rows: u32,
+        _: u32,
+        _: u32,
+        _: &mut SshSession,
+    ) -> std::result::Result<(), Self::Error> {
+        self.fixture.pty_sizes.lock().unwrap().push((cols, rows));
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        id: ChannelId,
+        command: &[u8],
+        session: &mut SshSession,
+    ) -> std::result::Result<(), Self::Error> {
+        self.fixture
+            .shell_commands
+            .lock()
+            .unwrap()
+            .push(String::from_utf8(command.to_vec()).unwrap());
+        session.channel_success(id)?;
+        let mut channel = self.channels.remove(&id).unwrap();
+        let fixture = self.fixture.clone();
+        tokio::spawn(async move {
+            if fixture.native_auth.load(Ordering::Relaxed) {
+                channel
+                    .data_bytes(b"\x1b]1337;SetUserVar=XCMD_SHELL_CD=YmF".to_vec())
+                    .await
+                    .unwrap();
+                channel.data_bytes(b"zaA==\x07".to_vec()).await.unwrap();
+            }
+            channel
+                .data_bytes(b"SSH fixture\r\n\x1b]1337;SetUserVar=XCMD_SHELL=Lw==\x07$ ".to_vec())
+                .await
+                .unwrap();
+            fixture.shell_started.notify_one();
+            while let Some(message) = channel.wait().await {
+                match message {
+                    russh::ChannelMsg::Data { data } => {
+                        fixture.shell_input.lock().unwrap().push(data.to_vec());
+                        if data.as_ref() == b"exit\r" {
+                            channel.exit_status(0).await.unwrap();
+                            channel.close().await.unwrap();
+                            break;
+                        }
+                        let path = if data.starts_with(b"cd -- ")
+                            || data.starts_with(xcmd_core::shell::BASH_CD_KEY.as_bytes())
+                        {
+                            "/changed"
+                        } else {
+                            "/"
+                        };
+                        let prompt = format!(
+                            "\r\n\x1b]1337;SetUserVar=XCMD_SHELL={}\x07$ ",
+                            base64::engine::general_purpose::STANDARD.encode(path)
+                        );
+                        channel.data_bytes(prompt.into_bytes()).await.unwrap();
+                    }
+                    russh::ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+        });
         Ok(())
     }
 }
@@ -354,6 +457,18 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             String::from_utf8_lossy(&output.stderr)
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
+        if std::env::var_os("XCMD_TEST_NATIVE_SFTP").is_some() {
+            assert!(stdout.contains("XCMD_NATIVE_SHELL_OK"));
+        }
+        let shell_responses: Vec<_> = stdout
+            .lines()
+            .filter_map(|line| Response::from_line(line).ok())
+            .filter(|r| matches!(r, Response::ShellData { .. } | Response::ShellCwd { .. }))
+            .collect();
+        for (id, name) in [(80, "server"), (81, "other")] {
+            assert!(shell_responses.iter().any(|r| matches!(r, Response::ShellCwd { id: actual, path } if *actual == id && path == &format!("/{name}/changed"))));
+            assert!(shell_responses.iter().any(|r| matches!(r, Response::ShellData { id: actual, data } if *actual == id && base64::engine::general_purpose::STANDARD.decode(data).unwrap().starts_with(b"SSH fixture"))));
+        }
         let roots: Vec<_> = stdout
             .lines()
             .filter_map(|line| Response::from_line(line).ok())
@@ -472,6 +587,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
         let mut create_job = Job {
             id: 0,
             cancelled: create_cancelled,
+            commands: None,
             answers: create_receiver,
             q: 0,
         };
@@ -527,6 +643,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
         let mut job = Job {
             id: 1,
             cancelled,
+            commands: None,
             answers: receiver,
             q: 0,
         };
@@ -666,6 +783,312 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             .unwrap();
         assert!(slot.lock().await.is_some());
         assert_eq!(job.q, 2);
+        let auth_count = fixture.passwords.load(Ordering::Relaxed);
+        assert_eq!(
+            handle(
+                Request::ShellOpen {
+                    id: 80,
+                    path: "/".into(),
+                    cols: 80,
+                    rows: 24
+                },
+                &clients,
+                &Writes::default(),
+                &mut job
+            )
+            .await
+            .unwrap_err()
+            .code,
+            code::UNSUPPORTED
+        );
+        for (id, name) in [(80, "server"), (81, "other")] {
+            if name == "other" {
+                let other = Connection {
+                    username: "other-user".into(),
+                    ..cached.connection.clone()
+                };
+                connections::insert(name, &other).unwrap();
+                connections::save_password(&other, "fixture-password")
+                    .await
+                    .unwrap();
+            }
+            let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+            let (_answers, answers) = mpsc::unbounded_channel();
+            let (controls, commands) = mpsc::channel(64);
+            for command in [
+                Request::ShellInput {
+                    id,
+                    data: base64::engine::general_purpose::STANDARD.encode("hello\r"),
+                },
+                Request::ShellResize {
+                    id,
+                    cols: 120,
+                    rows: 40,
+                },
+                Request::ShellCd {
+                    id,
+                    path: format!("/{name}/a 'quote'"),
+                },
+                Request::ShellInput {
+                    id,
+                    data: base64::engine::general_purpose::STANDARD.encode("exit\r"),
+                },
+            ] {
+                controls.send(command).await.unwrap();
+            }
+            let mut shell_job = Job {
+                id,
+                cancelled,
+                answers,
+                commands: Some(commands),
+                q: 0,
+            };
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                handle(
+                    Request::ShellOpen {
+                        id,
+                        path: format!("/{name}"),
+                        cols: 80,
+                        rows: 24,
+                    },
+                    &clients,
+                    &Writes::default(),
+                    &mut shell_job,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                shell_job.q, 0,
+                "Shell must reuse SFTP configuration, trust and credentials"
+            );
+            if name == "server" {
+                assert_eq!(
+                    fixture.passwords.load(Ordering::Relaxed),
+                    auth_count,
+                    "An SSH PTY must reuse the authenticated SFTP connection"
+                );
+            } else {
+                assert_eq!(fixture.users.lock().unwrap().last().unwrap(), "other-user");
+                connections::remove("other").await.unwrap();
+            }
+        }
+        assert!(fixture.pty_sizes.lock().unwrap().contains(&(120, 40)));
+        assert_eq!(
+            fixture.shell_commands.lock().unwrap().as_slice(),
+            &[
+                xcmd_core::shell::remote_command("/", "XCMD_SHELL"),
+                xcmd_core::shell::remote_command("/", "XCMD_SHELL"),
+            ]
+        );
+        assert!(fixture
+            .shell_input
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|data| data.as_slice() == b"cd -- '/a '\"'\"'quote'\"'\"''\r"));
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let (_answers, answers) = mpsc::unbounded_channel();
+        let (_controls, commands) = mpsc::channel(64);
+        let mut shell_job = Job {
+            id: 82,
+            cancelled,
+            answers,
+            commands: Some(commands),
+            q: 0,
+        };
+        // Consume earlier starts before waiting for the channel being cancelled.
+        tokio::time::timeout(Duration::from_secs(5), fixture.shell_started.notified())
+            .await
+            .unwrap();
+        let started = fixture.shell_started.notified();
+        let request = Request::ShellOpen {
+            id: 82,
+            path: "/server".into(),
+            cols: 80,
+            rows: 24,
+        };
+        let writes = Writes::default();
+        let running = handle(request, &clients, &writes, &mut shell_job);
+        tokio::pin!(running);
+        tokio::select! {
+            _ = started => {}
+            result = &mut running => panic!("Shell exited before cancellation: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("Shell never started"),
+        }
+        cancel.send(true).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), &mut running)
+                .await
+                .unwrap()
+                .unwrap_err()
+                .code,
+            code::CANCELLED
+        );
+        assert!(
+            slot.lock().await.is_some(),
+            "Cancelling a shell must not discard the SFTP session"
+        );
+        if let Some(executable) = std::env::var_os("XCMD_TEST_NATIVE_SFTP") {
+            // This fixture-only authentication avoids touching the real OS credential store.
+            fixture.native_auth.store(true, Ordering::Relaxed);
+            let host = Arc::new(
+                xcmd_core::host::PluginHost::spawn(
+                    std::process::Command::new(executable),
+                    Arc::new(|| {}),
+                )
+                .unwrap(),
+            );
+            assert!(host.info.supports(op::SHELL));
+            let id = host.next_id();
+            let mut listed = host
+                .request(&Request::List {
+                    id,
+                    path: "/server".into(),
+                    base: None,
+                })
+                .unwrap();
+            let mut context = None;
+            loop {
+                match listed.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    Response::ShellContext { key, .. } => context = key,
+                    Response::Done { .. } => break,
+                    Response::Error { message, .. } => panic!("{message}"),
+                    _ => {}
+                }
+            }
+            assert!(context.is_some());
+            let id = host.next_id();
+            let mut replies = host
+                .request(&Request::ShellOpen {
+                    id,
+                    path: "/server".into(),
+                    cols: 90,
+                    rows: 25,
+                })
+                .unwrap();
+            loop {
+                match replies.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    Response::ShellCwd { path, .. } => {
+                        assert_eq!(path, "/server");
+                        break;
+                    }
+                    Response::ShellData { .. } => {}
+                    other => panic!("Unexpected shell startup: {other:?}"),
+                }
+            }
+            host.send(&Request::ShellInput {
+                id,
+                data: base64::engine::general_purpose::STANDARD.encode("native\r"),
+            })
+            .unwrap();
+            host.send(&Request::ShellResize {
+                id,
+                cols: 110,
+                rows: 35,
+            })
+            .unwrap();
+            host.send(&Request::ShellCd {
+                id,
+                path: "/server/changed".into(),
+            })
+            .unwrap();
+            loop {
+                match replies.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    Response::ShellCwd { path, .. } if path == "/server/changed" => break,
+                    Response::ShellData { .. } | Response::ShellCwd { .. } => {}
+                    other => panic!("Unexpected shell response: {other:?}"),
+                }
+            }
+            assert!(fixture.pty_sizes.lock().unwrap().contains(&(110, 35)));
+            assert!(fixture
+                .shell_input
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|data| data.as_slice() == b"native\r"));
+            assert!(
+                fixture
+                    .shell_input
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|data| data == &xcmd_core::shell::bash_cd("/changed")),
+                "The native plugin must use the advertised quiet directory control"
+            );
+            host.cancel(id);
+            loop {
+                match replies.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    Response::Error { code, .. } => {
+                        assert_eq!(code.as_deref(), Some(code::CANCELLED));
+                        break;
+                    }
+                    Response::ShellData { .. } | Response::ShellCwd { .. } => {}
+                    other => panic!("Unexpected cancellation: {other:?}"),
+                }
+            }
+            let id = host.next_id();
+            let mut read = host
+                .request(&Request::Read {
+                    id,
+                    path: "/server/upload".into(),
+                    offset: 0,
+                    length: 1,
+                    revision: None,
+                })
+                .unwrap();
+            assert!(matches!(
+                read.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Response::Data { .. }
+            ));
+            assert!(matches!(
+                read.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Response::Done { .. }
+            ));
+            xcmd_core::config::update(|table| {
+                table.get_mut("plugin").unwrap()["sftp"]["connections"]["server"]["username"] =
+                    "native-other".into();
+                Ok(())
+            })
+            .unwrap();
+            let id = host.next_id();
+            let mut changed = host
+                .request(&Request::List {
+                    id,
+                    path: "/server".into(),
+                    base: None,
+                })
+                .unwrap();
+            let mut new_context = None;
+            loop {
+                match changed.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    Response::ShellContext { key, .. } => new_context = key,
+                    Response::Done { .. } => break,
+                    Response::Error { message, .. } => panic!("{message}"),
+                    _ => {}
+                }
+            }
+            assert!(new_context.is_some());
+            assert_ne!(
+                new_context, context,
+                "Changing connection settings must select a different terminal"
+            );
+            assert_eq!(
+                fixture.users.lock().unwrap().last().unwrap(),
+                "native-other"
+            );
+            drop((changed, read, replies, listed, host));
+            xcmd_core::config::update(|table| {
+                table.get_mut("plugin").unwrap()["sftp"]["connections"]["server"]["username"] =
+                    cached.connection.username.clone().into();
+                Ok(())
+            })
+            .unwrap();
+            fixture.native_auth.store(false, Ordering::Relaxed);
+            println!("XCMD_NATIVE_SHELL_OK");
+        }
         let rename = Request::Rename {
             id: 1,
             path: "/".into(),
@@ -804,6 +1227,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             let mut job = Job {
                 id: 3,
                 cancelled,
+                commands: None,
                 answers: receiver,
                 q: 0,
             };

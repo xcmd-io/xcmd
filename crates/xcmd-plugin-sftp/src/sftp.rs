@@ -43,6 +43,7 @@ pub fn info() -> PluginInfo {
             op::DELETE,
             op::COPY,
             op::MOVE,
+            op::SHELL,
         ]
         .map(String::from)
         .to_vec(),
@@ -119,6 +120,28 @@ pub struct Clients {
 }
 
 impl Clients {
+    async fn session(
+        &self,
+        name: &str,
+        connection: &Connection,
+        job: &mut Job,
+    ) -> Result<tokio::sync::OwnedMutexGuard<Option<Session>>> {
+        let slot = self.slot(name).await;
+        let mut guard = tokio::select! {
+            guard = slot.lock_owned() => guard,
+            _ = job.cancelled.changed() => return Err(Failure::new(code::CANCELLED, "Cancelled")),
+        };
+        if guard
+            .as_ref()
+            .is_some_and(|s| s.ssh.is_closed() || s.connection != *connection)
+        {
+            *guard = None;
+        }
+        if guard.is_none() {
+            *guard = Some(connect(name, connection, job).await?);
+        }
+        Ok(guard)
+    }
     async fn slot(&self, name: &str) -> Arc<AsyncMutex<Option<Session>>> {
         self.sessions
             .lock()
@@ -736,6 +759,12 @@ pub async fn handle(
 ) -> Result<()> {
     job.check()?;
     let id = request.id();
+    if let Request::ShellOpen {
+        path, cols, rows, ..
+    } = &request
+    {
+        return shell(path, *cols, *rows, clients, job).await;
+    }
     match &request {
         Request::Roots { .. } => {
             send(Response::Roots {
@@ -755,6 +784,11 @@ pub async fn handle(
                 id,
                 path: "/".into(),
                 parent: None,
+            });
+            send(Response::ShellContext {
+                id,
+                path: "/".into(),
+                key: None,
             });
             let entries = connections::load()?
                 .into_keys()
@@ -890,20 +924,7 @@ pub async fn handle(
     let connection = connections::load()?
         .remove(name)
         .ok_or_else(|| Failure::new(code::NOT_FOUND, "SFTP connection not found"))?;
-    let slot = clients.slot(name).await;
-    let mut session_guard = tokio::select! {
-        session = slot.lock() => session,
-        _ = job.cancelled.changed() => return Err(Failure::new(code::CANCELLED, "Cancelled")),
-    };
-    if session_guard
-        .as_ref()
-        .is_some_and(|s| s.ssh.is_closed() || s.connection != connection)
-    {
-        *session_guard = None;
-    }
-    if session_guard.is_none() {
-        *session_guard = Some(connect(name, &connection, job).await?);
-    }
+    let mut session_guard = clients.session(name, &connection, job).await?;
     let session = session_guard.as_ref().unwrap();
     let sftp = &session.sftp;
     let remote = remote_path(remote);
@@ -916,6 +937,11 @@ pub async fn handle(
                     id,
                     path: normalized.clone(),
                     parent: parent(&normalized),
+                });
+                send(Response::ShellContext {
+                    id,
+                    path: normalized.clone(),
+                    key: Some(shell_key(name, &session.connection)),
                 });
                 let mut entries = Vec::new();
                 for item in sftp.read_dir(&canonical).await? {
@@ -1087,6 +1113,191 @@ pub async fn handle(
     {
         // Reconnect on the next request, never replay a possibly completed mutation.
         *session_guard = None;
+    }
+    result
+}
+
+fn shell_key(name: &str, connection: &Connection) -> String {
+    let mut digest = Sha256::new();
+    digest.update(connection.host.as_bytes());
+    digest.update([0]);
+    digest.update(connection.port.to_be_bytes());
+    digest.update(connection.username.as_bytes());
+    digest.update([0]);
+    digest.update(
+        connection
+            .host_key
+            .as_deref()
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    format!("{name}:{:x}", digest.finalize())
+}
+
+struct ShellPrompt {
+    cwd: xcmd_core::shell::Prompt,
+    control: xcmd_core::shell::Prompt,
+    quiet_cd: bool,
+}
+
+impl ShellPrompt {
+    fn new() -> Self {
+        Self {
+            cwd: xcmd_core::shell::Prompt::new("XCMD_SHELL"),
+            control: xcmd_core::shell::Prompt::new("XCMD_SHELL_CD"),
+            quiet_cd: false,
+        }
+    }
+}
+
+fn shell_output(id: u64, name: &str, bytes: &[u8], prompt: &mut ShellPrompt) -> Result<()> {
+    for chunk in bytes.chunks(8192) {
+        send(Response::ShellData {
+            id,
+            data: base64::engine::general_purpose::STANDARD.encode(chunk),
+        });
+        for value in prompt.control.feed(chunk) {
+            let mode = base64::engine::general_purpose::STANDARD
+                .decode(value)
+                .map_err(|_| Failure::new("shell", "Invalid shell directory control encoding"))?;
+            if mode != b"bash" {
+                return Err(Failure::new(
+                    "shell",
+                    "Invalid shell directory control mode",
+                ));
+            }
+            prompt.quiet_cd = true;
+        }
+        for value in prompt.cwd.feed(chunk) {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(value)
+                .map_err(|_| Failure::new("shell", "Invalid shell directory report"))?;
+            let path = String::from_utf8(decoded)
+                .map_err(|_| Failure::new("shell", "Shell directory is not UTF-8"))?;
+            if !path.starts_with('/') {
+                return Err(Failure::new("shell", "Shell directory is not absolute"));
+            }
+            send(Response::ShellCwd {
+                id,
+                path: normalize(&format!("/{name}{}", normalize(&path, None)?), None)?,
+            });
+        }
+    }
+    Ok(())
+}
+
+async fn shell_reply(
+    channel: &mut russh::Channel<client::Msg>,
+    name: &str,
+    prompt: &mut ShellPrompt,
+    job: &mut Job,
+) -> Result<()> {
+    loop {
+        let message = tokio::select! {
+            result = tokio::time::timeout(TIMEOUT, channel.wait()) => result.map_err(|_| Failure::new("shell", "SSH shell request timed out"))?,
+            _ = job.cancelled.changed() => return Err(Failure::new(code::CANCELLED, "Cancelled")),
+        };
+        match message {
+            Some(russh::ChannelMsg::Success) => return Ok(()),
+            Some(russh::ChannelMsg::Failure) => {
+                return Err(Failure::new(
+                    code::UNSUPPORTED,
+                    "SSH server refused an interactive shell or PTY",
+                ))
+            }
+            Some(
+                russh::ChannelMsg::Data { data } | russh::ChannelMsg::ExtendedData { data, .. },
+            ) => shell_output(job.id, name, &data, prompt)?,
+            None | Some(russh::ChannelMsg::Close | russh::ChannelMsg::Eof) => {
+                return Err(Failure::new("shell", "SSH shell closed during startup"))
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn shell(path: &str, cols: u16, rows: u16, clients: &Clients, job: &mut Job) -> Result<()> {
+    let path = normalize(path, None)?;
+    if path.chars().any(char::is_control) {
+        return Err(Failure::new(
+            code::INVALID_PATH,
+            "Shell paths cannot contain control characters",
+        ));
+    }
+    if path == "/" {
+        return Err(Failure::new(
+            code::UNSUPPORTED,
+            "Terminal unavailable for this location",
+        ));
+    }
+    if cols == 0 || rows == 0 {
+        return Err(Failure::new(
+            code::INVALID_PATH,
+            "Terminal dimensions must be positive",
+        ));
+    }
+    let (name, remote) = split(&path)?;
+    let connection = connections::load()?
+        .remove(name)
+        .ok_or_else(|| Failure::new(code::NOT_FOUND, "SFTP connection not found"))?;
+    let session = clients.session(name, &connection, job).await?;
+    let mut channel = network(session.as_ref().unwrap().ssh.channel_open_session()).await?;
+    drop(session);
+    let mut commands = job
+        .commands
+        .take()
+        .ok_or_else(|| Failure::new("shell", "Shell command receiver unavailable"))?;
+    let mut prompt = ShellPrompt::new();
+    let result = async {
+        network(channel.request_pty(true, "xterm-256color", cols.into(), rows.into(), 0, 0, &[])).await?;
+        shell_reply(&mut channel, name, &mut prompt, job).await?;
+        network(channel.exec(true, xcmd_core::shell::remote_command(&remote_path(remote), "XCMD_SHELL"))).await?;
+        shell_reply(&mut channel, name, &mut prompt, job).await?;
+        loop {
+            tokio::select! {
+                _ = job.cancelled.changed() => return Err(Failure::new(code::CANCELLED, "Cancelled")),
+                command = commands.recv() => match command {
+                    Some(Request::ShellInput { data, .. }) => {
+                        if data.len() > 16384 { return Err(Failure::new("shell", "Shell input chunk is too large")); }
+                        let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| Failure::new("shell", "Invalid shell input encoding"))?;
+                        if bytes.len() > 8192 { return Err(Failure::new("shell", "Shell input chunk is too large")); }
+                        network(channel.data_bytes(bytes)).await?;
+                    }
+                    Some(Request::ShellResize { cols, rows, .. }) => {
+                        if cols == 0 || rows == 0 { return Err(Failure::new("shell", "Terminal dimensions must be positive")); }
+                        network(channel.window_change(cols.into(), rows.into(), 0, 0)).await?;
+                    }
+                    Some(Request::ShellCd { path: dst, .. }) => {
+                        if dst.chars().any(char::is_control) {
+                            return Err(Failure::new(code::INVALID_PATH, "Shell paths cannot contain control characters"));
+                        }
+                        let dst = normalize(&dst, None)?;
+                        let (destination, remote) = split(&dst)?;
+                        if destination != name { return Err(Failure::new(code::INVALID_PATH, "Cannot change the connection of an existing shell")); }
+                        let bytes = if prompt.quiet_cd {
+                            xcmd_core::shell::bash_cd(&remote_path(remote))
+                        } else {
+                            format!("cd -- {}\r", xcmd_core::shell::quote(&remote_path(remote))).into_bytes()
+                        };
+                        network(channel.data_bytes(bytes)).await?;
+                    }
+                    None => return Err(Failure::new(code::CANCELLED, "Shell control channel closed")),
+                    _ => return Err(Failure::new("shell", "Invalid shell control request")),
+                },
+                message = channel.wait() => match message {
+                    Some(russh::ChannelMsg::Data { data } | russh::ChannelMsg::ExtendedData { data, .. }) => shell_output(job.id, name, &data, &mut prompt)?,
+                    Some(russh::ChannelMsg::ExitStatus { exit_status }) if exit_status != 0 => return Err(Failure::new("shell", format!("SSH shell exited with status {exit_status}"))),
+                    None | Some(russh::ChannelMsg::Close) => { done(job.id, None, None); return Ok(()); }
+                    _ => {}
+                }
+            }
+        }
+    }.await;
+    if let Err(error) = network(channel.close()).await {
+        if result.is_ok() {
+            return Err(error);
+        }
+        eprintln!("xcmd-plugin-sftp: shell cleanup failed: {}", error.message);
     }
     result
 }

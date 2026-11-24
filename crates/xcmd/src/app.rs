@@ -329,6 +329,9 @@ pub struct XcmdApp {
     /// Viewer windows (F3), each showing one file.
     viewers: Vec<ViewerWindow>,
     terminal: Option<crate::terminal::LocalTerminal>,
+    plugin_terminals: HashMap<(usize, String), crate::terminal::LocalTerminal>,
+    terminal_contexts: HashMap<u64, (String, Option<String>)>,
+    plugin_terminal_errors: HashMap<(usize, String), String>,
     terminal_expanded: bool,
     terminal_focus: bool,
     terminal_panel: Option<(u64, String)>,
@@ -512,6 +515,9 @@ impl XcmdApp {
             viewer_focus: false,
             viewers: Vec::new(),
             terminal: None,
+            plugin_terminals: HashMap::new(),
+            terminal_contexts: HashMap::new(),
+            plugin_terminal_errors: HashMap::new(),
             terminal_expanded: false,
             terminal_focus: false,
             terminal_panel: None,
@@ -853,6 +859,7 @@ impl XcmdApp {
             return;
         }
         let closed = self.sides[side].tabs.remove(tab);
+        self.terminal_contexts.remove(&closed.uid);
         if let Some(mount) = self.mounting.remove(&closed.uid) {
             mount.cancelled.store(true, Ordering::Release);
         }
@@ -1188,14 +1195,73 @@ impl XcmdApp {
         self.hosts[self.panel(self.active).plugin].as_ref().is_some_and(|h| h.info.local)
     }
 
-    fn terminal_enabled(&self) -> bool {
+    fn local_terminal_enabled(&self) -> bool {
         self.panel(self.active).plugin == LOCAL && self.plugin_is_local() && !self.panel(self.active).listing.path.is_empty()
     }
 
+    fn plugin_terminal_key(&self) -> Option<(usize, String)> {
+        let p = self.panel(self.active);
+        if !self.hosts[p.plugin].as_ref()?.info.supports(op::SHELL) { return None; }
+        let (path, key) = self.terminal_contexts.get(&p.uid)?;
+        (path == &p.listing.path).then(|| key.clone()).flatten().map(|key| (p.plugin, key))
+    }
+
+    fn terminal_enabled(&self) -> bool {
+        self.local_terminal_enabled() || self.plugin_terminal_key().is_some()
+    }
+
+    fn active_terminal(&mut self) -> Option<&mut crate::terminal::LocalTerminal> {
+        if self.local_terminal_enabled() { self.terminal.as_mut() }
+        else { let key = self.plugin_terminal_key()?; self.plugin_terminals.get_mut(&key) }
+    }
+
     fn update_terminal(&mut self, ctx: &egui::Context) {
-        let enabled = self.terminal_enabled();
+        self.update_local_terminal(ctx);
+        let key = self.plugin_terminal_key();
+        if let Some(key) = &key {
+            let path = self.panel(self.active).listing.path.clone();
+            if !self.plugin_terminals.contains_key(key) && !self.plugin_terminal_errors.contains_key(key)
+                && (self.settings.show_terminal || self.terminal_expanded)
+            {
+                let host = self.hosts[key.0].as_ref().expect("selected plugin shell host").clone();
+                match crate::terminal::LocalTerminal::spawn_plugin(host, &path, ctx.clone()) {
+                    Ok(terminal) => { self.plugin_terminals.insert(key.clone(), terminal); }
+                    Err(error) => {
+                        self.plugin_terminal_errors.insert(key.clone(), error.clone());
+                        self.toast(error);
+                    }
+                }
+            }
+            if let Some(terminal) = self.plugin_terminals.get_mut(key) {
+                if terminal.desired.as_deref() != Some(&path) {
+                    terminal.desired = Some(path.clone());
+                    terminal.pending = Some(path);
+                }
+            }
+        }
+        let mut changed = None;
+        let mut errors = Vec::new();
+        for (terminal_key, terminal) in &mut self.plugin_terminals {
+            let path = terminal.poll();
+            if Some(terminal_key) == key.as_ref() {
+                changed = path.filter(|_| terminal.pending.is_none());
+                if let Err(error) = terminal.sync() {
+                    terminal.pending = None;
+                    errors.push(error);
+                }
+            }
+            if let Some(error) = terminal.error.take() { errors.push(error); }
+        }
+        if let Some(path) = changed {
+            if self.panel(self.active).listing.path != path { self.navigate(self.active, path, None); }
+        }
+        for error in errors { self.toast(error); }
+    }
+
+    fn update_local_terminal(&mut self, ctx: &egui::Context) {
+        let enabled = self.local_terminal_enabled();
         if !enabled {
-            self.terminal_focus = false;
+            if !self.terminal_enabled() { self.terminal_focus = false; }
             self.terminal_panel = None;
         }
         if enabled && self.terminal.is_none() && self.terminal_start_error.is_none()
@@ -1240,9 +1306,10 @@ impl XcmdApp {
 
     fn show_terminal(&mut self, ui: &mut egui::Ui, expanded: bool, theme: &Theme) {
         let enabled = self.terminal_enabled();
+        let focused = self.terminal_focus;
         if enabled {
-            if let Some(terminal) = &mut self.terminal {
-                let response = terminal.show(ui, expanded, self.terminal_focus, theme);
+            if let Some(terminal) = self.active_terminal() {
+                let response = terminal.show(ui, expanded, focused, theme);
                 if response.clicked() {
                     self.terminal_focus = true;
                 }
@@ -1256,10 +1323,12 @@ impl XcmdApp {
                 return;
             }
         }
+        let start_error = if self.local_terminal_enabled() { self.terminal_start_error.as_ref() }
+            else { self.plugin_terminal_key().and_then(|key| self.plugin_terminal_errors.get(&key)) };
         let text = if !enabled {
             "Terminal unavailable for this location"
         } else {
-            self.terminal_start_error.as_deref().unwrap_or("Starting terminal…")
+            start_error.map(String::as_str).unwrap_or("Starting terminal…")
         };
         crate::terminal::show_message(ui, expanded, text, theme);
     }
@@ -1341,6 +1410,8 @@ impl XcmdApp {
                     self.plugin_forms.retain(|f| !(Arc::ptr_eq(&f.host, &host) && f.target == id));
                 }
                 HostEvent::Exited => {
+                    self.plugin_terminals.retain(|(owner, _), _| *owner != plugin);
+                    self.plugin_terminal_errors.retain(|(owner, _), _| *owner != plugin);
                     self.plugin_forms.retain(|f| !Arc::ptr_eq(&f.host, &host));
                     let message = format!("The {} plugin stopped unexpectedly", self.plugin_keys[plugin]);
                     self.plugin_errors[plugin] = Some(message.clone());
@@ -1418,6 +1489,8 @@ impl XcmdApp {
         }
         for plugin in 3..self.mount_parents.len() {
             if self.mount_parents[plugin].is_some() && !used.contains(&plugin) {
+                self.plugin_terminals.retain(|(owner, _), _| *owner != plugin);
+                self.plugin_terminal_errors.retain(|(owner, _), _| *owner != plugin);
                 self.hosts[plugin] = None;
                 self.mount_parents[plugin] = None;
                 self.cache.retain(|(cached_plugin, _)| *cached_plugin != plugin);
@@ -1428,6 +1501,13 @@ impl XcmdApp {
     fn handle_response(&mut self, resp: Response) {
         let Some(&plugin) = self.request_plugins.get(&resp.id()) else { return };
         match resp {
+            Response::ShellContext { id, path, key } => {
+                if let Some(&Pending::List(uid)) = self.pending.get(&id) {
+                    if self.tab_by_uid(uid).is_some_and(|p| p.plugin == plugin && p.listing.path == path) {
+                        self.terminal_contexts.insert(uid, (path, key));
+                    }
+                }
+            }
             Response::Location { id, path, parent } => {
                 // The plugin's normalized form of the requested path.
                 if let Some(&Pending::List(uid)) = self.pending.get(&id) {
@@ -1588,7 +1668,8 @@ impl XcmdApp {
                     self.drives.set(plugin, group, path, items);
                 }
             }
-            Response::Hello { .. } | Response::Data { .. } | Response::WriteReady { .. } | Response::Form { .. } => {}
+            Response::Hello { .. } | Response::Data { .. } | Response::WriteReady { .. } | Response::Form { .. }
+            | Response::ShellData { .. } | Response::ShellCwd { .. } => {}
         }
     }
 
@@ -3434,6 +3515,7 @@ impl XcmdApp {
             CommandId::ToggleTerminal => {
                 self.settings.show_terminal = !self.settings.show_terminal;
                 self.terminal_start_error = None;
+                self.plugin_terminal_errors.clear();
                 self.settings.save();
                 if !self.settings.show_terminal && !self.terminal_expanded {
                     self.terminal_focus = false;
@@ -3444,7 +3526,12 @@ impl XcmdApp {
                 self.terminal_focus = self.terminal_expanded && self.terminal_enabled();
             }
             CommandId::RestartTerminal => {
-                self.terminal = None;
+                if let Some(key) = self.plugin_terminal_key() {
+                    self.plugin_terminals.remove(&key);
+                    self.plugin_terminal_errors.remove(&key);
+                } else {
+                    self.terminal = None;
+                }
                 self.terminal_panel = None;
                 self.terminal_start_error = None;
             }
@@ -3554,7 +3641,7 @@ impl XcmdApp {
                 });
                 events
             });
-            if let Some(terminal) = &mut self.terminal {
+            if let Some(terminal) = self.active_terminal() {
                 if let Err(error) = terminal.input(&events) {
                     self.toast(error);
                 }
@@ -4942,6 +5029,100 @@ mod key_tests {
     use super::*;
 
     #[test]
+    fn plugin_shells_follow_opaque_location_keys_and_keep_separate_sessions() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), Some(fixture_host("shell-fixture")), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.settings.show_terminal = true;
+        fn wait(app: &mut XcmdApp, ctx: &egui::Context, key: &str, path: &str) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.process_events();
+                app.update_terminal(ctx);
+                let selected = (S3, key.to_owned());
+                if app.plugin_terminal_key().as_ref() == Some(&selected)
+                    && app.plugin_terminals.get(&selected).is_some_and(|t| t.cwd.as_deref() == Some(path) && t.pending.is_none())
+                { break; }
+                assert!(Instant::now() < deadline, "Plugin terminal did not reach {path}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        app.navigate_plugin(0, 0, S3, "/first/start".into(), None, None);
+        wait(&mut app, &ctx, "opaque:first", "/first/start");
+        let key = |key| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+        };
+        app.active_terminal().unwrap().input(&[key(Key::Enter), key(Key::ArrowDown), key(Key::F10)]).unwrap();
+        app.navigate(0, "/first/after-program".into(), None);
+        wait(&mut app, &ctx, "opaque:first", "/first/after-program");
+        app.active_terminal().unwrap().input(&[egui::Event::Text("unfinished".into())]).unwrap();
+        app.navigate(0, "/first/next".into(), None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.panel(0).list_req.is_some() && Instant::now() < deadline {
+            app.process_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.update_terminal(&ctx);
+        assert_eq!(app.plugin_terminals[&(S3, "opaque:first".into())].pending.as_deref(), Some("/first/next"));
+        app.active_terminal().unwrap().input(&[egui::Event::Key {
+            key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+        }]).unwrap();
+        wait(&mut app, &ctx, "opaque:first", "/first/next");
+        assert_eq!(app.plugin_terminals.len(), 1);
+        app.navigate(0, "/second/start".into(), None);
+        wait(&mut app, &ctx, "opaque:second", "/second/start");
+        assert_eq!(app.plugin_terminals.len(), 2);
+        assert_eq!(app.plugin_terminals[&(S3, "opaque:first".into())].cwd.as_deref(), Some("/first/next"));
+        app.navigate(0, "/first/next".into(), None);
+        wait(&mut app, &ctx, "opaque:first", "/first/next");
+        app.run(&ctx, CommandId::RestartTerminal);
+        assert!(!app.plugin_terminals.contains_key(&(S3, "opaque:first".into())));
+        assert!(app.plugin_terminals.contains_key(&(S3, "opaque:second".into())));
+        wait(&mut app, &ctx, "opaque:first", "/first/next");
+        app.terminal_focus = true;
+        app.navigate(0, "/".into(), None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.panel(0).list_req.is_some() && Instant::now() < deadline {
+            app.process_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.update_terminal(&ctx);
+        assert!(!app.terminal_enabled() && !app.terminal_focus);
+        assert_eq!(app.plugin_terminals.len(), 2);
+        let output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), ..Default::default()
+        }, |ui| app.show_terminal(ui, false, &Theme::dark()));
+        let unavailable = output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Terminal unavailable for this location"));
+        output.drop_without_applying_deltas();
+        assert!(unavailable);
+        app.navigate(0, "/crash".into(), None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.hosts[S3].is_some() && Instant::now() < deadline {
+            app.process_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.hosts[S3].is_none());
+        assert!(app.plugin_terminals.is_empty(), "Shells must not outlive their plugin instance");
+    }
+
+    #[test]
+    fn cancelling_a_backpressured_shell_does_not_block_other_requests() {
+        let host = Arc::new(fixture_host("shell-fixture"));
+        let terminal = crate::terminal::LocalTerminal::spawn_plugin(host.clone(), "/flood", egui::Context::default()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let (finished, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let request = Request::Read { id: host.next_id(), path: "/file".into(), offset: 0, length: 6, revision: None };
+            let mut replies = host.request(&request).unwrap();
+            drop(terminal);
+            assert!(matches!(replies.recv_timeout(Duration::from_secs(3)).unwrap(), Response::Data { .. }));
+            assert!(matches!(replies.recv_timeout(Duration::from_secs(3)).unwrap(), Response::Done { .. }));
+            finished.send(()).unwrap();
+        });
+        result.recv_timeout(Duration::from_secs(5)).expect("A full shell stream must not block cancellation or unrelated requests");
+    }
+
+    #[test]
     fn terminal_shortcut_and_remote_location() {
         let ctx = egui::Context::default();
         let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
@@ -5074,6 +5255,7 @@ mod key_tests {
             ]);
         }
         info.ops = vec![op::ROOTS.into(), op::MKDIR.into(), op::COPY.into(), op::MOVE.into()];
+        if name == "shell-fixture" { info.ops.push(op::SHELL.into()); }
         if !info.local {
             info.ops.push(op::READ.into());
         }
@@ -5084,6 +5266,7 @@ mod key_tests {
             info.ops.push(op::WRITE.into());
         }
         let mut writes: HashMap<u64, (String, u64, String)> = HashMap::new();
+        let mut shell_paths: HashMap<u64, String> = HashMap::new();
         let mut archive_write: Option<(u64, u64, Option<String>, Vec<u8>)> = None;
         let archive_revision = |bytes: &[u8]| {
             use std::hash::{Hash, Hasher};
@@ -5102,6 +5285,27 @@ mod key_tests {
                 name, kind: xcmd_protocol::Kind::Dir, hidden: false, link: false, values: vec![],
             };
             let responses = match request {
+                Request::ShellOpen { path, .. } if name == "shell-fixture" => {
+                    shell_paths.insert(id, path.clone());
+                    let count = if path == "/flood" { 100 } else { 1 };
+                    let mut responses: Vec<_> = (0..count).map(|_| Response::ShellData { id, data: STANDARD.encode("remote shell\r\n$ ") }).collect();
+                    responses.push(Response::ShellCwd { id, path });
+                    responses
+                }
+                Request::ShellCd { path, .. } if name == "shell-fixture" => {
+                    assert!(shell_paths.contains_key(&id));
+                    shell_paths.insert(id, path.clone());
+                    vec![Response::ShellCwd { id, path }]
+                }
+                Request::ShellInput { data, .. } if name == "shell-fixture" => {
+                    let submitted = STANDARD.decode(&data).unwrap().contains(&b'\r');
+                    let mut responses = vec![Response::ShellData { id, data }];
+                    if submitted { responses.push(Response::ShellCwd { id, path: shell_paths[&id].clone() }); }
+                    responses
+                }
+                Request::ShellResize { .. } if name == "shell-fixture" => vec![],
+                Request::Cancel { target, .. } if name == "shell-fixture" && shell_paths.remove(&target).is_some() =>
+                    vec![Response::Done { id: target, path: None, parent: None, name: None }],
                 Request::Hello { .. } => vec![Response::Hello { id, info: Box::new(info.clone()) }],
                 Request::Roots { .. } => vec![
                     Response::Roots {
@@ -5127,6 +5331,11 @@ mod key_tests {
                     } else {
                         vec![]
                     } },
+                    done(),
+                ],
+                Request::List { path, .. } if name == "shell-fixture" => vec![
+                    Response::Location { id, path: path.clone(), parent: None },
+                    Response::ShellContext { id, key: path.split('/').find(|s| !s.is_empty()).map(|s| format!("opaque:{s}")), path },
                     done(),
                 ],
                 Request::List { path, .. } => vec![

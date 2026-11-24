@@ -149,7 +149,7 @@ pub const HIDDEN_KEYS: &str = if cfg!(target_os = "macos") { "Cmd+Shift+., Alt+.
 pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::ToggleTerminal, title: "Show or hide terminal line", keys: "Ctrl+`" },
     Command { id: CommandId::ExpandTerminal, title: "Expand or collapse terminal", keys: "Ctrl+O" },
-    Command { id: CommandId::RestartTerminal, title: "Restart local terminal shell", keys: "" },
+    Command { id: CommandId::RestartTerminal, title: "Restart terminal shell", keys: "" },
     Command { id: CommandId::Open, title: "Open selected item", keys: "Enter, Ctrl+PgDn" },
     Command { id: CommandId::GoUp, title: "Go to parent folder", keys: "Backspace, Ctrl+PgUp" },
     Command { id: CommandId::GoTo, title: "Go to path…", keys: "Ctrl+L" },

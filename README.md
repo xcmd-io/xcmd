@@ -30,13 +30,32 @@ line can be shown or hidden with Ctrl+`, in Settings, or from the command
 palette. Ctrl+` also hides the expanded terminal. The expanded
 terminal keeps the cursor line at the bottom and reveals the screen above it;
 use the mouse wheel to browse the buffer.
-After exiting the shell, use **Restart local terminal shell** in the command
+After exiting the shell, use **Restart terminal shell** in the command
 palette to start another one.
 
-The terminal follows the active local folder, and changing directory in the
+The terminal follows the active folder, and changing directory in the
 shell navigates the active panel. A panel change waits for a shell prompt if a
-command is running or there is unfinished input. The local shell continues
-running when an S3 or ZIP panel is active, but terminal input is disabled there.
+command is running or there is unfinished input. Synchronization resumes when
+an interactive program such as Midnight Commander exits back to the prompt.
+Local and SSH shells keep
+their buffers when switching panels or connections. Terminal input is disabled
+at the local drives root, the SFTP connections root, and S3 or ZIP locations.
+
+For SFTP, the plugin opens an SSH PTY on the authenticated connection used
+for browsing, with the same host, port, username, credentials, and approved
+host key. Each saved connection has its own terminal. The application uses
+a generic plugin-shell protocol; SSH configuration and authentication stay
+inside the plugin. Changing a connection's configuration selects a new shell.
+**Restart terminal shell** restarts only the currently selected shell.
+With remote Bash, automatic directory changes use a quiet key binding:
+they do not echo `cd` commands or add them to shell history. Other remote
+shells still use visible directory-change commands.
+
+SSH terminal integration supports Unix servers with bash, zsh, fish, or a
+POSIX shell. It loads the account's usual shell configuration and uses
+temporary startup files, removed when the shell exits. The server must allow
+PTYs and command execution and provide `base64` and `mktemp`; SFTP-only
+accounts may refuse the shell. Remote Windows shells are not yet supported.
 
 Windows uses PowerShell by default. On Linux and macOS xcmd uses `$SHELL`.
 To choose a different supported shell, set `XCMD_SHELL` before starting xcmd
@@ -608,6 +627,9 @@ The native Windows credential-store integration test is opt-in:
 `cargo test -p xcmd-plugin-sftp native_password -- --ignored`. It requires
 working Credential Manager access. Regular SFTP tests use a loopback SSH
 server and an isolated test credential store without touching saved passwords.
+For native shell-protocol coverage, build the SFTP executable and set
+`XCMD_TEST_NATIVE_SFTP` to its absolute path before running the SFTP tests.
+This uses the same loopback fixture with credential-free test authentication.
 
 The plugin supports browsing, the internal viewer, folder creation, rename,
 permanent recursive deletion, and copies/moves within one connection.

@@ -37,6 +37,8 @@ pub mod code {
 /// Names of the optional operations a plugin can list in `hello`'s `ops`.
 /// xcmd offers a command only when the plugin announces its operation.
 pub mod op {
+    /// Plugin-owned interactive PTYs, selected by `shell_context` during listing.
+    pub const SHELL: &str = "shell";
     /// Read bytes of a file (`read`).
     pub const READ: &str = "read";
     /// Stage and conditionally commit file bytes (`write_*`).
@@ -675,6 +677,12 @@ pub struct DetailItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
+    /// Starts a plugin-owned interactive PTY; its id identifies the shell.
+    ShellOpen { id: u64, path: String, cols: u16, rows: u16 },
+    /// Base64 terminal input; control requests use the open shell's id.
+    ShellInput { id: u64, data: String },
+    ShellResize { id: u64, cols: u16, rows: u16 },
+    ShellCd { id: u64, path: String },
     /// `{"id":0,"op":"hello","protocol":1}`
     Hello { id: u64, protocol: i64 },
     /// `{"id":1,"op":"list","path":"../docs","base":"/home/me/src"}`
@@ -740,7 +748,11 @@ pub enum Request {
 impl Request {
     pub fn id(&self) -> u64 {
         match *self {
-            Request::Hello { id, .. }
+            Request::ShellOpen { id, .. }
+            | Request::ShellInput { id, .. }
+            | Request::ShellResize { id, .. }
+            | Request::ShellCd { id, .. }
+            | Request::Hello { id, .. }
             | Request::List { id, .. }
             | Request::Details { id, .. }
             | Request::Cancel { id, .. }
@@ -767,6 +779,20 @@ impl Request {
         let mut o = ObjWriter::new(String::with_capacity(96));
         o.int("id", self.id() as i64);
         match self {
+            Request::ShellOpen { path, cols, rows, .. } => {
+                o.str("op", "shell_open"); o.str("path", path);
+                o.int("cols", i64::from(*cols)); o.int("rows", i64::from(*rows));
+            }
+            Request::ShellInput { data, .. } => {
+                o.str("op", "shell_input"); o.str("data", data);
+            }
+            Request::ShellResize { cols, rows, .. } => {
+                o.str("op", "shell_resize");
+                o.int("cols", i64::from(*cols)); o.int("rows", i64::from(*rows));
+            }
+            Request::ShellCd { path, .. } => {
+                o.str("op", "shell_cd"); o.str("path", path);
+            }
             Request::Hello { protocol, .. } => {
                 o.str("op", "hello");
                 o.int("protocol", *protocol);
@@ -891,7 +917,15 @@ impl Request {
         let id = v.get("id").and_then(Json::as_u64).ok_or("missing \"id\"")?;
         let op = v.get("op").and_then(Json::as_str).ok_or("missing \"op\"")?;
         let s = |k: &str| v.get(k).and_then(Json::as_str).map(str::to_owned);
+        let dimension = |k: &str| -> Result<u16, String> {
+            v.get(k).and_then(Json::as_u64).and_then(|n| u16::try_from(n).ok())
+                .filter(|n| *n > 0).ok_or_else(|| format!("invalid \"{k}\""))
+        };
         Ok(match op {
+            "shell_open" => Request::ShellOpen { id, path: s("path").ok_or("missing \"path\"")?, cols: dimension("cols")?, rows: dimension("rows")? },
+            "shell_input" => Request::ShellInput { id, data: s("data").ok_or("missing \"data\"")? },
+            "shell_resize" => Request::ShellResize { id, cols: dimension("cols")?, rows: dimension("rows")? },
+            "shell_cd" => Request::ShellCd { id, path: s("path").ok_or("missing \"path\"")? },
             "hello" => Request::Hello {
                 id,
                 protocol: v.get("protocol").and_then(Json::as_i64).unwrap_or(PROTOCOL_VERSION),
@@ -1004,6 +1038,11 @@ impl Request {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Response {
+    /// Optional shell selection for a listed location. None disables its terminal.
+    ShellContext { id: u64, path: String, key: Option<String> },
+    ShellData { id: u64, data: String },
+    /// A prompt-ready shell's current directory, in plugin path syntax.
+    ShellCwd { id: u64, path: String },
     /// `{"id":0,"type":"hello","name":"Local","protocol":1,"sep":"/","home":"/home/me","columns":[...]}`
     /// (Boxed: it comes once, and keeps every other response small.)
     Hello { id: u64, info: Box<PluginInfo> },
@@ -1095,7 +1134,10 @@ impl Response {
 
     pub fn id(&self) -> u64 {
         match *self {
-            Response::Hello { id, .. }
+            Response::ShellContext { id, .. }
+            | Response::ShellData { id, .. }
+            | Response::ShellCwd { id, .. }
+            | Response::Hello { id, .. }
             | Response::Location { id, .. }
             | Response::Items { id, .. }
             | Response::Details { id, .. }
@@ -1120,6 +1162,16 @@ impl Response {
         let mut o = ObjWriter::new(String::with_capacity(cap));
         o.int("id", self.id() as i64);
         match self {
+            Response::ShellContext { path, key, .. } => {
+                o.str("type", "shell_context"); o.str("path", path);
+                if let Some(key) = key { o.str("key", key); }
+            }
+            Response::ShellData { data, .. } => {
+                o.str("type", "shell_data"); o.str("data", data);
+            }
+            Response::ShellCwd { path, .. } => {
+                o.str("type", "shell_cwd"); o.str("path", path);
+            }
             Response::Hello { info, .. } => {
                 o.str("type", "hello");
                 o.str("name", &info.name);
@@ -1344,6 +1396,16 @@ impl Response {
                         .collect(),
                 }),
             },
+            "shell_context" => Response::ShellContext {
+                id, path: s("path").ok_or("missing \"path\"")?,
+                key: match v.get("key") {
+                    None | Some(Json::Null) => None,
+                    Some(Json::Str(key)) => Some(key.clone()),
+                    _ => return Err("invalid \"key\"".into()),
+                },
+            },
+            "shell_data" => Response::ShellData { id, data: s("data").ok_or("missing \"data\"")? },
+            "shell_cwd" => Response::ShellCwd { id, path: s("path").ok_or("missing \"path\"")? },
             "items" => Response::Items {
                 id,
                 items: v
@@ -1586,6 +1648,10 @@ mod tests {
     #[test]
     fn request_roundtrip() {
         let reqs = [
+            Request::ShellOpen { id: 80, path: "/host/dir".into(), cols: 120, rows: 40 },
+            Request::ShellInput { id: 80, data: "aGkN".into() },
+            Request::ShellResize { id: 80, cols: 90, rows: 30 },
+            Request::ShellCd { id: 80, path: "/host/a 'quote'".into() },
             Request::Hello { id: 0, protocol: 1 },
             Request::List { id: 1, path: "C:\\Users\\\"me\"".into(), base: None },
             Request::List { id: 1, path: "..\\docs".into(), base: Some("C:\\src".into()) },
@@ -1621,6 +1687,20 @@ mod tests {
             assert!(!line.contains('\n'));
             assert_eq!(Request::from_line(&line).unwrap(), r, "{line}");
         }
+
+    }
+
+    #[test]
+    fn shell_messages_reject_invalid_dimensions_and_contexts() {
+        for line in [
+            r#"{"id":1,"op":"shell_open","path":"/host","cols":80,"rows":0}"#,
+            r#"{"id":1,"op":"shell_open","path":"/host","cols":65536,"rows":24}"#,
+            r#"{"id":1,"op":"shell_resize","cols":-1,"rows":24}"#,
+            r#"{"id":1,"op":"shell_input"}"#,
+            r#"{"id":1,"op":"shell_cd"}"#,
+        ] { assert!(Request::from_line(line).is_err(), "{line}"); }
+        assert!(Response::from_line(r#"{"id":1,"type":"shell_context","path":"/","key":42}"#).is_err());
+        assert!(Response::from_line(r#"{"id":1,"type":"shell_cwd"}"#).is_err());
     }
 
     #[test]
@@ -1654,6 +1734,10 @@ mod tests {
     #[test]
     fn response_roundtrip() {
         let resps = [
+            Response::ShellContext { id: 1, path: "/".into(), key: None },
+            Response::ShellContext { id: 1, path: "/host/dir".into(), key: Some("opaque-session-key".into()) },
+            Response::ShellData { id: 80, data: "aGkN".into() },
+            Response::ShellCwd { id: 80, path: "/host/dir".into() },
             Response::Hello {
                 id: 0,
                 info: Box::new(PluginInfo {
