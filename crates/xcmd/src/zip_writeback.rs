@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -22,6 +22,13 @@ pub enum Edit {
     Delete(Vec<String>),
     Copy { items: Vec<(String, String)>, moving: bool },
     Import { source: Arc<PluginHost>, items: Vec<(String, String, bool)>, moving: bool },
+    /// Replaces the bytes of the file `path` with those of the local `file`
+    /// (an edited copy), only if the entry still holds the bytes of `base`
+    /// (what it held when the copy was made).
+    Replace { path: String, file: PathBuf, base: PathBuf },
+    /// Adds the file `path` with the bytes of the local `file`; fails if
+    /// `path` exists.
+    Create { path: String, file: PathBuf },
 }
 
 pub fn normalize(path: &str, base: &str) -> io::Result<String> {
@@ -79,18 +86,20 @@ struct CompareSnapshot<'a> {
     file: File,
     remaining: u64,
     cancelled: &'a AtomicBool,
+    /// The error when the bytes differ.
+    changed: &'static str,
 }
 
 impl Write for CompareSnapshot<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         check(self.cancelled)?;
         if data.len() as u64 > self.remaining {
-            return Err(io::Error::other("Nested archive changed; reopen it before editing"));
+            return Err(io::Error::other(self.changed));
         }
         let mut expected = vec![0; data.len()];
         self.file.read_exact(&mut expected)?;
         if expected != data {
-            return Err(io::Error::other("Nested archive changed; reopen it before editing"));
+            return Err(io::Error::other(self.changed));
         }
         self.remaining -= data.len() as u64;
         Ok(data.len())
@@ -128,6 +137,9 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
     let mut imports = Vec::new();
     let mut import_entries = Vec::new();
     let mut removals = None;
+    if let Edit::Replace { file, .. } | Edit::Create { file, .. } = &edit {
+        imports.push(xcmd_core::mount::local_snapshot(file, cancelled)?);
+    }
     if let Edit::Import { source, items, moving } = &edit {
         if *moving {
             if source.info.local {
@@ -218,6 +230,21 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
                         if *moving { plan.rename(from, to)?; } else { plan.copy(from, to)?; }
                     }
                 }
+                Edit::Replace { path, base, .. } => {
+                    const CHANGED: &str = "The file changed in the archive since it was opened for editing";
+                    let base = File::open(base)?;
+                    let length = base.metadata()?.len();
+                    if !archive.entries().any(|entry| entry.path == *path && !entry.directory && entry.size == length) {
+                        return Err(io::Error::other(CHANGED));
+                    }
+                    let mut comparison = CompareSnapshot { file: base, remaining: length, cancelled, changed: CHANGED };
+                    archive.read_file(path, &mut comparison, length)?;
+                    if comparison.remaining != 0 {
+                        return Err(io::Error::other(CHANGED));
+                    }
+                    plan.replace_file(path, 0)?;
+                }
+                Edit::Create { path, .. } => plan.add_file(path, 0)?,
                 Edit::Import { .. } => {
                     for (to, id) in &import_entries {
                         if let Some(id) = id {
@@ -236,7 +263,12 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
                 return Err(io::Error::other("Nested archive changed; reopen it before editing"));
             }
             original.seek(SeekFrom::Start(0))?;
-            let mut comparison = CompareSnapshot { file: original, remaining: length, cancelled };
+            let mut comparison = CompareSnapshot {
+                file: original,
+                remaining: length,
+                cancelled,
+                changed: "Nested archive changed; reopen it before editing",
+            };
             archive.read_file(inner, &mut comparison, length)?;
             if comparison.remaining != 0 {
                 return Err(io::Error::other("Nested archive changed; reopen it before editing"));
@@ -394,6 +426,45 @@ mod tests {
         file.finish(descriptor).unwrap();
         writer.finish().unwrap();
         output
+    }
+
+    #[test]
+    fn replaces_an_edited_file_only_if_unchanged_in_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let (edited, base) = (dir.path().join("edited"), dir.path().join("base"));
+        std::fs::write(&edited, b"edited text").unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let replace = || Edit::Replace { path: "dir/file.txt".into(), file: edited.clone(), base: base.clone() };
+
+        let source = archive("dir/file.txt", b"text");
+        std::fs::write(&base, b"text").unwrap();
+        let outputs = prepare(vec![Layer { snapshot: source.reopen().unwrap(), inner: None }], replace(), &cancelled).unwrap();
+        let rewritten = xcmd_plugin_zip::open(outputs[0].reopen().unwrap()).unwrap();
+        let mut data = Vec::new();
+        rewritten.read_file("dir/file.txt", &mut data, 100).unwrap();
+        assert_eq!(data, b"edited text");
+
+        // Changed meanwhile: same size, other bytes; or another size.
+        for held in [&b"TEXT"[..], b"longer text"] {
+            let source = archive("dir/file.txt", held);
+            let error = prepare(vec![Layer { snapshot: source.reopen().unwrap(), inner: None }], replace(), &cancelled).unwrap_err();
+            assert!(error.to_string().contains("changed in the archive"), "{error}");
+        }
+    }
+
+    #[test]
+    fn creates_a_file_only_where_there_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, b"").unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let source = archive("file.txt", b"text");
+        let create = |path: &str| Edit::Create { path: path.into(), file: empty.clone() };
+        let outputs = prepare(vec![Layer { snapshot: source.reopen().unwrap(), inner: None }], create("new.txt"), &cancelled).unwrap();
+        let rewritten = xcmd_plugin_zip::open(outputs[0].reopen().unwrap()).unwrap();
+        assert!(rewritten.entries().any(|entry| entry.path == "new.txt" && !entry.directory && entry.size == 0));
+        let error = prepare(vec![Layer { snapshot: source.reopen().unwrap(), inner: None }], create("file.txt"), &cancelled).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     }
 
     #[test]

@@ -37,6 +37,9 @@ const CLICK: Sense = Sense::CLICK;
 pub enum TaskId {
     /// Opening a container, by its tab uid.
     Mount(u64),
+    /// Downloading a file to edit or open it, or saving it back, by the
+    /// id of its copy (see `remote_edit`).
+    Edit(u64),
     /// Reading a folder: the `list` request id.
     List(u64),
     /// Reading lazy column values (e.g. Version) for a tab, by its uid.

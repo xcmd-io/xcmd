@@ -57,7 +57,7 @@ impl Section {
 
     fn blurb(self) -> &'static str {
         match self {
-            Section::General => "Where your settings are kept.",
+            Section::General => "Where your settings are kept, and the editor files open in.",
             Section::Appearance => "Colours and the size of everything.",
             Section::Panels => "What the file panels show.",
             Section::Keyboard => {
@@ -96,6 +96,8 @@ pub struct SettingsView<'a> {
     pub show_terminal: bool,
     pub zoom: f32,
     pub config_file: Option<PathBuf>,
+    /// The Editor setting (F4).
+    pub editor: &'a str,
     pub plugins: Vec<PluginView<'a>>,
     /// None when the active panel has no plugin running.
     pub columns: Option<ColumnsView<'a>>,
@@ -103,12 +105,15 @@ pub struct SettingsView<'a> {
 
 pub enum SettingsAction {
     Run(CommandId),
+    /// The Editor setting was changed to this.
+    SetEditor(String),
 }
 
 /// One thing the search can find.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Item {
     SettingsFile,
+    Editor,
     Theme,
     Zoom,
     Hidden,
@@ -136,6 +141,12 @@ fn entries() -> Vec<Entry> {
             section: Section::General,
             title: "Settings file",
             words: "config ini saved location folder path",
+        },
+        Entry {
+            item: Item::Editor,
+            section: Section::General,
+            title: "Editor",
+            words: "edit f4 text program notepad command open",
         },
         Entry {
             item: Item::Theme,
@@ -497,6 +508,31 @@ fn item(
             ui.add(
                 egui::Label::new(RichText::new(path).size(12.5).color(theme.text).monospace()).wrap().selectable(true),
             );
+            ui.add_space(12.0);
+        }
+        Item::Editor => {
+            row(
+                ui,
+                theme,
+                first,
+                e.title,
+                "The program F4 opens files in: a command line, in which %f stands for the file (without it, the file goes \
+                 last). Empty: the system's text editor.",
+                0.0,
+                |_| {},
+            );
+            let mut text = v.editor.to_owned();
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .hint_text(crate::remote_edit::default_editor().join(" "))
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(ui.available_width())
+                    .margin(Margin::symmetric(8, 5)),
+            );
+            ctx_name(ui, &field, "Editor");
+            if field.changed() {
+                actions.push(SettingsAction::SetEditor(text));
+            }
             ui.add_space(12.0);
         }
         Item::Theme => row(

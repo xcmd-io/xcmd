@@ -28,6 +28,7 @@ use crate::op_dlg::{Destination, Op, OpAction, OpDialog, Question, Several, Stag
 use crate::dialog::{DialogWindow, WindowEnv};
 use crate::owner;
 use crate::prompt::{folder_preview, Prompt, PromptOutcome, PromptText};
+use crate::remote_edit::{Edits, Kind as EditKind, Opening, Outcome as EditOutcome};
 use crate::settings_dlg::{ColumnsView, PluginView, Section, SettingsAction, SettingsView, SettingsWindow};
 use crate::settings::{SavedTab, Settings, DEFAULT_SPLIT, MAX_SPLIT, MAX_ZOOM, MIN_SPLIT, MIN_ZOOM};
 use crate::status::{Popup, StatusAction, StatusBar, StatusView, TaskId, TaskInfo};
@@ -177,6 +178,20 @@ enum PromptFor {
     Rename { uid: u64, dir: String, old: String },
     /// A pattern to select (or deselect) items of tab `uid` showing `dir`.
     Select { uid: u64, dir: String, select: bool },
+    /// The name of a file in folder `dir` of tab `uid` to edit, created
+    /// empty if there is none (Shift+F4).
+    NewFile { uid: u64, dir: String },
+}
+
+/// A file being added to an archive, to edit it once there (Shift+F4).
+struct NewFile {
+    plugin: usize,
+    file: String,
+    dir: String,
+    name: String,
+    display: String,
+    /// The empty local file it is made from.
+    empty: std::path::PathBuf,
 }
 
 /// A dialog asking for a name (New folder, Rename), shown in a window of
@@ -400,6 +415,13 @@ pub struct XcmdApp {
     settings_dirty: Option<Instant>,
     /// Opens files with their default apps.
     opener: crate::os_open::Opener,
+    /// Files of plugins whose paths aren't local, copied here to be edited
+    /// (F4) or opened (Enter), and written back when saved.
+    edits: Edits,
+    /// Archive edits writing such a copy back: request id → the copy's id.
+    edit_saves: HashMap<u64, u64>,
+    /// Archive edits adding a file to edit (Shift+F4), by request id.
+    new_files: HashMap<u64, NewFile>,
     /// Items cut to the clipboard came from this folder (plugin, path): it
     /// is read again when xcmd gets the focus back, since they may have
     /// been pasted (moved) in Explorer meanwhile.
@@ -570,6 +592,9 @@ impl XcmdApp {
             archive_edits: HashMap::new(),
             archive_cancel: HashMap::new(),
             mounting: HashMap::new(),
+            edits: Edits::new(waker.clone()),
+            edit_saves: HashMap::new(),
+            new_files: HashMap::new(),
             waker,
             cache: DirCache::new(CACHE_DIRS, CACHE_BYTES),
             sides,
@@ -909,7 +934,7 @@ impl XcmdApp {
             let busy = self.ops.iter().any(|o| o.uid == uid)
                 || self.prompts.iter().any(|o| match &o.what {
                     PromptFor::NewFolder { uid: u, .. } | PromptFor::Rename { uid: u, .. }
-                    | PromptFor::Select { uid: u, .. } => *u == uid,
+                    | PromptFor::Select { uid: u, .. } | PromptFor::NewFile { uid: u, .. } => *u == uid,
                 });
             if busy {
                 self.new_tab_for_plugin(side, plugin, path, None, true, false);
@@ -1278,13 +1303,232 @@ impl XcmdApp {
         }
     }
 
-    /// Opens a file with its default app (the plugin's paths must be local).
+    /// Opens a file with its default app. A file of a plugin whose paths
+    /// aren't local is opened from a copy (see `remote_edit`).
     fn open_file(&mut self, file: String, dir: String, name: String) {
         if !self.plugin_is_local() {
-            return self.toast(format!("Files from here can't be opened yet ({name})"));
+            return self.open_copy_of(self.active, file, dir, name, Opening::DefaultApp);
         }
         self.opener.open(self.main_window, file, dir, name.clone());
         self.announce(format!("Opening {name}"));
+    }
+
+    /// F4: the file under the cursor in the editor chosen in Settings. A
+    /// file of a plugin whose paths aren't local is edited in a copy, which
+    /// is written back each time it is saved (see `remote_edit`).
+    fn edit_command(&mut self) {
+        let a = self.active;
+        let p = self.panel(a);
+        let (name, dir) = match p.item(p.cursor) {
+            Some(Item::Row(r)) if !r.entry.is_dir() => (r.entry.name.clone(), p.listing.path.clone()),
+            Some(Item::Row(_)) => return self.toast("Folders can't be edited; put the cursor on a file (F4)"),
+            _ => return self.toast("Put the cursor on a file to edit it (F4)"),
+        };
+        let file = path::join(&dir, &name, &p.sep);
+        if self.plugin_is_local() {
+            return self.launch_editor(std::path::Path::new(&file), &name);
+        }
+        self.open_copy_of(a, file, dir, name, Opening::Editor);
+    }
+
+    fn launch_editor(&mut self, file: &std::path::Path, name: &str) {
+        match crate::remote_edit::launch_editor(&self.settings.editor, file) {
+            Ok(()) => self.announce(format!("Editing {name}")),
+            Err(error) => self.toast(format!("Error: could not edit “{name}”: {error}. Choose the editor in Settings (Ctrl+,)")),
+        }
+    }
+
+    /// Opens `file` of side `side`'s plugin (whose paths aren't local) from
+    /// a copy: downloaded first, or the copy there is already, edits and all.
+    fn open_copy_of(&mut self, side: usize, file: String, dir: String, name: String, opening: Opening) {
+        let p = self.panel(side);
+        let (plugin, display) = (p.plugin, path::join(&p.display_path(), &name, &p.sep));
+        self.open_plugin_copy(plugin, file, dir, name, display, opening, false);
+    }
+
+    /// Kinds of plugin files that can be written back: with the plugin's
+    /// conditional write, into the archive, or not at all.
+    fn edit_kind(&self, plugin: usize) -> EditKind {
+        if self.plugin_keys[plugin] == "zip" {
+            if self.archive_root(plugin).is_some() { EditKind::Archive } else { EditKind::ReadOnly }
+        } else if self.hosts[plugin].as_ref().is_some_and(|host| host.info.supports(op::WRITE)) {
+            EditKind::Write
+        } else {
+            EditKind::ReadOnly
+        }
+    }
+
+    /// Opens `file` of `plugin` from a copy, as `open_copy_of`. With
+    /// `create`, the plugin creates it empty first if it isn't there.
+    #[allow(clippy::too_many_arguments)]
+    fn open_plugin_copy(&mut self, plugin: usize, file: String, dir: String, name: String, display: String, opening: Opening, create: bool) {
+        if let Some(id) = self.edits.find(plugin, &file) {
+            let again = self.edits.open_again(id, opening);
+            return self.apply_edit_outcomes(again.into_iter().collect());
+        }
+        let Some(host) = self.hosts[plugin].clone() else {
+            return self.toast("The plugin of this panel is not running");
+        };
+        if !host.info.supports(op::READ) {
+            return self.toast(format!("Files from here can't be opened ({name})"));
+        }
+        let kind = self.edit_kind(plugin);
+        match self.edits.start(host, plugin, dir, file, name.clone(), display, kind, opening, create) {
+            Ok(()) => self.announce(format!("Downloading {name}")),
+            Err(error) => self.toast(format!("Error: could not open “{name}”: {error}")),
+        }
+    }
+
+    /// Shift+F4: asks for the name of a file to edit in the active panel's
+    /// folder, which is created empty if there is none, as in Total
+    /// Commander.
+    fn start_edit_new(&mut self, ctx: &egui::Context) {
+        let p = self.panel(self.active);
+        let (uid, plugin, dir) = (p.uid, p.plugin, p.listing.path.clone());
+        if dir.is_empty() {
+            return self.toast("Open a drive to create a file on it");
+        }
+        let local = self.plugin_is_local();
+        let can_read = self.hosts[plugin].as_ref().is_some_and(|host| host.info.supports(op::READ));
+        if !local && (!can_read || self.edit_kind(plugin) == EditKind::ReadOnly) {
+            return self.toast("Files can't be created here");
+        }
+        // One dialog per folder: Shift+F4 again brings it back to the front.
+        if self.focus_prompt(ctx, |w| matches!(w, PromptFor::NewFile { uid: u, dir: d } if *u == uid && *d == dir)) {
+            return;
+        }
+        let p = self.panel(self.active);
+        // The name of the file under the cursor, all selected, so typing
+        // replaces it (Enter edits that file).
+        let text = match p.item(p.cursor) {
+            Some(Item::Row(r)) if !r.entry.is_dir() => r.entry.name.clone(),
+            _ => String::new(),
+        };
+        let prompt = Prompt::new(
+            PromptText {
+                title: format!("Edit file in {}", p.tab_label()),
+                context_label: "In",
+                context: dir.clone(),
+                context_is_dir: true,
+                label: "File name",
+                action: "Edit",
+                busy_action: "Creating…",
+            },
+            text,
+        );
+        self.open_prompt(ctx, PromptFor::NewFile { uid, dir }, prompt);
+    }
+
+    /// Edits file `name` of folder `dir` of tab `uid`, creating it empty
+    /// first if there is none.
+    fn edit_new_file(&mut self, uid: u64, dir: String, name: String) {
+        let Some((side, tab)) = self.tab_index(uid) else { return };
+        let p = &self.sides[side].tabs[tab];
+        let (plugin, sep) = (p.plugin, p.sep.clone());
+        // `display_path` is of the folder the tab shows now.
+        let display = if p.listing.path == dir { p.display_path() } else { dir.clone() };
+        let display = path::join(&display, &name, &sep);
+        let file = path::join(&dir, &name, &sep);
+        let Some(host) = self.hosts[plugin].clone() else {
+            return self.toast("The plugin of this panel is not running");
+        };
+        if host.info.local {
+            let created = std::fs::File::options().write(true).create_new(true).open(&file);
+            match created {
+                Ok(_) => self.reread_folder(plugin, &dir),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return self.toast(format!("Error: could not create “{name}”: {error}")),
+            }
+            return self.launch_editor(std::path::Path::new(&file), &name);
+        }
+        if self.edit_kind(plugin) != EditKind::Archive || self.edits.find(plugin, &file).is_some() {
+            // The plugin creates it, if it isn't there, before it is read.
+            return self.open_plugin_copy(plugin, file, dir, name, display, Opening::Editor, true);
+        }
+        // In an archive: an archive edit adds it, then it opens as any file
+        // of the archive (in `finish_archive_edits`).
+        let empty = match self.edits.empty_file() {
+            Ok(empty) => empty,
+            Err(error) => return self.toast(format!("Error: could not create “{name}”: {error}")),
+        };
+        let edit = crate::zip_writeback::Edit::Create { path: file.trim_start_matches('/').to_owned(), file: empty.clone() };
+        match self.start_archive_edit(plugin, edit, None, Vec::new(), None) {
+            Ok(req) => {
+                self.new_files.insert(req, NewFile { plugin, file, dir, name: name.clone(), display, empty });
+                self.announce(format!("Creating {name}"));
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&empty);
+                self.toast(format!("Error: could not create “{name}”: {error}"));
+            }
+        }
+    }
+
+    /// The archive edit adding a file for Shift+F4 ended: the file opens for
+    /// editing if it is there (also when it was there already).
+    fn new_file_created(&mut self, new: NewFile, error: Option<String>) {
+        let _ = std::fs::remove_file(&new.empty);
+        match error {
+            None => self.open_plugin_copy(new.plugin, new.file, new.dir, new.name, new.display, Opening::Editor, false),
+            Some(error) => self.toast(format!("Error: could not create “{}”: {error}", new.display)),
+        }
+    }
+
+    /// Opens a downloaded copy.
+    fn open_copy(&mut self, local: std::path::PathBuf, name: String, opening: Opening) {
+        match opening {
+            Opening::Editor => self.launch_editor(&local, &name),
+            Opening::DefaultApp => {
+                let dir = local.parent().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default();
+                self.opener.open(self.main_window, local.to_string_lossy().into_owned(), dir, name.clone());
+                self.announce(format!("Opening {name}"));
+            }
+        }
+    }
+
+    fn poll_edits(&mut self) {
+        let outcomes = self.edits.poll();
+        self.apply_edit_outcomes(outcomes);
+    }
+
+    fn apply_edit_outcomes(&mut self, outcomes: Vec<EditOutcome>) {
+        for outcome in outcomes {
+            match outcome {
+                EditOutcome::Open { local, name, opening } => self.open_copy(local, name, opening),
+                EditOutcome::Message(message) => self.toast(message),
+                EditOutcome::Save(id) => self.save_edit(id),
+                EditOutcome::Saved { plugin, dir } => self.reread_folder(plugin, &dir),
+                EditOutcome::ReplaceInArchive { id, plugin, entry, file, base } => {
+                    let edit = crate::zip_writeback::Edit::Replace { path: entry, file, base };
+                    match self.start_archive_edit(plugin, edit, None, Vec::new(), None) {
+                        Ok(req) => {
+                            self.edit_saves.insert(req, id);
+                        }
+                        Err(error) => {
+                            let more = self.edits.archive_finished(id, Err(error.to_string()));
+                            self.apply_edit_outcomes(more);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A copy was saved: writes it back.
+    fn save_edit(&mut self, id: u64) {
+        let Some((kind, plugin)) = self.edits.kind(id) else { return };
+        let more = match kind {
+            EditKind::Write => match self.hosts.get(plugin).and_then(Option::as_ref) {
+                Some(host) if host.info.supports(op::WRITE) => {
+                    let host = host.clone();
+                    self.edits.save(id, host)
+                }
+                _ => self.edits.cannot_save(id, "its plugin is not running"),
+            },
+            EditKind::Archive => self.edits.stage(id),
+            EditKind::ReadOnly => Vec::new(),
+        };
+        self.apply_edit_outcomes(more);
     }
 
     /// Are the plugin's paths paths in this computer's file system?
@@ -1684,6 +1928,8 @@ impl XcmdApp {
         used.extend(self.closed_tabs.iter().map(|(_, _, plugin)| *plugin));
         used.extend(self.request_plugins.values().copied());
         used.extend(self.archive_edits.values().flat_map(|(_, _, plugins)| plugins.iter().copied()));
+        // Archives with files being edited (F4), to write them back into.
+        used.extend(self.edits.plugins());
         let mut ancestors: Vec<_> = used.iter().copied().collect();
         while let Some(plugin) = ancestors.pop() {
             if let Some(Some(parent)) = self.mount_parents.get(plugin) {
@@ -2296,11 +2542,22 @@ impl XcmdApp {
         while let Ok(edit) = self.archive_edit_rx.try_recv() {
             self.archive_edits.remove(&edit.id);
             let cancelled = self.archive_cancel.remove(&edit.id).is_some_and(|flag| flag.load(Ordering::Acquire));
+            // Writing an edited copy back (F4): it is told how it went.
+            let edit_save = self.edit_saves.remove(&edit.id);
+            // Adding a file to edit (Shift+F4): it opens once there.
+            let new_file = self.new_files.remove(&edit.id);
             match edit.result {
                 Ok((hosts, revision)) => {
                     if edit.chain.iter().any(|(plugin, old)| !self.hosts[*plugin].as_ref().is_some_and(|current| Arc::ptr_eq(current, old))) {
                         if let Some(parent) = self.mount_parents[edit.root_mount].as_mut() { parent.revision = None; }
                         self.handle_response(Response::Error { id: edit.id, code: None, message: "Archive was written, but its view changed; reopen it".into() });
+                        if let Some(id) = edit_save {
+                            let more = self.edits.archive_finished(id, Ok(Some("the archive's view changed; reopen it".into())));
+                            self.apply_edit_outcomes(more);
+                        }
+                        if let Some(new) = new_file {
+                            self.new_file_created(new, Some("it was added, but the archive's view changed; reopen it".into()));
+                        }
                         continue;
                     }
                     let plugins: HashSet<usize> = edit.chain.iter().map(|(plugin, _)| *plugin).collect();
@@ -2341,6 +2598,13 @@ impl XcmdApp {
                     }).collect();
                     for (side, tab, path, cursor) in tabs { self.navigate_tab(side, tab, path, cursor); }
                     self.handle_response(Response::Done { id: edit.id, path: edit.destination, parent: None, name: edit.name });
+                    if let Some(id) = edit_save {
+                        let more = self.edits.archive_finished(id, Ok(None));
+                        self.apply_edit_outcomes(more);
+                    }
+                    if let Some(new) = new_file {
+                        self.new_file_created(new, None);
+                    }
                 }
                 Err(failure) => {
                     if failure.may_have_changed {
@@ -2355,6 +2619,15 @@ impl XcmdApp {
                     let code = (failure.error.kind() == std::io::ErrorKind::Interrupted && !failure.may_have_changed
                         && !self.ops.iter().any(|op| op.req == Some(edit.id) && op.cross_move_copied))
                         .then(|| code::CANCELLED.to_owned());
+                    if let Some(id) = edit_save {
+                        let more = self.edits.archive_finished(id, Err(message.clone()));
+                        self.apply_edit_outcomes(more);
+                    }
+                    if let Some(new) = new_file {
+                        // There already: edited as it is.
+                        let exists = failure.error.kind() == std::io::ErrorKind::AlreadyExists && !failure.may_have_changed;
+                        self.new_file_created(new, (!exists).then(|| message.clone()));
+                    }
                     self.handle_response(Response::Error { id: edit.id, code, message });
                 }
             }
@@ -2406,7 +2679,8 @@ impl XcmdApp {
     /// Opens a dialog window, centred over the upper part of the main window.
     fn open_prompt(&mut self, ctx: &egui::Context, what: PromptFor, prompt: Prompt) {
         let uid = match &what {
-            PromptFor::NewFolder { uid, .. } | PromptFor::Rename { uid, .. } | PromptFor::Select { uid, .. } => *uid,
+            PromptFor::NewFolder { uid, .. } | PromptFor::Rename { uid, .. } | PromptFor::Select { uid, .. }
+            | PromptFor::NewFile { uid, .. } => *uid,
         };
         let Some((side, tab)) = self.tab_index(uid) else { return };
         let panel = &self.sides[side].tabs[tab];
@@ -2442,14 +2716,24 @@ impl XcmdApp {
         }
         let mut done = Vec::new();
         for (k, o) in self.prompts.iter_mut().enumerate() {
-            let (PromptFor::NewFolder { uid, .. } | PromptFor::Rename { uid, .. } | PromptFor::Select { uid, .. }) =
-                &o.what;
+            let (PromptFor::NewFolder { uid, .. } | PromptFor::Rename { uid, .. } | PromptFor::Select { uid, .. }
+            | PromptFor::NewFile { uid, .. }) = &o.what;
             let tab = self.sides.iter().flat_map(|s| s.tabs.iter()).find(|t| t.uid == *uid);
             let sep = &o.sep;
             let rules = self.hosts[o.plugin].as_ref().map_or_else(|| NameRules::basic(sep), |h| h.info.names.clone());
             let what = &o.what;
             let check = |t: &str| match what {
                 PromptFor::NewFolder { .. } => rules.components(t, sep).map(|parts| folder_preview(&parts)),
+                PromptFor::NewFile { dir, .. } => {
+                    rules.check(t)?;
+                    // As the tab shows the folder (the plugin checks too).
+                    let shown = tab.filter(|t| t.listing.path == *dir).and_then(|tab| tab.listing.row_by_name(t));
+                    match shown {
+                        Some(row) if row.entry.is_dir() => Err(format!("“{t}” is a folder")),
+                        Some(_) => Ok(Some(format!("“{t}” exists: it opens for editing"))),
+                        None => Ok(Some("A new, empty file".to_owned())),
+                    }
+                }
                 PromptFor::Rename { dir, old, .. } => {
                     rules.check(t)?;
                     if t == old {
@@ -2500,6 +2784,11 @@ impl XcmdApp {
     }
 
     fn submit_prompt(&mut self, k: usize, text: String) {
+        if let Some(OpenPrompt { what: PromptFor::NewFile { uid, dir }, .. }) = self.prompts.get(k) {
+            let (uid, dir) = (*uid, dir.clone());
+            self.prompts.remove(k);
+            return self.edit_new_file(uid, dir, text);
+        }
         if let Some(OpenPrompt { what: PromptFor::Select { uid, dir, select }, .. }) = self.prompts.get(k) {
             let (uid, dir, select) = (*uid, dir.clone(), *select);
             self.prompts.remove(k);
@@ -2526,7 +2815,7 @@ impl XcmdApp {
                     text.clone(),
                     Pending::Rename { uid: *uid, dir: dir.clone(), old: old.clone() },
                 )),
-                PromptFor::Select { .. } => None,
+                PromptFor::Select { .. } | PromptFor::NewFile { .. } => None,
             }
         });
         if let Some((plugin, edit, name, pending)) = archive {
@@ -2548,7 +2837,7 @@ impl XcmdApp {
             return;
         };
         match &open.what {
-            PromptFor::Select { .. } => {}
+            PromptFor::Select { .. } | PromptFor::NewFile { .. } => {}
             PromptFor::Rename { uid, dir, old, .. } => {
                 let id = host.next_id();
                 match host.send(&Request::Rename { id, path: dir.clone(), name: old.clone(), to: text }) {
@@ -3630,6 +3919,8 @@ impl XcmdApp {
             CommandId::SwitchPanel if self.pane.is_some() => self.viewer_focus = !self.viewer_focus,
             CommandId::SwitchPanel => self.active = 1 - a,
             CommandId::View => self.view_command(ctx),
+            CommandId::Edit => self.edit_command(),
+            CommandId::EditNew => self.start_edit_new(ctx),
             CommandId::QuickView => self.toggle_quick_view(ctx),
             CommandId::DrivesLeft => self.toggle_drives(0, true),
             CommandId::DrivesRight => self.toggle_drives(1, true),
@@ -4239,6 +4530,7 @@ impl XcmdApp {
             show_terminal: self.settings.show_terminal,
             zoom: ctx.zoom_factor(),
             config_file: crate::settings::config_file(),
+            editor: &self.settings.editor,
             plugins,
             columns,
         };
@@ -4250,6 +4542,10 @@ impl XcmdApp {
         for a in actions {
             match a {
                 SettingsAction::Run(cmd) => self.run(ctx, cmd),
+                SettingsAction::SetEditor(editor) => {
+                    self.settings.editor = editor;
+                    self.mark_settings_dirty();
+                }
             }
         }
     }
@@ -4409,6 +4705,17 @@ impl XcmdApp {
                 });
             }
         }
+        for task in self.edits.tasks() {
+            out.push(TaskInfo {
+                id: TaskId::Edit(task.id),
+                title: task.title,
+                path: task.path,
+                sep: task.sep,
+                place: "Copy for editing".to_owned(),
+                progress: task.progress,
+                started: task.started,
+            });
+        }
         out.sort_by_key(|t| t.started);
         out
     }
@@ -4416,6 +4723,13 @@ impl XcmdApp {
     fn cancel_task(&mut self, task: TaskId) {
         match task {
             TaskId::Mount(uid) => { self.cancel_mount(uid); }
+            TaskId::Edit(id) => {
+                // Written back into an archive: that edit is stopped.
+                for (req, _) in self.edit_saves.iter().filter(|(_, copy)| **copy == id) {
+                    if let Some(flag) = self.archive_cancel.get(req) { flag.store(true, Ordering::Release); }
+                }
+                self.edits.cancel(id);
+            }
             TaskId::List(req) => {
                 let Some(Pending::List(uid)) = self.pending.remove(&req) else { return };
                 if let Some(host) = self.request_plugins.get(&req).and_then(|&p| self.hosts[p].as_ref()) { host.cancel(req); }
@@ -4504,6 +4818,7 @@ impl eframe::App for XcmdApp {
         for msg in self.opener.failures() {
             self.toast(msg);
         }
+        self.poll_edits();
         for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
             if let Some(wait) = p.tick() {
                 ctx.request_repaint_after(wait);
@@ -5179,6 +5494,8 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
         Key::F2 => R(C::Rename),
         Key::F3 if m.shift => R(C::QuickView),
         Key::F3 => R(C::View),
+        Key::F4 if m.shift => R(C::EditNew),
+        Key::F4 => R(C::Edit),
         Key::F5 if m.shift => R(C::CopyHere),
         Key::F5 => R(C::Copy),
         Key::F6 if m.shift => R(C::MoveHere),
@@ -7135,6 +7452,8 @@ mod key_tests {
         let shift = Modifiers { shift: true, ..Default::default() };
         assert!(matches!(key_action(Key::F7, none), Some(KeyAction::Run(CommandId::NewFolder))));
         assert!(matches!(key_action(Key::F3, none), Some(KeyAction::Run(CommandId::View))));
+        assert!(matches!(key_action(Key::F4, none), Some(KeyAction::Run(CommandId::Edit))));
+        assert!(matches!(key_action(Key::F4, Modifiers::SHIFT), Some(KeyAction::Run(CommandId::EditNew))));
         assert!(matches!(key_action(Key::F3, Modifiers::SHIFT), Some(KeyAction::Run(CommandId::QuickView))));
         assert!(matches!(key_action(Key::F6, shift), Some(KeyAction::Run(CommandId::MoveHere))));
         assert!(matches!(key_action(Key::F5, shift), Some(KeyAction::Run(CommandId::CopyHere))));

@@ -34,6 +34,9 @@ pub struct Settings {
     /// Column settings of each plugin, by plugin id (`local`, `s3`, `zip`).
     /// A plugin without settings shows its own columns.
     pub columns: BTreeMap<String, ColumnPrefs>,
+    /// The editor F4 starts: a command line, `%f` standing for the file
+    /// (without it the file goes last). Empty: the system's text editor.
+    pub editor: String,
 }
 
 /// One open tab: its folder and sort order.
@@ -93,6 +96,7 @@ impl Default for Settings {
             active_panel: 0,
             split: DEFAULT_SPLIT,
             columns: BTreeMap::new(),
+            editor: String::new(),
         }
     }
 }
@@ -201,6 +205,7 @@ impl Settings {
             s.terminal_lines = v.clamp(1, MAX_TERMINAL_LINES as i64) as u16;
         }
         if let Some(v) = app.get("maximized").and_then(toml::Value::as_bool) { s.maximized = v; }
+        if let Some(v) = string("editor") { s.editor = v.to_owned(); }
         s.window = string("window").and_then(WindowGeometry::parse);
         let number = |key: &str| app.get(key).and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)));
         if let Some(v) = number("zoom").filter(|v| v.is_finite()) { s.zoom = v.clamp(MIN_ZOOM as f64, MAX_ZOOM as f64) as f32; }
@@ -233,6 +238,7 @@ impl Settings {
         app.insert("zoom".into(), (self.zoom as f64).into());
         if let Some(window) = self.window { app.insert("window".into(), window.to_setting().into()); }
         app.insert("maximized".into(), self.maximized.into());
+        app.insert("editor".into(), self.editor.clone().into());
         app.insert("active_panel".into(), (if self.active_panel == 1 { "right" } else { "left" }).into());
         app.insert("split".into(), (self.split as f64).into());
         for (side, name) in [(0, "left"), (1, "right")] {
@@ -269,6 +275,7 @@ impl Settings {
                 }
                 "window" => s.window = WindowGeometry::parse(value),
                 "maximized" => s.maximized = matches!(value, "true" | "1" | "yes"),
+                "editor" => s.editor = value.to_owned(),
                 // One line per tab, in order, each optionally followed by
                 // its sort order.
                 "left_tab" => s.tabs[0].push(SavedTab::new(value, Sort::default())),
@@ -330,6 +337,9 @@ impl Settings {
             s.push_str(&format!("window = {}\n", w.to_setting()));
         }
         s.push_str(&format!("maximized = {}\n", self.maximized));
+        if !self.editor.is_empty() {
+            s.push_str(&format!("editor = {}\n", self.editor));
+        }
         s.push_str("# tabs: one line per tab, in order; each tab's sort order (column asc|desc) below it\n");
         for (side, key) in [(0, "left"), (1, "right")] {
             for t in &self.tabs[side] {
@@ -389,6 +399,7 @@ mod tests {
                 ("s3".to_owned(), ColumnPrefs::parse("size name -ext modified")),
             ]
             .into(),
+            editor: r#""C:\Program Files\Notepad++\notepad++.exe" -multiInst %f"#.into(),
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
         let mut table = toml::Table::new();

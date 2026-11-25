@@ -48,6 +48,12 @@ pub enum CommandId {
     /// Opens or closes the quick view: the viewer in the other panel, which
     /// follows the cursor (Shift+F3).
     QuickView,
+    /// Opens the file under the cursor in the editor chosen in Settings
+    /// (F4); files of plugins are edited in a copy that is written back.
+    Edit,
+    /// Asks for the name of a file to edit, created empty if there is none
+    /// (Shift+F4).
+    EditNew,
     /// Asks for a name and creates a folder in the active panel.
     NewFolder,
     /// Asks for a new name for the item under the cursor.
@@ -167,6 +173,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::Paste, title: "Paste files from clipboard", keys: "Ctrl+V" },
     Command { id: CommandId::View, title: "View file", keys: "F3" },
     Command { id: CommandId::QuickView, title: "Quick view in the other panel", keys: "Shift+F3" },
+    Command { id: CommandId::Edit, title: "Edit file", keys: "F4" },
+    Command { id: CommandId::EditNew, title: "Edit new file…", keys: "Shift+F4" },
     Command { id: CommandId::NewFolder, title: "New folder…", keys: "F7" },
     Command { id: CommandId::Rename, title: "Rename…", keys: "F2" },
     Command { id: CommandId::Delete, title: "Delete (to the Recycle Bin / Trash)…", keys: "F8, Del" },

@@ -165,10 +165,55 @@ window. On Linux xcmd uses `xdg-open` (or `gio open`), on macOS `open`.
 The file's folder is the app's working folder. If a file can't be opened,
 xcmd says why in the status bar.
 
-This works for plugins whose paths are local files (`"local":true` in their
-`hello`, see [the protocol](docs/PROTOCOL.md#hello--handshake-always-first-id-0)).
-Opening other files from non-local plugins in external applications is not yet
-supported.
+For plugins whose paths are local files (`"local":true` in their
+`hello`, see [the protocol](docs/PROTOCOL.md#hello--handshake-always-first-id-0))
+the file itself is opened. A file of another plugin (SFTP, S3, an entry of a
+ZIP archive) is downloaded to a temporary copy first, which is opened, and
+saving the copy writes it back, as for [editing](#editing-files).
+
+## Editing files
+
+**`F4`** opens the file under the cursor in your editor. Choose it in
+Settings, *General*, *Editor*: a command line, in which `%f` stands for the
+file (without `%f` the file is added at the end), such as
+`"C:\Program Files\Notepad++\notepad++.exe" -multiInst %f` or
+`code --new-window`. Quotes keep spaces in a word; there are no escapes, so
+Windows paths are written as they are. On Windows a program such as VS Code's
+`code` is named with its extension (`code.cmd`). Empty, it is the system's
+text editor: Notepad on Windows, the default text editor on macOS (`open -t`),
+on Linux the first of GNOME Text Editor, gedit, Kate, KWrite, Mousepad, Xed,
+Pluma, FeatherPad or Geany found, or else `xdg-open`.
+
+A local file is edited in place. A file of another plugin is downloaded to a
+temporary copy (a background task, which can be cancelled), and the editor
+opens the copy. Each time you save it, xcmd writes it back:
+
+* to a plugin that can write files (SFTP, S3), only if the file is still as
+  it was when it was downloaded or last written back. xcmd then reads it
+  back to check it;
+* into a ZIP archive, as any other edit of the archive (see
+  [ZIP archives](#zip-archives-in-development)), only if the entry still
+  holds the bytes it was downloaded with.
+
+So if someone else changed the file meanwhile, it is not overwritten: the
+status bar says it couldn't be saved, and your changes stay in the copy. A
+save that leaves the copy as it was sends nothing. Files of plugins that
+can't write, and of archives that can't be edited, open as copies whose
+changes can't be saved, and saving says so.
+
+**`Shift+F4`** asks for the name of a file to edit in the panel's folder,
+starting from the name of the file under the cursor, and creates it empty if
+there is none, as in Total Commander. A file that is already there is
+edited as it is. In folders of plugins that can write, the plugin creates
+the file only if it isn't there; in a ZIP archive, it is added by an edit of
+the archive. Where files can't be written back, there is nothing to create
+them with, and `Shift+F4` says so.
+
+`F4` or `Enter` on a file that already has a copy opens that copy again,
+with your changes. The copies are kept for as long as xcmd runs, in
+`xcmd-edit-<process id>` in the system's temporary folder. When xcmd quits
+they are deleted, except those with changes that were not written back:
+xcmd then prints where they are.
 
 ## Viewing files
 
@@ -534,7 +579,7 @@ setting, including when you switch the OS theme while xcmd is running. Use
 the palette (`Theme: follow system / light / dark` or `Toggle light / dark
 theme`) to pick one.
 The choice, whether hidden files are shown, the zoom level, the panel width, the open tabs, the
-columns and the window's size, position and maximized state are saved in `settings.toml`:
+columns, the editor and the window's size, position and maximized state are saved in `settings.toml`:
 
 * Windows: `%APPDATA%\xcmd\settings.toml`
 * macOS: `~/Library/Application Support/xcmd/settings.toml`
@@ -731,8 +776,9 @@ for mutations.
 The virtual root `/` lists profiles; `/@profile` lists that profile's buckets,
 and `/@profile/bucket/prefix` lists objects and prefixes. Profile names in paths
 are URL-encoded. Tabs remember which plugin they use. The internal viewer can show
-S3 objects; opening them in external applications and transfers between local
-and S3 plugins are not yet supported.
+S3 objects, and `Enter` and `F4` open and edit them in temporary copies (see
+[Editing files](#editing-files)); transfers between local and S3 plugins are
+not yet supported.
 
 Folders are S3 prefixes; `mkdir` creates a trailing-slash marker. Rename and
 move copy objects and then delete the source; they are not atomic. A cancelled
@@ -773,7 +819,9 @@ materializes the pinned archive in the background before writing it back.
 Files can be copied out with `F5`. Local archives and archives whose outermost
 source is a plugin supporting revision-conditional writes can also be edited: create folders,
 rename, delete, copy or move entries within the mounted archive, and copy files
-and folders into it from another plugin. Moves into an archive are supported
+and folders into it from another plugin. `F4` edits an entry in a temporary
+copy, which saving writes back into the archive (see
+[Editing files](#editing-files)). Moves into an archive are supported
 from local files, writable ZIPs and plugins supporting conditional source
 removal. Existing destinations are not replaced. Nested
 archives are rewritten outward, and changes are rejected if the source has
@@ -808,6 +856,8 @@ folder rather than reopening the archive.
 | `Shift+F6`                  | Rename / move from the item's folder |
 | `F3`                        | View the file in a window (with the quick view open: its file) |
 | `Shift+F3`                  | Quick view in the other panel, following the cursor (again: close) |
+| `F4`                        | Edit the file (files of plugins: in a copy, written back when saved) |
+| `Shift+F4`                  | Edit a file by name, created empty if there is none |
 | `F7`                        | New folder                     |
 | `F2`                        | Rename                         |
 | `Insert`, `Space`           | Select / deselect (Insert also moves down; Space on a folder calculates its size) |

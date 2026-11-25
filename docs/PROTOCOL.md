@@ -85,7 +85,7 @@ The plugin may send `progress` while initializing before its response:
 | columns  | The columns, in display order (see below)                      |
 | ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for conditional staged writes, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots` if it offers places for the drive menu, `shell` for plugin-owned interactive PTYs, and `size` if it can add up folder sizes |
 | names    | Which names it accepts for new and renamed items (see below)    |
-| local    | `true`: its paths are paths in this computer's file system (default `false`). xcmd then opens files with the system's default app itself, and lets items be dragged into other programs |
+| local    | `true`: its paths are paths in this computer's file system (default `false`). xcmd then opens and edits files in place, with the system's default app or the editor, and lets items be dragged into other programs. Files of other plugins are opened and edited in temporary copies (see [How xcmd uses the protocol](#how-xcmd-uses-the-protocol)) |
 
 #### Names
 
@@ -661,9 +661,23 @@ optional and lets xcmd react to the kind of failure:
   plugin answered last time is shown at once and replaced as the new
   answers arrive. The place the panel is in (the one whose path is the
   longest start of the panel's) is marked and lit first.
-* Opening a file (`Enter`, double-click) sends nothing to the plugin: for a
-  `local` plugin xcmd hands the file's path to the system, which opens it
-  with its default app. Files of other plugins can't be opened yet.
+* Opening a file (`Enter`, double-click) or editing it (`F4`) sends nothing
+  to a `local` plugin: xcmd hands the file's path to the system, which opens
+  it with its default app, or to the editor. A file of another plugin is
+  first copied to a temporary file with `read` (metadata, then the bytes at
+  that revision), which is opened instead; a plugin without `read` can't
+  have its files opened. When the copy is saved and its bytes differ from
+  what was read, xcmd writes it back with `write`, giving the revision it
+  read (or got after its last write), so a file changed meanwhile is not
+  replaced and the plugin answers with an error. After a write, xcmd reads
+  the file again to check it and to learn its new revision. A plugin
+  without `write` gets nothing back: its copies can't be saved. An entry of
+  a ZIP archive is written back as an edit of the archive, only if the
+  entry still holds the bytes that were read.
+* Editing a new file (`Shift+F4`) in a folder of a plugin that can `write`
+  first sends a `write` of zero bytes with no revision, which creates the
+  file only if there is none (`exists` is fine: that file is edited), then
+  reads and edits it as above.
 * After rows are drawn, xcmd sends `details` for visible files that match a
   lazy column's `exts` and have no value yet. Values stay cached with the row
   until its inline values change.
