@@ -661,11 +661,12 @@ XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 ### Continuous integration and releases
 
 [CI](.github/workflows/ci.yml) builds and tests the workspace on Windows x64,
-Linux x64 and macOS (Apple Silicon) for every push and pull request to `main`.
-Each push to `main` replaces the `prerelease` GitHub prerelease with archives
-of the app and plugins, versioned by the UTC build time (for example
-`20260115-143000`). Pushing a tag such as `release/1.0` publishes the
-release *xcmd 1.0* with the same archives.
+Linux x64 and macOS (Apple Silicon). It currently runs only when started
+manually from the Actions tab (its push and pull-request triggers are
+commented out). Run on `main`, it replaces the `prerelease` GitHub prerelease
+with archives of the app and plugins, versioned by the UTC build time (for
+example `20260115-143000`). Run on a tag such as `release/1.0`, it publishes
+the release *xcmd 1.0* with the same archives.
 
 ### SFTP plugin
 
