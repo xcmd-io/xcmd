@@ -619,13 +619,24 @@ than the monitor.
   * Tab strips are tab lists ("tab n of m", selected state). Tabs, close
     buttons, + and the scroll arrows can be activated from the screen
     reader, and switching tabs, however it happens, is announced.
+  * The viewer is a read-only document of the lines (or hex rows) on
+    screen, named after the file and mode. The reader follows the cursor
+    and the selection, and the position from the footer is its
+    description. An image is named with its size. Every button says what
+    it is and whether it is on (Text / Hex / Image, Wrap, Match case,
+    Regular expression), as do the encoding menu's items. The search and
+    Go to fields have the focus while you type in them, and their messages
+    ("Not found", "On from the start") are read out.
 * **Contrast:** both themes meet WCAG 2.2 AA. Text is at least 4.5:1,
   including on the selected row and in the tab strip. The focus outline,
   the active-panel border, the current-tab outline (in both panels) and
   icons are at least 3:1. The light-theme folder gets a thin darker edge
   for this.
+  In the viewer, buttons that are on (a mode, Wrap, Match case) are outlined,
+  and a scrollbar's thumb is 3:1 even when the mouse isn't on it.
 * **Not by colour alone:** the cursor row has an outline as well as a fill,
   hidden files are italic as well as dimmed, and errors start with "Error:".
+  The viewer's current match is outlined, not only coloured.
 * **Text size:** `Ctrl++`, `Ctrl+-`, `Ctrl+0` and `Ctrl`+mouse wheel zoom the whole UI (also in
   the palette), in whichever window has the keyboard. Dialogs (Settings, Copy, Rename…) grow
   and shrink with it around their centre, within the screen; the main window and the viewer

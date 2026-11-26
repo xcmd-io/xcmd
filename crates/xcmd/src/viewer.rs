@@ -347,6 +347,12 @@ pub struct Viewer {
     /// Selecting with the mouse; in Hex, from this byte.
     selecting: Option<u64>,
     autoscroll: Option<Autoscroll>,
+    /// For screen readers, this frame: the node of what the view shows
+    /// (the text, the bytes, the image, a message), and the lit item of
+    /// the encodings' menu. Egui's keyboard focus goes to one of them, or
+    /// to the field being typed in, while the viewer has the keys.
+    body_node: Option<egui::Id>,
+    menu_node: Option<egui::Id>,
     /// A press ended scrolling by the middle button: the mouse does nothing
     /// else until its buttons are up.
     swallow: bool,
@@ -437,6 +443,8 @@ impl Viewer {
             selecting: None,
             autoscroll: None,
             swallow: false,
+            body_node: None,
+            menu_node: None,
             in_chars: false,
             copying: None,
             notice: None,
@@ -537,6 +545,33 @@ impl Viewer {
         self.svg_failed = None;
         self.zoom = None;
         self.pan = Vec2::ZERO;
+    }
+
+    /// Screen readers follow egui's keyboard focus: while the viewer has
+    /// the keys, it is on what takes them (the encodings' menu, a bar's
+    /// field, or the view), and egui doesn't move it on its own keys.
+    fn a11y_focus(&self, ctx: &egui::Context) {
+        if !self.focused {
+            return;
+        }
+        let field = |bar: &str| egui::Id::unique((bar, self.uid)).with("field");
+        let target = if self.enc_menu.is_some() {
+            self.menu_node
+        } else if self.goto.is_some() {
+            Some(field("xcmd-viewer-goto"))
+        } else if self.find.as_ref().is_some_and(|f| f.typing) {
+            Some(field("xcmd-viewer-find"))
+        } else {
+            self.body_node
+        };
+        let Some(id) = target else { return };
+        let filter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
+        ctx.memory_mut(|m| {
+            if m.focused() != Some(id) {
+                m.request_focus(id);
+            }
+            m.set_focus_lock_filter(id, filter);
+        });
     }
 
     /// The text cursor is drawn: the viewer has the keyboard, not its
@@ -813,6 +848,9 @@ impl Viewer {
                             hovered = Some(i);
                         }
                         if i == lit {
+                            self.menu_node = Some(resp.id);
+                        }
+                        if i == lit {
                             ui.painter().rect_filled(r, 6.0, theme.selection);
                         } else if resp.hovered() {
                             ui.painter().rect_filled(r, 6.0, theme.hover);
@@ -828,6 +866,13 @@ impl Viewer {
                             Some(e) => (e.label().to_owned(), e.description().to_owned()),
                         };
                         let font = FontId::proportional(13.5);
+                        ui.ctx().accesskit_node_builder(resp.id, |b| {
+                            b.set_role(egui::accesskit::Role::MenuItemRadio);
+                            b.set_label(format!("{name}, {about}"));
+                            set_toggled(b, if e == current { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False });
+                            b.set_bounds(ak(r));
+                            b.add_action(egui::accesskit::Action::Click);
+                        });
                         let w = ui.painter().text(pos2(r.left() + 26.0, r.center().y), Align2::LEFT_CENTER, name, font, theme.text).width();
                         ui.painter().text(pos2(r.left() + 34.0 + w, r.center().y), Align2::LEFT_CENTER, about, FontId::proportional(12.0), theme.faint);
                         if resp.clicked() {
@@ -1008,6 +1053,17 @@ impl Viewer {
             ui.ctx().set_cursor_icon(CursorIcon::Text);
         }
         crate::panel::field_mouse(ui, &resp, &mut g.edit, text_x, max_w);
+        {
+            let hint = if hex { "Offset (hex), or 50%" } else { "Line, 0x offset, or 50%" };
+            let value = g.edit.text().to_owned();
+            ui.ctx().accesskit_node_builder(id.with("field"), |b| {
+                b.set_role(egui::accesskit::Role::TextInput);
+                b.set_label("Go to");
+                b.set_placeholder(hint);
+                b.set_value(value);
+                b.set_bounds(ak(field));
+            });
+        }
         if g.edit.is_empty() {
             let hint = if hex { "Offset (hex), or 50%" } else { "Line, 0x offset, or 50%" };
             painter.text(pos2(text_x, y), Align2::LEFT_CENTER, hint, FontId::proportional(13.5), theme.faint);
@@ -1017,10 +1073,14 @@ impl Viewer {
         crate::panel::draw_line_edit(ui, &painter, &g.edit, text_x, max_w, field, color, typing, theme);
         let close_r = Rect::from_min_size(pos2(bar.right() - 30.0, y - 10.0), vec2(24.0, 20.0));
         let close = ui.interact(close_r, id.with("close"), Sense::click());
+        ak_button(ui.ctx(), id.with("close"), close_r, "Close (Esc)", Ak::Button, true);
         if close.hovered() {
             painter.rect_filled(close_r, 5.0, theme.hover);
         }
         cross(&painter, close_r.center(), theme.muted);
+        if let Some((t, _)) = &g.status {
+            announce(ui.ctx(), id.with("status"), t);
+        }
         let (text, bad) = match &g.status {
             Some((t, bad)) => (t.as_str(), *bad),
             None => ("Enter: go there · Esc: close", false),
@@ -1347,6 +1407,8 @@ impl Viewer {
         let mut actions = Vec::new();
         // In a window in the background, it isn't (it is drawn inactive).
         self.focused = look.focused && ui.input(|i| i.focused);
+        self.body_node = None;
+        self.menu_node = None;
         self.promote(ui.ctx());
         self.finish_copy(ui.ctx());
         let outer = ui.available_rect_before_wrap();
@@ -1424,14 +1486,14 @@ impl Viewer {
         let (left, right) = match self.target.clone() {
             Target::Nothing => (String::new(), String::new()),
             Target::Note { title, text } => {
-                note(&painter, body, theme, &title, &text);
+                self.body_node = Some(note(ui, &painter, body, theme, &title, &text, self.uid));
                 (String::new(), String::new())
             }
             Target::File { .. } | Target::RemoteFile { .. } => match &file {
                 Some(view) => self.file_body(ui, body, theme, view),
                 None => {
                     if self.next.as_ref().is_some_and(|(_, t)| t.elapsed() >= KEEP_PREVIOUS) {
-                        note(&painter, body, theme, "", "Opening…");
+                        self.body_node = Some(note(ui, &painter, body, theme, "", "Opening…", self.uid));
                     }
                     (String::new(), String::new())
                 }
@@ -1444,9 +1506,16 @@ impl Viewer {
                 self.find_bar(ui, bar, &look);
             }
         }
+        // The footer, for screen readers: where the view is, on the node
+        // of what it shows (read when asked, not at every scroll).
+        if let Some(node) = self.body_node {
+            let about = [left.as_str(), right.as_str()].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(", ");
+            ui.ctx().accesskit_node_builder(node, |b| b.set_description(about));
+        }
         let left = match &self.notice {
             Some((text, at)) if at.elapsed() < NOTICE => {
                 ui.ctx().request_repaint_after(NOTICE.saturating_sub(at.elapsed()));
+                announce(ui.ctx(), egui::Id::unique(("xcmd-viewer-notice", self.uid)), text);
                 text.clone()
             }
             _ => left,
@@ -1464,10 +1533,14 @@ impl Viewer {
             let label = format!("{}{}", e.label(), if self.encoding.is_some() { " •" } else { "" });
             let w = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), theme.text)).size().x;
             let r = Rect::from_min_size(pos2(x, y - 10.0), vec2(w + 14.0, 20.0));
-            let resp = ui.interact(r, egui::Id::unique(("xcmd-viewer-encoding", self.uid)), Sense::click());
+            let enc_id = egui::Id::unique(("xcmd-viewer-encoding", self.uid));
+            let resp = ui.interact(r, enc_id, Sense::click());
             let open = self.enc_menu.is_some();
+            let how = if self.encoding.is_some() { "chosen by hand" } else { "detected" };
+            ak_button(ui.ctx(), enc_id, r, &format!("Encoding: {}, {how} (E)", e.label()), Ak::Button, true);
+            ui.ctx().accesskit_node_builder(enc_id, |b| b.set_expanded(open));
             if open {
-                painter.rect_filled(r, 5.0, theme.selection_inactive);
+                draw_on(&painter, r, theme);
             } else if resp.hovered() {
                 painter.rect_filled(r, 5.0, theme.hover);
             }
@@ -1493,6 +1566,7 @@ impl Viewer {
             Some(d) if text_file => self.encoding_menu(ui.ctx(), theme, d.encoding),
             _ => self.enc_menu = None,
         }
+        self.a11y_focus(ui.ctx());
         // The text of a key comes in the same frame as the key (before or
         // after it): neither of these lasts into the next.
         self.just_typed = None;
@@ -1537,12 +1611,29 @@ impl Viewer {
         crate::panel::draw_line_edit(ui, &painter, &f.edit, text_x, max_w, field, color, typing, theme);
 
         let mut x = field.right() + 6.0;
-        let mut button = |ui: &mut Ui, key: &str, w: f32, on: bool, tip: &str| {
+        {
+            let hint = match (f.regex, hex) {
+                (true, false) => "a regular expression",
+                (true, true) => "bytes: a regular expression",
+                (false, true) => "text, or bytes in hex",
+                (false, false) => "text",
+            };
+            let value = f.edit.text().to_owned();
+            ui.ctx().accesskit_node_builder(id.with("field"), |b| {
+                b.set_role(egui::accesskit::Role::SearchInput);
+                b.set_label("Find");
+                b.set_placeholder(hint);
+                b.set_value(value);
+                b.set_bounds(ak(field));
+            });
+        }
+        let mut button = |ui: &mut Ui, key: &str, w: f32, on: bool, tip: &str, kind: Ak| {
             let r = Rect::from_min_size(pos2(x, y - 10.0), vec2(w, 20.0));
             x += w + 2.0;
             let resp = ui.interact(r, id.with(key), Sense::click());
+            ak_button(ui.ctx(), id.with(key), r, tip, kind, true);
             if on {
-                ui.painter().rect_filled(r, 5.0, theme.selection_inactive);
+                draw_on(ui.painter(), r, theme);
             } else if resp.hovered() {
                 ui.painter().rect_filled(r, 5.0, theme.hover);
             }
@@ -1550,16 +1641,17 @@ impl Viewer {
             resp.on_hover_text(tip);
             (r, clicked)
         };
-        let (r, case) = button(ui, "case", 28.0, f.match_case, "Match case (Alt+C)");
+        let (r, case) = button(ui, "case", 28.0, f.match_case, "Match case (Alt+C)", Ak::Toggle(f.match_case));
         painter.text(r.center(), Align2::CENTER_CENTER, "Aa", FontId::proportional(13.0), theme.text);
-        let (r, regex) = button(ui, "regex", 28.0, f.regex, "Regular expression (Alt+R)");
+        let (r, regex) = button(ui, "regex", 28.0, f.regex, "Regular expression (Alt+R)", Ak::Toggle(f.regex));
         painter.text(r.center(), Align2::CENTER_CENTER, ".*", FontId::monospace(13.0), theme.text);
-        let (r, up) = button(ui, "prev", 24.0, false, "The match before (Shift+Enter, Shift+F3)");
+        let (r, up) = button(ui, "prev", 24.0, false, "The match before (Shift+Enter, Shift+F3)", Ak::Button);
         chevron(&painter, r.center(), true, theme.text);
-        let (r, down) = button(ui, "next", 24.0, false, "The next match (Enter, F3)");
+        let (r, down) = button(ui, "next", 24.0, false, "The next match (Enter, F3)", Ak::Button);
         chevron(&painter, r.center(), false, theme.text);
         let close_r = Rect::from_min_size(pos2(bar.right() - 30.0, y - 10.0), vec2(24.0, 20.0));
         let close = ui.interact(close_r, id.with("close"), Sense::click());
+        ak_button(ui.ctx(), id.with("close"), close_r, "Close the search (Esc)", Ak::Button, true);
         if close.hovered() {
             painter.rect_filled(close_r, 5.0, theme.hover);
         }
@@ -1568,6 +1660,8 @@ impl Viewer {
             let w = (close_r.left() - x - 16.0).max(10.0);
             let galley = crate::panel::elide_end(ui, text, FontId::proportional(12.5), if *bad { theme.error } else { theme.muted }, w);
             painter.galley(pos2(x + 8.0, y - galley.size().y / 2.0), galley, theme.muted);
+            // Read out as it changes ("3 of 17", "No matches").
+            announce(ui.ctx(), id.with("status"), text);
         }
         if case || regex {
             if case {
@@ -1605,12 +1699,12 @@ impl Viewer {
         let id = egui::Id::unique(("xcmd-viewer-header", self.uid));
         // A window has its own close button.
         if !look.in_window {
-            let (r, close) = header_button(ui, theme, id.with("close"), &mut x, y, 26.0, false, true, "Close (Esc, Shift+F3)");
+            let (r, close) = header_button(ui, theme, id.with("close"), &mut x, y, 26.0, false, true, "Close (Esc, Shift+F3)", Ak::Button);
             cross(&painter, r.center(), theme.muted);
             if close {
                 actions.push(Action::Close);
             }
-            let (r, pop) = header_button(ui, theme, id.with("pop"), &mut x, y, 26.0, false, has_file, "Open in a window (F3)");
+            let (r, pop) = header_button(ui, theme, id.with("pop"), &mut x, y, 26.0, false, has_file, "Open in a window (F3)", Ak::Button);
             pop_out_icon(&painter, r.center(), if has_file { theme.muted } else { theme.disabled });
             if pop {
                 actions.push(Action::PopOut);
@@ -1624,7 +1718,7 @@ impl Viewer {
         };
         x -= 6.0;
         let can_wrap = has_file && text_mode;
-        let (r, wrap) = header_button(ui, theme, id.with("wrap"), &mut x, y, 48.0, self.wrap && can_wrap, can_wrap, "Wrap long lines (W)");
+        let (r, wrap) = header_button(ui, theme, id.with("wrap"), &mut x, y, 48.0, self.wrap && can_wrap, can_wrap, "Wrap long lines (W)", Ak::Toggle(self.wrap && can_wrap));
         label(r, "Wrap", can_wrap);
         if wrap {
             self.toggle_wrap();
@@ -1634,13 +1728,13 @@ impl Viewer {
         let image_mode = self.mode == Mode::Image;
         let mut image = false;
         if is_image {
-            let (r, clicked) = header_button(ui, theme, id.with("image"), &mut x, y, 52.0, image_mode && has_file, has_file, "Image (3)");
+            let (r, clicked) = header_button(ui, theme, id.with("image"), &mut x, y, 52.0, image_mode && has_file, has_file, "Image (3)", Ak::Radio(image_mode && has_file));
             label(r, "Image", has_file);
             image = clicked;
         }
-        let (r, hex) = header_button(ui, theme, id.with("hex"), &mut x, y, 40.0, self.mode == Mode::Hex && has_file, has_file, "Hex (2)");
+        let (r, hex) = header_button(ui, theme, id.with("hex"), &mut x, y, 40.0, self.mode == Mode::Hex && has_file, has_file, "Hex (2)", Ak::Radio(self.mode == Mode::Hex && has_file));
         label(r, "Hex", has_file);
-        let (r, txt) = header_button(ui, theme, id.with("text"), &mut x, y, 44.0, text_mode && has_file, has_file, "Text (1)");
+        let (r, txt) = header_button(ui, theme, id.with("text"), &mut x, y, 44.0, text_mode && has_file, has_file, "Text (1)", Ak::Radio(text_mode && has_file));
         label(r, "Text", has_file);
         if hex {
             self.set_mode(Mode::Hex, kind);
@@ -1727,7 +1821,7 @@ impl Viewer {
         if let FileState::Failed(message) = &*state {
             let message = message.clone();
             drop(state);
-            note(&painter, body, theme, "Can't show this file", &message);
+            self.body_node = Some(note(ui, &painter, body, theme, "Can't show this file", &message, self.uid));
             return (String::new(), String::new());
         }
         let FileState::Open { doc, detected, error, modified, version, change } = &mut *state else { return (String::new(), String::new()) };
@@ -1928,7 +2022,8 @@ impl Viewer {
         let mut shown = match &self.picture {
             Some(Picture::Ready(p)) => p.clone(),
             Some(Picture::Failed(e)) => {
-                note(&painter, body, theme, "Can't show this image", e);
+                let e = e.clone();
+                self.body_node = Some(note(ui, &painter, body, theme, "Can't show this image", &e, self.uid));
                 return (left, "Hex: 2".to_owned());
             }
             Some(Picture::Reading(_, since) | Picture::Decoding(_, since)) => {
@@ -1941,7 +2036,7 @@ impl Viewer {
                         painter.image(prev.texture.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                         ctx.request_repaint_after(KEEP_PREVIOUS * 2 - since.elapsed());
                     }
-                    _ => note(&painter, body, theme, "", "Decoding…"),
+                    _ => self.body_node = Some(note(ui, &painter, body, theme, "", "Decoding…", self.uid)),
                 }
                 return (left, String::new());
             }
@@ -2007,6 +2102,13 @@ impl Viewer {
 
         // The mouse, on the image only: not in the scrollbars' room.
         let resp = ui.interact(area, egui::Id::unique(("xcmd-viewer-image", self.uid)), Sense::click_and_drag());
+        self.body_node = Some(resp.id);
+        let name = format!("{}, Image, {} × {}", self.shown_name(), grouped(u64::from(shown.width)), grouped(u64::from(shown.height)));
+        ui.ctx().accesskit_node_builder(resp.id, |b| {
+            b.set_role(egui::accesskit::Role::Image);
+            b.set_label(name);
+            b.set_bounds(ak(area));
+        });
         let hover = resp.hover_pos();
         if let Some(at) = hover {
             let notches = ui.input(|i| {
@@ -2251,7 +2353,7 @@ impl Viewer {
 
         // The lines on screen, with the selection and the cursor.
         let (sel_from, sel_to) = self.selection();
-        let sel_color = if self.focused { theme.selection } else { theme.selection_inactive };
+        let sel_color = if self.focused { theme.selection } else { inactive_selection(theme) };
         let mark_color = mark_color(theme);
         let marks = self.marks(doc, self.top.row, 4 * BLOCK as u64);
         let is_match = self.current_match().is_some();
@@ -2370,6 +2472,7 @@ impl Viewer {
         }
         self.autoscroll(ui, p, content, !self.wrap, theme);
         self.text_mouse(ui, content, char_w, &lines, &lays);
+        self.a11y_text(ui, content, char_w, &lines, &lays);
         // Read ahead: a block before and after what is on screen.
         for b in doc.missing(self.top.row.saturating_sub(BLOCK as u64), end.saturating_add(BLOCK as u64)) {
             if !want.contains(&b) {
@@ -2703,6 +2806,120 @@ impl Viewer {
         ui.ctx().set_cursor_icon(icon);
     }
 
+    /// For screen readers: the lines on screen as a read-only document, one
+    /// text run each, with the cursor and the selection in it.
+    fn a11y_text(&mut self, ui: &mut Ui, content: Rect, char_w: f32, lines: &[TextLine], lays: &[RowLayout]) {
+        if !a11y_on(ui.ctx()) {
+            self.body_node = Some(egui::Id::unique(("xcmd-viewer-text", self.uid)));
+            return;
+        }
+        // A line's cells: a part of its row when wrapped, else all of it
+        // (scrolled sideways or not, a line is read whole).
+        let span = |l: &TextLine| if self.wrap { (l.start, l.end) } else { (0, lays[l.lay].cells.len()) };
+        let mut runs: Vec<(Rect, u64, String)> = Vec::new();
+        for l in lines {
+            let lay = &lays[l.lay];
+            let (a, b) = span(l);
+            let mut text: String = lay.cells[a..b].iter().map(|c| c.ch).collect();
+            if !l.wraps_on && lay.len > lay.content {
+                text.push('\n');
+            }
+            let x = content.left() + (a as f32 - l.left as f32) * char_w;
+            let r = Rect::from_min_size(pos2(x, l.y), vec2((b - a).max(1) as f32 * char_w, LINE_H));
+            runs.push((r, l.row, text));
+        }
+        // Where an offset is: a line on screen, and a character in it.
+        let at = |x: u64| -> (usize, usize) {
+            let mut best = (0, 0);
+            for (i, l) in lines.iter().enumerate() {
+                if x < l.row {
+                    return best;
+                }
+                let lay = &lays[l.lay];
+                let (a, b) = span(l);
+                let in_row = x < l.row + u64::from(lay.len) || i + 1 == lines.len();
+                let c = lay.index_of((x - l.row).min(u64::from(lay.content)) as u32);
+                if in_row && (c < b || (c == b && !l.wraps_on)) {
+                    return (i, c.clamp(a, b) - a);
+                }
+                best = (i, b - a);
+            }
+            best
+        };
+        let (anchor, focus) = (at(self.anchor), at(self.caret));
+        let name = format!("{}, Text", self.shown_name());
+        self.a11y_document(ui, egui::Id::unique(("xcmd-viewer-text", self.uid)), content, &name, &runs, char_w, anchor, focus);
+    }
+
+    /// The node of the text or the bytes (`id`, the mouse's widget there),
+    /// its runs (where, the offset they start at, the text), and the cursor
+    /// and the selection's other end (a run, a character in it).
+    #[allow(clippy::too_many_arguments)]
+    fn a11y_document(
+        &mut self,
+        ui: &mut Ui,
+        id: egui::Id,
+        content: Rect,
+        name: &str,
+        runs: &[(Rect, u64, String)],
+        char_w: f32,
+        anchor: (usize, usize),
+        focus: (usize, usize),
+    ) {
+        use egui::accesskit::{Role, TextPosition, TextSelection};
+        self.body_node = Some(id);
+        let run_id = |i: usize| id.with(("run", i));
+        // A line longer than a run can be: in pieces, one after another.
+        let mut pieces: Vec<(Rect, String)> = Vec::new();
+        let mut first: Vec<(usize, usize)> = Vec::new(); // each line's first piece, and how many
+        for (r, _, text) in runs {
+            let chars: Vec<char> = text.chars().collect();
+            let n = chars.len().div_ceil(RUN_MAX).max(1);
+            first.push((pieces.len(), n));
+            for k in 0..n {
+                let part: String = chars[(k * RUN_MAX).min(chars.len())..((k + 1) * RUN_MAX).min(chars.len())].iter().collect();
+                let x = r.left() + (k * RUN_MAX) as f32 * char_w;
+                let w = (part.chars().count().max(1)) as f32 * char_w;
+                pieces.push((Rect::from_min_size(pos2(x, r.top()), vec2(w, r.height())), part));
+            }
+        }
+        // A line and a character in it: a piece and a character in that.
+        let piece_of = |(line, c): (usize, usize)| {
+            let (start, n) = first[line];
+            let k = (c / RUN_MAX).min(n - 1);
+            (start + k, c - k * RUN_MAX)
+        };
+        let ctx = ui.ctx().clone();
+        ctx.accesskit_node_builder(id, |b| {
+            b.set_role(Role::Document);
+            b.set_read_only();
+            b.set_label(name);
+            b.set_bounds(ak(content));
+            if !runs.is_empty() {
+                let pos = |at: (usize, usize)| {
+                    let (p, c) = piece_of(at);
+                    TextPosition { node: egui::accesskit::NodeId::from(run_id(p).value()), character_index: c }
+                };
+                b.set_text_selection(TextSelection { anchor: pos(anchor), focus: pos(focus) });
+            }
+        });
+        a11y_inside(ui, id, |ui| {
+            for (i, (r, text)) in pieces.iter().enumerate() {
+                ui.interact(*r, run_id(i), Sense::hover());
+                ak_run(&ctx, run_id(i), *r, text, None, char_w);
+            }
+        });
+    }
+
+    /// The file's name, or the note's title.
+    fn shown_name(&self) -> String {
+        match &self.target {
+            Target::File { name, .. } | Target::RemoteFile { name, .. } => name.clone(),
+            Target::Note { title, .. } => title.clone(),
+            Target::Nothing => String::new(),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn hex_body(
         &mut self,
@@ -2767,12 +2984,16 @@ impl Viewer {
         let hex_col = |i: usize| i * 3 + i / 8;
         let first = self.hex_top * bpr as u64;
         let (sel_from, sel_to) = self.selection();
-        let sel_color = if self.focused { theme.selection } else { theme.selection_inactive };
+        let sel_color = if self.focused { theme.selection } else { inactive_selection(theme) };
         let blink_on = self.shows_caret() && crate::caret::visible(ui.ctx(), (self.uid, self.caret, self.anchor, self.mode));
         let caret = (blink_on && len > 0).then_some(self.caret.min(last));
         let mark_color = mark_color(theme);
         let marks = self.marks(doc, first, (visible as u64 + 1) * bpr as u64);
         let is_match = self.current_match().is_some();
+        // For screen readers: the rows as shown, evenly spaced.
+        let a11y = a11y_on(ui.ctx());
+        let mut ak_rows: Vec<(Rect, u64, String)> = Vec::new();
+        let hex_w = bpr * 3 + bpr / 8 + 1;
         let mut y = content.top();
         for r in 0..=visible as u64 {
             let off = first + r * bpr as u64;
@@ -2822,6 +3043,10 @@ impl Viewer {
                         hex.push_str(&format!("{b:02X} "));
                     }
                     let chars: String = bytes.iter().map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { '.' }).collect();
+                    if a11y {
+                        let line = format!("{off:0digits$X}  {hex:hex_w$}{chars}\n");
+                        ak_rows.push((Rect::from_min_size(pos2(content.left(), y), vec2(content.width(), LINE_H)), off, line));
+                    }
                     p.text(pos2(hex_x, y + LINE_H / 2.0), Align2::LEFT_CENTER, hex, font.clone(), theme.text);
                     p.text(pos2(chars_x, y + LINE_H / 2.0), Align2::LEFT_CENTER, chars, font.clone(), theme.muted);
                 }
@@ -2845,6 +3070,25 @@ impl Viewer {
         }
         self.autoscroll(ui, p, content, false, theme);
         self.hex_mouse(ui, content, char_w, hex_x, chars_x, first, bpr, len);
+        if a11y {
+            // A byte in a row: its hex digits (or, there, its character).
+            let col = |i: usize| if self.in_chars { digits + 2 + hex_w + i } else { digits + 2 + hex_col(i) };
+            let at = |x: u64| -> (usize, usize) {
+                let Some(&(_, off0, _)) = ak_rows.first() else { return (0, 0) };
+                if x < off0 {
+                    return (0, 0);
+                }
+                let r = ((x - off0) / bpr as u64) as usize;
+                match ak_rows.get(r) {
+                    Some(_) => (r, col((x - off0) as usize % bpr)),
+                    // Past the last row on screen: its end.
+                    None => (ak_rows.len() - 1, ak_rows[ak_rows.len() - 1].2.chars().count() - 1),
+                }
+            };
+            let (anchor, focus) = (at(self.anchor), at(self.caret));
+            let name = format!("{}, Hex", self.shown_name());
+            self.a11y_document(ui, egui::Id::unique(("xcmd-viewer-hex", self.uid)), content, &name, &ak_rows, char_w, anchor, focus);
+        }
         let end = first + (visible as u64 + 1) * bpr as u64;
         for b in doc.missing(first.saturating_sub(BLOCK as u64), end.saturating_add(BLOCK as u64).min(len)) {
             if !want.contains(&b) {
@@ -3002,6 +3246,16 @@ impl Viewer {
         let thumb_len = (len * thumb as f32).max(MIN_THUMB).min(len);
         let room = (len - thumb_len).max(1.0);
         let resp = ui.interact(track, id, Sense::click_and_drag());
+        ui.ctx().accesskit_node_builder(id, |b| {
+            use egui::accesskit::{Orientation, Role};
+            b.set_role(Role::ScrollBar);
+            b.set_label(if across { "Scroll sideways" } else { "Scroll" });
+            b.set_orientation(if across { Orientation::Horizontal } else { Orientation::Vertical });
+            b.set_min_numeric_value(0.0);
+            b.set_max_numeric_value(100.0);
+            b.set_numeric_value((fraction * 100.0).round());
+            b.set_bounds(ak(track));
+        });
         let pointer = resp.interact_pointer_pos();
         // Not dragging: the thumb eases to where the text is (the estimate
         // can change as blocks are read). Dragging: it is where the mouse
@@ -3059,7 +3313,7 @@ impl Viewer {
         } else if hot {
             theme.faint
         } else {
-            theme.border
+            thumb_color(theme)
         };
         ui.painter().rect_filled(thumb_rect(drawn), 4.0, color);
         if grab.is_some() || (shown - fraction as f32).abs() > 1e-4 {
@@ -3078,12 +3332,13 @@ impl Viewer {
 /// to the left of it), centred on `y`. Returns where it is and whether it
 /// was clicked.
 #[allow(clippy::too_many_arguments)]
-fn header_button(ui: &mut Ui, theme: &Theme, id: egui::Id, x: &mut f32, y: f32, w: f32, on: bool, enabled: bool, tip: &str) -> (Rect, bool) {
+fn header_button(ui: &mut Ui, theme: &Theme, id: egui::Id, x: &mut f32, y: f32, w: f32, on: bool, enabled: bool, tip: &str, kind: Ak) -> (Rect, bool) {
     let r = Rect::from_min_size(pos2(*x - w, y - 12.0), vec2(w, 24.0));
     *x -= w + 4.0;
     let resp = ui.interact(r, id, if enabled { Sense::click() } else { Sense::hover() });
+    ak_button(ui.ctx(), id, r, tip, kind, enabled);
     if on {
-        ui.painter().rect_filled(r, 5.0, theme.selection_inactive);
+        draw_on(ui.painter(), r, theme);
     } else if enabled && resp.hovered() {
         ui.painter().rect_filled(r, 5.0, theme.hover);
     }
@@ -3182,13 +3437,148 @@ fn rough(n: f64) -> String {
     }
 }
 
-/// A message in the middle of the view.
-fn note(p: &egui::Painter, body: Rect, theme: &Theme, title: &str, text: &str) {
+/// A message in the middle of the view; for screen readers, a label that
+/// can have the keyboard focus. Returns its id.
+fn note(ui: &Ui, p: &egui::Painter, body: Rect, theme: &Theme, title: &str, text: &str, uid: u64) -> egui::Id {
     let c = pos2(body.center().x, body.top() + (body.height() * 0.35).min(160.0));
     if !title.is_empty() {
         p.text(c - vec2(0.0, 12.0), Align2::CENTER_CENTER, title, FontId::proportional(15.0), theme.text);
     }
     p.text(c + vec2(0.0, 12.0), Align2::CENTER_CENTER, text, FontId::proportional(13.0), theme.faint);
+    let id = egui::Id::unique(("xcmd-viewer-note", uid));
+    ui.interact(body, id, Sense::click());
+    ui.ctx().accesskit_node_builder(id, |b| {
+        b.set_role(egui::accesskit::Role::Label);
+        b.set_label(if title.is_empty() { text.to_owned() } else { format!("{title}. {text}") });
+        b.set_bounds(ak(body));
+    });
+    id
+}
+
+/// A message screen readers read out when it changes (politely: after what
+/// they are saying).
+fn announce(ctx: &egui::Context, id: egui::Id, text: &str) {
+    ctx.accesskit_node_builder(id, |b| {
+        b.set_role(egui::accesskit::Role::Status);
+        b.set_live(egui::accesskit::Live::Polite);
+        b.set_label(text);
+    });
+}
+
+/// Whether a screen reader (AccessKit) is listening this frame.
+fn a11y_on(ctx: &egui::Context) -> bool {
+    ctx.accesskit_node_builder(egui::Id::unique("xcmd-viewer-a11y-probe"), |b| b.set_role(egui::accesskit::Role::GenericContainer)).is_some()
+}
+
+/// An egui rect for AccessKit.
+fn ak(r: Rect) -> egui::accesskit::Rect {
+    egui::accesskit::Rect { x0: r.min.x.into(), y0: r.min.y.into(), x1: r.max.x.into(), y1: r.max.y.into() }
+}
+
+/// Widgets made in `f` are, for screen readers, inside the node `parent`.
+fn a11y_inside(ui: &mut Ui, parent: egui::Id, f: impl FnOnce(&mut Ui)) {
+    ui.scope_builder(egui::UiBuilder::new().accessibility_parent(parent), f);
+}
+
+/// What a button is to a screen reader.
+#[derive(Clone, Copy)]
+enum Ak {
+    Button,
+    /// On or off (Wrap, Match case).
+    Toggle(bool),
+    /// One of several (Text / Hex / Image).
+    Radio(bool),
+}
+
+/// A button for screen readers: its name, what it is, whether it is on.
+fn ak_button(ctx: &egui::Context, id: egui::Id, r: Rect, label: &str, kind: Ak, enabled: bool) {
+    use egui::accesskit::{Action, Role, Toggled};
+    ctx.accesskit_node_builder(id, |b| {
+        let (role, on) = match kind {
+            Ak::Button => (Role::Button, None),
+            Ak::Toggle(t) => (Role::Switch, Some(t)),
+            Ak::Radio(t) => (Role::RadioButton, Some(t)),
+        };
+        b.set_role(role);
+        if let Some(t) = on {
+            set_toggled(b, if t { Toggled::True } else { Toggled::False });
+        }
+        b.set_label(label);
+        b.set_bounds(ak(r));
+        if enabled {
+            b.add_action(Action::Click);
+        } else {
+            b.set_disabled();
+        }
+    });
+}
+
+fn set_toggled(b: &mut egui::accesskit::Node, t: egui::accesskit::Toggled) {
+    b.set_toggled(t);
+}
+
+/// A button that is on (a mode, Wrap, Match case, an open menu): filled as
+/// a selection and outlined, so it can be told from one that is off.
+fn draw_on(p: &egui::Painter, r: Rect, theme: &Theme) {
+    p.rect(r, 5.0, theme.selection, Stroke::new(1.0_f32, theme.accent), egui::StrokeKind::Inside);
+}
+
+/// A scrollbar's thumb when the mouse isn't on it: 3:1 against the view.
+fn thumb_color(theme: &Theme) -> Color32 {
+    if theme.dark {
+        Color32::from_rgb(0x68, 0x6d, 0x77)
+    } else {
+        Color32::from_rgb(0x8a, 0x90, 0x9b)
+    }
+}
+
+/// The selection while the viewer hasn't the keys: grey, and as plain to
+/// see as the blue one.
+fn inactive_selection(theme: &Theme) -> Color32 {
+    if theme.dark {
+        Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 0x1e)
+    } else {
+        Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x1c)
+    }
+}
+
+/// The most characters in a text run (AccessKit counts them in a byte).
+const RUN_MAX: usize = 255;
+
+/// The characters of `text` (at most `RUN_MAX`) for a text run: their
+/// lengths in bytes, and where its words start (in characters).
+fn run_lengths(text: &str) -> (Vec<u8>, Vec<u8>) {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let (mut chars, mut starts) = (Vec::new(), vec![0u8]);
+    let mut after_word_end = false;
+    for c in text.chars() {
+        if word(c) && after_word_end && !chars.is_empty() {
+            starts.push(chars.len() as u8);
+        }
+        after_word_end = !word(c);
+        chars.push(c.len_utf8() as u8);
+    }
+    (chars, starts)
+}
+
+/// A line of text for screen readers: `text` at `r`, the characters
+/// `char_w` apart from `x0` (one position each, given as `xs` when they
+/// aren't evenly spaced).
+fn ak_run(ctx: &egui::Context, id: egui::Id, r: Rect, text: &str, xs: Option<Vec<f32>>, char_w: f32) {
+    use egui::accesskit::{Role, TextDirection};
+    let (lengths, words) = run_lengths(text);
+    let n = lengths.len();
+    let xs = xs.unwrap_or_else(|| (0..n).map(|i| i as f32 * char_w).collect());
+    ctx.accesskit_node_builder(id, |b| {
+        b.set_role(Role::TextRun);
+        b.set_bounds(ak(r));
+        b.set_text_direction(TextDirection::LeftToRight);
+        b.set_value(text);
+        b.set_character_lengths(lengths);
+        b.set_character_positions(xs);
+        b.set_character_widths(vec![char_w; n]);
+        b.set_word_starts(words);
+    });
 }
 
 /// Matches of the search text, marked on screen (the current one is the selection).

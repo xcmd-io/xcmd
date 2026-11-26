@@ -4384,7 +4384,8 @@ impl XcmdApp {
     /// cursor. The focus lock stops egui from moving focus itself on
     /// arrows/Tab/Escape — those keys are xcmd's.
     fn keep_focus_on_cursor(&self, ctx: &egui::Context) {
-        if self.overlay_open() || self.terminal_focus {
+        // The quick view has the keys: it keeps the focus on itself.
+        if self.overlay_open() || self.terminal_focus || (self.viewer_focus && self.pane.is_some()) {
             return;
         }
         if let Some(id) = self.panel(self.active).cursor_row_id {
