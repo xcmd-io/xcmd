@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use xcmd_core::columns::ColumnPrefs;
+use xcmd_core::columns::{ColumnPrefs, ColumnSets};
 use xcmd_core::listing::Sort;
 
 use crate::placement::WindowGeometry;
@@ -31,29 +31,37 @@ pub struct Settings {
     pub active_panel: usize,
     /// Left panel's share of the width between the panels (0.5 = equal).
     pub split: f32,
-    /// Column settings of each plugin, by plugin id (`local`, `s3`, `zip`).
-    /// A plugin without settings shows its own columns.
-    pub columns: BTreeMap<String, ColumnPrefs>,
+    /// Column sets of each plugin, by plugin id (`local`, `s3`, `zip`): its
+    /// default set and named ones. A plugin without settings shows its own
+    /// columns.
+    pub columns: BTreeMap<String, ColumnSets>,
     /// The editor F4 starts: a command line, `%f` standing for the file
     /// (without it the file goes last). Empty: the system's text editor.
     pub editor: String,
 }
 
-/// One open tab: its folder and sort order.
+/// One open tab: its folder, sort order and column set.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedTab {
     pub path: String,
     pub sort: Sort,
     pub plugin: String,
+    /// The named column set it shows (None: the plugin's default set).
+    pub column_set: Option<String>,
 }
 
 impl SavedTab {
     pub fn new(path: impl Into<String>, sort: Sort) -> Self {
-        SavedTab { path: path.into(), sort, plugin: "local".into() }
+        SavedTab { path: path.into(), sort, plugin: "local".into(), column_set: None }
     }
 
     pub fn with_plugin(mut self, plugin: &str) -> Self {
         self.plugin = plugin.to_owned();
+        self
+    }
+
+    pub fn with_column_set(mut self, set: Option<&str>) -> Self {
+        self.column_set = set.map(str::to_owned);
         self
     }
 }
@@ -163,16 +171,25 @@ impl Settings {
         Ok(settings)
     }
 
-    fn read_columns(table: &toml::Table) -> io::Result<BTreeMap<String, ColumnPrefs>> {
+    /// `[plugin.<id>]`: `columns`, the default set, and `column_sets`, the
+    /// named ones (name = columns).
+    fn read_columns(table: &toml::Table) -> io::Result<BTreeMap<String, ColumnSets>> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid plugin configuration: expected tables and column strings");
         let mut columns = BTreeMap::new();
         let Some(plugin) = table.get("plugin") else { return Ok(columns) };
         for (id, value) in plugin.as_table().ok_or_else(invalid)? {
             let config = value.as_table().ok_or_else(invalid)?;
+            let mut sets = ColumnSets::default();
             if let Some(value) = config.get("columns") {
-                let prefs = ColumnPrefs::parse(value.as_str().ok_or_else(invalid)?);
-                if !id.is_empty() && !prefs.is_empty() { columns.insert(id.clone(), prefs); }
+                sets.default = ColumnPrefs::parse(value.as_str().ok_or_else(invalid)?);
             }
+            if let Some(value) = config.get("column_sets") {
+                for (name, value) in value.as_table().ok_or_else(invalid)? {
+                    // A name that can't be one (edited by hand) is left out.
+                    sets.insert_named(name, ColumnPrefs::parse(value.as_str().ok_or_else(invalid)?));
+                }
+            }
+            if !id.is_empty() && !sets.is_empty() { columns.insert(id.clone(), sets); }
         }
         Ok(columns)
     }
@@ -180,17 +197,25 @@ impl Settings {
     fn update_columns(&self, table: &mut toml::Table) -> io::Result<()> {
         // Validate before editing, so malformed plugin configuration is never replaced.
         Self::read_columns(table)?;
-        let has_columns = self.columns.iter().any(|(id, prefs)| !id.is_empty() && !prefs.is_empty());
+        let has_columns = self.columns.iter().any(|(id, sets)| !id.is_empty() && !sets.is_empty());
         if !has_columns && !table.contains_key("plugin") { return Ok(()); }
         let plugins = table.entry("plugin").or_insert_with(|| toml::Value::Table(toml::Table::new()))
             .as_table_mut().expect("validated plugin table");
         for (_, value) in plugins.iter_mut() {
-            value.as_table_mut().expect("validated plugin configuration").remove("columns");
+            let config = value.as_table_mut().expect("validated plugin configuration");
+            config.remove("columns");
+            config.remove("column_sets");
         }
-        for (id, prefs) in self.columns.iter().filter(|(id, prefs)| !id.is_empty() && !prefs.is_empty()) {
-            plugins.entry(id.clone()).or_insert_with(|| toml::Value::Table(toml::Table::new()))
-                .as_table_mut().expect("validated plugin configuration")
-                .insert("columns".into(), prefs.to_setting().into());
+        for (id, sets) in self.columns.iter().filter(|(id, sets)| !id.is_empty() && !sets.is_empty()) {
+            let config = plugins.entry(id.clone()).or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut().expect("validated plugin configuration");
+            if !sets.default.is_empty() {
+                config.insert("columns".into(), sets.default.to_setting().into());
+            }
+            let named: toml::Table = sets.named().map(|(name, prefs)| (name.to_owned(), prefs.to_setting().into())).collect();
+            if !named.is_empty() {
+                config.insert("column_sets".into(), toml::Value::Table(named));
+            }
         }
         Ok(())
     }
@@ -222,7 +247,8 @@ impl Settings {
                     let Some(path) = tab.get("path").and_then(toml::Value::as_str) else { continue };
                     let sort = tab.get("sort").and_then(toml::Value::as_str).and_then(parse_sort).unwrap_or_default();
                     let plugin = tab.get("plugin").and_then(toml::Value::as_str).unwrap_or("local");
-                    s.tabs[side].push(SavedTab::new(path, sort).with_plugin(plugin));
+                    let set = tab.get("column_set").and_then(toml::Value::as_str).filter(|n| !n.is_empty());
+                    s.tabs[side].push(SavedTab::new(path, sort).with_plugin(plugin).with_column_set(set));
                 }
             }
         }
@@ -247,6 +273,9 @@ impl Settings {
                 t.insert("path".into(), tab.path.clone().into());
                 t.insert("plugin".into(), tab.plugin.clone().into());
                 t.insert("sort".into(), sort_to_setting(&tab.sort).into());
+                if let Some(set) = &tab.column_set {
+                    t.insert("column_set".into(), set.clone().into());
+                }
                 toml::Value::Table(t)
             }).collect();
             app.insert(format!("{name}_tabs"), toml::Value::Array(tabs));
@@ -306,7 +335,7 @@ impl Settings {
                     let id = &k["columns_".len()..];
                     let prefs = ColumnPrefs::parse(value);
                     if !id.is_empty() && !prefs.is_empty() {
-                        s.columns.insert(id.to_owned(), prefs);
+                        s.columns.insert(id.to_owned(), ColumnSets::with_default(prefs));
                     }
                 }
                 "zoom" => {
@@ -352,12 +381,12 @@ impl Settings {
         s.push_str(&format!("active_panel = {}\n", if self.active_panel == 1 { "right" } else { "left" }));
         s.push_str("# split = left panel's share of the width (0.5 = equal)\n");
         s.push_str(&format!("split = {:.4}\n", self.split));
-        let columns: Vec<_> = self.columns.iter().filter(|(_, p)| !p.is_empty()).collect();
+        let columns: Vec<_> = self.columns.iter().filter(|(_, sets)| !sets.default.is_empty()).collect();
         if !columns.is_empty() {
             s.push_str("# columns_<plugin> = column keys in display order; -key = hidden; key:width = width set by you\n");
         }
-        for (id, prefs) in columns {
-            s.push_str(&format!("columns_{id} = {}\n", prefs.to_setting()));
+        for (id, sets) in columns {
+            s.push_str(&format!("columns_{id} = {}\n", sets.default.to_setting()));
         }
         s
     }
@@ -395,8 +424,8 @@ mod tests {
             active_panel: 1,
             split: 0.3125,
             columns: [
-                ("local".to_owned(), ColumnPrefs::parse("name ext size:84 modified:140 -version")),
-                ("s3".to_owned(), ColumnPrefs::parse("size name -ext modified")),
+                ("local".to_owned(), ColumnSets::with_default(ColumnPrefs::parse("name ext size:84 modified:140 -version"))),
+                ("s3".to_owned(), ColumnSets::with_default(ColumnPrefs::parse("size name -ext modified"))),
             ]
             .into(),
             editor: r#""C:\Program Files\Notepad++\notepad++.exe" -multiInst %f"#.into(),
@@ -514,10 +543,10 @@ mod tests {
             [plugin.sftp]\ncolumns = 'name -ext'\n[plugin.sftp.connections.server]\nhost = 'example'\n";
         std::fs::write(&path, original).unwrap();
         let mut settings = Settings::load_at(&path).unwrap();
-        assert_eq!(settings.columns["local"], ColumnPrefs::parse("name size:84"));
-        assert_eq!(settings.columns["sftp"], ColumnPrefs::parse("name -ext"));
+        assert_eq!(settings.columns["local"].default, ColumnPrefs::parse("name size:84"));
+        assert_eq!(settings.columns["sftp"].default, ColumnPrefs::parse("name -ext"));
         settings.columns.remove("local");
-        settings.columns.insert("sftp".into(), ColumnPrefs::parse("size name"));
+        settings.columns.insert("sftp".into(), ColumnSets::with_default(ColumnPrefs::parse("size name")));
         settings.save_at(&path).unwrap();
         let saved = xcmd_core::config::load_from(&path).unwrap();
         assert_eq!(saved["plugin"]["local"]["custom"].as_str(), Some("keep"));
@@ -539,6 +568,8 @@ mod tests {
             "plugin = 'secret'\n",
             "[plugin]\nsftp = 'secret'\n",
             "[plugin.sftp]\ncolumns = ['secret']\n",
+            "[plugin.sftp]\ncolumn_sets = 'secret'\n",
+            "[plugin.sftp.column_sets]\ncompact = ['secret']\n",
         ] {
             std::fs::write(&path, invalid).unwrap();
             let err = Settings::load_at(&path).unwrap_err();
@@ -547,5 +578,48 @@ mod tests {
             assert_eq!(Settings::default().save_at(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
         }
+    }
+
+    #[test]
+    fn named_column_sets_and_each_tabs_set() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("settings.toml");
+        let original = "[plugin.local]\ncolumns = 'name size'\ncustom = 'keep'\n\
+            [plugin.local.column_sets]\ncompact = 'name -ext'\nplain = ''\nDEFAULT = 'size'\n\
+            [plugin.s3.column_sets]\nwide = 'name modified:200'\n\
+            [[app.left_tabs]]\npath = '/a'\nplugin = 'local'\ncolumn_set = 'compact'\n\
+            [[app.left_tabs]]\npath = '/b'\ncolumn_set = ''\n";
+        std::fs::write(&path, original).unwrap();
+        let mut settings = Settings::load_at(&path).unwrap();
+        let local = &settings.columns["local"];
+        assert_eq!(local.default, ColumnPrefs::parse("name size"));
+        // A set with the plugin's own columns is kept; a name that can't be one isn't.
+        assert_eq!(local.names(), ["compact", "plain"]);
+        assert_eq!(local.prefs(Some("compact")), &ColumnPrefs::parse("name -ext"));
+        assert!(settings.columns["s3"].default.is_empty());
+        assert_eq!(settings.columns["s3"].names(), ["wide"]);
+        assert_eq!(settings.tabs[0][0].column_set.as_deref(), Some("compact"));
+        assert_eq!(settings.tabs[0][1].column_set, None, "an empty name is the default set");
+
+        // Saved as loaded; other plugin configuration is kept.
+        settings.columns.get_mut("local").unwrap().create("dlls", Some("compact")).unwrap();
+        settings.tabs[1].push(SavedTab::new("/c", Sort::default()).with_column_set(Some("dlls")));
+        settings.save_at(&path).unwrap();
+        assert_eq!(Settings::load_at(&path).unwrap(), settings);
+        let saved = xcmd_core::config::load_from(&path).unwrap();
+        assert_eq!(saved["plugin"]["local"]["custom"].as_str(), Some("keep"));
+        assert_eq!(saved["plugin"]["local"]["column_sets"]["dlls"].as_str(), Some("name -ext"));
+        assert_eq!(saved["plugin"]["local"]["column_sets"]["plain"].as_str(), Some(""));
+        assert!(!saved["plugin"]["s3"].as_table().unwrap().contains_key("columns"));
+
+        // No sets left: nothing saved for them.
+        let local = settings.columns.get_mut("local").unwrap();
+        for name in ["compact", "plain", "dlls"] {
+            assert!(local.delete(name));
+        }
+        settings.save_at(&path).unwrap();
+        let saved = xcmd_core::config::load_from(&path).unwrap();
+        assert!(!saved["plugin"]["local"].as_table().unwrap().contains_key("column_sets"));
+        assert_eq!(saved["plugin"]["local"]["columns"].as_str(), Some("name size"));
     }
 }

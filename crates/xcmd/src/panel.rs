@@ -81,6 +81,18 @@ pub enum PanelAction {
     ResetColumns,
     /// Open the column settings (Settings, Panels).
     ColumnSettings,
+    /// Show this column set (None: the plugin's default set).
+    UseColumnSet(Option<String>),
+}
+
+/// What the column header's menu offers about column sets (the app fills
+/// it in each frame).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ColumnSetMenu {
+    /// The plugin's named column sets, as menus list them.
+    pub names: Vec<String>,
+    /// The one the tab shows (None: the default set).
+    pub shown: Option<String>,
 }
 
 /// A press on the column header that is being dragged.
@@ -266,6 +278,12 @@ pub struct Panel {
     pub filter: Option<String>,
     /// A column header (or the gap beside one) is being dragged.
     col_drag: Option<ColDrag>,
+    /// The named column set the tab shows (None: its plugin's default
+    /// set). Kept when the tab goes to a plugin without a set by that name,
+    /// which then shows its default set.
+    pub column_set: Option<String>,
+    /// The column sets the header's menu offers.
+    pub column_sets: ColumnSetMenu,
     /// Changes when a header starts or stops being moved: the other
     /// headers' slides start afresh.
     col_gen: u64,
@@ -315,6 +333,8 @@ impl Panel {
             filter: None,
             col_drag: None,
             col_gen: 0,
+            column_set: None,
+            column_sets: ColumnSetMenu::default(),
         }
     }
 
@@ -1107,7 +1127,8 @@ impl Panel {
 
         // Right-click on the header, between the headers too.
         let bg = ui.interact(cols_rect, ui.scope_id().with(("xcmd-cols", idx)), CLICK);
-        bg.context_menu(|ui| column_menu(ui, columns, actions));
+        let sets = &self.column_sets;
+        bg.context_menu(|ui| column_menu(ui, columns, sets, actions));
 
         // What each gap resizes, and where it is.
         let handles: Vec<(usize, Rect)> = (0..cells.len().saturating_sub(1))
@@ -1262,7 +1283,7 @@ impl Panel {
                     actions.push(PanelAction::Sort(cell.key.clone()));
                 }
             }
-            resp.context_menu(|ui| column_menu(ui, columns, actions));
+            resp.context_menu(|ui| column_menu(ui, columns, &self.column_sets, actions));
             let sorted = cell.sortable && self.sort.column == cell.key;
             ui.ctx().accesskit_node_builder(resp.id, |b| {
                 b.set_role(accesskit::Role::ColumnHeader);
@@ -1746,9 +1767,10 @@ impl Panel {
 }
 
 /// The header's right-click menu: every column, ticked when shown (the name
-/// column can't be hidden), and the column settings.
-fn column_menu(ui: &mut Ui, columns: &Columns, actions: &mut Vec<PanelAction>) {
-    ui.set_min_width(170.0);
+/// column can't be hidden); the column sets, if there are named ones, the
+/// one shown picked; and the column settings.
+fn column_menu(ui: &mut Ui, columns: &Columns, sets: &ColumnSetMenu, actions: &mut Vec<PanelAction>) {
+    ui.set_min_width(190.0);
     for def in &columns.defs {
         let label = if def.label.is_empty() { def.key.as_str() } else { def.label.as_str() };
         let mut on = def.visible;
@@ -1758,6 +1780,20 @@ fn column_menu(ui: &mut Ui, columns: &Columns, actions: &mut Vec<PanelAction>) {
             }
         } else {
             ui.add_enabled(false, egui::Checkbox::new(&mut on, label));
+        }
+    }
+    // Picking a column set, once there is more than the default one;
+    // making, renaming and deleting them is in the column settings.
+    if !sets.names.is_empty() {
+        ui.separator();
+        ui.label(egui::RichText::new("Column set").small().weak());
+        let all = std::iter::once(None).chain(sets.names.iter().map(Some));
+        for name in all {
+            let shown = sets.shown.as_ref() == name;
+            if ui.radio(shown, name.map_or("Default", String::as_str)).clicked() && !shown {
+                actions.push(PanelAction::UseColumnSet(name.cloned()));
+                ui.close();
+            }
         }
     }
     ui.separator();

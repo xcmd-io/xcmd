@@ -87,6 +87,10 @@ pub struct ColumnsView<'a> {
     pub columns: Vec<(&'a str, bool, bool)>,
     /// The user changed them (Reset has something to do).
     pub customized: bool,
+    /// The plugin's named column sets, as menus list them.
+    pub sets: Vec<&'a str>,
+    /// The one the active tab shows (None: the default set).
+    pub shown: Option<&'a str>,
 }
 
 /// What the window shows, from the app.
@@ -166,7 +170,7 @@ fn entries() -> Vec<Entry> {
             item: Item::Columns,
             section: Section::Panels,
             title: "Columns",
-            words: "column show hide order move width resize reset name ext extension size modified date version",
+            words: "column show hide order move width resize reset set view name ext extension size modified date version",
         },
     ];
     for (k, c) in COMMANDS.iter().enumerate() {
@@ -674,8 +678,9 @@ fn columns_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, 
         return;
     };
     let about = format!(
-        "Of {} in the active panel: its tabs, and the other panel's, share them. In the panel, drag a column's \
-         header to move it and the gap beside the header to resize it; right-click the header for this list.",
+        "Of {} in the active tab, in the column set it shows: every tab showing that set shows the same. In \
+         the panel, drag a column's header to move it and the gap beside the header to resize it; right-click \
+         the header for this list.",
         c.plugin
     );
     row(ui, theme, first, e.title, &about, 74.0, |ui| {
@@ -684,6 +689,36 @@ fn columns_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, 
         focus_ring(ui, &reset, theme);
         if reset.clicked() {
             actions.push(SettingsAction::Run(CommandId::ResetColumns));
+        }
+    });
+    // Which column set the active tab shows, and making, renaming and
+    // deleting sets.
+    ui.horizontal(|ui| {
+        ui.set_min_height(34.0);
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(RichText::new("Column set").size(13.0).color(theme.text));
+        let shown = c.shown.unwrap_or("Default");
+        let combo = egui::ComboBox::from_id_salt("xcmd-settings-column-set").selected_text(shown).width(170.0).show_ui(ui, |ui| {
+            for (n, name) in std::iter::once("Default").chain(c.sets.iter().copied()).enumerate() {
+                let current = if n == 0 { c.shown.is_none() } else { c.shown == Some(name) };
+                if ui.selectable_label(current, name).clicked() && !current {
+                    actions.push(SettingsAction::Run(CommandId::UseColumnSet(n)));
+                }
+            }
+        });
+        ctx_name(ui, &combo.response, &format!("Column set, {shown}"));
+        let named = c.shown.is_some();
+        for (text, name, cmd, enabled) in [
+            ("New…", "New column set", CommandId::NewColumnSet, true),
+            ("Rename…", "Rename the column set", CommandId::RenameColumnSet, named),
+            ("Delete", "Delete the column set", CommandId::DeleteColumnSet, named),
+        ] {
+            let b = ui.add_enabled(enabled, egui::Button::new(text).min_size(vec2(0.0, 26.0)));
+            ctx_name(ui, &b, name);
+            focus_ring(ui, &b, theme);
+            if b.clicked() {
+                actions.push(SettingsAction::Run(cmd));
+            }
         }
     });
     let n = c.columns.len();

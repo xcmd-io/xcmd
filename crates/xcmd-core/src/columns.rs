@@ -14,6 +14,13 @@
 //! the column it follows in the plugin's own order. A key the plugin no
 //! longer declares is kept, in its place, so a plugin that is missing for a
 //! while (or an older version of it) doesn't wipe the settings.
+//!
+//! A plugin can have several such setups, [`ColumnSets`]: its default one,
+//! which tabs show unless they pick another, and named ones (as Total
+//! Commander's custom column views). Widths belong to the set: every tab
+//! showing a set shows it the same.
+
+use std::collections::BTreeMap;
 
 use xcmd_protocol::{ColumnDef, ColumnType};
 
@@ -251,6 +258,121 @@ impl ColumnPrefs {
     }
 }
 
+/// Longest name of a column set, in characters.
+pub const MAX_SET_NAME: usize = 40;
+
+/// A plugin's column sets: the default one, which a tab shows unless it
+/// picks another, and named ones. A name is never empty or "Default" (in
+/// any letter case), and no two differ only in letter case.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ColumnSets {
+    pub default: ColumnPrefs,
+    named: BTreeMap<String, ColumnPrefs>,
+}
+
+impl ColumnSets {
+    pub fn with_default(default: ColumnPrefs) -> Self {
+        ColumnSets { default, named: BTreeMap::new() }
+    }
+
+    /// Nothing set: the plugin's own columns, and no named sets.
+    pub fn is_empty(&self) -> bool {
+        self.default.is_empty() && self.named.is_empty()
+    }
+
+    /// The named sets, by name (in no particular order).
+    pub fn named(&self) -> impl Iterator<Item = (&str, &ColumnPrefs)> {
+        self.named.iter().map(|(n, p)| (n.as_str(), p))
+    }
+
+    /// The names of the named sets, as menus list them (ignoring case).
+    pub fn names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.named.keys().map(String::as_str).collect();
+        names.sort_by_key(|n| (n.to_lowercase(), n.to_string()));
+        names
+    }
+
+    /// The set a tab asking for `name` shows: that set if there is one by
+    /// that name, else the default (`None`).
+    pub fn resolve(&self, name: Option<&str>) -> Option<&str> {
+        let name = name?;
+        self.named.get_key_value(name).map(|(n, _)| n.as_str())
+    }
+
+    /// The columns of the set a tab asking for `name` shows.
+    pub fn prefs(&self, name: Option<&str>) -> &ColumnPrefs {
+        self.resolve(name).and_then(|n| self.named.get(n)).unwrap_or(&self.default)
+    }
+
+    /// The same, to change it.
+    pub fn prefs_mut(&mut self, name: Option<&str>) -> &mut ColumnPrefs {
+        match name.filter(|n| self.named.contains_key(*n)) {
+            Some(n) => self.named.get_mut(n).expect("checked"),
+            None => &mut self.default,
+        }
+    }
+
+    /// Whether `name` (trimmed) can be the name of a set: renaming set
+    /// `except`, its own name may stay (in another letter case too). Gives
+    /// the trimmed name, or what is wrong with it.
+    pub fn check_name(&self, name: &str, except: Option<&str>) -> Result<String, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Type a name for the column set".into());
+        }
+        if name.eq_ignore_ascii_case("default") {
+            return Err("“Default” is the plugin's own set".into());
+        }
+        if name.chars().any(char::is_control) {
+            return Err("A name can't contain control characters".into());
+        }
+        if name.chars().count() > MAX_SET_NAME {
+            return Err(format!("At most {MAX_SET_NAME} characters"));
+        }
+        let lower = name.to_lowercase();
+        if let Some(taken) = self.named.keys().find(|n| n.to_lowercase() == lower && Some(n.as_str()) != except) {
+            return Err(format!("There is a set “{taken}” already"));
+        }
+        Ok(name.to_owned())
+    }
+
+    /// Makes a set called `name`, a copy of the set a tab asking for `from`
+    /// shows. Gives its name as saved.
+    pub fn create(&mut self, name: &str, from: Option<&str>) -> Result<String, String> {
+        let name = self.check_name(name, None)?;
+        let prefs = self.prefs(from).clone();
+        self.named.insert(name.clone(), prefs);
+        Ok(name)
+    }
+
+    /// Renames set `old` to `new`. Gives the new name as saved.
+    pub fn rename(&mut self, old: &str, new: &str) -> Result<String, String> {
+        if !self.named.contains_key(old) {
+            return Err(format!("There is no set “{old}”"));
+        }
+        let new = self.check_name(new, Some(old))?;
+        let prefs = self.named.remove(old).expect("checked");
+        self.named.insert(new.clone(), prefs);
+        Ok(new)
+    }
+
+    /// Removes set `name`; false if there is none.
+    pub fn delete(&mut self, name: &str) -> bool {
+        self.named.remove(name).is_some()
+    }
+
+    /// Adds a saved set (when loading); false if its name can't be one.
+    pub fn insert_named(&mut self, name: &str, prefs: ColumnPrefs) -> bool {
+        match self.check_name(name, None) {
+            Ok(n) if n == name => {
+                self.named.insert(n, prefs);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,5 +527,55 @@ mod tests {
         assert!(p.set_visible(&d2(), "size", false));
         assert_eq!(p.to_setting(), "name -size");
         assert_eq!(order(&p, &d2()), "name odd key -size");
+    }
+
+    #[test]
+    fn column_sets() {
+        let d = local();
+        let mut sets = ColumnSets::with_default(ColumnPrefs::parse("name -ext size modified version"));
+        assert!(!sets.is_empty());
+        assert_eq!(sets.resolve(Some("compact")), None, "no such set: the default");
+        assert_eq!(sets.prefs(Some("compact")), &sets.default);
+
+        // A new set starts as a copy of the one shown, then goes its own way.
+        assert_eq!(sets.create(" compact ", None).unwrap(), "compact");
+        assert_eq!(sets.prefs(Some("compact")), &ColumnPrefs::parse("name -ext size modified version"));
+        assert!(sets.prefs_mut(Some("compact")).set_visible(&d, "modified", false));
+        assert_eq!(order(sets.prefs(Some("compact")), &d), "name -ext size -modified version");
+        assert_eq!(order(sets.prefs(None), &d), "name -ext size modified version", "the default is unchanged");
+        assert!(sets.create("Wide", Some("compact")).is_ok());
+        assert_eq!(sets.prefs(Some("Wide")), sets.prefs(Some("compact")));
+        assert_eq!(sets.names(), ["compact", "Wide"]);
+
+        // Names: not empty, not Default, not twice (in any case), not too long.
+        assert!(sets.check_name("  ", None).is_err());
+        assert!(sets.check_name("DEFAULT", None).is_err());
+        assert!(sets.check_name("COMPACT", None).unwrap_err().contains("compact"));
+        assert!(sets.check_name("a\tb", None).is_err());
+        assert!(sets.check_name(&"x".repeat(MAX_SET_NAME + 1), None).is_err());
+        assert_eq!(sets.check_name(&"ž".repeat(MAX_SET_NAME), None).unwrap().chars().count(), MAX_SET_NAME);
+        // Renaming: the same name in another case is fine.
+        assert_eq!(sets.rename("compact", "Compact").unwrap(), "Compact");
+        assert!(sets.rename("Compact", "wide").is_err());
+        assert!(sets.rename("gone", "x").is_err());
+        assert_eq!(sets.resolve(Some("Compact")), Some("Compact"));
+        assert_eq!(sets.resolve(Some("compact")), None, "names are exact");
+
+        assert!(sets.delete("Wide"));
+        assert!(!sets.delete("Wide"));
+        assert_eq!(sets.names(), ["Compact"]);
+        // A set with the plugin's own columns is still a set.
+        *sets.prefs_mut(Some("Compact")) = ColumnPrefs::default();
+        sets.default = ColumnPrefs::default();
+        assert!(!sets.is_empty());
+        assert!(sets.delete("Compact"));
+        assert!(sets.is_empty());
+
+        // Loading: names that couldn't be made aren't taken.
+        assert!(sets.insert_named("dlls", ColumnPrefs::parse("name version")));
+        assert!(!sets.insert_named("DLLS", ColumnPrefs::default()));
+        assert!(!sets.insert_named(" spaced ", ColumnPrefs::default()));
+        assert!(!sets.insert_named("default", ColumnPrefs::default()));
+        assert_eq!(sets.names(), ["dlls"]);
     }
 }

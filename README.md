@@ -493,21 +493,46 @@ You choose which columns are shown, in what order and how wide:
 * **Resize** a column: drag the gap between two headers. Each gap belongs to
   the column on its side away from Name, since Name takes the room the others
   leave. Double-click the gap for the plugin's width again.
-* **Move** a column: drag its header sideways (Name too). A short line shows
-  where it goes.
-* **Settings → Panels → Columns** lists the active panel's columns with a
+* **Move** a column: drag its header sideways (Name too). The column, values
+  and all, follows the pointer and the others slide aside, as tabs do.
+* **Settings → Panels → Columns** lists the active tab's columns with a
   switch for each and buttons to move it, for the keyboard and screen
   readers. "Reset columns" (header menu, palette or there) brings back the
   plugin's own columns.
 
-Column settings belong to the plugin: every tab of it, in both panels, shows
-the same columns, and all ZIP archives share theirs. They are saved in
-`settings.toml`, one entry per plugin, keys in display order, `-` for hidden
-and `:width` for a width you set:
+### Column sets
+
+A plugin can have several column setups, called column sets (Total
+Commander's custom column views): its default set, and sets you name, such
+as "Compact" with only Name and Size, or "DLLs" with Version. Each tab shows
+one; a new tab shows the set of the tab it was opened from.
+
+* **Make** a set in Settings → Panels → Columns ("Column settings…" in the
+  header's right-click menu), or with the palette's "New column set…": it
+  starts as a copy of the set the tab shows, and the tab shows it; then
+  hide, move or resize its columns.
+* **Pick** a set: right-click the column header (once there are sets of
+  your own), or use the palette's "Column set: …", or the settings.
+* **Rename** or **delete** the set the tab shows in the settings or with the
+  palette. Tabs showing a deleted set show the default set.
+
+Changing columns changes the set the tab shows, in every tab showing it:
+widths belong to the set, so for different widths in the two panels, use
+two sets. Sets belong to the plugin, and all ZIP archives share theirs. A
+tab that goes into a plugin without a set by its set's name shows that
+plugin's default set, and its own set again once it is back.
+
+Column settings are saved in `settings.toml`: per plugin, the default set
+as `columns` and named sets under `column_sets`, keys in display order, `-`
+for hidden and `:width` for a width you set; each tab's set with the tab:
 
 ```toml
 [plugin.local]
 columns = "name ext size:84 modified:140 -version"
+
+[plugin.local.column_sets]
+Compact = "name size -ext -modified -version"
+DLLs = "name version:110 size -ext -modified"
 ```
 
 A column a plugin adds later shows as the plugin declares it, after the

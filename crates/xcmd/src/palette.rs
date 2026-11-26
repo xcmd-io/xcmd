@@ -111,6 +111,14 @@ pub enum CommandId {
     MoveColumnDown(usize),
     /// The plugin's own columns again in the active panel.
     ResetColumns,
+    /// Shows column set n in the active tab: 0 the default set, then the
+    /// plugin's sets as menus list them.
+    UseColumnSet(usize),
+    /// Asks for the name of a new column set, a copy of the one shown.
+    NewColumnSet,
+    /// Renames, or deletes, the column set the active tab shows.
+    RenameColumnSet,
+    DeleteColumnSet,
     /// Opens the Settings window at the column settings.
     ColumnSettings,
     ToggleTheme,
@@ -216,6 +224,9 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::ShowShortcuts, title: "Keyboard shortcuts", keys: "" },
     Command { id: CommandId::ColumnSettings, title: "Column settings…", keys: "" },
     Command { id: CommandId::ResetColumns, title: "Reset columns", keys: "" },
+    Command { id: CommandId::NewColumnSet, title: "New column set…", keys: "" },
+    Command { id: CommandId::RenameColumnSet, title: "Rename column set…", keys: "" },
+    Command { id: CommandId::DeleteColumnSet, title: "Delete column set", keys: "" },
     Command { id: CommandId::ShowTasks, title: "Show background tasks", keys: "" },
     Command { id: CommandId::CancelAllTasks, title: "Cancel all background tasks", keys: "" },
     Command { id: CommandId::Quit, title: "Quit", keys: "Ctrl+Q" },
