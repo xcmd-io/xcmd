@@ -185,6 +185,7 @@ pub struct LocalTerminal {
     shell: Shell,
     integration: Option<tempfile::TempDir>,
     marker: String,
+    powershell_quiet_cd: bool,
     cmd_prompt: CmdPrompt,
     rows: u16,
     cols: u16,
@@ -275,6 +276,7 @@ impl LocalTerminal {
             shell: Shell::Plugin,
             integration: None,
             marker: String::new(),
+            powershell_quiet_cd: false,
             cmd_prompt: CmdPrompt::new("unused"),
             rows: 24,
             cols: 80,
@@ -410,6 +412,7 @@ impl LocalTerminal {
             integration: Some(integration),
             cmd_prompt: CmdPrompt::new(&marker),
             marker,
+            powershell_quiet_cd: false,
             rows: 24,
             cols: 80,
             ready: false,
@@ -514,6 +517,11 @@ impl LocalTerminal {
                     if let Some(path) = self.prompt(value) {
                         changed = Some(path);
                     }
+                } else if self.shell == Shell::PowerShell
+                    && name == format!("{}_CD", self.marker)
+                    && value == "ready"
+                {
+                    self.powershell_quiet_cd = true;
                 }
             }
         }
@@ -540,12 +548,16 @@ impl LocalTerminal {
     /// a long command wraps or a command has several lines. One while a
     /// command runs, in a full-screen program, or without a known prompt.
     pub fn command_rows(&self) -> u16 {
-        let Some(stable) = self.prompt_row else { return 1 };
+        let Some(stable) = self.prompt_row else {
+            return 1;
+        };
         if self.terminal.is_alt_screen_active() {
             return 1;
         }
         let screen = self.terminal.screen();
-        let Some(start) = screen.stable_row_to_phys(stable) else { return 1 };
+        let Some(start) = screen.stable_row_to_phys(stable) else {
+            return 1;
+        };
         let end = content_bottom(screen, self.terminal.cursor_pos().y);
         command_rows_between(start, end)
     }
@@ -586,6 +598,18 @@ impl LocalTerminal {
             .is_some_and(|cwd| self.same_directory(cwd, &path))
         {
             self.pending = None;
+            return Ok(());
+        }
+        if self.shell == Shell::PowerShell && self.powershell_quiet_cd {
+            let file = self.integration.as_ref().expect("local shell integration")
+                .path().join("powershell-directory.txt");
+            std::fs::write(file, path.as_bytes())
+                .map_err(|e| format!("Cannot prepare terminal directory change: {e}"))?;
+            self.terminal
+                .key_down(KeyCode::Function(12), KeyModifiers::CTRL | KeyModifiers::ALT)
+                .map_err(|e| format!("Cannot change shell directory: {e:#}"))?;
+            self.ready = false;
+            self.sent = Some(path);
             return Ok(());
         }
         let encoded = STANDARD.encode(path.as_bytes());
@@ -801,7 +825,14 @@ impl LocalTerminal {
         focused: bool,
         theme: &crate::theme::Theme,
     ) -> egui::Response {
-        self.show_lines(ui, if expanded { None } else { Some(1) }, 1, focused, theme, 0.0)
+        self.show_lines(
+            ui,
+            if expanded { None } else { Some(1) },
+            1,
+            focused,
+            theme,
+            0.0,
+        )
     }
 
     /// The terminal, `lines` rows high (None: filling the space it is
@@ -838,7 +869,9 @@ impl LocalTerminal {
             .floor()
             .clamp(1.0, u16::MAX as f32) as u16;
         let rows = match lines {
-            None => ((height - 2.0 * LINE_PADDING) / cell_h).floor().clamp(1.0, u16::MAX as f32) as u16,
+            None => ((height - 2.0 * LINE_PADDING) / cell_h)
+                .floor()
+                .clamp(1.0, u16::MAX as f32) as u16,
             Some(1) => self.rows,
             Some(n) => n,
         };
@@ -1016,7 +1049,9 @@ fn rows_height(cell_h: f32, n: u16) -> f32 {
 }
 
 fn rows_for(cell_h: f32, height: f32) -> u16 {
-    ((height - 2.0 * LINE_PADDING) / cell_h).round().clamp(1.0, u16::MAX as f32) as u16
+    ((height - 2.0 * LINE_PADDING) / cell_h)
+        .round()
+        .clamp(1.0, u16::MAX as f32) as u16
 }
 
 /// Where to place text in a cell so its visible ink looks centred vertically
@@ -1032,7 +1067,12 @@ fn text_offset(painter: &egui::Painter, cell_h: f32) -> f32 {
 /// position as the terminal's cursor line.
 /// The terminal is `lines` rows high (None: filling the space). Returns the
 /// frame's rectangle.
-pub fn show_message_lines(ui: &mut egui::Ui, lines: Option<u16>, text: &str, theme: &crate::theme::Theme) -> egui::Rect {
+pub fn show_message_lines(
+    ui: &mut egui::Ui,
+    lines: Option<u16>,
+    text: &str,
+    theme: &crate::theme::Theme,
+) -> egui::Rect {
     let height = match lines {
         None => ui.available_height(),
         Some(n) => height_for_lines(ui, n),
@@ -1223,12 +1263,22 @@ fn configure_shell(
     match shell {
         Shell::Plugin => return Err("Plugin shells are configured by their plugin".into()),
         Shell::PowerShell => {
+            cmd.env("XCMD_TERMINAL_CD", dir.join("powershell-directory.txt"));
             let script = format!(
                 "$global:__xcmd_prompt=(Get-Item function:prompt).ScriptBlock; function global:prompt {{ \
                  $text=& $global:__xcmd_prompt; \
                  $p=$ExecutionContext.SessionState.Path.CurrentLocation; $v=''; \
                  if ($p.Provider.Name -eq 'FileSystem') {{ $v=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($p.ProviderPath)) }}; \
-                 [Console]::Write(\"$([char]27)]1337;SetUserVar={marker}=$v$([char]7)\"); $text }}"
+                 [Console]::Write(\"$([char]27)]1337;SetUserVar={marker}=$v$([char]7)\"); $text }}; \
+                 try {{ Import-Module PSReadLine -ErrorAction Stop; \
+                 Set-PSReadLineKeyHandler -Chord 'Ctrl+Alt+F12' -ErrorAction Stop -ScriptBlock {{ \
+                   try {{ $p=[Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($env:XCMD_TERMINAL_CD)); \
+                     Set-Location -LiteralPath $p -ErrorAction Stop \
+                   }} catch {{ Write-Error $_ }}; \
+                   [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt() \
+                 }}; \
+                 [Console]::Write(\"$([char]27)]1337;SetUserVar={marker}_CD=cmVhZHk=$([char]7)\") \
+                 }} catch {{ Write-Warning \"Quiet directory synchronization is unavailable: $_\" }}"
             );
             cmd.args(["-NoLogo", "-NoExit", "-Command", &script]);
         }
@@ -1642,7 +1692,7 @@ mod tests {
     #[test]
     fn powershell_sync_waits_until_command_finishes() {
         let base = tempfile::tempdir().unwrap();
-        let target = base.path().join("quotes' ! %PATH% & folder");
+        let target = base.path().join("quotes' ! %PATH% & \u{17d} folder");
         std::fs::create_dir(&target).unwrap();
         let mut term = LocalTerminal::spawn_shell(
             base.path().to_str().unwrap(),
@@ -1650,7 +1700,7 @@ mod tests {
             "powershell.exe".into(),
         )
         .unwrap();
-        wait_for(&mut term, |term| term.ready);
+        wait_for(&mut term, |term| term.ready && term.powershell_quiet_cd);
         term.input(&[egui::Event::Text("Start-Sleep -Seconds 2".into())])
             .unwrap();
         term.pending = Some(target.to_str().unwrap().to_owned());
@@ -1678,6 +1728,29 @@ mod tests {
             term.error
         );
         assert!(term.pending.is_none());
+        let screen = term.terminal.screen();
+        let output = screen
+            .lines_in_phys_range(0..screen.scrollback_rows() + screen.physical_rows)
+            .iter()
+            .map(|line| line.as_str().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!output.contains("Set-Location"), "sync was echoed: {output}");
+        term.pending = Some(base.path().to_str().unwrap().to_owned());
+        term.sync().unwrap();
+        wait_for(&mut term, |term| term.ready && term.sent.is_none());
+        assert!(same_path(term.cwd.as_deref().unwrap(), base.path().to_str().unwrap()));
+        term.pending = Some(target.to_str().unwrap().to_owned());
+        term.sync().unwrap();
+        wait_for(&mut term, |term| term.ready && term.sent.is_none());
+        assert!(same_path(term.cwd.as_deref().unwrap(), target.to_str().unwrap()));
+        let missing = base.path().join("missing");
+        term.pending = Some(missing.to_str().unwrap().to_owned());
+        term.sync().unwrap();
+        wait_for(&mut term, |term| term.ready && term.sent.is_none());
+        assert!(same_path(term.cwd.as_deref().unwrap(), target.to_str().unwrap()));
+        assert!(term.error.as_deref().is_some_and(|e| e.contains("Shell could not change directory")));
+        term.error = None;
         let encoded = STANDARD.encode(base.path().to_str().unwrap());
         let command = format!("Set-Location -LiteralPath ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))");
         term.input(&[egui::Event::Paste(command), enter]).unwrap();
@@ -1817,25 +1890,39 @@ mod tests {
                 writer.write_all(b"\x1b[1;1R").unwrap();
                 writer.flush().unwrap();
             }
-            loop {
-                let bytes = rx
-                    .recv_timeout(Duration::from_secs(10))
-                    .unwrap_or_else(|error| {
-                        panic!(
-                            "Initial remote Bash prompt: {error}; child={:?}; {}",
-                            child.0.try_wait().unwrap(),
-                            String::from_utf8_lossy(&output)
-                        )
-                    });
-                output.extend_from_slice(&bytes);
-                quiet |= control
-                    .feed(&bytes)
-                    .iter()
-                    .any(|value| STANDARD.decode(value).unwrap() == b"bash");
-                if !cwd.feed(&bytes).is_empty() {
-                    break;
+            // Like the SFTP plugin, sends quiet input only after readline
+            // printed the ready marker that follows the latest directory.
+            let mut wait_ready = |stage: &str, output: &mut Vec<u8>, quiet: &mut bool| {
+                let mut path = None;
+                loop {
+                    let bytes = rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "{stage}: {error}; child={:?}; {}",
+                                child.0.try_wait().unwrap(),
+                                String::from_utf8_lossy(output)
+                            )
+                        });
+                    output.extend_from_slice(&bytes);
+                    for piece in bytes.split_inclusive(|&b| b == 7 || b == b'\\') {
+                        for value in control.feed(piece) {
+                            match STANDARD.decode(value).unwrap().as_slice() {
+                                b"bash" => *quiet = true,
+                                b"ready" if path.is_some() => {
+                                    return String::from_utf8(path.unwrap()).unwrap()
+                                }
+                                b"ready" => {}
+                                other => panic!("Unexpected control {other:?}"),
+                            }
+                        }
+                        if let Some(value) = cwd.feed(piece).pop() {
+                            path = Some(STANDARD.decode(value).unwrap());
+                        }
+                    }
                 }
-            }
+            };
+            wait_ready("Initial remote Bash prompt", &mut output, &mut quiet);
             assert!(
                 quiet,
                 "Bash must advertise its installed quiet binding: {}",
@@ -1846,42 +1933,14 @@ mod tests {
                 .write_all(&xcmd_core::shell::bash_cd(&target))
                 .unwrap();
             writer.flush().unwrap();
-            loop {
-                let bytes = rx
-                    .recv_timeout(Duration::from_secs(10))
-                    .unwrap_or_else(|error| {
-                        panic!(
-                            "Directory change prompt: {error}; {}",
-                            String::from_utf8_lossy(&output)
-                        )
-                    });
-                output.extend_from_slice(&bytes);
-                if let Some(path) = cwd.feed(&bytes).last() {
-                    let path = String::from_utf8(STANDARD.decode(path).unwrap()).unwrap();
-                    assert!(path.ends_with("/quiet ' quote $HOME"), "{path}");
-                    break;
-                }
-            }
+            let path = wait_ready("Directory change prompt", &mut output, &mut quiet);
+            assert!(path.ends_with("/quiet ' quote $HOME"), "{path}");
             writer
                 .write_all(&xcmd_core::shell::bash_cd(&format!("{target}/missing")))
                 .unwrap();
             writer.flush().unwrap();
-            loop {
-                let bytes = rx
-                    .recv_timeout(Duration::from_secs(10))
-                    .unwrap_or_else(|error| {
-                        panic!(
-                            "Failed directory change prompt: {error}; {}",
-                            String::from_utf8_lossy(&output)
-                        )
-                    });
-                output.extend_from_slice(&bytes);
-                if let Some(path) = cwd.feed(&bytes).last() {
-                    let path = String::from_utf8(STANDARD.decode(path).unwrap()).unwrap();
-                    assert!(path.ends_with("/quiet ' quote $HOME"), "{path}");
-                    break;
-                }
-            }
+            let path = wait_ready("Failed directory change prompt", &mut output, &mut quiet);
+            assert!(path.ends_with("/quiet ' quote $HOME"), "{path}");
             writer
                 .write_all(b"printf '\\nXCMD_RESULT=%s\\n' \"$PWD\"; history; exit\r")
                 .unwrap();

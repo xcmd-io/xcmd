@@ -190,7 +190,8 @@ impl russh::server::Handler for Ssh {
         let mut channel = self.channels.remove(&id).unwrap();
         let fixture = self.fixture.clone();
         tokio::spawn(async move {
-            if fixture.native_auth.load(Ordering::Relaxed) {
+            let native = fixture.native_auth.load(Ordering::Relaxed);
+            if native {
                 channel
                     .data_bytes(b"\x1b]1337;SetUserVar=XCMD_SHELL_CD=YmF".to_vec())
                     .await
@@ -201,6 +202,13 @@ impl russh::server::Handler for Ssh {
                 .data_bytes(b"SSH fixture\r\n\x1b]1337;SetUserVar=XCMD_SHELL=Lw==\x07$ ".to_vec())
                 .await
                 .unwrap();
+            if native {
+                channel
+                    .data_bytes(b"\x1b]1337;SetUserVar=XCMD_SHELL_CD=cmVh".to_vec())
+                    .await
+                    .unwrap();
+                channel.data_bytes(b"ZHk=\x07".to_vec()).await.unwrap();
+            }
             fixture.shell_started.notify_one();
             while let Some(message) = channel.wait().await {
                 match message {
@@ -219,8 +227,13 @@ impl russh::server::Handler for Ssh {
                             "/"
                         };
                         let prompt = format!(
-                            "\r\n\x1b]1337;SetUserVar=XCMD_SHELL={}\x07$ ",
-                            base64::engine::general_purpose::STANDARD.encode(path)
+                            "\r\n\x1b]1337;SetUserVar=XCMD_SHELL={}\x07$ {}",
+                            base64::engine::general_purpose::STANDARD.encode(path),
+                            if native {
+                                "\x1b]1337;SetUserVar=XCMD_SHELL_CD=cmVhZHk=\x07"
+                            } else {
+                                ""
+                            }
                         );
                         channel.data_bytes(prompt.into_bytes()).await.unwrap();
                     }

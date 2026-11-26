@@ -72,6 +72,9 @@ inside the plugin. Changing a connection's configuration selects a new shell.
 With remote Bash, automatic directory changes use a quiet key binding:
 they do not echo `cd` commands or add them to shell history. Other remote
 shells still use visible directory-change commands.
+Local PowerShell also changes directory quietly when PSReadLine is available;
+it reserves `Ctrl+Alt+F12` for synchronization. If PSReadLine is unavailable,
+the shell warns and falls back to visible commands.
 
 SSH terminal integration supports Unix servers with bash, zsh, fish, or a
 POSIX shell. It loads the account's usual shell configuration and uses

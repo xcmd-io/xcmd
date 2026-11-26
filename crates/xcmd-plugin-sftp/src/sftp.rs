@@ -1138,6 +1138,10 @@ struct ShellPrompt {
     cwd: xcmd_core::shell::Prompt,
     control: xcmd_core::shell::Prompt,
     quiet_cd: bool,
+    /// Readline has printed the prompt (and switched off echo) since the
+    /// last directory report, so quiet control input is safe to send.
+    ready: bool,
+    pending_cd: Option<String>,
 }
 
 impl ShellPrompt {
@@ -1146,7 +1150,30 @@ impl ShellPrompt {
             cwd: xcmd_core::shell::Prompt::new("XCMD_SHELL"),
             control: xcmd_core::shell::Prompt::new("XCMD_SHELL_CD"),
             quiet_cd: false,
+            ready: false,
+            pending_cd: None,
         }
+    }
+
+    /// Input for a directory change, or `None` while quiet control waits for
+    /// readline's prompt.
+    fn cd(&mut self, path: String) -> Option<Vec<u8>> {
+        if !self.quiet_cd {
+            return Some(format!("cd -- {}\r", xcmd_core::shell::quote(&path)).into_bytes());
+        }
+        self.pending_cd = Some(path);
+        self.ready_cd()
+    }
+
+    /// Sends at most one quiet change per prompt; a newer request replaces
+    /// one still waiting.
+    fn ready_cd(&mut self) -> Option<Vec<u8>> {
+        if !self.ready {
+            return None;
+        }
+        let path = self.pending_cd.take()?;
+        self.ready = false;
+        Some(xcmd_core::shell::bash_cd(&path))
     }
 }
 
@@ -1156,32 +1183,43 @@ fn shell_output(id: u64, name: &str, bytes: &[u8], prompt: &mut ShellPrompt) -> 
             id,
             data: base64::engine::general_purpose::STANDARD.encode(chunk),
         });
-        for value in prompt.control.feed(chunk) {
-            let mode = base64::engine::general_purpose::STANDARD
-                .decode(value)
-                .map_err(|_| Failure::new("shell", "Invalid shell directory control encoding"))?;
-            if mode != b"bash" {
-                return Err(Failure::new(
-                    "shell",
-                    "Invalid shell directory control mode",
-                ));
-            }
-            prompt.quiet_cd = true;
+        // Each OSC ends with BEL or ST, so splitting after them keeps the
+        // directory and ready markers in stream order.
+        for piece in chunk.split_inclusive(|&b| b == 7 || b == b'\\') {
+            shell_markers(id, name, piece, prompt)?;
         }
-        for value in prompt.cwd.feed(chunk) {
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(value)
-                .map_err(|_| Failure::new("shell", "Invalid shell directory report"))?;
-            let path = String::from_utf8(decoded)
-                .map_err(|_| Failure::new("shell", "Shell directory is not UTF-8"))?;
-            if !path.starts_with('/') {
-                return Err(Failure::new("shell", "Shell directory is not absolute"));
-            }
-            send(Response::ShellCwd {
-                id,
-                path: normalize(&format!("/{name}{}", normalize(&path, None)?), None)?,
-            });
+    }
+    Ok(())
+}
+
+fn shell_markers(id: u64, name: &str, chunk: &[u8], prompt: &mut ShellPrompt) -> Result<()> {
+    for value in prompt.control.feed(chunk) {
+        let mode = base64::engine::general_purpose::STANDARD
+            .decode(value)
+            .map_err(|_| Failure::new("shell", "Invalid shell directory control encoding"))?;
+        if mode != b"bash" && mode != b"ready" {
+            return Err(Failure::new(
+                "shell",
+                "Invalid shell directory control mode",
+            ));
         }
+        prompt.quiet_cd = true;
+        prompt.ready = mode == b"ready";
+    }
+    for value in prompt.cwd.feed(chunk) {
+        prompt.ready = false;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(value)
+            .map_err(|_| Failure::new("shell", "Invalid shell directory report"))?;
+        let path = String::from_utf8(decoded)
+            .map_err(|_| Failure::new("shell", "Shell directory is not UTF-8"))?;
+        if !path.starts_with('/') {
+            return Err(Failure::new("shell", "Shell directory is not absolute"));
+        }
+        send(Response::ShellCwd {
+            id,
+            path: normalize(&format!("/{name}{}", normalize(&path, None)?), None)?,
+        });
     }
     Ok(())
 }
@@ -1274,18 +1312,20 @@ async fn shell(path: &str, cols: u16, rows: u16, clients: &Clients, job: &mut Jo
                         let dst = normalize(&dst, None)?;
                         let (destination, remote) = split(&dst)?;
                         if destination != name { return Err(Failure::new(code::INVALID_PATH, "Cannot change the connection of an existing shell")); }
-                        let bytes = if prompt.quiet_cd {
-                            xcmd_core::shell::bash_cd(&remote_path(remote))
-                        } else {
-                            format!("cd -- {}\r", xcmd_core::shell::quote(&remote_path(remote))).into_bytes()
-                        };
-                        network(channel.data_bytes(bytes)).await?;
+                        if let Some(bytes) = prompt.cd(remote_path(remote)) {
+                            network(channel.data_bytes(bytes)).await?;
+                        }
                     }
                     None => return Err(Failure::new(code::CANCELLED, "Shell control channel closed")),
                     _ => return Err(Failure::new("shell", "Invalid shell control request")),
                 },
                 message = channel.wait() => match message {
-                    Some(russh::ChannelMsg::Data { data } | russh::ChannelMsg::ExtendedData { data, .. }) => shell_output(job.id, name, &data, &mut prompt)?,
+                    Some(russh::ChannelMsg::Data { data } | russh::ChannelMsg::ExtendedData { data, .. }) => {
+                        shell_output(job.id, name, &data, &mut prompt)?;
+                        if let Some(bytes) = prompt.ready_cd() {
+                            network(channel.data_bytes(bytes)).await?;
+                        }
+                    }
                     Some(russh::ChannelMsg::ExitStatus { exit_status }) if exit_status != 0 => return Err(Failure::new("shell", format!("SSH shell exited with status {exit_status}"))),
                     None | Some(russh::ChannelMsg::Close) => { done(job.id, None, None); return Ok(()); }
                     _ => {}

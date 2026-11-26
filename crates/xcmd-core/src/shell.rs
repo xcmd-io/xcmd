@@ -31,6 +31,9 @@ pub fn bash_cd(path: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+/// Bash with quiet directory control. `_CD=bash` announces the binding once;
+/// `_CD=ready` ends every prompt because readline prints the prompt only after
+/// turning off terminal echo, so control input sent earlier would be echoed.
 fn remote_bashrc(marker: &str) -> String {
     format!(
         "{}\
@@ -46,6 +49,12 @@ fn remote_bashrc(marker: &str) -> String {
          }}\n\
          if bind -m emacs-standard -x '\"\\e[9001~\":__xcmd_cd' && bind -m vi-insert -x '\"\\e[9001~\":__xcmd_cd'; then\n\
            printf '\\033]1337;SetUserVar={marker}_CD=YmFzaA==\\007'\n\
+           __xcmd_ready='\\[\\e]1337;SetUserVar={marker}_CD=cmVhZHk=\\a\\]'\n\
+           __xcmd_ready_prompt() {{ local s=$?; case $PS1 in *\"$__xcmd_ready\") ;; *) PS1=$PS1$__xcmd_ready ;; esac; return \"$s\"; }}\n\
+           case \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" in\n\
+             'declare -a '*) PROMPT_COMMAND+=(__xcmd_ready_prompt) ;;\n\
+             *) PROMPT_COMMAND=\"$PROMPT_COMMAND; __xcmd_ready_prompt\" ;;\n\
+           esac\n\
          else printf '%s\\n' 'xcmd: quiet directory synchronization is unavailable' >&2; fi\n",
         bashrc(marker, false),
     )
