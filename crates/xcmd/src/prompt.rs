@@ -22,7 +22,7 @@ use eframe::egui::{
 };
 use xcmd_core::listing::split_ext;
 
-use crate::dialog::{caption, context_box, footer, Button};
+use crate::dialog::{caption, context_box, context_text_box, footer, Button};
 use crate::theme::Theme;
 
 pub enum PromptOutcome {
@@ -39,8 +39,9 @@ pub struct Prompt {
     /// folder's full path.
     context_label: String,
     context: String,
-    /// The context is a folder (icon).
-    context_is_dir: bool,
+    /// The context's icon: of a folder (`Some(true)`), of a file, or none
+    /// when the context is no file or folder.
+    context_icon: Option<bool>,
     /// The text is the name of an item (`Some(is_dir)`): F2
     /// cycles the selection through name, all, extension.
     name_of: Option<bool>,
@@ -105,7 +106,7 @@ impl Prompt {
             title: t.title,
             context_label: t.context_label.into(),
             context: t.context,
-            context_is_dir: t.context_is_dir,
+            context_icon: Some(t.context_is_dir),
             name_of: None,
             cycle: 0,
             label: t.label.into(),
@@ -119,6 +120,12 @@ impl Prompt {
             button_focus: false,
             focus: true,
         }
+    }
+
+    /// The context is no file or folder (a plugin, say): it gets no icon.
+    pub fn plain_context(mut self) -> Self {
+        self.context_icon = None;
+        self
     }
 
     /// The text is the name of an existing item (a folder if `is_dir`):
@@ -189,7 +196,10 @@ impl Prompt {
 
         // What it acts on, in full: wrapped, selectable so it can be copied.
         caption(ui, theme, &self.context_label);
-        context_box(ui, theme, &self.context, self.context_is_dir);
+        match self.context_icon {
+            Some(is_dir) => context_box(ui, theme, &self.context, is_dir),
+            None => context_text_box(ui, theme, &self.context),
+        }
         ui.add_space(14.0);
 
         // The field, in a frame of our own: the accent border shows the focus.

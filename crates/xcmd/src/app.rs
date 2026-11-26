@@ -29,7 +29,7 @@ use crate::dialog::{DialogWindow, WindowEnv};
 use crate::owner;
 use crate::prompt::{folder_preview, Prompt, PromptOutcome, PromptText};
 use crate::remote_edit::{Edits, Kind as EditKind, Opening, Outcome as EditOutcome};
-use crate::settings_dlg::{ColumnsView, PluginView, Section, SettingsAction, SettingsView, SettingsWindow};
+use crate::settings_dlg::{ColumnsAction, ColumnsView, PluginView, Section, SettingsAction, SettingsView, SettingsWindow};
 use crate::settings::{SavedTab, Settings, DEFAULT_SPLIT, MAX_SPLIT, MAX_ZOOM, MIN_SPLIT, MIN_ZOOM};
 use crate::status::{Popup, StatusAction, StatusBar, StatusView, TaskId, TaskInfo};
 use crate::theme::{Theme, ThemeMode};
@@ -181,9 +181,21 @@ enum PromptFor {
     /// The name of a file in folder `dir` of tab `uid` to edit, created
     /// empty if there is none (Shift+F4).
     NewFile { uid: u64, dir: String },
-    /// The name of a new column set for tab `uid`, or a new name for set
-    /// `rename` of its plugin.
-    ColumnSet { uid: u64, rename: Option<String> },
+    /// The name of a new column set of plugin `key`, a copy of set `from`,
+    /// or a new name for its set `rename`. For tab `tab`, which then shows a
+    /// new set; with no tab, for the Columns setting.
+    ColumnSet { tab: Option<u64>, key: String, rename: Option<String>, from: Option<String> },
+}
+
+impl PromptFor {
+    /// The tab it is for, if any.
+    fn uid(&self) -> Option<u64> {
+        match self {
+            PromptFor::NewFolder { uid, .. } | PromptFor::Rename { uid, .. } | PromptFor::Select { uid, .. }
+            | PromptFor::NewFile { uid, .. } => Some(*uid),
+            PromptFor::ColumnSet { tab, .. } => *tab,
+        }
+    }
 }
 
 /// A file being added to an archive, to edit it once there (Shift+F4).
@@ -389,6 +401,10 @@ pub struct XcmdApp {
     ops: Vec<OpenOp>,
     /// The Settings window, while open (there is at most one).
     settings_win: Option<SettingsWindow>,
+    /// The plugin (id) and column set the Columns setting shows, once one
+    /// was picked there or "Column settings…" was chosen in a tab (else the
+    /// active tab's).
+    settings_columns: Option<(String, Option<String>)>,
     next_prompt: u64,
     /// The last pattern used to select items (offered again).
     last_pattern: String,
@@ -619,6 +635,7 @@ impl XcmdApp {
             prompts: Vec::new(),
             ops: Vec::new(),
             settings_win: None,
+            settings_columns: None,
             next_prompt: 0,
             main_window: None,
             focus_viewport: None,
@@ -700,20 +717,154 @@ impl XcmdApp {
     /// tab. `edit` gets the sets and the plugin's own columns, and says
     /// whether it changed anything.
     fn edit_column_sets(&mut self, plugin: usize, edit: impl FnOnce(&mut ColumnSets, &[ColumnDef]) -> bool) -> bool {
-        let Some(host) = self.hosts.get(plugin).cloned().flatten() else { return false };
         let key = self.plugin_keys[plugin].clone();
-        let mut sets = self.settings.columns.get(&key).cloned().unwrap_or_default();
-        if !edit(&mut sets, &host.info.columns) {
+        self.edit_plugin_column_sets(&key, edit)
+    }
+
+    /// The same for plugin `key`, by id: it needn't be running in a tab.
+    fn edit_plugin_column_sets(&mut self, key: &str, edit: impl FnOnce(&mut ColumnSets, &[ColumnDef]) -> bool) -> bool {
+        let Some(declared) = self.declared_columns(key) else { return false };
+        let mut sets = self.settings.columns.get(key).cloned().unwrap_or_default();
+        if !edit(&mut sets, &declared) {
             return false;
         }
         if sets.is_empty() {
-            self.settings.columns.remove(&key);
+            self.settings.columns.remove(key);
         } else {
-            self.settings.columns.insert(key.clone(), sets);
+            self.settings.columns.insert(key.to_owned(), sets);
         }
-        self.refresh_columns(&key);
+        self.refresh_columns(key);
         self.mark_settings_dirty();
         true
+    }
+
+    /// The columns plugin `key` declares: as a plugin with that id that is
+    /// running answered `hello`, or, for ZIP, as its built-in description
+    /// says (no archive needs to be open). None if neither.
+    fn declared_columns(&self, key: &str) -> Option<Vec<ColumnDef>> {
+        let running = (0..self.hosts.len().min(self.plugin_keys.len()))
+            .find_map(|j| if self.plugin_keys[j] == key { self.hosts[j].as_ref() } else { None });
+        match running {
+            Some(host) => Some(host.info.columns.clone()),
+            None if key == "zip" => Some(xcmd_plugin_zip::plugin_info().columns),
+            None => None,
+        }
+    }
+
+    /// A plugin's name, by id.
+    fn plugin_name(&self, key: &str) -> String {
+        let running = (0..self.hosts.len().min(self.plugin_keys.len()))
+            .find_map(|j| if self.plugin_keys[j] == key { self.hosts[j].as_ref() } else { None });
+        match (running, key) {
+            (Some(host), _) => host.info.name.clone(),
+            (None, "local") => "Local file system".into(),
+            (None, "s3") => "Amazon S3".into(),
+            (None, "sftp") => "SFTP".into(),
+            (None, "zip") => xcmd_plugin_zip::plugin_info().name,
+            (None, other) => other.to_owned(),
+        }
+    }
+
+    /// The plugin (id) and column set (None: the default set) the Columns
+    /// setting shows: as picked there, else the active tab's.
+    fn settings_columns_target(&self) -> (String, Option<String>) {
+        match &self.settings_columns {
+            Some((key, set)) => {
+                let set = set.clone().filter(|n| self.settings.columns.get(key).is_some_and(|s| s.resolve(Some(n.as_str())).is_some()));
+                (key.clone(), set)
+            }
+            None => {
+                let p = self.panel(self.active);
+                let key = if p.plugin == UNKNOWN { "local".to_owned() } else { self.plugin_keys[p.plugin].clone() };
+                (key, self.shown_column_set(self.active))
+            }
+        }
+    }
+
+    /// Every plugin the Columns setting offers: Local, S3, SFTP and ZIP,
+    /// then others with column settings saved; each with its name and why
+    /// its columns aren't known, if they aren't. A plugin that isn't
+    /// installed is left out, unless it has column settings saved or the
+    /// setting shows it.
+    fn column_plugins(&self) -> Vec<(String, String, Option<String>)> {
+        let shown = self.settings_columns_target().0;
+        let mut keys: Vec<String> = ["local", "s3", "sftp", "zip"].map(String::from).into();
+        for key in self.plugin_keys.iter().chain(self.settings.columns.keys()) {
+            if key != "unknown" && !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+        keys.into_iter()
+            .map(|key| {
+                let why = self.declared_columns(&key).is_none().then(|| {
+                    let index = (0..self.plugin_keys.len()).find(|&j| self.plugin_keys[j] == key);
+                    match index.and_then(|j| self.plugin_errors.get(j).cloned().flatten()) {
+                        Some(_) => "didn't start".to_owned(),
+                        None => "isn't installed".to_owned(),
+                    }
+                });
+                (key.clone(), self.plugin_name(&key), why)
+            })
+            .filter(|(key, _, why)| {
+                why.as_deref() != Some("isn't installed") || self.settings.columns.contains_key(key) || *key == shown
+            })
+            .collect()
+    }
+
+    /// Applies a change made in the Columns setting.
+    fn settings_columns_action(&mut self, ctx: &egui::Context, action: ColumnsAction) {
+        let (key, set) = self.settings_columns_target();
+        match action {
+            ColumnsAction::Plugin(key) => self.settings_columns = Some((key, None)),
+            ColumnsAction::Set(set) => self.settings_columns = Some((key, set)),
+            ColumnsAction::Toggle(col) => {
+                let mut done = None;
+                self.edit_plugin_column_sets(&key, |sets, declared| {
+                    let prefs = sets.prefs_mut(set.as_deref());
+                    let Some(now) = prefs.resolve(declared).into_iter().find(|e| e.key == col) else { return false };
+                    let label = declared.iter().find(|d| d.key == col).map_or(col.clone(), |d| d.label.clone());
+                    let changed = prefs.set_visible(declared, &col, !now.visible);
+                    if changed {
+                        done = Some((label, !now.visible));
+                    }
+                    changed
+                });
+                if let Some((label, shown)) = done {
+                    self.toast(format!("{label} column {}", if shown { "shown" } else { "hidden" }));
+                }
+            }
+            ColumnsAction::Move(col, delta) => {
+                let mut at = None;
+                self.edit_plugin_column_sets(&key, |sets, declared| {
+                    let prefs = sets.prefs_mut(set.as_deref());
+                    let changed = prefs.move_by(declared, &col, delta);
+                    let order = prefs.resolve(declared);
+                    let label = declared.iter().find(|d| d.key == col).map_or(col.clone(), |d| d.label.clone());
+                    at = order.iter().position(|e| e.key == col).map(|i| (label, i + 1, order.len()));
+                    changed
+                });
+                // Which column moved, and where it is now (also when it
+                // can't go further).
+                if let Some((label, i, n)) = at {
+                    self.announce(format!("{label} column, {i} of {n}"));
+                }
+            }
+            ColumnsAction::Reset => {
+                let changed = self.edit_plugin_column_sets(&key, |sets, _| {
+                    let prefs = sets.prefs_mut(set.as_deref());
+                    let had = !prefs.is_empty();
+                    *prefs = ColumnPrefs::default();
+                    had
+                });
+                self.toast(if changed { "Columns reset" } else { "The columns are already the plugin's own" });
+            }
+            ColumnsAction::NewSet => self.ask_settings_column_set_name(ctx, false),
+            ColumnsAction::RenameSet => self.ask_settings_column_set_name(ctx, true),
+            ColumnsAction::DeleteSet => match set {
+                Some(name) => self.delete_plugin_column_set(&key, &name),
+                None => self.toast("The default column set can't be deleted"),
+            },
+        }
     }
 
     /// Shows the column settings as they are now in every tab of a plugin
@@ -766,7 +917,7 @@ impl XcmdApp {
             return self.toast("The default column set can't be renamed");
         }
         let uid = self.panel(side).uid;
-        if self.focus_prompt(ctx, |w| matches!(w, PromptFor::ColumnSet { uid: u, .. } if *u == uid)) {
+        if self.focus_prompt(ctx, |w| matches!(w, PromptFor::ColumnSet { tab: Some(u), .. } if *u == uid)) {
             return;
         }
         let p = self.panel(side);
@@ -786,19 +937,65 @@ impl XcmdApp {
             },
             text,
         );
+        let key = self.plugin_keys[p.plugin].clone();
+        let from = p.column_set.clone();
         let rename = if rename { old } else { None };
-        self.open_prompt(ctx, PromptFor::ColumnSet { uid, rename }, prompt);
+        self.open_prompt(ctx, PromptFor::ColumnSet { tab: Some(uid), key, rename, from }, prompt);
+    }
+
+    /// Asks for the name of a new column set of the plugin the Columns
+    /// setting shows (a copy of the set it shows), or a new name for that
+    /// set (`rename`).
+    fn ask_settings_column_set_name(&mut self, ctx: &egui::Context, rename: bool) {
+        let (key, set) = self.settings_columns_target();
+        if rename && set.is_none() {
+            return self.toast("The default column set can't be renamed");
+        }
+        if self.focus_prompt(ctx, |w| matches!(w, PromptFor::ColumnSet { tab: None, .. })) {
+            return;
+        }
+        let name = self.plugin_name(&key);
+        let (title, label, action, busy, text) = match &set {
+            Some(old) if rename => ("Rename column set", "New name", "Rename", "Renaming…", old.clone()),
+            _ => ("New column set", "Name", "Create", "Creating…", String::new()),
+        };
+        let prompt = Prompt::new(
+            PromptText {
+                title: format!("{title} of {name}"),
+                context_label: "Column sets of",
+                context: name,
+                context_is_dir: false,
+                label,
+                action,
+                busy_action: busy,
+            },
+            text,
+        )
+        // A plugin: no file or folder icon.
+        .plain_context();
+        let plugin = (0..self.hosts.len().min(self.plugin_keys.len())).find(|&j| self.plugin_keys[j] == key).unwrap_or(UNKNOWN);
+        let what = PromptFor::ColumnSet { tab: None, key, rename: if rename { set.clone() } else { None }, from: set };
+        self.open_prompt_for(ctx, what, plugin, "/".into(), prompt);
     }
 
     /// Creates column set `name` for tab `uid` (a copy of the set it shows,
-    /// which it then shows), or renames set `rename` to `name`.
+    /// which it then shows), or renames set `rename` to `name`; as the name
+    /// prompt does (tests use it for short).
+    #[cfg(test)]
     fn name_column_set(&mut self, uid: u64, rename: Option<String>, name: String) {
         let Some((side, tab)) = self.tab_index(uid) else { return };
         let p = &self.sides[side].tabs[tab];
-        let (plugin, from) = (p.plugin, p.column_set.clone());
-        let key = self.plugin_keys[plugin].clone();
+        let key = self.plugin_keys[p.plugin].clone();
+        let from = p.column_set.clone();
+        self.name_plugin_column_set(Some(uid), &key, rename, from, name);
+    }
+
+    /// Creates column set `name` of plugin `key`, a copy of its set `from`,
+    /// or renames its set `rename` to `name`. A new set is shown by tab
+    /// `tab`; with no tab, by the Columns setting.
+    fn name_plugin_column_set(&mut self, tab: Option<u64>, key: &str, rename: Option<String>, from: Option<String>, name: String) {
         let mut result = Err(String::new());
-        self.edit_column_sets(plugin, |sets, _| {
+        self.edit_plugin_column_sets(key, |sets, _| {
             result = match &rename {
                 None => sets.create(&name, from.as_deref()),
                 Some(old) => sets.rename(old, &name),
@@ -810,11 +1007,25 @@ impl XcmdApp {
             Err(e) => return self.toast(e),
         };
         match &rename {
-            None => self.sides[side].tabs[tab].column_set = Some(name.clone()),
+            None => match tab {
+                Some(uid) => {
+                    if let Some((side, t)) = self.tab_index(uid) {
+                        self.sides[side].tabs[t].column_set = Some(name.clone());
+                    }
+                }
+                None => self.settings_columns = Some((key.to_owned(), Some(name.clone()))),
+            },
             // Every tab showing it keeps showing it.
-            Some(old) => self.rename_tabs_column_set(&key, old, Some(name.as_str())),
+            Some(old) => {
+                self.rename_tabs_column_set(key, old, Some(name.as_str()));
+                if let Some((k, Some(set))) = &mut self.settings_columns {
+                    if k.as_str() == key && set.as_str() == old.as_str() {
+                        *set = name.clone();
+                    }
+                }
+            }
         }
-        self.refresh_columns(&key);
+        self.refresh_columns(key);
         self.toast(match rename {
             None => format!("Column set “{name}” created"),
             Some(_) => format!("Column set renamed to “{name}”"),
@@ -842,11 +1053,21 @@ impl XcmdApp {
         let Some(name) = self.shown_column_set(side) else {
             return self.toast("The default column set can't be deleted");
         };
-        let plugin = self.panel(side).plugin;
-        let key = self.plugin_keys[plugin].clone();
-        if self.edit_column_sets(plugin, |sets, _| sets.delete(&name)) {
-            self.rename_tabs_column_set(&key, &name, None);
-            self.refresh_columns(&key);
+        let key = self.plugin_keys[self.panel(side).plugin].clone();
+        self.delete_plugin_column_set(&key, &name);
+    }
+
+    /// Deletes column set `name` of plugin `key`; tabs showing it show the
+    /// default set.
+    fn delete_plugin_column_set(&mut self, key: &str, name: &str) {
+        if self.edit_plugin_column_sets(key, |sets, _| sets.delete(name)) {
+            self.rename_tabs_column_set(key, name, None);
+            if let Some((k, set)) = &mut self.settings_columns {
+                if k.as_str() == key && set.as_deref() == Some(name) {
+                    *set = None;
+                }
+            }
+            self.refresh_columns(key);
             self.toast(format!("Column set “{name}” deleted"));
         }
     }
@@ -871,18 +1092,6 @@ impl XcmdApp {
         let show = !def.visible;
         if self.edit_columns(side, |p, d| p.set_visible(d, key, show)) {
             self.toast(format!("{} column {}", def.label, if show { "shown" } else { "hidden" }));
-        }
-    }
-
-    /// Moves the panel's column number `col` (display order) by one place.
-    fn move_column(&mut self, side: usize, col: usize, delta: isize) {
-        let Some(def) = self.panel(side).listing.columns().defs.get(col).cloned() else { return };
-        if self.edit_columns(side, |p, d| p.move_by(d, &def.key, delta)) {
-            let cols = &self.panel(side).listing.columns().defs;
-            let at = cols.iter().position(|d| d.key == def.key).map(|at| (at + 1, cols.len()));
-            if let Some((at, n)) = at {
-                self.announce(format!("{} column, {at} of {n}", def.label));
-            }
         }
     }
 
@@ -1110,11 +1319,7 @@ impl XcmdApp {
         } else {
             let uid = current.uid;
             let busy = self.ops.iter().any(|o| o.uid == uid)
-                || self.prompts.iter().any(|o| match &o.what {
-                    PromptFor::NewFolder { uid: u, .. } | PromptFor::Rename { uid: u, .. }
-                    | PromptFor::Select { uid: u, .. } | PromptFor::NewFile { uid: u, .. }
-                    | PromptFor::ColumnSet { uid: u, .. } => *u == uid,
-                });
+                || self.prompts.iter().any(|o| o.what.uid() == Some(uid));
             if busy {
                 self.new_tab_for_plugin(side, plugin, path, None, true, false);
                 return;
@@ -2863,13 +3068,14 @@ impl XcmdApp {
 
     /// Opens a dialog window, centred over the upper part of the main window.
     fn open_prompt(&mut self, ctx: &egui::Context, what: PromptFor, prompt: Prompt) {
-        let uid = match &what {
-            PromptFor::NewFolder { uid, .. } | PromptFor::Rename { uid, .. } | PromptFor::Select { uid, .. }
-            | PromptFor::NewFile { uid, .. } | PromptFor::ColumnSet { uid, .. } => *uid,
-        };
-        let Some((side, tab)) = self.tab_index(uid) else { return };
+        let Some((side, tab)) = what.uid().and_then(|uid| self.tab_index(uid)) else { return };
         let panel = &self.sides[side].tabs[tab];
         let (plugin, sep) = (panel.plugin, panel.sep.clone());
+        self.open_prompt_for(ctx, what, plugin, sep, prompt);
+    }
+
+    /// Opens a dialog for plugin `plugin`, whose paths use `sep`.
+    fn open_prompt_for(&mut self, ctx: &egui::Context, what: PromptFor, plugin: usize, sep: String, prompt: Prompt) {
         let win = self.new_window(ctx, prompt.title.clone());
         self.prompts.push(OpenPrompt { what, plugin, sep, prompt, req: None, win });
     }
@@ -2901,19 +3107,25 @@ impl XcmdApp {
         }
         let mut done = Vec::new();
         for (k, o) in self.prompts.iter_mut().enumerate() {
-            let (PromptFor::NewFolder { uid, .. } | PromptFor::Rename { uid, .. } | PromptFor::Select { uid, .. }
-            | PromptFor::NewFile { uid, .. } | PromptFor::ColumnSet { uid, .. }) = &o.what;
-            let tab = self.sides.iter().flat_map(|s| s.tabs.iter()).find(|t| t.uid == *uid);
+            let uid = o.what.uid();
+            let tab = self.sides.iter().flat_map(|s| s.tabs.iter()).find(|t| Some(t.uid) == uid);
             let sep = &o.sep;
             let rules = self.hosts[o.plugin].as_ref().map_or_else(|| NameRules::basic(sep), |h| h.info.names.clone());
             let what = &o.what;
-            // For a column set's name: the sets of the tab's plugin, and the one it shows.
-            let sets = self.settings.columns.get(&self.plugin_keys[o.plugin]).cloned().unwrap_or_default();
-            let shown_set = tab.and_then(|t| sets.resolve(t.column_set.as_deref())).unwrap_or("Default").to_owned();
-            let check = |t: &str| match what {
-                PromptFor::ColumnSet { rename: None, .. } => {
-                    sets.check_name(t, None).map(|_| Some(format!("A copy of the “{shown_set}” column set, for this tab")))
+            // For a column set's name: the plugin's sets, and the one copied.
+            let (sets, copied) = match what {
+                PromptFor::ColumnSet { key, from, .. } => {
+                    let sets = self.settings.columns.get(key).cloned().unwrap_or_default();
+                    let copied = sets.resolve(from.as_deref()).unwrap_or("Default").to_owned();
+                    (sets, copied)
                 }
+                _ => (ColumnSets::default(), String::new()),
+            };
+            let check = |t: &str| match what {
+                PromptFor::ColumnSet { rename: None, tab, .. } => sets.check_name(t, None).map(|_| {
+                    let whose = if tab.is_some() { ", for this tab" } else { "" };
+                    Some(format!("A copy of the “{copied}” column set{whose}"))
+                }),
                 PromptFor::ColumnSet { rename: Some(old), .. } => sets
                     .check_name(t, Some(old.as_str()))
                     .map(|_| Some("Every tab showing it keeps showing it".to_owned())),
@@ -2978,10 +3190,10 @@ impl XcmdApp {
     }
 
     fn submit_prompt(&mut self, k: usize, text: String) {
-        if let Some(OpenPrompt { what: PromptFor::ColumnSet { uid, rename }, .. }) = self.prompts.get(k) {
-            let (uid, rename) = (*uid, rename.clone());
+        if let Some(OpenPrompt { what: PromptFor::ColumnSet { tab, key, rename, from }, .. }) = self.prompts.get(k) {
+            let (tab, key, rename, from) = (*tab, key.clone(), rename.clone(), from.clone());
             self.prompts.remove(k);
-            return self.name_column_set(uid, rename, text);
+            return self.name_plugin_column_set(tab, &key, rename, from, text);
         }
         if let Some(OpenPrompt { what: PromptFor::NewFile { uid, dir }, .. }) = self.prompts.get(k) {
             let (uid, dir) = (*uid, dir.clone());
@@ -4252,10 +4464,8 @@ impl XcmdApp {
             CommandId::NewColumnSet => self.ask_column_set_name(ctx, a, false),
             CommandId::RenameColumnSet => self.ask_column_set_name(ctx, a, true),
             CommandId::DeleteColumnSet => self.delete_column_set(a),
-            CommandId::MoveColumnUp(c) => self.move_column(a, c, -1),
-            CommandId::MoveColumnDown(c) => self.move_column(a, c, 1),
             CommandId::ResetColumns => self.reset_columns(a),
-            CommandId::ColumnSettings => self.open_settings(ctx, Some(Section::Panels)),
+            CommandId::ColumnSettings => self.open_column_settings(ctx, a),
             CommandId::SortBy(c) => {
                 if let Some(key) = self.panel(a).listing.columns().defs.get(c).map(|d| d.key.clone()) {
                     let p = self.panel_mut(a);
@@ -4708,6 +4918,8 @@ impl XcmdApp {
                 }
             }
             None => {
+                // The Columns setting starts with the active tab's columns.
+                self.settings_columns = None;
                 // Its own viewport id: there is only ever one.
                 let win = DialogWindow::new(ctx, u64::MAX, "Settings".to_owned())
                     .resizable(crate::settings_dlg::SIZE, crate::settings_dlg::MIN_SIZE);
@@ -4717,9 +4929,21 @@ impl XcmdApp {
         self.announce("Settings");
     }
 
+    /// Opens the Settings window at the Columns setting, showing the plugin
+    /// and column set of the panel on `side`.
+    fn open_column_settings(&mut self, ctx: &egui::Context, side: usize) {
+        let (plugin, shown) = (self.panel(side).plugin, self.shown_column_set(side));
+        self.open_settings(ctx, Some(Section::Panels));
+        if plugin != UNKNOWN {
+            self.settings_columns = Some((self.plugin_keys[plugin].clone(), shown));
+        }
+    }
+
     /// Draws the Settings window, if open, and applies what was changed in it.
     fn show_settings(&mut self, ctx: &egui::Context, theme: &Theme) {
-        let Some(w) = &mut self.settings_win else { return };
+        if self.settings_win.is_none() {
+            return;
+        }
         let plugins = [LOCAL, S3, SFTP].into_iter().map(|index| {
             let host = self.hosts[index].as_ref();
             PluginView {
@@ -4730,24 +4954,28 @@ impl XcmdApp {
                 error: self.plugin_errors[index].as_deref(),
             }
         }).collect();
-        // The active tab's columns, and its plugin's column sets.
-        let tab = self.sides[self.active].cur();
-        let active = tab.plugin;
-        let sets = self.settings.columns.get(&self.plugin_keys[active]);
-        let shown = sets.and_then(|sets| sets.resolve(tab.column_set.as_deref()));
-        let columns = self.hosts.get(active).and_then(Option::as_ref).map(|host| ColumnsView {
-            plugin: host.info.name.as_str(),
-            columns: tab
-                .listing
-                .columns()
-                .defs
-                .iter()
-                .map(|d| (if d.label.is_empty() { d.key.as_str() } else { d.label.as_str() }, d.visible, can_hide(d)))
-                .collect(),
-            customized: sets.is_some_and(|sets| !sets.prefs(shown).is_empty()),
-            sets: sets.map_or_else(Vec::new, ColumnSets::names),
-            shown,
-        });
+        // The Columns setting: one plugin's columns, in one of its sets.
+        let (key, set) = self.settings_columns_target();
+        let sets = self.settings.columns.get(&key);
+        let columns = ColumnsView {
+            plugins: self.column_plugins(),
+            columns: self.declared_columns(&key).map(|declared| {
+                let prefs = sets.map(|sets| sets.prefs(set.as_deref()).clone()).unwrap_or_default();
+                Columns::with_prefs(declared, &prefs)
+                    .defs
+                    .into_iter()
+                    .map(|d| {
+                        let label = if d.label.is_empty() { d.key.clone() } else { d.label.clone() };
+                        let hideable = can_hide(&d);
+                        (d.key, label, d.visible, hideable)
+                    })
+                    .collect()
+            }),
+            customized: sets.is_some_and(|sets| !sets.prefs(set.as_deref()).is_empty()),
+            sets: sets.map_or_else(Vec::new, |sets| sets.names().into_iter().map(str::to_owned).collect()),
+            plugin: key,
+            set,
+        };
         let view = SettingsView {
             theme_mode: self.settings.theme,
             show_hidden: self.show_hidden,
@@ -4758,6 +4986,7 @@ impl XcmdApp {
             plugins,
             columns,
         };
+        let Some(w) = &mut self.settings_win else { return };
         let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
         let (actions, close) = w.show(ctx, &env, &view);
         if close {
@@ -4766,6 +4995,7 @@ impl XcmdApp {
         for a in actions {
             match a {
                 SettingsAction::Run(cmd) => self.run(ctx, cmd),
+                SettingsAction::Columns(action) => self.settings_columns_action(ctx, action),
                 SettingsAction::SetEditor(editor) => {
                     self.settings.editor = editor;
                     self.mark_settings_dirty();
@@ -5408,7 +5638,7 @@ impl eframe::App for XcmdApp {
                     self.edit_columns(i, |p, d| p.move_before(d, &key, before.as_deref()));
                 }
                 PanelAction::ResetColumns => self.reset_columns(i),
-                PanelAction::ColumnSettings => self.open_settings(ctx, Some(Section::Panels)),
+                PanelAction::ColumnSettings => self.open_column_settings(ctx, i),
                 PanelAction::UseColumnSet(name) => self.use_column_set(i, name),
             }
         }
@@ -6841,7 +7071,7 @@ mod key_tests {
         assert_eq!(shown(&app, 1), "ext version name", "the other panel shows it too");
         app.toggle_column(0, "name");
         assert_eq!(shown(&app, 0), "ext version name", "the name column stays");
-        app.move_column(1, 0, 1);
+        app.settings_columns_action(&ctx, ColumnsAction::Move("ext".into(), 1));
         assert_eq!(shown(&app, 0), "version ext name");
         assert_eq!(app.settings.columns["local"].default.to_setting(), "version ext name");
         assert!(app.settings_dirty.is_some());
@@ -6852,6 +7082,51 @@ mod key_tests {
         app.reset_columns(1);
         assert_eq!(shown(&app, 0), "name ext -version");
         assert!(app.settings.columns.is_empty(), "the plugin's own columns: nothing saved");
+    }
+
+    #[test]
+    fn column_settings_edit_any_plugin_by_id() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("columns")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        finish_requests(&mut app);
+        // At first, the active tab's plugin and set.
+        assert_eq!(app.settings_columns_target(), ("local".to_owned(), None));
+        let plugins = app.column_plugins();
+        let ids: Vec<&str> = plugins.iter().map(|(id, ..)| id.as_str()).collect();
+        // S3 and SFTP aren't installed here: not offered.
+        assert_eq!(ids, ["local", "zip"]);
+        assert_eq!(plugins[1].2, None, "ZIP's columns are known without an archive");
+
+        // ZIP, with no archive open.
+        app.settings_columns_action(&ctx, ColumnsAction::Plugin("zip".into()));
+        app.settings_columns_action(&ctx, ColumnsAction::Toggle("ext".into()));
+        assert_eq!(app.settings.columns["zip"].default.to_setting(), "name -ext size");
+        // A set made in the settings: the setting shows it, no tab does.
+        app.name_plugin_column_set(None, "zip", None, None, "Bare".into());
+        assert_eq!(app.settings_columns_target(), ("zip".to_owned(), Some("Bare".to_owned())));
+        app.settings_columns_action(&ctx, ColumnsAction::Move("size".into(), -1));
+        assert_eq!(app.settings.columns["zip"].prefs(Some("Bare")).to_setting(), "name size -ext");
+        assert_eq!(app.announcement, "Size column, 2 of 3");
+        assert_eq!(app.panel(0).column_set, None);
+        app.settings_columns_action(&ctx, ColumnsAction::RenameSet);
+        assert!(app.prompts.iter().any(|p| matches!(&p.what, PromptFor::ColumnSet { tab: None, rename: Some(r), .. } if r == "Bare")));
+        app.settings_columns_action(&ctx, ColumnsAction::DeleteSet);
+        assert_eq!(app.settings_columns_target(), ("zip".to_owned(), None));
+        assert_eq!(app.settings.columns["zip"].names(), Vec::<&str>::new());
+
+        // One that isn't installed but has column settings saved is offered,
+        // and can't be changed.
+        app.settings.columns.insert("s3".into(), ColumnSets::with_default(ColumnPrefs::parse("name size")));
+        let plugins = app.column_plugins();
+        let s3 = plugins.iter().find(|(id, ..)| id == "s3").unwrap();
+        assert_eq!(s3.2.as_deref(), Some("isn't installed"));
+        app.settings_columns_action(&ctx, ColumnsAction::Plugin("s3".into()));
+        app.settings_columns_action(&ctx, ColumnsAction::Toggle("size".into()));
+        assert_eq!(app.settings.columns["s3"].default.to_setting(), "name size");
+        // "Column settings…" in a tab shows its plugin and set.
+        app.open_column_settings(&ctx, 0);
+        assert_eq!(app.settings_columns_target(), ("local".to_owned(), None));
     }
 
     #[test]

@@ -495,10 +495,16 @@ You choose which columns are shown, in what order and how wide:
   leave. Double-click the gap for the plugin's width again.
 * **Move** a column: drag its header sideways (Name too). The column, values
   and all, follows the pointer and the others slide aside, as tabs do.
-* **Settings → Panels → Columns** lists the active tab's columns with a
-  switch for each and buttons to move it, for the keyboard and screen
-  readers. "Reset columns" (header menu, palette or there) brings back the
-  plugin's own columns.
+* **Settings → Panels → Columns** sets up the columns of any plugin, in any
+  of its column sets: pick the plugin and the set, then show, hide and move
+  columns with a switch and buttons for each (for the keyboard and screen
+  readers too). Every installed plugin is listed, and ZIP's columns can be
+  set up with no archive open. A plugin that didn't start, or that isn't
+  installed but has column settings saved, is listed dimmed: its columns
+  are known once it runs. "Column settings…" in the
+  header's right-click menu opens it at that tab's plugin and set. "Reset
+  columns" (header menu, palette or there) brings back the plugin's own
+  columns.
 
 ### Column sets
 
@@ -507,14 +513,14 @@ Commander's custom column views): its default set, and sets you name, such
 as "Compact" with only Name and Size, or "DLLs" with Version. Each tab shows
 one; a new tab shows the set of the tab it was opened from.
 
-* **Make** a set in Settings → Panels → Columns ("Column settings…" in the
-  header's right-click menu), or with the palette's "New column set…": it
-  starts as a copy of the set the tab shows, and the tab shows it; then
-  hide, move or resize its columns.
-* **Pick** a set: right-click the column header (once there are sets of
-  your own), or use the palette's "Column set: …", or the settings.
-* **Rename** or **delete** the set the tab shows in the settings or with the
-  palette. Tabs showing a deleted set show the default set.
+* **Make** a set in Settings → Panels → Columns, as a copy of the set shown
+  there, or with the palette's "New column set…", as a copy of the set the
+  tab shows, which the tab then shows. Then hide, move or resize its columns.
+* **Pick** the set a tab shows: right-click the column header (once there
+  are sets of your own), or use the palette's "Column set: …". The settings
+  only set sets up; they don't change what a tab shows.
+* **Rename** or **delete** a set in the settings, or the set the tab shows
+  with the palette. Tabs showing a deleted set show the default set.
 
 Changing columns changes the set the tab shows, in every tab showing it:
 widths belong to the set, so for different widths in the two panels, use

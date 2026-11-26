@@ -79,18 +79,42 @@ pub struct PluginView<'a> {
     pub error: Option<&'a str>,
 }
 
-/// The active panel's columns, as the Columns setting shows them.
-pub struct ColumnsView<'a> {
-    /// Whose columns (the active panel's plugin).
-    pub plugin: &'a str,
-    /// In display order: label, shown, can be hidden.
-    pub columns: Vec<(&'a str, bool, bool)>,
-    /// The user changed them (Reset has something to do).
+/// What the Columns setting shows: one plugin's columns, in one of its
+/// column sets.
+pub struct ColumnsView {
+    /// Every plugin: its id, its name, and why its columns can't be set up,
+    /// if so ("isn't installed", "didn't start").
+    pub plugins: Vec<(String, String, Option<String>)>,
+    /// The id of the plugin shown.
+    pub plugin: String,
+    /// Its named column sets, as menus list them.
+    pub sets: Vec<String>,
+    /// The set shown (None: the default set).
+    pub set: Option<String>,
+    /// Its columns in that set, in display order: key, label, shown, can be
+    /// hidden. None while they aren't known (the plugin isn't running).
+    pub columns: Option<Vec<(String, String, bool, bool)>>,
+    /// The set differs from the plugin's own columns (Reset has something
+    /// to do).
     pub customized: bool,
-    /// The plugin's named column sets, as menus list them.
-    pub sets: Vec<&'a str>,
-    /// The one the active tab shows (None: the default set).
-    pub shown: Option<&'a str>,
+}
+
+/// A change made in the Columns setting, to the plugin and set it shows.
+pub enum ColumnsAction {
+    /// Show this plugin's columns (by id), in its default set.
+    Plugin(String),
+    /// Show this column set (None: the default set).
+    Set(Option<String>),
+    /// Show the column with this key if hidden, hide it if shown.
+    Toggle(String),
+    /// Move the column with this key by this many places.
+    Move(String, isize),
+    /// The plugin's own columns again, in this set.
+    Reset,
+    /// Ask for the name of a new set, a copy of this one.
+    NewSet,
+    RenameSet,
+    DeleteSet,
 }
 
 /// What the window shows, from the app.
@@ -103,12 +127,12 @@ pub struct SettingsView<'a> {
     /// The Editor setting (F4).
     pub editor: &'a str,
     pub plugins: Vec<PluginView<'a>>,
-    /// None when the active panel has no plugin running.
-    pub columns: Option<ColumnsView<'a>>,
+    pub columns: ColumnsView,
 }
 
 pub enum SettingsAction {
     Run(CommandId),
+    Columns(ColumnsAction),
     /// The Editor setting was changed to this.
     SetEditor(String),
 }
@@ -673,69 +697,100 @@ fn item(
 /// Which columns the active panel shows, in what order: a switch to show or
 /// hide each, and buttons to move it.
 fn columns_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, first: bool, actions: &mut Vec<SettingsAction>) {
-    let Some(c) = &v.columns else {
-        row(ui, theme, first, e.title, "The active panel has no plugin running.", 0.0, |_| {});
-        return;
-    };
-    let about = format!(
-        "Of {} in the active tab, in the column set it shows: every tab showing that set shows the same. In \
-         the panel, drag a column's header to move it and the gap beside the header to resize it; right-click \
-         the header for this list.",
-        c.plugin
-    );
-    row(ui, theme, first, e.title, &about, 74.0, |ui| {
+    let c = &v.columns;
+    let act = |actions: &mut Vec<SettingsAction>, a: ColumnsAction| actions.push(SettingsAction::Columns(a));
+    let about = "Which columns each plugin's tabs show, in each of its column sets. Tabs pick a set in \
+        the column header's right-click menu. In the panel, drag a column's header to move it and the gap \
+        beside the header to resize it.";
+    row(ui, theme, first, e.title, about, 74.0, |ui| {
         let reset = ui.add_enabled(c.customized, egui::Button::new("Reset").min_size(vec2(70.0, 26.0)));
         ctx_name(ui, &reset, "Reset columns");
         focus_ring(ui, &reset, theme);
         if reset.clicked() {
-            actions.push(SettingsAction::Run(CommandId::ResetColumns));
+            act(actions, ColumnsAction::Reset);
         }
     });
-    // Which column set the active tab shows, and making, renaming and
-    // deleting sets.
+    let picker_label = |ui: &mut Ui, text: &str| {
+        let (r, _) = ui.allocate_exact_size(vec2(84.0, 20.0), Sense::hover());
+        ui.painter().text(r.left_center(), Align2::LEFT_CENTER, text, egui::FontId::proportional(13.0), theme.text);
+    };
+    // Whose columns.
     ui.horizontal(|ui| {
         ui.set_min_height(34.0);
         ui.spacing_mut().item_spacing.x = 8.0;
-        ui.label(RichText::new("Column set").size(13.0).color(theme.text));
-        let shown = c.shown.unwrap_or("Default");
-        let combo = egui::ComboBox::from_id_salt("xcmd-settings-column-set").selected_text(shown).width(170.0).show_ui(ui, |ui| {
-            for (n, name) in std::iter::once("Default").chain(c.sets.iter().copied()).enumerate() {
-                let current = if n == 0 { c.shown.is_none() } else { c.shown == Some(name) };
-                if ui.selectable_label(current, name).clicked() && !current {
-                    actions.push(SettingsAction::Run(CommandId::UseColumnSet(n)));
+        picker_label(ui, "Plugin");
+        let name = c.plugins.iter().find(|(id, ..)| *id == c.plugin).map_or(c.plugin.as_str(), |(_, n, _)| n.as_str());
+        let combo = egui::ComboBox::from_id_salt("xcmd-settings-column-plugin").selected_text(name).width(220.0).show_ui(ui, |ui| {
+            for (id, name, why) in &c.plugins {
+                let current = *id == c.plugin;
+                // Dimmed when its columns can't be set up; the note below says why.
+                let text = RichText::new(name).color(if why.is_some() { theme.muted } else { theme.text });
+                if ui.selectable_label(current, text).clicked() && !current {
+                    act(actions, ColumnsAction::Plugin(id.clone()));
                 }
             }
         });
-        ctx_name(ui, &combo.response, &format!("Column set, {shown}"));
-        let named = c.shown.is_some();
-        for (text, name, cmd, enabled) in [
-            ("New…", "New column set", CommandId::NewColumnSet, true),
-            ("Rename…", "Rename the column set", CommandId::RenameColumnSet, named),
-            ("Delete", "Delete the column set", CommandId::DeleteColumnSet, named),
+        ctx_name(ui, &combo.response, &format!("Plugin, {name}"));
+    });
+    // Which set, and making, renaming and deleting sets.
+    ui.horizontal(|ui| {
+        ui.set_min_height(34.0);
+        ui.spacing_mut().item_spacing.x = 8.0;
+        picker_label(ui, "Column set");
+        let shown = c.set.as_deref().unwrap_or("Default");
+        let known = c.columns.is_some();
+        ui.add_enabled_ui(known, |ui| {
+            let combo = egui::ComboBox::from_id_salt("xcmd-settings-column-set").selected_text(shown).width(220.0).show_ui(ui, |ui| {
+                for name in std::iter::once(None).chain(c.sets.iter().map(Some)) {
+                    let current = c.set.as_ref() == name;
+                    if ui.selectable_label(current, name.map_or("Default", String::as_str)).clicked() && !current {
+                        act(actions, ColumnsAction::Set(name.cloned()));
+                    }
+                }
+            });
+            ctx_name(ui, &combo.response, &format!("Column set, {shown}"));
+        });
+        let named = c.set.is_some();
+        for (text, name, a, enabled) in [
+            ("New…", "New column set", ColumnsAction::NewSet, known),
+            ("Rename…", "Rename the column set", ColumnsAction::RenameSet, known && named),
+            ("Delete", "Delete the column set", ColumnsAction::DeleteSet, known && named),
         ] {
             let b = ui.add_enabled(enabled, egui::Button::new(text).min_size(vec2(0.0, 26.0)));
             ctx_name(ui, &b, name);
             focus_ring(ui, &b, theme);
             if b.clicked() {
-                actions.push(SettingsAction::Run(cmd));
+                act(actions, a);
             }
         }
     });
-    let n = c.columns.len();
-    for (i, &(label, shown, hideable)) in c.columns.iter().enumerate() {
+    let Some(columns) = &c.columns else {
+        let (name, why) = c
+            .plugins
+            .iter()
+            .find(|(id, ..)| *id == c.plugin)
+            .map_or((c.plugin.as_str(), "isn't running"), |(_, name, why)| (name.as_str(), why.as_deref().unwrap_or("isn't running")));
+        ui.add_space(6.0);
+        let text = format!("{name} {why}. Its columns are known once it runs.");
+        ui.add(egui::Label::new(RichText::new(text).size(12.5).color(theme.muted)).wrap());
+        ui.add_space(12.0);
+        return;
+    };
+    let n = columns.len();
+    for (i, (key, label, shown, hideable)) in columns.iter().enumerate() {
         ui.horizontal(|ui| {
             ui.set_min_height(32.0);
             ui.spacing_mut().item_spacing.x = 0.0;
-            if hideable {
-                if switch(ui, theme, shown, &format!("Show the {label} column")).clicked() {
-                    actions.push(SettingsAction::Run(CommandId::ToggleColumn(i)));
+            if *hideable {
+                if switch(ui, theme, *shown, &format!("Show the {label} column")).clicked() {
+                    act(actions, ColumnsAction::Toggle(key.clone()));
                 }
             } else {
                 ui.add_space(40.0);
             }
             ui.add_space(12.0);
-            ui.label(RichText::new(label).size(13.0).color(if shown { theme.text } else { theme.muted }));
-            if !hideable {
+            ui.label(RichText::new(label).size(13.0).color(if *shown { theme.text } else { theme.muted }));
+            if !*hideable {
                 ui.add_space(8.0);
                 ui.label(RichText::new("always shown").size(12.0).color(theme.faint));
             }
@@ -745,13 +800,13 @@ fn columns_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, 
                 ctx_name(ui, &down, &format!("Move {label} later"));
                 focus_ring(ui, &down, theme);
                 if down.clicked() {
-                    actions.push(SettingsAction::Run(CommandId::MoveColumnDown(i)));
+                    act(actions, ColumnsAction::Move(key.clone(), 1));
                 }
                 let up = ui.add_enabled(i > 0, egui::Button::new("↑").min_size(vec2(30.0, 26.0)));
                 ctx_name(ui, &up, &format!("Move {label} earlier"));
                 focus_ring(ui, &up, theme);
                 if up.clicked() {
-                    actions.push(SettingsAction::Run(CommandId::MoveColumnUp(i)));
+                    act(actions, ColumnsAction::Move(key.clone(), -1));
                 }
             });
         });

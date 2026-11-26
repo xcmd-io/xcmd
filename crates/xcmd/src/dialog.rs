@@ -293,6 +293,18 @@ pub fn text_field(
 /// The file or folder a dialog acts on, in full: an inset box with its
 /// icon and path (wrapped, selectable so it can be copied).
 pub fn context_box(ui: &mut Ui, theme: &Theme, path: &str, is_dir: bool) {
+    context_frame(ui, theme, path, Some(is_dir));
+}
+
+/// The same for what a dialog acts on that is no file or folder (a
+/// plugin, say): the text alone, with no icon.
+pub fn context_text_box(ui: &mut Ui, theme: &Theme, text: &str) {
+    context_frame(ui, theme, text, None);
+}
+
+/// `text` in the context box, after the icon of an item named `text` if
+/// `icon` is `Some(is_dir)`.
+fn context_frame(ui: &mut Ui, theme: &Theme, text: &str, icon: Option<bool>) {
     egui::Frame::NONE
         .fill(theme.panel)
         .stroke(Stroke::new(1.0_f32, theme.border))
@@ -301,11 +313,13 @@ pub fn context_box(ui: &mut Ui, theme: &Theme, path: &str, is_dir: bool) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
-                let (icon, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
-                item_icon(ui.painter(), icon.center(), theme, path, is_dir);
+                if let Some(is_dir) = icon {
+                    let (icon, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
+                    item_icon(ui.painter(), icon.center(), theme, text, is_dir);
+                }
                 ui.vertical(|ui| {
-                    let path = RichText::new(path).size(13.5).color(theme.text);
-                    ui.add(egui::Label::new(path).wrap().selectable(true));
+                    let text = RichText::new(text).size(13.5).color(theme.text);
+                    ui.add(egui::Label::new(text).wrap().selectable(true));
                 });
             });
         });
@@ -474,6 +488,30 @@ mod tests {
             assert_eq!(has_zip_icon, expected);
             output.drop_without_applying_deltas();
         }
+    }
+
+    #[test]
+    fn text_context_has_no_icon() {
+        let theme = Theme::dark();
+        let shapes = |with_icon: bool| {
+            let ctx = Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 200.0))),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                if with_icon {
+                    context_box(ui, &theme, "Local file system", false);
+                } else {
+                    context_text_box(ui, &theme, "Local file system");
+                }
+            });
+            // The frame and the text; an icon adds shapes of its own.
+            let n = output.shapes.len();
+            output.drop_without_applying_deltas();
+            n
+        };
+        assert!(shapes(false) < shapes(true));
     }
 
     #[test]

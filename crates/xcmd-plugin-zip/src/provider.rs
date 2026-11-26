@@ -23,7 +23,9 @@ const BATCH_SIZE: usize = 256;
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 type Jobs = Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>;
 
-fn info() -> PluginInfo {
+/// What the plugin answers to `hello`. xcmd also reads it to know ZIP's
+/// columns while no archive is open.
+pub fn info() -> PluginInfo {
     PluginInfo {
         name: "ZIP archive".into(),
         protocol: PROTOCOL_VERSION,

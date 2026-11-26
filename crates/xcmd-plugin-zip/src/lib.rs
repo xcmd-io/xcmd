@@ -6,7 +6,7 @@ mod range;
 mod rewrite;
 
 pub use edit::{EditPlan, Origin, PlannedEntry};
-pub use provider::{run, run_ranges};
+pub use provider::{info as plugin_info, run, run_ranges};
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Seek, Write};

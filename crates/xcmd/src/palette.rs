@@ -105,10 +105,6 @@ pub enum CommandId {
     SortBy(usize),
     /// Shows or hides the active panel's column number n (display order).
     ToggleColumn(usize),
-    /// Moves the active panel's column number n one place towards the
-    /// start (end) of the header.
-    MoveColumnUp(usize),
-    MoveColumnDown(usize),
     /// The plugin's own columns again in the active panel.
     ResetColumns,
     /// Shows column set n in the active tab: 0 the default set, then the
