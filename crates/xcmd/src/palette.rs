@@ -82,6 +82,13 @@ pub enum CommandId {
     /// The drive menu of the left (right) panel.
     DrivesLeft,
     DrivesRight,
+    /// The active panel's drive menu, on its bookmarks (Ctrl+D).
+    Bookmarks,
+    /// Bookmarks the folder the active panel shows, or removes its bookmark.
+    ToggleBookmark,
+    /// Shows bookmark number n in the active panel (commands generated from
+    /// the bookmarks).
+    GoToBookmark(usize),
     SwapPanels,
     MirrorPanel,
     NewTab,
@@ -195,6 +202,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::SwitchPanel, title: "Switch to other panel", keys: "Tab" },
     Command { id: CommandId::DrivesLeft, title: "Drives and places: left panel…", keys: "Alt+F1" },
     Command { id: CommandId::DrivesRight, title: "Drives and places: right panel…", keys: "Alt+F2" },
+    Command { id: CommandId::Bookmarks, title: "Bookmarks…", keys: "Ctrl+D" },
+    Command { id: CommandId::ToggleBookmark, title: "Bookmark this folder (or remove its bookmark)", keys: "Ctrl+Shift+D" },
     Command { id: CommandId::MirrorPanel, title: "Show this folder in other panel", keys: "" },
     Command { id: CommandId::FolderToLeft, title: "Open folder in the left panel", keys: "Ctrl+←" },
     Command { id: CommandId::FolderToRight, title: "Open folder in the right panel", keys: "Ctrl+→" },

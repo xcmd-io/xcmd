@@ -38,6 +38,50 @@ pub struct Settings {
     /// The editor F4 starts: a command line, `%f` standing for the file
     /// (without it the file goes last). Empty: the system's text editor.
     pub editor: String,
+    /// Bookmarks, in the order the drive menu shows them (Ctrl+D).
+    pub bookmarks: Vec<Bookmark>,
+}
+
+/// A name for a location: a plugin (by id) and a path in it, as the
+/// plugin normalized it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bookmark {
+    pub name: String,
+    pub plugin: String,
+    pub path: String,
+}
+
+impl Bookmark {
+    /// Read from a `[[app.bookmarks]]` table: without a path it is no
+    /// bookmark; a missing name is the path's last part, a missing plugin
+    /// the local one.
+    fn from_table(t: &toml::Table) -> Option<Bookmark> {
+        let path = t.get("path")?.as_str()?.to_owned();
+        let plugin = t.get("plugin").and_then(toml::Value::as_str).filter(|p| !p.is_empty()).unwrap_or("local").to_owned();
+        let name = t.get("name").and_then(toml::Value::as_str).map(str::trim).filter(|n| !n.is_empty())
+            .map_or_else(|| default_bookmark_name(&path), str::to_owned);
+        Some(Bookmark { name, plugin, path })
+    }
+
+    fn to_table(&self) -> toml::Table {
+        let mut t = toml::Table::new();
+        t.insert("name".into(), self.name.clone().into());
+        t.insert("plugin".into(), self.plugin.clone().into());
+        t.insert("path".into(), self.path.clone().into());
+        t
+    }
+}
+
+/// A bookmark's name when none is given: the path's last part (`dev` for
+/// `C:\Home\dev`, `My server` for `/My server`), else the path itself
+/// (`C:\`, `/`).
+pub fn default_bookmark_name(path: &str) -> String {
+    let last = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
+    if last.is_empty() || last.ends_with(':') {
+        if path.is_empty() { "Drives".to_owned() } else { path.to_owned() }
+    } else {
+        last.to_owned()
+    }
 }
 
 /// One open tab: its folder, sort order and column set.
@@ -105,6 +149,7 @@ impl Default for Settings {
             split: DEFAULT_SPLIT,
             columns: BTreeMap::new(),
             editor: String::new(),
+            bookmarks: Vec::new(),
         }
     }
 }
@@ -231,6 +276,9 @@ impl Settings {
         }
         if let Some(v) = app.get("maximized").and_then(toml::Value::as_bool) { s.maximized = v; }
         if let Some(v) = string("editor") { s.editor = v.to_owned(); }
+        if let Some(values) = app.get("bookmarks").and_then(toml::Value::as_array) {
+            s.bookmarks = values.iter().filter_map(toml::Value::as_table).filter_map(Bookmark::from_table).collect();
+        }
         s.window = string("window").and_then(WindowGeometry::parse);
         let number = |key: &str| app.get(key).and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)));
         if let Some(v) = number("zoom").filter(|v| v.is_finite()) { s.zoom = v.clamp(MIN_ZOOM as f64, MAX_ZOOM as f64) as f32; }
@@ -265,6 +313,10 @@ impl Settings {
         if let Some(window) = self.window { app.insert("window".into(), window.to_setting().into()); }
         app.insert("maximized".into(), self.maximized.into());
         app.insert("editor".into(), self.editor.clone().into());
+        if !self.bookmarks.is_empty() {
+            let bookmarks = self.bookmarks.iter().map(|b| toml::Value::Table(b.to_table())).collect();
+            app.insert("bookmarks".into(), toml::Value::Array(bookmarks));
+        }
         app.insert("active_panel".into(), (if self.active_panel == 1 { "right" } else { "left" }).into());
         app.insert("split".into(), (self.split as f64).into());
         for (side, name) in [(0, "left"), (1, "right")] {
@@ -399,6 +451,46 @@ pub fn config_file() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bookmarks_round_trip_and_tolerate_hand_edits() {
+        use super::*;
+        let mut s = Settings::default();
+        s.bookmarks = vec![
+            Bookmark { name: "Projects".into(), plugin: "local".into(), path: r"C:\Home\dev".into() },
+            Bookmark { name: "Web root".into(), plugin: "sftp".into(), path: "/My server/var/www".into() },
+        ];
+        let mut table = toml::Table::new();
+        table.insert("app".into(), s.to_table().into());
+        assert_eq!(Settings::from_config(&table).unwrap().bookmarks, s.bookmarks, "kept in order");
+        // None: the key is left out.
+        assert!(!Settings::default().to_table().contains_key("bookmarks"));
+        let edited: toml::Table = toml::from_str(
+            "[[app.bookmarks]]\npath = '/srv'\n\
+             [[app.bookmarks]]\nname = 'no path'\n\
+             [[app.bookmarks]]\nname = '  '\nplugin = 'ftp'\npath = '/Box/files/'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Settings::from_config(&edited).unwrap().bookmarks,
+            [
+                Bookmark { name: "srv".into(), plugin: "local".into(), path: "/srv".into() },
+                // An unknown plugin is kept (shown as unavailable).
+                Bookmark { name: "files".into(), plugin: "ftp".into(), path: "/Box/files/".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn default_bookmark_names() {
+        use super::default_bookmark_name as name;
+        assert_eq!(name(r"C:\Home\dev"), "dev");
+        assert_eq!(name(r"C:\"), r"C:\");
+        assert_eq!(name("/"), "/");
+        assert_eq!(name("/My server"), "My server");
+        assert_eq!(name("/home/me/"), "me");
+        assert_eq!(name(""), "Drives");
+    }
+
     use super::*;
 
     #[test]
@@ -429,6 +521,8 @@ mod tests {
             ]
             .into(),
             editor: r#""C:\Program Files\Notepad++\notepad++.exe" -multiInst %f"#.into(),
+            // The old settings.ini had none; their TOML is tested below.
+            bookmarks: Vec::new(),
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
         let mut table = toml::Table::new();

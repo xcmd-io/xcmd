@@ -602,7 +602,28 @@ in a new tab. Typing the first letter of a name chooses it at once (`d`
 for `D:\`); if several start with it, each press lights the next. `Esc`,
 `Tab` or a click elsewhere closes the menu. The places are asked for again
 each time it opens (a stick may have been plugged in), and what was there
-before is shown meanwhile.
+before is shown meanwhile. `Shift+Enter` shows the lit place in the other
+panel instead.
+
+### Bookmarks
+
+Bookmarks are folders you go back to, in any plugin: a local folder, a
+folder on an SFTP server, an S3 prefix. They come last in the drive menu,
+under **Bookmarks**, each with where it is. `Ctrl+D` opens the menu with the first
+bookmark lit, as Total Commander's directory hotlist does; choose one as you
+would a drive, by letter, with the arrows, or with a click.
+
+To bookmark the folder a panel shows, press `Ctrl+Shift+D` or choose
+**Bookmark this folder** at the end of the menu's bookmarks; it is named after
+the folder. For a folder that already has a bookmark, the same key and row
+remove it. In the menu, `F2` renames the lit bookmark, `Delete` removes it,
+and `Alt+↑` / `Alt+↓` move it. Settings → **Bookmarks** lists them all, to
+rename, reorder or remove them, and the command palette has *Go to bookmark: …*
+for each. A bookmark whose plugin isn't available is shown dimmed and says
+why. Folders inside archives can't be bookmarked.
+
+Bookmarks are kept in the settings file, in order, as `[[app.bookmarks]]`
+tables with a `name`, a `plugin` (`local`, `s3`, `sftp`) and a `path`.
 
 ## Themes and settings
 
@@ -906,6 +927,7 @@ folder rather than reopening the archive.
 | `Tab`                       | Switch panel                   |
 | `Ctrl+L`                    | Go to path (also `~/…` and paths relative to the current folder) |
 | `Alt+F1` / `Alt+F2`, ▾ after + | Drives and places of the left / right panel |
+| `Ctrl+D` / `Ctrl+Shift+D`    | Bookmarks / bookmark this folder (or remove its bookmark) |
 | `Ctrl+R`                    | Refresh                        |
 | `F5`                        | Copy to the other panel        |
 | `F6`                        | Move to the other panel        |

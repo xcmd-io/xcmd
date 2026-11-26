@@ -800,6 +800,8 @@ pub(crate) enum RootIcon {
     Drive,
     Bucket,
     Terminal,
+    /// The drive menu's Bookmarks group.
+    Bookmark,
 }
 
 impl RootIcon {
@@ -824,6 +826,11 @@ pub(crate) fn root_icon(p: &egui::Painter, c: egui::Pos2, color: egui::Color32, 
             p.rect_stroke(Rect::from_center_size(c, vec2(14.0, 11.0)), 1.5, stroke, egui::StrokeKind::Middle);
             p.add(egui::Shape::line(vec![c + vec2(-4.5, -2.0), c + vec2(-1.5, 0.0), c + vec2(-4.5, 2.0)], stroke));
             p.hline(c.x..=c.x + 4.0, c.y + 2.5, stroke);
+        }
+        // A ribbon with a notch at the bottom.
+        RootIcon::Bookmark => {
+            let pts = vec![c + vec2(-4.0, -6.0), c + vec2(4.0, -6.0), c + vec2(4.0, 6.0), c + vec2(0.0, 2.5), c + vec2(-4.0, 6.0), c + vec2(-4.0, -6.0)];
+            p.add(egui::Shape::line(pts, stroke));
         }
     }
 }
