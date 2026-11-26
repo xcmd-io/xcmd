@@ -29,6 +29,8 @@ fn info() -> PluginInfo {
         protocol: PROTOCOL_VERSION,
         sep: "/".into(),
         home: "/".into(),
+        root_name: None,
+        root_icon: None,
         columns: vec![
             ColumnDef::new("name", "Name", ColumnType::Name),
             ColumnDef::new("ext", "Ext", ColumnType::Ext),

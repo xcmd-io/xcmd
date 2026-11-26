@@ -495,7 +495,12 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
         assert_eq!(roots.len(), 3);
         assert!(roots
             .iter()
-            .all(|(group, path, _)| group == "SFTP" && path.as_deref() == Some("/")));
+            .all(|(group, path, _)| group == "SFTP" && path.as_deref() == Some("")));
+        let responses: Vec<_> = stdout.lines().filter_map(|line| Response::from_line(line).ok()).collect();
+        assert!(responses.iter().any(|r| matches!(r, Response::Location { id: 50, path, parent: None } if path.is_empty())));
+        assert!(responses.iter().any(|r| matches!(r, Response::Items { id: 50, items } if items.iter().any(|entry| entry.name == "server"))));
+        assert!(responses.iter().any(|r| matches!(r, Response::ShellContext { id: 50, path, key: None } if path.is_empty())));
+        assert!(responses.iter().any(|r| matches!(r, Response::Done { id: 50, path: Some(path), parent: None, .. } if path.is_empty())));
         assert!(roots[0].2.is_empty());
         assert_eq!(
             roots[1].2,
@@ -615,9 +620,17 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
         handle(
             Request::Mkdir {
                 id: 0,
-                path: "/".into(),
+                path: String::new(),
                 name: "server".into(),
             },
+            &Clients::default(),
+            &Writes::default(),
+            &mut create_job,
+        )
+        .await
+        .unwrap();
+        handle(
+            Request::List { id: 50, path: String::new(), base: None },
             &Clients::default(),
             &Writes::default(),
             &mut create_job,
@@ -1104,7 +1117,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
         }
         let rename = Request::Rename {
             id: 1,
-            path: "/".into(),
+            path: String::new(),
             name: "server".into(),
             to: "hosting.poradna.net".into(),
         };
@@ -1176,9 +1189,9 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
         }
         let move_request = Request::Copy {
             id: 1,
-            path: "/".into(),
+            path: String::new(),
             names: vec!["hosting.poradna.net".into()],
-            dst: "/".into(),
+            dst: String::new(),
             rename_to: Some("los@hosting.poradna.net".into()),
             move_items: true,
         };
@@ -1212,9 +1225,19 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             .await
             .unwrap()
             .is_some());
-        connections::remove("los@hosting.poradna.net")
-            .await
-            .unwrap();
+        handle(
+            Request::Delete {
+                id: 1,
+                path: String::new(),
+                names: vec!["los@hosting.poradna.net".into()],
+                trash: false,
+            },
+            &clients,
+            &Writes::default(),
+            &mut job,
+        )
+        .await
+        .unwrap();
         assert!(connections::password(&cached.connection)
             .await
             .unwrap()

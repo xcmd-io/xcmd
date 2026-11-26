@@ -299,7 +299,7 @@ mod tests {
             match Request::from_line(&line.unwrap()).unwrap() {
                 Request::Hello { id, .. } => emit(Response::Hello { id, info: Box::new(PluginInfo {
                     name: "Form fixture".into(), protocol: PROTOCOL_VERSION, sep: "/".into(),
-                    home: "/".into(), columns: vec![], ops: vec![op::READ.into()],
+                    home: "/".into(), root_name: None, root_icon: None, columns: vec![], ops: vec![op::READ.into()],
                     names: NameRules::basic("/"), local: false,
                 }) }),
                 Request::Read { id, .. } => emit(Response::Form {

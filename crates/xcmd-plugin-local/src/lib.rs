@@ -161,6 +161,8 @@ pub fn info() -> PluginInfo {
         protocol: PROTOCOL_VERSION,
         sep: std::path::MAIN_SEPARATOR.to_string(),
         home: home_dir(),
+        root_name: Some("Drives".into()),
+        root_icon: Some(xcmd_protocol::root_icon::DRIVE.into()),
         columns: columns(),
         ops: [op::MKDIR, op::RENAME, op::DELETE, op::TRASH, op::COPY, op::MOVE, op::ROOTS, op::SIZE].map(String::from).to_vec(),
         names: name_rules(),

@@ -553,6 +553,7 @@ impl XcmdApp {
                     let mut p = Panel::new(next_uid, listing, sep.clone());
                     p.plugin = plugin_index;
                     p.plugin_key = plugin;
+                    if let Some(host) = &hosts[plugin_index] { p.set_plugin_info(&host.info); }
                     p.sort = sort;
                     p.needs_load = error.is_none();
                     p
@@ -774,7 +775,7 @@ impl XcmdApp {
     fn navigate_input(&mut self, idx: usize, input: String) {
         let tab = self.sides[idx].current;
         let base = self.panel(idx).listing.path.clone();
-        let base = (!base.is_empty()).then_some(base);
+        let base = (!base.is_empty() || !self.panel(idx).is_drives()).then_some(base);
         self.navigate_full(idx, tab, input, base, None);
     }
 
@@ -860,6 +861,7 @@ impl XcmdApp {
         }
         panel.plugin = plugin;
         panel.plugin_key = self.plugin_keys[plugin].clone();
+        panel.set_plugin_info(&host.info);
         panel.sep = host.info.sep.clone();
         panel.mounted = self.mount_parents[plugin].is_some();
         panel.mount_name = self.mount_parents[plugin].as_ref().map(|parent| parent.name.clone());
@@ -908,6 +910,7 @@ impl XcmdApp {
         let mut tab = Panel::new(self.next_uid, listing, sep);
         tab.plugin = plugin;
         tab.plugin_key = self.plugin_keys[plugin].clone();
+        tab.set_plugin_info(&host.info);
         tab.mounted = self.mount_parents[plugin].is_some();
         tab.mount_name = self.mount_parents[plugin].as_ref().map(|parent| parent.name.clone());
         tab.mount_path = self.mount_parents[plugin].as_ref().map(|parent| parent.display.clone());
@@ -963,6 +966,7 @@ impl XcmdApp {
             let mut replacement = Panel::new(self.next_uid, listing, sep);
             replacement.plugin = plugin;
             replacement.plugin_key = self.plugin_keys[plugin].clone();
+            replacement.set_plugin_info(&host.info);
             replacement.mounted = self.mount_parents[plugin].is_some();
             replacement.mount_name = self.mount_parents[plugin].as_ref().map(|parent| parent.name.clone());
             replacement.mount_path = self.mount_parents[plugin].as_ref().map(|parent| parent.display.clone());
@@ -1138,8 +1142,8 @@ impl XcmdApp {
             }
         }
         let target = match p.item(p.cursor) {
-            Some(Item::Up) => path::parent(&p.listing.path, &p.sep),
-            Some(Item::Row(r)) if r.entry.is_dir() => Some(path::join(&p.listing.path, &r.entry.name, &p.sep)),
+            Some(Item::Up) => p.listing.parent.clone().or_else(|| path::parent(&p.listing.path, &p.sep)),
+            Some(Item::Row(r)) if r.entry.is_dir() => Some(p.child_path(&r.entry.name)),
             _ => None,
         };
         match target {
@@ -1152,7 +1156,7 @@ impl XcmdApp {
         let p = self.panel(idx);
         let target = match p.item(p.cursor) {
             Some(Item::Up) => None,
-            Some(Item::Row(r)) if r.entry.is_dir() => Some(path::join(&p.listing.path, &r.entry.name, &p.sep)),
+            Some(Item::Row(r)) if r.entry.is_dir() => Some(p.child_path(&r.entry.name)),
             Some(Item::Row(r)) => {
                 let (name, dir) = (r.entry.name.clone(), p.listing.path.clone());
                 let file = path::join(&dir, &name, &p.sep);
@@ -1385,7 +1389,7 @@ impl XcmdApp {
     fn start_edit_new(&mut self, ctx: &egui::Context) {
         let p = self.panel(self.active);
         let (uid, plugin, dir) = (p.uid, p.plugin, p.listing.path.clone());
-        if dir.is_empty() {
+        if p.is_drives() {
             return self.toast("Open a drive to create a file on it");
         }
         let local = self.plugin_is_local();
@@ -2022,7 +2026,7 @@ impl XcmdApp {
                     // The rows stay in the panel; they go to the cache when it leaves.
                     if focused {
                         let s = p.listing.stats();
-                        let place = if p.listing.path.is_empty() { "Drives" } else { p.listing.path.as_str() };
+                        let place = p.display_path();
                         let shown = s.dirs + s.files;
                         let msg = if p.listing.filter().is_some() {
                             format!("{place}, {shown} of {} items shown by the filter", shown + s.filtered)
@@ -2151,7 +2155,8 @@ impl XcmdApp {
                     self.pending.remove(&id);
                 }
                 let id = host.next_id();
-                self.drives.loading(plugin, &host.info.name);
+                self.drives.loading(plugin, host.info.root_name.as_deref().unwrap_or(&host.info.name));
+                self.drives.set_icon(plugin, host.info.root_icon.as_deref());
                 match host.send(&Request::Roots { id }) {
                     Ok(()) => {
                         self.pending.insert(id, Pending::Roots(plugin));
@@ -2377,7 +2382,7 @@ impl XcmdApp {
         }
         let p = self.panel(self.active);
         let (uid, dir) = (p.uid, p.listing.path.clone());
-        if dir.is_empty() {
+        if p.is_drives() {
             return; // the list of drives
         }
         // Not those already being added up.
@@ -2646,7 +2651,7 @@ impl XcmdApp {
             return self.toast("Folders can't be created here");
         }
         let (uid, dir) = (self.panel(self.active).uid, self.panel(self.active).listing.path.clone());
-        if dir.is_empty() {
+        if self.panel(self.active).is_drives() {
             return self.toast("Open a drive to create a folder on it");
         }
         // One dialog per folder: F7 again brings it back to the front.
@@ -2877,7 +2882,7 @@ impl XcmdApp {
             return self.toast("Items can't be renamed here");
         }
         let p = self.panel(self.active);
-        if p.listing.path.is_empty() {
+        if p.is_drives() {
             return self.toast("Drives can't be renamed");
         }
         let (old, is_dir) = match p.item(p.cursor) {
@@ -3036,12 +3041,11 @@ impl XcmdApp {
     /// of the active panel that match.
     fn start_select(&mut self, ctx: &egui::Context, select: bool) {
         let p = self.panel(self.active);
-        let (uid, dir, label) = (p.uid, p.listing.path.clone(), p.tab_label());
+        let (uid, dir, label, place) = (p.uid, p.listing.path.clone(), p.tab_label(), p.display_path());
         if self.focus_prompt(ctx, |w| matches!(w, PromptFor::Select { uid: u, .. } if *u == uid)) {
             return;
         }
         let verb = if select { "Select" } else { "Deselect" };
-        let place = if dir.is_empty() { "Drives".to_owned() } else { dir.clone() };
         let prompt = Prompt::new(
             PromptText {
                 title: format!("{verb} in {label}"),
@@ -3093,7 +3097,7 @@ impl XcmdApp {
         }
         let trash = !permanently && self.plugin_supports(op::TRASH);
         let p = self.panel(self.active);
-        if p.listing.path.is_empty() {
+        if p.is_drives() {
             return self.toast("Drives can't be deleted");
         }
         // The selection, or else the item under the cursor.
@@ -3128,7 +3132,7 @@ impl XcmdApp {
         let (verb, past) = (which.verb(), which.past());
         let name_op = if which == Op::Move { op::MOVE } else { op::COPY };
         let p = self.panel(self.active);
-        if p.listing.path.is_empty() {
+        if p.is_drives() {
             return self.toast(format!("Drives can't be {past}; open one to {} what is on it", verb.to_lowercase()));
         }
         let targets = p.targets();
@@ -3427,13 +3431,15 @@ impl XcmdApp {
         for (k, o) in self.ops.iter_mut().enumerate() {
             let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
             let sep = &o.sep;
-            let rules = self.hosts[o.destination_plugin].as_ref().map_or_else(|| NameRules::basic(sep), |h| h.info.names.clone());
+            let destination = self.hosts[o.destination_plugin].as_ref();
+            let rules = destination.map_or_else(|| NameRules::basic(sep), |h| h.info.names.clone());
+            let empty_root = destination.is_some_and(|h| !h.info.local && h.info.home.is_empty());
             let (op, dir, names, folders) = (o.dlg.op, &o.dir, &o.names, &o.folders);
             let cross = o.destination_plugin != o.plugin;
             let archive = editable_archives[o.plugin];
             let check = |to: &str, name: Option<&str>| {
                 if cross {
-                    if to.trim().is_empty() {
+                    if to.trim().is_empty() && !empty_root {
                         return Err("Type the destination folder".to_owned());
                     }
                     if let Some(name) = name {
@@ -3455,7 +3461,7 @@ impl XcmdApp {
                     }
                     Ok(None)
                 } else {
-                    transfer_check(op, &rules, sep, dir, names, folders, to, name)
+                    transfer_check(op, &rules, sep, dir, names, folders, to, name, empty_root)
                 }
             };
             let dlg = &mut o.dlg;
@@ -3764,7 +3770,7 @@ impl XcmdApp {
         let same_dir = dst == dir;
         // Show what arrived: re-read the destination wherever it is shown,
         // with the cursor on the item if it was one.
-        if !dst.is_empty() {
+        if !dst.is_empty() || self.hosts[o.destination_plugin].as_ref().is_some_and(|h| !h.info.local && h.info.home.is_empty()) {
             let plugin = o.destination_plugin;
             self.cache.remove(&(plugin, dst.clone()));
             let showing: Vec<(usize, usize, Option<String>)> = self
@@ -3942,7 +3948,7 @@ impl XcmdApp {
                 let under_cursor = match src.item(src.cursor) {
                     _ if to == a => None,
                     Some(Item::Up) => src.listing.parent.clone().or_else(|| path::parent(&src.listing.path, &src.sep)),
-                    Some(Item::Row(r)) if r.entry.is_dir() => Some(path::join(&src.listing.path, &r.entry.name, &src.sep)),
+                    Some(Item::Row(r)) if r.entry.is_dir() => Some(src.child_path(&r.entry.name)),
                     _ => None,
                 };
                 // The folder itself: with the cursor on the same item as there.
@@ -5043,11 +5049,11 @@ impl eframe::App for XcmdApp {
                             .tabs
                             .iter()
                             .map(|t| TabInfo {
-                                drives: t.listing.path.is_empty(),
+                                icon: t.root_icon().map(|name| crate::tabs::RootIcon::from_name(Some(name))),
                                 label: t.tab_label(),
                                 path: t.display_path(),
                                 loading: (t.listing.is_loading() && !t.needs_load) || mounting.contains_key(&t.uid),
-                                drop_ok: dragged.as_ref().is_some_and(|d| d.can_drop(t.plugin, &t.listing.path, &t.sep)),
+                                drop_ok: dragged.as_ref().is_some_and(|d| t.can_accept_drop(d)),
                                 drop_target: t.drop_target && (dragged.is_some() || t.external_drop),
                                 filtered: t.listing.filter().is_some(),
                             })
@@ -5588,13 +5594,14 @@ fn transfer_check(
     folders: &[String],
     to: &str,
     name: Option<&str>,
+    empty_root: bool,
 ) -> crate::prompt::Check {
     if !op.is_transfer() {
         return Ok(None);
     }
     let to = to.trim();
     let verb = op.verb().to_lowercase();
-    if to.is_empty() {
+    if to.is_empty() && !empty_root {
         return Err(format!("Type the folder to {verb} to"));
     }
     if let Some(n) = name {
@@ -5607,7 +5614,8 @@ fn transfer_check(
     };
     let (to_n, dir_n) = (norm(to), norm(dir));
     for f in folders {
-        let item = norm(&path::join(dir, f, sep));
+        let item = if dir.is_empty() && empty_root { format!("{sep}{f}") } else { path::join(dir, f, sep) };
+        let item = norm(&item);
         if to_n == item || to_n.starts_with(&format!("{item}{sep}")) {
             return Err(format!("“{f}” can't be {} into itself", op.past()));
         }
@@ -5748,6 +5756,35 @@ mod key_tests {
         ctx.run_ui(egui::RawInput { events: vec![toggle()], ..Default::default() }, |_| app.handle_keys(&ctx))
             .drop_without_applying_deltas();
         assert!(!app.terminal_expanded);
+    }
+
+    #[test]
+    fn plugin_empty_root_keeps_its_identity_and_allows_connection_management() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), Some(fixture_host("root-fixture")), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.select_plugin_place(0, S3, String::new(), false);
+        finish_requests(&mut app);
+        let panel = app.panel(0);
+        assert_eq!(panel.listing.path, "");
+        assert_eq!(panel.tab_label(), "SFTP");
+        assert_eq!(panel.display_path(), "SFTP");
+        assert_eq!(panel.root_icon(), Some(xcmd_protocol::root_icon::TERMINAL));
+        assert_eq!(panel.child_path("server"), "/server");
+
+        app.start_new_folder(&ctx);
+        assert!(app.prompts.iter().any(|p| matches!(p.what, PromptFor::NewFolder { .. })));
+        app.start_rename(&ctx);
+        assert!(app.prompts.iter().any(|p| matches!(p.what, PromptFor::Rename { .. })));
+        app.start_delete(&ctx, true);
+        assert_eq!(app.ops.len(), 1);
+        app.open_at_cursor(0);
+        finish_requests(&mut app);
+        assert_eq!(app.panel(0).listing.path, "/server");
+        app.go_up(0);
+        finish_requests(&mut app);
+        assert_eq!(app.panel(0).listing.path, "");
+        assert_eq!(app.panel(0).tab_label(), "SFTP");
     }
 
     #[test]
@@ -5928,6 +5965,15 @@ mod key_tests {
         info.home = "/".into();
         info.sep = "/".into();
         info.local = name == "local";
+        if !info.local {
+            info.root_name = None;
+            info.root_icon = None;
+        }
+        if name == "root-fixture" {
+            info.home = String::new();
+            info.root_name = Some("SFTP".into());
+            info.root_icon = Some(xcmd_protocol::root_icon::TERMINAL.into());
+        }
         info.names = NameRules::basic("/");
         info.columns = vec![xcmd_protocol::ColumnDef::new("name", "Name", xcmd_protocol::ColumnType::Name)];
         if name == "columns" {
@@ -5941,6 +5987,7 @@ mod key_tests {
             ]);
         }
         info.ops = vec![op::ROOTS.into(), op::MKDIR.into(), op::COPY.into(), op::MOVE.into()];
+        if name == "root-fixture" { info.ops.extend([op::RENAME.into(), op::DELETE.into()]); }
         if name == "shell-fixture" { info.ops.push(op::SHELL.into()); }
         if !info.local {
             info.ops.push(op::READ.into());
@@ -6023,6 +6070,11 @@ mod key_tests {
                     Response::Location { id, path: path.clone(), parent: None },
                     Response::ShellContext { id, key: path.split('/').find(|s| !s.is_empty()).map(|s| format!("opaque:{s}")), path },
                     done(),
+                ],
+                Request::List { path, .. } if name == "root-fixture" => vec![
+                    Response::Location { id, parent: (!path.is_empty()).then(String::new), path: path.clone() },
+                    Response::Items { id, items: if path.is_empty() { vec![item("server".into())] } else { vec![] } },
+                    Response::Done { id, parent: (!path.is_empty()).then(String::new), path: Some(path), name: None },
                 ],
                 Request::List { path, .. } => vec![
                     Response::Location { id, path, parent: None },
@@ -7629,7 +7681,7 @@ mod key_tests {
         let rules = NameRules::basic("/");
         let names = vec!["docs".to_owned()];
         let folders = names.clone();
-        let check = |op, to: &str, name: Option<&str>| transfer_check(op, &rules, "/", "/a", &names, &folders, to, name);
+        let check = |op, to: &str, name: Option<&str>| transfer_check(op, &rules, "/", "/a", &names, &folders, to, name, false);
         assert!(check(Op::Copy, "/b", Some("docs")) == Ok(None));
         assert!(check(Op::Copy, "/b/", Some("new")).unwrap().unwrap().contains("“new”"));
         assert!(check(Op::Copy, "  ", Some("docs")).is_err());
@@ -7640,6 +7692,9 @@ mod key_tests {
         assert!(check(Op::Move, "/a", Some("docs")).is_err());
         assert!(check(Op::Move, "/a", Some("papers")).is_ok(), "moving in place renames");
         assert!(check(Op::Copy, "/b", Some("a/b")).is_err(), "names follow the rules");
+        assert!(transfer_check(Op::Move, &rules, "/", "", &names, &folders, "", Some("papers"), true).is_ok());
+        assert!(transfer_check(Op::Move, &rules, "/", "", &names, &folders, "/docs/sub", Some("docs"), true).is_err());
+        assert!(transfer_check(Op::Move, &rules, "/", "/a", &names, &folders, "", Some("docs"), true).is_ok());
     }
 }
 

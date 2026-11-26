@@ -33,6 +33,8 @@ impl Columns {
             protocol: 0,
             sep: String::new(),
             home: String::new(),
+            root_name: None,
+            root_icon: None,
             columns: defs,
             ops: Vec::new(),
             names: NameRules::basic(""),

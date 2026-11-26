@@ -82,6 +82,8 @@ The plugin may send `progress` while initializing before its response:
 | protocol | Protocol version the plugin speaks                              |
 | sep      | Path separator                                                  |
 | home     | Path to open first                                              |
+| root_name | Optional label for the empty root's tab and panel title; defaults to `Drives` for local plugins and the plugin's name otherwise. Use the same name as the `roots` group. |
+| root_icon | Optional icon for the empty root's tab and places heading: `drive`, `bucket`, or `terminal`. Unknown or omitted icons use `drive`. |
 | columns  | The columns, in display order (see below)                      |
 | ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for conditional staged writes, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots` if it offers places for the drive menu, `shell` for plugin-owned interactive PTYs, and `size` if it can add up folder sizes |
 | names    | Which names it accepts for new and renamed items (see below)    |
@@ -237,7 +239,7 @@ Responses: one or more `roots`, then `done`:
 | path        | What xcmd `list`s when the place is chosen (required)      |         |
 | name        | Shown first, and typed to choose it from the keyboard (`C:\` by `c`) | path |
 | label       | Shown after the name, dimmed: a volume label, a share, a description | none |
-| kind        | What it is: `drive`, `removable`, `network`, `optical`, `home`, `root`, `folder`, or another word. xcmd shows every place as a folder (the group's heading has a drive icon); the kind is for later uses, such as ejecting a USB stick | none |
+| kind        | What it is: `drive`, `removable`, `network`, `optical`, `home`, `root`, `folder`, or another word. xcmd shows every place as a folder; the kind is for later uses, such as ejecting a USB stick | none |
 
 Each `roots` is the whole list so far and replaces the one before, so a
 plugin can answer at once with what it knows and again when something

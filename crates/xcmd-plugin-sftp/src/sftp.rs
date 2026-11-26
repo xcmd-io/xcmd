@@ -27,7 +27,9 @@ pub fn info() -> PluginInfo {
         name: "SFTP".into(),
         protocol: PROTOCOL_VERSION,
         sep: "/".into(),
-        home: "/".into(),
+        home: String::new(),
+        root_name: Some("SFTP".into()),
+        root_icon: Some(xcmd_protocol::root_icon::TERMINAL.into()),
         columns: vec![
             ColumnDef::new("name", "Name", ColumnType::Name),
             ColumnDef::new("ext", "Ext", ColumnType::Ext),
@@ -395,7 +397,7 @@ fn normalize(path: &str, base: Option<&str>) -> Result<String> {
             "A path cannot contain NUL",
         ));
     }
-    let combined = if path.starts_with('/') {
+    let combined = if path.is_empty() || path.starts_with('/') {
         path.to_owned()
     } else {
         format!("{}/{path}", base.unwrap_or("/"))
@@ -410,7 +412,11 @@ fn normalize(path: &str, base: Option<&str>) -> Result<String> {
             part => parts.push(part),
         }
     }
-    Ok(format!("/{}", parts.join("/")))
+    Ok(if parts.is_empty() {
+        String::new()
+    } else {
+        format!("/{}", parts.join("/"))
+    })
 }
 
 fn split(path: &str) -> Result<(&str, &str)> {
@@ -427,10 +433,8 @@ fn remote_path(remote: &str) -> String {
 }
 
 fn parent(path: &str) -> Option<String> {
-    (path != "/").then(|| {
-        path.rsplit_once('/')
-            .map_or("/", |(p, _)| if p.is_empty() { "/" } else { p })
-            .to_owned()
+    (!path.is_empty()).then(|| {
+        path.rsplit_once('/').map_or("", |(p, _)| p).to_owned()
     })
 }
 
@@ -770,7 +774,7 @@ pub async fn handle(
             send(Response::Roots {
                 id,
                 group: "SFTP".into(),
-                path: Some("/".into()),
+                path: Some(String::new()),
                 items: connections::load()?
                     .into_keys()
                     .map(|name| Root::new(format!("/{name}"), name, xcmd_protocol::root::NETWORK))
@@ -779,15 +783,15 @@ pub async fn handle(
             done(id, None, None);
             return Ok(());
         }
-        Request::List { path, base, .. } if normalize(path, base.as_deref())? == "/" => {
+        Request::List { path, base, .. } if normalize(path, base.as_deref())?.is_empty() => {
             send(Response::Location {
                 id,
-                path: "/".into(),
+                path: String::new(),
                 parent: None,
             });
             send(Response::ShellContext {
                 id,
-                path: "/".into(),
+                path: String::new(),
                 key: None,
             });
             let entries = connections::load()?
@@ -801,18 +805,18 @@ pub async fn handle(
                 })
                 .collect();
             send(Response::Items { id, items: entries });
-            done(id, Some("/".into()), None);
+            done(id, Some(String::new()), None);
             return Ok(());
         }
-        Request::Mkdir { path, name, .. } if normalize(path, None)? == "/" => {
+        Request::Mkdir { path, name, .. } if normalize(path, None)?.is_empty() => {
             connections::create(name, job).await?;
-            done(id, Some("/".into()), Some(name.clone()));
+            done(id, Some(String::new()), Some(name.clone()));
             return Ok(());
         }
-        Request::Rename { path, name, to, .. } if normalize(path, None)? == "/" => {
+        Request::Rename { path, name, to, .. } if normalize(path, None)?.is_empty() => {
             connections::rename(name, to)?;
             clients.forget(name).await;
-            done(id, Some("/".into()), Some(to.clone()));
+            done(id, Some(String::new()), Some(to.clone()));
             return Ok(());
         }
         Request::Copy {
@@ -822,7 +826,7 @@ pub async fn handle(
             rename_to,
             move_items,
             ..
-        } if normalize(path, None)? == "/" => {
+        } if normalize(path, None)?.is_empty() => {
             if !move_items {
                 return Err(Failure::new(
                     code::UNSUPPORTED,
@@ -830,7 +834,7 @@ pub async fn handle(
                 ));
             }
             let dst = normalize(dst, Some("/"))?;
-            if dst != "/" {
+            if !dst.is_empty() {
                 return Err(Failure::new(
                     code::UNSUPPORTED,
                     "SFTP connection bookmarks can only be moved within the connections root",
@@ -863,7 +867,7 @@ pub async fn handle(
         }
         Request::Delete {
             path, names, trash, ..
-        } if normalize(path, None)? == "/" => {
+        } if normalize(path, None)?.is_empty() => {
             if *trash {
                 return Err(Failure::new(
                     code::UNSUPPORTED,
@@ -880,7 +884,7 @@ pub async fn handle(
                     to: None,
                 });
             }
-            done(id, Some("/".into()), None);
+            done(id, Some(String::new()), None);
             return Ok(());
         }
         Request::Details { .. } => {
@@ -1262,7 +1266,7 @@ async fn shell(path: &str, cols: u16, rows: u16, clients: &Clients, job: &mut Jo
             "Shell paths cannot contain control characters",
         ));
     }
-    if path == "/" {
+    if path.is_empty() {
         return Err(Failure::new(
             code::UNSUPPORTED,
             "Terminal unavailable for this location",
@@ -1367,11 +1371,15 @@ mod tests {
             "/server/other"
         );
         assert_eq!(normalize("/../../server", None).unwrap(), "/server");
+        assert_eq!(normalize("", None).unwrap(), "");
+        assert_eq!(normalize("/", None).unwrap(), "");
+        assert_eq!(normalize("server", Some("")).unwrap(), "/server");
+        assert_eq!(normalize("..", Some("/server")).unwrap(), "");
         assert_eq!(split("/server/home/user").unwrap(), ("server", "home/user"));
         assert_eq!(remote_path(""), "/");
         assert!(child("/", "../escape").is_err());
         assert!(child("/", "nested/name").is_err());
-        assert_eq!(parent("/server"), Some("/".into()));
+        assert_eq!(parent("/server"), Some(String::new()));
     }
 
     #[test]

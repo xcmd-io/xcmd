@@ -25,6 +25,7 @@ struct Group {
     plugin: usize,
     /// The heading, as the plugin names it (until it answers: its name).
     name: String,
+    icon: crate::tabs::RootIcon,
     path: Option<String>,
     places: Vec<Root>,
     state: State,
@@ -97,9 +98,15 @@ impl DriveMenu {
         match self.groups.iter_mut().find(|g| g.plugin == plugin) {
             Some(g) => g.state = State::Loading,
             None => {
-                self.groups.push(Group { plugin, name: name.to_owned(), path: None, places: Vec::new(), state: State::Loading });
+                self.groups.push(Group { plugin, name: name.to_owned(), icon: crate::tabs::RootIcon::Drive, path: None, places: Vec::new(), state: State::Loading });
                 self.groups.sort_by_key(|g| g.plugin);
             }
+        }
+    }
+
+    pub fn set_icon(&mut self, plugin: usize, icon: Option<&str>) {
+        if let Some(group) = self.groups.iter_mut().find(|g| g.plugin == plugin) {
+            group.icon = crate::tabs::RootIcon::from_name(icon);
         }
     }
 
@@ -358,7 +365,7 @@ impl DriveMenu {
                             }
                             let at = Row::Heading(gi);
                             let selected = lit == Some(at);
-                            let resp = heading(ui, theme, &g.name, g.state == State::Loading, selected, selected && keyboard, g.path.is_some());
+                            let resp = heading(ui, theme, &g.name, g.icon, g.state == State::Loading, selected, selected && keyboard, g.path.is_some());
                             if g.path.is_some() {
                                 if resp.hovered() { hovered = Some(at); }
                                 if selected && keyboard {
@@ -431,17 +438,16 @@ impl DriveMenu {
     }
 }
 
-/// A group's heading: a drive icon and the plugin's name for the group,
+/// A group's heading: its root icon and the plugin's name for the group,
 /// lined up with the icons and names of its places.
-fn heading(ui: &mut egui::Ui, theme: &Theme, text: &str, loading: bool, lit: bool, focused: bool, selectable: bool) -> egui::Response {
+fn heading(ui: &mut egui::Ui, theme: &Theme, text: &str, icon: crate::tabs::RootIcon, loading: bool, lit: bool, focused: bool, selectable: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), HEADING_H), if selectable { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
     if lit || (selectable && resp.hovered()) { p.rect_filled(rect, 6.0, theme.selection); }
     if focused {
         p.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
     }
-    // The same drive as on a tab showing the drives.
-    crate::tabs::drive_icon(p, pos2(rect.left() + 18.0, rect.center().y), theme.file_icon);
+    crate::tabs::root_icon(p, pos2(rect.left() + 18.0, rect.center().y), theme.file_icon, icon);
     let x = rect.left() + 34.0;
     let right = rect.right() - if loading { 25.0 } else { 10.0 };
     let g = crate::panel::elide_end(ui, text, FontId::proportional(FONT), theme.muted, (right - x).max(0.0));

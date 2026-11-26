@@ -396,7 +396,7 @@ async fn list(
         path: path.clone(),
         parent: parent.clone(),
     });
-    if path == "/" {
+    if path.is_empty() {
         let items = profiles()
             .await?
             .into_iter()
@@ -2215,7 +2215,7 @@ pub async fn handle(
             send(Response::Roots {
                 id,
                 group: "AWS S3".into(),
-                path: Some("/".into()),
+                path: Some(String::new()),
                 items,
             });
             done(id, None, None, None);

@@ -75,7 +75,7 @@ struct TabDrag {
     grab_dx: f32,
     width: f32,
     label: String,
-    drives: bool,
+    icon: Option<RootIcon>,
     /// Position it would get in the other strip, while over it (that strip
     /// works it out).
     over_other: Option<usize>,
@@ -175,8 +175,8 @@ pub enum TabAction {
 }
 
 pub struct TabInfo {
-    /// The virtual list of drives (shown with a drive icon).
-    pub drives: bool,
+    /// An empty plugin root has the same icon as its places menu heading.
+    pub icon: Option<RootIcon>,
     pub label: String,
     pub path: String,
     pub loading: bool,
@@ -455,7 +455,7 @@ pub fn tab_bar(
                         }
                     }
                     if let (Some(rect), Some(d)) = (ghost, live.as_ref()) {
-                        draw_ghost(ui, rect, &d.label, d.drives, theme);
+                        draw_ghost(ui, rect, &d.label, d.icon, theme);
                     }
                 });
             });
@@ -474,7 +474,7 @@ pub fn tab_bar(
             grab_dx: origin.x - rect.left(),
             width: rect.width(),
             label: t.label.clone(),
-            drives: t.drives,
+            icon: t.icon,
             over_other: None,
             cancelled: false,
         };
@@ -684,8 +684,8 @@ fn tab(
     let icon_c = pos2(rect.left() + PAD_L + 7.0, rect.center().y);
     if t.filtered {
         funnel_icon(painter, icon_c, theme.accent);
-    } else if t.drives {
-        drive_icon(painter, icon_c, theme.file_icon);
+    } else if let Some(icon) = t.icon {
+        root_icon(painter, icon_c, theme.file_icon, icon);
     } else {
         folder_icon(painter, icon_c, theme.folder, theme.folder_edge);
     }
@@ -765,12 +765,12 @@ fn tab(
 }
 
 /// A tab dragged in from the other panel: drawn where it would go.
-fn draw_ghost(ui: &Ui, rect: Rect, label: &str, drives: bool, theme: &Theme) {
+fn draw_ghost(ui: &Ui, rect: Rect, label: &str, icon: Option<RootIcon>, theme: &Theme) {
     let painter = ui.painter();
     painter.rect(lifted(rect), 6.0, theme.panel, Stroke::new(1.0_f32, theme.border_active), egui::StrokeKind::Middle);
     let icon_c = pos2(rect.left() + PAD_L + 7.0, rect.center().y);
-    if drives {
-        drive_icon(painter, icon_c, theme.file_icon);
+    if let Some(icon) = icon {
+        root_icon(painter, icon_c, theme.file_icon, icon);
     } else {
         folder_icon(painter, icon_c, theme.folder, theme.folder_edge);
     }
@@ -795,6 +795,39 @@ pub(crate) fn drive_icon(p: &egui::Painter, c: egui::Pos2, color: egui::Color32)
     p.hline(body.left() + 2.5..=body.left() + 6.5, body.center().y, Stroke::new(1.0_f32, color.gamma_multiply(0.7)));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RootIcon {
+    Drive,
+    Bucket,
+    Terminal,
+}
+
+impl RootIcon {
+    pub(crate) fn from_name(name: Option<&str>) -> Self {
+        match name {
+            Some(xcmd_protocol::root_icon::BUCKET) => Self::Bucket,
+            Some(xcmd_protocol::root_icon::TERMINAL) => Self::Terminal,
+            _ => Self::Drive,
+        }
+    }
+}
+
+pub(crate) fn root_icon(p: &egui::Painter, c: egui::Pos2, color: egui::Color32, icon: RootIcon) {
+    let stroke = Stroke::new(1.2, color);
+    match icon {
+        RootIcon::Drive => drive_icon(p, c, color),
+        RootIcon::Bucket => {
+            p.add(egui::Shape::line(vec![c + vec2(-6.0, -4.5), c + vec2(-4.5, 5.0), c + vec2(4.5, 5.0), c + vec2(6.0, -4.5), c + vec2(-6.0, -4.5)], stroke));
+            p.hline(c.x - 6.0..=c.x + 6.0, c.y - 2.5, stroke);
+        }
+        RootIcon::Terminal => {
+            p.rect_stroke(Rect::from_center_size(c, vec2(14.0, 11.0)), 1.5, stroke, egui::StrokeKind::Middle);
+            p.add(egui::Shape::line(vec![c + vec2(-4.5, -2.0), c + vec2(-1.5, 0.0), c + vec2(-4.5, 2.0)], stroke));
+            p.hline(c.x..=c.x + 4.0, c.y + 2.5, stroke);
+        }
+    }
+}
+
 /// A filter funnel, for a filtered tab.
 fn funnel_icon(p: &egui::Painter, c: egui::Pos2, color: egui::Color32) {
     let cup = vec![c + vec2(-6.0, -5.0), c + vec2(6.0, -5.0), c + vec2(1.5, 0.5), c + vec2(-1.5, 0.5)];
@@ -817,7 +850,7 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let tabs = [TabInfo {
-            drives: false,
+            icon: None,
             label: "Home".to_owned(),
             path: "home".to_owned(),
             loading: false,

@@ -1,7 +1,7 @@
 use xcmd_protocol::NameRules;
 
 pub fn normalize(path: &str, base: Option<&str>) -> Result<String, String> {
-    let path = if path == "~" {
+    let path = if path.is_empty() || path == "~" {
         "/".to_owned()
     } else if let Some(rest) = path.strip_prefix("~/") {
         format!("/{rest}")
@@ -14,7 +14,7 @@ pub fn normalize(path: &str, base: Option<&str>) -> Result<String, String> {
         path.to_owned()
     } else {
         let base = base.ok_or_else(|| "A relative S3 path needs a base".to_owned())?;
-        if !base.starts_with('/') {
+        if !base.is_empty() && !base.starts_with('/') {
             return Err("The base is not an absolute S3 path".into());
         }
         format!("{base}/{path}")
@@ -32,15 +32,19 @@ pub fn normalize(path: &str, base: Option<&str>) -> Result<String, String> {
             }
         }
     }
-    Ok(format!("/{}", parts.join("/")))
+    Ok(if parts.is_empty() {
+        String::new()
+    } else {
+        format!("/{}", parts.join("/"))
+    })
 }
 
 pub fn parent(path: &str) -> Option<String> {
-    if path == "/" {
+    if path.is_empty() {
         None
     } else {
         let i = path.rfind('/').expect("normalized path");
-        Some(if i == 0 { "/".into() } else { path[..i].into() })
+        Some(path[..i].into())
     }
 }
 
@@ -89,7 +93,10 @@ mod tests {
             normalize("../other", Some("/bucket/a")).unwrap(),
             "/bucket/other"
         );
-        assert_eq!(normalize("../../..", Some("/bucket/a")).unwrap(), "/");
+        assert_eq!(normalize("../../..", Some("/bucket/a")).unwrap(), "");
+        assert_eq!(normalize("", None).unwrap(), "");
+        assert_eq!(normalize("/", None).unwrap(), "");
+        assert_eq!(normalize("@default", Some("")).unwrap(), "/@default");
         assert_eq!(
             normalize("~/bucket/a", Some("/other")).unwrap(),
             "/bucket/a"
@@ -101,8 +108,8 @@ mod tests {
         assert!(normalize("s3://bucket/a", None).is_err());
         assert!(normalize("bucket", None).is_err());
         assert_eq!(parent("/bucket/a"), Some("/bucket".into()));
-        assert_eq!(parent("/bucket"), Some("/".into()));
-        assert_eq!(parent("/"), None);
+        assert_eq!(parent("/bucket"), Some(String::new()));
+        assert_eq!(parent(""), None);
         assert_eq!(
             bucket_prefix("/@default/bucket/a/b"),
             Some(("bucket", "a/b/".into()))

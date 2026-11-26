@@ -558,6 +558,8 @@ folder and mounted volumes. The S3 plugin offers AWS profiles, and SFTP
 offers saved connections. Select the **Drives**, **AWS S3**, or **SFTP**
 heading to open that plugin's root, even when its list is empty. `Alt+F1` and
 `Alt+F2` open the menu of the left and right panel, as in Total Commander.
+These roots use the empty path; their tabs show the same names and icons as
+their menu headings (drive, bucket, and terminal, respectively).
 The menu grows to fit its entries, up to the available window height below
 the pane header; longer lists scroll.
 Hover over a shortened name or label to see its full text.

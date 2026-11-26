@@ -87,6 +87,13 @@ pub mod root {
     pub const FOLDER: &str = "folder";
 }
 
+/// Icons for a plugin's root heading and root tab.
+pub mod root_icon {
+    pub const DRIVE: &str = "drive";
+    pub const BUCKET: &str = "bucket";
+    pub const TERMINAL: &str = "terminal";
+}
+
 /// A place to start from, as the drive menu shows it: a drive, the home
 /// folder, a mounted volume…
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -630,6 +637,9 @@ pub struct PluginInfo {
     pub sep: String,
     /// Initial path to show.
     pub home: String,
+    /// Name and icon for the plugin's empty root, if it has one.
+    pub root_name: Option<String>,
+    pub root_icon: Option<String>,
     /// The columns, in display order.
     pub columns: Vec<ColumnDef>,
     /// Optional operations the plugin implements (see [`op`]); empty for a
@@ -1178,6 +1188,8 @@ impl Response {
                 o.int("protocol", info.protocol);
                 o.str("sep", &info.sep);
                 o.str("home", &info.home);
+                if let Some(name) = &info.root_name { o.str("root_name", name); }
+                if let Some(icon) = &info.root_icon { o.str("root_icon", icon); }
                 if !info.ops.is_empty() {
                     o.str_array("ops", &info.ops);
                 }
@@ -1384,6 +1396,8 @@ impl Response {
                     protocol: v.get("protocol").and_then(Json::as_i64).unwrap_or(PROTOCOL_VERSION),
                     sep: s("sep").unwrap_or_else(|| "/".into()),
                     home: s("home").unwrap_or_default(),
+                    root_name: s("root_name"),
+                    root_icon: s("root_icon"),
                     ops: str_array(v.get("ops")),
                     names: NameRules::from_json(v.get("names"), s("sep").as_deref().unwrap_or("/")),
                     local: v.get("local").and_then(Json::as_bool).unwrap_or(false),
@@ -1745,6 +1759,8 @@ mod tests {
                     protocol: 1,
                     sep: "\\".into(),
                     home: "C:\\Users".into(),
+                    root_name: Some("Drives".into()),
+                    root_icon: Some(root_icon::DRIVE.into()),
                     ops: vec![op::MKDIR.into(), op::RENAME.into()],
                     names: NameRules {
                         forbidden: "<>:\"/\\|?*".into(),
@@ -1936,6 +1952,8 @@ mod tests {
             protocol: 1,
             sep: "/".into(),
             home: "/".into(),
+            root_name: None,
+            root_icon: None,
             ops: Vec::new(),
             names: NameRules::basic("/"),
             local: false,

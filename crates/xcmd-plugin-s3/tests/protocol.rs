@@ -768,13 +768,23 @@ fn roots_list_profiles_and_use_the_selected_credentials() {
     let items = roots
         .iter()
         .find_map(|r| match r {
-            Response::Roots { group, items, .. } => {
+            Response::Roots { group, path, items, .. } => {
                 assert_eq!(group, "AWS S3");
+                assert_eq!(path.as_deref(), Some(""));
                 Some(items)
             }
             _ => None,
         })
         .unwrap();
+    assert_eq!(host.info.home, "");
+    assert_eq!(host.info.root_name.as_deref(), Some("AWS S3"));
+    assert_eq!(host.info.root_icon.as_deref(), Some(xcmd_protocol::root_icon::BUCKET));
+    for path in ["", "/"] {
+        let listing = request(&host, |id| Request::List { id, path: path.into(), base: None }, None);
+        success(&listing);
+        assert!(listing.iter().any(|r| matches!(r, Response::Location { path, parent: None, .. } if path.is_empty())));
+        assert!(listing.iter().any(|r| matches!(r, Response::Items { items, .. } if items.iter().any(|i| i.name == "@default"))));
+    }
     assert_eq!(
         items
             .iter()
@@ -793,6 +803,7 @@ fn roots_list_profiles_and_use_the_selected_credentials() {
             None,
         );
         success(&listing);
+        assert!(listing.iter().any(|r| matches!(r, Response::Location { parent: Some(parent), .. } if parent.is_empty())));
         assert!(listing.iter().any(|r| matches!(r, Response::Items { items, .. } if items.iter().any(|i| i.name == "bucket"))));
     }
     let requests = s3.requests.lock().unwrap();

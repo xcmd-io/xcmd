@@ -191,6 +191,8 @@ mod tests {
                         protocol: PROTOCOL_VERSION,
                         sep: "/".into(),
                         home: "/".into(),
+                        root_name: None,
+                        root_icon: None,
                         columns: vec![],
                         ops: vec![op::READ.into()],
                         names: NameRules::basic("/"),

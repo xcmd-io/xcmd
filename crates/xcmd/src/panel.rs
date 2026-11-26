@@ -105,12 +105,12 @@ pub struct DragItems {
 impl DragItems {
     /// Can these be dropped into folder `dst` of plugin `plugin`? Not into
     /// the folder they are in, nor into one of them.
-    pub fn can_drop(&self, plugin: usize, dst: &str, sep: &str) -> bool {
+    pub fn can_drop(&self, plugin: usize, dst: &str, sep: &str, local_paths: bool) -> bool {
         plugin == self.plugin
-            && !dst.is_empty()
+            && (!dst.is_empty() || !local_paths)
             && dst != self.dir
             && !self.items.iter().any(|(n, d)| {
-                let item = path::join(&self.dir, n, sep);
+                let item = if self.dir.is_empty() && !local_paths { format!("{sep}{n}") } else { path::join(&self.dir, n, sep) };
                 *d && (dst == item || dst.starts_with(&format!("{}{sep}", item.trim_end_matches(sep))))
             })
     }
@@ -198,6 +198,9 @@ pub struct Panel {
     pub plugin: usize,
     /// Persistent plugin identifier, including when that plugin is unavailable.
     pub plugin_key: String,
+    root_name: String,
+    root_icon: Option<String>,
+    local_paths: bool,
     pub listing: Listing,
     pub sep: String,
     pub sort: Sort,
@@ -275,6 +278,9 @@ impl Panel {
             needs_load: false,
             plugin: 0,
             plugin_key: "local".into(),
+            root_name: "Drives".into(),
+            root_icon: None,
+            local_paths: true,
             listing,
             sep,
             sort: Sort::default(),
@@ -739,9 +745,9 @@ impl Panel {
     /// The folder a drop onto row `i` goes to (None if it isn't a folder).
     fn drop_folder(&self, i: usize) -> Option<String> {
         match self.item(i)? {
-            Item::Up => self.listing.parent.clone().filter(|p| !p.is_empty()),
-            Item::Row(r) if r.entry.is_dir() && !self.listing.path.is_empty() => {
-                Some(path::join(&self.listing.path, &r.entry.name, &self.sep))
+            Item::Up => self.listing.parent.clone().filter(|p| !p.is_empty() || !self.local_paths),
+            Item::Row(r) if r.entry.is_dir() && !self.is_drives() => {
+                Some(self.child_path(&r.entry.name))
             }
             Item::Row(_) => None,
         }
@@ -831,6 +837,32 @@ impl Panel {
         self.scroll_to_cursor = true;
     }
 
+    pub fn set_plugin_info(&mut self, info: &xcmd_protocol::PluginInfo) {
+        self.root_name = info.root_name.clone().unwrap_or_else(|| if info.local { "Drives".into() } else { info.name.clone() });
+        self.root_icon = info.root_icon.clone();
+        self.local_paths = info.local;
+    }
+
+    pub fn is_drives(&self) -> bool {
+        self.local_paths && self.listing.path.is_empty()
+    }
+
+    pub fn can_accept_drop(&self, items: &DragItems) -> bool {
+        items.can_drop(self.plugin, &self.listing.path, &self.sep, self.local_paths)
+    }
+
+    pub fn root_icon(&self) -> Option<&str> {
+        self.listing.path.is_empty().then_some(self.root_icon.as_deref().unwrap_or(xcmd_protocol::root_icon::DRIVE))
+    }
+
+    pub fn child_path(&self, name: &str) -> String {
+        if self.listing.path.is_empty() && !self.local_paths {
+            format!("{}{name}", self.sep)
+        } else {
+            path::join(&self.listing.path, name, &self.sep)
+        }
+    }
+
     /// Short name for the tab: the folder's own name.
     pub fn tab_label(&self) -> String {
         let p = &self.listing.path;
@@ -840,7 +872,7 @@ impl Panel {
             }
         }
         if p.is_empty() {
-            return "Drives".to_owned();
+            return self.root_name.clone();
         }
         let name = path::file_name(p, &self.sep);
         if name.is_empty() {
@@ -854,7 +886,7 @@ impl Panel {
         if let Some(mount) = &self.mount_path {
             format!("{mount}:{}", self.listing.path)
         } else if self.listing.path.is_empty() {
-            "Drives".to_owned()
+            self.root_name.clone()
         } else {
             self.listing.path.clone()
         }
@@ -1282,7 +1314,7 @@ impl Panel {
             return;
         }
         let dst = self.drop_row.and_then(|i| self.drop_folder(i)).unwrap_or_else(|| self.listing.path.clone());
-        let ok = items.can_drop(self.plugin, &dst, &self.sep);
+        let ok = items.can_drop(self.plugin, &dst, &self.sep, self.local_paths);
         if ok && self.drop_row.is_none() {
             self.drop_target = true;
             border(painter, outer, self.attached, target);
@@ -1587,7 +1619,7 @@ impl Panel {
             painter.rect_filled(row_rect, 5.0, theme.hover);
         }
         // Dragging: the selection if this item is selected, else the item.
-        if name != UP_NAME && !self.listing.path.is_empty() && resp.drag_started_by(PointerButton::Primary) {
+        if name != UP_NAME && !self.is_drives() && resp.drag_started_by(PointerButton::Primary) {
             let items = if marked { self.targets() } else { vec![(name.clone(), is_dir)] };
             let payload = DragItems { uid: self.uid, plugin: self.plugin, dir: self.listing.path.clone(), items };
             egui::DragAndDrop::set_payload(ui.ctx(), payload);
@@ -1595,7 +1627,7 @@ impl Panel {
         // Something dragged over a folder it can go into: marked as the target.
         if let Some(d) = dragged(ui.ctx()) {
             let over = ui.input(|inp| inp.pointer.latest_pos()).is_some_and(|p| rect.contains(p) && ui.clip_rect().contains(p));
-            if over && self.drop_folder(i).is_some_and(|dst| d.can_drop(self.plugin, &dst, &self.sep)) {
+            if over && self.drop_folder(i).is_some_and(|dst| d.can_drop(self.plugin, &dst, &self.sep, self.local_paths)) {
                 self.drop_row = Some(i);
                 painter.rect_filled(row_rect, 5.0, theme.accent.gamma_multiply(if theme.dark { 0.25 } else { 0.12 }));
                 painter.rect_stroke(row_rect.shrink(1.0), 5.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
@@ -2115,6 +2147,17 @@ mod tests {
         listing.finish(Some("/".to_owned()));
         listing.refresh_view();
         Panel::new(1, listing, "/".to_owned())
+    }
+
+    #[test]
+    fn remote_empty_root_accepts_drops_without_allowing_self_drops() {
+        let nested = DragItems { uid: 1, plugin: 1, dir: "/server".into(), items: vec![("folder".into(), true)] };
+        assert!(nested.can_drop(1, "", "/", false));
+        assert!(!nested.can_drop(1, "", "/", true));
+        let root = DragItems { uid: 1, plugin: 1, dir: String::new(), items: vec![("server".into(), true)] };
+        assert!(!root.can_drop(1, "/server", "/", false));
+        assert!(!root.can_drop(1, "/server/nested", "/", false));
+        assert!(root.can_drop(1, "/other", "/", false));
     }
 
     #[test]

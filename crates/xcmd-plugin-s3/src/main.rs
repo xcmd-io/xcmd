@@ -54,7 +54,9 @@ fn info() -> PluginInfo {
         name: "Amazon S3".into(),
         protocol: PROTOCOL_VERSION,
         sep: "/".into(),
-        home: "/".into(),
+        home: String::new(),
+        root_name: Some("AWS S3".into()),
+        root_icon: Some(xcmd_protocol::root_icon::BUCKET.into()),
         columns: vec![
             ColumnDef::new("name", "Name", ColumnType::Name),
             ColumnDef {
