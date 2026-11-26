@@ -955,7 +955,10 @@ impl Panel {
         let cols_rect = Rect::from_min_size(pos2(outer.left(), header.bottom()), vec2(outer.width(), COLUMNS_H));
         let columns = self.listing.columns().clone();
         let layout = ColLayout::new(cols_rect.width(), &columns);
-        self.column_header(ui, idx, cols_rect, &layout, &columns, hover, theme, &mut actions);
+        let (offsets, floating) = self.column_header(ui, idx, cols_rect, &layout, &columns, hover, theme, &mut actions);
+        // While a header is moved, its column's values move with it and the
+        // other columns' values slide aside with theirs.
+        let layout = layout.shifted(&offsets);
         painter.hline(outer.left() + 1.0..=outer.right() - 1.0, cols_rect.bottom(), Stroke::new(1.0_f32, theme.border));
 
         // Footer.
@@ -1055,7 +1058,7 @@ impl Panel {
             let out = scroll.show_rows(ui, ROW_H, n, |ui, range| {
                 self.visible = range.clone();
                 for i in range {
-                    self.row_ui(ui, idx, i, n, active, hover, &layout, &columns, theme, stale_dim, &mut actions);
+                    self.row_ui(ui, idx, i, n, active, hover, &layout, floating, &columns, theme, stale_dim, &mut actions);
                 }
             });
             self.scroll_offset = out.state.unclamped_offset().y;
@@ -1083,7 +1086,7 @@ impl Panel {
         hover: bool,
         theme: &Theme,
         actions: &mut Vec<PanelAction>,
-    ) {
+    ) -> (Vec<f32>, Option<usize>) {
         let painter = ui.painter().clone();
         let ctx = ui.ctx().clone();
         let (pointer, pressed, down, double) = ui.input(|i| {
@@ -1226,6 +1229,11 @@ impl Panel {
             }
         };
         let highlight = |x0: f32, x1: f32| Rect::from_x_y_ranges(at(x0) - 4.0..=at(x1) + 4.0, cols_rect.y_range()).shrink2(vec2(0.0, 2.0));
+        // How far each header is drawn from its place (the rows follow).
+        let mut offsets = vec![0.0; cells.len()];
+        if let Some((from, left, _)) = moving {
+            offsets[from] = left - cells[from].x0;
+        }
 
         for (c, cell) in cells.iter().enumerate() {
             let r = hit(c);
@@ -1241,6 +1249,7 @@ impl Panel {
                 } else {
                     0.0
                 };
+                offsets[c] = dx;
                 let (x0, x1) = (cell.x0 + dx, cell.x1 + dx);
                 if free && hover && resp.hovered() && cell.sortable && self.col_drag.is_none() && over_handle.is_none() {
                     painter.rect_filled(highlight(x0, x1), 4.0, theme.hover);
@@ -1295,6 +1304,7 @@ impl Panel {
         if self.col_drag.is_some() {
             ctx.request_repaint();
         }
+        (offsets, moving.map(|(from, _, _)| from))
     }
 
     /// While items are dragged over the panel: shows where they would go (a
@@ -1553,6 +1563,7 @@ impl Panel {
         active: bool,
         hover: bool,
         layout: &ColLayout,
+        floating: Option<usize>,
         columns: &Columns,
         theme: &Theme,
         stale_dim: bool,
@@ -1665,20 +1676,32 @@ impl Panel {
         let meta_color = if marked { theme.selected_text } else { theme.muted };
         let meta_font = FontId::proportional(12.5);
 
-        for (c, cell) in layout.cells.iter().enumerate() {
+        let draw_cell = |painter: &Painter, c: usize, cell: &Cell| {
             let (x0, x1) = (left + cell.x0, left + cell.x1);
             if cell.kind == ColumnType::Name {
-                item_icon(&painter, pos2(x0 + 7.0, cy), theme, &name, is_dir);
+                item_icon(painter, pos2(x0 + 7.0, cy), theme, &name, is_dir);
                 let text = cells.get(c).map_or(name.as_str(), String::as_str);
                 let name_x = x0 + 22.0;
                 let galley = layout_line_styled(ui, text, FontId::proportional(13.5), text_color, hidden, (x1 - name_x).max(10.0));
                 painter.galley(pos2(name_x, cy - galley.size().y / 2.0), galley, text_color);
-                continue;
+                return;
             }
-            let Some(text) = cells.get(c).filter(|t| !t.is_empty()) else { continue };
+            let Some(text) = cells.get(c).filter(|t| !t.is_empty()) else { return };
             let g = elide_end(ui, text, meta_font.clone(), meta_color, x1 - x0);
             let x = if cell.kind.right_aligned() { x1 - g.size().x } else { x0 };
             painter.galley(pos2(x, cy - g.size().y / 2.0), g, meta_color);
+        };
+        for (c, cell) in layout.cells.iter().enumerate() {
+            if Some(c) != floating {
+                draw_cell(&painter, c, cell);
+            }
+        }
+        // The column being moved: on top, see-through, so the values under
+        // it stay readable.
+        if let Some(c) = floating.filter(|&c| c < layout.cells.len()) {
+            let mut faded = painter.clone();
+            faded.set_opacity(0.55);
+            draw_cell(&faded, c, &layout.cells[c]);
         }
 
         ui.ctx().accesskit_node_builder(resp.id, |b| {
@@ -1750,6 +1773,7 @@ fn column_menu(ui: &mut Ui, columns: &Columns, actions: &mut Vec<PanelAction>) {
 
 /// One laid-out column: which plugin column (or the built-in name column if
 /// the plugin declares none), where, and how to treat it.
+#[derive(Clone)]
 struct Cell {
     key: String,
     label: String,
@@ -1769,6 +1793,21 @@ struct ColLayout {
 }
 
 impl ColLayout {
+    /// The same columns, each drawn `offsets[i]` from its place (missing
+    /// offsets: in place).
+    fn shifted(&self, offsets: &[f32]) -> ColLayout {
+        let cells = self
+            .cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let dx = offsets.get(i).copied().unwrap_or(0.0);
+                Cell { x0: c.x0 + dx, x1: c.x1 + dx, ..c.clone() }
+            })
+            .collect();
+        ColLayout { cells, show_ext: self.show_ext }
+    }
+
     const PAD: f32 = 12.0;
     const GAP: f32 = 14.0;
     /// The name column never gets narrower than this; other columns are
