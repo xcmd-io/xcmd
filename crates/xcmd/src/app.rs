@@ -1649,13 +1649,13 @@ impl XcmdApp {
     /// its buttons. Returns what a button asks for.
     /// `grow`: show at least this many rows, for a command that doesn't fit
     /// (the shell's size stays as `lines` makes it).
-    fn show_terminal(&mut self, ui: &mut egui::Ui, lines: Option<u16>, grow: u16, theme: &Theme) -> Option<TerminalAction> {
+    fn show_terminal(&mut self, ui: &mut egui::Ui, lines: Option<u16>, grow: u16, theme: &Theme, attached: Option<(f32, f32)>) -> Option<TerminalAction> {
         let enabled = self.terminal_enabled();
         let focused = self.terminal_focus;
         let mut frame = None;
         if enabled {
             if let Some(terminal) = self.active_terminal() {
-                let response = terminal.show_lines(ui, lines, grow, focused, theme, TERMINAL_BUTTONS_W);
+                let response = terminal.show_lines(ui, lines, grow, focused, theme, TERMINAL_BUTTONS_W, attached);
                 frame = Some(response.rect);
                 if response.clicked() {
                     self.terminal_focus = true;
@@ -1679,7 +1679,7 @@ impl XcmdApp {
                 } else {
                     start_error.map(String::as_str).unwrap_or("Starting terminal…")
                 };
-                crate::terminal::show_message_lines(ui, lines, text, theme)
+                crate::terminal::show_message_lines(ui, lines, text, theme, attached)
             }
         };
         // Pop out only a shell (not a message).
@@ -1769,7 +1769,7 @@ impl XcmdApp {
                     }
                     // No buttons: the window has its own close button (as
                     // the quick view's window does).
-                    let _ = shell.show_lines(ui, None, 1, focused, theme, 0.0);
+                    let _ = shell.show_lines(ui, None, 1, focused, theme, 0.0, None);
                 });
             });
             !shown.close_requested
@@ -4883,8 +4883,7 @@ impl eframe::App for XcmdApp {
         let mut splitter_pressed = false;
         // The panels and the terminal share what is above the status bar.
         let region = ui.available_rect_before_wrap();
-        // The splitter between them: the gap between the panels and the
-        // terminal (with the window's top edge when the terminal fills it).
+        // The splitter between the panels and the non-expanded terminal.
         let mut terminal_grip: Option<Rect> = None;
         let mut terminal_action = None;
         if self.settings.show_terminal && !self.terminal_expanded {
@@ -4903,16 +4902,15 @@ impl eframe::App for XcmdApp {
             let height = crate::terminal::height_for_lines(ui, lines.max(grow)) + 4.0;
             let shown = egui::Panel::bottom("terminal-line").show_separator_line(false).exact_size(height)
                 .frame(egui::Frame::NONE.fill(theme.bg).inner_margin(Margin { left: 4, right: 4, top: 2, bottom: 2 }))
-                .show(ui, |ui| self.show_terminal(ui, Some(lines), grow, &theme));
+                .show(ui, |ui| self.show_terminal(ui, Some(lines), grow, &theme, None));
             terminal_action = shown.inner;
             let top = shown.response.rect.top();
             terminal_grip = Some(Rect::from_min_max(pos2(region.left(), top - 4.0), pos2(region.right(), top + 4.0)));
-        } else if self.terminal_expanded {
-            terminal_grip = Some(Rect::from_min_max(region.min, pos2(region.right(), region.top() + 6.0)));
         }
         let mut terminal_line = None;
-        if let Some(grip) = terminal_grip {
-            let blocked = crate::panel::dragged(ctx).is_some() || crate::tabs::dragging(ctx);
+        if terminal_grip.is_some() || self.terminal_expanded {
+            let grip = terminal_grip.unwrap_or(Rect::NOTHING);
+            let blocked = self.terminal_expanded || crate::panel::dragged(ctx).is_some() || crate::tabs::dragging(ctx);
             let split = splitter_input(ui, grip, "xcmd-terminal-splitter-drag", blocked);
             splitter_pressed |= split.pressed;
             if split.double {
@@ -4944,7 +4942,9 @@ impl eframe::App for XcmdApp {
                 ctx.set_cursor_icon(CursorIcon::ResizeVertical);
                 // Same colours as the panel borders: inactive on hover, active while dragging.
                 let color = if split.dragging { theme.border_active } else { theme.border };
-                terminal_line = Some((grip.center().y, color));
+                if !self.terminal_expanded {
+                    terminal_line = Some((grip.center().y, color));
+                }
             }
         }
 
@@ -4965,12 +4965,8 @@ impl eframe::App for XcmdApp {
         let mut split = self.settings.split;
         let drives_side = self.drives.side();
         let mut drive_buttons = self.drive_buttons;
-        if self.terminal_expanded {
-            let shown = egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(theme.bg).inner_margin(Margin { left: 4, right: 4, top: 4, bottom: 2 }))
-                .show(ui, |ui| self.show_terminal(ui, None, 1, &theme));
-            terminal_action = terminal_action.or(shown.inner);
-        } else {
+        {
+            let terminal_expanded = self.terminal_expanded;
             egui::CentralPanel::default()
                 .frame(
                     // Little room below: the status bar's own margin is the rest
@@ -4995,6 +4991,7 @@ impl eframe::App for XcmdApp {
                         Rect::from_min_max(full.min, pos2(split_rect.left(), full.bottom())),
                         Rect::from_min_max(pos2(split_rect.right(), full.top()), full.max),
                     ];
+                    let mut terminal_tab = None;
                     // The splitter: the gap and the panels' borders beside it.
                     // What it reacts to is worked out here, from exactly this
                     // area: egui also gives a widget presses a few points beside
@@ -5009,12 +5006,12 @@ impl eframe::App for XcmdApp {
                         )
                     });
                     // Not while items or a tab are dragged across it.
-                    let over = pointer.is_some_and(|p| grip_rect.contains(p))
+                    let over = !terminal_expanded && pointer.is_some_and(|p| grip_rect.contains(p))
                         && ui.rect_contains_pointer(grip_rect)
                         && dragged.is_none()
                         && !crate::tabs::dragging(ui.ctx());
                     let drag_id = splitter_drag_id();
-                    let mut dragging = down && ui.ctx().data(|d| d.get_temp::<bool>(drag_id)).unwrap_or(false);
+                    let mut dragging = !terminal_expanded && down && ui.ctx().data(|d| d.get_temp::<bool>(drag_id)).unwrap_or(false);
                     if pressed && over {
                         dragging = true;
                         splitter_pressed = true;
@@ -5057,16 +5054,20 @@ impl eframe::App for XcmdApp {
                             .collect();
                         // Under the quick view no tab is the current one: none is
                         // drawn joined to the viewer.
-                        let covered = pane.as_ref().is_some_and(|p| p.side == i);
+                        let covered = if terminal_expanded { i != active } else { pane.as_ref().is_some_and(|p| p.side == i) };
                         let current = if covered { usize::MAX } else { side.current };
                         // The list with the keyboard is drawn active: not while
                         // the quick view has it.
-                        let list_active = i == active && !viewer_focus;
+                        let list_active = i == active && (!viewer_focus || terminal_expanded);
                         let bar = tab_bar(col, i, &infos, current, list_active, hover, drives_side == Some(i), &theme);
                         tab_actions.extend(bar.actions.into_iter().map(|a| (i, a)));
                         drive_buttons[i] = bar.drives_button;
                         let attached = bar.attached;
                         side.cur_mut().tab_target = bar.current_target;
+                        if terminal_expanded {
+                            if i == active { terminal_tab = attached; }
+                            continue;
+                        }
                         // The quick view covers this side's list.
                         if let Some(pane) = pane.as_mut().filter(|p| p.side == i) {
                             let look = Look { theme: &theme, focused: viewer_focus, in_window: false, attached: None };
@@ -5083,7 +5084,14 @@ impl eframe::App for XcmdApp {
                     // panels' edges: they don't go to a row next to it (which
                     // would start dragging items) or anything else under it. What
                     // it does is decided above.
-                    let _ = ui.interact(grip_rect, ui.scope_id().with("xcmd-splitter"), Sense::click_and_drag());
+                    if terminal_expanded {
+                        let top = (full.top() + crate::tabs::BAR_H).min(full.bottom());
+                        let rect = Rect::from_min_max(pos2(full.left(), top), full.max);
+                        let mut terminal_ui = ui.new_child(UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                        terminal_action = terminal_action.or(self.show_terminal(&mut terminal_ui, None, 1, &theme, terminal_tab));
+                    } else {
+                        let _ = ui.interact(grip_rect, ui.scope_id().with("xcmd-splitter"), Sense::click_and_drag());
+                    }
                 });
         }
         // The terminal's splitter: drawn and claimed after the panels, so it
@@ -5126,6 +5134,9 @@ impl eframe::App for XcmdApp {
                         self.drop_items(ctx, i, dst, items);
                     }
                 }
+            }
+            if self.terminal_expanded && self.terminal_enabled() {
+                self.terminal_focus = true;
             }
         }
         if splitter_pressed {
@@ -5687,7 +5698,7 @@ mod key_tests {
         assert_eq!(app.plugin_terminals.len(), 2);
         let output = ctx.run_ui(egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), ..Default::default()
-        }, |ui| { app.show_terminal(ui, Some(1), 1, &Theme::dark()); });
+        }, |ui| { app.show_terminal(ui, Some(1), 1, &Theme::dark(), None); });
         let unavailable = output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Terminal unavailable for this location"));
         output.drop_without_applying_deltas();
         assert!(unavailable);
@@ -5737,6 +5748,85 @@ mod key_tests {
         ctx.run_ui(egui::RawInput { events: vec![toggle()], ..Default::default() }, |_| app.handle_keys(&ctx))
             .drop_without_applying_deltas();
         assert!(!app.terminal_expanded);
+    }
+
+    #[test]
+    fn expanded_terminal_keeps_both_tab_strips_interactive() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.panel_mut(0).plugin = S3;
+        app.panel_mut(1).plugin = S3;
+        app.terminal_expanded = true;
+        let mut frame = eframe::Frame::_new_kittest();
+        let input = |events| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input(vec![]), |ui| eframe::App::ui(&mut app, ui, &mut frame));
+        let tree = output.platform_output.accesskit_update.take().expect("accessibility tree");
+        let strips: Vec<_> = tree.nodes.iter().filter(|(_, node)| node.role() == egui::accesskit::Role::TabList).collect();
+        assert_eq!(strips.len(), 2, "both panel tab strips must remain visible");
+        let right = strips.iter().find(|(_, node)| node.label() == Some("Right panel tabs")).unwrap().1.bounds().unwrap();
+        let tab = |right: bool| tree.nodes.iter()
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::Tab)
+            .filter_map(|(_, node)| node.bounds())
+            .find(|bounds| (bounds.x0 > 400.0) == right)
+            .expect("visible tab");
+        let left_tab = tab(false);
+        let right_tab = tab(true);
+        let panel_color = app.theme.panel;
+        let connected = |output: &egui::FullOutput, tab: egui::accesskit::Rect| {
+            let top = tab.y1 as f32;
+            let frame = output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
+                if rect.rect.width() > 700.0 && (rect.rect.top() - top).abs() < 0.1 && rect.fill == panel_color));
+            let opening = output.shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Path(path) if path.points.len() > 10 => {
+                    let first = path.points.first().unwrap();
+                    let last = path.points.last().unwrap();
+                    (first.x - (tab.x1 as f32 - 0.5)).abs() < 1.0
+                        && (last.x - (tab.x0 as f32 + 0.5)).abs() < 1.0
+                        && (first.y - (top + 0.5)).abs() < 0.1
+                        && (last.y - (top + 0.5)).abs() < 0.1
+                }
+                _ => false,
+            });
+            assert!(frame && opening, "terminal frame must join the active tab without a gap");
+        };
+        connected(&output, left_tab);
+        let pos = pos2(right.x0 as f32 + 30.0, ((right.y0 + right.y1) / 2.0) as f32);
+        let terminal = output.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Terminal unavailable for this location" => Some(t.pos),
+            _ => None,
+        }).expect("the terminal must remain visible");
+        assert!(terminal.y >= right.y1 as f32, "the terminal must be below the tabs");
+        output.drop_without_applying_deltas();
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        ctx.run_ui(input(vec![egui::Event::PointerMoved(pos), button(true)]), |ui| eframe::App::ui(&mut app, ui, &mut frame))
+            .drop_without_applying_deltas();
+        let output = ctx.run_ui(input(vec![button(false)]), |ui| eframe::App::ui(&mut app, ui, &mut frame));
+        assert_eq!(app.active, 1, "clicking the right tab must activate its panel");
+        assert!(app.terminal_expanded);
+        output.drop_without_applying_deltas();
+        let output = ctx.run_ui(input(vec![]), |ui| eframe::App::ui(&mut app, ui, &mut frame));
+        connected(&output, right_tab);
+        output.drop_without_applying_deltas();
+        let edge = pos2(400.0, left_tab.y1 as f32 + 1.0);
+        let edge_button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        ctx.run_ui(input(vec![egui::Event::PointerMoved(edge), edge_button(edge, true)]), |ui| eframe::App::ui(&mut app, ui, &mut frame))
+            .drop_without_applying_deltas();
+        let below = edge + vec2(0.0, 150.0);
+        ctx.run_ui(input(vec![egui::Event::PointerMoved(below)]), |ui| eframe::App::ui(&mut app, ui, &mut frame))
+            .drop_without_applying_deltas();
+        ctx.run_ui(input(vec![edge_button(below, false)]), |ui| eframe::App::ui(&mut app, ui, &mut frame))
+            .drop_without_applying_deltas();
+        assert!(app.terminal_expanded, "the expanded terminal has no splitter at its top edge");
     }
 
     #[test]

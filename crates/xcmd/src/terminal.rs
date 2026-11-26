@@ -832,6 +832,7 @@ impl LocalTerminal {
             focused,
             theme,
             0.0,
+            None,
         )
     }
 
@@ -850,6 +851,7 @@ impl LocalTerminal {
         focused: bool,
         theme: &crate::theme::Theme,
         reserve_right: f32,
+        attached: Option<(f32, f32)>,
     ) -> egui::Response {
         let font = font();
         let cell_w = ui.fonts_mut(|f| f.glyph_width(&font, 'M')).max(1.0);
@@ -882,11 +884,11 @@ impl LocalTerminal {
         crate::panel::outline(
             &painter,
             rect,
-            None,
+            attached,
             theme.panel,
             egui::Stroke::new(
                 1.0,
-                if focused {
+                if focused || attached.is_some() {
                     theme.border_active
                 } else {
                     theme.border
@@ -1072,6 +1074,7 @@ pub fn show_message_lines(
     lines: Option<u16>,
     text: &str,
     theme: &crate::theme::Theme,
+    attached: Option<(f32, f32)>,
 ) -> egui::Rect {
     let height = match lines {
         None => ui.available_height(),
@@ -1085,9 +1088,9 @@ pub fn show_message_lines(
     crate::panel::outline(
         &painter,
         rect,
-        None,
+        attached,
         theme.panel,
-        egui::Stroke::new(1.0, theme.border),
+        egui::Stroke::new(1.0, if attached.is_some() { theme.border_active } else { theme.border }),
     );
     let cell_h = cell_height(ui);
     let top = rect.bottom() - LINE_PADDING - cell_h + text_offset(&painter, cell_h);
