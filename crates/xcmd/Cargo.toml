@@ -18,7 +18,6 @@ xcmd-plugin-zip = { path = "../xcmd-plugin-zip" }
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11"] }
 fontdb = "0.16"
 skrifa = "0.44"
-chrono = { version = "0.4.38", default-features = false, features = ["clock", "std"] }
 # Decoding images for the viewer's Image mode.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 resvg = "0.50"
@@ -32,9 +31,6 @@ toml = "0.9"
 
 [dev-dependencies]
 rawzip = "0.5"
-
-[target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", target_os = "redox"))'.dependencies]
-rustix = { version = "1", features = ["fs"] }
 
 # Embeds assets/icon.ico into xcmd.exe, so Explorer and shortcuts show it.
 [target.'cfg(windows)'.build-dependencies]

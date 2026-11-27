@@ -720,6 +720,69 @@ Tests (protocol, listing/cache model, end-to-end plugin test):
 cargo test --workspace
 ```
 
+### Terminal interface (early milestone)
+
+`cargo run -p xcmd-cli` starts a dual-pane terminal interface using the same
+plugin host and listing model as the desktop app. It embeds the local plugin
+as a fallback and discovers standalone S3 and SFTP plugins next to the
+executable, including their usual `XCMD_S3_PLUGIN` and `XCMD_SFTP_PLUGIN`
+overrides. Build the plugins with the same profile to use them.
+Panels display the plugin's visible columns, including file extension, size,
+and modification date, with widths adapted to the terminal.
+
+Use the arrow keys to navigate, Enter to open a folder, Backspace to go up,
+PageUp/PageDown to move by a page, and Tab to switch panels. Ctrl+PageUp
+goes up; Ctrl+PageDown opens the selected folder; Alt+Left/Right navigates
+folder history. F9 (or Alt+F1/F2) opens the places menu.
+Ctrl+Left/Right opens a folder in the indicated panel, and Ctrl+U swaps
+panels. Plugin forms
+support Tab, typing, Ctrl+A to clear a field, Enter to submit, Esc to cancel, and PageUp/PageDown to
+scroll. Ctrl+R refreshes; F10 or Ctrl+Q quits. Some terminals intercept
+function-key combinations.
+
+Each panel has its own tabs. Ctrl+T creates a tab at the current folder;
+Ctrl+Up opens the selected folder in a new tab. Use Ctrl+Tab / Ctrl+Shift+Tab
+to switch tabs, Ctrl+1–8 to select a tab, Ctrl+W to close it, and
+Ctrl+Shift+T to reopen the last closed tab. Ctrl+Shift+PageUp/PageDown
+reorders tabs. F1 or Ctrl+P opens the searchable command palette; type to
+filter commands, then press Enter to run one.
+Mouse clicks select tabs and entries, double-clicking opens entries, and
+middle-clicking a tab closes it (middle-click a folder to open it in a new
+tab). Dragging a tab shows a preview confined to the tab row and a gap at its
+drop position, reorders it on release, and scrolls the tab bar when held at an
+edge. Creating, switching, closing, reopening, and reordering tabs scrolls the
+active tab into view only as needed, preserving the viewport otherwise.
+The wheel scrolls the
+file list without changing its selection; over an overflowing tab bar it
+scrolls tabs left or right. The
+`<` and `>` tab-bar controls also scroll one tab at a time.
+
+File operations use the same plugins and transfer engine as the desktop:
+F2 renames the current item, F5 copies, F6 moves, F7 creates a folder, and
+F8/Delete deletes (using trash when the plugin supports it).
+Shift+F8/Shift+Delete permanently deletes. Copy and move default to the other
+panel's folder; Shift+F5/Shift+F6 default to the current folder. Destination
+folders must be absolute paths in the destination plugin's path space.
+Insert toggles an item's selection and advances; Space or right-click toggles
+selection without advancing. Ctrl+A selects all items and Ctrl+Shift+A clears
+selection. Marked items have a `*`; operations use them instead of the cursor
+item, except Rename. Selection clears when navigating.
+
+Each operation has a confirmation dialog; permanent deletion starts with
+Cancel focused. Plugin overwrite questions and authentication forms appear
+as dialogs. Progress and errors appear in the status row; Esc cancels a
+running operation, and quitting is blocked until its result arrives.
+Only one operation runs at a time, but browsing remains available.
+Transfers between local, S3, and SFTP plugins do not overwrite existing
+destinations or follow symbolic links. Moves remove sources only after
+copying and verifying them; remote moves require revision-conditional
+removal support. Errors explicitly report partial copies or uncertain
+outcomes; cancellation does not roll back completed writes.
+
+This is the first milestone, not yet feature parity with the desktop app:
+ZIP mounting, search, viewers (including terminal graphics),
+shell integration, and settings are not implemented yet.
+
 To try a different plugin for local files:
 
 ```sh

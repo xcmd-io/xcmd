@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/xcmd",
+    "crates/xcmd-cli",
     "crates/xcmd-core",
     "crates/xcmd-protocol",
     "crates/xcmd-plugin-local",

@@ -17,10 +17,13 @@
 pub mod cache;
 pub mod columns;
 pub mod config;
+pub mod cross_transfer;
+pub mod fmt;
 pub mod shell;
 pub mod edit;
 pub mod host;
 pub mod listing;
+pub mod local_move;
 pub mod mount;
 mod range;
 pub mod path;

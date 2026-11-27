@@ -4168,6 +4168,7 @@ impl XcmdApp {
                     } else {
                         o.cross_move_source = None;
                     }
+                    let deferred_move = o.cross_move_source.is_some();
                     let cancelled = Arc::new(AtomicBool::new(false));
                     let worker_cancelled = cancelled.clone();
                     let tx = self.transfer_tx.clone();
@@ -4175,8 +4176,10 @@ impl XcmdApp {
                     let spawn = thread::Builder::new().name("xcmd-cross-transfer".into()).spawn(move || {
                         crate::cross_transfer::copy(crate::cross_transfer::Copy {
                             id, source, destination, dir: &path, dst: &dst, names: &names, folders: &folders,
-                            rename_to: rename_to.as_deref(), moving, cancelled: worker_cancelled,
+                            rename_to: rename_to.as_deref(), moving: moving && !deferred_move, cancelled: worker_cancelled,
                         }, |response| {
+                            // Archive moves report items only after committing source removal.
+                            if deferred_move && matches!(response, Response::Item { .. }) { return; }
                             if tx.send(response).is_ok() { waker(); }
                         });
                     });
