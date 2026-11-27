@@ -88,6 +88,27 @@ The plugin may send `progress` while initializing before its response:
 | ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for conditional staged writes, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots` if it offers places for the drive menu, `shell` for plugin-owned interactive PTYs, and `size` if it can add up folder sizes |
 | names    | Which names it accepts for new and renamed items (see below)    |
 | local    | `true`: its paths are paths in this computer's file system (default `false`). xcmd then opens and edits files in place, with the system's default app or the editor, and lets items be dragged into other programs. Files of other plugins are opened and edited in temporary copies (see [How xcmd uses the protocol](#how-xcmd-uses-the-protocol)) |
+| container | Optional container-provider identification rules (see below). Absent for ordinary filesystem plugins. |
+
+#### Container providers
+
+A container provider advertises, for example,
+`"container":{"extensions":["zip","jar"],"prefixes":["504b0304","504b0506"]}`.
+Extensions omit the dot and are matched case-insensitively. Prefixes are
+alternative even-length hexadecimal byte sequences at offset zero, at most
+4096 bytes each. A matching extension **or** prefix identifies a candidate;
+matching content takes precedence over extension-only matches. Ambiguous
+matches are reported.
+
+To discover rules before opening a file, xcmd launches providers with
+`--describe-container`, sends the usual `hello`, and reads the usual `hello`
+response without mounting an archive. Standalone providers are named
+`xcmd-container-<id>` next to xcmd. The built-in ZIP provider has an existing
+`xcmd-plugin-zip` standalone override. When mounting, xcmd starts the chosen
+provider with a private immutable snapshot path, or `--range` followed by
+the private range configuration on stdin before the protocol handshake.
+Providers must support both launch modes. xcmd's ZIP writeback is separate
+from the provider's read-only protocol.
 
 #### Names
 

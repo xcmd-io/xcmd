@@ -39,6 +39,7 @@ impl Columns {
             ops: Vec::new(),
             names: NameRules::basic(""),
             local: false,
+            container: None,
         };
         let slots = info.value_slots();
         Columns { defs: info.columns, slots }

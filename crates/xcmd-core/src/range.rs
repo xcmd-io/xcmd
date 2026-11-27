@@ -197,6 +197,7 @@ mod tests {
                         ops: vec![op::READ.into()],
                         names: NameRules::basic("/"),
                         local: false,
+                        container: None,
                     }),
                 }),
                 Request::Read { id, length, .. } => {

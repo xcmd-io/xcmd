@@ -55,6 +55,22 @@ fn responses(host: &Arc<PluginHost>, request: Request) -> Vec<Response> {
 }
 
 #[test]
+fn describes_container_rules_without_opening_an_archive() {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_xcmd-plugin-zip"));
+    command.arg("--describe-container");
+    let host = PluginHost::spawn(command, Arc::new(|| {})).unwrap();
+    let rules = host.info.container.as_ref().unwrap();
+    assert!(rules.matches_name("archive.ZIP"));
+    assert!(rules.matches_name("library.jar"));
+    assert!(!rules.matches_name("archive.txt"));
+    assert!(rules.matches_prefix(b"PK\x03\x04more"));
+    assert!(rules.matches_prefix(b"PK\x05\x06"));
+    assert!(!rules.matches_prefix(b"PK\x07\x08"));
+    assert!(!rules.matches_prefix(b"PK\x03"));
+    assert!(!rules.matches_prefix(b"not a zip"));
+}
+
+#[test]
 fn lists_folders_and_reads_with_the_existing_plugin_source() {
     let snapshot = snapshot();
     let host = provider(&snapshot);

@@ -41,6 +41,12 @@ pub fn info() -> PluginInfo {
         ops: vec![op::READ.into()],
         names: NameRules::basic("/"),
         local: false,
+        container: Some(xcmd_protocol::ContainerRules {
+            extensions: ["zip", "jar", "war", "ear", "apk", "aab", "cbz", "xpi"]
+                .into_iter().map(str::to_owned).collect(),
+            prefixes: ["504b0304", "504b0506"]
+                .into_iter().map(str::to_owned).collect(),
+        }),
     }
 }
 
@@ -417,6 +423,28 @@ pub fn run_ranges() -> io::Result<()> {
         .next()
         .ok_or_else(|| io::Error::other("Missing ZIP range configuration"))??;
     serve(lines, || crate::range::RangeSource::connect(&config))
+}
+
+/// Describes this container provider without opening an archive.
+pub fn describe() -> io::Result<()> {
+    for line in io::stdin().lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        match Request::from_line(&line) {
+            Ok(Request::Hello { id, .. }) => {
+                send(Response::Hello { id, info: Box::new(info()) });
+                return Ok(());
+            }
+            Ok(request) => {
+                send(Response::error(request.id(), code::UNSUPPORTED, "Hello must be the first request"));
+                return Ok(());
+            }
+            Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+        }
+    }
+    Ok(())
 }
 
 fn serve<R, F>(

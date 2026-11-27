@@ -125,6 +125,11 @@ impl PluginHost {
         Self::spawn_inner(&mut cmd, waker, None, None)
     }
 
+    /// Starts a plugin while allowing its handshake to be cancelled.
+    pub fn spawn_cancellable(mut cmd: Command, waker: Waker, cancelled: &AtomicBool) -> io::Result<Self> {
+        Self::spawn_inner(&mut cmd, waker, None, Some(cancelled))
+    }
+
     fn spawn_inner(cmd: &mut Command, waker: Waker, config: Option<&str>, cancelled: Option<&AtomicBool>) -> io::Result<Self> {
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
         #[cfg(windows)]

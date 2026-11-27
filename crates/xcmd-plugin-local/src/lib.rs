@@ -167,6 +167,7 @@ pub fn info() -> PluginInfo {
         ops: [op::MKDIR, op::RENAME, op::DELETE, op::TRASH, op::COPY, op::MOVE, op::ROOTS, op::SIZE].map(String::from).to_vec(),
         names: name_rules(),
         local: true,
+        container: None,
     }
 }
 

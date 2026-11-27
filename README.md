@@ -158,15 +158,16 @@ deselected, and `Ctrl+A` selects only the items shown.
 
 ## Opening files
 
-`Enter` or a double-click on a ZIP file enters the archive in xcmd (see
-[ZIP archives](#zip-archives-in-development)). On other files, it opens the
-file with the app your system uses
+`Enter` or a double-click opens a file with the app your system uses
 for that kind of file, as Explorer, Finder or your desktop's file manager
 would: documents in their app, programs are started. On Windows, a file
 type with no app gets the usual "How do you want to open this file?"
 window. On Linux xcmd uses `xdg-open` (or `gio open`), on macOS `open`.
 The file's folder is the app's working folder. If a file can't be opened,
 xcmd says why in the status bar.
+
+`Ctrl+PgDn` opens a folder or uses an installed container plugin to browse a
+file as an archive (see [ZIP archives](#zip-archives-in-development)).
 
 For plugins whose paths are local files (`"local":true` in their
 `hello`, see [the protocol](docs/PROTOCOL.md#hello--handshake-always-first-id-0))
@@ -944,10 +945,15 @@ name; the plugin reports an error instead of silently omitting them.
 
 ### ZIP archives (in development)
 
-Enter a `.zip` file to browse it, including ZIP files inside other
+Press `Ctrl+PgDn` on a ZIP-compatible file to browse it, including archives inside other
 ZIP files, from local files or a plugin supporting `read`. Use `..` to return
 to the containing folder. The built-in ZIP provider runs in a separate process;
 a matching standalone `xcmd-plugin-zip` next to xcmd is used when present.
+The ZIP provider advertises extensions including ZIP, JAR, WAR, EAR, APK,
+AAB, CBZ and XPI, and ZIP byte signatures, so archives with other names can
+also be recognized. Container providers named `xcmd-container-<id>` next to
+the app advertise their own rules; content signatures take precedence over
+extensions, and ambiguous matches are reported instead of chosen silently.
 While an archive is opening, the panel shows an indicator; press `Esc` or use
 the background tasks menu to cancel. Moving the cursor to another item also
 cancels the pending open.
@@ -987,7 +993,8 @@ folder rather than reopening the archive.
 | `Ctrl+Shift+P`, `Ctrl+P`, `F1` | Command palette             |
 | `↑ ↓ PgUp PgDn Home End`    | Move                           |
 | `Ctrl+Home`, `Ctrl+End`     | First / last item              |
-| `Enter`, `Ctrl+PgDn`, double-click | Open folder, or file with its default app |
+| `Enter`, double-click | Open folder, or file with its default app |
+| `Ctrl+PgDn` | Open folder, or browse a file with a matching container plugin |
 | `Backspace`, `Ctrl+PgUp`, `Alt+↑`  | Parent folder           |
 | `Alt+←` / `Alt+→`, mouse back / forward buttons | Back / forward in the tab's history |
 | `Tab`                       | Switch panel                   |

@@ -51,6 +51,7 @@ pub fn info() -> PluginInfo {
         .to_vec(),
         names: NameRules::basic("/"),
         local: false,
+        container: None,
     }
 }
 

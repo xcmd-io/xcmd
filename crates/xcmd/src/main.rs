@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod containers;
 mod caret;
 mod cross_transfer;
 mod local_move;
@@ -51,7 +52,9 @@ fn main() -> Result<(), eframe::Error> {
             Some("zip") => {
                 match args.get(3) {
                     Some(path) if args.len() == 4 => {
-                        let result = if path == "--range" {
+                        let result = if path == "--describe-container" {
+                            xcmd_plugin_zip::describe()
+                        } else if path == "--range" {
                             xcmd_plugin_zip::run_ranges()
                         } else {
                             xcmd_plugin_zip::run(std::path::Path::new(path))

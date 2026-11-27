@@ -15,7 +15,9 @@ fn main() -> io::Result<()> {
             "expected one archive snapshot path",
         ));
     }
-    if snapshot == std::path::Path::new("--range") {
+    if snapshot == std::path::Path::new("--describe-container") {
+        xcmd_plugin_zip::describe()
+    } else if snapshot == std::path::Path::new("--range") {
         xcmd_plugin_zip::run_ranges()
     } else {
         xcmd_plugin_zip::run(&snapshot)

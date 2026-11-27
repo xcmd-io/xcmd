@@ -628,6 +628,36 @@ impl NameRules {
     }
 }
 
+/// Rules identifying files a container provider can mount.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerRules {
+    /// Case-insensitive extensions without the leading dot.
+    pub extensions: Vec<String>,
+    /// Alternative hexadecimal byte prefixes at offset zero.
+    pub prefixes: Vec<String>,
+}
+
+impl ContainerRules {
+    /// Returns whether a filename has an advertised extension.
+    pub fn matches_name(&self, name: &str) -> bool {
+        name.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty() && self.extensions.iter().any(|candidate| candidate.eq_ignore_ascii_case(ext))
+        })
+    }
+
+    /// Returns whether the file starts with any advertised hexadecimal prefix.
+    pub fn matches_prefix(&self, bytes: &[u8]) -> bool {
+        self.prefixes.iter().any(|prefix| {
+            !prefix.is_empty() && prefix.len().is_multiple_of(2) && prefix.len() / 2 <= bytes.len()
+                && prefix.as_bytes().chunks_exact(2).zip(bytes).all(|(hex, byte)| {
+                    let digit = |c: u8| (c as char).to_digit(16);
+                    digit(hex[0]).zip(digit(hex[1]))
+                        .is_some_and(|(hi, lo)| (hi * 16 + lo) == u32::from(*byte))
+                })
+        })
+    }
+}
+
 /// What a plugin tells about itself in reply to `hello`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginInfo {
@@ -651,6 +681,8 @@ pub struct PluginInfo {
     /// so xcmd can open its files with the system's apps and hand its items
     /// to other programs.
     pub local: bool,
+    /// Present when the plugin can mount files as containers.
+    pub container: Option<ContainerRules>,
 }
 
 impl PluginInfo {
@@ -1197,6 +1229,12 @@ impl Response {
                 if info.local {
                     o.raw("local", "true");
                 }
+                if let Some(container) = &info.container {
+                    let mut rules = ObjWriter::new(String::new());
+                    rules.str_array("extensions", &container.extensions);
+                    rules.str_array("prefixes", &container.prefixes);
+                    o.raw("container", &rules.finish());
+                }
                 let out = o.key("columns");
                 out.push('[');
                 for (i, c) in info.columns.iter().enumerate() {
@@ -1401,6 +1439,13 @@ impl Response {
                     ops: str_array(v.get("ops")),
                     names: NameRules::from_json(v.get("names"), s("sep").as_deref().unwrap_or("/")),
                     local: v.get("local").and_then(Json::as_bool).unwrap_or(false),
+                    container: v.get("container").and_then(Json::as_object).map(|_| {
+                        let rules = v.get("container").expect("container");
+                        ContainerRules {
+                            extensions: str_array(rules.get("extensions")),
+                            prefixes: str_array(rules.get("prefixes")),
+                        }
+                    }),
                     columns: v
                         .get("columns")
                         .and_then(Json::as_array)
@@ -1770,6 +1815,7 @@ mod tests {
                         case_sensitive: false,
                     },
                     local: true,
+                    container: None,
                     columns: vec![
                         ColumnDef::new("name", "Name", ColumnType::Name),
                         ColumnDef::new("ext", "Ext", ColumnType::Ext),
@@ -1873,12 +1919,27 @@ mod tests {
         let Response::Hello { info, .. } = Response::from_line(line).unwrap() else { panic!() };
         assert!(info.ops.is_empty() && !info.supports(op::MKDIR));
         assert!(!info.local, "not local unless it says so");
+        assert_eq!(info.container, None);
         assert_eq!(info.names, NameRules::basic("\\"));
         // Unknown members of `names` are ignored, missing ones get defaults.
         let line = r#"{"id":0,"type":"hello","sep":"/","ops":["mkdir","fly"],"names":{"case_sensitive":false,"x":1}}"#;
         let Response::Hello { info, .. } = Response::from_line(line).unwrap() else { panic!() };
         assert!(info.supports(op::MKDIR) && !info.supports(op::RENAME));
         assert_eq!(info.names, NameRules { case_sensitive: false, ..NameRules::basic("/") });
+    }
+
+    #[test]
+    fn container_rules_round_trip_and_match() {
+        let line = r#"{"id":0,"type":"hello","container":{"extensions":["zip","jar"],"prefixes":["504b0304","504b0506"]}}"#;
+        let response = Response::from_line(line).unwrap();
+        assert_eq!(Response::from_line(&response.to_line()).unwrap(), response);
+        let Response::Hello { info, .. } = response else { panic!() };
+        let rules = info.container.unwrap();
+        assert!(rules.matches_name("thing.JAR"));
+        assert!(!rules.matches_name("thing.jar.txt"));
+        assert!(rules.matches_prefix(b"PK\x03\x04"));
+        assert!(rules.matches_prefix(b"PK\x05\x06"));
+        assert!(!rules.matches_prefix(b"PK\x03"));
     }
 
     fn windows_rules() -> NameRules {
@@ -1957,6 +2018,7 @@ mod tests {
             ops: Vec::new(),
             names: NameRules::basic("/"),
             local: false,
+            container: None,
             columns: vec![
                 ColumnDef::new("name", "Name", ColumnType::Name),
                 ColumnDef::new("ext", "Ext", ColumnType::Ext),

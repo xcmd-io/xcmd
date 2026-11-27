@@ -11,6 +11,7 @@ use crate::theme::{Theme, ThemeMode};
 pub enum CommandId {
     ShowPalette,
     Open,
+    OpenContainer,
     GoUp,
     GoHome,
     /// The folder the tab showed before (Alt+←) / after (Alt+→).
@@ -167,7 +168,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::ToggleTerminal, title: "Show or hide terminal line", keys: "Ctrl+`" },
     Command { id: CommandId::ExpandTerminal, title: "Expand or collapse terminal", keys: "Ctrl+O" },
     Command { id: CommandId::RestartTerminal, title: "Restart terminal shell", keys: "" },
-    Command { id: CommandId::Open, title: "Open selected item", keys: "Enter, Ctrl+PgDn" },
+    Command { id: CommandId::Open, title: "Open selected item", keys: "Enter" },
+    Command { id: CommandId::OpenContainer, title: "Open folder or container", keys: "Ctrl+PgDn" },
     Command { id: CommandId::GoUp, title: "Go to parent folder", keys: "Backspace, Ctrl+PgUp" },
     Command { id: CommandId::GoTo, title: "Go to path…", keys: "Ctrl+L" },
     Command { id: CommandId::GoHome, title: "Go to home folder", keys: "" },
