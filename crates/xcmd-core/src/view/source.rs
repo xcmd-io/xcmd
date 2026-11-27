@@ -72,6 +72,15 @@ pub struct LocalFile {
 }
 
 impl LocalFile {
+    /// Reads an already-open file using its current size.
+    pub fn from_file(file: File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::other("This is not a regular file"));
+        }
+        Ok(Self { len: meta.len(), file })
+    }
+
     pub fn open(path: &Path) -> io::Result<Self> {
         Self::open_with_sharing(path, false)
     }

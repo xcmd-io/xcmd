@@ -3,10 +3,11 @@
 
 mod app;
 mod containers;
+mod container_rewrite;
 mod caret;
 mod cross_transfer;
 mod local_move;
-mod zip_writeback;
+mod container_writeback;
 mod op_dlg;
 mod plugin_form;
 mod os_drag;

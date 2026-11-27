@@ -2139,7 +2139,7 @@ pub async fn handle(
             commit_write(&clients, &job, stage).await?;
             Ok(())
         }
-        Request::WriteBegin { .. } | Request::WriteChunk { .. } | Request::WriteAbort { .. } => {
+        Request::WriteBegin { .. } | Request::WriteCompareBegin { .. } | Request::WriteChunk { .. } | Request::WriteAbort { .. } => {
             Err(Failure::other("Unexpected write staging request"))
         }
         Request::RemoveIfRevision { path, revision, .. } => {
@@ -2277,6 +2277,8 @@ pub async fn handle(
             .await
         }
         Request::Details { .. } | Request::Size { .. } | Request::FormAnswer { .. }
+        | Request::ContainerBegin { .. } | Request::ContainerCommit { .. }
+        | Request::ContainerRead { .. } | Request::ContainerAbort { .. }
         | Request::ShellOpen { .. } | Request::ShellInput { .. } | Request::ShellResize { .. } | Request::ShellCd { .. } => Err(Failure::new(
             code::UNSUPPORTED,
             "Operation is not supported",

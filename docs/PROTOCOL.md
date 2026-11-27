@@ -65,7 +65,7 @@ The plugin may send `progress` while initializing before its response:
 ```json
 {"id":0,"type":"hello","name":"Local files","protocol":1,"sep":"\\",
  "home":"C:\\Users\\me","local":true,
- "ops":["mkdir","rename","delete","trash","copy","move","roots","size"],
+ "ops":["mkdir","rename","delete","trash","copy","move","roots","size","write_compare"],
  "names":{"forbidden":"<>:\"/\\|?*","reserved":["CON","PRN","AUX","NUL","COM1","LPT1"],
           "no_trailing":". ","max_len":255,"case_sensitive":false},
  "columns":[
@@ -85,7 +85,7 @@ The plugin may send `progress` while initializing before its response:
 | root_name | Optional label for the empty root's tab and panel title; defaults to `Drives` for local plugins and the plugin's name otherwise. Use the same name as the `roots` group. |
 | root_icon | Optional icon for the empty root's tab and places heading: `drive`, `bucket`, or `terminal`. Unknown or omitted icons use `drive`. |
 | columns  | The columns, in display order (see below)                      |
-| ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for conditional staged writes, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots` if it offers places for the drive menu, `shell` for plugin-owned interactive PTYs, and `size` if it can add up folder sizes |
+| ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for revision-conditional writes, `write_compare` for byte-conditional writes, `container_rewrite` for rewriting a mounted container, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots`, `shell`, and `size` |
 | names    | Which names it accepts for new and renamed items (see below)    |
 | local    | `true`: its paths are paths in this computer's file system (default `false`). xcmd then opens and edits files in place, with the system's default app or the editor, and lets items be dragged into other programs. Files of other plugins are opened and edited in temporary copies (see [How xcmd uses the protocol](#how-xcmd-uses-the-protocol)) |
 | container | Optional container-provider identification rules (see below). Absent for ordinary filesystem plugins. |
@@ -107,8 +107,10 @@ response without mounting an archive. Standalone providers are named
 `xcmd-plugin-zip` standalone override. When mounting, xcmd starts the chosen
 provider with a private immutable snapshot path, or `--range` followed by
 the private range configuration on stdin before the protocol handshake.
-Providers must support both launch modes. xcmd's ZIP writeback is separate
-from the provider's read-only protocol.
+Providers must support both launch modes. Writable providers advertise
+`container_rewrite` and implement the transaction below. The provider owns
+the container format; xcmd commits its resulting bytes through the parent
+plugin and remounts the same provider.
 
 #### Names
 
@@ -364,6 +366,74 @@ connection fails while the destination is being changed: do not retry blindly;
 inspect the destination. Cancelling a commit is best effort, and is not proof
 that it did not take effect. Interrupted multipart S3 writes may also leave an
 upload requiring cleanup.
+
+### `write_compare` — replace only unchanged bytes
+
+Plugins advertising `write_compare` accept `write_compare_begin` followed by
+the same `write_chunk`, `write_commit`, and `write_abort` messages and
+acknowledgements as `write`:
+
+```json
+{"id":30,"op":"write_compare_begin","path":"/file","expected_size":3,"size":3}
+{"id":30,"type":"write_ready","offset":0}
+{"id":30,"op":"write_chunk","offset":0,"data":"b2xkbmV3"}
+{"id":30,"type":"write_ready","offset":6}
+{"id":30,"op":"write_commit"}
+{"id":30,"type":"done"}
+```
+
+The stream consists of exactly `expected_size` original bytes followed by
+exactly `size` replacement bytes; offsets count across both. The destination
+must already be a regular file. The plugin compares its complete contents
+against the expected bytes and commits only if they match. On failure it
+must preserve or restore the original, reporting its recovery location if
+restoration fails. Cancellation and uncertain commit outcomes follow the
+same rules as `write`. The local plugin implements this operation.
+
+### `container_rewrite` — prepare an edited container
+
+Providers advertising `container_rewrite` use `/` as their separator and
+accept root-relative paths without a leading slash. They apply the changes
+in order to the immutable mounted snapshot; no parent file is modified.
+Changes use these forms:
+
+* `{"op":"mkdir","path":"a/b","parents":true}` creates missing parents;
+  `parents:false` creates only that directory.
+* `{"op":"rename","from":"a","to":"b"}`, `{"op":"delete","path":"a"}`
+  and `{"op":"copy","from":"a","to":"b"}` operate on entries or trees.
+* `{"op":"add_file","path":"a","input":0}` adds an absent file.
+* `{"op":"replace_file","path":"a","input":0,"expected":1}` replaces an
+  existing file only if its complete decoded bytes match the expected input.
+
+Destination collisions fail; a missing target or a stale expected input
+fails the entire rewrite. `inputs` lists byte lengths in index order; the
+client sends their concatenated contents through `write_chunk`, with a
+`write_ready` acknowledgement after begin and each chunk, as for `write`.
+Empty inputs need no chunks.
+
+```json
+{"id":40,"op":"container_begin","changes":[{"op":"add_file","path":"a","input":0}],"inputs":[3]}
+{"id":40,"type":"write_ready","offset":0}
+{"id":40,"op":"write_chunk","offset":0,"data":"YWJj"}
+{"id":40,"type":"write_ready","offset":3}
+{"id":40,"op":"container_commit"}
+{"id":40,"type":"write_ready","offset":123}
+{"id":41,"op":"container_read","target":40,"offset":0,"length":123}
+{"id":41,"type":"data","size":123,"revision":"40","data":"..."}
+{"id":41,"type":"done"}
+{"id":40,"op":"container_abort"}
+{"id":40,"type":"done"}
+```
+
+After `container_commit`, `write_ready.offset` is the output size. The client
+reads the entire output with separate `container_read` request IDs, each with
+a nonzero length of at most 1 MiB and a range inside that size. The response
+uses the transaction ID as `revision` and returns exactly the requested bytes.
+The output remains available until `container_abort`, which releases the
+transaction even after a successful read. Aborting a rewrite in progress
+cancels it and responds only after its work stops. `cancel` also discards
+staging and ends the transaction with `cancelled`. Errors discard the
+transaction, and staged data is private to the provider.
 
 ### `remove_if_revision` — conditional source removal
 

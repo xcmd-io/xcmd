@@ -1,7 +1,7 @@
-//! Prepares nested archive replacements without modifying their sources.
+//! Coordinates provider-owned nested container replacements.
 
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -9,8 +9,10 @@ use std::sync::Arc;
 use tempfile::NamedTempFile;
 use xcmd_core::host::PluginHost;
 use xcmd_core::view::source::{ByteSource, LocalFile, PluginFile};
+use xcmd_protocol::ContainerChange;
 
 pub struct Layer {
+    pub host: Arc<PluginHost>,
     pub snapshot: File,
     /// Path of the previous (inner) archive in this archive.
     pub inner: Option<String>,
@@ -50,62 +52,12 @@ pub fn normalize(path: &str, base: &str) -> io::Result<String> {
     Ok(format!("/{}", parts.join("/")))
 }
 
-struct CheckedOutput<'a> {
-    file: &'a mut File,
-    cancelled: &'a AtomicBool,
-}
-
-impl Write for CheckedOutput<'_> {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        check(self.cancelled)?;
-        self.file.write(data)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        check(self.cancelled)?;
-        self.file.flush()
-    }
-}
-
-impl Seek for CheckedOutput<'_> {
-    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        check(self.cancelled)?;
-        self.file.seek(position)
-    }
-}
-
 fn check(cancelled: &AtomicBool) -> io::Result<()> {
     if cancelled.load(Ordering::Acquire) {
         Err(io::Error::new(io::ErrorKind::Interrupted, "Archive edit cancelled"))
     } else {
         Ok(())
     }
-}
-
-struct CompareSnapshot<'a> {
-    file: File,
-    remaining: u64,
-    cancelled: &'a AtomicBool,
-    /// The error when the bytes differ.
-    changed: &'static str,
-}
-
-impl Write for CompareSnapshot<'_> {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        check(self.cancelled)?;
-        if data.len() as u64 > self.remaining {
-            return Err(io::Error::other(self.changed));
-        }
-        let mut expected = vec![0; data.len()];
-        self.file.read_exact(&mut expected)?;
-        if expected != data {
-            return Err(io::Error::other(self.changed));
-        }
-        self.remaining -= data.len() as u64;
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 
 /// Produces replacements from the edited inner archive outward. All input
@@ -139,6 +91,9 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
     let mut removals = None;
     if let Edit::Replace { file, .. } | Edit::Create { file, .. } = &edit {
         imports.push(xcmd_core::mount::local_snapshot(file, cancelled)?);
+    }
+    if let Edit::Replace { base, .. } = &edit {
+        imports.push(xcmd_core::mount::local_snapshot(base, cancelled)?);
     }
     if let Edit::Import { source, items, moving } = &edit {
         if *moving {
@@ -195,99 +150,47 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
     for (index, layer) in layers.into_iter().enumerate() {
         check(cancelled)?;
         let snapshot = layer.snapshot.try_clone()?;
-        let archive = xcmd_plugin_zip::open(layer.snapshot)?;
-        let mut plan = archive.edit();
+        let mut changes = Vec::new();
+        let mut inputs = Vec::new();
         if index == 0 {
             match &edit {
-                Edit::Mkdir(path) => {
-                    let mut current = String::new();
-                    for part in path.split('/') {
-                        if part.is_empty() || matches!(part, "." | "..") {
-                            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid archive folder"));
-                        }
-                        if !current.is_empty() {
-                            current.push('/');
-                        }
-                        current.push_str(part);
-                        let existing = plan.entries().find(|entry| entry.path == current).map(|entry| entry.directory);
-                        if let Some(directory) = existing {
-                            if !directory || current == *path {
-                                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Archive destination already exists"));
-                            }
-                        } else {
-                            plan.add_directory(&current)?;
-                        }
-                    }
-                }
-                Edit::Rename { from, to } => plan.rename(from, to)?,
+                Edit::Mkdir(path) => changes.push(ContainerChange::Mkdir { path: path.clone(), parents: true }),
+                Edit::Rename { from, to } => changes.push(ContainerChange::Rename { from: from.clone(), to: to.clone() }),
                 Edit::Delete(paths) => {
                     for path in paths {
-                        plan.remove(path)?;
+                        changes.push(ContainerChange::Delete { path: path.clone() });
                     }
                 }
                 Edit::Copy { items, moving } => {
                     for (from, to) in items {
-                        if *moving { plan.rename(from, to)?; } else { plan.copy(from, to)?; }
+                        changes.push(if *moving {
+                            ContainerChange::Rename { from: from.clone(), to: to.clone() }
+                        } else {
+                            ContainerChange::Copy { from: from.clone(), to: to.clone() }
+                        });
                     }
                 }
-                Edit::Replace { path, base, .. } => {
-                    const CHANGED: &str = "The file changed in the archive since it was opened for editing";
-                    let base = File::open(base)?;
-                    let length = base.metadata()?.len();
-                    if !archive.entries().any(|entry| entry.path == *path && !entry.directory && entry.size == length) {
-                        return Err(io::Error::other(CHANGED));
-                    }
-                    let mut comparison = CompareSnapshot { file: base, remaining: length, cancelled, changed: CHANGED };
-                    archive.read_file(path, &mut comparison, length)?;
-                    if comparison.remaining != 0 {
-                        return Err(io::Error::other(CHANGED));
-                    }
-                    plan.replace_file(path, 0)?;
-                }
-                Edit::Create { path, .. } => plan.add_file(path, 0)?,
+                Edit::Replace { path, .. } => changes.push(ContainerChange::ReplaceFile { path: path.clone(), input: 0, expected: 1 }),
+                Edit::Create { path, .. } => changes.push(ContainerChange::AddFile { path: path.clone(), input: 0 }),
                 Edit::Import { .. } => {
                     for (to, id) in &import_entries {
                         if let Some(id) = id {
-                            plan.add_file(to, *id)?;
+                            changes.push(ContainerChange::AddFile { path: to.clone(), input: *id });
                         } else {
-                            plan.add_directory(to)?;
+                            changes.push(ContainerChange::Mkdir { path: to.clone(), parents: false });
                         }
                     }
                 }
             }
+            inputs = imports.iter().map(NamedTempFile::reopen).collect::<io::Result<_>>()?;
         } else {
             let inner = layer.inner.as_deref().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing inner archive path"))?;
-            let mut original = previous_snapshot.take().ok_or_else(|| io::Error::other("Missing nested archive snapshot"))?;
-            let length = original.metadata()?.len();
-            if !archive.entries().any(|entry| entry.path == inner && !entry.directory && entry.size == length) {
-                return Err(io::Error::other("Nested archive changed; reopen it before editing"));
-            }
-            original.seek(SeekFrom::Start(0))?;
-            let mut comparison = CompareSnapshot {
-                file: original,
-                remaining: length,
-                cancelled,
-                changed: "Nested archive changed; reopen it before editing",
-            };
-            archive.read_file(inner, &mut comparison, length)?;
-            if comparison.remaining != 0 {
-                return Err(io::Error::other("Nested archive changed; reopen it before editing"));
-            }
-            plan.replace_file(inner, 0)?;
+            let original = previous_snapshot.take().ok_or_else(|| io::Error::other("Missing nested archive snapshot"))?;
+            inputs.push(outputs.last().ok_or_else(|| io::Error::other("Missing nested archive replacement"))?.reopen()?);
+            inputs.push(original);
+            changes.push(ContainerChange::ReplaceFile { path: inner.to_owned(), input: 0, expected: 1 });
         }
-        let mut output = NamedTempFile::new()?;
-        archive.rewrite(&plan, &mut CheckedOutput { file: output.as_file_mut(), cancelled }, |source, sink| {
-            let input = if index == 0 {
-                imports.get(source as usize).ok_or_else(|| io::Error::other("Missing imported file"))?
-            } else {
-                outputs.last().ok_or_else(|| io::Error::other("Missing nested archive replacement"))?
-            };
-            let mut input = input.reopen()?;
-            io::copy(&mut input, sink)?;
-            Ok(())
-        })?;
-        output.as_file_mut().flush()?;
-        outputs.push(output);
+        outputs.push(crate::container_rewrite::rewrite(&layer.host, changes, inputs, cancelled)?);
         previous_snapshot = Some(snapshot);
     }
     Ok((outputs, removals))
@@ -300,71 +203,6 @@ pub struct Failure {
     pub may_have_changed: bool,
 }
 
-fn local_commit(path: &Path, expected: &mut File, replacement: &NamedTempFile, cancelled: &AtomicBool) -> Result<(), Failure> {
-    let before = |error| Failure { error, may_have_changed: false };
-    let parent = path.parent().ok_or_else(|| before(io::Error::other("Archive has no parent folder")))?;
-    path.file_name().ok_or_else(|| before(io::Error::other("Archive has no filename")))?;
-    let mut staged = NamedTempFile::new_in(parent).map_err(before)?;
-    let mut input = replacement.reopen().map_err(before)?;
-    io::copy(&mut input, &mut CheckedOutput { file: staged.as_file_mut(), cancelled }).map_err(before)?;
-    staged.as_file_mut().sync_all().map_err(before)?;
-    check(cancelled).map_err(before)?;
-    let original = crate::local_move::stage_source(path).map_err(before)?;
-    let result = (|| -> io::Result<()> {
-        let metadata = std::fs::symlink_metadata(&original)?;
-        if !metadata.file_type().is_file() {
-            return Err(io::Error::other("Archive source is not a regular file"));
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            options.share_mode(1);
-        }
-        let mut actual = options.open(&original)?;
-        expected.seek(SeekFrom::Start(0))?;
-        let mut a = [0; 65536];
-        let mut b = [0; 65536];
-        loop {
-            check(cancelled)?;
-            let count = expected.read(&mut a)?;
-            if let Err(error) = actual.read_exact(&mut b[..count]) {
-                return Err(if error.kind() == io::ErrorKind::UnexpectedEof {
-                    io::Error::other("Archive changed since it was opened")
-                } else {
-                    error
-                });
-            }
-            if a[..count] != b[..count] {
-                return Err(io::Error::other("Archive changed since it was opened"));
-            }
-            if count == 0 {
-                if actual.read(&mut b[..1])? != 0 {
-                    return Err(io::Error::other("Archive changed since it was opened"));
-                }
-                break;
-            }
-        }
-        staged.as_file().set_permissions(metadata.permissions())?;
-        check(cancelled)?;
-        staged.persist_noclobber(path).map_err(|error| error.error)?;
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let message = match crate::local_move::rename_without_replace(&original, path) {
-            Ok(()) => format!("{error}; the original was restored"),
-            Err(restore) => format!("{error}; the original remains at {}; restore it manually ({restore})", original.display()),
-        };
-        return Err(Failure { error: io::Error::new(error.kind(), message), may_have_changed: true });
-    }
-    std::fs::remove_file(&original).map_err(|error| Failure {
-        error: io::Error::other(format!("Archive was saved, but its temporary original could not be removed at {}: {error}", original.display())),
-        may_have_changed: true,
-    })?;
-    Ok(())
-}
-
 pub fn commit(
     layers: Vec<Layer>,
     edit: Edit,
@@ -375,7 +213,7 @@ pub fn commit(
 ) -> Result<(Vec<NamedTempFile>, String, Option<Removals>), Failure> {
     let before_commit = |error| Failure { error, may_have_changed: false };
     let after_commit = |error| Failure { error, may_have_changed: true };
-    let mut expected = layers.last().ok_or_else(|| before_commit(io::Error::other("Missing archive snapshot")))?
+    let expected = layers.last().ok_or_else(|| before_commit(io::Error::other("Missing archive snapshot")))?
         .snapshot.try_clone().map_err(before_commit)?;
     let (outputs, removals) = prepare_with_removals(layers, edit, &cancelled).map_err(before_commit)?;
     if host.info.local {
@@ -384,13 +222,20 @@ pub fn commit(
         }
     }
     let outer = outputs.last().expect("nonempty archive chain");
-    if host.info.local {
-        local_commit(Path::new(path), &mut expected, outer, &cancelled)?;
-        return Ok((outputs, "local".to_owned(), removals));
+    if host.info.supports(xcmd_protocol::op::WRITE_COMPARE) {
+        let mut expected = LocalFile::from_file(expected).map_err(before_commit)?;
+        let mut replacement = LocalFile::open(outer.path()).map_err(before_commit)?;
+        xcmd_core::transfer::write_compared(&host, path, &mut expected, &mut replacement, &cancelled)
+            .map_err(|failure| Failure { error: failure.error, may_have_changed: failure.may_have_changed })?;
+        if host.info.local {
+            return Ok((outputs, "local".to_owned(), removals));
+        }
+    } else {
+        let mut source = LocalFile::open(outer.path()).map_err(before_commit)?;
+        xcmd_core::transfer::write(&host, path, Some(revision), &mut source, &cancelled)
+            .map_err(after_commit)?;
     }
-    let mut source = LocalFile::open(outer.path()).map_err(before_commit)?;
-    xcmd_core::transfer::write(&host, path, Some(revision), &mut source, &cancelled)
-        .map_err(after_commit)?;
+    let mut source = LocalFile::open(outer.path()).map_err(after_commit)?;
     let mut actual = PluginFile::open(host, path.to_owned(), Arc::new(AtomicBool::new(false)))
         .map_err(after_commit)?;
     if source.len() != actual.len() {
@@ -415,6 +260,19 @@ pub fn commit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Seek, SeekFrom, Write};
+    use std::process::Command;
+
+    fn layer(mut snapshot: File, inner: Option<String>) -> Layer {
+        let mut copy = NamedTempFile::new().unwrap();
+        snapshot.seek(SeekFrom::Start(0)).unwrap();
+        io::copy(&mut snapshot, &mut copy).unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture", "--"]);
+        command.env("XCMD_TEST_PLUGIN", "zip-fixture");
+        let host = Arc::new(PluginHost::spawn_with_snapshot(command, copy, Arc::new(|| {})).unwrap());
+        Layer { host, snapshot, inner }
+    }
 
     fn archive(name: &str, data: &[u8]) -> NamedTempFile {
         let mut output = NamedTempFile::new().unwrap();
@@ -438,7 +296,7 @@ mod tests {
 
         let source = archive("dir/file.txt", b"text");
         std::fs::write(&base, b"text").unwrap();
-        let outputs = prepare(vec![Layer { snapshot: source.reopen().unwrap(), inner: None }], replace(), &cancelled).unwrap();
+        let outputs = prepare(vec![layer(source.reopen().unwrap(), None)], replace(), &cancelled).unwrap();
         let rewritten = xcmd_plugin_zip::open(outputs[0].reopen().unwrap()).unwrap();
         let mut data = Vec::new();
         rewritten.read_file("dir/file.txt", &mut data, 100).unwrap();
@@ -447,7 +305,7 @@ mod tests {
         // Changed meanwhile: same size, other bytes; or another size.
         for held in [&b"TEXT"[..], b"longer text"] {
             let source = archive("dir/file.txt", held);
-            let error = prepare(vec![Layer { snapshot: source.reopen().unwrap(), inner: None }], replace(), &cancelled).unwrap_err();
+            let error = prepare(vec![layer(source.reopen().unwrap(), None)], replace(), &cancelled).unwrap_err();
             assert!(error.to_string().contains("changed in the archive"), "{error}");
         }
     }
@@ -460,11 +318,30 @@ mod tests {
         let cancelled = Arc::new(AtomicBool::new(false));
         let source = archive("file.txt", b"text");
         let create = |path: &str| Edit::Create { path: path.into(), file: empty.clone() };
-        let outputs = prepare(vec![Layer { snapshot: source.reopen().unwrap(), inner: None }], create("new.txt"), &cancelled).unwrap();
+        let outputs = prepare(vec![layer(source.reopen().unwrap(), None)], create("new.txt"), &cancelled).unwrap();
         let rewritten = xcmd_plugin_zip::open(outputs[0].reopen().unwrap()).unwrap();
         assert!(rewritten.entries().any(|entry| entry.path == "new.txt" && !entry.directory && entry.size == 0));
-        let error = prepare(vec![Layer { snapshot: source.reopen().unwrap(), inner: None }], create("file.txt"), &cancelled).unwrap_err();
+        let error = prepare(vec![layer(source.reopen().unwrap(), None)], create("file.txt"), &cancelled).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn streams_large_import_and_output_through_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("large");
+        let data: Vec<u8> = (0..1_200_000).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file, &data).unwrap();
+        let source = archive("existing", b"text");
+        let outputs = prepare(
+            vec![layer(source.reopen().unwrap(), None)],
+            Edit::Create { path: "large".into(), file },
+            &Arc::new(AtomicBool::new(false)),
+        ).unwrap();
+        assert!(outputs[0].as_file().metadata().unwrap().len() > xcmd_protocol::MAX_READ_BYTES);
+        let rewritten = xcmd_plugin_zip::open(outputs[0].reopen().unwrap()).unwrap();
+        let mut actual = Vec::new();
+        rewritten.read_file("large", &mut actual, data.len() as u64).unwrap();
+        assert_eq!(actual, data);
     }
 
     #[test]
@@ -474,8 +351,8 @@ mod tests {
         let original = std::fs::read(outer.path()).unwrap();
         let outputs = prepare(
             vec![
-                Layer { snapshot: inner.reopen().unwrap(), inner: None },
-                Layer { snapshot: outer.reopen().unwrap(), inner: Some("nested.zip".into()) },
+                layer(inner.reopen().unwrap(), None),
+                layer(outer.reopen().unwrap(), Some("nested.zip".into())),
             ],
             Edit::Rename { from: "file.txt".into(), to: "new.txt".into() },
             &Arc::new(AtomicBool::new(false)),
@@ -494,7 +371,7 @@ mod tests {
     fn rejected_or_cancelled_edit_keeps_the_source() {
         let source = archive("file.txt", b"data");
         let original = std::fs::read(source.path()).unwrap();
-        let layer = || Layer { snapshot: source.reopen().unwrap(), inner: None };
+        let layer = || layer(source.reopen().unwrap(), None);
         assert!(prepare(vec![layer()], Edit::Delete(vec!["missing".into()]), &Arc::new(AtomicBool::new(false))).is_err());
         let error = prepare(vec![layer()], Edit::Mkdir("folder".into()), &Arc::new(AtomicBool::new(true))).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
@@ -509,13 +386,13 @@ mod tests {
         let original = std::fs::read(outer.path()).unwrap();
         let error = prepare(
             vec![
-                Layer { snapshot: stale.reopen().unwrap(), inner: None },
-                Layer { snapshot: outer.reopen().unwrap(), inner: Some("nested.zip".into()) },
+                layer(stale.reopen().unwrap(), None),
+                layer(outer.reopen().unwrap(), Some("nested.zip".into())),
             ],
             Edit::Mkdir("folder".into()),
             &Arc::new(AtomicBool::new(false)),
         ).unwrap_err();
-        assert!(error.to_string().contains("Nested archive changed"));
+        assert!(error.to_string().contains("changed in the archive"));
         assert_eq!(std::fs::read(outer.path()).unwrap(), original);
     }
 
@@ -527,23 +404,4 @@ mod tests {
         assert!(normalize("a\\b", "/").is_err());
     }
 
-    #[test]
-    fn local_commit_removes_temporary_original_and_refuses_changed_sources() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("archive.zip");
-        std::fs::write(&path, b"original").unwrap();
-        let expected = archive("file.txt", b"data");
-        let mut original = NamedTempFile::new().unwrap();
-        original.write_all(b"original").unwrap();
-        local_commit(&path, &mut original.reopen().unwrap(), &expected, &AtomicBool::new(false)).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), std::fs::read(expected.path()).unwrap());
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
-
-        std::fs::write(&path, b"external change").unwrap();
-        let failure = local_commit(&path, &mut original.reopen().unwrap(), &expected, &AtomicBool::new(false)).unwrap_err();
-        assert!(failure.may_have_changed);
-        assert!(failure.error.to_string().contains("changed since it was opened"));
-        assert_eq!(std::fs::read(&path).unwrap(), b"external change");
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
-    }
 }

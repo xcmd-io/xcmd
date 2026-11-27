@@ -43,6 +43,10 @@ pub mod op {
     pub const READ: &str = "read";
     /// Stage and conditionally commit file bytes (`write_*`).
     pub const WRITE: &str = "write";
+    /// Stage a replacement conditional on the exact existing file bytes.
+    pub const WRITE_COMPARE: &str = "write_compare";
+    /// Rewrite a mounted container using streamed inputs and output.
+    pub const CONTAINER_REWRITE: &str = "container_rewrite";
     /// Remove a file only if its revision matches, and remove empty folders.
     pub const REMOVE_IF_REVISION: &str = "remove_if_revision";
     /// Create a folder (`mkdir`).
@@ -717,6 +721,51 @@ pub struct DetailItem {
 // Requests (xcmd -> plugin)
 // ---------------------------------------------------------------------------
 
+/// Format-neutral changes applied to a mounted container snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContainerChange {
+    Mkdir { path: String, parents: bool },
+    Rename { from: String, to: String },
+    Delete { path: String },
+    Copy { from: String, to: String },
+    AddFile { path: String, input: u64 },
+    ReplaceFile { path: String, input: u64, expected: u64 },
+}
+
+impl ContainerChange {
+    fn write_json(&self, out: &mut String) {
+        let mut o = ObjWriter::new(std::mem::take(out));
+        match self {
+            Self::Mkdir { path, parents } => { o.str("op", "mkdir"); o.str("path", path); o.raw("parents", if *parents { "true" } else { "false" }); }
+            Self::Rename { from, to } => { o.str("op", "rename"); o.str("from", from); o.str("to", to); }
+            Self::Delete { path } => { o.str("op", "delete"); o.str("path", path); }
+            Self::Copy { from, to } => { o.str("op", "copy"); o.str("from", from); o.str("to", to); }
+            Self::AddFile { path, input } => { o.str("op", "add_file"); o.str("path", path); o.int("input", *input as i64); }
+            Self::ReplaceFile { path, input, expected } => {
+                o.str("op", "replace_file"); o.str("path", path);
+                o.int("input", *input as i64); o.int("expected", *expected as i64);
+            }
+        }
+        *out = o.finish();
+    }
+
+    fn from_json(v: &Json) -> Result<Self, String> {
+        let s = |key| v.get(key).and_then(Json::as_str).map(str::to_owned)
+            .ok_or_else(|| format!("invalid container change {key}"));
+        let n = |key| v.get(key).and_then(Json::as_u64)
+            .ok_or_else(|| format!("invalid container change {key}"));
+        Ok(match s("op")?.as_str() {
+            "mkdir" => Self::Mkdir { path: s("path")?, parents: v.get("parents").and_then(Json::as_bool).ok_or("invalid parents")? },
+            "rename" => Self::Rename { from: s("from")?, to: s("to")? },
+            "delete" => Self::Delete { path: s("path")? },
+            "copy" => Self::Copy { from: s("from")?, to: s("to")? },
+            "add_file" => Self::AddFile { path: s("path")?, input: n("input")? },
+            "replace_file" => Self::ReplaceFile { path: s("path")?, input: n("input")?, expected: n("expected")? },
+            _ => return Err("unknown container change".into()),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     /// Starts a plugin-owned interactive PTY; its id identifies the shell.
@@ -773,12 +822,22 @@ pub enum Request {
     Read { id: u64, path: String, offset: u64, length: u64, revision: Option<String> },
     /// Starts a staged write. The request id identifies the transaction.
     WriteBegin { id: u64, path: String, size: u64, revision: Option<String> },
+    /// Stages expected bytes followed by replacement bytes for an exact comparison.
+    WriteCompareBegin { id: u64, path: String, expected_size: u64, size: u64 },
     /// Appends base64-encoded bytes at the current staged offset.
     WriteChunk { id: u64, offset: u64, data: String },
     /// Atomically commits a completed staged write.
     WriteCommit { id: u64 },
     /// Discards an uncommitted staged write.
     WriteAbort { id: u64 },
+    /// Begin a rewrite; input bytes are concatenated in the listed order.
+    ContainerBegin { id: u64, changes: Vec<ContainerChange>, inputs: Vec<u64> },
+    /// Build the rewritten container from the complete input stream.
+    ContainerCommit { id: u64 },
+    /// Read a range of a completed rewrite using a distinct request ID.
+    ContainerRead { id: u64, target: u64, offset: u64, length: u64 },
+    /// Release a rewrite and its staged data.
+    ContainerAbort { id: u64 },
     /// Removes exactly the file revision that was copied.
     RemoveIfRevision { id: u64, path: String, revision: String },
     /// Removes an empty folder without deleting its children.
@@ -808,9 +867,14 @@ impl Request {
             | Request::Size { id, .. }
             | Request::Read { id, .. }
             | Request::WriteBegin { id, .. }
+            | Request::WriteCompareBegin { id, .. }
             | Request::WriteChunk { id, .. }
             | Request::WriteCommit { id, .. }
             | Request::WriteAbort { id, .. }
+            | Request::ContainerBegin { id, .. }
+            | Request::ContainerCommit { id, .. }
+            | Request::ContainerRead { id, .. }
+            | Request::ContainerAbort { id, .. }
             | Request::RemoveIfRevision { id, .. }
             | Request::RemoveEmptyDir { id, .. }
             | Request::Unknown { id, .. } => id,
@@ -927,6 +991,12 @@ impl Request {
                     o.str("revision", revision);
                 }
             }
+            Request::WriteCompareBegin { path, expected_size, size, .. } => {
+                o.str("op", "write_compare_begin");
+                o.str("path", path);
+                o.int("expected_size", *expected_size as i64);
+                o.int("size", *size as i64);
+            }
             Request::WriteChunk { offset, data, .. } => {
                 o.str("op", "write_chunk");
                 o.int("offset", *offset as i64);
@@ -938,6 +1008,31 @@ impl Request {
             Request::WriteAbort { .. } => {
                 o.str("op", "write_abort");
             }
+            Request::ContainerBegin { changes, inputs, .. } => {
+                o.str("op", "container_begin");
+                let out = o.key("changes");
+                out.push('[');
+                for (i, change) in changes.iter().enumerate() {
+                    if i != 0 { out.push(','); }
+                    change.write_json(out);
+                }
+                out.push(']');
+                let out = o.key("inputs");
+                out.push('[');
+                for (i, size) in inputs.iter().enumerate() {
+                    if i != 0 { out.push(','); }
+                    out.push_str(&size.to_string());
+                }
+                out.push(']');
+            }
+            Request::ContainerCommit { .. } => o.str("op", "container_commit"),
+            Request::ContainerRead { target, offset, length, .. } => {
+                o.str("op", "container_read");
+                o.int("target", *target as i64);
+                o.int("offset", *offset as i64);
+                o.int("length", *length as i64);
+            }
+            Request::ContainerAbort { .. } => o.str("op", "container_abort"),
             Request::RemoveIfRevision { path, revision, .. } => {
                 o.str("op", "remove_if_revision");
                 o.str("path", path);
@@ -1056,6 +1151,12 @@ impl Request {
                     _ => return Err("invalid \"revision\"".into()),
                 },
             },
+            "write_compare_begin" => Request::WriteCompareBegin {
+                id,
+                path: s("path").ok_or("missing \"path\"")?,
+                expected_size: v.get("expected_size").and_then(Json::as_u64).ok_or("invalid \"expected_size\"")?,
+                size: v.get("size").and_then(Json::as_u64).ok_or("invalid \"size\"")?,
+            },
             "write_chunk" => Request::WriteChunk {
                 id,
                 offset: v.get("offset").and_then(Json::as_u64).ok_or("invalid \"offset\"")?,
@@ -1063,6 +1164,23 @@ impl Request {
             },
             "write_commit" => Request::WriteCommit { id },
             "write_abort" => Request::WriteAbort { id },
+            "container_begin" => Request::ContainerBegin {
+                id,
+                changes: v.get("changes").and_then(Json::as_array).ok_or("invalid \"changes\"")?
+                    .iter().map(ContainerChange::from_json).collect::<Result<_, _>>()?,
+                inputs: v.get("inputs").and_then(Json::as_array).ok_or("invalid \"inputs\"")?
+                    .iter().map(|value| value.as_u64().ok_or("invalid input size".to_owned()))
+                    .collect::<Result<_, _>>()?,
+            },
+            "container_commit" => Request::ContainerCommit { id },
+            "container_read" => Request::ContainerRead {
+                id,
+                target: v.get("target").and_then(Json::as_u64).ok_or("invalid \"target\"")?,
+                offset: v.get("offset").and_then(Json::as_u64).ok_or("invalid \"offset\"")?,
+                length: v.get("length").and_then(Json::as_u64).filter(|length| *length > 0 && *length <= MAX_READ_BYTES)
+                    .ok_or("invalid \"length\"")?,
+            },
+            "container_abort" => Request::ContainerAbort { id },
             "remove_if_revision" => Request::RemoveIfRevision {
                 id,
                 path: s("path").ok_or("missing \"path\"")?,
@@ -1726,9 +1844,21 @@ mod tests {
             Request::Read { id: 11, path: "/bucket/key".into(), offset: 2, length: 3, revision: Some("\"etag\"".into()) },
             Request::WriteBegin { id: 12, path: "/bucket/key".into(), size: 3, revision: Some("\"etag\"".into()) },
             Request::WriteBegin { id: 13, path: "/bucket/new".into(), size: 0, revision: None },
+            Request::WriteCompareBegin { id: 14, path: "/file".into(), expected_size: 12, size: 34 },
             Request::WriteChunk { id: 12, offset: 0, data: "YWJj".into() },
             Request::WriteCommit { id: 12 },
             Request::WriteAbort { id: 13 },
+            Request::ContainerBegin { id: 20, inputs: vec![0, 7], changes: vec![
+                ContainerChange::Mkdir { path: "a".into(), parents: true },
+                ContainerChange::Rename { from: "a".into(), to: "b".into() },
+                ContainerChange::Delete { path: "b".into() },
+                ContainerChange::Copy { from: "c".into(), to: "d".into() },
+                ContainerChange::AddFile { path: "f".into(), input: 0 },
+                ContainerChange::ReplaceFile { path: "g".into(), input: 0, expected: 1 },
+            ] },
+            Request::ContainerCommit { id: 20 },
+            Request::ContainerRead { id: 21, target: 20, offset: 0, length: 10 },
+            Request::ContainerAbort { id: 20 },
             Request::RemoveIfRevision { id: 14, path: "/bucket/file".into(), revision: "\"etag\"".into() },
             Request::RemoveEmptyDir { id: 15, path: "/bucket/folder".into() },
             Request::Copy {
@@ -1774,6 +1904,12 @@ mod tests {
     #[test]
     fn write_messages_reject_invalid_fields() {
         assert!(Request::from_line(r#"{"id":1,"op":"write_begin","path":"/x","size":-1}"#).is_err());
+        assert!(Request::from_line(r#"{"id":1,"op":"write_compare_begin","path":"/x","expected_size":-1,"size":0}"#).is_err());
+        assert!(Request::from_line(r#"{"id":1,"op":"write_compare_begin","path":"/x","size":0}"#).is_err());
+        assert!(Request::from_line(r#"{"id":1,"op":"container_begin","changes":[{"op":"mkdir","path":"x"}],"inputs":[]}"#).is_err());
+        assert!(Request::from_line(r#"{"id":1,"op":"container_begin","changes":[{"op":"unknown"}],"inputs":[]}"#).is_err());
+        assert!(Request::from_line(r#"{"id":1,"op":"container_begin","changes":[],"inputs":[-1]}"#).is_err());
+        assert!(Request::from_line(r#"{"id":1,"op":"container_read","target":2,"offset":0,"length":1048577}"#).is_err());
         assert!(Request::from_line(r#"{"id":1,"op":"write_begin","path":"/x","size":0,"revision":""}"#).is_err());
         assert!(Request::from_line(r#"{"id":1,"op":"write_chunk","offset":-1,"data":"AA=="}"#).is_err());
         assert!(Request::from_line(r#"{"id":1,"op":"remove_if_revision","path":"/x","revision":""}"#).is_err());

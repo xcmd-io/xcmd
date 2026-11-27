@@ -92,6 +92,50 @@ pub fn write(
         size: source.len(),
         revision: revision.map(str::to_owned),
     };
+    let mut commit_started = false;
+    write_staged(host, begin, &mut [source], cancelled, &mut commit_started)
+}
+
+#[derive(Debug)]
+pub struct WriteFailure {
+    pub error: io::Error,
+    pub may_have_changed: bool,
+}
+
+/// Replaces a file only if its current bytes equal the supplied snapshot.
+pub fn write_compared(
+    host: &Arc<PluginHost>,
+    path: &str,
+    expected: &mut dyn ByteSource,
+    replacement: &mut dyn ByteSource,
+    cancelled: &AtomicBool,
+) -> Result<(), WriteFailure> {
+    let before = |error| WriteFailure { error, may_have_changed: false };
+    if !host.info.supports(op::WRITE_COMPARE) {
+        return Err(before(io::Error::new(io::ErrorKind::Unsupported, "Destination plugin cannot compare and replace files")));
+    }
+    expected.len().checked_add(replacement.len())
+        .filter(|total| *total <= i64::MAX as u64)
+        .ok_or_else(|| before(io::Error::new(io::ErrorKind::InvalidInput, "Write is too large")))?;
+    let begin = Request::WriteCompareBegin {
+        id: host.next_id(), path: path.to_owned(), expected_size: expected.len(), size: replacement.len(),
+    };
+    let mut commit_started = false;
+    write_staged(host, begin, &mut [expected, replacement], cancelled, &mut commit_started)
+        .map_err(|error| WriteFailure { error, may_have_changed: commit_started })
+}
+
+fn write_staged(
+    host: &Arc<PluginHost>,
+    begin: Request,
+    sources: &mut [&mut dyn ByteSource],
+    cancelled: &AtomicBool,
+    commit_started: &mut bool,
+) -> io::Result<()> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "Transfer cancelled"));
+    }
+    let id = begin.id();
     let mut replies = match host.request(&begin) {
         Ok(replies) => replies,
         Err(error) => {
@@ -105,25 +149,30 @@ pub fn write(
     ready(host, &mut replies, id, 0, cancelled)?;
     let mut offset = 0;
     let mut buffer = vec![0; MAX_WRITE_BYTES as usize];
-    while offset < source.len() {
-        if cancelled.load(Ordering::Acquire) {
-            return Err(abort(host, &mut replies, id, io::Error::new(io::ErrorKind::Interrupted, "Transfer cancelled")));
+    for source in sources {
+        let mut source_offset = 0;
+        while source_offset < source.len() {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(abort(host, &mut replies, id, io::Error::new(io::ErrorKind::Interrupted, "Transfer cancelled")));
+            }
+            let wanted = (source.len() - source_offset).min(MAX_WRITE_BYTES) as usize;
+            let count = match source.read_at(source_offset, &mut buffer[..wanted]) {
+                Ok(count) if count > 0 && count <= wanted => count,
+                Ok(_) => return Err(abort(host, &mut replies, id, io::Error::new(io::ErrorKind::UnexpectedEof, "Source returned an incomplete transfer"))),
+                Err(error) => return Err(abort(host, &mut replies, id, error)),
+            };
+            if let Err(error) = host.send(&Request::WriteChunk { id, offset, data: STANDARD.encode(&buffer[..count]) }) {
+                return Err(abort(host, &mut replies, id, error));
+            }
+            offset += count as u64;
+            source_offset += count as u64;
+            ready(host, &mut replies, id, offset, cancelled)?;
         }
-        let wanted = (source.len() - offset).min(MAX_WRITE_BYTES) as usize;
-        let count = match source.read_at(offset, &mut buffer[..wanted]) {
-            Ok(count) if count > 0 && count <= wanted => count,
-            Ok(_) => return Err(abort(host, &mut replies, id, io::Error::new(io::ErrorKind::UnexpectedEof, "Source returned an incomplete transfer"))),
-            Err(error) => return Err(abort(host, &mut replies, id, error)),
-        };
-        if let Err(error) = host.send(&Request::WriteChunk { id, offset, data: STANDARD.encode(&buffer[..count]) }) {
-            return Err(abort(host, &mut replies, id, error));
-        }
-        offset += count as u64;
-        ready(host, &mut replies, id, offset, cancelled)?;
     }
     if cancelled.load(Ordering::Acquire) {
         return Err(abort(host, &mut replies, id, io::Error::new(io::ErrorKind::Interrupted, "Transfer cancelled")));
     }
+    *commit_started = true;
     host.send(&Request::WriteCommit { id }).map_err(|error| io::Error::other(format!("Could not send write commit; its outcome is uncertain: {error}")))?;
     let mut deadline = Instant::now() + Duration::from_secs(30 * 60);
     let mut cancel_sent = false;

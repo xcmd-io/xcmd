@@ -1,4 +1,4 @@
-//! Read-only protocol provider for a snapshot or revision-pinned archive source.
+//! Protocol provider for a snapshot or revision-pinned archive source.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -38,7 +38,7 @@ pub fn info() -> PluginInfo {
             ColumnDef::new("ext", "Ext", ColumnType::Ext),
             ColumnDef::new("size", "Size", ColumnType::Size),
         ],
-        ops: vec![op::READ.into()],
+        ops: vec![op::READ.into(), op::CONTAINER_REWRITE.into()],
         names: NameRules::basic("/"),
         local: false,
         container: Some(xcmd_protocol::ContainerRules {
@@ -82,6 +82,7 @@ fn error(id: u64, error: io::Error) -> Response {
         io::ErrorKind::Interrupted => Some(code::CANCELLED),
         io::ErrorKind::NotFound => Some(code::NOT_FOUND),
         io::ErrorKind::PermissionDenied => Some(code::ACCESS_DENIED),
+        io::ErrorKind::AlreadyExists => Some(code::EXISTS),
         io::ErrorKind::Unsupported => Some(code::UNSUPPORTED),
         io::ErrorKind::InvalidInput => Some(code::INVALID_PATH),
         _ => None,
@@ -408,7 +409,7 @@ fn read<R: ReaderAt>(
     Ok(())
 }
 
-/// Serves a read-only ZIP provider from a privately owned, immutable snapshot.
+/// Serves a ZIP provider from a privately owned, immutable snapshot.
 /// The caller must keep the snapshot unchanged until this process exits.
 pub fn run(snapshot: &Path) -> io::Result<()> {
     let stdin = io::stdin();
@@ -503,6 +504,13 @@ where
     let revision = Arc::new(format!("zip-{}-{timestamp}", std::process::id()));
     let cache = Arc::new(Mutex::new(None));
     let jobs: Jobs = Arc::default();
+    enum Rewrite {
+        Staging(crate::transaction::Staging),
+        Working(Arc<AtomicBool>),
+        Cancelling(Arc<AtomicBool>, bool),
+        Ready(File, u64),
+    }
+    let rewrites = Arc::new(Mutex::new(HashMap::<u64, Rewrite>::new()));
     for line in lines {
         let line = line?;
         if line.trim().is_empty() {
@@ -524,10 +532,144 @@ where
                 if let Some(flag) = jobs.lock().unwrap().get(&target) {
                     flag.store(true, Ordering::Release);
                 }
+                let mut rewrites = rewrites.lock().unwrap();
+                match rewrites.remove(&target) {
+                    Some(Rewrite::Working(flag)) => {
+                        flag.store(true, Ordering::Release);
+                        rewrites.insert(target, Rewrite::Cancelling(flag, true));
+                    }
+                    Some(Rewrite::Cancelling(flag, _)) => {
+                        rewrites.insert(target, Rewrite::Cancelling(flag, true));
+                    }
+                    Some(_) => send(error(target, io::Error::new(io::ErrorKind::Interrupted, "Container rewrite cancelled"))),
+                    None => {}
+                }
             }
             Request::Answer { .. } => {}
+            Request::ContainerBegin { id, changes, inputs } => {
+                let mut rewrites = rewrites.lock().unwrap();
+                if rewrites.contains_key(&id) || jobs.lock().unwrap().contains_key(&id) {
+                    send(Response::error(id, code::INVALID_PATH, "Request ID is already in use"));
+                } else {
+                    match crate::transaction::Staging::new(changes, inputs) {
+                        Ok(staging) => {
+                            rewrites.insert(id, Rewrite::Staging(staging));
+                            send(Response::WriteReady { id, offset: 0 });
+                        }
+                        Err(failure) => send(error(id, failure)),
+                    }
+                }
+            }
+            Request::WriteChunk { id, offset, data } => {
+                let mut rewrites = rewrites.lock().unwrap();
+                let Some(Rewrite::Staging(staging)) = rewrites.get_mut(&id) else {
+                    send(Response::error(id, code::INVALID_PATH, "No staged container rewrite"));
+                    continue;
+                };
+                let result = staging.chunk(offset, &data);
+                match result {
+                    Ok(offset) => send(Response::WriteReady { id, offset }),
+                    Err(failure) => { rewrites.remove(&id); send(error(id, failure)); }
+                }
+            }
+            Request::ContainerCommit { id } => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let staging = {
+                    let mut rewrites = rewrites.lock().unwrap();
+                    match rewrites.remove(&id) {
+                        Some(Rewrite::Staging(staging)) => {
+                            rewrites.insert(id, Rewrite::Working(cancel.clone()));
+                            Some(staging)
+                        }
+                        Some(other) => { rewrites.insert(id, other); None }
+                        None => None,
+                    }
+                };
+                if let Some(staging) = staging {
+                    let archive = archive.clone();
+                    let running = rewrites.clone();
+                    if let Err(failure) = thread::Builder::new().name(format!("zip-rewrite-{id}")).spawn(move || {
+                        let result = staging.rewrite(&archive, &cancel).and_then(|output| {
+                            let size = output.metadata()?.len();
+                            if size > i64::MAX as u64 { return Err(io::Error::other("Rewritten container is too large")); }
+                            Ok((output, size))
+                        });
+                        drop(staging);
+                        let mut rewrites = running.lock().unwrap();
+                        match rewrites.get(&id) {
+                            Some(Rewrite::Working(flag)) if Arc::ptr_eq(flag, &cancel) => {}
+                            Some(Rewrite::Cancelling(flag, cancelled)) if Arc::ptr_eq(flag, &cancel) => {
+                                let cancelled = *cancelled;
+                                rewrites.remove(&id);
+                                drop(result);
+                                if cancelled {
+                                    send(error(id, io::Error::new(io::ErrorKind::Interrupted, "Container rewrite cancelled")));
+                                } else {
+                                    send(done(id, None, None));
+                                }
+                                return;
+                            }
+                            _ => return,
+                        }
+                        match result {
+                            Ok((output, size)) => {
+                                rewrites.insert(id, Rewrite::Ready(output, size));
+                                send(Response::WriteReady { id, offset: size });
+                            }
+                            Err(failure) => { rewrites.remove(&id); send(error(id, failure)); }
+                        }
+                    }) {
+                        rewrites.lock().unwrap().remove(&id);
+                        send(error(id, failure));
+                    }
+                } else {
+                    send(Response::error(id, code::INVALID_PATH, "No staged container rewrite"));
+                }
+            }
+            Request::ContainerRead { id, target, offset, length } => {
+                if rewrites.lock().unwrap().contains_key(&id) || jobs.lock().unwrap().contains_key(&id) {
+                    send(Response::error(id, code::INVALID_PATH, "Request ID is already in use"));
+                    continue;
+                }
+                let result = (|| -> io::Result<(u64, Vec<u8>)> {
+                    let rewrites = rewrites.lock().unwrap();
+                    let Some(Rewrite::Ready(output, size)) = rewrites.get(&target) else {
+                        return Err(io::Error::new(io::ErrorKind::NotFound, "Container rewrite not ready"));
+                    };
+                    if length == 0 || length > MAX_READ_BYTES || offset.checked_add(length).is_none_or(|end| end > *size) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid container output range"));
+                    }
+                    let mut file = output.try_clone()?;
+                    file.seek(SeekFrom::Start(offset))?;
+                    let mut data = vec![0; length as usize];
+                    file.read_exact(&mut data)?;
+                    Ok((*size, data))
+                })();
+                match result {
+                    Ok((size, data)) => {
+                        send(Response::Data { id, size, revision: target.to_string(), data: STANDARD.encode(data) });
+                        send(done(id, None, None));
+                    }
+                    Err(failure) => send(error(id, failure)),
+                }
+            }
+            Request::ContainerAbort { id } => {
+                let mut rewrites = rewrites.lock().unwrap();
+                match rewrites.remove(&id) {
+                    Some(Rewrite::Working(flag) | Rewrite::Cancelling(flag, _)) => {
+                        flag.store(true, Ordering::Release);
+                        rewrites.insert(id, Rewrite::Cancelling(flag, false));
+                    }
+                    Some(_) => send(done(id, None, None)),
+                    None => send(Response::error(id, code::INVALID_PATH, "No container rewrite")),
+                }
+            }
             Request::List { .. } | Request::Read { .. } => {
                 let id = request.id();
+                if rewrites.lock().unwrap().contains_key(&id) {
+                    send(Response::error(id, code::INVALID_PATH, "Request ID is already in use"));
+                    continue;
+                }
                 let cancel = Arc::new(AtomicBool::new(false));
                 {
                     let mut running = jobs.lock().unwrap();
@@ -591,6 +733,11 @@ where
     }
     for flag in jobs.lock().unwrap().values() {
         flag.store(true, Ordering::Release);
+    }
+    for rewrite in rewrites.lock().unwrap().values() {
+        if let Rewrite::Working(flag) | Rewrite::Cancelling(flag, _) = rewrite {
+            flag.store(true, Ordering::Release);
+        }
     }
     Ok(())
 }

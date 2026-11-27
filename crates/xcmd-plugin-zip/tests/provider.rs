@@ -4,12 +4,13 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rawzip::{CompressionMethod, ZipArchiveWriter};
 use tempfile::NamedTempFile;
 use xcmd_core::host::PluginHost;
 use xcmd_core::mount;
 use xcmd_core::view::source::{ByteSource, PluginFile};
-use xcmd_protocol::{code, op, Kind, Request, Response};
+use xcmd_protocol::{code, op, ContainerChange, Kind, Request, Response};
 
 fn snapshot() -> NamedTempFile {
     let mut file = NamedTempFile::new().unwrap();
@@ -127,6 +128,103 @@ fn lists_folders_and_reads_with_the_existing_plugin_source() {
     assert_eq!(&bytes, b"ne");
     assert_eq!(file.read_at(0, &mut bytes).unwrap(), 2);
     assert_eq!(&bytes, b"on");
+}
+
+#[test]
+fn incomplete_invalid_and_cancelled_rewrites_do_not_modify_the_snapshot() {
+    let snapshot = snapshot();
+    let original = std::fs::read(snapshot.path()).unwrap();
+    let host = provider(&snapshot);
+    assert!(host.info.supports(op::CONTAINER_REWRITE));
+    for mode in ["incomplete", "invalid", "cancel"] {
+        let id = host.next_id();
+        let mut replies = host.request(&Request::ContainerBegin {
+            id,
+            changes: vec![ContainerChange::AddFile { path: "new".into(), input: 0 }],
+            inputs: vec![3],
+        }).unwrap();
+        assert!(matches!(replies.recv_timeout(Duration::from_secs(10)).unwrap(), Response::WriteReady { offset: 0, .. }));
+        match mode {
+            "incomplete" => host.send(&Request::ContainerCommit { id }).unwrap(),
+            "invalid" => host.send(&Request::WriteChunk { id, offset: 1, data: "YWJj".into() }).unwrap(),
+            "cancel" => host.send(&Request::Cancel { id: host.next_id(), target: id }).unwrap(),
+            _ => unreachable!(),
+        }
+        let response = replies.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(response, Response::Error { .. }), "{response:?}");
+        if mode == "cancel" { assert_eq!(response.error_code(), Some(code::CANCELLED)); }
+        let read = responses(&host, Request::ContainerRead { id: host.next_id(), target: id, offset: 0, length: 1 });
+        assert_eq!(read.last().unwrap().error_code(), Some(code::NOT_FOUND));
+        assert_eq!(std::fs::read(snapshot.path()).unwrap(), original);
+    }
+}
+
+#[test]
+fn cancelling_a_committed_rewrite_discards_its_output() {
+    let snapshot = snapshot();
+    let original = std::fs::read(snapshot.path()).unwrap();
+    let host = provider(&snapshot);
+    let id = host.next_id();
+    let mut replies = host.request(&Request::ContainerBegin {
+        id,
+        changes: vec![ContainerChange::Mkdir { path: "new".into(), parents: false }],
+        inputs: vec![],
+    }).unwrap();
+    assert!(matches!(replies.recv_timeout(Duration::from_secs(10)).unwrap(), Response::WriteReady { offset: 0, .. }));
+    host.send(&Request::ContainerCommit { id }).unwrap();
+    host.send(&Request::Cancel { id: host.next_id(), target: id }).unwrap();
+    loop {
+        match replies.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Response::WriteReady { .. } => {}
+            response @ Response::Error { .. } => {
+                assert_eq!(response.error_code(), Some(code::CANCELLED));
+                break;
+            }
+            response => panic!("unexpected response: {response:?}"),
+        }
+    }
+    let read = responses(&host, Request::ContainerRead { id: host.next_id(), target: id, offset: 0, length: 1 });
+    assert_eq!(read.last().unwrap().error_code(), Some(code::NOT_FOUND));
+    assert_eq!(std::fs::read(snapshot.path()).unwrap(), original);
+}
+
+#[test]
+fn ordered_changes_compare_the_current_planned_entry() {
+    let snapshot = snapshot();
+    let host = provider(&snapshot);
+    let id = host.next_id();
+    let mut replies = host.request(&Request::ContainerBegin {
+        id,
+        changes: vec![
+            ContainerChange::Rename { from: "two.txt".into(), to: "renamed".into() },
+            ContainerChange::ReplaceFile { path: "renamed".into(), input: 1, expected: 0 },
+            ContainerChange::ReplaceFile { path: "renamed".into(), input: 2, expected: 1 },
+            ContainerChange::Copy { from: "renamed".into(), to: "copy".into() },
+            ContainerChange::ReplaceFile { path: "copy".into(), input: 0, expected: 2 },
+        ],
+        inputs: vec![3, 3, 4],
+    }).unwrap();
+    assert!(matches!(replies.recv_timeout(Duration::from_secs(10)).unwrap(), Response::WriteReady { offset: 0, .. }));
+    host.send(&Request::WriteChunk { id, offset: 0, data: STANDARD.encode(b"twonewlast") }).unwrap();
+    assert!(matches!(replies.recv_timeout(Duration::from_secs(10)).unwrap(), Response::WriteReady { offset: 10, .. }));
+    host.send(&Request::ContainerCommit { id }).unwrap();
+    let size = match replies.recv_timeout(Duration::from_secs(10)).unwrap() {
+        Response::WriteReady { offset, .. } => offset,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    let read = responses(&host, Request::ContainerRead { id: host.next_id(), target: id, offset: 0, length: size });
+    let data = match &read[0] {
+        Response::Data { data, .. } => STANDARD.decode(data).unwrap(),
+        other => panic!("unexpected response: {other:?}"),
+    };
+    host.send(&Request::ContainerAbort { id }).unwrap();
+    assert!(matches!(replies.recv_timeout(Duration::from_secs(10)).unwrap(), Response::Done { .. }));
+    let archive = xcmd_plugin_zip::open(std::io::Cursor::new(data)).unwrap();
+    for (name, expected) in [("renamed", b"last".as_slice()), ("copy", b"two".as_slice())] {
+        let mut actual = Vec::new();
+        archive.read_file(name, &mut actual, 100).unwrap();
+        assert_eq!(actual, expected);
+    }
 }
 
 #[test]

@@ -967,7 +967,7 @@ file, including when it is a nested ZIP. This requires temporary disk space
 and may take time for large entries. Editing
 materializes the pinned archive in the background before writing it back.
 Files can be copied out with `F5`. Local archives and archives whose outermost
-source is a plugin supporting revision-conditional writes can also be edited: create folders,
+source is a plugin supporting conditional writes can also be edited: create folders,
 rename, delete, copy or move entries within the mounted archive, and copy files
 and folders into it from another plugin. `F4` edits an entry in a temporary
 copy, which saving writes back into the archive (see
@@ -975,7 +975,9 @@ copy, which saving writes back into the archive (see
 from local files, writable ZIPs and plugins supporting conditional source
 removal. Existing destinations are not replaced. Nested
 archives are rewritten outward, and changes are rejected if the source has
-changed. Local edits temporarily stage the original alongside the archive
+changed. Each container provider prepares its own replacement over the plugin
+protocol; xcmd commits the bytes through the outer parent plugin. Local edits
+temporarily stage the original alongside the archive
 before installing the replacement, then remove it on success. There is a brief
 interval when the original path is absent; an error reports any staged original
 that needs recovery. An interruption may leave an `.xcmd-stage-*` file or folder.
@@ -1061,7 +1063,7 @@ crates/
   xcmd-plugin-local  local file system plugin (lib + standalone binary); PE version reader
   xcmd-plugin-s3     S3 and compatible object-store plugin
   xcmd-plugin-sftp   SSH/SFTP plugin with saved connections and OS credentials
-  xcmd-plugin-zip    ZIP archive engine and read-only provider (in development)
+  xcmd-plugin-zip    ZIP archive engine and container provider (in development)
   xcmd               the egui/eframe application
 docs/PROTOCOL.md     plugin protocol
 assets/              application icon: icon.svg (source), icon-small.svg (16–32 px),

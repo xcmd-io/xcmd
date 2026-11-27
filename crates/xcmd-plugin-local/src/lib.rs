@@ -6,6 +6,7 @@
 //! standalone `xcmd-plugin-local` executable is not around.
 
 mod delete;
+mod conditional_write;
 mod job;
 mod paths;
 mod queue;
@@ -59,6 +60,7 @@ pub(crate) fn send(resp: &Response) {
 pub fn run() {
     let jobs: Jobs = Arc::default();
     let answers: Answers = Arc::default();
+    let mut writes = HashMap::<u64, conditional_write::StagedWrite>::new();
     let stdin = io::stdin();
     let mut line = String::new();
     let mut input = stdin.lock();
@@ -116,18 +118,62 @@ pub fn run() {
             Request::FormAnswer { id, .. } =>
                 send(&Response::error(id, code::UNSUPPORTED, "unsupported operation \"form_answer\"")),
             Request::Cancel { target, .. } => {
-                if let Some(flag) = jobs.lock().unwrap().get(&target) {
+                if writes.remove(&target).is_some() {
+                    send(&Response::error(target, code::CANCELLED, "Write cancelled"));
+                } else if let Some(flag) = jobs.lock().unwrap().get(&target) {
                     flag.store(true, Ordering::Relaxed);
                 }
             }
             Request::Roots { id } => spawn_job(&jobs, id, move |_| roots::run(id)),
             Request::Size { id, path, names } => spawn_job(&jobs, id, move |cancel| size::run(id, &path, &names, cancel)),
             Request::Read { id, .. } => send(&Response::error(id, code::UNSUPPORTED, "unsupported operation \"read\"")),
+            Request::WriteCompareBegin { id, path, expected_size, size } => {
+                if writes.contains_key(&id) || jobs.lock().unwrap().contains_key(&id) {
+                    send(&Response::error(id, code::INVALID_PATH, "Request ID is already in use"));
+                } else {
+                    match conditional_write::StagedWrite::new(&path, expected_size, size) {
+                        Ok(write) => {
+                            writes.insert(id, write);
+                            send(&Response::WriteReady { id, offset: 0 });
+                        }
+                        Err(error) => send_write_error(id, error),
+                    }
+                }
+            }
+            Request::WriteChunk { id, offset, data } => {
+                let result = writes.get_mut(&id)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "No staged write"))
+                    .and_then(|write| write.chunk(offset, &data));
+                match result {
+                    Ok(offset) => send(&Response::WriteReady { id, offset }),
+                    Err(error) => { writes.remove(&id); send_write_error(id, error); }
+                }
+            }
+            Request::WriteCommit { id } => {
+                if let Some(write) = writes.remove(&id) {
+                    spawn_job(&jobs, id, move |cancel| match write.commit(cancel) {
+                        Ok(()) => send(&Response::Done { id, path: None, parent: None, name: None }),
+                        Err(error) => send_write_error(id, error),
+                    });
+                } else {
+                    send(&Response::error(id, code::INVALID_PATH, "No staged write"));
+                }
+            }
+            Request::WriteAbort { id } => {
+                if writes.remove(&id).is_some() {
+                    send(&Response::Done { id, path: None, parent: None, name: None });
+                } else if let Some(flag) = jobs.lock().unwrap().get(&id) {
+                    flag.store(true, Ordering::Release);
+                } else {
+                    send(&Response::error(id, code::INVALID_PATH, "No staged write"));
+                }
+            }
             Request::ShellOpen { id, .. } | Request::ShellInput { id, .. }
             | Request::ShellResize { id, .. } | Request::ShellCd { id, .. } =>
                 send(&Response::error(id, code::UNSUPPORTED, "unsupported operation \"shell\"")),
-            Request::WriteBegin { id, .. } | Request::WriteChunk { id, .. }
-            | Request::WriteCommit { id, .. } | Request::WriteAbort { id, .. }
+            Request::WriteBegin { id, .. }
+            | Request::ContainerBegin { id, .. } | Request::ContainerCommit { id, .. }
+            | Request::ContainerRead { id, .. } | Request::ContainerAbort { id, .. }
             | Request::RemoveIfRevision { id, .. } | Request::RemoveEmptyDir { id, .. } =>
                 send(&Response::error(id, code::UNSUPPORTED, "unsupported operation \"write\"")),
             Request::Unknown { id, op } => {
@@ -142,15 +188,28 @@ pub fn run() {
     }
 }
 
+fn send_write_error(id: u64, error: io::Error) {
+    let code = match error.kind() {
+        io::ErrorKind::Interrupted => Some(code::CANCELLED),
+        io::ErrorKind::NotFound => Some(code::NOT_FOUND),
+        io::ErrorKind::PermissionDenied => Some(code::ACCESS_DENIED),
+        io::ErrorKind::AlreadyExists => Some(code::EXISTS),
+        io::ErrorKind::InvalidInput => Some(code::INVALID_PATH),
+        _ => None,
+    };
+    send(&Response::Error { id, code: code.map(str::to_owned), message: error.to_string() });
+}
+
 fn spawn_job(jobs: &Jobs, id: u64, f: impl FnOnce(&AtomicBool) + Send + 'static) {
     let flag = Arc::new(AtomicBool::new(false));
     jobs.lock().unwrap().insert(id, flag.clone());
-    let jobs = jobs.clone();
+    let running = jobs.clone();
     let spawned = thread::Builder::new().name(format!("job-{id}")).spawn(move || {
         f(&flag);
-        jobs.lock().unwrap().remove(&id);
+        running.lock().unwrap().remove(&id);
     });
     if let Err(e) = spawned {
+        jobs.lock().unwrap().remove(&id);
         send(&Response::Error { id, message: format!("cannot start worker: {e}"), code: None });
     }
 }
@@ -164,7 +223,7 @@ pub fn info() -> PluginInfo {
         root_name: Some("Drives".into()),
         root_icon: Some(xcmd_protocol::root_icon::DRIVE.into()),
         columns: columns(),
-        ops: [op::MKDIR, op::RENAME, op::DELETE, op::TRASH, op::COPY, op::MOVE, op::ROOTS, op::SIZE].map(String::from).to_vec(),
+        ops: [op::MKDIR, op::RENAME, op::DELETE, op::TRASH, op::COPY, op::MOVE, op::ROOTS, op::SIZE, op::WRITE_COMPARE].map(String::from).to_vec(),
         names: name_rules(),
         local: true,
         container: None,

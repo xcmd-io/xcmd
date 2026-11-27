@@ -2,11 +2,74 @@
 //! the same host the GUI uses.
 
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use xcmd_core::host::{HostEvent, PluginHost};
 use xcmd_core::protocol::{ask as code_ask, code, op as code_op, Request, Response, Value};
+use xcmd_core::view::source::MemSource;
+
+#[test]
+fn conditional_streamed_replacement_preserves_changed_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive");
+    let path_text = path.to_str().unwrap();
+    let original = vec![3; 1024 * 1024 + 17];
+    let replacement = vec![4; 1024 * 1024 + 25];
+    std::fs::write(&path, &original).unwrap();
+    let host = Arc::new(start());
+    assert!(host.info.supports(code_op::WRITE_COMPARE));
+    let cancel = AtomicBool::new(false);
+    xcmd_core::transfer::write_compared(&host, path_text, &mut MemSource(original.clone()), &mut MemSource(replacement.clone()), &cancel).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), replacement);
+    let error = xcmd_core::transfer::write_compared(&host, path_text, &mut MemSource(original), &mut MemSource(b"other".to_vec()), &cancel).unwrap_err();
+    assert!(error.error.to_string().contains("changed"), "{error:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), replacement);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn conditional_write_abort_and_empty_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive");
+    std::fs::write(&path, b"").unwrap();
+    let host = Arc::new(start());
+    let cancel = AtomicBool::new(false);
+    xcmd_core::transfer::write_compared(
+        &host, path.to_str().unwrap(), &mut MemSource(Vec::new()), &mut MemSource(Vec::new()), &cancel,
+    ).unwrap();
+    let id = host.next_id();
+    let mut replies = host.request(&Request::WriteCompareBegin {
+        id, path: path.to_str().unwrap().into(), expected_size: 0, size: 3,
+    }).unwrap();
+    assert!(matches!(replies.recv_timeout(Duration::from_secs(10)).unwrap(), Response::WriteReady { offset: 0, .. }));
+    host.send(&Request::WriteChunk { id, offset: 0, data: "YWJj".into() }).unwrap();
+    assert!(matches!(replies.recv_timeout(Duration::from_secs(10)).unwrap(), Response::WriteReady { offset: 3, .. }));
+    host.send(&Request::WriteAbort { id }).unwrap();
+    assert!(matches!(replies.recv_timeout(Duration::from_secs(10)).unwrap(), Response::Done { .. }));
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn disconnect_discards_uncommitted_local_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("archive");
+    std::fs::write(&path, b"old").unwrap();
+    let host = Arc::new(start());
+    let id = host.next_id();
+    let mut replies = host.request(&Request::WriteCompareBegin {
+        id, path: path.to_str().unwrap().into(), expected_size: 3, size: 3,
+    }).unwrap();
+    assert!(matches!(replies.recv_timeout(Duration::from_secs(10)).unwrap(), Response::WriteReady { offset: 0, .. }));
+    host.send(&Request::WriteChunk { id, offset: 0, data: "b2xkbmV3".into() }).unwrap();
+    assert!(matches!(replies.recv_timeout(Duration::from_secs(10)).unwrap(), Response::WriteReady { offset: 6, .. }));
+    drop(replies);
+    drop(host);
+    assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
 
 fn start() -> PluginHost {
     let cmd = Command::new(env!("CARGO_BIN_EXE_xcmd-plugin-local"));

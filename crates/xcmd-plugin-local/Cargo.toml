@@ -15,6 +15,6 @@ path = "src/main.rs"
 
 [dependencies]
 xcmd-protocol = { path = "../xcmd-protocol" }
-
-[dev-dependencies]
 xcmd-core = { path = "../xcmd-core" }
+base64 = "0.23"
+tempfile = "3"

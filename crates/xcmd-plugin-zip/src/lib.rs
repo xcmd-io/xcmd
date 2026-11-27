@@ -4,6 +4,7 @@ mod edit;
 mod provider;
 mod range;
 mod rewrite;
+mod transaction;
 
 pub use edit::{EditPlan, Origin, PlannedEntry};
 pub use provider::{describe, info as plugin_info, run, run_ranges};
