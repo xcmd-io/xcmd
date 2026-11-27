@@ -99,7 +99,9 @@ pub struct ColumnSetMenu {
 enum ColDrag {
     /// On the gap beside column `key`: resizes it. `grow` is +1 when the
     /// column gets wider as the pointer moves right, -1 the other way.
-    Resize { key: String, from_w: f32, from_x: f32, max_w: f32, grow: f32 },
+    /// `from_set`: its width setting before (None: the plugin's), which
+    /// Esc puts back.
+    Resize { key: String, from_w: f32, from_set: Option<f32>, from_x: f32, max_w: f32, grow: f32 },
     /// On header `key`, grabbed `grab_dx` right of its left edge: moves it
     /// once dragged far enough (else it is a click).
     Move { key: String, from_x: f32, grab_dx: f32, moving: bool },
@@ -1095,6 +1097,27 @@ impl Panel {
     /// gap belongs to the column on its side away from the name column, as
     /// the name column takes the room the others leave), double-click the
     /// gap for the plugin's width again. Right-click: which columns to show.
+    /// A column header is being moved or resized.
+    pub fn column_dragging(&self) -> bool {
+        self.col_drag.is_some()
+    }
+
+    /// Esc while a header is dragged: a moved one goes back to its place;
+    /// a resized column gets back the width it had, through the action
+    /// returned (its width changes as it is dragged).
+    pub fn cancel_column_drag(&mut self) -> Option<PanelAction> {
+        match self.col_drag.take()? {
+            ColDrag::Move { moving, .. } => {
+                if moving {
+                    // New ids for the slides: the headers show in place at once.
+                    self.col_gen += 1;
+                }
+                None
+            }
+            ColDrag::Resize { key, from_set, .. } => Some(PanelAction::ResizeColumn { key, width: from_set }),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn column_header(
         &mut self,
@@ -1192,8 +1215,9 @@ impl Panel {
                 let from_w = cells[c].x1 - cells[c].x0;
                 let room = (cells[name].x1 - cells[name].x0 - ColLayout::NAME_MIN).max(0.0);
                 let grow = if c < name { 1.0 } else { -1.0 };
+                let from_set = def_of(&cells[c]).and_then(|d| d.width);
                 self.col_drag =
-                    Some(ColDrag::Resize { key: cells[c].key.clone(), from_w, from_x: p.x, max_w: from_w + room, grow });
+                    Some(ColDrag::Resize { key: cells[c].key.clone(), from_w, from_set, from_x: p.x, max_w: from_w + room, grow });
             } else if let Some(p) = pointer {
                 if let Some(c) = (0..cells.len()).find(|&c| over(&hit(c))) {
                     let grab_dx = p.x - at(cells[c].x0);
@@ -1202,7 +1226,7 @@ impl Panel {
             }
         }
         match (&mut self.col_drag, pointer) {
-            (Some(ColDrag::Resize { key, from_w, from_x, max_w, grow }), Some(p)) => {
+            (Some(ColDrag::Resize { key, from_w, from_x, max_w, grow, .. }), Some(p)) => {
                 let w = (*from_w + (p.x - *from_x) * *grow).clamp(MIN_WIDTH, max_w.max(MIN_WIDTH));
                 let now = cells.iter().find(|c| c.key == *key).map(|c| c.x1 - c.x0);
                 if now.is_some_and(|now| (now - w).abs() >= 0.5) {

@@ -4671,6 +4671,23 @@ impl XcmdApp {
             }
             return;
         }
+        // Esc while items are dragged: the drag stops and nothing is
+        // dropped when the button goes up. (Once a drag has left the window
+        // for another program, the system's drag takes Esc itself.)
+        if crate::panel::dragged(ctx).is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            egui::DragAndDrop::clear_payload(ctx);
+            self.announce("Drag cancelled");
+        }
+        // Esc while a column header is moved or resized: back as it was.
+        let column_drag = (0..2).any(|side| self.panel(side).column_dragging());
+        if column_drag && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            for side in 0..2 {
+                if let Some(PanelAction::ResizeColumn { key, width }) = self.panel_mut(side).cancel_column_drag() {
+                    self.edit_columns(side, |p, d| p.set_width(d, &key, width));
+                }
+            }
+            self.announce("Cancelled");
+        }
         let terminal_shortcuts = ctx.input_mut(|input| {
             let mut shortcuts = Vec::new();
             input.events.retain(|event| {

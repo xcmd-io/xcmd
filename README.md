@@ -429,7 +429,8 @@ Going to another folder clears the selection; refreshing keeps it.
   (`..` included), or onto a tab: the Copy window opens with that folder
   as the destination, or with `Shift` held at the drop the Move window.
   Enter starts. The folder it would go into is marked while you drag, and a
-  label at the pointer says what will happen. Files dragged in from
+  label at the pointer says what will happen; `Esc` cancels the drag, so
+  nothing is dropped when you let go. Files dragged in from
   Explorer or another program can be dropped onto a panel to copy them
   into its folder. On Windows, items dragged out of the xcmd window go on
   as a normal Windows drag: drop them into Explorer, onto the desktop or
@@ -492,9 +493,11 @@ You choose which columns are shown, in what order and how wide:
   still be sorted by a hidden column.
 * **Resize** a column: drag the gap between two headers. Each gap belongs to
   the column on its side away from Name, since Name takes the room the others
-  leave. Double-click the gap for the plugin's width again.
+  leave. Double-click the gap for the plugin's width again. `Esc` while
+  dragging puts back the width it had.
 * **Move** a column: drag its header sideways (Name too). The column, values
   and all, follows the pointer and the others slide aside, as tabs do.
+  `Esc` while dragging puts it back in its place.
 * **Settings → Panels → Columns** sets up the columns of any plugin, in any
   of its column sets: pick the plugin and the set, then show, hide and move
   columns with a switch and buttons for each (for the keyboard and screen
