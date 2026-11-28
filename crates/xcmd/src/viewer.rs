@@ -1752,23 +1752,34 @@ impl Viewer {
         };
         let color = if look.focused || look.in_window { theme.text } else { theme.muted };
         let max_w = (x - header.left() - 20.0).max(30.0);
-        let galley = crate::panel::elide_end(ui, name, FontId::proportional(15.0), color, max_w);
+        // (A name from search results has a path in it: shortened from the
+        // start, as paths are.)
+        let sep = match &self.target {
+            Target::RemoteFile { .. } => "/",
+            Target::Note { title, .. } => name_sep(title),
+            _ => std::path::MAIN_SEPARATOR_STR,
+        };
+        let (galley, cut) = crate::panel::elide_name(ui, name, FontId::proportional(15.0), color, false, max_w, sep);
         let name_rect = Rect::from_min_size(pos2(header.left() + 12.0, y - galley.size().y / 2.0), galley.size());
         painter.galley(name_rect.min, galley, color);
         // The folder it is in: in a window nothing else says (the quick
         // view has its list beside it). Shortened from the left if need be;
         // the whole path shows when hovered, in both.
-        let (path, sep) = match &self.target {
-            Target::File { path, .. } => (path.as_str(), std::path::MAIN_SEPARATOR_STR),
-            Target::RemoteFile { path, .. } => (path.as_str(), "/"),
-            _ => return,
+        let path = match &self.target {
+            Target::File { path, .. } | Target::RemoteFile { path, .. } => path.as_str(),
+            _ => {
+                if cut {
+                    ui.interact(name_rect, id.with("path"), Sense::hover()).on_hover_text(name);
+                }
+                return;
+            }
         };
         let mut hover = name_rect;
         if look.in_window {
             let folder = parent_of(path);
             let room = max_w - name_rect.width() - 14.0;
             if !folder.is_empty() && room > 40.0 {
-                let galley = crate::panel::elide_start(ui, folder, FontId::proportional(12.5), theme.muted, room, sep);
+                let galley = crate::panel::elide_start(ui, folder, FontId::proportional(12.5), theme.muted, room);
                 let at = pos2(name_rect.right() + 14.0, y - galley.size().y / 2.0);
                 hover = hover.union(Rect::from_min_size(at, galley.size()));
                 painter.galley(at, galley, theme.muted);
@@ -3437,16 +3448,37 @@ fn rough(n: f64) -> String {
     }
 }
 
+/// The separator in a name from search results (`src\deep\x`), for
+/// shortening it from the start: the system's, or `/` (other plugins).
+fn name_sep(name: &str) -> &'static str {
+    if name.contains(std::path::MAIN_SEPARATOR) { std::path::MAIN_SEPARATOR_STR } else { "/" }
+}
+
 /// A message in the middle of the view; for screen readers, a label that
 /// can have the keyboard focus. Returns its id.
 fn note(ui: &Ui, p: &egui::Painter, body: Rect, theme: &Theme, title: &str, text: &str, uid: u64) -> egui::Id {
     let c = pos2(body.center().x, body.top() + (body.height() * 0.35).min(160.0));
-    if !title.is_empty() {
-        p.text(c - vec2(0.0, 12.0), Align2::CENTER_CENTER, title, FontId::proportional(15.0), theme.text);
-    }
-    p.text(c + vec2(0.0, 12.0), Align2::CENTER_CENTER, text, FontId::proportional(13.0), theme.faint);
+    let room = (body.width() - 32.0).max(20.0);
     let id = egui::Id::unique(("xcmd-viewer-note", uid));
-    ui.interact(body, id, Sense::click());
+    let response = ui.interact(body, id, Sense::click());
+    // The title (a name): on one line, cut short (…) if need be, and then
+    // in full on hover.
+    if !title.is_empty() {
+        let (g, cut) = crate::panel::elide_name(ui, title, FontId::proportional(15.0), theme.text, false, room, name_sep(title));
+        let at = c - vec2(g.size().x / 2.0, 12.0 + g.size().y / 2.0);
+        let shown = Rect::from_min_size(at, g.size());
+        p.galley(at, g, theme.text);
+        if cut && response.hover_pos().is_some_and(|q| shown.contains(q)) {
+            // (At the pointer: the response is the whole view's.)
+            response.on_hover_text_at_pointer(title);
+        }
+    }
+    // The text: wrapped, each line centred.
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), FontId::proportional(13.0), theme.faint, room);
+    job.halign = egui::Align::Center;
+    let g = ui.fonts_mut(|f| f.layout_job(job));
+    let first = ui.fonts_mut(|f| f.row_height(&FontId::proportional(13.0)));
+    p.galley(pos2(c.x, c.y + 12.0 - first / 2.0), g, theme.faint);
     ui.ctx().accesskit_node_builder(id, |b| {
         b.set_role(egui::accesskit::Role::Label);
         b.set_label(if title.is_empty() { text.to_owned() } else { format!("{title}. {text}") });

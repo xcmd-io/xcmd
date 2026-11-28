@@ -234,7 +234,8 @@ selection, quick search, the filter and sorting work as usual, and so do
 copy, move, delete and rename. An operation on items in several folders
 is sent once for each folder; copies and moves put them all into the
 destination folder itself. `Shift+Enter` shows the folder of the item
-under the cursor, with the cursor on it.
+under the cursor, with the cursor on it. `Ctrl+←` / `Ctrl+→` towards the other panel
+shows it there instead (an item inside an archive: the archive).
 
 Items found inside an archive are named through it
 (`src\data.zip\docs\readme.txt`). `Enter` (or `Shift+Enter`) on one opens

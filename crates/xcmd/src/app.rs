@@ -446,6 +446,20 @@ fn container_provider(name: &str) -> Option<&'static ContainerProvider> {
         .then_some(&CONTAINER_PROVIDERS[0])
 }
 
+/// Ctrl+← / Ctrl+→ on item `name` of search results (named with its
+/// folder below `root`, the folder searched: `src\app.rs`; an item inside
+/// an archive: the archive's name; `full`: its path). Towards the other
+/// panel: the item's own folder, at the item. Towards this panel (`here`):
+/// the folder searched, at the folder the item is in.
+fn found_item_place(root: &str, name: &str, full: &str, sep: &str, here: bool) -> (String, String) {
+    if here {
+        let top = name.split(sep).next().unwrap_or(name);
+        return (root.to_owned(), top.to_owned());
+    }
+    let folder = path::parent(full, sep).unwrap_or_else(|| root.to_owned());
+    (folder, path::file_name(full, sep))
+}
+
 pub(crate) fn is_zip_file(name: &str) -> bool {
     static RULES: std::sync::OnceLock<xcmd_protocol::ContainerRules> = std::sync::OnceLock::new();
     RULES.get_or_init(|| xcmd_plugin_zip::plugin_info().container.expect("ZIP container rules")).matches_name(name)
@@ -5022,21 +5036,36 @@ impl XcmdApp {
                 let under_cursor = match src.item(src.cursor) {
                     _ if to == a => None,
                     Some(Item::Up) => src.listing.parent.clone().or_else(|| path::parent(&src.listing.path, &src.sep)),
+                    // Search results: an item found inside an archive goes
+                    // to the archive's folder, at the archive.
+                    Some(Item::Row(r)) if src.results.as_ref().is_some_and(|f| f.archive_of(&r.entry.name).is_some()) => None,
                     Some(Item::Row(r)) if r.entry.is_dir() => Some(src.child_path(&r.entry.name)),
                     _ => None,
                 };
                 // The folder itself: with the cursor on the same item as there.
                 let (path, select) = match under_cursor {
                     Some(p) => (p, None),
-                    None => (src.listing.path.clone(), src.cursor_name()),
+                    None => match (&src.results, src.item(src.cursor)) {
+                        (Some(found), Some(Item::Row(r))) => {
+                            let name = found.archive_of(&r.entry.name).unwrap_or(&r.entry.name);
+                            let (path, select) = found_item_place(&src.listing.path, name, &src.child_path(name), &src.sep, to == a);
+                            (path, Some(select))
+                        }
+                        (Some(_), _) => (src.listing.path.clone(), None),
+                        _ => (src.listing.path.clone(), src.cursor_name()),
+                    },
                 };
                 if self.panel(to).plugin != plugin {
                     self.select_plugin_place(to, plugin, path, false);
                     if let Some(select) = select {
                         self.panel_mut(to).pending_select = Some(select);
                     }
-                } else if self.panel(to).listing.path != path {
+                } else if self.panel(to).listing.path != path || self.panel(to).in_search() {
+                    // (Showing search results there: they make way.)
                     self.navigate(to, path, select);
+                } else if let Some(select) = select {
+                    // Already there: the cursor goes to the item.
+                    self.panel_mut(to).select_name(&select);
                 }
             }
             CommandId::MirrorPanel => {
@@ -5784,7 +5813,6 @@ impl XcmdApp {
                         id: TaskId::Mount(p.uid),
                         title: "Opening archive".to_owned(),
                         path: path::join(&p.display_path(), &mount.name, &p.sep),
-                        sep: p.sep.clone(),
                         place: place.clone(),
                         progress: "Preparing".to_owned(),
                         started: mount.started,
@@ -5797,7 +5825,6 @@ impl XcmdApp {
                             id: TaskId::List(req),
                             title: "Reading folder".to_owned(),
                             path: p.display_path(),
-                            sep: p.sep.clone(),
                             place: place.clone(),
                             progress: fmt::plural(s.dirs + s.files, "item", "items"),
                             started,
@@ -5835,7 +5862,6 @@ impl XcmdApp {
                         id: TaskId::Size(*id),
                         title: format!("Calculating size of {folders}"),
                         path: p.display_path(),
-                        sep: p.sep.clone(),
                         place: place.clone(),
                         progress: format!("{}, {}", fmt::size(bytes), fmt::plural(files as usize, "file", "files")),
                         started,
@@ -5846,7 +5872,6 @@ impl XcmdApp {
                         id: TaskId::Details(p.uid),
                         title: details_title.clone(),
                         path: p.display_path(),
-                        sep: p.sep.clone(),
                         place,
                         progress: fmt::plural(files, "file", "files"),
                         started,
@@ -5856,12 +5881,10 @@ impl XcmdApp {
         }
         for o in &self.ops {
             if let Some(req) = o.req {
-                let sep = o.sep.clone();
                 out.push(TaskInfo {
                     id: TaskId::Job(req),
                     title: o.dlg.running_title(),
                     path: o.dlg.path.clone(),
-                    sep,
                     place: format!("{} window", o.dlg.op.verb()),
                     progress: o.dlg.progress_text(),
                     started: o.started,
@@ -5877,7 +5900,6 @@ impl XcmdApp {
                     id: TaskId::Find(p.uid),
                     title: "Finding files".to_owned(),
                     path: r.root.clone(),
-                    sep: p.sep.clone(),
                     place,
                     progress: r.progress_text(),
                     started: r.started(),
@@ -5889,7 +5911,6 @@ impl XcmdApp {
                 id: TaskId::Edit(task.id),
                 title: task.title,
                 path: task.path,
-                sep: task.sep,
                 place: "Copy for editing".to_owned(),
                 progress: task.progress,
                 started: task.started,
@@ -9001,6 +9022,19 @@ mod key_tests {
 
     fn ctrl() -> Modifiers {
         Modifiers { ctrl: true, command: true, ..Default::default() }
+    }
+
+    #[test]
+    fn ctrl_arrows_on_found_items_go_to_their_folder() {
+        let place = |name: &str, here| found_item_place("C:\\p", name, &path::join("C:\\p", name, "\\"), "\\", here);
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        assert_eq!(place("src\\deep\\y.rs", false), pair("C:\\p\\src\\deep", "y.rs"), "the other panel: its folder, at it");
+        assert_eq!(place("a.txt", false), pair("C:\\p", "a.txt"));
+        assert_eq!(place("src\\data.zip", false), pair("C:\\p\\src", "data.zip"), "inside an archive: at the archive");
+        assert_eq!(place("src\\deep\\y.rs", true), pair("C:\\p", "src"), "this panel: the folder searched");
+        assert_eq!(place("a.txt", true), pair("C:\\p", "a.txt"));
+        let unix = found_item_place("/", "etc/hosts", "/etc/hosts", "/", false);
+        assert_eq!(unix, pair("/etc", "hosts"));
     }
 
     #[test]

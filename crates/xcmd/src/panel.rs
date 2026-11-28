@@ -403,7 +403,7 @@ impl Panel {
         }
     }
 
-    fn select_name(&mut self, name: &str) -> bool {
+    pub(crate) fn select_name(&mut self, name: &str) -> bool {
         let pos = if name == UP_NAME && self.has_up() {
             Some(0)
         } else {
@@ -1007,8 +1007,16 @@ impl Panel {
         let status_w = 110.0;
         let path_w = (header.width() - 24.0 - status_w).max(40.0);
         let path_color = if active { theme.text } else { theme.muted };
-        let galley = elide_start(ui, &self.display_path(), FontId::proportional(15.0), path_color, path_w, &self.sep);
-        painter.galley(pos2(header.left() + 12.0, header.center().y - galley.size().y / 2.0), galley, path_color);
+        let shown_path = self.display_path();
+        let galley = elide_start(ui, &shown_path, FontId::proportional(15.0), path_color, path_w);
+        // Shortened (…): the whole path shows on hover.
+        let cut = galley.elided || galley.text() != shown_path.as_str();
+        let path_at = pos2(header.left() + 12.0, header.center().y - galley.size().y / 2.0);
+        let path_rect = Rect::from_min_size(path_at, galley.size());
+        painter.galley(path_at, galley, path_color);
+        if cut {
+            ui.interact(path_rect, Id::unique(("xcmd-path", self.uid)), Sense::hover()).on_hover_text(shown_path);
+        }
         let status_pos = pos2(header.right() - 12.0, header.center().y);
         if opening {
             let text = painter.text(status_pos, Align2::RIGHT_CENTER, "Opening…", FontId::proportional(12.0), theme.muted);
@@ -1787,13 +1795,20 @@ impl Panel {
         let meta_color = if marked { theme.selected_text } else { theme.muted };
         let meta_font = FontId::proportional(12.5);
 
+        // Where the name was cut short (…), if it was: the full name shows
+        // on hover there.
+        let name_cut: std::cell::Cell<Option<Rect>> = std::cell::Cell::new(None);
+        let sep = self.sep.clone();
         let draw_cell = |painter: &Painter, c: usize, cell: &Cell| {
             let (x0, x1) = (left + cell.x0, left + cell.x1);
             if cell.kind == ColumnType::Name {
                 item_icon(painter, pos2(x0 + 7.0, cy), theme, &name, is_dir);
                 let text = cells.get(c).map_or(name.as_str(), String::as_str);
                 let name_x = x0 + 22.0;
-                let galley = layout_line_styled(ui, text, FontId::proportional(13.5), text_color, hidden, (x1 - name_x).max(10.0));
+                let (galley, cut) = elide_name(ui, text, FontId::proportional(13.5), text_color, hidden, (x1 - name_x).max(10.0), &sep);
+                if cut {
+                    name_cut.set(Some(Rect::from_min_max(pos2(name_x, rect.top()), pos2(x1, rect.bottom()))));
+                }
                 painter.galley(pos2(name_x, cy - galley.size().y / 2.0), galley, text_color);
                 return;
             }
@@ -1814,6 +1829,10 @@ impl Panel {
             faded.set_opacity(0.55);
             draw_cell(&faded, c, &layout.cells[c]);
         }
+        let resp = match name_cut.get() {
+            Some(cut) if resp.hover_pos().is_some_and(|p| cut.contains(p)) => resp.on_hover_text(name.clone()),
+            _ => resp,
+        };
 
         ui.ctx().accesskit_node_builder(resp.id, |b| {
             b.set_role(accesskit::Role::ListBoxOption);
@@ -2154,22 +2173,47 @@ fn caret(painter: &Painter, x: f32, field: Rect, theme: &Theme) {
     painter.vline(x, field.center().y - h / 2.0..=field.center().y + h / 2.0, Stroke::new(1.5_f32, theme.accent));
 }
 
-/// Shortens a path from the left, by whole components: `…\dev\xcmd`.
-pub(crate) fn elide_start(ui: &Ui, text: &str, font: FontId, color: Color32, max_width: f32, sep: &str) -> Arc<Galley> {
-    let full = ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font.clone(), color));
+/// Shortens text from the left, keeping as much of its end as fits after
+/// the …, as [`elide_end`] keeps as much of its start: `…ev\xcmd`.
+pub(crate) fn elide_start(ui: &Ui, text: &str, font: FontId, color: Color32, max_width: f32) -> Arc<Galley> {
+    elide_start_styled(ui, text, font, color, false, max_width)
+}
+
+/// [`elide_start`], in italics if `italics`.
+fn elide_start_styled(ui: &Ui, text: &str, font: FontId, color: Color32, italics: bool, max_width: f32) -> Arc<Galley> {
+    let line = |s: &str| layout_line_styled(ui, s, font.clone(), color, italics, f32::INFINITY);
+    let full = line(text);
     if full.size().x <= max_width {
         return full;
     }
-    let mut rest = text;
-    while let Some(i) = rest.get(1..).and_then(|r| r.find(sep)).map(|i| i + 1) {
-        rest = &rest[i..];
-        let candidate = format!("…{rest}");
-        let g = ui.fonts_mut(|f| f.layout_no_wrap(candidate, font.clone(), color));
-        if g.size().x <= max_width {
-            return g;
-        }
+    // Where the part kept may start: after the first character, at most
+    // at the last. The longest that fits (the earliest start), found by
+    // halving; with not even one character, the last one anyway.
+    let starts: Vec<usize> = text.char_indices().map(|(i, _)| i).skip(1).collect();
+    let fits = |i: usize| line(&format!("…{}", &text[i..])).size().x <= max_width;
+    let (mut lo, mut hi) = (0, starts.len().saturating_sub(1));
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if fits(starts[mid]) { hi = mid } else { lo = mid + 1 }
     }
-    layout_line(ui, text, font, color, max_width)
+    match starts.get(lo) {
+        Some(&i) => line(&format!("…{}", &text[i..])),
+        None => layout_line_styled(ui, text, font.clone(), color, italics, max_width),
+    }
+}
+
+/// An item's name in `max_width`: one with a path in it (search results:
+/// `src\deep\y.rs`) shortened from the start, keeping its end, as paths
+/// are; any other cut short at its end. With whether it was
+/// shortened (then the full name is for a tooltip).
+pub(crate) fn elide_name(ui: &Ui, name: &str, font: FontId, color: Color32, italics: bool, max_width: f32, sep: &str) -> (Arc<Galley>, bool) {
+    let g = if !sep.is_empty() && name.contains(sep) {
+        elide_start_styled(ui, name, font, color, italics, max_width)
+    } else {
+        layout_line_styled(ui, name, font, color, italics, max_width)
+    };
+    let cut = g.elided || g.text() != name;
+    (g, cut)
 }
 
 pub(crate) fn spinner(p: &Painter, c: Pos2, r: f32, color: Color32, time: f64) {

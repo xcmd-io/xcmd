@@ -59,7 +59,6 @@ pub struct TaskInfo {
     pub title: String,
     /// What it works on (a path).
     pub path: String,
-    pub sep: String,
     /// Where, e.g. "Left panel, tab 2".
     pub place: String,
     /// Progress so far, e.g. "1 234 items".
@@ -415,7 +414,6 @@ fn tasks_ui(ui: &mut Ui, theme: &Theme, tasks: &[&TaskInfo], focus_first: bool, 
                     FontId::proportional(12.0),
                     theme.muted,
                     (text_w - place_w).max(20.0),
-                    &t.sep,
                 );
                 painter.galley(pos2(text_left + place_w, rect.top() + 26.0), g2, theme.muted);
 

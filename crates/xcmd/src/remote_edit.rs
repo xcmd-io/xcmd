@@ -79,7 +79,6 @@ struct Session {
     name: String,
     /// How messages name it (the path as the panel shows it).
     display: String,
-    sep: String,
     kind: Kind,
     /// The copy the editor works on.
     local: PathBuf,
@@ -131,7 +130,6 @@ pub struct EditTask {
     pub id: u64,
     pub title: String,
     pub path: String,
-    pub sep: String,
     pub progress: String,
     pub started: Instant,
 }
@@ -254,7 +252,6 @@ impl Edits {
         let pending = self.root.join(format!("{id}.pending"));
         let cancelled = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(AtomicU64::new(0));
-        let sep = host.info.sep.clone();
         let (tx, waker) = (self.tx.clone(), self.waker.clone());
         let job = (path.clone(), local.clone(), base.clone(), cancelled.clone(), progress.clone());
         let spawned = thread::Builder::new().name("xcmd-edit-download".into()).spawn(move || {
@@ -274,7 +271,6 @@ impl Edits {
             dir,
             name,
             display,
-            sep,
             kind,
             local,
             base,
@@ -512,7 +508,7 @@ impl Edits {
                     State::Saving => ("Saving", String::new()),
                     State::Watching => return None,
                 };
-                Some(EditTask { id, title: title.to_owned(), path: s.display.clone(), sep: s.sep.clone(), progress, started: s.started })
+                Some(EditTask { id, title: title.to_owned(), path: s.display.clone(), progress, started: s.started })
             })
             .collect()
     }
