@@ -5,7 +5,7 @@ A modern, cross-platform, open-source dual-pane file manager written in Rust.
 * **Plugins are external processes.** Their content comes from plugins for the
   local file system, S3, or ZIP archives; FTP can follow. A plugin is
   any executable speaking a small JSON-lines protocol over stdin/stdout, so
-  you can write one in any language ([protocol](docs/PROTOCOL.md),
+  you can write one in any language ([protocol](crates/xcmd-protocol/README.md),
   [Python example](examples/plugins/listdir.py)).
 * **Fast by design.** Listings stream in batches. Revisited folders show
   their cached contents at once while they are re-read, and the fresh items
@@ -259,7 +259,7 @@ xcmd says why in the status bar.
 file as an archive (see [ZIP archives](#zip-archives-in-development)).
 
 For plugins whose paths are local files (`"local":true` in their
-`hello`, see [the protocol](docs/PROTOCOL.md#hello--handshake-always-first-id-0))
+`hello`, see [the protocol](crates/xcmd-protocol/README.md#hello--handshake-always-first-id-0))
 the file itself is opened. A file of another plugin (SFTP, S3, an entry of a
 ZIP archive) is downloaded to a temporary copy first, which is opened, and
 saving the copy writes it back, as for [editing](#editing-files).
@@ -573,7 +573,7 @@ shown without their extension while the Ext column is visible; folders and
 dot-files are never split. Click a column header to sort by it, or use the
 palette's "Sort by …" commands. When a panel is too narrow, columns are
 dropped from the end and the Name column keeps at least 160 px, showing full
-names again if Ext was dropped. See [the protocol](docs/PROTOCOL.md#columns).
+names again if Ext was dropped. See [the protocol](crates/xcmd-protocol/README.md#columns).
 
 You choose which columns are shown, in what order and how wide:
 
@@ -1148,7 +1148,8 @@ button; any click, key or wheel turn stops it.
 
 ```
 crates/
-  xcmd-protocol      wire types + tiny dependency-free JSON (shared by host and Rust plugins)
+  xcmd-protocol      wire types + tiny dependency-free JSON (shared by host and Rust plugins); README.md
+                     is the plugin protocol
   xcmd-core          GUI-independent core: plugin host, listing model (merge/sort/filter), LRU dir cache,
                      the viewer's model (block reads, line map)
   xcmd-plugin-local  local file system plugin (lib + standalone binary); PE version reader
@@ -1156,7 +1157,7 @@ crates/
   xcmd-plugin-sftp   SSH/SFTP plugin with saved connections and OS credentials
   xcmd-plugin-zip    ZIP archive engine and container provider (in development)
   xcmd               the egui/eframe application
-docs/PROTOCOL.md     plugin protocol
+docs/                website and documentation
 assets/              application icon: icon.svg (source), icon-small.svg (16–32 px),
                      png/ (16–1024 px), icon.ico (Windows), icon.icns (macOS)
 examples/plugins/    plugins in other languages

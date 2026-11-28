@@ -5,7 +5,7 @@
 //! terminated). Requests go to the plugin's stdin, responses come back on its
 //! stdout; stderr is free for logging. Long operations stream several
 //! responses for one request and finish with `done` or `error`. See
-//! `docs/PROTOCOL.md` for the full description.
+//! `README.md` for the full description.
 
 pub mod json;
 

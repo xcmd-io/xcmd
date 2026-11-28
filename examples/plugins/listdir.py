@@ -7,7 +7,7 @@ stdout. Try it in place of the built-in local plugin:
     XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 
 This example handles requests one at a time (no streaming in parallel, no
-cancellation) to stay short; see docs/PROTOCOL.md for the full contract.
+cancellation) to stay short; see crates/xcmd-protocol/README.md for the full contract.
 """
 import json
 import os
