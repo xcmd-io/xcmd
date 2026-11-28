@@ -1139,14 +1139,24 @@ fn shell_key(name: &str, connection: &Connection) -> String {
     format!("{name}:{:x}", digest.finalize())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuietShell {
+    Bash,
+    Zsh,
+}
+
 struct ShellPrompt {
     cwd: xcmd_core::shell::Prompt,
     control: xcmd_core::shell::Prompt,
-    quiet_cd: bool,
-    /// Readline has printed the prompt (and switched off echo) since the
+    quiet_cd: Option<QuietShell>,
+    /// The line editor has started (and switched off echo) since the
     /// last directory report, so quiet control input is safe to send.
     ready: bool,
     pending_cd: Option<String>,
+    zsh_payload: Option<Vec<u8>>,
+    zsh_input_ready: bool,
+    zsh_control_active: bool,
+    deferred_input: Vec<u8>,
 }
 
 impl ShellPrompt {
@@ -1154,16 +1164,20 @@ impl ShellPrompt {
         Self {
             cwd: xcmd_core::shell::Prompt::new("XCMD_SHELL"),
             control: xcmd_core::shell::Prompt::new("XCMD_SHELL_CD"),
-            quiet_cd: false,
+            quiet_cd: None,
             ready: false,
             pending_cd: None,
+            zsh_payload: None,
+            zsh_input_ready: false,
+            zsh_control_active: false,
+            deferred_input: Vec::new(),
         }
     }
 
     /// Input for a directory change, or `None` while quiet control waits for
-    /// readline's prompt.
+    /// the line editor's prompt.
     fn cd(&mut self, path: String) -> Option<Vec<u8>> {
-        if !self.quiet_cd {
+        if self.quiet_cd.is_none() {
             return Some(format!("cd -- {}\r", xcmd_core::shell::quote(&path)).into_bytes());
         }
         self.pending_cd = Some(path);
@@ -1173,12 +1187,37 @@ impl ShellPrompt {
     /// Sends at most one quiet change per prompt; a newer request replaces
     /// one still waiting.
     fn ready_cd(&mut self) -> Option<Vec<u8>> {
+        if self.zsh_input_ready {
+            self.zsh_input_ready = false;
+            return self.zsh_payload.take();
+        }
         if !self.ready {
             return None;
         }
         let path = self.pending_cd.take()?;
         self.ready = false;
-        Some(xcmd_core::shell::bash_cd(&path))
+        if self.quiet_cd == Some(QuietShell::Zsh) {
+            self.zsh_payload = Some(
+                format!("{}\n", base64::engine::general_purpose::STANDARD.encode(path)).into_bytes()
+            );
+            self.zsh_control_active = true;
+            Some(xcmd_core::shell::QUIET_CD_KEY.as_bytes().to_vec())
+        } else {
+            Some(xcmd_core::shell::quiet_cd(&path))
+        }
+    }
+
+    // Keep user input out of the Zsh widget's control payload.
+    fn ready_input(&mut self) -> Option<Vec<u8>> {
+        if !self.zsh_control_active || !self.ready {
+            return None;
+        }
+        self.zsh_control_active = false;
+        if self.deferred_input.is_empty() {
+            return None;
+        }
+        self.ready = false;
+        Some(std::mem::take(&mut self.deferred_input))
     }
 }
 
@@ -1202,14 +1241,25 @@ fn shell_markers(id: u64, name: &str, chunk: &[u8], prompt: &mut ShellPrompt) ->
         let mode = base64::engine::general_purpose::STANDARD
             .decode(value)
             .map_err(|_| Failure::new("shell", "Invalid shell directory control encoding"))?;
-        if mode != b"bash" && mode != b"ready" {
-            return Err(Failure::new(
+        match mode.as_slice() {
+            b"bash" => {
+                prompt.quiet_cd = Some(QuietShell::Bash);
+                prompt.ready = false;
+            }
+            b"zsh" => {
+                prompt.quiet_cd = Some(QuietShell::Zsh);
+                prompt.ready = false;
+            }
+            b"ready" if prompt.quiet_cd.is_some() => prompt.ready = true,
+            b"input" if prompt.quiet_cd == Some(QuietShell::Zsh)
+                && prompt.zsh_payload.is_some() => {
+                prompt.zsh_input_ready = true;
+            }
+            _ => return Err(Failure::new(
                 "shell",
                 "Invalid shell directory control mode",
-            ));
+            )),
         }
-        prompt.quiet_cd = true;
-        prompt.ready = mode == b"ready";
     }
     for value in prompt.cwd.feed(chunk) {
         prompt.ready = false;
@@ -1304,7 +1354,14 @@ async fn shell(path: &str, cols: u16, rows: u16, clients: &Clients, job: &mut Jo
                         if data.len() > 16384 { return Err(Failure::new("shell", "Shell input chunk is too large")); }
                         let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| Failure::new("shell", "Invalid shell input encoding"))?;
                         if bytes.len() > 8192 { return Err(Failure::new("shell", "Shell input chunk is too large")); }
-                        network(channel.data_bytes(bytes)).await?;
+                        if prompt.zsh_control_active {
+                            if prompt.deferred_input.len() + bytes.len() > 65536 {
+                                return Err(Failure::new("shell", "Too much terminal input while changing directory"));
+                            }
+                            prompt.deferred_input.extend_from_slice(&bytes);
+                        } else {
+                            network(channel.data_bytes(bytes)).await?;
+                        }
                     }
                     Some(Request::ShellResize { cols, rows, .. }) => {
                         if cols == 0 || rows == 0 { return Err(Failure::new("shell", "Terminal dimensions must be positive")); }
@@ -1327,6 +1384,9 @@ async fn shell(path: &str, cols: u16, rows: u16, clients: &Clients, job: &mut Jo
                 message = channel.wait() => match message {
                     Some(russh::ChannelMsg::Data { data } | russh::ChannelMsg::ExtendedData { data, .. }) => {
                         shell_output(job.id, name, &data, &mut prompt)?;
+                        if let Some(bytes) = prompt.ready_input() {
+                            network(channel.data_bytes(bytes)).await?;
+                        }
                         if let Some(bytes) = prompt.ready_cd() {
                             network(channel.data_bytes(bytes)).await?;
                         }
@@ -1364,6 +1424,30 @@ mod fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zsh_directory_control_waits_for_the_widget_before_sending_the_path() {
+        let mut prompt = ShellPrompt::new();
+        shell_markers(1, "server", b"\x1b]1337;SetUserVar=XCMD_SHELL_CD=enNo\x07", &mut prompt).unwrap();
+        assert!(prompt.cd("/one ' \u{17d}".into()).is_none());
+        shell_markers(1, "server", b"\x1b]1337;SetUserVar=XCMD_SHELL_CD=cmVhZHk=\x07", &mut prompt).unwrap();
+        assert_eq!(prompt.ready_cd().unwrap(), xcmd_core::shell::QUIET_CD_KEY.as_bytes());
+        assert!(prompt.ready_cd().is_none());
+        assert!(prompt.cd("/new".into()).is_none());
+        shell_markers(1, "server", b"\x1b]1337;SetUserVar=XCMD_SHELL_CD=aW5wdXQ=\x07", &mut prompt).unwrap();
+        let payload = prompt.ready_cd().unwrap();
+        assert_eq!(payload, format!("{}\n", base64::engine::general_purpose::STANDARD.encode("/one ' \u{17d}")).as_bytes());
+        assert!(prompt.ready_cd().is_none());
+        prompt.deferred_input.extend_from_slice(b"typed input");
+        shell_markers(1, "server", b"\x1b]1337;SetUserVar=XCMD_SHELL_CD=cmVhZHk=\x07", &mut prompt).unwrap();
+        assert_eq!(prompt.ready_input().unwrap(), b"typed input");
+        assert!(prompt.ready_cd().is_none());
+        shell_markers(1, "server", b"\x1b]1337;SetUserVar=XCMD_SHELL_CD=cmVhZHk=\x07", &mut prompt).unwrap();
+        assert_eq!(prompt.ready_cd().unwrap(), xcmd_core::shell::QUIET_CD_KEY.as_bytes());
+        shell_markers(1, "server", b"\x1b]1337;SetUserVar=XCMD_SHELL_CD=aW5wdXQ=\x07", &mut prompt).unwrap();
+        assert_eq!(prompt.ready_cd().unwrap(), b"L25ldw==\n");
+        assert!(shell_markers(1, "server", b"\x1b]1337;SetUserVar=XCMD_SHELL_CD=aW5wdXQ=\x07", &mut prompt).is_err());
+    }
 
     #[test]
     fn paths_stay_in_virtual_namespace_and_child_names_are_safe() {

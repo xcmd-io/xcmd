@@ -186,6 +186,11 @@ pub struct LocalTerminal {
     integration: Option<tempfile::TempDir>,
     marker: String,
     powershell_quiet_cd: bool,
+    zsh_quiet_cd: bool,
+    zsh_cd_ready: bool,
+    zsh_cd_payload: Option<Vec<u8>>,
+    zsh_deferred_input: Vec<egui::Event>,
+    input: Option<mpsc::SyncSender<Vec<u8>>>,
     cmd_prompt: CmdPrompt,
     rows: u16,
     cols: u16,
@@ -277,6 +282,11 @@ impl LocalTerminal {
             integration: None,
             marker: String::new(),
             powershell_quiet_cd: false,
+            zsh_quiet_cd: false,
+            zsh_cd_ready: false,
+            zsh_cd_payload: None,
+            zsh_deferred_input: Vec::new(),
+            input: None,
             cmd_prompt: CmdPrompt::new("unused"),
             rows: 24,
             cols: 80,
@@ -384,7 +394,7 @@ impl LocalTerminal {
             }
         });
         let terminal_writer = PtyWriter {
-            input: input_tx,
+            input: input_tx.clone(),
             output: terminal_output,
             ctx: ctx.clone(),
         };
@@ -413,6 +423,11 @@ impl LocalTerminal {
             cmd_prompt: CmdPrompt::new(&marker),
             marker,
             powershell_quiet_cd: false,
+            zsh_quiet_cd: false,
+            zsh_cd_ready: false,
+            zsh_cd_payload: None,
+            zsh_deferred_input: Vec::new(),
+            input: Some(input_tx),
             rows: 24,
             cols: 80,
             ready: false,
@@ -522,7 +537,33 @@ impl LocalTerminal {
                     && value == "ready"
                 {
                     self.powershell_quiet_cd = true;
+                } else if self.shell == Shell::Zsh && name == format!("{}_CD", self.marker) {
+                    if value == "zsh" {
+                        self.zsh_quiet_cd = true;
+                    } else if value == "ready" && self.zsh_quiet_cd {
+                        self.zsh_cd_ready = true;
+                    } else if value == "input" && self.zsh_quiet_cd {
+                        match self.zsh_cd_payload.take() {
+                            Some(payload) => {
+                                if let Err(e) = self.input.as_ref()
+                                    .expect("local shell input")
+                                    .try_send(payload)
+                                {
+                                    self.error = Some(format!("Cannot change shell directory: {e}"));
+                                }
+                            }
+                            None => {
+                                self.error = Some("Unexpected Zsh directory control request".into());
+                            }
+                        }
+                    }
                 }
+            }
+        }
+        if self.sent.is_none() && !self.zsh_deferred_input.is_empty() {
+            let events = std::mem::take(&mut self.zsh_deferred_input);
+            if let Err(error) = self.input(&events) {
+                self.error = Some(error);
             }
         }
         if drained == 32 {
@@ -564,6 +605,9 @@ impl LocalTerminal {
 
     fn prompt(&mut self, path: String) -> Option<String> {
         self.prompt_reported = true;
+        if self.shell == Shell::Zsh {
+            self.zsh_cd_ready = false;
+        }
         if self.prompt_seen && !self.ready {
             self.dirty = false;
         }
@@ -608,6 +652,22 @@ impl LocalTerminal {
             self.terminal
                 .key_down(KeyCode::Function(12), KeyModifiers::CTRL | KeyModifiers::ALT)
                 .map_err(|e| format!("Cannot change shell directory: {e:#}"))?;
+            self.ready = false;
+            self.sent = Some(path);
+            return Ok(());
+        }
+        if self.shell == Shell::Zsh && self.zsh_quiet_cd {
+            if !self.zsh_cd_ready {
+                return Ok(());
+            }
+            self.input.as_ref()
+                .expect("local shell input")
+                .try_send(xcmd_core::shell::QUIET_CD_KEY.as_bytes().to_vec())
+                .map_err(|e| format!("Cannot change shell directory: {e}"))?;
+            self.zsh_cd_payload = Some(
+                format!("{}\n", STANDARD.encode(path.as_bytes())).into_bytes()
+            );
+            self.zsh_cd_ready = false;
             self.ready = false;
             self.sent = Some(path);
             return Ok(());
@@ -714,6 +774,10 @@ impl LocalTerminal {
     }
 
     pub fn input(&mut self, events: &[egui::Event]) -> Result<(), String> {
+        if self.shell == Shell::Zsh && self.sent.is_some() {
+            self.zsh_deferred_input.extend_from_slice(events);
+            return Ok(());
+        }
         // Enter runs the command: what follows is its output, not the command
         // (Shift+Enter adds a line to it in PowerShell).
         if events.iter().any(|e| {
@@ -1192,12 +1256,46 @@ fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f32 {
 }
 
 fn same_path(a: &str, b: &str) -> bool {
-    if cfg!(windows) {
-        a.replace('/', "\\")
-            .eq_ignore_ascii_case(&b.replace('/', "\\"))
-    } else {
+    #[cfg(windows)]
+    {
+        let a = a.replace('/', "\\");
+        let b = b.replace('/', "\\");
+        if a.eq_ignore_ascii_case(&b) {
+            return true;
+        }
+        match (long_windows_path(&a), long_windows_path(&b)) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
         a == b
     }
+}
+
+#[cfg(windows)]
+fn long_windows_path(path: &str) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLongPathNameW(short: *const u16, long: *mut u16, length: u32) -> u32;
+    }
+
+    let path: Vec<u16> = std::ffi::OsStr::new(path).encode_wide().chain(Some(0)).collect();
+    // SAFETY: path is NUL-terminated; a null output buffer requests its required size.
+    let size = unsafe { GetLongPathNameW(path.as_ptr(), std::ptr::null_mut(), 0) };
+    if size == 0 {
+        return None;
+    }
+    let mut buffer = vec![0; size as usize];
+    // SAFETY: buffer has the requested capacity, and both pointers remain valid.
+    let written = unsafe { GetLongPathNameW(path.as_ptr(), buffer.as_mut_ptr(), size) };
+    if written == 0 || written >= size {
+        return None;
+    }
+    String::from_utf16(&buffer[..written as usize]).ok()
 }
 
 fn terminal_key(key: egui::Key, modifiers: egui::Modifiers) -> Option<KeyCode> {
@@ -1692,6 +1790,26 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn short_windows_path(path: &Path) -> String {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetShortPathNameW(long: *const u16, short: *mut u16, length: u32) -> u32;
+        }
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: wide is NUL-terminated; a null output buffer requests its required size.
+        let size = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+        assert_ne!(size, 0, "{}", io::Error::last_os_error());
+        let mut buffer = vec![0; size as usize];
+        // SAFETY: buffer has the requested capacity, and both pointers remain valid.
+        let written = unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), size) };
+        assert!(written > 0 && written < size, "{}", io::Error::last_os_error());
+        String::from_utf16(&buffer[..written as usize]).unwrap()
+    }
+
+    #[cfg(windows)]
     #[test]
     fn powershell_sync_waits_until_command_finishes() {
         let base = tempfile::tempdir().unwrap();
@@ -1730,6 +1848,7 @@ mod tests {
             term.cwd,
             term.error
         );
+        assert!(term.error.is_none(), "error={:?}", term.error);
         assert!(term.pending.is_none());
         let screen = term.terminal.screen();
         let output = screen
@@ -1743,10 +1862,11 @@ mod tests {
         term.sync().unwrap();
         wait_for(&mut term, |term| term.ready && term.sent.is_none());
         assert!(same_path(term.cwd.as_deref().unwrap(), base.path().to_str().unwrap()));
-        term.pending = Some(target.to_str().unwrap().to_owned());
+        term.pending = Some(short_windows_path(&target));
         term.sync().unwrap();
         wait_for(&mut term, |term| term.ready && term.sent.is_none());
         assert!(same_path(term.cwd.as_deref().unwrap(), target.to_str().unwrap()));
+        assert!(term.error.is_none(), "error={:?}", term.error);
         let missing = base.path().join("missing");
         term.pending = Some(missing.to_str().unwrap().to_owned());
         term.sync().unwrap();
@@ -1762,6 +1882,24 @@ mod tests {
             term.cwd.as_deref().unwrap(),
             base.path().to_str().unwrap()
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_path_accepts_short_windows_names_without_matching_other_directories() {
+        let base = tempfile::tempdir().unwrap();
+        let target = base.path().join("long directory name");
+        let other = base.path().join("another directory");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let short = short_windows_path(&target);
+        let target = target.to_str().unwrap();
+        assert!(same_path(&short, target), "short={short}, target={target}");
+        assert!(!same_path(&short, other.to_str().unwrap()));
+        assert!(!same_path(&short, base.path().join("missing").to_str().unwrap()));
+        if short.eq_ignore_ascii_case(target) {
+            eprintln!("Short names are unavailable on this volume");
+        }
     }
 
     #[cfg(windows)]
@@ -1843,7 +1981,14 @@ mod tests {
         for vi in [false, true] {
             let home = tempfile::tempdir().unwrap();
             if vi {
-                std::fs::write(home.path().join(".bashrc"), "set -o vi\n").unwrap();
+                let decode = if cfg!(target_os = "macos") { "-D" } else { "-d" };
+                let bashrc = format!(
+                    "set -o vi\n\
+                     base64() {{ if [ \"${{1-}}\" = -d ]; then return 1; \
+                     elif [ \"${{1-}}\" = -D ]; then shift; command base64 {decode} \"$@\"; \
+                     else command base64 \"$@\"; fi; }}\n"
+                );
+                std::fs::write(home.path().join(".bashrc"), bashrc).unwrap();
             }
             let target = home.path().join("quiet ' quote $HOME");
             std::fs::create_dir(&target).unwrap();
@@ -1938,6 +2083,20 @@ mod tests {
             writer.flush().unwrap();
             let path = wait_ready("Directory change prompt", &mut output, &mut quiet);
             assert!(path.ends_with("/quiet ' quote $HOME"), "{path}");
+            if !cfg!(windows) {
+                let newline = home.path().join("quiet newline\n");
+                std::fs::create_dir(&newline).unwrap();
+                writer
+                    .write_all(&xcmd_core::shell::bash_cd(newline.to_str().unwrap()))
+                    .unwrap();
+                writer.flush().unwrap();
+                let path = wait_ready("Newline directory prompt", &mut output, &mut quiet);
+                assert!(path.ends_with("/quiet newline\n"), "{path:?}");
+                writer.write_all(&xcmd_core::shell::bash_cd(&target)).unwrap();
+                writer.flush().unwrap();
+                let path = wait_ready("Return directory prompt", &mut output, &mut quiet);
+                assert!(path.ends_with("/quiet ' quote $HOME"), "{path}");
+            }
             writer
                 .write_all(&xcmd_core::shell::bash_cd(&format!("{target}/missing")))
                 .unwrap();
@@ -1999,6 +2158,225 @@ mod tests {
                 "Directory errors must remain visible: {output}"
             );
         }
+    }
+
+    #[test]
+    fn zsh_changes_directory_quietly_for_local_and_remote_shells() {
+        if cfg!(windows) {
+            return;
+        }
+        let zsh = ["/bin/zsh", "/usr/bin/zsh"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|path| path.is_file());
+        let Some(zsh) = zsh else {
+            eprintln!("Skipping Zsh PTY test: zsh unavailable");
+            return;
+        };
+        struct StopChild(Box<dyn Child + Send + Sync>);
+        impl Drop for StopChild {
+            fn drop(&mut self) {
+                if self.0.try_wait().unwrap().is_none() {
+                    self.0.kill().unwrap();
+                }
+            }
+        }
+        for remote in [false, true] {
+            for vi in [false, true] {
+                let home = tempfile::tempdir().unwrap();
+                let integration = tempfile::tempdir().unwrap();
+                let target = home.path().join("quotes ' $HOME \u{17d}\n");
+                std::fs::create_dir(&target).unwrap();
+                let decode = if cfg!(target_os = "macos") { "-D" } else { "-d" };
+                let base64 = if vi {
+                    format!(
+                        "base64() {{ if [ \"${{1-}}\" = -d ]; then return 1; \
+                         elif [ \"${{1-}}\" = -D ]; then shift; command base64 {decode} \"$@\"; \
+                         else command base64 \"$@\"; fi; }}\n"
+                    )
+                } else {
+                    String::new()
+                };
+                std::fs::write(
+                    home.path().join(".zshrc"),
+                    format!(
+                        "PS1='TEST> '\nfunction original_init {{ printf CUSTOM_INIT; }}\n\
+                         zle -N zle-line-init original_init\nbindkey -{}\n{base64}",
+                        if vi { "v" } else { "e" },
+                    ),
+                ).unwrap();
+                let mut command = CommandBuilder::new(&zsh);
+                command.cwd(home.path());
+                command.env("HOME", home.path());
+                command.env("TERM", "xterm-256color");
+                if remote {
+                    command.env("SHELL", &zsh);
+                    command.env("ZDOTDIR", home.path());
+                    command.args(["-c", &xcmd_core::shell::remote_command(home.path().to_str().unwrap(), "test")]);
+                } else {
+                    configure_shell(&mut command, Shell::Zsh, integration.path(), "test").unwrap();
+                    command.env("XCMD_ZDOTDIR", home.path());
+                }
+                let pair = native_pty_system().openpty(PtySize {
+                    rows: 24,
+                    cols: 200,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                }).unwrap();
+                let mut reader = pair.master.try_clone_reader().unwrap();
+                let mut writer = pair.master.take_writer().unwrap();
+                let mut child = StopChild(pair.slave.spawn_command(command).unwrap());
+                drop(pair.slave);
+                let (tx, rx) = mpsc::channel();
+                thread::spawn(move || {
+                    let mut bytes = [0; 8192];
+                    loop {
+                        match reader.read(&mut bytes) {
+                            Ok(0) => break,
+                            Ok(n) if tx.send(bytes[..n].to_vec()).is_ok() => {}
+                            _ => break,
+                        }
+                    }
+                });
+                let mut cwd = xcmd_core::shell::Prompt::new("test");
+                let mut control = xcmd_core::shell::Prompt::new("test_CD");
+                let mut output = Vec::new();
+                let mut last_path = String::new();
+                let mut advertised = false;
+                let mut wait_control = |expected: &[u8], output: &mut Vec<u8>, last_path: &mut String| {
+                    loop {
+                        let bytes = rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|error| {
+                            panic!("Zsh control {expected:?}: {error}; output={}", String::from_utf8_lossy(output))
+                        });
+                        output.extend_from_slice(&bytes);
+                        for piece in bytes.split_inclusive(|&b| b == 7 || b == b'\\') {
+                            for value in cwd.feed(piece) {
+                                *last_path = String::from_utf8(STANDARD.decode(value).unwrap()).unwrap();
+                            }
+                            for value in control.feed(piece) {
+                                let value = STANDARD.decode(value).unwrap();
+                                if value == b"zsh" {
+                                    advertised = true;
+                                }
+                                if value == expected {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                };
+                wait_control(b"ready", &mut output, &mut last_path);
+                assert!(output.windows(b"CUSTOM_INIT".len()).any(|s| s == b"CUSTOM_INIT"));
+                if vi {
+                    writer.write_all(b"\x1b").unwrap();
+                    writer.flush().unwrap();
+                    thread::sleep(Duration::from_millis(700));
+                }
+                for path in [&target, &home.path().join("missing"), &target] {
+                    writer.write_all(xcmd_core::shell::QUIET_CD_KEY.as_bytes()).unwrap();
+                    writer.flush().unwrap();
+                    wait_control(b"input", &mut output, &mut last_path);
+                    let payload = format!("{}\n", STANDARD.encode(path.to_str().unwrap()));
+                    writer.write_all(payload.as_bytes()).unwrap();
+                    writer.flush().unwrap();
+                    wait_control(b"ready", &mut output, &mut last_path);
+                    assert_eq!(last_path, target.to_str().unwrap());
+                }
+                drop(wait_control);
+                assert!(advertised, "Zsh must advertise quiet directory control");
+                if vi {
+                    writer.write_all(b"i").unwrap();
+                }
+                writer.write_all(b"print -r -- XCMD_RESULT:$PWD; fc -l; exit\r").unwrap();
+                writer.flush().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    if let Some(status) = child.0.try_wait().unwrap() {
+                        assert!(status.success());
+                        break;
+                    }
+                    if let Ok(bytes) = rx.recv_timeout(Duration::from_millis(100)) {
+                        output.extend_from_slice(&bytes);
+                    }
+                    assert!(Instant::now() < deadline, "Zsh did not exit");
+                }
+                drop(pair.master);
+                while let Ok(bytes) = rx.recv_timeout(Duration::from_secs(1)) {
+                    output.extend_from_slice(&bytes);
+                }
+                let mut terminal = Terminal::new(
+                    TerminalSize { rows: 24, cols: 200, ..Default::default() },
+                    Arc::new(Config),
+                    "xcmd",
+                    "test",
+                    Box::new(io::sink()),
+                );
+                terminal.advance_bytes(&output);
+                let screen = terminal.screen();
+                let text = screen
+                    .lines_in_phys_range(0..screen.scrollback_rows() + screen.physical_rows)
+                    .iter()
+                    .map(|line| line.as_str().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(text.contains("XCMD_RESULT:") && text.contains("quotes ' $HOME"), "{text}");
+                assert!(!text.contains(&STANDARD.encode(target.to_str().unwrap())), "{text}");
+                assert!(!text.contains("cd --"), "{text}");
+                assert!(text.to_lowercase().contains("no such file or directory"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn local_zsh_sync_waits_for_the_widget_and_preserves_input() {
+        if cfg!(windows) {
+            return;
+        }
+        let Some(zsh) = ["/bin/zsh", "/usr/bin/zsh"].into_iter()
+            .map(PathBuf::from).find(|path| path.is_file()) else {
+            eprintln!("Skipping local Zsh test: zsh unavailable");
+            return;
+        };
+        let base = tempfile::tempdir().unwrap();
+        let target = base.path().join("quotes ' $HOME \u{17d}\n");
+        std::fs::create_dir(&target).unwrap();
+        let mut term = LocalTerminal::spawn_shell(
+            base.path().to_str().unwrap(), egui::Context::default(), zsh,
+        ).unwrap();
+        wait_for(&mut term, |term| term.ready && term.zsh_quiet_cd && term.zsh_cd_ready);
+        term.input(&[egui::Event::Text("unfinished".into())]).unwrap();
+        term.pending = Some(target.to_str().unwrap().to_owned());
+        term.sync().unwrap();
+        assert!(term.sent.is_none(), "must not overwrite unfinished input");
+        term.input(&[egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]).unwrap();
+        wait_for(&mut term, |term| term.ready && term.zsh_cd_ready);
+        term.sync().unwrap();
+        term.input(&[egui::Event::Text("print buffered".into())]).unwrap();
+        wait_for(&mut term, |term| term.ready && term.sent.is_none() && term.zsh_cd_ready);
+        assert_eq!(term.cwd.as_deref(), target.to_str());
+        assert!(term.error.is_none(), "error={:?}", term.error);
+        assert!(term.pending.is_none());
+        wait_for(&mut term, |term| {
+            let screen = term.terminal.screen();
+            screen.lines_in_phys_range(0..screen.scrollback_rows() + screen.physical_rows)
+                .iter().any(|line| line.as_str().contains("print buffered"))
+        });
+        let screen = term.terminal.screen();
+        let output = screen
+            .lines_in_phys_range(0..screen.scrollback_rows() + screen.physical_rows)
+            .iter()
+            .map(|line| line.as_str().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!output.contains(&STANDARD.encode(target.to_str().unwrap())), "{output}");
+        assert!(!output.contains("__xcmd_dir"), "{output}");
+        assert!(output.contains("print buffered"), "{output}");
     }
 
     #[cfg(windows)]

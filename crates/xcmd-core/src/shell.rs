@@ -20,12 +20,17 @@ pub fn bashrc(marker: &str, windows: bool) -> String {
     )
 }
 
-pub const BASH_CD_KEY: &str = "\x1b[9001~";
+pub const QUIET_CD_KEY: &str = "\x1b[9001~";
+pub const BASH_CD_KEY: &str = QUIET_CD_KEY;
 
 pub fn bash_cd(path: &str) -> Vec<u8> {
+    quiet_cd(path)
+}
+
+pub fn quiet_cd(path: &str) -> Vec<u8> {
     use base64::Engine;
     format!(
-        "{BASH_CD_KEY}{}\n",
+        "{QUIET_CD_KEY}{}\n",
         base64::engine::general_purpose::STANDARD.encode(path)
     )
     .into_bytes()
@@ -40,8 +45,9 @@ fn remote_bashrc(marker: &str) -> String {
          __xcmd_cd() {{\n\
            local __xcmd_encoded __xcmd_dir\n\
            if IFS= read -rs -t 5 __xcmd_encoded; then\n\
-             if __xcmd_dir=$(printf %s \"$__xcmd_encoded\" | base64 -d); then\n\
-               builtin cd -- \"$__xcmd_dir\"\n\
+             if __xcmd_dir=$(printf %s \"$__xcmd_encoded\" | base64 -d 2>/dev/null && printf .) ||\n\
+                __xcmd_dir=$(printf %s \"$__xcmd_encoded\" | base64 -D 2>/dev/null && printf .); then\n\
+               builtin cd -- \"${{__xcmd_dir%.}}\"\n\
              else printf '%s\\n' 'xcmd: invalid directory control data' >&2; fi\n\
            else printf '%s\\n' 'xcmd: directory control input timed out' >&2; fi\n\
            __xcmd_prompt\n\
@@ -64,11 +70,41 @@ pub fn fish_init(marker: &str) -> String {
     format!("function __xcmd_prompt --on-event fish_prompt; set -l s $status; printf '\\e]1337;SetUserVar={marker}=%s\\a' (printf %s $PWD | base64 | string join ''); return $s; end")
 }
 
+/// ZLE may buffer input after a key sequence, so the widget requests its
+/// payload only once it is ready to read directly from the terminal.
 pub fn zshrc(marker: &str) -> String {
     format!(
         "ZDOTDIR=$XCMD_ZDOTDIR\nif [[ -f \"$ZDOTDIR/.zshrc\" ]]; then source \"$ZDOTDIR/.zshrc\"; fi\n\
          __xcmd_prompt() {{ local s=$?; printf '\\033]1337;SetUserVar={marker}=%s\\007' \"$(printf %s \"$PWD\" | base64 | tr -d '\\n')\"; return \"$s\"; }}\n\
-         precmd_functions+=(__xcmd_prompt)\n"
+         precmd_functions+=(__xcmd_prompt)\n\
+         __xcmd_cd() {{\n\
+           local __xcmd_encoded __xcmd_dir __xcmd_char\n\
+           local -i __xcmd_complete=0\n\
+           printf '\\033]1337;SetUserVar={marker}_CD=aW5wdXQ=\\007'\n\
+           while read -rsk 1 -t 5 __xcmd_char; do\n\
+             if [[ $__xcmd_char == $'\\n' || $__xcmd_char == $'\\r' ]]; then __xcmd_complete=1; break; fi\n\
+             __xcmd_encoded+=$__xcmd_char\n\
+           done\n\
+           if (( __xcmd_complete )); then\n\
+             if __xcmd_dir=$(printf %s \"$__xcmd_encoded\" | base64 -d 2>/dev/null && printf .) ||\n\
+                __xcmd_dir=$(printf %s \"$__xcmd_encoded\" | base64 -D 2>/dev/null && printf .); then\n\
+               builtin cd -- \"${{__xcmd_dir%.}}\"\n\
+             else printf '%s\\n' 'xcmd: invalid directory control data' >&2; fi\n\
+           else printf '%s\\n' 'xcmd: directory control input timed out' >&2; fi\n\
+           __xcmd_prompt\n\
+           zle reset-prompt\n\
+           printf '\\033]1337;SetUserVar={marker}_CD=cmVhZHk=\\007'\n\
+         }}\n\
+         __xcmd_line_init() {{\n\
+           if (( $+widgets[__xcmd_previous_line_init] )); then zle __xcmd_previous_line_init; fi\n\
+           printf '\\033]1337;SetUserVar={marker}_CD=cmVhZHk=\\007'\n\
+         }}\n\
+         if (( $+widgets[zle-line-init] )); then zle -A zle-line-init __xcmd_previous_line_init; fi\n\
+         if [[ -o zle ]] && zle -N __xcmd_cd &&\n\
+            bindkey -M emacs '\\e[9001~' __xcmd_cd && bindkey -M viins '\\e[9001~' __xcmd_cd &&\n\
+            bindkey -M vicmd '\\e[9001~' __xcmd_cd && zle -N zle-line-init __xcmd_line_init; then\n\
+           printf '\\033]1337;SetUserVar={marker}_CD=enNo\\007'\n\
+         else printf '%s\\n' 'xcmd: quiet directory synchronization is unavailable' >&2; fi\n"
     )
 }
 

@@ -69,9 +69,11 @@ host key. Each saved connection has its own terminal. The application uses
 a generic plugin-shell protocol; SSH configuration and authentication stay
 inside the plugin. Changing a connection's configuration selects a new shell.
 **Restart terminal shell** restarts only the currently selected shell.
-With remote Bash, automatic directory changes use a quiet key binding:
-they do not echo `cd` commands or add them to shell history. Other remote
-shells still use visible directory-change commands.
+Remote Bash and local or remote Zsh use a quiet key binding for automatic
+directory changes: they do not echo `cd` commands or add them to shell
+history. They reserve `Esc [ 9001 ~` in the line editor. If the binding
+cannot be installed, the shell warns and falls back to visible commands.
+Other remote shells still use visible directory-change commands.
 Local PowerShell also changes directory quietly when PSReadLine is available;
 it reserves `Ctrl+Alt+F12` for synchronization. If PSReadLine is unavailable,
 the shell warns and falls back to visible commands.
