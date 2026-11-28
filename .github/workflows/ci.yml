@@ -1,13 +1,11 @@
 name: CI
 
-# Manual only for now: run it from the Actions tab on main (prerelease) or on a
-# release/* tag (release). Uncomment the triggers below to automate it.
 on:
-  # push:
-  #   branches: [main]
-  #   tags: ["release/*"]
-  # pull_request:
-  #   branches: [main]
+  push:
+    branches: [main]
+    tags: ["release/*"]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
