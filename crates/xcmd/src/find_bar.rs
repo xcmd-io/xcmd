@@ -255,7 +255,7 @@ impl FindBar {
         let mut text = match (self.files, self.folders) {
             (true, false) => "Files",
             (false, true) => "Folders",
-            _ => "All",
+            _ => "Files and folders",
         }
         .to_owned();
         if self.archives && self.archives_ok {

@@ -418,6 +418,30 @@ const CONTAINER_PROVIDERS: &[ContainerProvider] = &[
     ContainerProvider { key: "zip" },
 ];
 const MAX_MOUNT_DEPTH: usize = 8;
+/// How thick a splitter's line is, while it is pointed at or dragged:
+/// the whole gap between the panels.
+const SPLITTER_LINE: f32 = 4.0;
+/// How long a splitter is pointed at before its line shows (as VS Code's
+/// sashes do); while dragged, at once.
+const SPLITTER_HOVER_DELAY: f64 = 0.3;
+
+/// Whether the splitter `key` shows its line (in the active border's
+/// colour): while it is dragged, or once it has been pointed at (`over`)
+/// for [`SPLITTER_HOVER_DELAY`]. The cursor changes at once regardless.
+fn splitter_lit(ctx: &egui::Context, key: &'static str, over: bool, dragging: bool) -> bool {
+    let id = egui::Id::unique((key, "since"));
+    if !over {
+        ctx.data_mut(|d| d.remove::<f64>(id));
+        return dragging;
+    }
+    let now = ctx.input(|i| i.time);
+    let since = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || now));
+    let waited = now - since;
+    if waited < SPLITTER_HOVER_DELAY {
+        ctx.request_repaint_after(Duration::from_secs_f64(SPLITTER_HOVER_DELAY - waited));
+    }
+    dragging || waited >= SPLITTER_HOVER_DELAY
+}
 
 fn splitter_drag_id() -> egui::Id {
     egui::Id::unique("xcmd-splitter-drag")
@@ -6156,11 +6180,9 @@ impl eframe::App for XcmdApp {
             }
             if split.over || split.dragging {
                 ctx.set_cursor_icon(CursorIcon::ResizeVertical);
-                // Same colours as the panel borders: inactive on hover, active while dragging.
-                let color = if split.dragging { theme.border_active } else { theme.border };
-                if !self.terminal_expanded {
-                    terminal_line = Some((grip.center().y, color));
-                }
+            }
+            if splitter_lit(ctx, "xcmd-terminal-splitter-hover", split.over, split.dragging) && !self.terminal_expanded {
+                terminal_line = Some((grip.center().y, theme.border_active));
             }
         }
 
@@ -6245,10 +6267,10 @@ impl eframe::App for XcmdApp {
                     }
                     if over || dragging {
                         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                    }
+                    if splitter_lit(ui.ctx(), "xcmd-splitter-hover", over, dragging) {
                         let x = split_rect.center().x;
-                        // Same colours as the panel borders: inactive on hover, active while dragging.
-                        let color = if dragging { theme.border_active } else { theme.border };
-                        ui.painter().vline(x, full.top() + 4.0..=full.bottom() - 4.0, Stroke::new(2.0_f32, color));
+                        ui.painter().vline(x, full.top() + 4.0..=full.bottom() - 4.0, Stroke::new(SPLITTER_LINE, theme.border_active));
                     }
                     for (i, rect) in rects.into_iter().enumerate() {
                         let mut col = ui.new_child(UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
@@ -6314,7 +6336,7 @@ impl eframe::App for XcmdApp {
         // is on top of their edges (see the panels' splitter).
         if let Some(grip) = terminal_grip {
             if let Some((y, color)) = terminal_line {
-                ui.painter().hline(region.left() + 4.0..=region.right() - 4.0, y, Stroke::new(2.0_f32, color));
+                ui.painter().hline(region.left() + 4.0..=region.right() - 4.0, y, Stroke::new(SPLITTER_LINE, color));
             }
             let _ = ui.interact(grip, egui::Id::unique("xcmd-terminal-splitter"), Sense::click_and_drag());
         }

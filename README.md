@@ -189,8 +189,8 @@ Windows-1250 too. Folders don't match when there is text to look for. It
 works with any plugin that can read files, and inside archives; files
 that can't be read are counted with the folders that couldn't.
 
-**Find** is a list of checkboxes, and shows which are checked (`All, in
-archives`; *All* is files and folders):
+**Find** is a list of checkboxes, and shows which are checked (`Files and
+folders, in archives`):
 
 * **Files** and **Folders**: what to find (at least one of them);
 * **In archives**: ZIP files found are searched too, as folders. Each
