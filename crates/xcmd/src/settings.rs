@@ -40,6 +40,8 @@ pub struct Settings {
     pub editor: String,
     /// Bookmarks, in the order the drive menu shows them (Ctrl+D).
     pub bookmarks: Vec<Bookmark>,
+    /// Names searched for in Find files (Alt+F7), the latest first.
+    pub find_names: Vec<String>,
 }
 
 /// A name for a location: a plugin (by id) and a path in it, as the
@@ -150,6 +152,7 @@ impl Default for Settings {
             columns: BTreeMap::new(),
             editor: String::new(),
             bookmarks: Vec::new(),
+            find_names: Vec::new(),
         }
     }
 }
@@ -279,6 +282,10 @@ impl Settings {
         if let Some(values) = app.get("bookmarks").and_then(toml::Value::as_array) {
             s.bookmarks = values.iter().filter_map(toml::Value::as_table).filter_map(Bookmark::from_table).collect();
         }
+        if let Some(values) = app.get("find_names").and_then(toml::Value::as_array) {
+            s.find_names = values.iter().filter_map(toml::Value::as_str).filter(|n| !n.is_empty()).map(str::to_owned).collect();
+            s.find_names.truncate(crate::find_bar::HISTORY);
+        }
         s.window = string("window").and_then(WindowGeometry::parse);
         let number = |key: &str| app.get(key).and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)));
         if let Some(v) = number("zoom").filter(|v| v.is_finite()) { s.zoom = v.clamp(MIN_ZOOM as f64, MAX_ZOOM as f64) as f32; }
@@ -316,6 +323,10 @@ impl Settings {
         if !self.bookmarks.is_empty() {
             let bookmarks = self.bookmarks.iter().map(|b| toml::Value::Table(b.to_table())).collect();
             app.insert("bookmarks".into(), toml::Value::Array(bookmarks));
+        }
+        if !self.find_names.is_empty() {
+            let names = self.find_names.iter().map(|n| toml::Value::from(n.as_str())).collect();
+            app.insert("find_names".into(), toml::Value::Array(names));
         }
         app.insert("active_panel".into(), (if self.active_panel == 1 { "right" } else { "left" }).into());
         app.insert("split".into(), (self.split as f64).into());
@@ -481,6 +492,15 @@ mod tests {
     }
 
     #[test]
+    fn find_names_round_trip() {
+        let s = Settings { find_names: vec!["*.rs | target/".into(), "report".into()], ..Settings::default() };
+        let mut table = toml::Table::new();
+        table.insert("app".into(), s.to_table().into());
+        assert_eq!(Settings::from_config(&table).unwrap().find_names, s.find_names);
+        assert!(!Settings::default().to_table().contains_key("find_names"));
+    }
+
+    #[test]
     fn default_bookmark_names() {
         use super::default_bookmark_name as name;
         assert_eq!(name(r"C:\Home\dev"), "dev");
@@ -523,6 +543,7 @@ mod tests {
             editor: r#""C:\Program Files\Notepad++\notepad++.exe" -multiInst %f"#.into(),
             // The old settings.ini had none; their TOML is tested below.
             bookmarks: Vec::new(),
+            find_names: Vec::new(),
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
         let mut table = toml::Table::new();

@@ -12,6 +12,7 @@
 //! * [`select`] — selecting items by wildcard pattern.
 //! * [`search`] — quick search and the panel filter: matching names as typed.
 //! * [`edit`] — the one-line text of the search box, with a caret and a selection.
+//! * [`find`] — Find files (Alt+F7): what to look for, and the search below folders.
 //! * [`view`] — the file viewer's model: reading parts of files, the line map.
 
 pub mod cache;
@@ -21,6 +22,7 @@ pub mod cross_transfer;
 pub mod fmt;
 pub mod shell;
 pub mod edit;
+pub mod find;
 pub mod host;
 pub mod listing;
 pub mod local_move;

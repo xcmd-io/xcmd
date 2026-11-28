@@ -14,6 +14,7 @@ use xcmd_core::cache::DirCache;
 use xcmd_core::columns::{can_hide, ColumnPrefs, ColumnSets};
 use xcmd_core::host::{HostEvent, PluginHost, Waker};
 use xcmd_core::listing::{split_ext, Columns, FolderSize, Listing, LoadState, Row, Sort};
+use xcmd_core::find::Criteria;
 use xcmd_core::path;
 use xcmd_core::view::source::{ByteSource, LocalFile, PluginFile};
 use xcmd_core::select::Pattern;
@@ -26,6 +27,7 @@ use crate::panel::{ColumnSetMenu, DragItems, EditKey, Item, Move, Panel, PanelAc
 use crate::placement::{Restorer, WindowGeometry};
 use crate::op_dlg::{Destination, Op, OpAction, OpDialog, Question, Several, Stage, TRANSFER_WIDTH, TRASH};
 use crate::dialog::{DialogWindow, WindowEnv};
+use crate::find_bar::{BarAction, FindBar, FindResults};
 use crate::owner;
 use crate::prompt::{folder_preview, Prompt, PromptOutcome, PromptText};
 use crate::remote_edit::{Edits, Kind as EditKind, Opening, Outcome as EditOutcome};
@@ -247,6 +249,81 @@ struct OpenOp {
     started: Instant,
     /// Copy, Move: the names the finished items have at the destination.
     arrived: Vec<String>,
+    /// The items by the folder they are in: one, unless they were found by
+    /// Find files (`names` are then paths relative to `dir`). The request
+    /// is sent for each in turn.
+    groups: Vec<OpGroup>,
+    /// The group being worked on.
+    group: usize,
+    /// While a group's request is made: `dir`, `names` and `folders` of the
+    /// whole operation (they are the group's meanwhile).
+    whole: Option<(String, Vec<String>, Vec<String>)>,
+}
+
+/// The items of an operation that are in one folder.
+struct OpGroup {
+    /// The folder.
+    dir: String,
+    /// It relative to the operation's folder (`""`: that folder itself).
+    sub: String,
+    /// The items' names in it.
+    names: Vec<String>,
+    /// Those of them that are folders.
+    folders: Vec<String>,
+}
+
+/// `names` of folder `dir` (`folders` of them folders), by the folder they
+/// are in: a name with a separator (an item Find files found) is in a
+/// folder below `dir`. In the order of `names`.
+fn op_groups(dir: &str, names: &[String], folders: &[String], sep: &str) -> Vec<OpGroup> {
+    let mut groups: Vec<OpGroup> = Vec::new();
+    for name in names {
+        let (sub, base) = match name.rfind(sep) {
+            Some(i) => (&name[..i], &name[i + sep.len()..]),
+            None => ("", name.as_str()),
+        };
+        let folder = folders.contains(name);
+        let k = match groups.iter().position(|g| g.sub == sub) {
+            Some(k) => k,
+            None => {
+                let gdir = if sub.is_empty() { dir.to_owned() } else { path::join(dir, sub, sep) };
+                groups.push(OpGroup { dir: gdir, sub: sub.to_owned(), names: Vec::new(), folders: Vec::new() });
+                groups.len() - 1
+            }
+        };
+        groups[k].names.push(base.to_owned());
+        if folder {
+            groups[k].folders.push(base.to_owned());
+        }
+    }
+    groups
+}
+
+impl OpenOp {
+    /// `dir`, `names` and `folders` become the current group's, for making
+    /// its request.
+    fn enter_group(&mut self) {
+        let Some(g) = self.groups.get(self.group) else { return };
+        if self.groups.len() == 1 && g.sub.is_empty() {
+            return; // all in one folder: as they are
+        }
+        let (dir, names, folders) = (g.dir.clone(), g.names.clone(), g.folders.clone());
+        let dir = std::mem::replace(&mut self.dir, dir);
+        let names = std::mem::replace(&mut self.names, names);
+        let folders = std::mem::replace(&mut self.folders, folders);
+        self.whole = Some((dir, names, folders));
+    }
+
+    fn leave_group(&mut self) {
+        if let Some((dir, names, folders)) = self.whole.take() {
+            (self.dir, self.names, self.folders) = (dir, names, folders);
+        }
+    }
+
+    /// The current group's folder relative to the operation's (`""`: the same).
+    fn sub(&self) -> &str {
+        self.groups.get(self.group).map_or("", |g| g.sub.as_str())
+    }
 }
 
 /// One side of the window: its tabs and which one is shown.
@@ -398,6 +475,10 @@ pub struct XcmdApp {
     archive_edits: HashMap<u64, (usize, String, Vec<usize>)>,
     archive_cancel: HashMap<u64, Arc<AtomicBool>>,
     mounting: HashMap<u64, Mounting>,
+    /// Where to go in an archive being opened (by tab uid): its folder (as
+    /// names from the archive's root) and the item to put the cursor on.
+    /// For an item Find files found inside the archive.
+    mount_targets: HashMap<u64, (Vec<String>, String)>,
     waker: Waker,
     cache: DirCache<CacheKey>,
     sides: [Side; 2],
@@ -635,6 +716,7 @@ impl XcmdApp {
             archive_edits: HashMap::new(),
             archive_cancel: HashMap::new(),
             mounting: HashMap::new(),
+            mount_targets: HashMap::new(),
             edits: Edits::new(waker.clone()),
             edit_saves: HashMap::new(),
             new_files: HashMap::new(),
@@ -1219,13 +1301,20 @@ impl XcmdApp {
         // Rows move between panel and cache instead of being copied.
         let placeholder = Listing::new(path.clone(), None, panel.sort.clone(), self.show_hidden, columns.clone());
         let old = std::mem::replace(&mut panel.listing, placeholder);
-        let worth_keeping = old.row_count() > 0 || old.state == LoadState::Complete;
-        let cached = if old_plugin == plugin && old.path == path {
+        // Search results are no folder's items: never cached nor reused.
+        // Going to another folder closes the Find files bar; going anywhere,
+        // this folder too (read again), ends showing a search's results.
+        let was_results = panel.results.take().is_some();
+        if changed || was_results {
+            panel.find_bar = None;
+        }
+        let worth_keeping = !was_results && (old.row_count() > 0 || old.state == LoadState::Complete);
+        let cached = if !was_results && old_plugin == plugin && old.path == path {
             // Refresh: start from our own rows.
             worth_keeping.then(|| old.into_cached())
         } else {
             let target = (plugin, path.clone());
-            let cached = if other.plugin == plugin && other.listing.path == path {
+            let cached = if other.plugin == plugin && other.listing.path == path && !other.in_search() {
                 Some(other.listing.to_cached()) // only copy: the other panel shows it
             } else {
                 self.cache.take(&target)
@@ -1372,7 +1461,7 @@ impl XcmdApp {
             replacement.mount_name = self.mount_parents[plugin].as_ref().map(|parent| parent.name.clone());
             replacement.mount_path = self.mount_parents[plugin].as_ref().map(|parent| parent.display.clone());
             let old = std::mem::replace(self.panel_mut(side), replacement);
-            if old.listing.row_count() > 0 || old.listing.state == LoadState::Complete {
+            if !old.in_search() && (old.listing.row_count() > 0 || old.listing.state == LoadState::Complete) {
                 self.cache.put((old.plugin, old.listing.path.clone()), old.listing.into_cached());
             }
             self.sides[side].opener = None;
@@ -1408,7 +1497,7 @@ impl XcmdApp {
             Pending::Mkdir { .. } | Pending::Rename { .. } | Pending::Op { .. } | Pending::Roots(_) => true,
         });
         let path = closed.listing.path.clone();
-        if closed.listing.row_count() > 0 || closed.listing.state == LoadState::Complete {
+        if !closed.in_search() && (closed.listing.row_count() > 0 || closed.listing.state == LoadState::Complete) {
             self.cache.put((closed.plugin, path.clone()), closed.listing.into_cached());
         }
         let saved = SavedTab::new(path, closed.sort.clone()).with_plugin(&closed.plugin_key).with_column_set(closed.column_set.as_deref());
@@ -1555,6 +1644,9 @@ impl XcmdApp {
     }
 
     fn open_at_cursor(&mut self, idx: usize) {
+        if let Some(name) = self.panel(idx).cursor_name().filter(|n| self.found_in_archive(idx, n)) {
+            return self.open_in_archive(idx, &name);
+        }
         let p = self.panel(idx);
         let target = match p.item(p.cursor) {
             Some(Item::Up) => None,
@@ -1580,10 +1672,18 @@ impl XcmdApp {
         };
         let name = row.entry.name.clone();
         let dir = panel.listing.path.clone();
+        let cursor = panel.cursor_name();
+        self.open_container(idx, dir, name, cursor);
+    }
+
+    /// Opens file `name` of folder `dir` (the folder side `idx`'s tab is
+    /// in, or going to) with the container provider for it, as Enter on it
+    /// does. `cursor`: where the cursor goes back to if that fails.
+    fn open_container(&mut self, idx: usize, dir: String, name: String, cursor: Option<String>) {
+        let panel = self.panel(idx);
         let file = path::join(&dir, &name, &panel.sep);
         let uid = panel.uid;
         let plugin = panel.plugin;
-        let cursor = panel.cursor_name();
         let display = path::join(&panel.display_path(), &name, &panel.sep);
         let Some(source_host) = self.hosts[plugin].clone() else {
             return self.toast("Source plugin is not available");
@@ -1675,6 +1775,7 @@ impl XcmdApp {
             old.cancelled.store(true, Ordering::Release);
         }
         let cancelled = Arc::new(AtomicBool::new(false));
+        self.mount_targets.remove(&uid);
         self.mounting.insert(uid, Mounting { cancelled: cancelled.clone(), name: name.clone(), cursor, started: Instant::now() });
         let parent = MountParent { plugin, dir, name: name.clone(), display, depth, revision: None, command: Some(ContainerCommand::capture(&command)) };
         let tx = self.mount_tx.clone();
@@ -1736,6 +1837,7 @@ impl XcmdApp {
                 continue;
             }
             self.mounting.remove(&mount.uid);
+            let target = self.mount_targets.remove(&mount.uid);
             changed = true;
             if mount.cancelled.load(Ordering::Acquire) {
                 continue;
@@ -1756,7 +1858,15 @@ impl XcmdApp {
                     self.plugin_errors.push(None);
                     self.plugin_keys.push(mount.provider);
                     self.mount_parents.push(Some(mount.parent));
-                    self.navigate_plugin(side, tab, plugin, root, None, None);
+                    // Opened for an item found in it: at the item.
+                    let (path, select) = match target {
+                        Some((folders, item)) => {
+                            let sep = self.hosts[plugin].as_ref().map_or_else(|| "/".to_owned(), |h| h.info.sep.clone());
+                            (folders.iter().fold(root, |dir, name| path::join(&dir, name, &sep)), Some(item))
+                        }
+                        None => (root, None),
+                    };
+                    self.navigate_plugin(side, tab, plugin, path, None, select);
                     let suffix = if self.archive_root(plugin).is_some() { "" } else { " read-only" };
                     self.toast(format!("{name} opened{suffix}"));
                 }
@@ -1795,6 +1905,9 @@ impl XcmdApp {
     /// file of a plugin whose paths aren't local is edited in a copy, which
     /// is written back each time it is saved (see `remote_edit`).
     fn edit_command(&mut self) {
+        if self.refuse_archive_items(self.active) {
+            return;
+        }
         let a = self.active;
         let p = self.panel(a);
         let (name, dir) = match p.item(p.cursor) {
@@ -2260,6 +2373,9 @@ impl XcmdApp {
     }
 
     fn go_up(&mut self, idx: usize) {
+        if self.panel(idx).in_search() {
+            return self.leave_search(idx);
+        }
         let p = self.panel(idx);
         let cur = p.listing.path.clone();
         if cur == p.sep {
@@ -2291,6 +2407,11 @@ impl XcmdApp {
     }
 
     fn refresh(&mut self, idx: usize) {
+        // Search results: searched again.
+        if let Some(r) = &self.panel(idx).results {
+            let (criteria, names, description, selection) = (r.criteria.clone(), r.names.clone(), r.description.clone(), r.selection.clone());
+            return self.search_in_tab(idx, criteria, names, description, selection);
+        }
         let p = self.panel(idx);
         let (path, name) = (p.listing.path.clone(), p.cursor_name());
         self.navigate(idx, path, name);
@@ -2570,11 +2691,13 @@ impl XcmdApp {
                 if op.is_transfer() {
                     o.arrived.push(to.unwrap_or_else(|| name.clone()));
                 }
+                // The name in the tab: with its folder, for an item found.
+                let (root, tab_name) = (o.dir.clone(), path::join(o.sub(), &name, &o.sep));
                 if op == Op::Copy {
                     // Done with it: no longer selected.
                     if let Some((s, t)) = self.tab_index(uid) {
                         let p = &mut self.sides[s].tabs[t];
-                        if p.listing.path == dir && p.selected.remove(&name) {
+                        if p.listing.path == root && p.selected.remove(&tab_name) {
                             p.refresh();
                         }
                     }
@@ -2777,6 +2900,10 @@ impl XcmdApp {
     /// also asks for the rest, a few batches at a time.
     fn request_details(&mut self) {
         for p in self.sides.iter_mut().map(|s| s.cur_mut()) {
+            // Items found below the folder: not asked for (yet).
+            if p.in_search() {
+                continue;
+            }
             let Some(host) = &self.hosts[p.plugin] else { continue };
             if !self.columns[p.plugin].has_lazy() {
                 continue;
@@ -2852,6 +2979,12 @@ impl XcmdApp {
     /// What the viewer would show for the item under side `side`'s cursor.
     fn cursor_target(&self, side: usize) -> viewer::Target {
         let p = self.panel(side);
+        if let Some(Item::Row(r)) = p.item(p.cursor).filter(|i| matches!(i, Item::Row(r) if self.found_in_archive(side, &r.entry.name))) {
+            return viewer::Target::Note {
+                title: r.entry.name.clone(),
+                text: "Items found inside archives can't be viewed from search results; press Enter to open the archive".to_owned(),
+            };
+        }
         match p.item(p.cursor) {
             Some(Item::Row(r)) if r.entry.is_dir() => {
                 let size = r.folder_size.as_ref().filter(|s| s.complete).and_then(|s| Some((s.bytes.as_i64()?, s.files)));
@@ -2972,9 +3105,215 @@ impl XcmdApp {
         }
     }
 
+    /// Alt+F7: opens the Find files bar in the active tab, expanded and
+    /// filled in with the names searched for last; the list stays as it is
+    /// until a search starts. With the bar open: expands it and gives it the
+    /// keyboard (the items found stay until another search starts).
+    fn start_find(&mut self) {
+        self.palette.close();
+        let a = self.active;
+        let tab = self.sides[a].current;
+        if let Some(bar) = self.sides[a].tabs[tab].find_bar.as_mut() {
+            return bar.expand();
+        }
+        let history = self.settings.find_names.clone();
+        let p = &self.sides[a].tabs[tab];
+        let archives_ok = self.hosts[p.plugin].as_ref().is_some_and(|h| h.info.local || h.info.supports(op::READ));
+        let names = history.first().cloned().unwrap_or_default();
+        let bar = FindBar::new(p.uid, p.listing.path.clone(), names, history, archives_ok);
+        self.sides[a].tabs[tab].find_bar = Some(bar);
+    }
+
+    /// Something done in the Find files bar of side `side`'s tab.
+    fn find_bar_action(&mut self, side: usize, action: BarAction) {
+        match action {
+            BarAction::Find { mut criteria, names, description, selected } => {
+                // Hidden items: found if the panels show them.
+                criteria.hidden = self.show_hidden;
+                if !names.is_empty() {
+                    let history = &mut self.settings.find_names;
+                    history.retain(|h| *h != names);
+                    history.insert(0, names.clone());
+                    history.truncate(crate::find_bar::HISTORY);
+                    self.mark_settings_dirty();
+                    let history = self.settings.find_names.clone();
+                    for bar in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()).filter_map(|t| t.find_bar.as_mut()) {
+                        bar.set_history(history.clone());
+                    }
+                }
+                // In selection: the items selected now (in the list's order).
+                let selection = selected.then(|| {
+                    let p = self.panel(side);
+                    (0..p.listing.len())
+                        .filter_map(|i| p.listing.get(i))
+                        .filter(|r| p.selected.contains(&r.entry.name))
+                        .map(|r| r.entry.clone())
+                        .collect::<Vec<Entry>>()
+                });
+                self.search_in_tab(side, criteria, names, description, selection);
+            }
+            BarAction::Stop => {
+                if let Some(r) = &self.panel(side).results {
+                    r.stop();
+                }
+            }
+            BarAction::Leave => self.leave_search(side),
+            BarAction::Forget(name) => {
+                self.settings.find_names.retain(|h| *h != name);
+                self.mark_settings_dirty();
+                let history = self.settings.find_names.clone();
+                for bar in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()).filter_map(|t| t.find_bar.as_mut()) {
+                    bar.set_history(history.clone());
+                }
+            }
+        }
+    }
+
+    /// Searches the folder side `side`'s tab shows (or searched, when it
+    /// shows a search already), and shows the items found in its list.
+    fn search_in_tab(&mut self, side: usize, criteria: Criteria, names: String, description: String, selection: Option<Vec<Entry>>) {
+        let tab = self.sides[side].current;
+        let plugin = self.sides[side].tabs[tab].plugin;
+        let Some(host) = self.hosts[plugin].clone() else {
+            return self.toast(format!("{} plugin is not available", self.plugin_keys[plugin]));
+        };
+        let (waker, show_hidden, archives) = (self.waker.clone(), self.show_hidden, self.find_archives());
+        let p = &mut self.sides[side].tabs[tab];
+        let Some(root) = p.search_root() else { return };
+        // The folder's own reading stops.
+        if let Some(req) = p.list_req.take() {
+            host.cancel(req);
+            self.pending.remove(&req);
+        }
+        let was_results = p.results.take().is_some(); // stops a search still running
+        let (columns, sort) = (p.listing.columns().clone(), p.sort.clone());
+        let placeholder = Listing::new(root.clone(), None, sort.clone(), show_hidden, columns.clone());
+        let old = std::mem::replace(&mut p.listing, placeholder);
+        p.selected.clear();
+        p.reset(Listing::new(root.clone(), None, sort, show_hidden, columns), None);
+        p.results = Some(FindResults::start(host, root.clone(), criteria, names, description, selection, Some(archives), waker));
+        // A folder's items (not results) go to the cache, to be there again
+        // when the results go.
+        if !was_results && (old.row_count() > 0 || old.state == LoadState::Complete) {
+            self.cache.put((plugin, old.path.clone()), old.into_cached());
+        }
+        self.announce(format!("Searching {root}"));
+    }
+
+    /// How Find files opens the archives it finds: with their provider, as
+    /// Enter on one does; a local one straight from its file (searching
+    /// only reads it), another plugin's by reading parts of it.
+    fn find_archives(&self) -> xcmd_core::find::Archives {
+        let waker = self.waker.clone();
+        xcmd_core::find::Archives {
+            is_archive: is_zip_file,
+            open: Arc::new(move |source: Arc<PluginHost>, file: String, cancelled: Arc<AtomicBool>| {
+                // The provider: chosen by the name and the first bytes, as
+                // Enter chooses it.
+                let name = path::file_name(&file, &source.info.sep);
+                let mut bytes: Box<dyn ByteSource> = if source.info.local {
+                    Box::new(LocalFile::open(std::path::Path::new(&file))?)
+                } else {
+                    Box::new(PluginFile::open(source.clone(), file.clone(), cancelled.clone())?)
+                };
+                let mut prefix = vec![0; bytes.len().min(4096) as usize];
+                let count = bytes.read_at(0, &mut prefix)?;
+                prefix.truncate(count);
+                drop(bytes);
+                let (_, mut command) = crate::containers::find(&name, &prefix, &cancelled)?;
+                if source.info.local {
+                    // (Searching only reads it: no snapshot.)
+                    command.arg(&file);
+                    PluginHost::spawn_cancellable(command, waker.clone(), &cancelled)
+                } else {
+                    let file = PluginFile::open(source, file, cancelled.clone())?;
+                    PluginHost::spawn_with_ranges(command, file, cancelled, waker.clone())
+                }
+            }),
+        }
+    }
+
+    /// Item `name` of side `side`'s tab was found inside an archive.
+    fn found_in_archive(&self, side: usize, name: &str) -> bool {
+        self.panel(side).results.as_ref().is_some_and(|r| r.archive_of(name).is_some())
+    }
+
+    /// What the command would act on in side `side`'s tab (the selection,
+    /// or the item under the cursor) has items found inside archives, which
+    /// can't be changed from search results: said, and true.
+    fn refuse_archive_items(&mut self, side: usize) -> bool {
+        let p = self.panel(side);
+        let Some(r) = &p.results else { return false };
+        if !p.targets().iter().any(|(n, _)| r.archive_of(n).is_some()) {
+            return false;
+        }
+        self.toast("Items found inside archives can't be changed from search results; press Enter on one to open its archive");
+        true
+    }
+
+    /// Enter on item `name`, found inside an archive: the tab opens the
+    /// archive (as Enter on it does), at the item, with the cursor on it.
+    fn open_in_archive(&mut self, idx: usize, name: &str) {
+        let p = self.panel(idx);
+        let Some(archive) = p.results.as_ref().and_then(|r| r.archive_of(name)).map(str::to_owned) else { return };
+        let (root, sep) = (p.search_root().unwrap_or_default(), p.sep.clone());
+        let file = path::join(&root, &archive, &sep);
+        let Some(dir) = path::parent(&file, &sep) else { return };
+        let archive_name = path::file_name(&file, &sep);
+        // The item in the archive: the folders to it, and its name.
+        let inner = name.strip_prefix(archive.as_str()).unwrap_or(name).trim_start_matches(sep.as_str());
+        let mut folders: Vec<String> = inner.split(sep.as_str()).map(str::to_owned).collect();
+        let item = folders.pop().unwrap_or_default();
+        let uid = self.panel(idx).uid;
+        self.navigate(idx, dir.clone(), Some(archive_name.clone()));
+        self.open_container(idx, dir, archive_name.clone(), Some(archive_name));
+        if self.mounting.contains_key(&uid) {
+            self.mount_targets.insert(uid, (folders, item));
+        }
+    }
+
+    /// Leaves search mode in side `side`'s tab: back to the folder searched,
+    /// with the cursor on the folder (or file) the item under it is in.
+    fn leave_search(&mut self, side: usize) {
+        // Nothing searched yet: the bar just closes.
+        if self.panel(side).results.is_none() {
+            self.panel_mut(side).find_bar = None;
+            return;
+        }
+        let p = self.panel(side);
+        let Some(root) = p.search_root() else { return };
+        let sep = p.sep.clone();
+        let select = p.cursor_name().filter(|n| n != crate::panel::UP_NAME).and_then(|n| n.split(sep.as_str()).next().map(str::to_owned));
+        self.navigate(side, root, select);
+    }
+
+    /// Shift+Enter: in search results, shows the folder the item under the
+    /// cursor is in, with the cursor on it. Elsewhere, as Enter.
+    fn reveal_item(&mut self, idx: usize) {
+        let p = self.panel(idx);
+        if p.results.is_none() {
+            return self.open_at_cursor(idx);
+        }
+        let Some(Item::Row(r)) = p.item(p.cursor) else { return };
+        if self.found_in_archive(idx, &r.entry.name) {
+            let name = r.entry.name.clone();
+            return self.open_in_archive(idx, &name);
+        }
+        let full = path::join(&p.listing.path, &r.entry.name, &p.sep);
+        let name = path::file_name(&full, &p.sep);
+        let Some(dir) = path::parent(&full, &p.sep) else { return };
+        self.navigate(idx, dir, Some(name));
+    }
+
     /// Adds up the sizes of folders `names` of the active panel's folder.
     /// `quiet`: nothing is said if the plugin can't (Space on a folder).
     fn calculate_sizes(&mut self, names: Vec<String>, quiet: bool) {
+        if self.panel(self.active).in_search() {
+            if !quiet {
+                self.toast("Folder sizes can't be added up in search results yet");
+            }
+            return;
+        }
         if !self.plugin_supports(op::SIZE) {
             if !quiet {
                 self.toast("This file system can't calculate folder sizes");
@@ -3519,6 +3858,9 @@ impl XcmdApp {
     /// F2: asks for a new name for the item under the cursor, in
     /// a dialog window of its own.
     fn start_rename(&mut self, ctx: &egui::Context) {
+        if self.refuse_archive_items(self.active) {
+            return;
+        }
         if !self.plugin_supports(op::RENAME) {
             return self.toast("Items can't be renamed here");
         }
@@ -3531,7 +3873,15 @@ impl XcmdApp {
             Some(Item::Up) => return self.toast("The parent folder can't be renamed from here"),
             None => return self.toast("Select an item to rename it"),
         };
-        let (uid, dir, full) = (p.uid, p.listing.path.clone(), path::join(&p.listing.path, &old, &p.sep));
+        let (uid, mut dir, full) = (p.uid, p.listing.path.clone(), path::join(&p.listing.path, &old, &p.sep));
+        // An item found by Find files is renamed in its own folder.
+        let mut old = old;
+        if p.results.is_some() {
+            if let Some(i) = old.rfind(p.sep.as_str()) {
+                dir = path::join(&dir, &old[..i], &p.sep);
+                old = old[i + p.sep.len()..].to_owned();
+            }
+        }
         // One dialog per item: F2 again brings it back to the front.
         if self.focus_prompt(ctx, |w| matches!(w, PromptFor::Rename { uid: u, dir: d, old: o } if *u == uid && *d == dir && *o == old)) {
             return;
@@ -3557,7 +3907,25 @@ impl XcmdApp {
     /// updated. A cached copy of the folder is dropped.
     fn update_folder(&mut self, plugin: usize, dir: &str, remove: &[&str], items: Vec<Entry>) {
         for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
-            if p.plugin == plugin && p.listing.path == dir {
+            if p.plugin != plugin {
+                continue;
+            }
+            // Search results show the items of the folders below theirs,
+            // named with their folder.
+            if let Some(sub) = p.results.as_ref().map(|r| r.rel(dir)) {
+                let Some(sub) = sub else { continue };
+                let sep = p.sep.clone();
+                let remove: Vec<String> = remove.iter().map(|n| path::join(&sub, n, &sep)).collect();
+                p.listing.remove_rows(&remove.iter().map(String::as_str).collect::<Vec<_>>());
+                let items = items.iter().cloned().map(|mut e| {
+                    e.name = path::join(&sub, &e.name, &sep);
+                    e
+                });
+                p.listing.apply_items(items.collect());
+                p.refresh();
+                continue;
+            }
+            if p.listing.path == dir {
                 p.listing.remove_rows(remove);
                 p.listing.apply_items(items.clone());
                 // Keeps the cursor on its item, or in place if that one went.
@@ -3573,6 +3941,17 @@ impl XcmdApp {
     fn select_after_op(&mut self, uid: u64, dir: &str, name: &str) {
         let Some((side, tab)) = self.tab_index(uid) else { return };
         let p = &mut self.sides[side].tabs[tab];
+        // Search results: on the item, if it is among them (never read again).
+        if let Some(sub) = p.results.as_ref().map(|r| r.rel(dir)) {
+            if let Some(sub) = sub {
+                let name = path::join(&sub, name, &p.sep);
+                if p.listing.row_by_name(&name).is_some() {
+                    p.pending_select = Some(name);
+                    p.refresh();
+                }
+            }
+            return;
+        }
         if p.listing.path != dir {
             return; // the user went elsewhere meanwhile
         }
@@ -3733,6 +4112,9 @@ impl XcmdApp {
     /// Shift+Delete (permanently): asks in a dialog window, which then
     /// shows the progress.
     fn start_delete(&mut self, ctx: &egui::Context, permanently: bool) {
+        if self.refuse_archive_items(self.active) {
+            return;
+        }
         if !self.plugin_supports(op::DELETE) {
             return self.toast("Items can't be deleted here");
         }
@@ -3761,8 +4143,9 @@ impl XcmdApp {
             (title, OpDialog::new(Op::Delete { trash }, dir.clone(), true, Some(Several::new(&targets))))
         };
         let win = self.new_window(ctx, title);
-        let folders = targets.iter().filter(|(_, d)| *d).map(|(n, _)| n.clone()).collect();
-        self.ops.push(OpenOp { uid, plugin, destination_plugin: plugin, cross_cancel: None, cross_move_source: None, cross_move_copied: false, sep, dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new() });
+        let folders: Vec<String> = targets.iter().filter(|(_, d)| *d).map(|(n, _)| n.clone()).collect();
+        let groups = op_groups(&dir, &names, &folders, &sep);
+        self.ops.push(OpenOp { uid, plugin, destination_plugin: plugin, cross_cancel: None, cross_move_source: None, cross_move_copied: false, sep, dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new(), groups, group: 0, whole: None });
     }
 
     /// F5 (Copy), F6 (Move): the selection, or else the item under the
@@ -3770,6 +4153,9 @@ impl XcmdApp {
     /// folder. A dialog asks first: the destination can be changed, and a
     /// single item renamed on the way.
     fn start_transfer(&mut self, ctx: &egui::Context, which: Op, here: bool) {
+        if self.refuse_archive_items(self.active) {
+            return;
+        }
         let (verb, past) = (which.verb(), which.past());
         let name_op = if which == Op::Move { op::MOVE } else { op::COPY };
         let p = self.panel(self.active);
@@ -3823,6 +4209,12 @@ impl XcmdApp {
     /// they were moved.
     fn drag_out(&mut self, ctx: &egui::Context, d: &DragItems) -> bool {
         if self.dragged_out || d.dir.is_empty() || !self.hosts[d.plugin].as_ref().is_some_and(|h| h.info.local) {
+            return false;
+        }
+        // Items found inside archives aren't files of their own.
+        let in_archive = self.tab_index(d.uid).and_then(|(s, t)| self.sides[s].tabs[t].results.as_ref())
+            .is_some_and(|r| d.items.iter().any(|(n, _)| r.archive_of(n).is_some()));
+        if in_archive {
             return false;
         }
         let ppp = ctx.pixels_per_point();
@@ -3930,6 +4322,9 @@ impl XcmdApp {
     /// Ctrl+C / Ctrl+X: the selected items (or the one under the cursor) to
     /// the clipboard as files, for Explorer and other programs (and xcmd).
     fn copy_to_clipboard(&mut self, cut: bool) {
+        if self.refuse_archive_items(self.active) {
+            return;
+        }
         let verb = if cut { "cut" } else { "copied" };
         if !self.plugin_is_local() {
             return self.toast(format!("Items from here can't be {verb} to the clipboard yet"));
@@ -3991,7 +4386,7 @@ impl XcmdApp {
             .iter()
             .enumerate()
             .flat_map(|(si, side)| side.tabs.iter().enumerate().map(move |(ti, tab)| (si, ti, tab)))
-            .filter(|(_, _, tab)| tab.plugin == plugin && tab.listing.path == dir)
+            .filter(|(_, _, tab)| tab.plugin == plugin && tab.listing.path == dir && !tab.in_search())
             .map(|(si, ti, tab)| (si, ti, tab.cursor_name()))
             .collect();
         for (si, ti, cursor) in showing {
@@ -4006,6 +4401,9 @@ impl XcmdApp {
         let which = drop_op(ctx.input(|i| i.modifiers));
         let name_op = if which == Op::Move { op::MOVE } else { op::COPY };
         let Some((s, t)) = self.tab_index(items.uid) else { return };
+        if self.sides[s].tabs[t].results.as_ref().is_some_and(|r| items.items.iter().any(|(n, _)| r.archive_of(n).is_some())) {
+            return self.toast("Items found inside archives can't be changed from search results; press Enter on one to open its archive");
+        }
         let destination_plugin = self.panel(side).plugin;
         if destination_plugin != items.plugin {
             return self.toast("Drag transfers between plugins are not supported; use F5");
@@ -4047,8 +4445,9 @@ impl XcmdApp {
             return o.win.focus(ctx);
         }
         let (title, dlg) = if let [(name, is_dir)] = &targets[..] {
+            // An item found by Find files keeps its own name, not its path.
             let dlg = OpDialog::new(which, path::join(&dir, name, sep), *is_dir, None)
-                .with_destination(Destination::new(to, Some(name.clone()), *is_dir));
+                .with_destination(Destination::new(to, Some(path::file_name(name, sep)), *is_dir));
             (format!("{verb} {name}"), dlg)
         } else {
             let dlg = OpDialog::new(which, dir.clone(), true, Some(Several::new(&targets)))
@@ -4056,8 +4455,9 @@ impl XcmdApp {
             (format!("{verb} {} items", targets.len()), dlg)
         };
         let win = self.new_window(ctx, title).with_width(TRANSFER_WIDTH);
-        let folders = targets.iter().filter(|(_, d)| *d).map(|(n, _)| n.clone()).collect();
-        self.ops.push(OpenOp { uid, plugin, destination_plugin, cross_cancel: None, cross_move_source: None, cross_move_copied: false, sep: sep.to_owned(), dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new() });
+        let folders: Vec<String> = targets.iter().filter(|(_, d)| *d).map(|(n, _)| n.clone()).collect();
+        let groups = op_groups(&dir, &names, &folders, sep);
+        self.ops.push(OpenOp { uid, plugin, destination_plugin, cross_cancel: None, cross_move_source: None, cross_move_copied: false, sep: sep.to_owned(), dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new(), groups, group: 0, whole: None });
     }
 
     /// Draws the Delete dialogs and acts on what was done in them.
@@ -4126,6 +4526,19 @@ impl XcmdApp {
     }
 
     fn op_action(&mut self, k: usize, action: OpAction) {
+        // Starting: the request is for the current group's items.
+        let start = matches!(action, OpAction::Start);
+        if start {
+            self.ops[k].enter_group();
+        }
+        let n = self.ops.len();
+        self.op_action_inner(k, action);
+        if start && self.ops.len() == n {
+            self.ops[k].leave_group();
+        }
+    }
+
+    fn op_action_inner(&mut self, k: usize, action: OpAction) {
         if matches!(action, OpAction::Close) {
             self.ops.remove(k);
             return;
@@ -4328,16 +4741,26 @@ impl XcmdApp {
 
     /// A `delete`, `copy` or `move` ended: done (`error` None), stopped, or
     /// failed. `to`: where a copy or move went (from the plugin).
+    /// (`_dir`: the folder of the request's items; the operation's own is
+    /// used, which differs for items found by Find files.)
     fn op_finished(
         &mut self,
         req: u64,
         uid: u64,
-        dir: &str,
+        _dir: &str,
         to: Option<String>,
         error: Option<(Option<String>, String)>,
     ) {
         let Some(k) = self.ops.iter().position(|o| o.req == Some(req)) else { return };
         self.ops[k].req = None;
+        // Items in several folders: on to the next one.
+        if error.is_none() && self.ops[k].group + 1 < self.ops[k].groups.len() {
+            self.ops[k].group += 1;
+            return self.op_action(k, OpAction::Start);
+        }
+        // What the whole operation was on (for one folder: as requested).
+        let whole_dir = self.ops[k].dir.clone();
+        let dir = whole_dir.as_str();
         if self.ops[k].dlg.op.is_transfer() {
             return self.transfer_finished(k, uid, dir, to, error);
         }
@@ -4422,7 +4845,7 @@ impl XcmdApp {
                 .iter()
                 .enumerate()
                 .flat_map(|(si, s)| s.tabs.iter().enumerate().map(move |(ti, t)| (si, ti, t)))
-                .filter(|(_, _, t)| t.plugin == plugin && t.listing.path == dst)
+                .filter(|(_, _, t)| t.plugin == plugin && t.listing.path == dst && !t.in_search())
                 .map(|(si, ti, t)| (si, ti, t.cursor_name()))
                 .collect();
             for (si, ti, cursor) in showing {
@@ -4546,6 +4969,8 @@ impl XcmdApp {
             CommandId::CutToClipboard => self.copy_to_clipboard(true),
             CommandId::Paste => self.paste(ctx, true),
             CommandId::NewFolder => self.start_new_folder(ctx),
+            CommandId::FindFiles => self.start_find(),
+            CommandId::RevealItem => self.reveal_item(a),
             CommandId::Rename => self.start_rename(ctx),
             CommandId::Delete => self.start_delete(ctx, false),
             CommandId::SelectAll => {
@@ -4748,6 +5173,8 @@ impl XcmdApp {
             || self.drives.is_open()
             // A viewer window drawn inside the main window takes its keys.
             || self.viewers.iter().any(|w| w.win.embedded)
+            // The Find files bar has the keyboard.
+            || self.sides.iter().any(|s| s.cur().find_bar.as_ref().is_some_and(|b| b.has_focus))
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
@@ -5048,6 +5475,15 @@ impl XcmdApp {
                         p.select_all(false);
                     } else if p.filter.is_some() {
                         p.clear_filter();
+                    } else if p.results.is_some() && p.find_bar.as_ref().is_some_and(|b| b.expanded) {
+                        // Search mode: the bar collapses, a search stops, then back to the folder.
+                        if let Some(bar) = p.find_bar.as_mut() {
+                            bar.collapse();
+                        }
+                    } else if let Some(r) = p.results.as_ref().filter(|r| r.is_running()) {
+                        r.stop();
+                    } else if p.in_search() || p.find_bar.is_some() {
+                        self.leave_search(a);
                     }
                 }
                 KeyAction::Run(c) => self.run(ctx, c),
@@ -5432,6 +5868,22 @@ impl XcmdApp {
                 });
             }
         }
+        for (si, side) in self.sides.iter().enumerate() {
+            for (ti, p) in side.tabs.iter().enumerate() {
+                let Some(r) = p.results.as_ref().filter(|r| r.is_running()) else { continue };
+                let side_name = if si == 0 { "Left panel" } else { "Right panel" };
+                let place = if side.tabs.len() > 1 { format!("{side_name}, tab {}", ti + 1) } else { side_name.to_owned() };
+                out.push(TaskInfo {
+                    id: TaskId::Find(p.uid),
+                    title: "Finding files".to_owned(),
+                    path: r.root.clone(),
+                    sep: p.sep.clone(),
+                    place,
+                    progress: r.progress_text(),
+                    started: r.started(),
+                });
+            }
+        }
         for task in self.edits.tasks() {
             out.push(TaskInfo {
                 id: TaskId::Edit(task.id),
@@ -5475,6 +5927,11 @@ impl XcmdApp {
             TaskId::Job(req) => {
                 if let Some(k) = self.ops.iter().position(|o| o.req == Some(req)) {
                     self.op_action(k, OpAction::Stop);
+                }
+            }
+            TaskId::Find(uid) => {
+                if let Some(r) = self.tab_by_uid(uid).and_then(|p| p.results.as_ref()) {
+                    r.stop();
                 }
             }
             TaskId::Details(uid) => {
@@ -5787,7 +6244,7 @@ impl eframe::App for XcmdApp {
                                 loading: (t.listing.is_loading() && !t.needs_load) || mounting.contains_key(&t.uid),
                                 drop_ok: dragged.as_ref().is_some_and(|d| t.can_accept_drop(d)),
                                 drop_target: t.drop_target && (dragged.is_some() || t.external_drop),
-                                filtered: t.listing.filter().is_some(),
+                                filtered: t.listing.filter().is_some() || t.in_search(),
                             })
                             .collect();
                         // Under the quick view no tab is the current one: none is
@@ -5918,6 +6375,10 @@ impl eframe::App for XcmdApp {
                 PanelAction::ResetColumns => self.reset_columns(i),
                 PanelAction::ColumnSettings => self.open_column_settings(ctx, i),
                 PanelAction::UseColumnSet(name) => self.use_column_set(i, name),
+                PanelAction::FindBar(a) => {
+                    self.active = i;
+                    self.find_bar_action(i, a);
+                }
             }
         }
 
@@ -6173,6 +6634,7 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
             Key::Period if !m.command => Some(R(C::ToggleHidden)),
             // As in Total Commander.
             Key::Enter if m.shift && !m.command => Some(R(C::CalcSizes)),
+            Key::F7 if !m.shift && !m.command => Some(R(C::FindFiles)),
             _ => None,
         };
     }
@@ -6255,6 +6717,7 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
         Key::F8 | Key::Delete if m.shift => R(C::DeletePermanently),
         Key::F8 | Key::Delete => R(C::Delete),
         Key::Backspace => R(C::GoUp),
+        Key::Enter if m.shift => R(C::RevealItem),
         Key::Enter => R(C::Open),
         Key::Tab => R(C::SwitchPanel),
         Key::ArrowUp => M(Move::Up),
@@ -8541,6 +9004,27 @@ mod key_tests {
     }
 
     #[test]
+    fn operations_on_found_items_are_grouped_by_folder() {
+        let names: Vec<String> = ["a.txt", "src\\x.rs", "src\\util", "b", "src\\deep\\y.rs"].map(String::from).into();
+        let folders = vec!["src\\util".to_owned(), "b".to_owned()];
+        let g = op_groups("C:\\p", &names, &folders, "\\");
+        let summary: Vec<(&str, &str, Vec<&str>, Vec<&str>)> = g
+            .iter()
+            .map(|g| (g.dir.as_str(), g.sub.as_str(), g.names.iter().map(String::as_str).collect(), g.folders.iter().map(String::as_str).collect()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("C:\\p", "", vec!["a.txt", "b"], vec!["b"]),
+                ("C:\\p\\src", "src", vec!["x.rs", "util"], vec!["util"]),
+                ("C:\\p\\src\\deep", "src\\deep", vec!["y.rs"], vec![]),
+            ]
+        );
+        let one = op_groups("/home", &["a".to_owned(), "b".to_owned()], &[], "/");
+        assert!(one.len() == 1 && one[0].dir == "/home" && one[0].sub.is_empty(), "a folder's items: as they are");
+    }
+
+    #[test]
     fn key_map() {
         let none = Modifiers::NONE;
         assert!(matches!(key_action(Key::Home, ctrl()), Some(KeyAction::Move(Move::Home))));
@@ -8572,6 +9056,8 @@ mod key_tests {
         assert!(matches!(key_action(Key::Comma, ctrl()), Some(KeyAction::Run(CommandId::OpenSettings))));
         let shift = Modifiers { shift: true, ..Default::default() };
         assert!(matches!(key_action(Key::F7, none), Some(KeyAction::Run(CommandId::NewFolder))));
+        assert!(matches!(key_action(Key::F7, Modifiers::ALT), Some(KeyAction::Run(CommandId::FindFiles))));
+        assert!(matches!(key_action(Key::Enter, Modifiers::SHIFT), Some(KeyAction::Run(CommandId::RevealItem))));
         assert!(matches!(key_action(Key::F3, none), Some(KeyAction::Run(CommandId::View))));
         assert!(matches!(key_action(Key::F4, none), Some(KeyAction::Run(CommandId::Edit))));
         assert!(matches!(key_action(Key::F4, Modifiers::SHIFT), Some(KeyAction::Run(CommandId::EditNew))));

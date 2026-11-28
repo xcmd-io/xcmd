@@ -96,8 +96,11 @@ pub fn split_ext(name: &str, is_dir: bool) -> (&str, &str) {
     if is_dir {
         return (name, "");
     }
-    match name.rfind('.') {
-        Some(i) if i > 0 && i + 1 < name.len() => (&name[..i], &name[i + 1..]),
+    // Find files lists items with their folder (`src.d\main.c`): a dot in
+    // the folder is no extension.
+    let start = name.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    match name[start..].rfind('.').map(|i| start + i) {
+        Some(i) if i > start && i + 1 < name.len() => (&name[..i], &name[i + 1..]),
         _ => (name, ""),
     }
 }
@@ -682,6 +685,10 @@ mod tests {
         assert_eq!(split_ext("odd.", false), ("odd.", ""));
         assert_eq!(split_ext("my.project", true), ("my.project", ""), "folders are not split");
         assert_eq!(split_ext("čaj.txt", false), ("čaj", "txt"));
+        // Found by Find files, with their folder.
+        assert_eq!(split_ext("src.d\\main", false), ("src.d\\main", ""), "a dot in the folder");
+        assert_eq!(split_ext("src/a.rs", false), ("src/a", "rs"));
+        assert_eq!(split_ext("conf\\.gitignore", false), ("conf\\.gitignore", ""));
     }
 
     #[test]

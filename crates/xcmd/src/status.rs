@@ -48,6 +48,8 @@ pub enum TaskId {
     Job(u64),
     /// Adding up folder sizes: the `size` request id.
     Size(u64),
+    /// Finding files (Alt+F7), by the uid of the tab showing the results.
+    Find(u64),
 }
 
 /// One running background task, as the status bar shows it.

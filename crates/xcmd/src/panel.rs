@@ -17,6 +17,7 @@ use xcmd_core::edit::LineEdit;
 use xcmd_core::search::{NameFilter, Query};
 use xcmd_protocol::{ColumnType, Value};
 
+use crate::find_bar::{BarAction, FindBar, FindResults};
 use crate::fmt;
 use crate::theme::Theme;
 
@@ -83,6 +84,8 @@ pub enum PanelAction {
     ColumnSettings,
     /// Show this column set (None: the plugin's default set).
     UseColumnSet(Option<String>),
+    /// Something done in the Find files bar.
+    FindBar(BarAction),
 }
 
 /// What the column header's menu offers about column sets (the app fills
@@ -289,6 +292,11 @@ pub struct Panel {
     /// Changes when a header starts or stops being moved: the other
     /// headers' slides start afresh.
     col_gen: u64,
+    /// The Find files bar (Alt+F7), while open.
+    pub find_bar: Option<FindBar>,
+    /// The list shows what a search found below `listing.path`, instead of
+    /// the folder's items. Going to a folder (this one too) ends it.
+    pub results: Option<FindResults>,
 }
 
 impl Panel {
@@ -337,6 +345,8 @@ impl Panel {
             col_gen: 0,
             column_set: None,
             column_sets: ColumnSetMenu::default(),
+            find_bar: None,
+            results: None,
         }
     }
 
@@ -816,6 +826,27 @@ impl Panel {
     /// of the sort column keep arriving. Returns when the next refresh is
     /// due, if one is waiting.
     pub fn tick(&mut self) -> Option<Duration> {
+        let find = self.poll_find();
+        match (find, self.tick_listing()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Takes what the search found since the last frame into the list.
+    fn poll_find(&mut self) -> Option<Duration> {
+        let r = self.results.as_mut()?;
+        let (items, finished) = r.poll();
+        if !items.is_empty() {
+            self.listing.apply_items(items);
+        }
+        if finished {
+            self.listing.finish(None);
+        }
+        r.poll_every()
+    }
+
+    fn tick_listing(&mut self) -> Option<Duration> {
         if !self.listing.is_dirty() {
             return None;
         }
@@ -885,8 +916,26 @@ impl Panel {
         }
     }
 
+    /// The tab's list shows what a search found (Find files), not a
+    /// folder's items.
+    pub fn in_search(&self) -> bool {
+        self.results.is_some()
+    }
+
+    /// In search mode: the folder searched.
+    pub fn search_root(&self) -> Option<String> {
+        match (&self.results, &self.find_bar) {
+            (Some(r), _) => Some(r.root.clone()),
+            (None, Some(b)) => Some(b.root.clone()),
+            (None, None) => None,
+        }
+    }
+
     /// Short name for the tab: the folder's own name.
     pub fn tab_label(&self) -> String {
+        if let Some(r) = &self.results {
+            return if r.names.is_empty() { "Find: all".to_owned() } else { format!("Find: {}", r.names) };
+        }
         let p = &self.listing.path;
         if p == &self.sep {
             if let Some(name) = &self.mount_name {
@@ -965,6 +1014,12 @@ impl Panel {
             let text = painter.text(status_pos, Align2::RIGHT_CENTER, "Opening…", FontId::proportional(12.0), theme.muted);
             spinner(&painter, pos2(text.left() - 10.0, status_pos.y), 6.0, theme.accent, ui.input(|i| i.time));
             ui.ctx().request_repaint_after(Duration::from_millis(33));
+        } else if self.listing.is_loading() && self.results.is_some() {
+            // Searching: the items found so far, as they come.
+            let n = self.listing.len();
+            let text = painter.text(status_pos, Align2::RIGHT_CENTER, fmt::plural(n, "item", "items"), FontId::proportional(12.0), theme.faint);
+            spinner(&painter, pos2(text.left() - 10.0, status_pos.y), 6.0, theme.accent, ui.input(|i| i.time));
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
         } else if self.listing.is_loading() {
             spinner(&painter, status_pos - vec2(6.0, 0.0), 6.0, theme.accent, ui.input(|i| i.time));
             ui.ctx().request_repaint_after(Duration::from_millis(33));
@@ -973,8 +1028,17 @@ impl Panel {
             painter.text(status_pos, Align2::RIGHT_CENTER, fmt::plural(n, "item", "items"), FontId::proportional(12.0), theme.faint);
         }
 
+        // The Find files bar, under the path.
+        let bar_h = self.find_bar.as_ref().map_or(0.0, FindBar::height);
+        if let Some(bar) = self.find_bar.as_mut() {
+            let bar_rect = Rect::from_min_size(pos2(outer.left(), header.bottom()), vec2(outer.width(), bar_h));
+            if let Some(a) = bar.ui(ui, bar_rect, theme, self.results.as_ref(), self.selected.len()) {
+                actions.push(PanelAction::FindBar(a));
+            }
+        }
+
         // Column header: the plugin's columns, laid out to fit.
-        let cols_rect = Rect::from_min_size(pos2(outer.left(), header.bottom()), vec2(outer.width(), COLUMNS_H));
+        let cols_rect = Rect::from_min_size(pos2(outer.left(), header.bottom() + bar_h), vec2(outer.width(), COLUMNS_H));
         let columns = self.listing.columns().clone();
         let layout = ColLayout::new(cols_rect.width(), &columns);
         let (offsets, floating) = self.column_header(ui, idx, cols_rect, &layout, &columns, hover, theme, &mut actions);
@@ -1017,6 +1081,8 @@ impl Panel {
         if self.listing.is_empty() {
             let msg = match &self.listing.state {
                 _ if self.listing.stats().filtered > 0 && !self.listing.is_loading() => "Nothing matches the filter",
+                _ if self.results.as_ref().is_some_and(FindResults::is_running) => "Searching…",
+                _ if self.results.is_some() => "Nothing found",
                 LoadState::Loading => "Loading…",
                 LoadState::Complete if self.listing.stats().hidden > 0 => ONLY_HIDDEN,
                 LoadState::Complete => "This folder is empty",
@@ -2010,7 +2076,8 @@ pub(crate) fn elide_end(ui: &Ui, text: &str, font: FontId, color: Color32, max_w
     layout_line(ui, text, font, color, max_width)
 }
 
-const FIELD_FONT: f32 = 13.5;
+/// Text size of the search box (and of the Find files bar's fields).
+pub(crate) const FIELD_FONT: f32 = 13.5;
 
 /// Where the quick search box is drawn, over the footer.
 fn search_field(footer: Rect) -> Rect {
@@ -2115,7 +2182,9 @@ pub(crate) fn spinner(p: &Painter, c: Pos2, r: f32, color: Color32, time: f64) {
     }
 }
 
-fn triangle(p: &Painter, c: Pos2, down: bool, color: Color32) {
+/// The sort order indicator of a column header (also the Find files bar's
+/// dropdowns).
+pub(crate) fn triangle(p: &Painter, c: Pos2, down: bool, color: Color32) {
     let (w, h) = (3.5, 2.5);
     let pts = if down {
         vec![c + vec2(-w, -h), c + vec2(w, -h), c + vec2(0.0, h)]
@@ -2312,7 +2381,8 @@ mod tests {
                 }
                 _ => false,
             });
-            assert_eq!(has_zip_icon, matches!(name, ".zip" | "archive.ZIP"), "{name}");
+            // (".zip" has no name before its extension: a hidden file, not an archive.)
+            assert_eq!(has_zip_icon, name == "archive.ZIP", "{name}");
         }
         output.drop_without_applying_deltas();
     }

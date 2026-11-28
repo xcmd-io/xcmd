@@ -57,6 +57,11 @@ pub enum CommandId {
     EditNew,
     /// Asks for a name and creates a folder in the active panel.
     NewFolder,
+    /// Opens the Find files bar in the active tab (Alt+F7).
+    FindFiles,
+    /// In search results: shows the folder of the item under the cursor,
+    /// with the cursor on it (Shift+Enter).
+    RevealItem,
     /// Asks for a new name for the item under the cursor.
     Rename,
     /// Deletes the item under the cursor: to the trash where there is one.
@@ -189,6 +194,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::Edit, title: "Edit file", keys: "F4" },
     Command { id: CommandId::EditNew, title: "Edit new file…", keys: "Shift+F4" },
     Command { id: CommandId::NewFolder, title: "New folder…", keys: "F7" },
+    Command { id: CommandId::FindFiles, title: "Find files…", keys: "Alt+F7" },
+    Command { id: CommandId::RevealItem, title: "Go to the folder of the item found", keys: "Shift+Enter" },
     Command { id: CommandId::Rename, title: "Rename…", keys: "F2" },
     Command { id: CommandId::Delete, title: "Delete (to the Recycle Bin / Trash)…", keys: "F8, Del" },
     Command { id: CommandId::DeletePermanently, title: "Delete permanently…", keys: "Shift+F8, Shift+Del" },

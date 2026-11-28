@@ -89,7 +89,15 @@ pub fn compile_regex(pattern: &str) -> Result<Regex, String> {
 /// * otherwise text, matched from the start of the name, ignoring case and
 ///   diacritics. `*` (any characters) and `?` (one character) are
 ///   wildcards; `;` separates several (`*.jpg; *.png`); a `/` at the end
-///   means folders only (`build/`).
+///   means folders only (`build/`);
+/// * after a `|`, names to leave out, read the same way (from the start,
+///   wildcards, `/` at the end for folders), separated by spaces or `;`:
+///   `*.rs | target/ .git`. Nothing before the `|` means every name but
+///   those. After a regular expression the `|` needs a space on each side
+///   (` | `), since `|` belongs to the expression's syntax.
+///
+/// Find files reads its Names field the same way, and doesn't search the
+/// folders left out.
 #[derive(Debug, Clone)]
 pub struct Query {
     /// As typed (two queries are the same if this is).
@@ -97,14 +105,25 @@ pub struct Query {
     how: QueryHow,
     /// Ended with `/`: folders only.
     folders_only: bool,
+    /// Left out (after the `|`).
+    exclude: Vec<Exclude>,
 }
 
 #[derive(Debug, Clone)]
 enum QueryHow {
+    /// Every name (nothing before the `|`).
+    All,
     /// Any of these, from the start of the name.
     Names(Vec<NamePart>),
     /// A regular expression, anywhere in the name.
     Regex(Regex),
+}
+
+/// A name to leave out: one part after the `|`.
+#[derive(Debug, Clone)]
+struct Exclude {
+    part: NamePart,
+    folders_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +133,46 @@ enum NamePart {
     /// Folded, with `*` or `?`: matches the start of the name (as if `*`
     /// were added at the end).
     Wild(String),
+}
+
+impl NamePart {
+    /// Folded text: a name's part, as typed.
+    fn new(p: &str) -> NamePart {
+        if p.contains(['*', '?']) { NamePart::Wild(fold(p)) } else { NamePart::Plain(fold(p)) }
+    }
+
+    /// Does the (folded) name match?
+    fn matches(&self, folded: &str) -> bool {
+        match self {
+            NamePart::Plain(text) => folded.starts_with(text.as_str()),
+            NamePart::Wild(pattern) => wildcard(format!("{pattern}*").as_bytes(), folded.as_bytes()),
+        }
+    }
+}
+
+/// The part before the `|` and the part after it (if there is one).
+fn split_excludes(text: &str) -> (&str, Option<&str>) {
+    if let Some(i) = text.find(" | ") {
+        return (&text[..i], Some(&text[i + 3..]));
+    }
+    if text.starts_with('/') {
+        return (text, None); // a `|` without spaces belongs to the expression
+    }
+    match text.find('|') {
+        Some(i) => (&text[..i], Some(&text[i + 1..])),
+        None => (text, None),
+    }
+}
+
+/// The names after the `|`.
+fn parse_excludes(text: &str) -> Vec<Exclude> {
+    text.split(|c: char| c == ';' || c.is_whitespace())
+        .filter(|p| !p.is_empty())
+        .map(|p| match p.strip_suffix(['/', '\\']) {
+            Some(body) => Exclude { part: NamePart::new(body), folders_only: true },
+            None => Exclude { part: NamePart::new(p), folders_only: false },
+        })
+        .collect()
 }
 
 impl PartialEq for Query {
@@ -129,10 +188,21 @@ impl Query {
     /// look for yet (no text, or just the `/`), Err with the reason for a
     /// regular expression that isn't valid.
     pub fn parse(text: &str) -> Result<Option<Query>, String> {
-        match text.strip_prefix('/') {
-            Some(pattern) => Query::regex(pattern),
-            None => Ok(Query::new(text)),
+        let (include, exclude) = split_excludes(text);
+        let query = match include.strip_prefix('/') {
+            Some(pattern) => Query::regex(pattern)?,
+            // Before a `|`, the space typed to separate it isn't part of a name.
+            None if exclude.is_some() => Query::new(include.trim()),
+            None => Query::new(include),
+        };
+        let Some(exclude) = exclude.map(parse_excludes) else { return Ok(query) };
+        if exclude.is_empty() && query.is_none() {
+            return Ok(None);
         }
+        let mut query = query.unwrap_or(Query { text: String::new(), how: QueryHow::All, folders_only: false, exclude: Vec::new() });
+        query.text = text.to_owned();
+        query.exclude = exclude;
+        Ok(Some(query))
     }
 
     /// Text (not a regular expression, even if it starts with `/`). None
@@ -153,7 +223,7 @@ impl Query {
         };
         let mut parts: Vec<NamePart> = parts
             .into_iter()
-            .map(|p| if p.contains(['*', '?']) { NamePart::Wild(fold(p)) } else { NamePart::Plain(fold(p)) })
+            .map(NamePart::new)
             .collect();
         if parts.is_empty() {
             if !folders_only {
@@ -161,7 +231,7 @@ impl Query {
             }
             parts.push(NamePart::Plain(String::new())); // just `/`-ended: every folder
         }
-        Some(Query { text: text.to_owned(), how: QueryHow::Names(parts), folders_only })
+        Some(Query { text: text.to_owned(), how: QueryHow::Names(parts), folders_only, exclude: Vec::new() })
     }
 
     /// A regular expression (see [`compile_regex`]). `Ok(None)` for an
@@ -171,7 +241,7 @@ impl Query {
             return Ok(None);
         }
         let re = compile_regex(pattern)?;
-        Ok(Some(Query { text: format!("/{pattern}"), how: QueryHow::Regex(re), folders_only: false }))
+        Ok(Some(Query { text: format!("/{pattern}"), how: QueryHow::Regex(re), folders_only: false, exclude: Vec::new() }))
     }
 
     /// Is it a regular expression?
@@ -185,16 +255,25 @@ impl Query {
         if self.folders_only && !is_dir {
             return false;
         }
-        match &self.how {
+        let hit = match &self.how {
+            QueryHow::All => true,
             QueryHow::Names(parts) => {
-                let name = fold(name);
-                parts.iter().any(|p| match p {
-                    NamePart::Plain(text) => name.starts_with(text.as_str()),
-                    NamePart::Wild(pattern) => wildcard(format!("{pattern}*").as_bytes(), name.as_bytes()),
-                })
+                let folded = fold(name);
+                parts.iter().any(|p| p.matches(&folded))
             }
             QueryHow::Regex(re) => re.is_match(name),
+        };
+        hit && !self.excluded(name, is_dir)
+    }
+
+    /// Is the item named `name` (a folder if `is_dir`) left out by a name
+    /// after the `|`? (Find files doesn't search such folders.)
+    pub fn excluded(&self, name: &str, is_dir: bool) -> bool {
+        if self.exclude.is_empty() {
+            return false;
         }
+        let folded = fold(name);
+        self.exclude.iter().any(|e| (is_dir || !e.folders_only) && e.part.matches(&folded))
     }
 
     /// The positions (in their order) of the items that match, given as
@@ -322,6 +401,34 @@ mod tests {
         assert!(Query::parse("/(").is_err());
         assert!(Query::parse("(").unwrap().is_some(), "text: a ( is just a character");
         assert_eq!(Query::parse("/ab").unwrap(), Query::regex("ab").unwrap());
+    }
+
+    #[test]
+    fn names_after_a_bar_are_left_out() {
+        let names = ["main.rs", "main.rs.bak", "mod.rs", "Makefile"];
+        assert_eq!(find("m | *.bak", &names), [0, 2, 3]);
+        assert_eq!(find("m|mod;Make", &names), [0, 1], "no spaces needed; ; separates too");
+        assert_eq!(find("m | mod make", &names), [0, 1], "spaces separate them");
+        assert_eq!(find("| *.bak", &names), [0, 2, 3], "nothing before the bar: every other name");
+        assert_eq!(find("m |", &names), [0, 1, 2, 3], "nothing after it: nothing left out");
+        assert!(Query::parse(" | ").unwrap().is_none());
+        assert!(Query::parse("| .git").unwrap().unwrap().excluded(".github", true), "from the start, as always");
+
+        let items = [("target", true), ("target.rs", false), ("src", true)];
+        let q = Query::parse("| target/").unwrap().unwrap();
+        assert_eq!(q.find(items), [1, 2], "ending with /: folders only");
+        assert!(q.excluded("Target", true) && !q.excluded("target", false));
+        assert!(!Query::parse("rep").unwrap().unwrap().excluded("rep", false));
+
+        let q = Query::parse(r"/\.(rs|toml)$ | build").unwrap().unwrap();
+        assert!(q.is_regex());
+        assert_eq!(q.find(files(&["a.rs", "build.rs", "x.toml", "a.md"])), [0, 2]);
+        assert_eq!(Query::parse("/a|b").unwrap().unwrap().find(files(&["b", "c"])), [0], "| belongs to the expression");
+        assert!(Query::parse("/( | x").is_err());
+
+        let f = NameFilter::parse("*.jpg | thumb").unwrap();
+        assert!(f.accepts("a.jpg", false) && !f.accepts("thumb-1.jpg", false));
+        assert_ne!(Query::parse("m |").unwrap(), Query::parse("m").unwrap(), "as typed");
     }
 
     #[test]

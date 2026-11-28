@@ -20,7 +20,7 @@ A modern, cross-platform, open-source dual-pane file manager written in Rust.
 First milestone: browse folders in two panels, open folders, go up, sort,
 show or hide hidden files, light and dark themes. Now also: create folders,
 rename and delete items, select several items, copy and move, open files,
-search and filter.
+search and filter, find files.
 
 ## Terminal
 
@@ -113,7 +113,12 @@ in the list opens the box in Filter mode straight away.
   matched anywhere in the name: `/^img_\d+`, `/\.(jpg|png)$`. Letter case
   is ignored unless the expression has a capital letter (smart case, like
   `less -i`); diacritics count. Delete the `/` and it is text again.
-  While it isn't valid yet (an open `(`), the box says so.
+  While it isn't valid yet (an open `(`), the box says so;
+* after a `|`, names to leave out, read the same way and separated by
+  spaces or `;`: `*.rs | test`, `| *.bak *.tmp` (nothing before the `|`:
+  every other name). After a regular expression, put a space on each side
+  of the `|` (` | `), since `|` belongs to its syntax. To look for a name
+  with a `|` in it, type `?` for it.
 
 `+`, `-`, `*` and `Space` keep their meaning as the first key (select by
 pattern, invert, select), so start `*.txt` with `?` (`?*.txt`). After the
@@ -155,6 +160,89 @@ again keeps it. Typing in a filtered list searches among the items shown.
 
 Commands only ever act on what you can see: items the filter hides are
 deselected, and `Ctrl+A` selects only the items shown.
+
+## Find files
+
+`Alt+F7` (or **Find files…** in the command palette) opens a bar under the
+tab's path; the list goes on showing the folder until a search starts. The
+search covers the tab's folder and everything below it, with every plugin (local files, SFTP, S3, an open ZIP), since it reads
+folders the way the panels do.
+
+**Names** start out as the names searched for last. The ▾ at its right end
+lists the last 20, newest first; `↓` / `↑` in the field go down and up that
+list. `Shift+Del` in the open list removes the name it shows as
+current.
+Names are read exactly as in the search box (see
+[Search and filter](#search-and-filter)): `rep` finds names starting with
+`rep`, `*rep` names with `rep` anywhere, `*.rs; *.toml` either, `build/`
+folders only, `/regex` a regular expression. After a `|` come names to
+leave out (`*.rs | target/ .git`), and folders left out aren't searched at
+all. Nothing is left out unless you say so. An empty field finds
+everything.
+
+**Containing** finds files with this text in them (empty: any content).
+Its dropdown sets how the text is matched: **Match case**, **Whole words**,
+**Regex** (a regular expression, as in the viewer's search), and **Not
+containing** (files without the text). The text is looked for in UTF-8,
+UTF-16 (both byte orders) and, when it isn't plain ASCII, Windows-1252 and
+Windows-1250 too. Folders don't match when there is text to look for. It
+works with any plugin that can read files, and inside archives; files
+that can't be read are counted with the folders that couldn't.
+
+**Find** is a list of checkboxes, and shows which are checked (`All, in
+archives`; *All* is files and folders):
+
+* **Files** and **Folders**: what to find (at least one of them);
+* **In archives**: ZIP files found are searched too, as folders. Each
+  is read by its provider, as when you open it with `Ctrl+PgDn`, so this
+  works with any plugin that can read files. Archives inside archives
+  aren't opened;
+* **In links**: folders that are symbolic links (or junctions)
+  are searched too. A folder is never searched twice, so links can't make
+  a search go round in circles;
+* **In selection** (there while items are selected, and checked then):
+  only the items selected when the search starts are searched: the
+  selected files (and folders) are found if they match, and the selected
+  folders (and archives) are searched inside. In a search's results, that
+  searches the items found and selected.
+
+**Levels below** limits the search to a number of levels below the folder
+(`0`: only the folder itself). **More** (at the bottom left; **Less** hides
+them again) shows two more: **Size** (`10 KB`, `1.5 MB`; folders have
+none, so a size finds files only) and **Modified** (within the last *n*
+minutes, hours, days or weeks, or more than that ago). Hidden items are found when the panels show them (`Ctrl+H`).
+
+Press `Enter` (or **Find**). The bar collapses to one line that says what
+was searched for, and whether the search is still running (and where),
+done or stopped: `“*.rs | target/” · files only · at least 10 KB done`.
+Items that couldn't be read don't stop the search; their count follows,
+and pointing at it lists them. The items found go straight into the tab's
+list, as they are found, each named with its folder (`src\app.rs`); their
+number is in the tab's top right corner, and the tab is named after the
+search (`Find: *.rs`).
+
+`Alt+F7` again, or a click on the line, expands the bar to change the
+search; the items found stay until another search starts. `Esc` collapses
+the bar again (before anything was searched, it closes it). In the list,
+`Esc` (with nothing selected and no filter) stops a search that is still
+running, and then goes back to the folder searched. So does `Backspace`,
+`..`, the bar's **Close**, or going to any folder.
+
+Everything works on the items found as on a folder's: `Enter` opens one
+(a folder found: the tab goes there), `F3` / `F4` view and edit, the
+selection, quick search, the filter and sorting work as usual, and so do
+copy, move, delete and rename. An operation on items in several folders
+is sent once for each folder; copies and moves put them all into the
+destination folder itself. `Shift+Enter` shows the folder of the item
+under the cursor, with the cursor on it.
+
+Items found inside an archive are named through it
+(`src\data.zip\docs\readme.txt`). `Enter` (or `Shift+Enter`) on one opens
+the archive in the tab, at the item. They can't be copied, moved,
+deleted, renamed, viewed or edited from the search results: open the
+archive to do that. `Ctrl+R` searches again. A search
+stops after a million results. Running searches are listed among the
+background tasks, where they can be stopped too.
 
 ## Opening files
 
@@ -1013,6 +1101,8 @@ folder rather than reopening the archive.
 | `F4`                        | Edit the file (files of plugins: in a copy, written back when saved) |
 | `Shift+F4`                  | Edit a file by name, created empty if there is none |
 | `F7`                        | New folder                     |
+| `Alt+F7`                    | Find files (see above)         |
+| `Shift+Enter`               | In search results: go to the item's folder |
 | `F2`                        | Rename                         |
 | `Insert`, `Space`           | Select / deselect (Insert also moves down; Space on a folder calculates its size) |
 | `Alt+Shift+Enter`           | Calculate folder sizes (selected, or all) |
