@@ -1201,4 +1201,13 @@ build still succeeds with a warning.
 
 ## License
 
-MIT OR Apache-2.0
+Cross Commander is licensed under the GNU General Public License, version 3
+or (at your option) any later version; see [LICENSE](LICENSE). This covers
+the app, the core, the command-line interface and the bundled plugins.
+
+The plugin protocol crate, [`xcmd-protocol`](crates/xcmd-protocol), is
+licensed under either of [MIT](crates/xcmd-protocol/LICENSE-MIT) or
+[Apache-2.0](crates/xcmd-protocol/LICENSE-APACHE), at your option, so that
+plugins under any license can be built on it. Plugins run as separate
+programs and talk to xcmd only over the protocol, so a plugin of your own
+doesn't have to be licensed under the GPL.

@@ -3,7 +3,7 @@ name = "xcmd-protocol"
 description = "Wire protocol between Cross Commander and its plugins (JSON lines over stdio)"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license = "MIT OR Apache-2.0"  # permissive, so plugins of any license can use it
 rust-version.workspace = true
 
 [dependencies]
