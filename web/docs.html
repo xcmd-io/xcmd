@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101722">
+  <meta name="description" content="Get started with Cross Commander, its keyboard shortcuts, terminal, and plugins.">
+  <title>Documentation — Cross Commander</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="docs-page">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="index.html" aria-label="Cross Commander home"><img src="icon.svg" alt="" width="34" height="34"><span>cross<span class="brand-light">commander</span><small> / xcmd</small></span></a>
+      <nav class="site-nav" aria-label="Main navigation"><a href="index.html#features">Features</a><a class="current" href="docs.html" aria-current="page">Docs</a><a class="nav-github" href="https://github.com/xcmd-io/xcmd">GitHub <span aria-hidden="true">↗</span></a></nav>
+    </div>
+  </header>
+  <main id="main">
+    <div class="docs-hero"><div class="wrap"><div class="eyebrow"><span class="status-dot"></span> THE FIELD GUIDE <span class="eyebrow-divider">/</span> DOCUMENTATION</div><h1>Find your <em>way around.</em></h1><p>Everything you need to get comfortable with Cross Commander.</p></div></div>
+    <div class="wrap docs-layout">
+      <aside class="docs-sidebar"><div class="sidebar-title">ON THIS PAGE</div><nav aria-label="Documentation sections"><a href="#get-started">Getting started</a><a href="#workspace">The workspace</a><a href="#shortcuts">Keyboard shortcuts</a><a href="#terminal">Terminal</a><a href="#plugins">Plugins &amp; places</a><a href="#settings">Settings</a><a href="#more">Going further</a></nav><a class="sidebar-repo" href="https://github.com/xcmd-io/xcmd">VIEW SOURCE <span>↗</span></a></aside>
+      <div class="docs-content">
+        <section class="doc-section" id="get-started"><div class="doc-number">01 / START HERE</div><h2>Getting started</h2><p class="doc-lead">Your new workspace is just a build away.</p><p>Cross Commander runs on Windows, macOS, and Linux. You can check the <a href="https://github.com/xcmd-io/xcmd/releases">GitHub releases</a> for available builds, or build it from source with Rust 1.100 or newer.</p>
+          <div class="code-block"><div class="code-title"><span>BUILD FROM SOURCE</span><span>TERMINAL</span></div><pre><code>git clone https://github.com/xcmd-io/xcmd.git
+cd xcmd
+cargo build --release --workspace</code></pre></div>
+          <p>Run <code>target/release/xcmd</code> (on Windows, <code>target\release\xcmd.exe</code>). Building the workspace puts the standalone plugins next to the app. Alternatively, <code>cargo run --release</code> builds and runs the app with its embedded local plugin.</p><div class="callout"><strong>On Linux</strong><span>Building the GUI requires the usual X11 and Wayland development packages. See the <a href="https://github.com/xcmd-io/xcmd#build-and-run">build instructions</a> for details.</span></div>
+        </section>
+        <section class="doc-section" id="workspace"><div class="doc-number">02 / GET ORIENTED</div><h2>The workspace</h2><p class="doc-lead">Two sides. A little more perspective.</p><p>Each panel has its own folder and tabs. Use <kbd>Tab</kbd> to switch sides, open a folder with <kbd>Enter</kbd>, and go up with <kbd>Backspace</kbd>. Copy or move items to the other panel with <kbd>F5</kbd> or <kbd>F6</kbd>.</p><p>Start typing to search the current list, or press <kbd>Ctrl</kbd> + <kbd>F</kbd> to filter it. Use <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>P</kbd> or <kbd>F1</kbd> to find commands in the palette.</p></section>
+        <section class="doc-section" id="shortcuts"><div class="doc-number">03 / KEEP MOVING</div><h2>Keyboard shortcuts</h2><p>Some useful starting points. The <a href="https://github.com/xcmd-io/xcmd#keys">full shortcut list</a> has plenty more.</p>
+          <div class="shortcut-table"><div><span>Switch panel</span><kbd>Tab</kbd></div><div><span>Open / parent folder</span><span><kbd>Enter</kbd> / <kbd>Backspace</kbd></span></div><div><span>Copy / move</span><span><kbd>F5</kbd> / <kbd>F6</kbd></span></div><div><span>View / edit</span><span><kbd>F3</kbd> / <kbd>F4</kbd></span></div><div><span>New folder / rename</span><span><kbd>F7</kbd> / <kbd>F2</kbd></span></div><div><span>Drives and places</span><span><kbd>Alt</kbd> + <kbd>F1</kbd> / <kbd>F2</kbd></span></div><div><span>New tab</span><span><kbd>Ctrl</kbd> + <kbd>T</kbd></span></div><div><span>Expand terminal</span><span><kbd>Ctrl</kbd> + <kbd>O</kbd></span></div></div>
+        </section>
+        <section class="doc-section" id="terminal"><div class="doc-number">04 / STAY IN THE FLOW</div><h2>The terminal</h2><p>The terminal sits below the panels and follows the active local folder. Press <kbd>Ctrl</kbd> + <kbd>O</kbd> to expand it, or use <kbd>Ctrl</kbd> + <kbd>`</kbd> to show or hide it. You can also open a terminal in its own window.</p><p>For SFTP, xcmd can open an SSH terminal on the authenticated connection. The terminal is unavailable at the local drives root, the SFTP connections root, and in S3 or ZIP locations. See the <a href="https://github.com/xcmd-io/xcmd#terminal">terminal guide</a> for shell requirements and platform details.</p></section>
+        <section class="doc-section" id="plugins"><div class="doc-number">05 / GO PLACES</div><h2>Plugins &amp; places</h2><p>Open the places menu with <kbd>Alt</kbd> + <kbd>F1</kbd> or <kbd>Alt</kbd> + <kbd>F2</kbd>. Select a heading to open its root, or choose a place beneath it.</p>
+          <div class="plugin-grid"><article><div class="plugin-icon">▣</div><h3>Local</h3><p>Browse your computer's drives and folders. The local plugin is included with the app.</p></article><article><div class="plugin-icon">⌁</div><h3>ZIP</h3><p>Enter a ZIP file to browse it like a folder, including nested archives. ZIP editing is in development.</p></article><article><div class="plugin-icon">▧</div><h3>AWS S3</h3><p>Build the S3 plugin next to the app to browse buckets with your configured AWS profiles.</p><a href="https://github.com/xcmd-io/xcmd#s3-plugin">S3 setup ↗</a></article><article><div class="plugin-icon">›_</div><h3>SFTP</h3><p>Build the SFTP plugin next to the app, then create and manage saved connections from its root.</p><a href="https://github.com/xcmd-io/xcmd#sftp-plugin">SFTP setup ↗</a></article></div>
+          <div class="callout"><strong>Built to extend</strong><span>Plugins are separate processes that communicate over a JSON-lines protocol. Explore the <a href="https://github.com/xcmd-io/xcmd/blob/main/docs/PROTOCOL.md">plugin protocol</a> to build your own.</span></div>
+        </section>
+        <section class="doc-section" id="settings"><div class="doc-number">06 / MAKE IT YOURS</div><h2>Settings</h2><p>Open settings with <kbd>Ctrl</kbd> + <kbd>,</kbd>. Your settings are stored in <code>settings.toml</code> in the platform's xcmd configuration directory.</p><ul><li>Windows: <code>%APPDATA%\xcmd\settings.toml</code></li><li>macOS: <code>~/Library/Application Support/xcmd/settings.toml</code></li><li>Linux: <code>$XDG_CONFIG_HOME/xcmd/settings.toml</code> (normally <code>~/.config/xcmd/settings.toml</code>)</li></ul></section>
+        <section class="doc-section doc-last" id="more"><div class="doc-number">07 / KEEP EXPLORING</div><h2>More to discover.</h2><p>The project README covers viewing, editing, search, accessibility, plugin setup, and more in detail.</p><div class="hero-actions"><a class="button button-dark" href="https://github.com/xcmd-io/xcmd#readme">Read the full guide <span aria-hidden="true">↗</span></a><a class="button button-outline" href="https://github.com/xcmd-io/xcmd/issues">Visit issues <span aria-hidden="true">↗</span></a></div></section>
+      </div>
+    </div>
+  </main>
+  <footer class="site-footer"><div class="wrap footer-inner"><a class="brand footer-brand" href="index.html"><img src="icon.svg" alt="" width="29" height="29"><span>cross<span class="brand-light">commander</span></span></a><span>Open source. Built with care.</span><div><a href="index.html">Home</a><a href="https://github.com/xcmd-io/xcmd">GitHub ↗</a></div></div></footer>
+</body>
+</html>

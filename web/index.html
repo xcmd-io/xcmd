@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101722">
+  <meta name="description" content="Cross Commander is a fast, open-source, dual-pane file manager built in Rust.">
+  <title>Cross Commander — a better place for your files</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="index.html" aria-label="Cross Commander home"><img src="icon.svg" alt="" width="34" height="34"><span>cross<span class="brand-light">commander</span><small> / xcmd</small></span></a>
+      <nav class="site-nav" aria-label="Main navigation">
+        <a href="#features">Features</a>
+        <a href="docs.html">Docs</a>
+        <a class="nav-github" href="https://github.com/xcmd-io/xcmd">GitHub <span aria-hidden="true">↗</span></a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="wrap hero-grid">
+        <div class="hero-copy">
+          <div class="eyebrow"><span class="status-dot"></span> OPEN SOURCE <span class="eyebrow-divider">/</span> BUILT IN RUST</div>
+          <h1>A better place<br>for <em>your files.</em></h1>
+          <p class="hero-text">Two panes, one clear view. Cross Commander brings your files, archives, remote servers, and terminal together in a fast, keyboard-friendly workspace.</p>
+          <div class="hero-actions">
+            <a class="button button-primary" href="docs.html#get-started">Get started <span aria-hidden="true">↗</span></a>
+            <a class="button button-secondary" href="https://github.com/xcmd-io/xcmd">Explore on GitHub <span aria-hidden="true">→</span></a>
+          </div>
+          <div class="platform-line"><span>MADE FOR</span> Windows <i>·</i> macOS <i>·</i> Linux</div>
+        </div>
+        <div class="preview-wrap">
+          <div class="preview-note"><span class="status-dot"></span> A MORE ORDERED KIND OF WORKFLOW <span>01 — 03</span></div>
+          <div class="app-window" role="img" aria-label="Illustration of Cross Commander in dark mode, with two file panels and a terminal">
+            <div class="window-title"><span class="window-caption"><img src="icon.svg" alt="" width="13" height="13"> C:\Users\alex\projects — Cross Commander</span><span class="window-controls"><span>−</span><span>□</span><span>×</span></span></div>
+            <div class="window-body">
+              <div class="mock-panes">
+                <div class="mock-side">
+                  <div class="mock-tabs"><span class="tab-chevron">‹</span><span class="mock-tab"> <i class="folder-icon"></i> Documents <b>×</b></span><span class="mock-tab active-tab"><i class="folder-icon"></i> projects <b>×</b></span><span class="tab-chevron">›</span><span class="tab-plus">+</span><span class="tab-menu">⌄</span></div>
+                  <div class="mock-panel focused-panel">
+                    <div class="mock-path"><span>C:\Users\alex\projects</span><small>5 items</small></div>
+                    <div class="mock-head mock-columns"><span>Name <b>▴</b></span><span>Ext</span><span>Version</span><span>Size</span></div>
+                    <div class="mock-files">
+                      <div class="mock-row mock-columns"><span><i class="folder-icon"></i> ..</span><span></span><span></span><span></span></div>
+                      <div class="mock-row mock-columns"><span><i class="folder-icon"></i> notes</span><span></span><span></span><span></span></div>
+                      <div class="mock-row mock-columns selected"><span><i class="folder-icon"></i> website</span><span></span><span></span><span></span></div>
+                      <div class="mock-row mock-columns"><span><i class="folder-icon"></i> workbench</span><span></span><span></span><span></span></div>
+                      <div class="mock-row mock-columns"><span><i class="file-icon"></i> ideas</span><span>txt</span><span></span><span>2 KB</span></div>
+                      <div class="mock-row mock-columns"><span><i class="file-icon"></i> README</span><span>md</span><span></span><span>4 KB</span></div>
+                    </div>
+                    <div class="mock-foot">3 folders · 2 files · 6 KB</div>
+                  </div>
+                </div>
+                <div class="mock-side">
+                  <div class="mock-tabs"><span class="tab-chevron">‹</span><span class="mock-tab"><i class="folder-icon"></i> Downloads <b>×</b></span><span class="mock-tab active-tab"><i class="folder-icon"></i> archive <b>×</b></span><span class="tab-chevron">›</span><span class="tab-plus">+</span><span class="tab-menu">⌄</span></div>
+                  <div class="mock-panel">
+                    <div class="mock-path"><span>C:\Users\alex\archive</span><small>5 items</small></div>
+                    <div class="mock-head mock-columns"><span>Name <b>▴</b></span><span>Ext</span><span>Version</span><span>Size</span></div>
+                    <div class="mock-files">
+                      <div class="mock-row mock-columns inactive-cursor"><span><i class="folder-icon"></i> ..</span><span></span><span></span><span></span></div>
+                      <div class="mock-row mock-columns"><span><i class="folder-icon"></i> 2026</span><span></span><span></span><span></span></div>
+                      <div class="mock-row mock-columns"><span><i class="folder-icon"></i> photographs</span><span></span><span></span><span></span></div>
+                      <div class="mock-row mock-columns"><span><i class="folder-icon"></i> references</span><span></span><span></span><span></span></div>
+                      <div class="mock-row mock-columns"><span><i class="file-icon zip"></i> backup</span><span>zip</span><span></span><span>128 MB</span></div>
+                      <div class="mock-row mock-columns"><span><i class="file-icon"></i> index</span><span>md</span><span></span><span>3 KB</span></div>
+                    </div>
+                    <div class="mock-foot">3 folders · 2 files · 128 MB</div>
+                  </div>
+                </div>
+              </div>
+              <div class="mock-terminal"><span>PS C:\Users\alex\projects&gt;</span><b>▏</b><span class="terminal-controls">↗ &nbsp; ×</span></div>
+              <div class="mock-status"><span>⚙</span><span>☷ &nbsp; Tasks</span></div>
+            </div>
+          </div>
+          <div class="preview-caption"><span>ILLUSTRATED PREVIEW</span><span>YOUR WORKSPACE, IN SYNC <span aria-hidden="true">↗</span></span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="intro-section" id="features">
+      <div class="wrap">
+        <div class="section-top"><div class="eyebrow dark-eyebrow"><span class="orange-dot"></span> THE SHORT VERSION</div><span class="section-index">01 / THE WORKSPACE</span></div>
+        <div class="intro-heading"><h2>Less switching.<br><em>More doing.</em></h2><p>A file manager should keep up with the way you think. See both sides of the job and move between them without losing your place.</p></div>
+        <div class="feature-grid">
+          <article class="feature-card"><div class="feature-symbol"><span>▥</span><small>01</small></div><h3>Two panes, naturally.</h3><p>Browse, compare, copy, and move without juggling windows. Keep your favorite places open in tabs on each side.</p><span class="feature-tag">THE BIG PICTURE</span></article>
+          <article class="feature-card"><div class="feature-symbol"><span>⌘</span><small>02</small></div><h3>Made for momentum.</h3><p>Search as you type, filter a busy folder, or find a command in the palette. Reach for the mouse only when you want to.</p><span class="feature-tag">KEYBOARD FIRST</span></article>
+          <article class="feature-card"><div class="feature-symbol"><span>›_</span><small>03</small></div><h3>A terminal that follows.</h3><p>Keep a shell alongside your files. The terminal and active panel follow each other as you navigate.</p><span class="feature-tag">RIGHT WHERE YOU ARE</span></article>
+        </div>
+      </div>
+    </section>
+
+    <section class="places-section" id="places">
+      <div class="wrap places-grid">
+        <div><div class="eyebrow"><span class="status-dot"></span> ONE PLACE, MANY PLACES</div><h2>Your files live<br><em>everywhere.</em></h2><p>Local folders are just the beginning. Open a ZIP, browse S3, or connect to a server from the same familiar workspace.</p><a class="text-link" href="docs.html#plugins">Explore the plugins <span aria-hidden="true">↗</span></a></div>
+        <div class="places-list">
+          <div class="place-row"><span class="place-number">01</span><span class="place-icon">▣</span><div><h3>Local files</h3><p>Your everyday workspace, built in.</p></div><span class="place-arrow">↗</span></div>
+          <div class="place-row"><span class="place-number">02</span><span class="place-icon">⌁</span><div><h3>ZIP archives</h3><p>Open archives like folders, even nested ones.</p></div><span class="place-arrow">↗</span></div>
+          <div class="place-row"><span class="place-number">03</span><span class="place-icon">▧</span><div><h3>AWS S3</h3><p>Browse buckets with your AWS profiles.</p></div><span class="place-arrow">↗</span></div>
+          <div class="place-row"><span class="place-number">04</span><span class="place-icon">›_</span><div><h3>SFTP</h3><p>Saved connections and an integrated SSH terminal.</p></div><span class="place-arrow">↗</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="closing-section">
+      <div class="wrap closing-grid"><div><div class="eyebrow dark-eyebrow"><span class="orange-dot"></span> YOUR NEXT MOVE</div><h2>Make room<br>for <em>better work.</em></h2><p>Cross Commander is open source, cross-platform, and ready to make itself useful.</p><div class="hero-actions"><a class="button button-dark" href="docs.html#get-started">Get started <span aria-hidden="true">↗</span></a><a class="button button-outline" href="https://github.com/xcmd-io/xcmd/releases">View releases <span aria-hidden="true">→</span></a></div></div><div class="closing-art" aria-hidden="true"><div class="art-corner">A LITTLE MORE<br>ORDER, EVERY DAY.</div><img src="icon.svg" alt="" width="176" height="176"><span>XCMD / 01</span></div></div>
+    </section>
+  </main>
+  <footer class="site-footer"><div class="wrap footer-inner"><a class="brand footer-brand" href="index.html"><img src="icon.svg" alt="" width="29" height="29"><span>cross<span class="brand-light">commander</span></span></a><span>Open source. Built with care.</span><div><a href="docs.html">Documentation</a><a href="https://github.com/xcmd-io/xcmd">GitHub ↗</a></div></div></footer>
+</body>
+</html>
