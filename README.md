@@ -55,6 +55,11 @@ terminal's window ends its shell.
 After exiting the shell, use **Restart terminal shell** in the command
 palette to start another one.
 
+Drag with the mouse to select terminal text, including scrollback. Press
+`Ctrl+C` (or `Cmd+C` on macOS) or `Ctrl+Shift+C` to copy the selection.
+Copying clears the selection; `Ctrl+C` without a selection still interrupts
+the running command.
+
 The terminal follows the active folder, and changing directory in the
 shell navigates the active panel. A panel change waits for a shell prompt if a
 command is running or there is unfinished input. Synchronization resumes when

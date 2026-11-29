@@ -2375,7 +2375,7 @@ impl XcmdApp {
             if let Some(terminal) = self.active_terminal() {
                 let response = terminal.show_lines(ui, lines, grow, focused, theme, TERMINAL_BUTTONS_W, attached);
                 frame = Some(response.rect);
-                if response.clicked() {
+                if response.clicked() || response.drag_started_by(egui::PointerButton::Primary) {
                     self.terminal_focus = true;
                 }
                 if self.terminal_focus {

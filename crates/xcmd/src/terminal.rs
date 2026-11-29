@@ -84,6 +84,63 @@ struct CmdPrompt {
     buffer: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SelectionPoint {
+    row: isize,
+    col: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Selection {
+    anchor: SelectionPoint,
+    end: SelectionPoint,
+    alternate: bool,
+}
+
+impl Selection {
+    fn bounds(self) -> (SelectionPoint, SelectionPoint) {
+        (self.anchor.min(self.end), self.anchor.max(self.end))
+    }
+
+    fn columns(self, row: isize, cols: usize) -> Option<std::ops::Range<usize>> {
+        let (start, end) = self.bounds();
+        if row < start.row || row > end.row {
+            return None;
+        }
+        let first = if row == start.row { start.col } else { 0 };
+        let last = if row == end.row { end.col + 1 } else { cols };
+        Some(first.min(cols)..last.min(cols))
+    }
+
+    fn text(self, screen: &wezterm_term::Screen, alternate: bool) -> Option<String> {
+        if self.alternate != alternate {
+            return None;
+        }
+        let (start, end) = self.bounds();
+        let first = screen.stable_row_to_phys(start.row)?;
+        let last = screen.stable_row_to_phys(end.row)?;
+        let lines = screen.lines_in_phys_range(first..last + 1);
+        let mut text = String::new();
+        for (index, line) in lines.iter().enumerate() {
+            let row = screen.phys_to_stable_row_index(first + index);
+            let cols = self.columns(row, screen.physical_cols)?;
+            let mut selected = String::new();
+            for cell in line.visible_cells() {
+                if cell.cell_index() < cols.end && cell.cell_index() + cell.width() > cols.start {
+                    selected.push_str(cell.str());
+                }
+            }
+            if row != end.row && !line.last_cell_was_wrapped() {
+                text.push_str(selected.trim_end_matches(' '));
+                text.push('\n');
+            } else {
+                text.push_str(&selected);
+            }
+        }
+        Some(text)
+    }
+}
+
 impl CmdPrompt {
     fn new(marker: &str) -> Self {
         Self {
@@ -202,6 +259,8 @@ pub struct LocalTerminal {
     sent: Option<String>,
     pub error: Option<String>,
     scroll: isize,
+    selection: Option<Selection>,
+    selection_anchor: Option<(SelectionPoint, bool)>,
     ctx: egui::Context,
     started: Instant,
     prompt_seen: bool,
@@ -298,6 +357,8 @@ impl LocalTerminal {
             sent: None,
             error: None,
             scroll: 0,
+            selection: None,
+            selection_anchor: None,
             ctx,
             started: Instant::now(),
             prompt_seen: false,
@@ -438,6 +499,8 @@ impl LocalTerminal {
             sent: None,
             error: None,
             scroll: 0,
+            selection: None,
+            selection_anchor: None,
             ctx,
             started: Instant::now(),
             prompt_seen: false,
@@ -759,6 +822,10 @@ impl LocalTerminal {
                 cols: cols as usize,
                 ..Default::default()
             });
+            if cols != self.cols {
+                self.selection = None;
+                self.selection_anchor = None;
+            }
             self.cols = cols;
             self.rows = rows;
         }
@@ -774,6 +841,30 @@ impl LocalTerminal {
     }
 
     pub fn input(&mut self, events: &[egui::Event]) -> Result<(), String> {
+        let mut remaining = Vec::with_capacity(events.len());
+        for event in events {
+            let copy = matches!(event, egui::Event::Copy)
+                || matches!(event, egui::Event::Key {
+                    key: egui::Key::C, pressed: true, modifiers, ..
+                } if modifiers.ctrl && modifiers.shift && !modifiers.alt && !modifiers.mac_cmd);
+            if copy {
+                if let Some(text) = self
+                    .selection
+                    .and_then(|selection| {
+                        selection.text(self.terminal.screen(), self.terminal.is_alt_screen_active())
+                    })
+                {
+                    self.ctx.copy_text(text);
+                    self.selection = None;
+                    continue;
+                }
+            }
+            remaining.push(event.clone());
+        }
+        if remaining.is_empty() && !events.is_empty() {
+            return Ok(());
+        }
+        let events = remaining.as_slice();
         if self.shell == Shell::Zsh && self.sent.is_some() {
             self.zsh_deferred_input.extend_from_slice(events);
             return Ok(());
@@ -791,16 +882,20 @@ impl LocalTerminal {
         if self.plugin.is_some() && !self.prompt_seen {
             return Err("Plugin shell is still starting; wait for its prompt".into());
         }
-        let reset_scroll = events.iter().any(|event| {
-            matches!(
-                event,
-                egui::Event::Text(_)
-                    | egui::Event::Paste(_)
-                    | egui::Event::Copy
-                    | egui::Event::Cut
-                    | egui::Event::Key { pressed: true, .. }
-            )
+        let reset_scroll = events.iter().any(|event| match event {
+            egui::Event::Text(_)
+            | egui::Event::Paste(_)
+            | egui::Event::Copy
+            | egui::Event::Cut => true,
+            egui::Event::Key {
+                key, pressed: true, modifiers, ..
+            } => terminal_key(*key, *modifiers).is_some(),
+            _ => false,
         });
+        if reset_scroll {
+            self.selection = None;
+            self.selection_anchor = None;
+        }
         let mut events = events.iter().peekable();
         while let Some(event) = events.next() {
             match event {
@@ -929,8 +1024,10 @@ impl LocalTerminal {
         // Several rows: shown like the full window (scrolling, from the
         // bottom of the content); one: the cursor's line.
         let expanded = shown != Some(1);
-        let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(available.x, height), egui::Sense::click());
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(available.x, height),
+            egui::Sense::click_and_drag(),
+        );
         let cols = ((rect.width() - 2.0 * SIDE_PADDING - reserve_right) / cell_w)
             .floor()
             .clamp(1.0, u16::MAX as f32) as u16;
@@ -983,6 +1080,58 @@ impl LocalTerminal {
             displayed_rows(screen, cursor.y, expanded, alternate, count, self.scroll);
         let lines = screen.lines_in_phys_range(start..end);
         let top = rect.bottom() - LINE_PADDING - count as f32 * cell_h;
+        if self.selection.is_some_and(|selection| {
+            let (first, last) = selection.bounds();
+            selection.alternate != alternate
+                || screen.stable_row_to_phys(first.row).is_none()
+                || screen.stable_row_to_phys(last.row).is_none()
+        }) {
+            self.selection = None;
+        }
+        let text_left = rect.left() + SIDE_PADDING;
+        let first_y = top + padding as f32 * cell_h;
+        let pointer = ui.input(|input| input.pointer.interact_pos());
+        let point = |pos: egui::Pos2| {
+            let row = ((pos.y - first_y) / cell_h).floor() as isize;
+            let row = row.clamp(0, end.saturating_sub(start + 1) as isize) as usize;
+            let col = ((pos.x - text_left) / cell_w).floor().max(0.0) as usize;
+            SelectionPoint {
+                row: screen.phys_to_stable_row_index(start + row),
+                col: col.min(cols as usize - 1),
+            }
+        };
+        if end > start {
+            if response.is_pointer_button_down_on()
+                && ui.input(|input| input.pointer.primary_pressed())
+            {
+                if let Some(pos) = pointer.filter(|pos| {
+                    pos.x >= text_left && pos.x < rect.right() - SIDE_PADDING - reserve_right
+                }) {
+                    self.selection = None;
+                    self.selection_anchor = Some((point(pos), alternate));
+                }
+            }
+            if response.dragged_by(egui::PointerButton::Primary)
+                || response.drag_stopped_by(egui::PointerButton::Primary)
+            {
+                if let (Some((anchor, origin_alternate)), Some(pos)) =
+                    (self.selection_anchor, pointer)
+                {
+                    if origin_alternate == alternate
+                        && screen.stable_row_to_phys(anchor.row).is_some()
+                    {
+                        self.selection = Some(Selection {
+                            anchor,
+                            end: point(pos),
+                            alternate,
+                        });
+                    }
+                }
+            }
+        }
+        if !ui.input(|input| input.pointer.primary_down()) {
+            self.selection_anchor = None;
+        }
         let text_offset = text_offset(&painter, cell_h);
         let current_line = screen
             .lines_in_phys_range(screen.phys_row(cursor.y)..screen.phys_row(cursor.y) + 1)
@@ -995,45 +1144,86 @@ impl LocalTerminal {
             node.set_value(current_line);
         });
         let palette = self.terminal.palette();
+        let colors = |attrs: &wezterm_term::CellAttributes| {
+            let color = |c: wezterm_term::color::SrgbaTuple| {
+                egui::Color32::from_rgba_unmultiplied(
+                    (c.0 * 255.0) as u8,
+                    (c.1 * 255.0) as u8,
+                    (c.2 * 255.0) as u8,
+                    (c.3 * 255.0) as u8,
+                )
+            };
+            let mut fg = if attrs.foreground() == wezterm_term::color::ColorAttribute::Default {
+                theme.text
+            } else {
+                color(palette.resolve_fg(attrs.foreground()))
+            };
+            let mut bg = if attrs.background() == wezterm_term::color::ColorAttribute::Default {
+                theme.panel
+            } else {
+                color(palette.resolve_bg(attrs.background()))
+            };
+            if attrs.reverse() {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            (fg, bg)
+        };
         let mut readable_colors = std::collections::HashMap::new();
         for (row, line) in lines.iter().enumerate() {
+            let row_y = top + (padding + row) as f32 * cell_h;
+            for cell in line.visible_cells() {
+                let (_, bg) = colors(cell.attrs());
+                if bg != theme.panel {
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(
+                            egui::pos2(text_left + cell.cell_index() as f32 * cell_w, row_y),
+                            egui::vec2(cell_w * cell.width() as f32, cell_h),
+                        ),
+                        0.0,
+                        bg,
+                    );
+                }
+            }
+            let selected = self
+                .selection
+                .and_then(|selection| {
+                    selection.columns(screen.phys_to_stable_row_index(start + row), cols as usize)
+                })
+                .map(|mut range| {
+                    for cell in line.visible_cells() {
+                        let cell_end = cell.cell_index() + cell.width();
+                        if cell.cell_index() < range.end && cell_end > range.start {
+                            range.start = range.start.min(cell.cell_index());
+                            range.end = range.end.max(cell_end);
+                        }
+                    }
+                    range
+                });
+            if let Some(range) = &selected {
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(text_left + range.start as f32 * cell_w, row_y),
+                        egui::pos2(text_left + range.end as f32 * cell_w, row_y + cell_h),
+                    ),
+                    0.0,
+                    theme.selection,
+                );
+            }
             for cell in line.visible_cells() {
                 let attrs = cell.attrs();
-                let color = |c: wezterm_term::color::SrgbaTuple| {
-                    egui::Color32::from_rgba_unmultiplied(
-                        (c.0 * 255.0) as u8,
-                        (c.1 * 255.0) as u8,
-                        (c.2 * 255.0) as u8,
-                        (c.3 * 255.0) as u8,
-                    )
-                };
-                let mut fg = if attrs.foreground() == wezterm_term::color::ColorAttribute::Default {
-                    theme.text
-                } else {
-                    color(palette.resolve_fg(attrs.foreground()))
-                };
-                let mut bg = if attrs.background() == wezterm_term::color::ColorAttribute::Default {
-                    theme.panel
-                } else {
-                    color(palette.resolve_bg(attrs.background()))
-                };
-                if attrs.reverse() {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
+                let (mut fg, bg) = colors(attrs);
                 let pos = rect.min
                     + egui::vec2(
                         SIDE_PADDING + cell.cell_index() as f32 * cell_w,
                         top - rect.top() + (padding + row) as f32 * cell_h,
                     );
-                let cell_rect = egui::Rect::from_min_size(
-                    pos,
-                    egui::vec2(cell_w * cell.width() as f32, cell_h),
-                );
-                if bg != theme.panel {
-                    painter.rect_filled(cell_rect, 0.0, bg);
-                }
                 if !attrs.invisible() {
-                    if attrs.background() == wezterm_term::color::ColorAttribute::Default
+                    if selected.as_ref().is_some_and(|range| {
+                        cell.cell_index() < range.end
+                            && cell.cell_index() + cell.width() > range.start
+                    }) {
+                        fg = readable_foreground(fg, bg.blend(theme.selection), theme.text);
+                    } else if attrs.background() == wezterm_term::color::ColorAttribute::Default
                         && !attrs.reverse()
                     {
                         fg = *readable_colors
@@ -1490,6 +1680,232 @@ mod tests {
         assert!(screen.lines_in_phys_range(start..end)[2]
             .as_str()
             .starts_with("third"));
+    }
+
+    #[test]
+    fn selection_copies_reversed_multiline_and_wide_cells() {
+        let mut terminal = Terminal::new(
+            TerminalSize {
+                rows: 4,
+                cols: 12,
+                ..Default::default()
+            },
+            Arc::new(Config),
+            "xcmd",
+            "test",
+            Box::new(io::sink()),
+        );
+        terminal.advance_bytes("A界B\r\nsecond\r\nthird".as_bytes());
+        let screen = terminal.screen();
+        let first = screen.phys_to_stable_row_index(screen.phys_row(0));
+        let selection = Selection {
+            anchor: SelectionPoint {
+                row: first + 1,
+                col: 2,
+            },
+            end: SelectionPoint { row: first, col: 2 },
+            alternate: false,
+        };
+        assert_eq!(selection.text(screen, false).as_deref(), Some("界B\nsec"));
+        assert_eq!(selection.text(screen, true), None);
+        terminal.advance_bytes(b"\r\nfourth");
+        assert_eq!(
+            selection.text(terminal.screen(), false).as_deref(),
+            Some("界B\nsec")
+        );
+    }
+
+    #[test]
+    fn selection_joins_soft_wrapped_lines() {
+        let mut terminal = Terminal::new(
+            TerminalSize {
+                rows: 3,
+                cols: 4,
+                ..Default::default()
+            },
+            Arc::new(Config),
+            "xcmd",
+            "test",
+            Box::new(io::sink()),
+        );
+        terminal.advance_bytes(b"abcdEF");
+        let screen = terminal.screen();
+        let first = screen.phys_to_stable_row_index(screen.phys_row(0));
+        let selection = Selection {
+            anchor: SelectionPoint { row: first, col: 1 },
+            end: SelectionPoint {
+                row: first + 1,
+                col: 1,
+            },
+            alternate: false,
+        };
+        assert_eq!(selection.text(screen, false).as_deref(), Some("bcdEF"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mouse_drag_copies_selection_and_ctrl_c_still_interrupts() {
+        struct Capture(mpsc::Sender<Vec<u8>>);
+        impl Write for Capture {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.send(data.to_vec()).unwrap();
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut term = LocalTerminal::spawn_shell(
+            dir.path().to_str().unwrap(),
+            ctx.clone(),
+            "powershell.exe".into(),
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        term.terminal = Terminal::new(
+            TerminalSize {
+                rows: 24,
+                cols: 80,
+                ..Default::default()
+            },
+            Arc::new(Config),
+            "xcmd",
+            "test",
+            Box::new(Capture(sender)),
+        );
+        let mut rect = egui::Rect::NOTHING;
+        let mut cell_w = 0.0;
+        let mut cell_h = 0.0;
+        let raw = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(600.0, 400.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(raw(vec![]), |ui| {
+            rect = term.show(ui, true, true, &crate::theme::Theme::dark()).rect;
+            cell_w = ui.fonts_mut(|f| f.glyph_width(&font(), 'M'));
+            cell_h = cell_height(ui);
+        })
+        .drop_without_applying_deltas();
+        term.terminal.advance_bytes(b"hello world");
+        let start = egui::pos2(
+            rect.left() + SIDE_PADDING + 1.25 * cell_w,
+            rect.bottom() - LINE_PADDING - cell_h / 2.0,
+        );
+        let end = egui::pos2(rect.left() + SIDE_PADDING + 4.25 * cell_w, start.y);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(start), button(start, true)],
+            vec![egui::Event::PointerMoved(end)],
+            vec![button(end, false)],
+        ] {
+            ctx.run_ui(raw(events), |ui| {
+                term.show(ui, true, true, &crate::theme::Theme::dark());
+            })
+            .drop_without_applying_deltas();
+        }
+        term.input(&[egui::Event::Key {
+            key: egui::Key::ControlLeft,
+            physical_key: Some(egui::Key::ControlLeft),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        }])
+        .unwrap();
+        assert!(term.selection.is_some(), "Ctrl must not clear the selection");
+        let output = ctx.run_ui(raw(vec![]), |_ui| {
+            term.input(&[egui::Event::Copy]).unwrap();
+        });
+        assert!(output.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::CopyText(text) if text == "ello")
+        }));
+        output.drop_without_applying_deltas();
+        assert!(term.selection.is_none());
+
+        term.terminal.advance_bytes(b"\r\nsecond\r\nthird");
+        term.scroll = 1;
+        ctx.run_ui(raw(vec![]), |ui| {
+            term.show(ui, true, true, &crate::theme::Theme::dark());
+        })
+        .drop_without_applying_deltas();
+        let start = egui::pos2(rect.left() + SIDE_PADDING + 0.25 * cell_w, start.y);
+        let end = egui::pos2(rect.left() + SIDE_PADDING + 5.25 * cell_w, start.y);
+        for events in [
+            vec![egui::Event::PointerMoved(start), button(start, true)],
+            vec![egui::Event::PointerMoved(end)],
+            vec![button(end, false)],
+        ] {
+            ctx.run_ui(raw(events), |ui| {
+                term.show(ui, true, true, &crate::theme::Theme::dark());
+            })
+            .drop_without_applying_deltas();
+        }
+        for key in [egui::Key::ControlLeft, egui::Key::ShiftLeft] {
+            term.input(&[egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                },
+            }])
+            .unwrap();
+        }
+        assert!(term.selection.is_some(), "modifiers must not clear the selection");
+        assert_eq!(term.scroll, 1, "modifiers must not scroll to the bottom");
+        let output = ctx.run_ui(raw(vec![]), |_ui| {
+            term.input(&[egui::Event::Key {
+                key: egui::Key::C,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                },
+            }])
+            .unwrap();
+        });
+        assert!(output.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::CopyText(text) if text == "second")
+        }));
+        output.drop_without_applying_deltas();
+        assert!(term.selection.is_none());
+        let row = term
+            .terminal
+            .screen()
+            .visible_row_to_stable_row(term.terminal.cursor_pos().y);
+        let blank = SelectionPoint { row, col: 30 };
+        term.selection = Some(Selection {
+            anchor: blank,
+            end: blank,
+            alternate: false,
+        });
+        ctx.run_ui(raw(vec![]), |_ui| {
+            term.input(&[egui::Event::Copy]).unwrap();
+        })
+        .drop_without_applying_deltas();
+        assert!(receiver.try_recv().is_err());
+        assert!(term.selection.is_none());
+        term.input(&[egui::Event::Copy]).unwrap();
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(1)).unwrap(),
+            b"\x03"
+        );
     }
 
     #[test]
