@@ -135,6 +135,7 @@ pub struct SettingsView<'a> {
     /// The bookmarks: name, where it is, and why it can't be opened (its
     /// plugin isn't available).
     pub bookmarks: Vec<(String, String, Option<String>)>,
+    pub update: &'a crate::updater::Updater,
 }
 
 /// A change to bookmark number `n`.
@@ -152,6 +153,11 @@ pub enum SettingsAction {
     /// The Editor setting was changed to this.
     SetEditor(String),
     Bookmark(BookmarkAction),
+    UpdateChannel(crate::updater::Channel),
+    UpdateCheck,
+    UpdateDownload,
+    UpdateReplaceUnknown(bool),
+    UpdateRestart,
 }
 
 /// One thing the search can find.
@@ -681,16 +687,47 @@ fn item(
             );
         }
         Item::Version => {
-            let version = format!("Cross Commander {}", env!("CARGO_PKG_VERSION"));
+            let version = format!("Cross Commander {}", option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")));
             row(
                 ui,
                 theme,
                 first,
                 &version,
-                "This is a development build: checking for and installing updates comes later.",
+                "Checks at startup and every 24 hours. Downloads and restarts require your approval.",
                 0.0,
                 |_| {},
             );
+            ui.horizontal(|ui| {
+                ui.label("Channel:");
+                for channel in [crate::updater::Channel::Release, crate::updater::Channel::Prerelease] {
+                    if ui.add_enabled(!v.update.busy, egui::Button::selectable(v.update.channel == channel, channel.label())).clicked() {
+                        actions.push(SettingsAction::UpdateChannel(channel));
+                    }
+                }
+                if ui.add_enabled(!v.update.busy, egui::Button::new("Check now")).clicked() {
+                    actions.push(SettingsAction::UpdateCheck);
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(RichText::new(&v.update.status).color(theme.text));
+            if v.update.available() && !v.update.downloaded() {
+                if ui.add_enabled(!v.update.busy, egui::Button::new("Download update")).clicked() {
+                    actions.push(SettingsAction::UpdateDownload);
+                }
+            }
+            if v.update.downloaded() {
+                if !v.update.conflicts.is_empty() {
+                    ui.add(egui::Label::new("These existing plugins are not recognized as bundled files and will be kept unless you choose to replace them:").wrap());
+                    ui.label(v.update.conflicts.join(", "));
+                    let mut replace = v.update.replace_unknown;
+                    if ui.checkbox(&mut replace, "Replace these unrecognized plugins").changed() {
+                        actions.push(SettingsAction::UpdateReplaceUnknown(replace));
+                    }
+                }
+                if ui.button("Install and restart").clicked() {
+                    actions.push(SettingsAction::UpdateRestart);
+                }
+            }
         }
         Item::About => {
             ui.add_space(8.0);
@@ -701,7 +738,7 @@ fn item(
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
                     ui.label(RichText::new("Cross Commander").size(22.0).strong().color(theme.text));
-                    ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).color(theme.muted));
+                    ui.label(RichText::new(format!("Version {}", option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")))).color(theme.muted));
                 });
             });
             ui.add_space(14.0);

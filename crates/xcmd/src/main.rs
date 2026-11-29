@@ -31,6 +31,7 @@ mod tabs;
 mod terminal;
 mod theme;
 mod viewer;
+mod updater;
 
 use eframe::egui;
 
@@ -48,6 +49,18 @@ fn main() -> Result<(), eframe::Error> {
     // plugin process. The app uses this when the standalone
     // `xcmd-plugin-local` executable is not installed next to it.
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|arg| arg == "--xcmd-update-helper") {
+        let result = match (&args.get(2), &args.get(3), args.len()) {
+            (Some(stage), Some(exe), 4) => updater::helper(std::path::Path::new(stage), std::path::Path::new(exe)),
+            _ => Err("Invalid update helper arguments".into()),
+        };
+        if let Err(message) = result {
+            eprintln!("xcmd: {message}");
+            return eframe::run_native("xcmd update failed", eframe::NativeOptions::default(),
+                Box::new(move |_| Ok(Box::new(UpdateError { message }))));
+        }
+        return Ok(());
+    }
     if args.get(1).is_some_and(|arg| arg == "--plugin") {
         match args.get(2).and_then(|arg| arg.to_str()) {
             Some("local") => xcmd_plugin_local::run(),
@@ -70,6 +83,12 @@ fn main() -> Result<(), eframe::Error> {
         return Ok(());
     }
 
+    let update_message = if args.get(1).is_some_and(|arg| arg == "--xcmd-update-result") {
+        args.get(2).map(|arg| arg.to_string_lossy().to_string())
+    } else { None };
+    if update_message.is_some() {
+        if let Some(stage) = args.get(3) { updater::clean_after_restart(stage.into()); }
+    }
     let settings = settings::Settings::load();
     // Saved geometry, checked against the monitors connected now.
     let geometry = placement::restored(settings.window);
@@ -87,6 +106,18 @@ fn main() -> Result<(), eframe::Error> {
     eframe::run_native(
         "Cross Commander",
         options,
-        Box::new(move |cc| Ok(Box::new(app::XcmdApp::new(cc, settings, restorer)))),
+        Box::new(move |cc| {
+            let mut app = app::XcmdApp::new(cc, settings, restorer);
+            if let Some(message) = update_message { app.report_update(message); }
+            Ok(Box::new(app))
+        }),
     )
+}
+
+struct UpdateError { message: String }
+
+impl eframe::App for UpdateError {
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        ui.label(&self.message);
+    }
 }

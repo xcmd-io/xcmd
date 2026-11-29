@@ -557,6 +557,8 @@ pub struct XcmdApp {
     /// Palette for the theme in effect (follows the OS in System mode).
     theme: Theme,
     settings: Settings,
+    updater: crate::updater::Updater,
+    update_result: Option<String>,
     toast: Option<(String, Instant)>,
     /// Latest message for screen readers (exposed as a polite live region).
     announcement: String,
@@ -660,7 +662,9 @@ impl XcmdApp {
         };
         let (s3, s3_error) = spawn("s3");
         let (sftp, sftp_error) = spawn("sftp");
-        Self::with_hosts(&cc.egui_ctx, settings, restorer, [local, s3, None, sftp], [local_error, s3_error, None, sftp_error])
+        let mut app = Self::with_hosts(&cc.egui_ctx, settings, restorer, [local, s3, None, sftp], [local_error, s3_error, None, sftp_error]);
+        app.updater = crate::updater::Updater::new();
+        app
     }
 
     fn with_hosts<const N: usize>(
@@ -783,6 +787,8 @@ impl XcmdApp {
             show_hidden: settings.show_hidden,
             theme,
             settings,
+            updater: crate::updater::Updater::disabled(),
+            update_result: None,
             toast: None,
             announcement: String::new(),
             restorer,
@@ -817,6 +823,10 @@ impl XcmdApp {
 
     fn panel(&self, side: usize) -> &Panel {
         self.sides[side].cur()
+    }
+
+    pub fn report_update(&mut self, message: String) {
+        self.update_result = Some(message);
     }
 
     fn panel_mut(&mut self, side: usize) -> &mut Panel {
@@ -5735,6 +5745,7 @@ impl XcmdApp {
             plugins,
             columns,
             bookmarks: self.bookmark_rows().into_iter().map(|b| (b.name, b.label, b.unavailable)).collect(),
+            update: &self.updater,
         };
         let Some(w) = &mut self.settings_win else { return };
         let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
@@ -5757,6 +5768,14 @@ impl XcmdApp {
                         self.move_bookmark(i, to);
                     }
                 }
+                SettingsAction::UpdateChannel(channel) => self.updater.select(channel, ctx),
+                SettingsAction::UpdateCheck => self.updater.start_check(ctx),
+                SettingsAction::UpdateDownload => self.updater.download(ctx),
+                SettingsAction::UpdateReplaceUnknown(replace) => self.updater.replace_unknown = replace,
+                SettingsAction::UpdateRestart => match self.updater.restart() {
+                    Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    Err(error) => self.updater.status = format!("Cannot install update: {error}"),
+                },
             }
         }
     }
@@ -5772,8 +5791,12 @@ impl XcmdApp {
             Some((err.as_str(), theme.error))
         } else if let Some(message) = &opening {
             Some((message.as_str(), theme.text))
+        } else if let Some((message, _)) = &self.toast {
+            Some((message.as_str(), theme.text))
+        } else if self.updater.available() {
+            Some(("Update available — open Settings > Updates", theme.text))
         } else {
-            self.toast.as_ref().map(|(message, _)| (message.as_str(), theme.text))
+            None
         };
         let view = StatusView {
             tasks: &tasks,
@@ -6029,6 +6052,15 @@ impl eframe::App for XcmdApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
+        self.updater.poll(ctx);
+        if let Some(message) = &self.update_result {
+            let mut dismiss = false;
+            egui::Window::new("xcmd update").collapsible(false).resizable(true).show(ctx, |ui| {
+                ui.label(message);
+                if ui.button("OK").clicked() { dismiss = true; }
+            });
+            if dismiss { self.update_result = None; }
+        }
         if self.main_window.is_none() {
             self.main_window = owner::native_handle(frame);
         }
