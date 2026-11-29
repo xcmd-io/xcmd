@@ -738,17 +738,31 @@ mod tests {
     #[test]
     fn long_work_reports_progress_before_returning() {
         let responses = Mutex::new(Vec::new());
+        let (reported, received) = mpsc::channel();
         with_progress(
             42,
             Some("/large"),
             Some(100),
             Duration::from_millis(10),
             &|response| {
+                if matches!(
+                    response,
+                    Response::Progress {
+                        id: 42,
+                        bytes: 25,
+                        total_bytes: Some(100),
+                        ..
+                    }
+                ) {
+                    reported.send(()).unwrap();
+                }
                 responses.lock().unwrap().push(response);
             },
             |bytes| {
                 bytes.store(25, Ordering::Relaxed);
-                thread::sleep(Duration::from_millis(80));
+                received.recv_timeout(Duration::from_secs(10)).map_err(|error| {
+                    io::Error::other(format!("Progress was not reported: {error}"))
+                })?;
                 Ok(())
             },
         )
