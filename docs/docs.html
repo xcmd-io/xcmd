@@ -8,6 +8,7 @@
   <title>Documentation — Cross Commander</title>
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
+  <script src="install.js" defer></script>
 </head>
 <body class="docs-page">
   <a class="skip-link" href="#main">Skip to content</a>
@@ -23,9 +24,9 @@
       <aside class="docs-sidebar"><div class="sidebar-title">ON THIS PAGE</div><nav aria-label="Documentation sections"><a href="#get-started">Getting started</a><a href="#workspace">The workspace</a><a href="#shortcuts">Keyboard shortcuts</a><a href="#terminal">Terminal</a><a href="#plugins">Plugins &amp; places</a><a href="#settings">Settings</a><a href="#more">Going further</a></nav><a class="sidebar-repo" href="https://github.com/xcmd-io/xcmd">VIEW SOURCE <span>↗</span></a></aside>
       <div class="docs-content">
         <section class="doc-section" id="get-started"><div class="doc-number">01 / START HERE</div><h2>Getting started</h2><p class="doc-lead">Your new workspace is a command away.</p><p>Install the current <a href="https://github.com/xcmd-io/xcmd/releases/tag/prerelease">prerelease</a> on Windows x64, Linux x64, or Apple Silicon macOS. The installers verify the download against the SHA-256 digest published by GitHub.</p>
-          <div class="code-block"><div class="code-title"><span>INSTALL ON LINUX OR MACOS</span><span>TERMINAL</span></div><pre><code>curl -fsSL https://xcmd.io/install.sh | sh</code></pre></div>
+          <div class="code-block"><div class="code-title"><span>INSTALL ON LINUX OR MACOS</span><span>TERMINAL</span></div><div class="copy-command"><pre><code>curl -fsSL https://xcmd.io/install.sh | sh</code></pre><button class="copy-button" type="button" aria-label="Copy Linux or macOS install command" hidden>Copy</button><span class="copy-status" role="status"></span></div></div>
           <p>Run <code>~/.local/bin/xcmd</code>, or add <code>~/.local/bin</code> to your <code>PATH</code>. Set <code>XCMD_INSTALL_DIR</code> to use a different installation directory.</p>
-          <div class="code-block"><div class="code-title"><span>INSTALL ON WINDOWS</span><span>POWERSHELL</span></div><pre><code>powershell -ExecutionPolicy Bypass -c "irm https://xcmd.io/install.ps1 | iex"</code></pre></div>
+          <div class="code-block"><div class="code-title"><span>INSTALL ON WINDOWS</span><span>POWERSHELL</span></div><div class="copy-command"><pre><code>powershell -ExecutionPolicy Bypass -c "irm https://xcmd.io/install.ps1 | iex"</code></pre><button class="copy-button" type="button" aria-label="Copy Windows install command" hidden>Copy</button><span class="copy-status" role="status"></span></div></div>
           <p>Run <code>%LOCALAPPDATA%\Programs\xcmd\xcmd.exe</code>. To choose a different directory, run <code>&amp; ([scriptblock]::Create((irm https://xcmd.io/install.ps1))) -InstallDir 'C:\path\to\xcmd'</code>.</p>
           <p>The installers replace files with the same names as those in the package. Close xcmd before reinstalling, especially on Windows. The default channel is prerelease; use <code>curl -fsSL https://xcmd.io/install.sh | sh -s -- --channel release</code> or <code>&amp; ([scriptblock]::Create((irm https://xcmd.io/install.ps1))) -Channel release</code> to select releases once one is available. Replace <code>release</code> with <code>prerelease</code> to switch back.</p>
           <p>In Settings → Updates, choose a channel or check manually. xcmd checks at startup if 24 hours have elapsed since the last check, and periodically thereafter. Downloads and restarts only happen when you choose them. Existing unrecognized plugin executables are preserved unless you explicitly choose to replace them. The updater replaces the current executable in place, so its directory must be writable.</p>

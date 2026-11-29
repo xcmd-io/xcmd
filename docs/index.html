@@ -38,9 +38,9 @@
               <input type="radio" name="install-platform" id="install-linux" value="linux"><label for="install-linux">Linux</label>
               <div class="install-panels" aria-live="polite">
                 <p class="install-choose">Choose your operating system to see the install command.</p>
-                <div class="install-panel install-windows"><p>Windows x64 · PowerShell</p><pre><code>powershell -ExecutionPolicy Bypass -c "irm https://xcmd.io/install.ps1 | iex"</code></pre><p>Run <code>%LOCALAPPDATA%\Programs\xcmd\xcmd.exe</code> after installing.</p></div>
-                <div class="install-panel install-macos"><p>Apple Silicon macOS · Terminal</p><pre><code>curl -fsSL https://xcmd.io/install.sh | sh</code></pre><p>Run <code>~/.local/bin/xcmd</code> after installing.</p></div>
-                <div class="install-panel install-linux"><p>Linux x64 · Terminal</p><pre><code>curl -fsSL https://xcmd.io/install.sh | sh</code></pre><p>Run <code>~/.local/bin/xcmd</code> after installing.</p></div>
+                <div class="install-panel install-windows"><p>Windows x64 · PowerShell</p><div class="copy-command"><pre><code>powershell -ExecutionPolicy Bypass -c "irm https://xcmd.io/install.ps1 | iex"</code></pre><button class="copy-button" type="button" aria-label="Copy Windows install command" hidden>Copy</button><span class="copy-status" role="status"></span></div><p>Run <code>%LOCALAPPDATA%\Programs\xcmd\xcmd.exe</code> after installing.</p></div>
+                <div class="install-panel install-macos"><p>Apple Silicon macOS · Terminal</p><div class="copy-command"><pre><code>curl -fsSL https://xcmd.io/install.sh | sh</code></pre><button class="copy-button" type="button" aria-label="Copy macOS install command" hidden>Copy</button><span class="copy-status" role="status"></span></div><p>Run <code>~/.local/bin/xcmd</code> after installing.</p></div>
+                <div class="install-panel install-linux"><p>Linux x64 · Terminal</p><div class="copy-command"><pre><code>curl -fsSL https://xcmd.io/install.sh | sh</code></pre><button class="copy-button" type="button" aria-label="Copy Linux install command" hidden>Copy</button><span class="copy-status" role="status"></span></div><p>Run <code>~/.local/bin/xcmd</code> after installing.</p></div>
               </div>
             </fieldset>
             <a class="install-more" href="docs.html#get-started">More installation options and updates <span aria-hidden="true">↗</span></a>

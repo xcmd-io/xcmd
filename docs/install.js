@@ -13,3 +13,26 @@
   const detected = os && document.getElementById(`install-${os}`);
   if (!selected && detected) detected.checked = true;
 })();
+
+document.querySelectorAll(".copy-command").forEach((command) => {
+  const button = command.querySelector(".copy-button");
+  const status = command.querySelector(".copy-status");
+  const code = command.querySelector("code");
+  let reset;
+  button.hidden = false;
+  button.addEventListener("click", async () => {
+    clearTimeout(reset);
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      button.textContent = "Copied!";
+      status.textContent = "Install command copied to clipboard.";
+    } catch {
+      button.textContent = "Copy failed";
+      status.textContent = "Copy failed. Select and copy the command manually.";
+    }
+    reset = setTimeout(() => {
+      button.textContent = "Copy";
+      status.textContent = "";
+    }, 2500);
+  });
+});
