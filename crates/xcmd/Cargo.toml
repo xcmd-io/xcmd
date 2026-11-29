@@ -19,6 +19,7 @@ xcmd-plugin-tar = { path = "../xcmd-plugin-tar" }
 xcmd-plugin-gz = { path = "../xcmd-plugin-gz" }
 xcmd-plugin-xz = { path = "../xcmd-plugin-xz" }
 xcmd-plugin-7z = { path = "../xcmd-plugin-7z" }
+xcmd-plugin-rar = { path = "../xcmd-plugin-rar" }
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11"] }
 fontdb = "0.16"
 skrifa = "0.44"

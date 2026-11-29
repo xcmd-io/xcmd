@@ -212,7 +212,7 @@ that can't be read are counted with the folders that couldn't.
 **Find**:
 
 * **Files** and **Folders**: what to find (at least one of them);
-* **In archives**: ZIP, 7z, TAR, GZ and XZ files found are searched too, as folders. Each
+* **In archives**: ZIP, 7z, RAR, TAR, GZ and XZ files found are searched too, as folders. Each
   is read by its provider, as when you open it with `Ctrl+PgDn`, so this
   works with any plugin that can read files. Archives inside archives
   aren't opened;
@@ -1140,6 +1140,24 @@ checksum, cannot be read as files. Rewriting decompresses
 and recompresses data and can require substantial temporary disk space. The
 decoder's header and dictionary memory limits are each 256 MiB.
 
+### RAR archives
+
+The bundled RAR provider recognizes `.rar` names and RAR 1.3, RAR 4 and RAR 5
+signatures. It reads supported RAR 1.3–7 archives, including solid and nested
+archives, after copying the source to temporary storage. Files are decoded and
+checked before they are read. Encrypted entries, links, split-volume members,
+and entries without a supported checksum cannot be read as files. Archives with
+non-UTF-8 names, encrypted headers or unsupported formats report an error.
+
+Single-volume RAR 5/7 edits are conditional and conservative: the provider
+rejects archives with metadata it cannot preserve, including trailing data,
+recovery or quick-open records, special entries and locked archives. Many
+otherwise readable archives made by other tools, and all legacy RAR archives,
+are therefore read-only. Rewrites check both metadata and decoded contents
+before publication. They may require substantial temporary disk space and
+are limited to 10,000 entries. Decoder workspace and dictionary limits are
+256 MiB; archive and member comments are limited to 16 MiB when editing.
+
 ### TAR and compressed streams
 
 `Ctrl+PgDn` also opens TAR, GZ and XZ files with the bundled TAR, gzip and
@@ -1248,6 +1266,7 @@ crates/
   xcmd-plugin-sftp   SSH/SFTP plugin with saved connections and OS credentials
   xcmd-plugin-zip    ZIP archive engine and container provider (in development)
   xcmd-plugin-7z     7z archive engine and container provider
+  xcmd-plugin-rar    RAR archive engine and container provider
   xcmd-plugin-tar    TAR archive engine and container provider
   xcmd-compressed    shared compressed-stream provider infrastructure
   xcmd-plugin-gz     gzip provider

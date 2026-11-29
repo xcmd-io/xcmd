@@ -9,6 +9,29 @@ use xcmd_core::view::source::{ByteSource, PluginFile};
 use xcmd_protocol::{Request, Response};
 
 #[test]
+fn embedded_rar_provider_reads_snapshot() {
+    let bytes = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../xcmd-plugin-rar/tests/fixtures/test_read_format_rar5_stored.rar"
+    ));
+    let mut snapshot = tempfile::NamedTempFile::new().unwrap();
+    snapshot.write_all(bytes).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_xcmd"));
+    command.args(["--plugin", "rar"]);
+    let host =
+        Arc::new(PluginHost::spawn_with_snapshot(command, snapshot, Arc::new(|| {})).unwrap());
+    let mut file = PluginFile::open(
+        host,
+        "/helloworld.txt".into(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let mut data = [0; 29];
+    assert_eq!(file.read_at(0, &mut data).unwrap(), 29);
+    assert_eq!(&data, b"hello libarchive test suite!\n");
+}
+
+#[test]
 fn embedded_7z_provider_reads_snapshot() {
     let mut snapshot = tempfile::NamedTempFile::new().unwrap();
     {

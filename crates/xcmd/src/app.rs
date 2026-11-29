@@ -518,7 +518,7 @@ pub(crate) fn is_zip_file(name: &str) -> bool {
 
 fn is_searchable_archive(name: &str) -> bool {
     is_zip_file(name) || name.rsplit_once('.').is_some_and(|(stem, ext)| {
-        !stem.is_empty() && ["tar", "gz", "tgz", "xz", "txz", "7z"].iter().any(|candidate| candidate.eq_ignore_ascii_case(ext))
+        !stem.is_empty() && ["tar", "gz", "tgz", "xz", "txz", "7z", "rar"].iter().any(|candidate| candidate.eq_ignore_ascii_case(ext))
     })
 }
 
@@ -7060,6 +7060,12 @@ fn transfer_check(
 #[cfg(test)]
 mod key_tests {
     use super::*;
+
+    #[test]
+    fn rar_archives_are_searchable_case_insensitively() {
+        assert!(is_searchable_archive("archive.RAR"));
+        assert!(!is_searchable_archive(".rar"));
+    }
 
     #[test]
     fn plugin_shells_follow_opaque_location_keys_and_keep_separate_sessions() {

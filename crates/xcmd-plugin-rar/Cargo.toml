@@ -1,0 +1,19 @@
+[package]
+name = "xcmd-plugin-rar"
+description = "RAR archive support for Cross Commander"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rars = { version = "0.13.1", default-features = false, features = ["write"] }
+tempfile = "3"
+xcmd-container = { path = "../xcmd-container" }
+xcmd-protocol = { path = "../xcmd-protocol" }
+
+[dev-dependencies]
+base64 = "0.23"
+crc32fast = "1"
+sha2 = "0.10"
+xcmd-core = { path = "../xcmd-core" }

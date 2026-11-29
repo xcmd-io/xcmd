@@ -34,7 +34,7 @@ pub fn find(name: &str, prefix: &[u8], cancelled: &AtomicBool) -> io::Result<(St
         .parent()
         .ok_or_else(|| io::Error::other("Cannot find plugin directory"))?;
     #[cfg(not(test))]
-    let mut commands: Vec<_> = ["zip", "tar", "gz", "xz", "7z"].into_iter().map(|key| {
+    let mut commands: Vec<_> = ["zip", "tar", "gz", "xz", "7z", "rar"].into_iter().map(|key| {
         let standalone = directory.join(format!("xcmd-plugin-{key}{}", std::env::consts::EXE_SUFFIX));
         if standalone.is_file() {
             (key.to_owned(), standalone, Vec::new())
@@ -134,7 +134,7 @@ fn standalone_providers(directory: &Path) -> io::Result<Vec<(String, PathBuf, Ve
         let Some(key) = stem.strip_prefix("xcmd-plugin-") else {
             continue;
         };
-        if key.is_empty() || ["zip", "tar", "gz", "xz", "7z"].contains(&key) {
+        if key.is_empty() || ["zip", "tar", "gz", "xz", "7z", "rar"].contains(&key) {
             continue;
         }
         commands.push((key.to_owned(), entry.path(), Vec::new()));
@@ -231,6 +231,21 @@ mod tests {
             assert!(choose(&providers, "archive.bin", &header.as_bytes()[..262]).is_err());
         }
         assert_eq!(choose(&providers, "old.tar", &[0; 512]).unwrap().key, "tar");
+    }
+
+    #[test]
+    fn rar_signatures_select_provider_without_extension() {
+        let rar = Provider {
+            key: "rar".into(),
+            executable: PathBuf::from("rar"),
+            args: Vec::new(),
+            rules: xcmd_plugin_rar::plugin_info().container.unwrap(),
+        };
+        let zip = provider("zip", "zip", "504b0304");
+        let providers = vec![rar, zip];
+        for signature in [&b"RE~^"[..], &b"Rar!\x1a\x07\x00"[..], &b"Rar!\x1a\x07\x01\x00"[..]] {
+            assert_eq!(choose(&providers, "archive.zip", signature).unwrap().key, "rar");
+        }
     }
 
     #[test]
