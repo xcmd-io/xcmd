@@ -57,7 +57,7 @@ pub enum CommandId {
     EditNew,
     /// Asks for a name and creates a folder in the active panel.
     NewFolder,
-    /// Opens the Find files bar in the active tab (Alt+F7).
+    /// Opens the Find files dialog for the active tab (Alt+F7).
     FindFiles,
     /// In search results: shows the folder of the item under the cursor,
     /// with the cursor on it (Shift+Enter).

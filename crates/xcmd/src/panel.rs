@@ -17,7 +17,7 @@ use xcmd_core::edit::LineEdit;
 use xcmd_core::search::{NameFilter, Query};
 use xcmd_protocol::{ColumnType, Value};
 
-use crate::find_bar::{BarAction, FindBar, FindResults};
+use crate::find_dlg::{FindResults, SearchSpec};
 use crate::fmt;
 use crate::theme::Theme;
 
@@ -84,8 +84,28 @@ pub enum PanelAction {
     ColumnSettings,
     /// Show this column set (None: the plugin's default set).
     UseColumnSet(Option<String>),
-    /// Something done in the Find files bar.
-    FindBar(BarAction),
+    /// A click on the footer of a tab showing a search: change it (the
+    /// Find files dialog).
+    ChangeSearch,
+    /// Search again, for a search whose items are no longer kept.
+    SearchAgain,
+}
+
+/// A place in a tab's history (Alt+← / Alt+→): a folder of a plugin, with
+/// the item the cursor was on, or a search of it (`search`).
+#[derive(Clone)]
+pub struct Visit {
+    pub plugin: usize,
+    pub path: String,
+    pub select: Option<String>,
+    pub search: Option<Arc<SearchSpec>>,
+}
+
+impl Visit {
+    /// The same place: the same folder, or the same search.
+    pub fn same(&self, other: &Visit) -> bool {
+        self.plugin == other.plugin && self.path == other.path && self.search.as_ref().map(|s| s.id) == other.search.as_ref().map(|s| s.id)
+    }
 }
 
 /// What the column header's menu offers about column sets (the app fills
@@ -241,10 +261,10 @@ pub struct Panel {
     scroll_offset: f32,
     viewport_h: f32,
     last_refresh: Instant,
-    /// Folders shown before / after this one (Alt+← / Alt+→), with the item
-    /// the cursor was on; the nearest last.
-    pub back: Vec<(usize, String, Option<String>)>,
-    pub forward: Vec<(usize, String, Option<String>)>,
+    /// Folders (and searches) shown before / after this one (Alt+← /
+    /// Alt+→), with the item the cursor was on; the nearest last.
+    pub back: Vec<Visit>,
+    pub forward: Vec<Visit>,
     /// The next navigation moves through the history: not recorded in it.
     pub history_nav: bool,
     /// The current provider is mounted inside a file in another provider.
@@ -292,11 +312,12 @@ pub struct Panel {
     /// Changes when a header starts or stops being moved: the other
     /// headers' slides start afresh.
     col_gen: u64,
-    /// The Find files bar (Alt+F7), while open.
-    pub find_bar: Option<FindBar>,
     /// The list shows what a search found below `listing.path`, instead of
     /// the folder's items. Going to a folder (this one too) ends it.
     pub results: Option<FindResults>,
+    /// The next navigation shows this search (from the history), not the
+    /// folder's items.
+    pub next_search: Option<Arc<SearchSpec>>,
 }
 
 impl Panel {
@@ -345,8 +366,8 @@ impl Panel {
             col_gen: 0,
             column_set: None,
             column_sets: ColumnSetMenu::default(),
-            find_bar: None,
             results: None,
+            next_search: None,
         }
     }
 
@@ -580,8 +601,9 @@ impl Panel {
     /// if that still matches, else it goes to the first match.
     fn update_search(&mut self) {
         let Some(s) = &mut self.search else { return };
-        // Text starting with `/` is a regular expression.
-        let query = Query::parse(s.edit.text());
+        // Text starting with `/` is a regular expression. A pattern matches
+        // the start of a name too, as it is typed.
+        let query = Query::parse(s.edit.text()).map(|q| q.map(Query::typing));
         s.invalid = query.is_err();
         let Some(query) = query.unwrap_or(None) else {
             // Nothing typed (all of it deleted), or a regular expression
@@ -922,20 +944,25 @@ impl Panel {
         self.results.is_some()
     }
 
-    /// In search mode: the folder searched.
+    /// Showing a search: the folder searched.
     pub fn search_root(&self) -> Option<String> {
-        match (&self.results, &self.find_bar) {
-            (Some(r), _) => Some(r.root.clone()),
-            (None, Some(b)) => Some(b.root.clone()),
-            (None, None) => None,
+        self.results.as_ref().map(|r| r.spec.root.clone())
+    }
+
+    /// Where the tab is, for its history: its folder, or its search.
+    pub fn visit(&self) -> Visit {
+        Visit {
+            plugin: self.plugin,
+            path: self.listing.path.clone(),
+            select: self.cursor_name(),
+            search: self.results.as_ref().map(|r| r.spec.clone()),
         }
     }
 
     /// Short name for the tab: the folder's own name.
+    /// (Showing a search: the folder searched, as with a filter on; the
+    /// tab's funnel says it shows only some items.)
     pub fn tab_label(&self) -> String {
-        if let Some(r) = &self.results {
-            return if r.names.is_empty() { "Find: all".to_owned() } else { format!("Find: {}", r.names) };
-        }
         let p = &self.listing.path;
         if p == &self.sep {
             if let Some(name) = &self.mount_name {
@@ -1036,17 +1063,8 @@ impl Panel {
             painter.text(status_pos, Align2::RIGHT_CENTER, fmt::plural(n, "item", "items"), FontId::proportional(12.0), theme.faint);
         }
 
-        // The Find files bar, under the path.
-        let bar_h = self.find_bar.as_ref().map_or(0.0, FindBar::height);
-        if let Some(bar) = self.find_bar.as_mut() {
-            let bar_rect = Rect::from_min_size(pos2(outer.left(), header.bottom()), vec2(outer.width(), bar_h));
-            if let Some(a) = bar.ui(ui, bar_rect, theme, self.results.as_ref(), self.selected.len()) {
-                actions.push(PanelAction::FindBar(a));
-            }
-        }
-
         // Column header: the plugin's columns, laid out to fit.
-        let cols_rect = Rect::from_min_size(pos2(outer.left(), header.bottom() + bar_h), vec2(outer.width(), COLUMNS_H));
+        let cols_rect = Rect::from_min_size(pos2(outer.left(), header.bottom()), vec2(outer.width(), COLUMNS_H));
         let columns = self.listing.columns().clone();
         let layout = ColLayout::new(cols_rect.width(), &columns);
         let (offsets, floating) = self.column_header(ui, idx, cols_rect, &layout, &columns, hover, theme, &mut actions);
@@ -1078,6 +1096,38 @@ impl Panel {
                 b.set_bounds(ak_rect(footer));
                 b.add_action(accesskit::Action::Click);
             });
+        } else if let Some(r) = &self.results {
+            // Showing a search (and no filter): a click on the footer
+            // opens the Find files dialog to change it. What couldn't be
+            // read is listed on hover.
+            let resp = ui.interact(footer, Id::unique(("xcmd-footer-search", idx, self.uid)), CLICK);
+            if hover && resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let unreadable = if r.stats.unreadable > 0 { r.unreadable() } else { Vec::new() };
+            let resp = resp.on_hover_ui(|ui| {
+                ui.label("Change the search (Alt+F7)");
+                if !unreadable.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Couldn't be read:").color(theme.error));
+                    for u in unreadable.iter().take(30) {
+                        ui.label(format!("{}: {}", u.path, u.message));
+                    }
+                    if unreadable.len() > 30 {
+                        ui.label(format!("and {} more", unreadable.len() - 30));
+                    }
+                }
+            });
+            if resp.clicked() {
+                actions.push(PanelAction::Focus);
+                actions.push(PanelAction::ChangeSearch);
+            }
+            ui.ctx().accesskit_node_builder(resp.id, |b| {
+                b.set_role(accesskit::Role::Button);
+                b.set_label("Change the search (Alt+F7)");
+                b.set_bounds(ak_rect(footer));
+                b.add_action(accesskit::Action::Click);
+            });
         }
         if self.search.is_some() {
             self.search_ui(ui, idx, footer, hover, theme);
@@ -1086,8 +1136,12 @@ impl Panel {
         // Rows.
         let list_rect = Rect::from_min_max(pos2(outer.left() + 1.0, cols_rect.bottom() + 1.0), pos2(outer.right() - 1.0, footer.top() - 1.0));
         let n = self.ui_len();
+        // A search whose items are no longer kept: where the button that
+        // runs it again goes (drawn over the list, after it).
+        let mut search_again = None;
         if self.listing.is_empty() {
             let msg = match &self.listing.state {
+                _ if self.results.as_ref().is_some_and(|r| r.expired) => "The items this search found are no longer kept",
                 _ if self.listing.stats().filtered > 0 && !self.listing.is_loading() => "Nothing matches the filter",
                 _ if self.results.as_ref().is_some_and(FindResults::is_running) => "Searching…",
                 _ if self.results.is_some() => "Nothing found",
@@ -1099,6 +1153,9 @@ impl Panel {
             };
             let y = list_rect.top() + ROW_H * (self.up_offset() as f32 + 2.5);
             painter.text(pos2(list_rect.center().x, y), Align2::CENTER_CENTER, msg, FontId::proportional(13.0), theme.faint);
+            if self.results.as_ref().is_some_and(|r| r.expired) {
+                search_again = Some(Rect::from_center_size(pos2(list_rect.center().x, y + 32.0), vec2(170.0, 28.0)));
+            }
         }
 
         // Keyed by tab, so every tab keeps its own scroll position.
@@ -1162,6 +1219,16 @@ impl Panel {
         });
         self.autoscroll_after_rows(ui, &actions, theme);
         self.drop_ui(ui, outer, &painter, theme, &mut actions);
+        if let Some(at) = search_again {
+            let button = egui::Button::new(egui::RichText::new("Search again (Ctrl+R)").color(theme.text))
+                .fill(theme.raised)
+                .stroke(Stroke::new(1.0_f32, theme.border))
+                .corner_radius(5);
+            if ui.put(at, button).clicked() {
+                actions.push(PanelAction::Focus);
+                actions.push(PanelAction::SearchAgain);
+            }
+        }
 
         actions
     }
@@ -1633,6 +1700,12 @@ impl Panel {
         }
         let s = self.listing.stats();
         let mut parts = Vec::new();
+        // A search shown: what was searched for, and how far it got; a
+        // click changes it (unless a filter is on, which a click changes).
+        if let Some(r) = &self.results {
+            let click = if self.filter.is_none() { " (click to change)" } else { "" };
+            parts.push(format!("{}{click}", r.footer_text()));
+        }
         if !self.selected.is_empty() {
             let (dirs, files, bytes) = self.selection_stats();
             let mut what = vec![];
@@ -1659,7 +1732,8 @@ impl Panel {
         if self.listing.state == LoadState::Cancelled {
             parts.push("reading cancelled, F5 to read again".to_owned());
         }
-        if self.listing.is_loading() {
+        // (A search says how far it got itself.)
+        if self.listing.is_loading() && self.results.is_none() {
             parts.push(
                 match self.listing.cached {
                     Some(true) => "showing cached copy, reading…",
@@ -2095,7 +2169,7 @@ pub(crate) fn elide_end(ui: &Ui, text: &str, font: FontId, color: Color32, max_w
     layout_line(ui, text, font, color, max_width)
 }
 
-/// Text size of the search box (and of the Find files bar's fields).
+/// Text size of the search box (and of the Find files dialog's fields).
 pub(crate) const FIELD_FONT: f32 = 13.5;
 
 /// Where the quick search box is drawn, over the footer.
@@ -2226,7 +2300,7 @@ pub(crate) fn spinner(p: &Painter, c: Pos2, r: f32, color: Color32, time: f64) {
     }
 }
 
-/// The sort order indicator of a column header (also the Find files bar's
+/// The sort order indicator of a column header (also the Find files dialog's
 /// dropdowns).
 pub(crate) fn triangle(p: &Painter, c: Pos2, down: bool, color: Color32) {
     let (w, h) = (3.5, 2.5);

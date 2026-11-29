@@ -252,6 +252,19 @@ impl Listing {
         l
     }
 
+    /// A listing of rows kept as they were (a search's results shown again
+    /// from the cache): complete, and nothing to read.
+    pub fn kept(path: String, kept: CachedDir, sort: Sort, show_hidden: bool, columns: Arc<Columns>) -> Self {
+        let mut l = Listing::new(path, Some(kept), sort, show_hidden, columns);
+        for r in &mut l.rows {
+            r.fresh = true;
+        }
+        l.state = LoadState::Complete;
+        l.cached = None;
+        l.refresh_view();
+        l
+    }
+
     /// A listing that failed before anything could be read.
     pub fn failed(path: String, message: String) -> Self {
         let mut l = Listing::new(path, None, Sort::default(), false, Arc::default());
@@ -847,6 +860,16 @@ mod tests {
         second.refresh_view();
         assert_eq!(names(&second), ["A", "b.txt", "new.txt"]);
         assert_eq!(second.state, LoadState::Complete);
+    }
+
+    #[test]
+    fn kept_rows_are_shown_as_they_were() {
+        let mut first = Listing::new("/x".into(), None, Sort::default(), false, cols());
+        first.apply_items(vec![e("b.txt", false, 1), e("A", true, 0)]);
+        let kept = Listing::kept("/x".into(), first.into_cached(), Sort::default(), false, cols());
+        assert_eq!(names(&kept), ["A", "b.txt"]);
+        assert_eq!((kept.state.clone(), kept.cached, kept.is_loading()), (LoadState::Complete, None, false), "nothing to read");
+        assert!(kept.get(0).unwrap().fresh && kept.row_by_name("b.txt").is_some());
     }
 
     #[test]

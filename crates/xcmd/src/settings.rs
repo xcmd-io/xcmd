@@ -284,7 +284,7 @@ impl Settings {
         }
         if let Some(values) = app.get("find_names").and_then(toml::Value::as_array) {
             s.find_names = values.iter().filter_map(toml::Value::as_str).filter(|n| !n.is_empty()).map(str::to_owned).collect();
-            s.find_names.truncate(crate::find_bar::HISTORY);
+            s.find_names.truncate(crate::find_dlg::HISTORY);
         }
         s.window = string("window").and_then(WindowGeometry::parse);
         let number = |key: &str| app.get(key).and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)));

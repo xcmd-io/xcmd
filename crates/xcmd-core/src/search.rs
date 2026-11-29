@@ -9,6 +9,7 @@
 
 use regex::{Regex, RegexBuilder};
 
+use crate::listing::split_ext;
 use crate::select::wildcard;
 
 /// `s` lower-cased and without diacritics (`Žltý Kôň` → `zlty kon`).
@@ -86,12 +87,17 @@ pub fn compile_regex(pattern: &str) -> Result<Regex, String> {
 /// Searching and filtering read it the same way:
 ///
 /// * starting with `/`: a regular expression, anywhere in the name;
-/// * otherwise text, matched from the start of the name, ignoring case and
-///   diacritics. `*` (any characters) and `?` (one character) are
-///   wildcards; `;` separates several (`*.jpg; *.png`); a `/` at the end
-///   means folders only (`build/`);
-/// * after a `|`, names to leave out, read the same way (from the start,
-///   wildcards, `/` at the end for folders), separated by spaces or `;`:
+/// * otherwise text, ignoring case and diacritics: plain text matches
+///   from the start of the name (`rep` finds `report.pdf`); with `*` (any
+///   characters) or `?` (one character) in it, a pattern for the whole
+///   name, as everywhere else (`*.cs` finds `a.cs`, not `a.csproj`; `*.`
+///   finds names without an extension). Quick search, which jumps as the
+///   pattern is typed, matches a pattern's start too (see
+///   [`Query::typing`]). `;` separates several (`*.jpg; *.png`); a `/` at
+///   the end means folders only (`build/`);
+/// * after a `|`, names to leave out, read the same way (plain text from
+///   the start, patterns whole, `/` at the end for folders), separated by
+///   spaces or `;`:
 ///   `*.rs | target/ .git`. Nothing before the `|` means every name but
 ///   those. After a regular expression the `|` needs a space on each side
 ///   (` | `), since `|` belongs to the expression's syntax.
@@ -107,13 +113,15 @@ pub struct Query {
     folders_only: bool,
     /// Left out (after the `|`).
     exclude: Vec<Exclude>,
+    /// Patterns match the start of a name too (quick search, as it is typed).
+    typing: bool,
 }
 
 #[derive(Debug, Clone)]
 enum QueryHow {
     /// Every name (nothing before the `|`).
     All,
-    /// Any of these, from the start of the name.
+    /// Any of these.
     Names(Vec<NamePart>),
     /// A regular expression, anywhere in the name.
     Regex(Regex),
@@ -130,8 +138,8 @@ struct Exclude {
 enum NamePart {
     /// Folded text: the name starts with it.
     Plain(String),
-    /// Folded, with `*` or `?`: matches the start of the name (as if `*`
-    /// were added at the end).
+    /// Folded, with `*` or `?`: matches the whole name (or, `typing`, its
+    /// start, as if `*` were added at the end).
     Wild(String),
 }
 
@@ -141,11 +149,18 @@ impl NamePart {
         if p.contains(['*', '?']) { NamePart::Wild(fold(p)) } else { NamePart::Plain(fold(p)) }
     }
 
-    /// Does the (folded) name match?
-    fn matches(&self, folded: &str) -> bool {
+    /// Does the (folded) name match? `typing`: a pattern matches its
+    /// start too.
+    fn matches(&self, folded: &str, typing: bool) -> bool {
         match self {
             NamePart::Plain(text) => folded.starts_with(text.as_str()),
-            NamePart::Wild(pattern) => wildcard(format!("{pattern}*").as_bytes(), folded.as_bytes()),
+            NamePart::Wild(pattern) if typing => wildcard(format!("{pattern}*").as_bytes(), folded.as_bytes()),
+            NamePart::Wild(pattern) => match pattern.strip_suffix('.') {
+                // `*.`: names without an extension (`Makefile`), as in
+                // Total Commander.
+                Some(stem) if !stem.is_empty() => split_ext(folded, false).1.is_empty() && wildcard(stem.as_bytes(), folded.as_bytes()),
+                _ => wildcard(pattern.as_bytes(), folded.as_bytes()),
+            },
         }
     }
 }
@@ -199,7 +214,7 @@ impl Query {
         if exclude.is_empty() && query.is_none() {
             return Ok(None);
         }
-        let mut query = query.unwrap_or(Query { text: String::new(), how: QueryHow::All, folders_only: false, exclude: Vec::new() });
+        let mut query = query.unwrap_or(Query { text: String::new(), how: QueryHow::All, folders_only: false, exclude: Vec::new(), typing: false });
         query.text = text.to_owned();
         query.exclude = exclude;
         Ok(Some(query))
@@ -231,7 +246,7 @@ impl Query {
             }
             parts.push(NamePart::Plain(String::new())); // just `/`-ended: every folder
         }
-        Some(Query { text: text.to_owned(), how: QueryHow::Names(parts), folders_only, exclude: Vec::new() })
+        Some(Query { text: text.to_owned(), how: QueryHow::Names(parts), folders_only, exclude: Vec::new(), typing: false })
     }
 
     /// A regular expression (see [`compile_regex`]). `Ok(None)` for an
@@ -241,7 +256,14 @@ impl Query {
             return Ok(None);
         }
         let re = compile_regex(pattern)?;
-        Ok(Some(Query { text: format!("/{pattern}"), how: QueryHow::Regex(re), folders_only: false, exclude: Vec::new() }))
+        Ok(Some(Query { text: format!("/{pattern}"), how: QueryHow::Regex(re), folders_only: false, exclude: Vec::new(), typing: false }))
+    }
+
+    /// For quick search, which jumps as it is typed: a pattern matches the
+    /// start of a name too (`*.c` on the way to `*.cs` finds `a.cs`).
+    pub fn typing(mut self) -> Query {
+        self.typing = true;
+        self
     }
 
     /// Is it a regular expression?
@@ -259,7 +281,7 @@ impl Query {
             QueryHow::All => true,
             QueryHow::Names(parts) => {
                 let folded = fold(name);
-                parts.iter().any(|p| p.matches(&folded))
+                parts.iter().any(|p| p.matches(&folded, self.typing))
             }
             QueryHow::Regex(re) => re.is_match(name),
         };
@@ -273,7 +295,7 @@ impl Query {
             return false;
         }
         let folded = fold(name);
-        self.exclude.iter().any(|e| (is_dir || !e.folders_only) && e.part.matches(&folded))
+        self.exclude.iter().any(|e| (is_dir || !e.folders_only) && e.part.matches(&folded, self.typing))
     }
 
     /// The positions (in their order) of the items that match, given as
@@ -358,12 +380,13 @@ mod tests {
     #[test]
     fn wildcards_alternatives_and_folders() {
         let names = ["a.txt", "notes.TXT", "report.pdf", "ŽLTÝ.md", "x.txt.bak"];
-        assert_eq!(find("*.txt", &names), [0, 1, 4], "*.txt, then anything");
-        assert_eq!(find("r?p", &names), [2]);
-        assert_eq!(find("?l", &names), [3], "folded: ž is z");
-        assert_eq!(find("p?f", &names), Vec::<usize>::new(), "from the start only");
-        assert_eq!(find("?*p?f", &names), [2], "?* finds it further in");
-        assert_eq!(find("*.md; rep", &names), [2, 3], "either");
+        assert_eq!(find("*.txt", &names), [0, 1], "a pattern: the whole name");
+        assert_eq!(find("*.txt*", &names), [0, 1, 4]);
+        assert_eq!(find("r?port.pdf", &names), [2]);
+        assert_eq!(find("r?p", &names), Vec::<usize>::new(), "not just its start");
+        assert_eq!(find("?ltý.*", &names), [3], "folded: ž is z");
+        assert_eq!(find("*p?f", &names), [2], "* finds it further in");
+        assert_eq!(find("*.md; rep", &names), [2, 3], "either; plain text from the start");
         assert!(Query::parse(" ; ").unwrap().is_none(), "nothing to look for");
 
         let items = [("build", true), ("build.rs", false), ("src", true)];
@@ -372,6 +395,21 @@ mod tests {
         assert_eq!(Query::parse("\\").unwrap().unwrap().find(items), [0, 2], "every folder");
         assert!(Query::parse("a*").unwrap().unwrap() == Query::parse("a*").unwrap().unwrap());
         assert!(Query::parse("a*").unwrap().unwrap() != Query::parse("a?").unwrap().unwrap());
+    }
+
+    #[test]
+    fn patterns_match_whole_names_except_while_typing() {
+        let names = ["abc.cs", "abc.csproj", "Makefile", "x.tar.gz", ".bashrc"];
+        assert_eq!(find("*.cs", &names), [0], "as Total Commander has it");
+        assert_eq!(find("*.cs*", &names), [0, 1]);
+        assert_eq!(find("*.", &names), [2, 4], "no extension");
+        assert_eq!(find("m*.", &names), [2]);
+        assert_eq!(find("*.gz", &names), [3]);
+        let typing = |q: &str| Query::parse(q).unwrap().unwrap().typing().find(files(&names));
+        assert_eq!(typing("*.c"), [0, 1], "quick search: the start, as it is typed");
+        assert_eq!(typing("abc"), [0, 1]);
+        let q = Query::parse("| *.bak").unwrap().unwrap();
+        assert!(q.excluded("a.bak", false) && !q.excluded("a.bakup", false), "left out: the whole name too");
     }
 
     fn find_re(pattern: &str, names: &[&str]) -> Vec<usize> {

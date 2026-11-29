@@ -27,7 +27,7 @@ use crate::panel::{ColumnSetMenu, DragItems, EditKey, Item, Move, Panel, PanelAc
 use crate::placement::{Restorer, WindowGeometry};
 use crate::op_dlg::{Destination, Op, OpAction, OpDialog, Question, Several, Stage, TRANSFER_WIDTH, TRASH};
 use crate::dialog::{DialogWindow, WindowEnv};
-use crate::find_bar::{BarAction, FindBar, FindResults};
+use crate::find_dlg::{DialogAction, FindDialog, FindResults, KeptSearch, SearchSpec};
 use crate::owner;
 use crate::prompt::{folder_preview, Prompt, PromptOutcome, PromptText};
 use crate::remote_edit::{Edits, Kind as EditKind, Opening, Outcome as EditOutcome};
@@ -225,6 +225,33 @@ struct OpenPrompt {
     /// The request it sent, while that runs.
     req: Option<u64>,
     win: DialogWindow,
+}
+
+/// The Find files dialog of a tab, in a window of its own.
+struct OpenFind {
+    /// The tab's plugin when it opened (the folder searched is one of its).
+    plugin: usize,
+    form: FindDialog,
+    win: DialogWindow,
+}
+
+/// Where a search's items are kept among the folders' listings (no
+/// folder's path starts with a NUL).
+fn search_key(spec: &SearchSpec) -> CacheKey {
+    search_key_of(spec.plugin, spec.id)
+}
+
+fn search_key_of(plugin: usize, id: u64) -> CacheKey {
+    (plugin, format!("\0find:{id}"))
+}
+
+/// Keeps search `spec`'s items (`listing`) with the folders' listings, and
+/// what else is kept of it (`kept`); forgets what is kept of searches whose
+/// items the cache has let go of since.
+fn keep_search(cache: &mut DirCache<CacheKey>, kept_searches: &mut HashMap<u64, (usize, KeptSearch)>, spec: &SearchSpec, listing: Listing, kept: KeptSearch) {
+    cache.put(search_key(spec), listing.into_cached());
+    kept_searches.insert(spec.id, (spec.plugin, kept));
+    kept_searches.retain(|&id, (plugin, _)| cache.contains(&search_key_of(*plugin, id)));
 }
 
 /// The dialog of a Delete, Copy or Move of one item or several:
@@ -539,6 +566,13 @@ pub struct XcmdApp {
     palette: Palette,
     /// Open dialogs (New folder…), each in its own window.
     prompts: Vec<OpenPrompt>,
+    /// Find files dialogs, at most one per tab.
+    finds: Vec<OpenFind>,
+    /// What is kept of searches put away (in tabs' histories) besides
+    /// their items, which the cache keeps (see `search_key`), by id.
+    kept_searches: HashMap<u64, (usize, KeptSearch)>,
+    /// Numbers searches (see `SearchSpec::id`).
+    next_search: u64,
     /// Open Delete dialogs (and the deletions they run).
     ops: Vec<OpenOp>,
     /// The Settings window, while open (there is at most one).
@@ -780,6 +814,9 @@ impl XcmdApp {
             started: HashMap::new(),
             palette: Palette::new(),
             prompts: Vec::new(),
+            finds: Vec::new(),
+            kept_searches: HashMap::new(),
+            next_search: 0,
             ops: Vec::new(),
             settings_win: None,
             settings_columns: None,
@@ -1302,6 +1339,7 @@ impl XcmdApp {
     fn navigate_plugin(&mut self, idx: usize, tab: usize, plugin: usize, path: String, base: Option<String>, select: Option<String>) {
         let Some(host) = &self.hosts[plugin] else {
             self.sides[idx].tabs[tab].history_nav = false;
+            self.sides[idx].tabs[tab].next_search = None;
             self.toast(format!("{} plugin is not available", self.plugin_keys[plugin]));
             return;
         };
@@ -1314,13 +1352,18 @@ impl XcmdApp {
         }
         panel.needs_load = false;
         let old_plugin = panel.plugin;
-        let changed = old_plugin != plugin || panel.listing.path != path;
+        // A search to show (from the history), instead of the folder's items.
+        let to_search = panel.next_search.take();
+        // (Leaving a search for its folder, or showing a search, is going
+        // somewhere else too.)
+        let changed = old_plugin != plugin || panel.listing.path != path || panel.results.is_some() || to_search.is_some();
 
-        // History: leaving a folder for another one (not a refresh, and not
-        // a step back or forward, which moves the entries itself).
+        // History: leaving a folder (or a search) for another one (not a
+        // refresh, and not a step back or forward, which moves the entries
+        // itself).
         if !std::mem::take(&mut panel.history_nav) && changed {
-            let entry = (old_plugin, panel.listing.path.clone(), panel.cursor_name());
-            panel.back.push(entry);
+            let here = panel.visit();
+            panel.back.push(here);
             if panel.back.len() > HISTORY {
                 panel.back.remove(0);
             }
@@ -1355,27 +1398,37 @@ impl XcmdApp {
         // Rows move between panel and cache instead of being copied.
         let placeholder = Listing::new(path.clone(), None, panel.sort.clone(), self.show_hidden, columns.clone());
         let old = std::mem::replace(&mut panel.listing, placeholder);
-        // Search results are no folder's items: never cached nor reused.
-        // Going to another folder closes the Find files bar; going anywhere,
-        // this folder too (read again), ends showing a search's results.
-        let was_results = panel.results.take().is_some();
-        if changed || was_results {
-            panel.find_bar = None;
-        }
+        // Going anywhere, this folder too (read again), ends showing a
+        // search. Its items are kept, as a folder's are, for its place in
+        // the history; they are never any folder's items.
+        let old_results = panel.results.take();
+        let was_results = old_results.is_some();
         let worth_keeping = !was_results && (old.row_count() > 0 || old.state == LoadState::Complete);
-        let cached = if !was_results && old_plugin == plugin && old.path == path {
+        let refresh = !was_results && to_search.is_none() && old_plugin == plugin && old.path == path;
+        let cached = if refresh {
             // Refresh: start from our own rows.
             worth_keeping.then(|| old.into_cached())
         } else {
             let target = (plugin, path.clone());
-            let cached = if other.plugin == plugin && other.listing.path == path && !other.in_search() {
+            let cached = if to_search.is_some() {
+                None
+            } else if other.plugin == plugin && other.listing.path == path && !other.in_search() {
                 Some(other.listing.to_cached()) // only copy: the other panel shows it
             } else {
                 self.cache.take(&target)
             };
             // Remember what we had (complete or partial) for next time.
-            if worth_keeping {
-                self.cache.put((old_plugin, old.path.clone()), old.into_cached());
+            match old_results {
+                Some(r) if !r.expired => {
+                    let spec = r.spec.clone();
+                    let (kept, items) = r.put_away();
+                    let mut old = old;
+                    old.apply_items(items);
+                    keep_search(&mut self.cache, &mut self.kept_searches, &spec, old, kept);
+                }
+                Some(_) => {} // nothing was kept of it
+                None if worth_keeping => self.cache.put((old_plugin, old.path.clone()), old.into_cached()),
+                None => {}
             }
             cached
         };
@@ -1391,6 +1444,26 @@ impl XcmdApp {
         panel.mounted = self.mount_parents[plugin].is_some();
         panel.mount_name = self.mount_parents[plugin].as_ref().map(|parent| parent.name.clone());
         panel.mount_path = self.mount_parents[plugin].as_ref().map(|parent| parent.display.clone());
+        if let Some(spec) = to_search {
+            // A search from the history: its items as they were kept, or,
+            // no longer kept, none (the tab offers to search again).
+            let kept = self.cache.take(&search_key(&spec)).zip(self.kept_searches.remove(&spec.id));
+            let (listing, results) = match kept {
+                Some((rows, (_, kept))) => (
+                    Listing::kept(path.clone(), rows, panel.sort.clone(), self.show_hidden, columns),
+                    FindResults::kept(spec, kept, panel.sep.clone()),
+                ),
+                None => {
+                    let mut listing = Listing::new(path.clone(), None, panel.sort.clone(), self.show_hidden, columns);
+                    listing.finish(None);
+                    (listing, FindResults::expired(spec, panel.sep.clone()))
+                }
+            };
+            panel.reset(listing, select);
+            panel.results = Some(results);
+            self.mark_settings_dirty();
+            return;
+        }
         let listing = Listing::new(path.clone(), cached, panel.sort.clone(), self.show_hidden, columns);
         panel.reset(listing, select);
 
@@ -2448,23 +2521,27 @@ impl XcmdApp {
 
     /// Alt+← / Alt+→: the folder this tab showed before / after, with the
     /// cursor on the item it was on then.
+    /// A search in the history shows again: its items as they were kept
+    /// (with the folders' listings), or the offer to search again.
     fn go_history(&mut self, idx: usize, back: bool) {
         let p = self.panel_mut(idx);
-        let here = (p.plugin, p.listing.path.clone(), p.cursor_name());
+        let here = p.visit();
         let (from, to) = if back { (&mut p.back, &mut p.forward) } else { (&mut p.forward, &mut p.back) };
-        // Entries for the folder shown now (left and come back to) are skipped.
-        let Some((plugin, path, select)) = std::iter::from_fn(|| from.pop()).find(|(plugin, path, _)| *plugin != here.0 || *path != here.1) else { return };
+        // Entries for the place shown now (left and come back to) are skipped.
+        let Some(visit) = std::iter::from_fn(|| from.pop()).find(|v| !v.same(&here)) else { return };
         to.push(here);
         p.history_nav = true;
+        p.next_search = visit.search;
         let tab = self.sides[idx].current;
-        self.navigate_plugin(idx, tab, plugin, path, None, select);
+        self.navigate_plugin(idx, tab, visit.plugin, visit.path, None, visit.select);
     }
 
     fn refresh(&mut self, idx: usize) {
-        // Search results: searched again.
+        // A search: searched again (in its place in the history).
         if let Some(r) = &self.panel(idx).results {
-            let (criteria, names, description, selection) = (r.criteria.clone(), r.names.clone(), r.description.clone(), r.selection.clone());
-            return self.search_in_tab(idx, criteria, names, description, selection);
+            let spec = r.spec.clone();
+            let tab = self.sides[idx].current;
+            return self.search_in_tab(idx, tab, spec, false);
         }
         let p = self.panel(idx);
         let (path, name) = (p.listing.path.clone(), p.cursor_name());
@@ -2576,7 +2653,7 @@ impl XcmdApp {
         let mut used = HashSet::new();
         for panel in self.sides.iter().flat_map(|side| &side.tabs) {
             used.insert(panel.plugin);
-            used.extend(panel.back.iter().chain(&panel.forward).map(|(plugin, _, _)| *plugin));
+            used.extend(panel.back.iter().chain(&panel.forward).map(|v| v.plugin));
         }
         used.extend(self.closed_tabs.iter().map(|(_, _, plugin)| *plugin));
         used.extend(self.request_plugins.values().copied());
@@ -3159,97 +3236,165 @@ impl XcmdApp {
         }
     }
 
-    /// Alt+F7: opens the Find files bar in the active tab, expanded and
-    /// filled in with the names searched for last; the list stays as it is
-    /// until a search starts. With the bar open: expands it and gives it the
-    /// keyboard (the items found stay until another search starts).
-    fn start_find(&mut self) {
+    /// Alt+F7: opens the Find files dialog for the active tab, filled in
+    /// with the names searched for last; in a tab showing a search, with
+    /// that search, to change it. Again with it open: back to the front.
+    fn start_find(&mut self, ctx: &egui::Context) {
         self.palette.close();
-        let a = self.active;
-        let tab = self.sides[a].current;
-        if let Some(bar) = self.sides[a].tabs[tab].find_bar.as_mut() {
-            return bar.expand();
+        let uid = self.panel(self.active).uid;
+        if let Some(o) = self.finds.iter_mut().find(|o| o.form.uid == uid) {
+            o.win.focus(ctx);
+            o.form.focus();
+            return;
+        }
+        let p = self.panel(self.active);
+        if p.is_drives() {
+            return self.toast("Open a drive to search it");
         }
         let history = self.settings.find_names.clone();
-        let p = &self.sides[a].tabs[tab];
-        let archives_ok = self.hosts[p.plugin].as_ref().is_some_and(|h| h.info.local || h.info.supports(op::READ));
-        let names = history.first().cloned().unwrap_or_default();
-        let bar = FindBar::new(p.uid, p.listing.path.clone(), names, history, archives_ok);
-        self.sides[a].tabs[tab].find_bar = Some(bar);
+        let form = match &p.results {
+            Some(r) => FindDialog::again(&r.spec.form, uid, history),
+            None => {
+                let archives_ok = self.hosts[p.plugin].as_ref().is_some_and(|h| h.info.local || h.info.supports(op::READ));
+                let names = history.first().cloned().unwrap_or_default();
+                FindDialog::new(uid, p.listing.path.clone(), names, history, archives_ok)
+            }
+        };
+        let name = path::file_name(&form.root, &p.sep);
+        let title = format!("Find files in {}", if name.is_empty() { form.root.as_str() } else { name.as_str() });
+        let plugin = p.plugin;
+        let win = self.new_window(ctx, title).with_width(crate::find_dlg::WIDTH);
+        self.finds.push(OpenFind { plugin, form, win });
     }
 
-    /// Something done in the Find files bar of side `side`'s tab.
-    fn find_bar_action(&mut self, side: usize, action: BarAction) {
-        match action {
-            BarAction::Find { mut criteria, names, description, selected } => {
-                // Hidden items: found if the panels show them.
-                criteria.hidden = self.show_hidden;
-                if !names.is_empty() {
-                    let history = &mut self.settings.find_names;
-                    history.retain(|h| *h != names);
-                    history.insert(0, names.clone());
-                    history.truncate(crate::find_bar::HISTORY);
+    /// Draws the Find files dialogs (each in its own window) and acts on
+    /// what was done in them.
+    fn show_finds(&mut self, ctx: &egui::Context, theme: &Theme) {
+        if self.finds.is_empty() {
+            return;
+        }
+        let mut done = Vec::new();
+        for (k, o) in self.finds.iter_mut().enumerate() {
+            let uid = o.form.uid;
+            // Its tab closed: so does the dialog.
+            let Some(tab) = self.sides.iter().flat_map(|s| s.tabs.iter()).find(|t| t.uid == uid) else {
+                done.push((k, DialogAction::Cancel));
+                continue;
+            };
+            // In selection: the items selected in the folder searched.
+            let selected = if tab.listing.path == o.form.root { tab.selected.len() } else { 0 };
+            let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
+            let form = &mut o.form;
+            let shown = o.win.show(ctx, &env, |ui, own_window| form.ui(ui, theme, own_window, selected));
+            // The window's own close button cancels.
+            let action = if shown.close_requested { Some(DialogAction::Cancel) } else { shown.inner.flatten() };
+            if let Some(action) = action {
+                done.push((k, action));
+            }
+        }
+        // Back to front, so indices stay valid while removing.
+        for (k, action) in done.into_iter().rev() {
+            match action {
+                DialogAction::Cancel => {
+                    self.finds.remove(k);
+                }
+                DialogAction::Forget(name) => {
+                    self.settings.find_names.retain(|h| *h != name);
                     self.mark_settings_dirty();
                     let history = self.settings.find_names.clone();
-                    for bar in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()).filter_map(|t| t.find_bar.as_mut()) {
-                        bar.set_history(history.clone());
+                    for o in &mut self.finds {
+                        o.form.set_history(history.clone());
                     }
                 }
-                // In selection: the items selected now (in the list's order).
-                let selection = selected.then(|| {
-                    let p = self.panel(side);
-                    (0..p.listing.len())
-                        .filter_map(|i| p.listing.get(i))
-                        .filter(|r| p.selected.contains(&r.entry.name))
-                        .map(|r| r.entry.clone())
-                        .collect::<Vec<Entry>>()
-                });
-                self.search_in_tab(side, criteria, names, description, selection);
-            }
-            BarAction::Stop => {
-                if let Some(r) = &self.panel(side).results {
-                    r.stop();
-                }
-            }
-            BarAction::Leave => self.leave_search(side),
-            BarAction::Forget(name) => {
-                self.settings.find_names.retain(|h| *h != name);
-                self.mark_settings_dirty();
-                let history = self.settings.find_names.clone();
-                for bar in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()).filter_map(|t| t.find_bar.as_mut()) {
-                    bar.set_history(history.clone());
+                DialogAction::Find { criteria, names, description, selected, form } => {
+                    let o = self.finds.remove(k);
+                    self.find_in_tab(o.plugin, criteria, names, description, selected, *form);
                 }
             }
         }
     }
 
-    /// Searches the folder side `side`'s tab shows (or searched, when it
-    /// shows a search already), and shows the items found in its list.
-    fn search_in_tab(&mut self, side: usize, criteria: Criteria, names: String, description: String, selection: Option<Vec<Entry>>) {
-        let tab = self.sides[side].current;
+    /// Find in the Find files dialog for a tab of plugin `plugin`: the
+    /// search starts in the tab, and goes into its history.
+    fn find_in_tab(&mut self, plugin: usize, mut criteria: Criteria, names: String, description: String, selected: bool, form: FindDialog) {
+        let Some((side, tab)) = self.tab_index(form.uid) else { return };
+        if self.sides[side].tabs[tab].plugin != plugin {
+            return self.toast("The tab is somewhere else now: open Find files there again");
+        }
+        // Hidden items: found if the panels show them.
+        criteria.hidden = self.show_hidden;
+        if !names.is_empty() {
+            let history = &mut self.settings.find_names;
+            history.retain(|h| *h != names);
+            history.insert(0, names.clone());
+            history.truncate(crate::find_dlg::HISTORY);
+            self.mark_settings_dirty();
+            let history = self.settings.find_names.clone();
+            for o in &mut self.finds {
+                o.form.set_history(history.clone());
+            }
+        }
+        // In selection: the items selected now (in the list's order).
+        let p = &self.sides[side].tabs[tab];
+        let selection = (selected && p.listing.path == form.root).then(|| {
+            (0..p.listing.len())
+                .filter_map(|i| p.listing.get(i))
+                .filter(|r| p.selected.contains(&r.entry.name))
+                .map(|r| r.entry.clone())
+                .collect::<Vec<Entry>>()
+        });
+        self.next_search += 1;
+        let spec = SearchSpec { id: self.next_search, plugin, root: form.root.clone(), criteria, description, selection, form };
+        if self.sides[side].current == tab {
+            self.active = side;
+        }
+        self.search_in_tab(side, tab, Arc::new(spec), true);
+    }
+
+    /// Runs search `spec` in tab `tab` of side `side`: its list shows the
+    /// items found. `record`: a new search, so where the tab was goes into
+    /// its history (not when a search runs again).
+    fn search_in_tab(&mut self, side: usize, tab: usize, spec: Arc<SearchSpec>, record: bool) {
         let plugin = self.sides[side].tabs[tab].plugin;
         let Some(host) = self.hosts[plugin].clone() else {
             return self.toast(format!("{} plugin is not available", self.plugin_keys[plugin]));
         };
         let (waker, show_hidden, archives) = (self.waker.clone(), self.show_hidden, self.find_archives());
         let p = &mut self.sides[side].tabs[tab];
-        let Some(root) = p.search_root() else { return };
         // The folder's own reading stops.
         if let Some(req) = p.list_req.take() {
             host.cancel(req);
             self.pending.remove(&req);
         }
-        let was_results = p.results.take().is_some(); // stops a search still running
+        if record {
+            let here = p.visit();
+            p.back.push(here);
+            if p.back.len() > HISTORY {
+                p.back.remove(0);
+            }
+            p.forward.clear();
+        }
+        let old_results = p.results.take(); // stops a search still running
+        let root = spec.root.clone();
         let (columns, sort) = (p.listing.columns().clone(), p.sort.clone());
         let placeholder = Listing::new(root.clone(), None, sort.clone(), show_hidden, columns.clone());
         let old = std::mem::replace(&mut p.listing, placeholder);
         p.selected.clear();
         p.reset(Listing::new(root.clone(), None, sort, show_hidden, columns), None);
-        p.results = Some(FindResults::start(host, root.clone(), criteria, names, description, selection, Some(archives), waker));
-        // A folder's items (not results) go to the cache, to be there again
-        // when the results go.
-        if !was_results && (old.row_count() > 0 || old.state == LoadState::Complete) {
-            self.cache.put((plugin, old.path.clone()), old.into_cached());
+        p.results = Some(FindResults::start(host, spec.clone(), Some(archives), waker));
+        // What it showed is kept, to be there again: a folder's items, or
+        // another search's (for its place in the history).
+        match old_results {
+            Some(r) if r.spec.id != spec.id && !r.expired => {
+                let old_spec = r.spec.clone();
+                let (kept, items) = r.put_away();
+                let mut old = old;
+                old.apply_items(items);
+                keep_search(&mut self.cache, &mut self.kept_searches, &old_spec, old, kept);
+            }
+            Some(_) => {}
+            None if old.row_count() > 0 || old.state == LoadState::Complete => self.cache.put((plugin, old.path.clone()), old.into_cached()),
+            None => {}
         }
         self.announce(format!("Searching {root}"));
     }
@@ -3329,11 +3474,6 @@ impl XcmdApp {
     /// Leaves search mode in side `side`'s tab: back to the folder searched,
     /// with the cursor on the folder (or file) the item under it is in.
     fn leave_search(&mut self, side: usize) {
-        // Nothing searched yet: the bar just closes.
-        if self.panel(side).results.is_none() {
-            self.panel_mut(side).find_bar = None;
-            return;
-        }
         let p = self.panel(side);
         let Some(root) = p.search_root() else { return };
         let sep = p.sep.clone();
@@ -5023,7 +5163,7 @@ impl XcmdApp {
             CommandId::CutToClipboard => self.copy_to_clipboard(true),
             CommandId::Paste => self.paste(ctx, true),
             CommandId::NewFolder => self.start_new_folder(ctx),
-            CommandId::FindFiles => self.start_find(),
+            CommandId::FindFiles => self.start_find(ctx),
             CommandId::RevealItem => self.reveal_item(a),
             CommandId::Rename => self.start_rename(ctx),
             CommandId::Delete => self.start_delete(ctx, false),
@@ -5237,13 +5377,12 @@ impl XcmdApp {
             || self.status.is_open()
             // A dialog drawn inside the main window while its field has the keyboard.
             || self.prompts.iter().any(|o| o.win.embedded && o.prompt.has_focus)
+            || self.finds.iter().any(|o| o.win.embedded && o.form.has_focus())
             || self.ops.iter().any(|o| o.win.embedded && o.dlg.has_focus)
             || self.settings_win.as_ref().is_some_and(|w| w.win.embedded && w.has_focus())
             || self.drives.is_open()
             // A viewer window drawn inside the main window takes its keys.
             || self.viewers.iter().any(|w| w.win.embedded)
-            // The Find files bar has the keyboard.
-            || self.sides.iter().any(|s| s.cur().find_bar.as_ref().is_some_and(|b| b.has_focus))
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
@@ -5544,14 +5683,10 @@ impl XcmdApp {
                         p.select_all(false);
                     } else if p.filter.is_some() {
                         p.clear_filter();
-                    } else if p.results.is_some() && p.find_bar.as_ref().is_some_and(|b| b.expanded) {
-                        // Search mode: the bar collapses, a search stops, then back to the folder.
-                        if let Some(bar) = p.find_bar.as_mut() {
-                            bar.collapse();
-                        }
                     } else if let Some(r) = p.results.as_ref().filter(|r| r.is_running()) {
+                        // Showing a search: it stops, then back to the folder.
                         r.stop();
-                    } else if p.in_search() || p.find_bar.is_some() {
+                    } else if p.in_search() {
                         self.leave_search(a);
                     }
                 }
@@ -5952,7 +6087,7 @@ impl XcmdApp {
                 out.push(TaskInfo {
                     id: TaskId::Find(p.uid),
                     title: "Finding files".to_owned(),
-                    path: r.root.clone(),
+                    path: r.spec.root.clone(),
                     place,
                     progress: r.progress_text(),
                     started: r.started(),
@@ -6145,6 +6280,7 @@ impl eframe::App for XcmdApp {
         }
 
         self.show_prompts(ctx, &theme);
+        self.show_finds(ctx, &theme);
         self.show_ops(ctx, &theme);
         let form_env = WindowEnv { theme: &theme, icon: &self.icon, main_window: self.main_window };
         self.plugin_forms.retain_mut(|form| form.show(ctx, &form_env));
@@ -6456,9 +6592,13 @@ impl eframe::App for XcmdApp {
                 PanelAction::ResetColumns => self.reset_columns(i),
                 PanelAction::ColumnSettings => self.open_column_settings(ctx, i),
                 PanelAction::UseColumnSet(name) => self.use_column_set(i, name),
-                PanelAction::FindBar(a) => {
+                PanelAction::ChangeSearch => {
                     self.active = i;
-                    self.find_bar_action(i, a);
+                    self.start_find(ctx);
+                }
+                PanelAction::SearchAgain => {
+                    self.active = i;
+                    self.refresh(i);
                 }
             }
         }
@@ -9084,6 +9224,63 @@ mod key_tests {
 
     fn ctrl() -> Modifiers {
         Modifiers { ctrl: true, command: true, ..Default::default() }
+    }
+
+    #[test]
+    fn searches_are_places_in_the_history_and_can_expire() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src").join("app.rs"), b"fn main() {}").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), b"notes").unwrap();
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local-files")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.navigate(0, dir.path().to_str().unwrap().into(), None);
+        finish_requests(&mut app);
+        let root = app.panel(0).listing.path.clone();
+        let sep = app.panel(0).sep.clone();
+        let found = path::join("src", "app.rs", &sep);
+        let wait = |app: &mut XcmdApp| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.panel(0).results.as_ref().is_some_and(FindResults::is_running) || app.panel(0).listing.is_loading() {
+                assert!(Instant::now() < deadline, "the search did not end");
+                app.panel_mut(0).tick();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            app.panel_mut(0).tick();
+        };
+        let uid = app.panel(0).uid;
+        let form = FindDialog::new(uid, root.clone(), "*.rs".into(), Vec::new(), true);
+        let criteria = Criteria { names: xcmd_core::search::Query::parse("*.rs").unwrap(), ..Criteria::default() };
+        app.find_in_tab(LOCAL, criteria, "*.rs".into(), "“*.rs”".into(), false, form);
+        wait(&mut app);
+        assert!(app.panel(0).listing.row_by_name(&found).is_some());
+        assert!(app.panel(0).listing.row_by_name("notes.txt").is_none());
+        assert_eq!(app.panel(0).back.last().map(|v| (v.path.as_str(), v.search.is_some())), Some((root.as_str(), false)), "the folder searched, before it");
+        // On to a folder, and back: the same items, as they were kept.
+        app.navigate(0, path::join(&root, "src", &sep), None);
+        finish_requests(&mut app);
+        assert!(!app.panel(0).in_search());
+        app.go_history(0, true);
+        assert!(app.panel(0).results.as_ref().is_some_and(|r| !r.expired && !r.is_running()));
+        assert!(app.panel(0).listing.row_by_name(&found).is_some(), "shown again from the cache, not searched again");
+        assert_eq!(app.panel(0).tab_label(), path::file_name(&root, &sep), "named after the folder searched");
+        // Back once more: the folder searched; forward: the search again,
+        // and once its items are no longer kept, the offer to search again.
+        app.go_history(0, true);
+        finish_requests(&mut app);
+        assert!(!app.panel(0).in_search());
+        assert_eq!(app.panel(0).listing.path, root);
+        app.cache = DirCache::new(CACHE_DIRS, CACHE_BYTES);
+        app.go_history(0, false);
+        assert!(app.panel(0).results.as_ref().is_some_and(|r| r.expired));
+        assert!(app.panel(0).listing.is_empty());
+        app.refresh(0);
+        wait(&mut app);
+        assert!(app.panel(0).results.as_ref().is_some_and(|r| !r.expired));
+        assert!(app.panel(0).listing.row_by_name(&found).is_some(), "searched again");
+        // Searching again is no new place in the history.
+        assert_eq!(app.panel(0).back.last().map(|v| v.path.as_str()), Some(root.as_str()));
     }
 
     #[test]

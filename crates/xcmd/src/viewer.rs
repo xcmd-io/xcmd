@@ -224,6 +224,8 @@ enum Picture {
 struct Find {
     edit: LineEdit,
     match_case: bool,
+    /// Only where it is a whole word (not for bytes).
+    whole_words: bool,
     /// The text is a regular expression.
     regex: bool,
     /// The field has the keyboard (else the text has, the bar staying).
@@ -253,7 +255,8 @@ struct GoTo {
 
 /// What a search looks for: the text, Match case, a regular expression,
 /// in Hex.
-type FindKey = (String, bool, bool, bool, Encoding);
+/// Text, match case, a regular expression, whole words, in Hex, encoding.
+type FindKey = (String, bool, bool, bool, bool, Encoding);
 
 /// A copy being read.
 struct Copying {
@@ -391,7 +394,7 @@ pub struct Viewer {
     enc_menu: Option<usize>,
     enc_button: Rect,
     /// The search text and options when the bar was closed (it opens with them).
-    last_find: (String, bool, bool),
+    last_find: (String, bool, bool, bool),
     /// The last key was an Alt shortcut (Alt+C…): the text Windows makes of
     /// it ("c") is not typing.
     after_alt: bool,
@@ -464,7 +467,7 @@ impl Viewer {
             encoding: None,
             enc_menu: None,
             enc_button: Rect::NOTHING,
-            last_find: (String::new(), false, false),
+            last_find: (String::new(), false, false, false),
             after_alt: false,
             just_typed: None,
             ctx: own,
@@ -726,12 +729,13 @@ impl Viewer {
                 f.prefill = true;
             }
             None => {
-                let (text, match_case, regex) = self.last_find.clone();
+                let (text, match_case, regex, whole_words) = self.last_find.clone();
                 let mut edit = LineEdit::new(&text);
                 edit.select_all();
                 self.find = Some(Find {
                     edit,
                     match_case,
+                    whole_words,
                     regex,
                     typing: true,
                     needle: None,
@@ -750,7 +754,7 @@ impl Viewer {
             s.stop();
         }
         if let Some(f) = self.find.take() {
-            self.last_find = (f.edit.text().to_owned(), f.match_case, f.regex);
+            self.last_find = (f.edit.text().to_owned(), f.match_case, f.regex, f.whole_words);
         }
     }
 
@@ -1107,14 +1111,19 @@ impl Viewer {
                     f.typing = false;
                 }
             }
-            // Alt+C: Match case; Alt+R: a regular expression.
-            Key::C | Key::R if m.alt && !m.command => {
-                self.untype(if key == Key::C { 'c' } else { 'r' });
+            // Alt+C: Match case; Alt+W: whole words; Alt+R: a regular
+            // expression (as in Find files).
+            Key::C | Key::W | Key::R if m.alt && !m.command => {
+                self.untype(match key {
+                    Key::C => 'c',
+                    Key::W => 'w',
+                    _ => 'r',
+                });
                 if let Some(f) = &mut self.find {
-                    if key == Key::C {
-                        f.match_case = !f.match_case;
-                    } else {
-                        f.regex = !f.regex;
+                    match key {
+                        Key::C => f.match_case = !f.match_case,
+                        Key::W => f.whole_words = !f.whole_words,
+                        _ => f.regex = !f.regex,
                     }
                 }
                 self.restart_find();
@@ -1164,14 +1173,19 @@ impl Viewer {
         // In Hex, hex digits are bytes (and a regular expression is matched
         // against bytes); anything else is text.
         let bytes = if mode == Mode::Hex && !f.regex { find::parse_hex(&text) } else { None };
-        let key: FindKey = (text, f.match_case, f.regex, mode == Mode::Hex, doc.encoding());
+        // Whole words: as a regular expression, `\b` at each end (bytes
+        // have no words).
+        let words = f.whole_words && bytes.is_none();
+        let key: FindKey = (text, f.match_case, f.regex, words, mode == Mode::Hex, doc.encoding());
         let needle = match &f.needle {
             Some((k, n)) if *k == key => n.clone(),
             _ => {
                 let text = &key.0;
-                let made = if f.regex {
+                let made = if f.regex || words {
                     let encoding = (mode != Mode::Hex).then(|| doc.encoding());
-                    find::Regex::new(text, encoding, f.match_case).map(Pattern::Regex)
+                    let source = if f.regex { text.clone() } else { find::escape(text) };
+                    let source = if words { format!(r"\b(?:{source})\b") } else { source };
+                    find::Regex::new(&source, encoding, f.match_case).map(Pattern::Regex)
                 } else {
                     match &bytes {
                         Some(b) => Needle::bytes(b),
@@ -1583,12 +1597,17 @@ impl Viewer {
         let Some(f) = self.find.as_mut() else { return };
         let painter = ui.painter().clone();
         let y = bar.center().y;
-        let field = Rect::from_min_max(pos2(bar.left() + 6.0, bar.top() + 3.0), pos2(bar.left() + 6.0 + (bar.width() * 0.5).clamp(120.0, 360.0), bar.bottom() - 3.0));
+        // The field takes the whole bar but for ↑ ↓, the status and ✕ after
+        // it, with Aa, ab and .* at its right end, as Find files' Containing.
+        let close_r = Rect::from_min_size(pos2(bar.right() - 30.0, y - 10.0), vec2(24.0, 20.0));
+        let right = (close_r.left() - 6.0 - FIND_STATUS_W - 2.0 * 24.0 - 2.0 - 6.0).max(bar.left() + 6.0 + 160.0);
+        let field = Rect::from_min_max(pos2(bar.left() + 6.0, bar.top() + 3.0), pos2(right, bar.bottom() - 3.0));
         let typing = f.typing && look.focused;
         let border = if typing { Stroke::new(1.5_f32, theme.accent) } else { Stroke::new(1.0_f32, theme.border) };
-        painter.rect(field, 5.0, theme.raised, border, egui::StrokeKind::Inside);
+        painter.rect(field, 6.0, theme.raised, border, egui::StrokeKind::Inside);
+        let toggles_w = 3.0 * 26.0 + 2.0 * 2.0 + 4.0;
         let text_x = field.left() + 8.0;
-        let max_w = field.width() - 16.0;
+        let max_w = field.width() - 16.0 - toggles_w;
         let resp = ui.interact(field, id.with("field"), Sense::click_and_drag());
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::Text);
@@ -1610,6 +1629,23 @@ impl Viewer {
         let color = if bad && !f.edit.is_empty() { theme.error } else { theme.text };
         crate::panel::draw_line_edit(ui, &painter, &f.edit, text_x, max_w, field, color, typing, theme);
 
+        // The toggles, right to left (on top of the field, so theirs are the clicks).
+        let mut tx = field.right() - 4.0;
+        let mut toggled = None;
+        for (key, label, tip, on) in [
+            ("regex", ".*", "Regular expression (Alt+R)", f.regex),
+            ("words", "ab", "Whole words (Alt+W)", f.whole_words),
+            ("case", "Aa", "Match case (Alt+C)", f.match_case),
+        ] {
+            let r = Rect::from_center_size(pos2(tx - 13.0, field.center().y), vec2(26.0, (field.height() - 8.0).max(12.0)));
+            tx -= 26.0 + 2.0;
+            let toggle = ui.interact(r, id.with(key), Sense::click());
+            ak_button(ui.ctx(), id.with(key), r, tip, Ak::Toggle(on), true);
+            crate::find_dlg::paint_toggle(ui, theme, r, on, toggle.hovered(), false, true, label);
+            if toggle.on_hover_text(tip).clicked() {
+                toggled = Some(key);
+            }
+        }
         let mut x = field.right() + 6.0;
         {
             let hint = match (f.regex, hex) {
@@ -1641,15 +1677,10 @@ impl Viewer {
             resp.on_hover_text(tip);
             (r, clicked)
         };
-        let (r, case) = button(ui, "case", 28.0, f.match_case, "Match case (Alt+C)", Ak::Toggle(f.match_case));
-        painter.text(r.center(), Align2::CENTER_CENTER, "Aa", FontId::proportional(13.0), theme.text);
-        let (r, regex) = button(ui, "regex", 28.0, f.regex, "Regular expression (Alt+R)", Ak::Toggle(f.regex));
-        painter.text(r.center(), Align2::CENTER_CENTER, ".*", FontId::monospace(13.0), theme.text);
         let (r, up) = button(ui, "prev", 24.0, false, "The match before (Shift+Enter, Shift+F3)", Ak::Button);
         chevron(&painter, r.center(), true, theme.text);
         let (r, down) = button(ui, "next", 24.0, false, "The next match (Enter, F3)", Ak::Button);
         chevron(&painter, r.center(), false, theme.text);
-        let close_r = Rect::from_min_size(pos2(bar.right() - 30.0, y - 10.0), vec2(24.0, 20.0));
         let close = ui.interact(close_r, id.with("close"), Sense::click());
         ak_button(ui.ctx(), id.with("close"), close_r, "Close the search (Esc)", Ak::Button, true);
         if close.hovered() {
@@ -1663,11 +1694,13 @@ impl Viewer {
             // Read out as it changes ("3 of 17", "No matches").
             announce(ui.ctx(), id.with("status"), text);
         }
-        if case || regex {
-            if case {
-                f.match_case = !f.match_case;
-            } else {
-                f.regex = !f.regex;
+        if let Some(key) = toggled {
+            if let Some(f) = &mut self.find {
+                match key {
+                    "case" => f.match_case = !f.match_case,
+                    "words" => f.whole_words = !f.whole_words,
+                    _ => f.regex = !f.regex,
+                }
             }
             self.restart_find();
         } else if up || down {
@@ -3551,6 +3584,9 @@ fn set_toggled(b: &mut egui::accesskit::Node, t: egui::accesskit::Toggled) {
 
 /// A button that is on (a mode, Wrap, Match case, an open menu): filled as
 /// a selection and outlined, so it can be told from one that is off.
+/// Room for the search's status ("3 of 17", "No matches") after ↑ ↓.
+const FIND_STATUS_W: f32 = 150.0;
+
 fn draw_on(p: &egui::Painter, r: Rect, theme: &Theme) {
     p.rect(r, 5.0, theme.selection, Stroke::new(1.0_f32, theme.accent), egui::StrokeKind::Inside);
 }

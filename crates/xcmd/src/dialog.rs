@@ -22,7 +22,10 @@ use crate::theme::Theme;
 pub const WIDTH: f32 = 460.0;
 /// Inner margin of a dialog window (the footer reaches the edges).
 pub const PAD: f32 = 18.0;
-const BUTTON: Vec2 = Vec2::new(96.0, 30.0);
+/// Size of a footer button (at least).
+pub const BUTTON: Vec2 = Vec2::new(96.0, 30.0);
+/// Room above and below the footer's buttons.
+pub const FOOTER_PAD: f32 = 12.0;
 
 /// The OS window a dialog lives in.
 pub struct DialogWindow {
@@ -362,7 +365,7 @@ impl<'a> Button<'a> {
 /// through them in the order they are seen. Returns their responses.
 pub fn footer(ui: &mut Ui, theme: &Theme, own_window: bool, buttons: &[Button<'_>]) -> Vec<Response> {
     let top = ui.cursor().top();
-    let band_h = BUTTON.y + 24.0;
+    let band_h = BUTTON.y + 2.0 * FOOTER_PAD;
     if own_window {
         let screen = ui.ctx().viewport_rect();
         let band = egui::Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), top + band_h));
@@ -372,7 +375,7 @@ pub fn footer(ui: &mut Ui, theme: &Theme, own_window: bool, buttons: &[Button<'_
     } else {
         ui.painter().hline(ui.max_rect().x_range(), top, Stroke::new(1.0_f32, theme.border));
     }
-    ui.add_space(12.0);
+    ui.add_space(FOOTER_PAD);
     // Widths first, to right-align the row.
     let font = egui::TextStyle::Button.resolve(ui.style());
     let gap = 8.0;
@@ -413,7 +416,7 @@ pub fn footer(ui: &mut Ui, theme: &Theme, own_window: bool, buttons: &[Button<'_
             out.push(r);
         }
     });
-    ui.add_space(12.0);
+    ui.add_space(FOOTER_PAD);
     out
 }
 

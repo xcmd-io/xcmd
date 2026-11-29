@@ -101,13 +101,17 @@ that match, and the box says how many (`12 of 340 shown`). `Ctrl+S` (or
 a click on the label) goes back to searching, and the filter goes. `Ctrl+F`
 in the list opens the box in Filter mode straight away.
 
-**What matches** is the same in both modes:
+**What matches** is read the same way in both modes (and in Find files):
 
 * text matches the start of the name, ignoring letter case and
   diacritics: `zl` finds `Žltý.txt`, `rep.p` finds `rep.pdf`;
-* `*` (any characters) and `?` (one character) are wildcards, also from
-  the start: `?otes` finds `notes.txt`, `a*.txt` text files starting with
-  `a`, `?*port` names with `port` anywhere after the first character;
+* with `*` (any characters) or `?` (one character) in it, it is a pattern
+  for the whole name, as everywhere else: `*.cs` finds `abc.cs` but not
+  `abc.csproj` (`*.cs*` finds both), `a*.txt` text files starting with
+  `a`, `*port*` names with `port` anywhere, `*.` names without an
+  extension (`Makefile`). Search mode, which jumps as you type, also
+  takes a pattern's start, so the cursor already moves on `*.c` on the
+  way to `*.cs`;
 * `;` separates several (`*.jpg; *.png`), and a `/` at the end means
   folders only (`build/`; `\` alone: every folder);
 * text starting with `/` is a regular expression, as in `less`
@@ -165,34 +169,42 @@ deselected, and `Ctrl+A` selects only the items shown.
 
 ## Find files
 
-`Alt+F7` (or **Find files…** in the command palette) opens a bar under the
-tab's path; the list goes on showing the folder until a search starts. The
-search covers the tab's folder and everything below it, with every plugin (local files, SFTP, S3, an open ZIP), since it reads
-folders the way the panels do.
+`Alt+F7` (or **Find files…** in the command palette) opens the Find files
+dialog for the active tab, as `F7` opens New folder's; the list goes on
+showing the folder until a search starts. The search covers the tab's
+folder (shown at the top, under **Search in**) and everything below it,
+with every plugin (local files, SFTP, S3, an open ZIP), since it reads
+folders the way the panels do. Each tab has a dialog of its own:
+`Alt+F7` with it open brings it to the front. While items are selected,
+**Only the selected items** (under the folder, checked then) searches
+just those: the selected files (and folders) are found if they match,
+and the selected folders (and archives) are searched inside. In a
+search's results, that searches the items found and selected.
 
 **Names** start out as the names searched for last. The ▾ at its right end
 lists the last 20, newest first; `↓` / `↑` in the field go down and up that
 list. `Shift+Del` in the open list removes the name it shows as
 current.
-Names are read exactly as in the search box (see
+Names are read exactly as by the filter (see
 [Search and filter](#search-and-filter)): `rep` finds names starting with
-`rep`, `*rep` names with `rep` anywhere, `*.rs; *.toml` either, `build/`
+`rep`, `*rep*` names with `rep` anywhere, `*.cs` names ending with `.cs`
+(not `.csproj`), `*.rs; *.toml` either, `build/`
 folders only, `/regex` a regular expression. After a `|` come names to
 leave out (`*.rs | target/ .git`), and folders left out aren't searched at
 all. Nothing is left out unless you say so. An empty field finds
 everything.
 
 **Containing** finds files with this text in them (empty: any content).
-Its dropdown sets how the text is matched: **Match case**, **Whole words**,
-**Regex** (a regular expression, as in the viewer's search), and **Not
-containing** (files without the text). The text is looked for in UTF-8,
+The toggles at the field's right end set how it is matched: **Aa** match
+case (`Alt+C`), **ab** whole words (`Alt+W`), **.\*** a regular
+expression (`Alt+R`), as in the viewer's search. **Not containing**, under it, finds the files without
+the text instead. The text is looked for in UTF-8,
 UTF-16 (both byte orders) and, when it isn't plain ASCII, Windows-1252 and
 Windows-1250 too. Folders don't match when there is text to look for. It
 works with any plugin that can read files, and inside archives; files
 that can't be read are counted with the folders that couldn't.
 
-**Find** is a list of checkboxes, and shows which are checked (`Files and
-folders, in archives`):
+**Find**:
 
 * **Files** and **Folders**: what to find (at least one of them);
 * **In archives**: ZIP, TAR, GZ and XZ files found are searched too, as folders. Each
@@ -202,33 +214,44 @@ folders, in archives`):
 * **In links**: folders that are symbolic links (or junctions)
   are searched too. A folder is never searched twice, so links can't make
   a search go round in circles;
-* **In selection** (there while items are selected, and checked then):
-  only the items selected when the search starts are searched: the
-  selected files (and folders) are found if they match, and the selected
-  folders (and archives) are searched inside. In a search's results, that
-  searches the items found and selected.
+* **Levels below**, at the row's right end, limits the search to a number
+  of levels below the folder (`0`: only the folder itself).
 
-**Levels below** limits the search to a number of levels below the folder
-(`0`: only the folder itself). **More** (at the bottom left; **Less** hides
-them again) shows two more: **Size** (`10 KB`, `1.5 MB`; folders have
-none, so a size finds files only) and **Modified** (within the last *n*
-minutes, hours, days or weeks, or more than that ago). Hidden items are found when the panels show them (`Ctrl+H`).
+**Size and date**, a line under them, opens (or closes) two more rows, and
+says what they are set to (`at least 10 MB, any time`), so a limit is
+never out of sight: **Size**, at least / at most a number, with its unit
+(bytes, KB, MB, GB or TB) chosen at the field's end (folders have none,
+so a size finds files only), and **Modified**, within the last *n*
+minutes, hours, days or weeks, or more than that ago. Hidden items are
+found when the panels show them (`Ctrl+H`).
 
-Press `Enter` (or **Find**). The bar collapses to one line that says what
-was searched for, and whether the search is still running (and where),
-done or stopped: `“*.rs | target/” · files only · at least 10 KB done`.
-Items that couldn't be read don't stop the search; their count follows,
-and pointing at it lists them. The items found go straight into the tab's
-list, as they are found, each named with its folder (`src\app.rs`); their
-number is in the tab's top right corner, and the tab is named after the
-search (`Find: *.rs`).
+What is wrong with a field is said under it. **Reset**, at the left of
+the buttons, puts everything back as when the dialog first opens. Press
+`Enter` (or **Find**); `Esc` (or **Cancel**) closes the dialog. Find
+closes it too, and the items found go straight into the tab's list, as
+they are found, each named with its folder (`src\app.rs`). The tab then
+looks as it does with a filter on: a funnel for its icon and the name of
+the folder searched, with the number found in its top right corner.
+Its footer says what was searched for and how far the search got:
+`Find “*.rs | target/” · files only · at least 10 KB: 12 found, done
+(click to change)`, or `searching src\deep…`, or `stopped`. Items that
+couldn't be read don't stop the search; their count follows, and
+pointing at the footer lists them.
 
-`Alt+F7` again, or a click on the line, expands the bar to change the
-search; the items found stay until another search starts. `Esc` collapses
-the bar again (before anything was searched, it closes it). In the list,
-`Esc` (with nothing selected and no filter) stops a search that is still
-running, and then goes back to the folder searched. So does `Backspace`,
-`..`, the bar's **Close**, or going to any folder.
+A click on the footer, or `Alt+F7`, opens the dialog again with the
+search as it was, to change it; the items found stay until another
+search starts. In the list, `Esc` (with nothing selected and no filter)
+stops a search that is still running, and then goes back to the folder
+searched. So does `Backspace`, `..`, or going to any folder.
+
+A search is a place in the tab's history, as a folder is: going on from
+its items to a folder and then back (`Alt+←`) shows the same items again,
+as they were, without searching again. They are kept with the folders'
+listings, so after a while (or after many folders) they can be let go
+of; going back then says so, with a **Search again** button (or
+`Ctrl+R`). Searching again keeps its place in the history; a new search,
+or a changed one, is a new place, after the folder (or search) it started
+from.
 
 Everything works on the items found as on a folder's: `Enter` opens one
 (a folder found: the tab goes there), `F3` / `F4` view and edit, the
@@ -363,8 +386,10 @@ scrolling until the next click or key (`Esc` only stops it).
 the viewer, filled with the selection if there is a short one. It searches
 as you type, from where the cursor was; `Enter`, `F3` or `↓` finds the next
 match, `Shift+Enter`, `Shift+F3` or `↑` the one before, going round the end
-(or the start) of the file once. Case doesn't matter unless **Aa** (`Alt+C`)
-is on. The text is looked for in the file's encoding (so UTF-16 and
+(or the start) of the file once. The toggles at the field's right end are
+the same as in Find files' Containing: case doesn't matter unless **Aa**
+(`Alt+C`) is on, **ab** (`Alt+W`) finds the text only as a whole word (not
+for bytes). The text is looked for in the file's encoding (so UTF-16 and
 Windows-1252 files are searched as text too); in Hex, hex digits
 (`41 42 FF`) look for those bytes. With **.\*** (`Alt+R`) the text is a
 regular expression (Rust's `regex` syntax): `^` and `$` match at the start

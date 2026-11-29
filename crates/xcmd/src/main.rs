@@ -14,7 +14,7 @@ mod os_drag;
 mod os_open;
 mod dialog;
 mod drives;
-mod find_bar;
+mod find_dlg;
 mod fmt;
 mod fonts;
 mod palette;
