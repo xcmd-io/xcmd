@@ -178,6 +178,15 @@ fn form_contents(
         egui::vec2(ui.available_width(), max_height),
     );
     let mut inputs = Vec::with_capacity(fields.len());
+    // Each field's caption gets a letter of its own: Alt and it give the
+    // field the keyboard.
+    let labels: Vec<String> = fields
+        .iter()
+        .map(|field| if field.required { format!("{} *", field.label) } else { field.label.clone() })
+        .collect();
+    let keys = dialog::pick_keys(&labels.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+    let ours = own_window || ui.memory(|m| fields.iter().any(|field| m.has_focus(form_id.with(("field", &field.key)))));
+    let jump = keys.iter().position(|k| k.is_some_and(|k| dialog::alt_key(ui, k, ours)));
     ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
         egui::ScrollArea::vertical()
             .auto_shrink([false, true])
@@ -206,12 +215,11 @@ fn form_contents(
                     if i > 0 {
                         ui.add_space(10.0);
                     }
-                    let label = if field.required {
-                        format!("{} *", field.label)
-                    } else {
-                        field.label.clone()
-                    };
-                    dialog::caption(ui, theme, &label);
+                    let label = labels[i].clone();
+                    match keys[i] {
+                        Some(k) => dialog::keyed_caption(ui, theme, &label, k),
+                        None => dialog::caption(ui, theme, &label),
+                    }
                     let id = form_id.with(("field", &field.key));
                     let response = dialog::text_field(
                         ui,
@@ -221,6 +229,9 @@ fn form_contents(
                         &mut None,
                         field.secret,
                     );
+                    if jump == Some(i) {
+                        response.request_focus();
+                    }
                     ui.ctx()
                         .accesskit_node_builder(response.id, |b| b.set_label(label));
                     inputs.push(response);

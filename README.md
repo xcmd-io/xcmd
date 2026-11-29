@@ -584,6 +584,18 @@ to its folder or item, so you can keep browsing. `Tab` moves between the
 name and the buttons. A nested name like `src/util` is spelled out under the
 field before you create it.
 
+In every dialog, `Alt` and a letter go to a field (or check a checkbox).
+Hold `Alt` for a moment and each shows its key beside it, as a small
+keycap; the keys are the same in every language. Tooltips show the keys
+they name as keycaps too. In Copy and Move, `Alt+T` is **To folder** and `Alt+N`
+the name there; in a question about a name clash, `Alt+D` checks **Do the
+same for the rest**; a plugin's form gives each field a letter of its own
+name. In Find files: `Alt+N` Names, `Alt+T` Containing, `Alt+X` Not
+containing, `Alt+O` Only the selected items, `Alt+F` Files, `Alt+D`
+Folders, `Alt+A` In archives, `Alt+L` In links, `Alt+V` Levels below,
+`Alt+S` Size and date (opening it, to at least), `Alt+M` Modified (and
+`Alt+C`, `Alt+W`, `Alt+R` Containing's toggles).
+
 Names are checked as you type, using the plugin's rules (on Windows: no
 `<>:"/\|?*`, no names like `CON` or `nul.txt`, no trailing dot or space).
 If the plugin still refuses a name, the window stays open so

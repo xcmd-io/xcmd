@@ -22,7 +22,7 @@ use eframe::egui::{
 };
 use xcmd_core::listing::split_ext;
 
-use crate::dialog::{caption, context_box, context_text_box, footer, Button};
+use crate::dialog::{alt_key, caption, context_box, context_text_box, footer, keyed_caption, pick_keys, Button};
 use crate::theme::Theme;
 
 pub enum PromptOutcome {
@@ -202,8 +202,16 @@ impl Prompt {
         }
         ui.add_space(14.0);
 
-        // The field, in a frame of our own: the accent border shows the focus.
-        caption(ui, theme, &self.label);
+        // The field, in a frame of our own: the accent border shows the
+        // focus. Its caption's letter with Alt gives it the keyboard.
+        let key = pick_keys(&[self.label.as_str()], &[])[0];
+        if key.is_some_and(|k| alt_key(ui, k, own_window || ours)) {
+            self.focus = true;
+        }
+        match key {
+            Some(k) => keyed_caption(ui, theme, &self.label, k),
+            None => caption(ui, theme, &self.label),
+        }
         let (border, width) = if self.has_focus { (theme.accent, 1.5_f32) } else { (theme.border, 1.0_f32) };
         let mut field = None;
         egui::Frame::NONE

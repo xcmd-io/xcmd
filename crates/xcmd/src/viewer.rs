@@ -1560,7 +1560,7 @@ impl Viewer {
             }
             painter.text(pos2(r.left() + 7.0, y), Align2::LEFT_CENTER, label, font.clone(), theme.text);
             let tip = if self.encoding.is_some() { "Encoding, chosen by hand (E)" } else { "Encoding, detected (E)" };
-            if resp.on_hover_text(tip).clicked() {
+            if crate::dialog::on_hover_keys(resp, theme, tip).clicked() {
                 if open {
                     self.enc_menu = None;
                 } else {
@@ -1642,7 +1642,7 @@ impl Viewer {
             let toggle = ui.interact(r, id.with(key), Sense::click());
             ak_button(ui.ctx(), id.with(key), r, tip, Ak::Toggle(on), true);
             crate::find_dlg::paint_toggle(ui, theme, r, on, toggle.hovered(), false, true, label);
-            if toggle.on_hover_text(tip).clicked() {
+            if crate::dialog::on_hover_keys(toggle, theme, tip).clicked() {
                 toggled = Some(key);
             }
         }
@@ -1674,7 +1674,7 @@ impl Viewer {
                 ui.painter().rect_filled(r, 5.0, theme.hover);
             }
             let clicked = resp.clicked();
-            resp.on_hover_text(tip);
+            crate::dialog::on_hover_keys(resp, theme, tip);
             (r, clicked)
         };
         let (r, up) = button(ui, "prev", 24.0, false, "The match before (Shift+Enter, Shift+F3)", Ak::Button);
@@ -1709,7 +1709,7 @@ impl Viewer {
             }
             self.ops.push(Op::Find(if up { Direction::Backward } else { Direction::Forward }, false));
         }
-        if close.on_hover_text("Close the search (Esc)").clicked() {
+        if crate::dialog::on_hover_keys(close, theme, "Close the search (Esc)").clicked() {
             self.close_find();
         }
     }
@@ -3387,7 +3387,7 @@ fn header_button(ui: &mut Ui, theme: &Theme, id: egui::Id, x: &mut f32, y: f32, 
         ui.painter().rect_filled(r, 5.0, theme.hover);
     }
     let clicked = enabled && resp.clicked();
-    resp.on_hover_text(tip);
+    crate::dialog::on_hover_keys(resp, theme, tip);
     (r, clicked)
 }
 

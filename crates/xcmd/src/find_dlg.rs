@@ -546,6 +546,56 @@ impl FindDialog {
                 }
             }
         }
+        // Alt and a caption's underlined letter: the keyboard to its field,
+        // or its checkbox checked or unchecked (and the keyboard to it).
+        // Size and date (opened: the keyboard to its first field) and
+        // Modified open Size and date first.
+        for k in ['n', 't', 'x', 'o', 'f', 'd', 'a', 'l', 'v', 's', 'm'] {
+            if !dialog::alt_key(ui, k, ours) {
+                continue;
+            }
+            match k {
+                'n' => focus_to(ui, names_id),
+                't' if self.archives_ok => focus_to(ui, self.id("content")),
+                'x' if self.archives_ok => {
+                    self.not_containing = !self.not_containing;
+                    focus_to(ui, self.id("not-containing"));
+                }
+                'o' if selected > 0 => {
+                    self.selected_only = !self.selected_only;
+                    focus_to(ui, self.id("only-selected"));
+                }
+                // (Files or folders: one of them at least.)
+                'f' if !self.files || self.folders => {
+                    self.files = !self.files;
+                    focus_to(ui, self.id("files"));
+                }
+                'd' if !self.folders || self.files => {
+                    self.folders = !self.folders;
+                    focus_to(ui, self.id("folders"));
+                }
+                'a' if self.archives_ok => {
+                    self.archives = !self.archives;
+                    focus_to(ui, self.id("archives"));
+                }
+                'l' => {
+                    self.links = !self.links;
+                    focus_to(ui, self.id("links"));
+                }
+                'v' => focus_to(ui, self.id("depth")),
+                's' => {
+                    self.more = !self.more;
+                    let id = if self.more { self.id("min") } else { self.id("size-date") };
+                    focus_to(ui, id);
+                }
+                'm' => {
+                    self.more = true;
+                    focus_to(ui, self.id("when").with("button"));
+                }
+                _ => {}
+            }
+            self.error = None;
+        }
         // Enter is Find: in the fields (see `enter`), with nothing that has
         // the keyboard, and on a checkbox or a toggle too (Space checks
         // those). A dropdown or a button keeps Enter for itself.
@@ -569,12 +619,12 @@ impl FindDialog {
             ui.add_space(8.0);
             let label = format!("Only the {}", fmt::plural(selected, "selected item", "selected items"));
             let id = self.id("only-selected");
-            focus |= checkbox(ui, theme, id, &mut self.selected_only, &label, true, None).has_focus();
+            focus |= checkbox(ui, theme, id, &mut self.selected_only, &label, Some('o'), true, None).has_focus();
         }
         ui.add_space(GAP);
 
         // Names, with the names searched before under its ▾.
-        dialog::caption(ui, theme, "Names");
+        dialog::keyed_caption(ui, theme, "Names", 'n');
         let w = ui.available_width();
         let (r, picked) = self.names_ui(ui, theme, names_id, w);
         if let Some(h) = picked {
@@ -596,13 +646,13 @@ impl FindDialog {
         ui.add_space(GAP);
 
         // Containing, with its toggles; and Not containing.
-        dialog::caption(ui, theme, "Containing");
+        dialog::keyed_caption(ui, theme, "Containing", 't');
         let (f, e) = self.content_ui(ui, theme);
         focus |= f;
         submit |= e;
         ui.add_space(6.0);
         let id = self.id("not-containing");
-        focus |= checkbox(ui, theme, id, &mut self.not_containing, "Not containing", self.archives_ok, Some("Files the text is not in")).has_focus();
+        focus |= checkbox(ui, theme, id, &mut self.not_containing, "Not containing", Some('x'), self.archives_ok, Some("Files the text is not in")).has_focus();
         self.error_under(ui, theme, "Containing");
         ui.add_space(GAP);
 
@@ -612,14 +662,14 @@ impl FindDialog {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 18.0;
             let id = self.id("files");
-            focus |= checkbox(ui, theme, id, &mut self.files, "Files", true, None).has_focus();
+            focus |= checkbox(ui, theme, id, &mut self.files, "Files", Some('f'), true, None).has_focus();
             let id = self.id("folders");
-            focus |= checkbox(ui, theme, id, &mut self.folders, "Folders", true, None).has_focus();
+            focus |= checkbox(ui, theme, id, &mut self.folders, "Folders", Some('d'), true, None).has_focus();
             let hint = if self.archives_ok { "ZIP and other archives found are searched too, as folders" } else { "Files can't be read here" };
             let id = self.id("archives");
-            focus |= checkbox(ui, theme, id, &mut self.archives, "In archives", self.archives_ok, Some(hint)).has_focus();
+            focus |= checkbox(ui, theme, id, &mut self.archives, "In archives", Some('a'), self.archives_ok, Some(hint)).has_focus();
             let id = self.id("links");
-            focus |= checkbox(ui, theme, id, &mut self.links, "In links", true, Some("Folders that are symbolic links (or junctions) are searched too")).has_focus();
+            focus |= checkbox(ui, theme, id, &mut self.links, "In links", Some('l'), true, Some("Folders that are symbolic links (or junctions) are searched too")).has_focus();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let id = self.id("depth");
@@ -629,7 +679,7 @@ impl FindDialog {
                 }
                 focus |= r.has_focus();
                 submit |= enter(&r);
-                words(ui, theme, "Levels below");
+                words(ui, theme, "Levels below", Some('v'));
             });
         });
         // Files or folders: one of them at least.
@@ -644,7 +694,7 @@ impl FindDialog {
         ui.painter().hline(ui.max_rect().x_range(), line, Stroke::new(1.0_f32, theme.border));
         ui.add_space(6.0);
         let summary = self.size_date_summary();
-        let r = disclosure(ui, theme, self.id("size-date"), self.more, "Size and date", &summary);
+        let r = disclosure(ui, theme, self.id("size-date"), self.more, "Size and date", 's', &summary);
         focus |= r.has_focus();
         if r.clicked() {
             self.more = !self.more;
@@ -653,13 +703,13 @@ impl FindDialog {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                row_label(ui, theme, "Size");
-                words(ui, theme, "at least");
+                row_label(ui, theme, "Size", None);
+                words(ui, theme, "at least", None);
                 let (f, e) = self.size_field(ui, theme, false);
                 focus |= f;
                 submit |= e;
                 ui.add_space(10.0);
-                words(ui, theme, "at most");
+                words(ui, theme, "at most", None);
                 let (f, e) = self.size_field(ui, theme, true);
                 focus |= f;
                 submit |= e;
@@ -668,7 +718,7 @@ impl FindDialog {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                row_label(ui, theme, "Modified");
+                row_label(ui, theme, "Modified", Some('m'));
                 let options = When::ALL.map(|w| (w, w.label()));
                 let id = self.id("when");
                 focus |= dropdown(ui, theme, id, &mut self.when, &options, WHEN_W).has_focus();
@@ -677,7 +727,7 @@ impl FindDialog {
                     focus |= f;
                     submit |= e;
                     if self.when == When::Before {
-                        words(ui, theme, "ago");
+                        words(ui, theme, "ago", None);
                     }
                 }
             });
@@ -1162,15 +1212,28 @@ const WHEN_W: f32 = 150.0;
 const WHEN_N_W: f32 = 140.0;
 const WHEN_UNIT_W: f32 = 86.0;
 
-/// The label before a row of fields (Size, Modified).
-fn row_label(ui: &mut Ui, theme: &Theme, text: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(LABEL_W, FIELD_H), Sense::hover());
-    ui.painter().text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, text, FontId::proportional(13.0), theme.muted);
+/// Gives widget `id` the keyboard.
+fn focus_to(ui: &Ui, id: Id) {
+    ui.memory_mut(|m| m.request_focus(id));
 }
 
-/// Words between the fields of a row.
-fn words(ui: &mut Ui, theme: &Theme, s: &str) {
-    ui.label(RichText::new(s).size(13.5).color(theme.text));
+/// The label before a row of fields (Size, Modified), with the key of
+/// the row's first field (shown after it while Alt is held).
+fn row_label(ui: &mut Ui, theme: &Theme, text: &str, key: Option<char>) {
+    let (rect, _) = ui.allocate_exact_size(vec2(LABEL_W, FIELD_H), Sense::hover());
+    let shown = ui.painter().text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, text, FontId::proportional(13.0), theme.muted);
+    if let Some(k) = key {
+        dialog::key_badge(ui, theme, shown.right() + 4.0, rect.center().y, k, None);
+    }
+}
+
+/// Words between the fields of a row, with the key of the field they
+/// name (shown after them while Alt is held).
+fn words(ui: &mut Ui, theme: &Theme, s: &str, key: Option<char>) {
+    let r = ui.label(RichText::new(s).size(13.5).color(theme.text));
+    if let Some(k) = key {
+        dialog::key_badge(ui, theme, r.rect.right() + 2.0, r.rect.center().y, k, None);
+    }
 }
 
 /// A field's box: filled as the dialogs' fields, with a border that is
@@ -1415,8 +1478,10 @@ fn remember_popup(ui: &Ui, id: Id, rect: Rect) {
 }
 
 /// A checkbox with `label` after it: a click, or Space with the keyboard
-/// on it, checks or unchecks it. `hint`: what it means, on hover.
-fn checkbox(ui: &mut Ui, theme: &Theme, id: Id, value: &mut bool, label: &str, enabled: bool, hint: Option<&str>) -> egui::Response {
+/// on it, checks or unchecks it (and Alt with `key`, which shows over the
+/// box while Alt is held). `hint`: what it means, on hover.
+#[allow(clippy::too_many_arguments)]
+fn checkbox(ui: &mut Ui, theme: &Theme, id: Id, value: &mut bool, label: &str, key: Option<char>, enabled: bool, hint: Option<&str>) -> egui::Response {
     let color = if enabled { theme.text } else { theme.disabled };
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), FontId::proportional(13.5), color));
     let (rect, _) = ui.allocate_exact_size(vec2(15.0 + 8.0 + galley.size().x, 24.0), Sense::hover());
@@ -1444,6 +1509,9 @@ fn checkbox(ui: &mut Ui, theme: &Theme, id: Id, value: &mut bool, label: &str, e
         p.rect_stroke(b.expand(2.5), 4.0, Stroke::new(1.5_f32, theme.accent), egui::StrokeKind::Outside);
     }
     p.galley(pos2(b.right() + 8.0, rect.center().y - galley.size().y / 2.0), galley, color);
+    if let Some(k) = key.filter(|_| enabled) {
+        dialog::key_badge(ui, theme, b.left() - 1.0, b.center().y, k, Some(id));
+    }
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, label));
     match hint {
         Some(h) if enabled => r.on_hover_text(h),
@@ -1462,8 +1530,13 @@ fn toggle(ui: &mut Ui, theme: &Theme, id: Id, rect: Rect, value: &mut bool, labe
         *value = !*value;
     }
     paint_toggle(ui, theme, rect, *value && enabled, r.hovered() && enabled, r.has_focus(), enabled, label);
+    // Its key (in its tooltip: `Match case (Alt+C)`) over its top right
+    // corner while Alt is held.
+    if let Some(k) = hint.strip_suffix(')').and_then(|h| h.rsplit_once("(Alt+")).and_then(|(_, k)| k.chars().next()).filter(|_| enabled) {
+        dialog::key_badge(ui, theme, rect.right() - 8.0, rect.top(), k.to_ascii_lowercase(), Some(id));
+    }
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, *value, hint));
-    if enabled { r.on_hover_text(hint) } else { r.on_disabled_hover_text(hint) }
+    if enabled { dialog::on_hover_keys(r, theme, hint) } else { r.on_disabled_hover_text(hint) }
 }
 
 /// Draws a toggle inside a field (Aa, ab, .*) at `rect`, on or off, as
@@ -1487,8 +1560,8 @@ pub(crate) fn paint_toggle(ui: &Ui, theme: &Theme, rect: Rect, on: bool, hovered
 
 /// A line that opens (or closes) what is under it: a triangle, `label`,
 /// and `summary` (what is set there). A click, or Enter or Space with the
-/// keyboard on it, opens or closes it.
-fn disclosure(ui: &mut Ui, theme: &Theme, id: Id, open: bool, label: &str, summary: &str) -> egui::Response {
+/// keyboard on it (or Alt and `key`), opens or closes it.
+fn disclosure(ui: &mut Ui, theme: &Theme, id: Id, open: bool, label: &str, key: char, summary: &str) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
     let r = ui.interact(rect, id, Sense::CLICK.union(Sense::FOCUSABLE));
     let p = ui.painter();
@@ -1507,6 +1580,7 @@ fn disclosure(ui: &mut Ui, theme: &Theme, id: Id, open: bool, label: &str, summa
         p.add(egui::Shape::convex_polygon(pts, theme.muted, Stroke::NONE));
     }
     let shown = p.text(pos2(rect.left() + 22.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(13.5), theme.text);
+    dialog::key_badge(ui, theme, rect.left() + 2.0, rect.center().y, key, Some(id));
     let room = rect.right() - shown.right() - 18.0;
     let mut job = egui::text::LayoutJob::single_section(summary.to_owned(), egui::TextFormat::simple(FontId::proportional(13.0), theme.muted));
     job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(0.0));

@@ -16,7 +16,7 @@ use eframe::egui::{
 };
 use xcmd_protocol::{ask, Choice, ItemInfo};
 
-use crate::dialog::{caption, context_box, footer, heading, Button};
+use crate::dialog::{alt_key, caption, context_box, footer, heading, key_badge, keyed_caption, Button};
 use crate::fmt;
 use crate::prompt::{name_selection, Check};
 use crate::theme::Theme;
@@ -390,7 +390,7 @@ impl OpDialog {
 
                 let op = self.op;
                 if let Stage::Asking(q) = &mut self.stage {
-                    question_box(ui, theme, q, op);
+                    question_box(ui, theme, q, op, own_window || self.has_focus);
                     ui.add_space(14.0);
                     let mut buttons = vec![Button::plain("Stop")];
                     for c in &q.choices {
@@ -475,7 +475,15 @@ impl OpDialog {
         let enter_is_ours = field_focus || (own_window && !self.has_focus);
         let enter = enter_is_ours && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
 
+        let ours = own_window || self.has_focus;
         let d = self.dest.as_mut().expect("a transfer has a destination");
+        // Alt+T, Alt+N: the keyboard to To folder, or to the name there.
+        if alt_key(ui, 't', ours) {
+            d.focus = Some(0);
+        }
+        if d.name.is_some() && alt_key(ui, 'n', ours) {
+            d.focus = Some(1);
+        }
         // F2 in the name field: select the whole name, then the extension.
         if d.name_focus && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
             if let Some(n) = &d.name {
@@ -500,12 +508,12 @@ impl OpDialog {
         ui.add_space(14.0);
 
         let d = self.dest.as_mut().expect("a transfer has a destination");
-        caption(ui, theme, "To folder");
+        keyed_caption(ui, theme, "To folder", 't');
         let dir_field = text_field(ui, theme, Id::unique("xcmd-dest-dir").with(&self.path), &mut d.dir, &mut d.select[0]);
         let mut fields = vec![dir_field];
         if let Some(name) = &mut d.name {
             ui.add_space(10.0);
-            caption(ui, theme, if d.is_dir { "Folder name there" } else { "File name there" });
+            keyed_caption(ui, theme, if d.is_dir { "Folder name there" } else { "File name there" }, 'n');
             fields.push(text_field(ui, theme, Id::unique("xcmd-dest-name").with(&self.path), name, &mut d.select[1]));
         }
         if let Some(i) = d.focus.take() {
@@ -646,7 +654,8 @@ fn compare(src: &ItemInfo, dst: &ItemInfo) -> Option<&'static str> {
 
 /// The plugin's question, in a box with a coloured edge, the two items of a
 /// name clash side by side, and "for all".
-fn question_box(ui: &mut Ui, theme: &Theme, q: &mut Question, op: Op) {
+/// `ours`: the dialog's window, or it has the keyboard (for Alt+D).
+fn question_box(ui: &mut Ui, theme: &Theme, q: &mut Question, op: Op, ours: bool) {
     let edge = if q.kind == ask::ERROR { theme.error } else { theme.accent };
     let mut spoken = q.message.clone();
     let inner = egui::Frame::NONE
@@ -679,7 +688,12 @@ fn question_box(ui: &mut Ui, theme: &Theme, q: &mut Question, op: Op) {
             }
             if q.all_allowed {
                 ui.add_space(8.0);
-                ui.checkbox(&mut q.for_all, RichText::new("Do the same for the rest").size(12.5).color(theme.text));
+                // Alt+D checks or unchecks it.
+                if alt_key(ui, 'd', ours) {
+                    q.for_all = !q.for_all;
+                }
+                let r = ui.checkbox(&mut q.for_all, RichText::new("Do the same for the rest").size(12.5).color(theme.text));
+                key_badge(ui, theme, r.rect.left(), r.rect.center().y, 'd', Some(r.id));
             }
         });
     let r = inner.response.rect;

@@ -250,6 +250,147 @@ pub fn caption(ui: &mut Ui, theme: &Theme, text: &str) {
     ui.add_space(5.0);
 }
 
+// ------------------------------------------------------- access keys --
+//
+// A dialog's fields and checkboxes each have a key of their own, the same
+// in every language: Alt and it go to the field (or check the checkbox).
+// While Alt is held (for a moment, with no other key: Alt+Tab doesn't
+// flash them), each shows its key as a small keycap beside it, as the
+// ribbon's key tips do. Tooltips show the keys they name as keycaps too.
+
+/// How long Alt is held before the keys show.
+const KEYS_AFTER: f64 = 0.3;
+
+/// Whether the keys' badges show in this window now: Alt held for a
+/// moment, with no other key pressed since.
+pub fn keys_shown(ctx: &Context) -> bool {
+    let id = Id::unique(("xcmd-alt-held", ctx.viewport_id()));
+    let (alt, now, other) = ctx.input(|i| {
+        // (Alt itself comes as a key too, AltLeft or AltRight, again and
+        // again while it is held: not another key.)
+        let other = i.events.iter().any(|e| match e {
+            egui::Event::Key { key, pressed: true, .. } => !format!("{key:?}").starts_with("Alt"),
+            egui::Event::Text(_) => true,
+            _ => false,
+        }) || i.pointer.any_down();
+        (i.modifiers.alt && !i.modifiers.command, i.time, other)
+    });
+    if !alt {
+        ctx.data_mut(|d| d.remove::<(f64, bool)>(id));
+        return false;
+    }
+    let (since, spoiled) = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || (now, false)));
+    let spoiled = spoiled || other;
+    ctx.data_mut(|d| d.insert_temp(id, (since, spoiled)));
+    if spoiled {
+        return false;
+    }
+    let waited = now - since;
+    if waited < KEYS_AFTER {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(KEYS_AFTER - waited));
+        return false;
+    }
+    true
+}
+
+/// A keycap: `text` (a key, `Alt`, `C`) in a small raised box whose
+/// left edge is at `left`, centred on `y`. Returns where it is.
+pub fn keycap(p: &egui::Painter, theme: &Theme, left: f32, y: f32, text: &str) -> egui::Rect {
+    let galley = p.layout_no_wrap(text.to_owned(), FontId::proportional(11.0), theme.text);
+    let w = (galley.size().x + 8.0).max(16.0);
+    let rect = egui::Rect::from_min_size(pos2(left, y - 8.0), vec2(w, 16.0));
+    p.rect(rect, 3.0, theme.raised, Stroke::new(1.0_f32, theme.border), egui::StrokeKind::Inside);
+    p.line_segment([rect.left_bottom() + vec2(2.0, -0.5), rect.right_bottom() + vec2(-2.0, -0.5)], Stroke::new(1.0_f32, theme.border));
+    p.galley(pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0), galley, theme.text);
+    rect
+}
+
+/// While the keys show (see [`keys_shown`]): `key`'s keycap at `left`,
+/// centred on `y`, over everything else in the window. For a screen
+/// reader, widget `id` (if any) says it has the shortcut Alt and `key`.
+pub fn key_badge(ui: &Ui, theme: &Theme, left: f32, y: f32, key: char, id: Option<Id>) {
+    if let Some(id) = id {
+        ui.ctx().accesskit_node_builder(id, |b| b.set_keyboard_shortcut(format!("Alt+{}", key.to_ascii_uppercase())));
+    }
+    if !keys_shown(ui.ctx()) {
+        return;
+    }
+    let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique("xcmd-key-badges")));
+    keycap(&p, theme, left, y, &key.to_ascii_uppercase().to_string());
+}
+
+/// A [`caption`] with its field's key `key` (Alt and it go to the field),
+/// shown after the caption while Alt is held.
+pub fn keyed_caption(ui: &mut Ui, theme: &Theme, text: &str, key: char) {
+    let r = ui.label(RichText::new(text).size(12.0).color(theme.muted));
+    key_badge(ui, theme, r.rect.right() + 6.0, r.rect.center().y, key, None);
+    ui.add_space(5.0);
+}
+
+/// Alt and `key` were pressed: taken, with the character they may type
+/// too (as Option and a letter do on a Mac). `ours`: the dialog's own
+/// window, or it has the keyboard (drawn inside the main window).
+pub fn alt_key(ui: &Ui, key: char, ours: bool) -> bool {
+    if !ours || !key.is_ascii_alphabetic() {
+        return false;
+    }
+    let Some(k) = egui::Key::from_name(&key.to_ascii_uppercase().to_string()) else { return false };
+    let hit = ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, k));
+    if hit {
+        ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(t) if t.chars().count() == 1)));
+    }
+    hit
+}
+
+/// A key for each of `labels` (a plugin's fields, whose names we don't
+/// know): the first letter of a word in it, else any letter in it, that
+/// `taken` and the labels before haven't. One with no letter left gets
+/// none.
+pub fn pick_keys(labels: &[&str], taken: &[char]) -> Vec<Option<char>> {
+    let mut used: Vec<char> = taken.iter().map(|c| c.to_ascii_lowercase()).collect();
+    labels
+        .iter()
+        .map(|label| {
+            let chars: Vec<char> = label.chars().collect();
+            let initial = |i: usize| i == 0 || !chars[i - 1].is_alphanumeric();
+            let free = |i: usize| chars[i].is_ascii_alphabetic() && !used.contains(&chars[i].to_ascii_lowercase());
+            let pick = (0..chars.len()).filter(|&i| initial(i)).chain(0..chars.len()).find(|&i| free(i));
+            let key = pick.map(|i| chars[i].to_ascii_lowercase());
+            used.extend(key);
+            key
+        })
+        .collect()
+}
+
+/// A tooltip `tip` whose keys, in brackets at its end (`Match case
+/// (Alt+C)`, `The next match (Enter, F3)`), show as keycaps.
+pub fn on_hover_keys(r: Response, theme: &Theme, tip: &str) -> Response {
+    let Some((text, keys)) = tip.strip_suffix(')').and_then(|t| t.rsplit_once(" (")) else {
+        return r.on_hover_text(tip);
+    };
+    let (text, keys) = (text.to_owned(), keys.to_owned());
+    r.on_hover_ui(|ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(&text);
+            ui.add_space(6.0);
+            for (n, combo) in keys.split(", ").enumerate() {
+                if n > 0 {
+                    ui.label(RichText::new("or").color(theme.muted));
+                }
+                for (k, key) in combo.split('+').enumerate() {
+                    if k > 0 {
+                        ui.label(RichText::new("+").color(theme.muted));
+                    }
+                    let galley = ui.painter().layout_no_wrap(key.to_owned(), FontId::proportional(11.0), theme.text);
+                    let (rect, _) = ui.allocate_exact_size(vec2((galley.size().x + 8.0).max(16.0), 16.0), Sense::hover());
+                    keycap(ui.painter(), theme, rect.left(), rect.center().y, key);
+                }
+            }
+        });
+    })
+}
+
 /// A dialog's heading: what it is about to do, or doing.
 pub fn heading(ui: &mut Ui, theme: &Theme, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).size(15.0).strong().color(theme.text)).wrap());
@@ -471,6 +612,12 @@ pub fn focus_ring(ui: &Ui, r: &Response, theme: &Theme) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_are_picked_from_labels() {
+        let keys = pick_keys(&["Hostname", "Port", "Password", "Private key", "x", "x"], &['h']);
+        assert_eq!(keys, [Some('o'), Some('p'), Some('a'), Some('k'), Some('x'), None], "initials first, then any letter not taken");
+    }
 
     #[test]
     fn zip_context_uses_archive_icon_but_zip_folders_do_not() {
