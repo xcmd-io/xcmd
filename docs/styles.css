@@ -48,6 +48,7 @@ h1, h2, h3, p { margin-top: 0; }
 h1, h2 { font-weight: 650; letter-spacing: -.065em; }
 h1 em, h2 em { color: var(--blue); font-family: Georgia, "Times New Roman", serif; font-weight: 400; }
 .hero h1 { margin: 28px 0 25px; font-size: clamp(58px, 6.1vw, 91px); line-height: .99; }
+.hero-copy { min-width: 0; }
 .hero-text { max-width: 470px; margin-bottom: 31px; color: #aebac4; font-size: 16px; line-height: 1.8; }
 .hero-actions { display: flex; flex-wrap: wrap; gap: 11px; }
 .button { min-height: 49px; display: inline-flex; align-items: center; justify-content: space-between; gap: 30px; padding: 0 18px; border: 1px solid transparent; border-radius: 4px; font-size: 13px; font-weight: 700; transition: background .18s, border-color .18s, transform .18s; }
@@ -60,9 +61,22 @@ h1 em, h2 em { color: var(--blue); font-family: Georgia, "Times New Roman", seri
 .button-dark:hover { background: #34495b; }
 .button-outline { border-color: #c7ccc8; color: #26303a; }
 .button-outline:hover { background: #fff; }
-.platform-line { display: flex; align-items: center; flex-wrap: wrap; gap: 11px; margin-top: 55px; color: #aab8c3; font-size: 11px; }
-.platform-line span { margin-right: 5px; color: #687986; font: 9px var(--mono); letter-spacing: .12em; }
-.platform-line i { color: #516170; font-style: normal; }
+.install { margin: 0 0 28px; }
+.install-platforms { min-width: 0; margin: 0; padding: 0; border: 0; }
+.install-platforms legend { margin-bottom: 12px; color: #a1afbb; font: 600 10px var(--mono); letter-spacing: .12em; }
+.install-platforms input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.install-platforms label { display: inline-block; padding: 8px 12px; border: 1px solid #3b4855; border-radius: 4px; color: #aebac4; cursor: pointer; font-size: 12px; font-weight: 600; }
+.install-platforms input:checked + label { border-color: #acd9fa; color: #112433; background: #acd9fa; }
+.install-platforms input:focus-visible + label { outline: 3px solid #e98c55; outline-offset: 3px; }
+.install-panels { margin-top: 12px; color: #aebac4; font-size: 12px; line-height: 1.6; }
+.install-panels p { margin: 0 0 8px; }
+.install-panel { display: none; }
+#install-windows:checked ~ .install-panels .install-windows, #install-macos:checked ~ .install-panels .install-macos, #install-linux:checked ~ .install-panels .install-linux { display: block; }
+.install-platforms input:checked ~ .install-panels .install-choose { display: none; }
+.install-panel pre { max-width: 100%; margin: 0 0 8px; padding: 13px; border: 1px solid #3b4855; border-radius: 4px; color: #e2edf2; background: #1b2935; font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.install-panel p code { color: #e2edf2; }
+.install-more { color: #acd9fa; font-size: 12px; }
+.install-more:hover { text-decoration: underline; }
 
 .preview-wrap { min-width: 0; }
 .preview-note, .preview-caption { display: flex; align-items: center; gap: 10px; color: #8395a3; font: 9px var(--mono); letter-spacing: .1em; }
@@ -71,18 +85,34 @@ h1 em, h2 em { color: var(--blue); font-family: Georgia, "Times New Roman", seri
 .preview-note .status-dot { width: 5px; height: 5px; box-shadow: none; }
 .preview-caption { justify-content: space-between; margin-top: 18px; color: #758795; }
 .preview-caption span span { color: #a4d5fb; }
-.app-window { overflow: hidden; border: 1px solid #4b5360; border-radius: 7px; background: #121418; box-shadow: 0 30px 80px #0007, 0 0 0 7px #ffffff08; }
+.app-window { overflow: hidden; border: 1px solid #4b5360; border-radius: 7px; background: #121418; box-shadow: 0 30px 80px #0007, 0 0 0 7px #ffffff08; cursor: default; }
 .window-title { height: 30px; display: flex; align-items: center; justify-content: space-between; color: #a1a5af; background: #202329; font: 10px var(--sans); }
 .window-caption { min-width: 0; display: flex; align-items: center; gap: 6px; overflow: hidden; padding-left: 8px; white-space: nowrap; text-overflow: ellipsis; }
 .window-caption img { flex: none; }
 .window-controls { display: flex; align-items: center; flex: none; height: 100%; }
 .window-controls span { width: 32px; text-align: center; color: #a1a5af; font-size: 13px; }
+.os-macos, .os-linux { display: none; }
+.hero-grid:has(#install-macos:checked) .os-windows, .hero-grid:has(#install-linux:checked) .os-windows { display: none; }
+.hero-grid:has(#install-macos:checked) .os-macos, .hero-grid:has(#install-linux:checked) .os-linux { display: inline; }
+.hero-grid:has(#install-macos:checked) .app-window { border-radius: 10px; }
+.hero-grid:has(#install-macos:checked) .window-title { justify-content: flex-end; background: #303035; }
+.hero-grid:has(#install-macos:checked) .window-caption { flex: 1; justify-content: center; padding-right: 55px; }
+.hero-grid:has(#install-macos:checked) .window-caption img { display: none; }
+.hero-grid:has(#install-macos:checked) .window-controls { order: -1; gap: 6px; padding-left: 10px; }
+.hero-grid:has(#install-macos:checked) .window-controls span { width: 10px; height: 10px; border-radius: 50%; font-size: 0; }
+.hero-grid:has(#install-macos:checked) .window-controls span:nth-child(1) { background: #ff5f57; }
+.hero-grid:has(#install-macos:checked) .window-controls span:nth-child(2) { background: #febc2e; }
+.hero-grid:has(#install-macos:checked) .window-controls span:nth-child(3) { background: #28c840; }
+.hero-grid:has(#install-linux:checked) .window-title { background: #343840; }
+.hero-grid:has(#install-linux:checked) .window-controls { gap: 5px; padding-right: 7px; }
+.hero-grid:has(#install-linux:checked) .window-controls span { width: 20px; height: 20px; border-radius: 50%; background: #50545c; line-height: 20px; }
 .window-body { padding: 0 5px 3px; background: #121418; }
 .mock-panes { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 4px; }
 .mock-side { min-width: 0; }
 .mock-tabs { height: 28px; display: flex; align-items: stretch; min-width: 0; color: #a1a5af; font-size: 9px; }
 .mock-tab { min-width: 0; display: flex; align-items: center; gap: 4px; overflow: hidden; padding: 0 7px; white-space: nowrap; text-overflow: ellipsis; }
-.mock-tab b { margin-left: 4px; color: #a1a5af; font-size: 11px; font-weight: 400; }
+.mock-tab b { width: 14px; height: 14px; display: grid; place-items: center; flex: none; margin-left: 4px; border-radius: 50%; color: #a1a5af; font-size: 11px; font-weight: 400; visibility: hidden; }
+.active-tab b { visibility: visible; }
 .mock-tab .folder-icon { flex: none; margin-right: 0; }
 .active-tab { position: relative; z-index: 1; margin-bottom: -1px; color: #dcdfe5; background: #1a1d23; border: 1px solid #2a2e37; border-bottom-color: #1a1d23; border-radius: 5px 5px 0 0; }
 .mock-side:first-child .active-tab { border-color: #4267ab; border-bottom-color: #1a1d23; }
@@ -97,6 +127,8 @@ h1 em, h2 em { color: var(--blue); font-family: Georgia, "Times New Roman", seri
 .mock-columns > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .mock-columns > span:last-child { text-align: right; }
 .mock-head { height: 20px; padding: 0 9px; color: #a1a5af; border-bottom: 1px solid #2a2e37; font-size: 8px; }
+.mock-head > span { height: calc(100% - 4px); display: flex; align-items: center; gap: 3px; border-radius: 4px; }
+.mock-head > span:last-child { justify-content: flex-end; }
 .mock-head b { color: #a1a5af; font-size: 8px; }
 .mock-files { height: 202px; padding: 2px 3px; }
 .mock-row { height: 18px; padding: 0 5px; color: #dcdfe5; border-radius: 4px; font-size: 9px; }
@@ -112,8 +144,25 @@ h1 em, h2 em { color: var(--blue); font-family: Georgia, "Times New Roman", seri
 .mock-foot { height: 23px; display: flex; align-items: center; padding: 0 9px; color: #a1a5af; border-top: 1px solid #2a2e37; font-size: 8px; }
 .mock-terminal { height: 27px; display: flex; align-items: center; gap: 1px; margin-top: 4px; padding: 0 8px; color: #dcdfe5; background: #1a1d23; border: 1px solid #2a2e37; border-radius: 5px; font: 9px var(--mono); }
 .mock-terminal b { color: #dcdfe5; animation: blink 1.2s steps(2) infinite; }
-.terminal-controls { margin-left: auto; color: #a1a5af; font: 12px var(--sans); }
+.terminal-controls { display: flex; gap: 2px; margin-left: auto; color: #a1a5af; font: 12px var(--sans); }
+.terminal-controls span { width: 18px; height: 20px; display: grid; place-items: center; border-radius: 5px; }
 .mock-status { height: 20px; display: flex; align-items: center; justify-content: space-between; padding: 0 7px; color: #a1a5af; font-size: 9px; }
+.mock-status span { padding: 2px 4px; border-radius: 6px; }
+@media (hover: hover) {
+  .mock-row:not(.selected):not(.inactive-cursor):hover, .mock-head > span:hover,
+  .mock-tab:not(.active-tab):hover, .mock-tab b:hover,
+  .tab-plus:hover, .tab-menu:hover, .terminal-controls span:hover, .mock-status span:hover { background: #ffffff0a; }
+  .mock-tab:hover b { visibility: visible; }
+  .mock-tab b:hover, .tab-plus:hover, .tab-menu:hover, .mock-status span:hover { color: #dcdfe5; }
+  .tab-plus, .tab-menu { border-radius: 6px; }
+  .hero-grid:not(:has(#install-macos:checked)):not(:has(#install-linux:checked)) .window-controls span:hover { background: #ffffff1a; }
+  .hero-grid:not(:has(#install-macos:checked)):not(:has(#install-linux:checked)) .window-controls span:last-child:hover { color: #fff; background: #c42b1c; }
+  .hero-grid:has(#install-linux:checked) .window-controls span:hover { background: #686d76; }
+  .hero-grid:has(#install-macos:checked) .window-controls:hover span::after { display: block; color: #0009; font: 9px/10px var(--sans); text-align: center; }
+  .hero-grid:has(#install-macos:checked) .window-controls:hover span:nth-child(1)::after { content: "×"; }
+  .hero-grid:has(#install-macos:checked) .window-controls:hover span:nth-child(2)::after { content: "−"; }
+  .hero-grid:has(#install-macos:checked) .window-controls:hover span:nth-child(3)::after { content: "+"; }
+}
 @keyframes blink { 50% { opacity: 0; } }
 
 .intro-section { padding: 112px 0 120px; }
@@ -225,7 +274,6 @@ kbd { display: inline-block; padding: 2px 6px; border: 1px solid #d5dbd7; border
   .hero-grid { gap: 49px; padding-block: 69px 75px; }
   .hero h1 { font-size: clamp(48px, 12vw, 68px); }
   .hero-text { font-size: 15px; }
-  .platform-line { margin-top: 39px; }
   .preview-note, .preview-caption { font-size: 7px; }
   .preview-note > span:last-child { display: none; }
   .window-title { height: 25px; font-size: 8px; }

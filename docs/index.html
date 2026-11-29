@@ -8,6 +8,7 @@
   <title>Cross Commander — a better place for your files</title>
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
+  <script src="install.js" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -29,22 +30,36 @@
           <div class="eyebrow"><span class="status-dot"></span> OPEN SOURCE <span class="eyebrow-divider">/</span> BUILT IN RUST</div>
           <h1>A better place<br>for <em>your files.</em></h1>
           <p class="hero-text">Two panes, one clear view. Cross Commander brings your files, archives, remote servers, and terminal together in a fast, keyboard-friendly workspace.</p>
+          <div class="install" id="install">
+            <fieldset class="install-platforms">
+              <legend>INSTALL THE PRERELEASE</legend>
+              <input type="radio" name="install-platform" id="install-windows" value="windows"><label for="install-windows">Windows</label>
+              <input type="radio" name="install-platform" id="install-macos" value="macos"><label for="install-macos">macOS</label>
+              <input type="radio" name="install-platform" id="install-linux" value="linux"><label for="install-linux">Linux</label>
+              <div class="install-panels" aria-live="polite">
+                <p class="install-choose">Choose your operating system to see the install command.</p>
+                <div class="install-panel install-windows"><p>Windows x64 · PowerShell</p><pre><code>powershell -ExecutionPolicy Bypass -c "irm https://xcmd.io/install.ps1 | iex"</code></pre><p>Run <code>%LOCALAPPDATA%\Programs\xcmd\xcmd.exe</code> after installing.</p></div>
+                <div class="install-panel install-macos"><p>Apple Silicon macOS · Terminal</p><pre><code>curl -fsSL https://xcmd.io/install.sh | sh</code></pre><p>Run <code>~/.local/bin/xcmd</code> after installing.</p></div>
+                <div class="install-panel install-linux"><p>Linux x64 · Terminal</p><pre><code>curl -fsSL https://xcmd.io/install.sh | sh</code></pre><p>Run <code>~/.local/bin/xcmd</code> after installing.</p></div>
+              </div>
+            </fieldset>
+            <a class="install-more" href="docs.html#get-started">More installation options and updates <span aria-hidden="true">↗</span></a>
+          </div>
           <div class="hero-actions">
             <a class="button button-primary" href="docs.html#get-started">Get started <span aria-hidden="true">↗</span></a>
             <a class="button button-secondary" href="https://github.com/xcmd-io/xcmd">Explore on GitHub <span aria-hidden="true">→</span></a>
           </div>
-          <div class="platform-line"><span>MADE FOR</span> Windows <i>·</i> macOS <i>·</i> Linux</div>
         </div>
         <div class="preview-wrap">
           <div class="preview-note"><span class="status-dot"></span> A MORE ORDERED KIND OF WORKFLOW <span>01 — 03</span></div>
           <div class="app-window" role="img" aria-label="Illustration of Cross Commander in dark mode, with two file panels and a terminal">
-            <div class="window-title"><span class="window-caption"><img src="icon.svg" alt="" width="13" height="13"> C:\Users\alex\projects — Cross Commander</span><span class="window-controls"><span>−</span><span>□</span><span>×</span></span></div>
+            <div class="window-title"><span class="window-caption"><img src="icon.svg" alt="" width="13" height="13"><span class="os-windows">C:\Users\alex\projects — Cross Commander</span><span class="os-macos">/Users/alex/projects — Cross Commander</span><span class="os-linux">/home/alex/projects — Cross Commander</span></span><span class="window-controls"><span>−</span><span>□</span><span>×</span></span></div>
             <div class="window-body">
               <div class="mock-panes">
                 <div class="mock-side">
                   <div class="mock-tabs"><span class="tab-chevron">‹</span><span class="mock-tab"> <i class="folder-icon"></i> Documents <b>×</b></span><span class="mock-tab active-tab"><i class="folder-icon"></i> projects <b>×</b></span><span class="tab-chevron">›</span><span class="tab-plus">+</span><span class="tab-menu">⌄</span></div>
                   <div class="mock-panel focused-panel">
-                    <div class="mock-path"><span>C:\Users\alex\projects</span><small>5 items</small></div>
+                    <div class="mock-path"><span class="os-windows">C:\Users\alex\projects</span><span class="os-macos">/Users/alex/projects</span><span class="os-linux">/home/alex/projects</span><small>5 items</small></div>
                     <div class="mock-head mock-columns"><span>Name <b>▴</b></span><span>Ext</span><span>Version</span><span>Size</span></div>
                     <div class="mock-files">
                       <div class="mock-row mock-columns"><span><i class="folder-icon"></i> ..</span><span></span><span></span><span></span></div>
@@ -60,7 +75,7 @@
                 <div class="mock-side">
                   <div class="mock-tabs"><span class="tab-chevron">‹</span><span class="mock-tab"><i class="folder-icon"></i> Downloads <b>×</b></span><span class="mock-tab active-tab"><i class="folder-icon"></i> archive <b>×</b></span><span class="tab-chevron">›</span><span class="tab-plus">+</span><span class="tab-menu">⌄</span></div>
                   <div class="mock-panel">
-                    <div class="mock-path"><span>C:\Users\alex\archive</span><small>5 items</small></div>
+                    <div class="mock-path"><span class="os-windows">C:\Users\alex\archive</span><span class="os-macos">/Users/alex/archive</span><span class="os-linux">/home/alex/archive</span><small>5 items</small></div>
                     <div class="mock-head mock-columns"><span>Name <b>▴</b></span><span>Ext</span><span>Version</span><span>Size</span></div>
                     <div class="mock-files">
                       <div class="mock-row mock-columns inactive-cursor"><span><i class="folder-icon"></i> ..</span><span></span><span></span><span></span></div>
@@ -74,7 +89,7 @@
                   </div>
                 </div>
               </div>
-              <div class="mock-terminal"><span>PS C:\Users\alex\projects&gt;</span><b>▏</b><span class="terminal-controls">↗ &nbsp; ×</span></div>
+              <div class="mock-terminal"><span class="os-windows">PS C:\Users\alex\projects&gt;</span><span class="os-macos">alex@mac projects %</span><span class="os-linux">alex@linux:~/projects $</span><b>▏</b><span class="terminal-controls"><span>↗</span><span>×</span></span></div>
               <div class="mock-status"><span>⚙</span><span>☷ &nbsp; Tasks</span></div>
             </div>
           </div>
