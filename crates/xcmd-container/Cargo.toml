@@ -1,0 +1,12 @@
+[package]
+name = "xcmd-container"
+description = "Shared container editing primitives for Cross Commander plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64 = "0.23"
+tempfile = "3"
+xcmd-protocol = { path = "../xcmd-protocol" }

@@ -489,6 +489,12 @@ pub(crate) fn is_zip_file(name: &str) -> bool {
     RULES.get_or_init(|| xcmd_plugin_zip::plugin_info().container.expect("ZIP container rules")).matches_name(name)
 }
 
+fn is_searchable_archive(name: &str) -> bool {
+    is_zip_file(name) || name.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty() && ["tar", "gz", "tgz", "xz", "txz"].iter().any(|candidate| candidate.eq_ignore_ascii_case(ext))
+    })
+}
+
 impl Side {
     fn cur(&self) -> &Panel {
         &self.tabs[self.current]
@@ -3254,7 +3260,7 @@ impl XcmdApp {
     fn find_archives(&self) -> xcmd_core::find::Archives {
         let waker = self.waker.clone();
         xcmd_core::find::Archives {
-            is_archive: is_zip_file,
+            is_archive: is_searchable_archive,
             open: Arc::new(move |source: Arc<PluginHost>, file: String, cancelled: Arc<AtomicBool>| {
                 // The provider: chosen by the name and the first bytes, as
                 // Enter chooses it.
@@ -7227,7 +7233,7 @@ mod key_tests {
             xcmd_plugin_local::run();
             return;
         }
-        if name == "zip-fixture" {
+        if name == "zip-fixture" || name == "gz-fixture" {
             if let Some(log) = std::env::var_os("XCMD_TEST_CONTAINER_LOG") {
                 let mut file = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
                 writeln!(file, "started").unwrap();
@@ -7237,7 +7243,12 @@ mod key_tests {
             args.next();
             let snapshot = args.next();
             assert!(args.next().is_none());
-            xcmd_plugin_zip::run(snapshot.as_deref().map(std::path::Path::new)).unwrap();
+            let snapshot = snapshot.as_deref().map(std::path::Path::new);
+            if name == "zip-fixture" {
+                xcmd_plugin_zip::run(snapshot).unwrap();
+            } else {
+                xcmd_plugin_gz::run(snapshot).unwrap();
+            }
             return;
         }
         let mut info = xcmd_plugin_local::info();

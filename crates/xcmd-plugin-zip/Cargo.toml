@@ -11,6 +11,7 @@ rawzip = "0.5"
 flate2 = "1"
 base64 = "0.23"
 xcmd-protocol = { path = "../xcmd-protocol" }
+xcmd-container = { path = "../xcmd-container" }
 tempfile = "3"
 
 [dev-dependencies]

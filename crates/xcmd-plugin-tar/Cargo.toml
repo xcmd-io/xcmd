@@ -1,0 +1,17 @@
+[package]
+name = "xcmd-plugin-tar"
+description = "TAR archive support for Cross Commander"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tar = "0.4"
+tempfile = "3"
+xcmd-container = { path = "../xcmd-container" }
+xcmd-protocol = { path = "../xcmd-protocol" }
+
+[dev-dependencies]
+base64 = "0.23"
+xcmd-core = { path = "../xcmd-core" }

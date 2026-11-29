@@ -33,20 +33,17 @@ pub fn find(name: &str, prefix: &[u8], cancelled: &AtomicBool) -> io::Result<(St
     let directory = exe
         .parent()
         .ok_or_else(|| io::Error::other("Cannot find plugin directory"))?;
-    let zip = directory.join(format!("xcmd-plugin-zip{}", std::env::consts::EXE_SUFFIX));
     #[cfg(not(test))]
-    let mut commands = if zip.is_file() {
-        vec![("zip".to_owned(), zip, Vec::new())]
-    } else {
-        vec![(
-            "zip".to_owned(),
-            exe.clone(),
-            vec!["--plugin".into(), "zip".into()],
-        )]
-    };
+    let mut commands: Vec<_> = ["zip", "tar", "gz", "xz"].into_iter().map(|key| {
+        let standalone = directory.join(format!("xcmd-plugin-{key}{}", std::env::consts::EXE_SUFFIX));
+        if standalone.is_file() {
+            (key.to_owned(), standalone, Vec::new())
+        } else {
+            (key.to_owned(), exe.clone(), vec!["--plugin".into(), key.into()])
+        }
+    }).collect();
     #[cfg(test)]
     let mut commands = {
-        let _ = zip;
         vec![(
             "zip".to_owned(),
             exe.clone(),
@@ -68,7 +65,9 @@ pub fn find(name: &str, prefix: &[u8], cancelled: &AtomicBool) -> io::Result<(St
             error
         }
     })?;
-    Ok((provider.key.clone(), provider.command()))
+    let mut command = provider.command();
+    command.env("XCMD_CONTAINER_NAME", name);
+    Ok((provider.key.clone(), command))
 }
 
 fn discover(
@@ -146,7 +145,7 @@ fn standalone_providers(directory: &Path) -> io::Result<Vec<(String, PathBuf, Ve
         let Some(key) = stem.strip_prefix("xcmd-plugin-") else {
             continue;
         };
-        if key.is_empty() || key == "zip" {
+        if key.is_empty() || ["zip", "tar", "gz", "xz"].contains(&key) {
             continue;
         }
         commands.push((key.to_owned(), entry.path(), Vec::new()));

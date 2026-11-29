@@ -15,6 +15,9 @@ xcmd-core = { path = "../xcmd-core" }
 xcmd-protocol = { path = "../xcmd-protocol" }
 xcmd-plugin-local = { path = "../xcmd-plugin-local" }
 xcmd-plugin-zip = { path = "../xcmd-plugin-zip" }
+xcmd-plugin-tar = { path = "../xcmd-plugin-tar" }
+xcmd-plugin-gz = { path = "../xcmd-plugin-gz" }
+xcmd-plugin-xz = { path = "../xcmd-plugin-xz" }
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11"] }
 fontdb = "0.16"
 skrifa = "0.44"
@@ -38,6 +41,9 @@ tar = "0.4"
 
 [dev-dependencies]
 rawzip = "0.5"
+flate2 = "1"
+tar = "0.4"
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "encoder"] }
 
 # Embeds assets/icon.ico into xcmd.exe, so Explorer and shortcuts show it.
 [target.'cfg(windows)'.build-dependencies]

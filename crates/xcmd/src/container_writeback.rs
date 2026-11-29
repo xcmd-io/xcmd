@@ -264,14 +264,19 @@ mod tests {
     use std::process::Command;
 
     fn layer(mut snapshot: File, inner: Option<String>) -> Layer {
+        layer_as(&mut snapshot, inner, "zip-fixture", None)
+    }
+
+    fn layer_as(snapshot: &mut File, inner: Option<String>, provider: &str, name: Option<&str>) -> Layer {
         let mut copy = NamedTempFile::new().unwrap();
         snapshot.seek(SeekFrom::Start(0)).unwrap();
-        io::copy(&mut snapshot, &mut copy).unwrap();
+        io::copy(&mut *snapshot, &mut copy).unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
         command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture", "--"]);
-        command.env("XCMD_TEST_PLUGIN", "zip-fixture");
+        command.env("XCMD_TEST_PLUGIN", provider);
+        if let Some(name) = name { command.env("XCMD_CONTAINER_NAME", name); }
         let host = Arc::new(PluginHost::spawn_with_snapshot(command, copy, Arc::new(|| {})).unwrap());
-        Layer { host, snapshot, inner }
+        Layer { host, snapshot: snapshot.try_clone().unwrap(), inner }
     }
 
     fn archive(name: &str, data: &[u8]) -> NamedTempFile {
@@ -363,6 +368,47 @@ mod tests {
         let nested = xcmd_plugin_zip::open(std::io::Cursor::new(inner_bytes)).unwrap();
         let mut data = Vec::new();
         nested.read_file("new.txt", &mut data, 100).unwrap();
+        assert_eq!(data, b"data");
+        assert_eq!(std::fs::read(outer.path()).unwrap(), original);
+    }
+
+    #[test]
+    fn rewrites_tar_gz_inside_zip_without_changing_original() {
+        use std::io::Read;
+        let mut tar_bytes = Vec::new();
+        {
+            let mut writer = tar::Builder::new(&mut tar_bytes);
+            let mut header = tar::Header::new_ustar();
+            header.set_mode(0o644);
+            header.set_size(4);
+            writer.append_data(&mut header, "file.txt", &b"data"[..]).unwrap();
+            writer.finish().unwrap();
+        }
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(&tar_bytes).unwrap();
+        let bytes = gzip.finish().unwrap();
+        let mut inner = NamedTempFile::new().unwrap();
+        inner.write_all(&bytes).unwrap();
+        let outer = archive("nested.tar.gz", &bytes);
+        let original = std::fs::read(outer.path()).unwrap();
+        let outputs = prepare(
+            vec![
+                layer_as(&mut inner.reopen().unwrap(), None, "gz-fixture", Some("nested.tar.gz")),
+                layer(outer.reopen().unwrap(), Some("nested.tar.gz".into())),
+            ],
+            Edit::Rename { from: "file.txt".into(), to: "new.txt".into() },
+            &Arc::new(AtomicBool::new(false)),
+        ).unwrap();
+        let rewritten = xcmd_plugin_zip::open(outputs[1].reopen().unwrap()).unwrap();
+        let mut nested = Vec::new();
+        rewritten.read_file("nested.tar.gz", &mut nested, 1_000_000).unwrap();
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(&nested[..]).read_to_end(&mut decoded).unwrap();
+        let mut tar_file = tempfile::tempfile().unwrap();
+        tar_file.write_all(&decoded).unwrap();
+        let archive = xcmd_plugin_tar::open(tar_file).unwrap();
+        let mut data = Vec::new();
+        archive.read_file("new.txt", &mut data, 100).unwrap();
         assert_eq!(data, b"data");
         assert_eq!(std::fs::read(outer.path()).unwrap(), original);
     }

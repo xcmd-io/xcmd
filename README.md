@@ -3,7 +3,7 @@
 A modern, cross-platform, open-source dual-pane file manager written in Rust.
 
 * **Plugins are external processes.** Their content comes from plugins for the
-  local file system, S3, or ZIP archives; FTP can follow. A plugin is
+  local file system, S3, or archives; FTP can follow. A plugin is
   any executable speaking a small JSON-lines protocol over stdin/stdout, so
   you can write one in any language ([protocol](crates/xcmd-protocol/README.md),
   [Python example](examples/plugins/listdir.py)).
@@ -195,7 +195,7 @@ that can't be read are counted with the folders that couldn't.
 folders, in archives`):
 
 * **Files** and **Folders**: what to find (at least one of them);
-* **In archives**: ZIP files found are searched too, as folders. Each
+* **In archives**: ZIP, TAR, GZ and XZ files found are searched too, as folders. Each
   is read by its provider, as when you open it with `Ctrl+PgDn`, so this
   works with any plugin that can read files. Archives inside archives
   aren't opened;
@@ -1081,6 +1081,28 @@ report an error without replacing the archive.
 After a restart, a tab inside an archive returns to the containing source
 folder rather than reopening the archive.
 
+### TAR and compressed streams
+
+`Ctrl+PgDn` also opens TAR, GZ and XZ files with the bundled TAR, gzip and
+XZ providers. TAR.GZ/TGZ and TAR.XZ/TXZ open directly at the TAR contents;
+the TAR implementation is shared with the standalone TAR provider. A
+single-file GZ or XZ stream shows one file named after the compressed file
+without its extension. Its contents can be replaced, but it cannot contain
+additional files or folders.
+
+These formats are decompressed or copied to temporary files before browsing,
+including for remote sources, so opening them needs disk space proportional to
+the uncompressed data. Edits use the same conditional write-back as ZIP.
+TAR entries with extended metadata are preserved; some changes to those
+entries are rejected when their metadata cannot safely be updated. TARs
+containing hard links cannot be rewritten; sparse entries, global PAX metadata,
+and extended metadata over 1 MiB cannot be opened. XZ decoding is limited to
+512 MiB of decoder memory per block. Symbolic
+links are preserved but cannot be read as files. Concatenated gzip members and
+gzip streams with special header fields can be read but not rewritten. Errors
+in preparing these unsupported edits leave the original archive unchanged;
+commit errors may require inspecting the source.
+
 ## Keys
 
 | Key                         | Action                         |
@@ -1156,10 +1178,15 @@ crates/
                      is the plugin protocol
   xcmd-core          GUI-independent core: plugin host, listing model (merge/sort/filter), LRU dir cache,
                      the viewer's model (block reads, line map)
+  xcmd-container     shared archive provider and transactional editing primitives
   xcmd-plugin-local  local file system plugin (lib + standalone binary); PE version reader
   xcmd-plugin-s3     S3 and compatible object-store plugin
   xcmd-plugin-sftp   SSH/SFTP plugin with saved connections and OS credentials
   xcmd-plugin-zip    ZIP archive engine and container provider (in development)
+  xcmd-plugin-tar    TAR archive engine and container provider
+  xcmd-compressed    shared compressed-stream provider infrastructure
+  xcmd-plugin-gz     gzip provider
+  xcmd-plugin-xz     XZ provider
   xcmd               the egui/eframe application
 docs/                website and documentation
 assets/              application icon: icon.svg (source), icon-small.svg (16–32 px),

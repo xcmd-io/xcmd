@@ -114,6 +114,11 @@ Providers must support both launch modes. Writable providers advertise
 the container format; xcmd commits its resulting bytes through the parent
 plugin and remounts the same provider.
 
+Rust providers can use `xcmd_protocol::container_range::RangeSource` to read
+the private range configuration as a seekable source. The optional
+`XCMD_CONTAINER_NAME` environment variable provides the original filename;
+providers must not treat it as a filesystem path.
+
 #### Names
 
 xcmd checks names against these rules **as the user types**, so a mistake

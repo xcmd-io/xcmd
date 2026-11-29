@@ -64,17 +64,24 @@ fn main() -> Result<(), eframe::Error> {
     if args.get(1).is_some_and(|arg| arg == "--plugin") {
         match args.get(2).and_then(|arg| arg.to_str()) {
             Some("local") => xcmd_plugin_local::run(),
-            Some("zip") => {
+            Some(plugin @ ("zip" | "tar" | "gz" | "xz")) => {
                 let snapshot = match &args[3..] {
                     [] => None,
                     [path] => Some(std::path::Path::new(path)),
                     _ => {
-                        eprintln!("xcmd: ZIP plugin accepts at most one snapshot path");
+                        eprintln!("xcmd: container plugin accepts at most one snapshot path");
                         std::process::exit(1);
                     }
                 };
-                if let Err(error) = xcmd_plugin_zip::run(snapshot) {
-                    eprintln!("xcmd: ZIP plugin failed: {error}");
+                let result = match plugin {
+                    "zip" => xcmd_plugin_zip::run(snapshot),
+                    "tar" => xcmd_plugin_tar::run(snapshot),
+                    "gz" => xcmd_plugin_gz::run(snapshot),
+                    "xz" => xcmd_plugin_xz::run(snapshot),
+                    _ => unreachable!(),
+                };
+                if let Err(error) = result {
+                    eprintln!("xcmd: {plugin} plugin failed: {error}");
                     std::process::exit(1);
                 }
             }

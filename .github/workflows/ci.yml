@@ -130,7 +130,7 @@ jobs:
         run: |
           name="xcmd-${VERSION}-${{ matrix.target }}"
           mkdir -p "dist/$name"
-          for bin in xcmd xcmd-plugin-local xcmd-plugin-zip xcmd-plugin-s3 xcmd-plugin-sftp; do
+          for bin in xcmd xcmd-plugin-local xcmd-plugin-zip xcmd-plugin-s3 xcmd-plugin-sftp xcmd-plugin-tar xcmd-plugin-gz xcmd-plugin-xz; do
             cp "target/${{ matrix.target }}/release/${bin}${{ matrix.exe }}" "dist/$name/"
           done
           cp README.md "dist/$name/"

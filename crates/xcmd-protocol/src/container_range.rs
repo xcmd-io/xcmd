@@ -1,4 +1,4 @@
-//! Private, authenticated range transport to the mounting xcmd process.
+//! Authenticated range client for container providers.
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -22,28 +22,32 @@ impl RangeSource {
         if parts.next() != Some("XCMD-RANGE-1") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Invalid ZIP range configuration",
+                "Invalid container range configuration",
             ));
         }
         let port = parts
             .next()
             .and_then(|value| value.parse::<u16>().ok())
             .filter(|port| *port != 0)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid ZIP range port"))?;
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "Invalid container range port")
+            })?;
         let size = parts
             .next()
             .and_then(|value| value.parse::<u64>().ok())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid ZIP range size"))?;
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "Invalid container range size")
+            })?;
         let token = parts
             .next()
             .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
             .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "Invalid ZIP range token")
+                io::Error::new(io::ErrorKind::InvalidInput, "Invalid container range token")
             })?;
         if parts.next().is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Invalid ZIP range configuration",
+                "Invalid container range configuration",
             ));
         }
         let address = SocketAddr::from(([127, 0, 0, 1], port));
@@ -79,26 +83,26 @@ impl RangeSource {
         if header[0] > 1 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "ZIP range server returned an invalid status",
+                "Container range server returned an invalid status",
             ));
         }
         if header[0] == 1 {
             if count > MAX_ERROR {
                 return Err(io::Error::other(
-                    "ZIP range server returned an invalid error",
+                    "Container range server returned an invalid error",
                 ));
             }
             let mut message = vec![0; count];
             self.stream.read_exact(&mut message)?;
             return Err(io::Error::other(format!(
-                "ZIP source read failed: {}",
+                "Container source read failed: {}",
                 String::from_utf8_lossy(&message)
             )));
         }
         if count != length as usize {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                "ZIP range server returned an incomplete read",
+                "Container range server returned an incomplete read",
             ));
         }
         let mut data = vec![0; count];
@@ -140,7 +144,7 @@ impl Seek for RangeSource {
             SeekFrom::Current(value) => self.position.checked_add_signed(value),
             SeekFrom::End(value) => self.size.checked_add_signed(value),
         }
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid ZIP seek"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid container seek"))?;
         self.position = position;
         Ok(position)
     }

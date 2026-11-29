@@ -7,6 +7,7 @@
 //! responses for one request and finish with `done` or `error`. See
 //! `README.md` for the full description.
 
+pub mod container_range;
 pub mod json;
 
 use json::{write_string, Json};

@@ -1,0 +1,13 @@
+[package]
+name = "xcmd-compressed"
+description = "Shared compressed-stream support for Cross Commander"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tempfile = "3"
+xcmd-container = { path = "../xcmd-container" }
+xcmd-plugin-tar = { path = "../xcmd-plugin-tar" }
+xcmd-protocol = { path = "../xcmd-protocol" }

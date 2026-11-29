@@ -1,0 +1,20 @@
+[package]
+name = "xcmd-plugin-xz"
+description = "XZ provider for Cross Commander"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "encoder"] }
+xcmd-compressed = { path = "../xcmd-compressed" }
+xcmd-container = { path = "../xcmd-container" }
+
+[dev-dependencies]
+base64 = "0.23"
+tar = "0.4"
+tempfile = "3"
+xcmd-core = { path = "../xcmd-core" }
+xcmd-plugin-tar = { path = "../xcmd-plugin-tar" }
+xcmd-protocol = { path = "../xcmd-protocol" }

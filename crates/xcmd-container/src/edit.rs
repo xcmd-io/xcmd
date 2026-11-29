@@ -2,7 +2,12 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 
-use crate::{valid_path, Entry};
+fn valid_path(name: &str) -> bool {
+    !name.is_empty()
+        && !name
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == ".." || p.contains(['\\', '\0']))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Origin {
@@ -24,34 +29,38 @@ pub struct PlannedEntry {
 #[derive(Clone, Debug)]
 pub struct EditPlan {
     entries: BTreeMap<String, PlannedEntry>,
-    pub(crate) identity: Arc<()>,
+    identity: Arc<()>,
 }
 
 impl EditPlan {
-    pub(crate) fn from_entries<'a>(
-        entries: impl Iterator<Item = &'a Entry>,
+    pub fn from_entries<'a>(
+        entries: impl Iterator<Item = (&'a str, bool, bool)>,
         identity: Arc<()>,
     ) -> Self {
         Self {
             identity,
             entries: entries
-                .map(|entry| {
-                    let origin = if entry.wayfinder.is_none() {
+                .map(|(path, directory, explicit)| {
+                    let origin = if !explicit {
                         Origin::ImplicitDirectory
                     } else {
-                        Origin::Existing(entry.path.clone())
+                        Origin::Existing(path.to_owned())
                     };
                     (
-                        entry.path.clone(),
+                        path.to_owned(),
                         PlannedEntry {
-                            path: entry.path.clone(),
-                            directory: entry.directory,
+                            path: path.to_owned(),
+                            directory,
                             origin,
                         },
                     )
                 })
                 .collect(),
         }
+    }
+
+    pub fn belongs_to(&self, identity: &Arc<()>) -> bool {
+        Arc::ptr_eq(&self.identity, identity)
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &PlannedEntry> {
@@ -62,13 +71,13 @@ impl EditPlan {
         if !valid_path(path) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Invalid ZIP path",
+                "Invalid archive path",
             ));
         }
         if self.entries.contains_key(path) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "ZIP destination already exists",
+                "Archive destination already exists",
             ));
         }
         if let Some((parent, _)) = path.rsplit_once('/') {
@@ -79,7 +88,7 @@ impl EditPlan {
             {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
-                    "ZIP destination folder not found",
+                    "Archive destination folder not found",
                 ));
             }
         }
@@ -117,11 +126,11 @@ impl EditPlan {
         let entry = self
             .entries
             .get_mut(path)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ZIP file not found"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Archive file not found"))?;
         if entry.directory {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Cannot replace a ZIP folder as a file",
+                "Cannot replace an archive folder as a file",
             ));
         }
         entry.origin = match &entry.origin {
@@ -135,7 +144,7 @@ impl EditPlan {
             Origin::Directory | Origin::ImplicitDirectory => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "ZIP file has a directory origin",
+                    "Archive file has a directory origin",
                 ))
             }
         };
@@ -146,7 +155,7 @@ impl EditPlan {
         if !self.entries.contains_key(path) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                "ZIP entry not found",
+                "Archive entry not found",
             ));
         }
         let prefix = format!("{path}/");
@@ -188,13 +197,13 @@ impl EditPlan {
         let source = self
             .entries
             .get(from)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ZIP entry not found"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Archive entry not found"))?;
         self.destination(to)?;
         let prefix = format!("{from}/");
         if source.directory && to.starts_with(&prefix) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "A ZIP folder cannot be moved or copied into itself",
+                "An archive folder cannot be moved or copied into itself",
             ));
         }
         let changes: Vec<_> = self
@@ -214,7 +223,7 @@ impl EditPlan {
         {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "ZIP destination already exists",
+                "Archive destination already exists",
             ));
         }
         if moving {

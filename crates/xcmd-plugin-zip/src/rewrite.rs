@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Seek, SeekFrom, Write};
-use std::sync::Arc;
 
 use rawzip::ReaderAt;
 
@@ -139,7 +138,7 @@ impl<R: ReaderAt> Archive<R> {
         W: Write + Seek,
         F: FnMut(u64, &mut dyn Write) -> io::Result<()>,
     {
-        if !Arc::ptr_eq(&self.identity, &plan.identity) {
+        if !plan.belongs_to(&self.identity) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "ZIP edit plan belongs to another archive",

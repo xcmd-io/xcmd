@@ -16,11 +16,14 @@ const INTERVAL: u64 = 24 * 60 * 60;
 const MAX_METADATA: u64 = 2 * 1024 * 1024;
 const MAX_PACKAGE: u64 = 600 * 1024 * 1024;
 const MAX_BINARY: u64 = 500 * 1024 * 1024;
-const PLUGINS: [&str; 4] = [
+const PLUGINS: [&str; 7] = [
     "xcmd-plugin-local",
     "xcmd-plugin-zip",
     "xcmd-plugin-s3",
     "xcmd-plugin-sftp",
+    "xcmd-plugin-tar",
+    "xcmd-plugin-gz",
+    "xcmd-plugin-xz",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

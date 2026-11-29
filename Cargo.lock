@@ -3955,6 +3955,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lzma-rust2"
+version = "0.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c7861572250348d13073a9035c6a83f3e583ec9a76a65ce92f338fe1107d8f5"
+dependencies = [
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "maybe-rayon"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8513,6 +8522,7 @@ dependencies = [
  "flate2",
  "fontdb 0.16.2",
  "image",
+ "lzma-rust2",
  "portable-pty",
  "raw-window-handle",
  "rawzip",
@@ -8527,7 +8537,10 @@ dependencies = [
  "wezterm-term",
  "winresource",
  "xcmd-core",
+ "xcmd-plugin-gz",
  "xcmd-plugin-local",
+ "xcmd-plugin-tar",
+ "xcmd-plugin-xz",
  "xcmd-plugin-zip",
  "xcmd-protocol",
 ]
@@ -8546,6 +8559,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "xcmd-compressed"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "xcmd-container",
+ "xcmd-plugin-tar",
+ "xcmd-protocol",
+]
+
+[[package]]
+name = "xcmd-container"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "tempfile",
+ "xcmd-protocol",
+]
+
+[[package]]
 name = "xcmd-core"
 version = "0.1.0"
 dependencies = [
@@ -8559,6 +8591,21 @@ dependencies = [
  "rustix 1.1.6",
  "tempfile",
  "toml 0.9.12+spec-1.1.0",
+ "xcmd-protocol",
+]
+
+[[package]]
+name = "xcmd-plugin-gz"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "flate2",
+ "tar",
+ "tempfile",
+ "xcmd-compressed",
+ "xcmd-container",
+ "xcmd-core",
+ "xcmd-plugin-tar",
  "xcmd-protocol",
 ]
 
@@ -8609,6 +8656,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "xcmd-plugin-tar"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "tar",
+ "tempfile",
+ "xcmd-container",
+ "xcmd-core",
+ "xcmd-protocol",
+]
+
+[[package]]
+name = "xcmd-plugin-xz"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "lzma-rust2",
+ "tar",
+ "tempfile",
+ "xcmd-compressed",
+ "xcmd-container",
+ "xcmd-core",
+ "xcmd-plugin-tar",
+ "xcmd-protocol",
+]
+
+[[package]]
 name = "xcmd-plugin-zip"
 version = "0.1.0"
 dependencies = [
@@ -8616,6 +8690,7 @@ dependencies = [
  "flate2",
  "rawzip",
  "tempfile",
+ "xcmd-container",
  "xcmd-core",
  "xcmd-protocol",
 ]

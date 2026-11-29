@@ -1,12 +1,9 @@
 //! ZIP archive support.
 
-mod edit;
 mod provider;
-mod range;
 mod rewrite;
-mod transaction;
 
-pub use edit::{EditPlan, Origin, PlannedEntry};
+pub use xcmd_container::{EditPlan, Origin, PlannedEntry};
 pub use provider::{info as plugin_info, run};
 
 use std::collections::{BTreeMap, HashSet};
@@ -137,11 +134,14 @@ impl<R: ReaderAt> Archive<R> {
     }
 
     pub fn edit(&self) -> EditPlan {
-        EditPlan::from_entries(self.entries(), self.identity.clone())
+        EditPlan::from_entries(
+            self.entries().map(|entry| (entry.path.as_str(), entry.directory, entry.wayfinder.is_some())),
+            self.identity.clone(),
+        )
     }
 
     /// Decodes one file to a caller-supplied sink and checks its size and CRC.
-    pub fn read_file(&self, path: &str, output: &mut impl Write, limit: u64) -> io::Result<u64> {
+    pub fn read_file(&self, path: &str, output: &mut (impl Write + ?Sized), limit: u64) -> io::Result<u64> {
         let entry = self
             .entries
             .get(path)

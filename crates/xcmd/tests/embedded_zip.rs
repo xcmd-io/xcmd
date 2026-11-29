@@ -60,6 +60,7 @@ fn embedded_zip_provider_reads_nested_ranges() {
         output.finish(descriptor).unwrap();
         archive.finish().unwrap();
     }
+
     let mut outer = tempfile::NamedTempFile::new().unwrap();
     {
         let mut archive = rawzip::ZipArchiveWriter::new(&mut outer);
@@ -79,6 +80,90 @@ fn embedded_zip_provider_reads_nested_ranges() {
     let source = PluginFile::open(parent, "/inner.zip".into(), cancelled.clone()).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_xcmd"));
     command.args(["--plugin", "zip"]);
+    let child = Arc::new(
+        PluginHost::spawn_with_ranges(command, source, cancelled, Arc::new(|| {})).unwrap(),
+    );
+    let mut file =
+        PluginFile::open(child, "/hello.txt".into(), Arc::new(AtomicBool::new(false))).unwrap();
+    let mut data = [0; 5];
+    file.read_at(0, &mut data).unwrap();
+    assert_eq!(&data, b"hello");
+}
+
+#[test]
+fn embedded_tar_and_compression_providers_work_without_standalone_binaries() {
+    let mut tar_bytes = Vec::new();
+    {
+        let mut archive = tar::Builder::new(&mut tar_bytes);
+        let mut header = tar::Header::new_ustar();
+        header.set_size(5);
+        header.set_mode(0o644);
+        archive
+            .append_data(&mut header, "hello.txt", &b"hello"[..])
+            .unwrap();
+        archive.finish().unwrap();
+    }
+
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip.write_all(&tar_bytes).unwrap();
+    let compressed = gzip.finish().unwrap();
+    let mut xz =
+        lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(3)).unwrap();
+    xz.write_all(&tar_bytes).unwrap();
+    let compressed_xz = xz.finish().unwrap();
+    for (provider, name, bytes) in [
+        ("tar", "test.tar", tar_bytes),
+        ("gz", "test.tar.gz", compressed),
+        ("xz", "test.tar.xz", compressed_xz),
+    ] {
+        let mut snapshot = tempfile::NamedTempFile::new().unwrap();
+        snapshot.write_all(&bytes).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_xcmd"));
+        command
+            .args(["--plugin", provider])
+            .env("XCMD_CONTAINER_NAME", name);
+        let host =
+            Arc::new(PluginHost::spawn_with_snapshot(command, snapshot, Arc::new(|| {})).unwrap());
+        let mut file =
+            PluginFile::open(host, "/hello.txt".into(), Arc::new(AtomicBool::new(false))).unwrap();
+        let mut data = [0; 5];
+        file.read_at(0, &mut data).unwrap();
+        assert_eq!(&data, b"hello");
+    }
+}
+
+#[test]
+fn embedded_xz_mounts_from_gzip_ranges() {
+    let mut tar_bytes = Vec::new();
+    {
+        let mut archive = tar::Builder::new(&mut tar_bytes);
+        let mut header = tar::Header::new_ustar();
+        header.set_size(5);
+        header.set_mode(0o644);
+        archive
+            .append_data(&mut header, "hello.txt", &b"hello"[..])
+            .unwrap();
+        archive.finish().unwrap();
+    }
+    let mut xz =
+        lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(3)).unwrap();
+    xz.write_all(&tar_bytes).unwrap();
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip.write_all(&xz.finish().unwrap()).unwrap();
+    let mut snapshot = tempfile::NamedTempFile::new().unwrap();
+    snapshot.write_all(&gzip.finish().unwrap()).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_xcmd"));
+    command
+        .args(["--plugin", "gz"])
+        .env("XCMD_CONTAINER_NAME", "inner.tar.xz.gz");
+    let parent =
+        Arc::new(PluginHost::spawn_with_snapshot(command, snapshot, Arc::new(|| {})).unwrap());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let source = PluginFile::open(parent, "/inner.tar.xz".into(), cancelled.clone()).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_xcmd"));
+    command
+        .args(["--plugin", "xz"])
+        .env("XCMD_CONTAINER_NAME", "inner.tar.xz");
     let child = Arc::new(
         PluginHost::spawn_with_ranges(command, source, cancelled, Arc::new(|| {})).unwrap(),
     );

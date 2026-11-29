@@ -2,10 +2,22 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use rawzip::ReaderAt;
 use xcmd_protocol::{ContainerChange, MAX_WRITE_BYTES};
 
-use crate::{Archive, Origin};
+use crate::{ContainerArchive, ContainerStaging, EditPlan, Origin};
+
+pub trait Output: Write + Seek {}
+impl<T: Write + Seek> Output for T {}
+
+pub trait EditableArchive: ContainerArchive {
+    fn edit(&self) -> EditPlan;
+    fn write_replacement(
+        &self,
+        plan: &EditPlan,
+        output: &mut dyn Output,
+        input: &mut dyn FnMut(u64, &mut dyn Write) -> io::Result<()>,
+    ) -> io::Result<()>;
+}
 
 pub struct Staging {
     changes: Vec<ContainerChange>,
@@ -147,9 +159,9 @@ impl Staging {
         Ok(true)
     }
 
-    pub fn rewrite<R: ReaderAt>(
+    pub fn rewrite<A: EditableArchive>(
         &self,
-        archive: &Archive<R>,
+        archive: &A,
         cancelled: &AtomicBool,
     ) -> io::Result<std::fs::File> {
         if self.offset != self.total {
@@ -217,9 +229,7 @@ impl Staging {
                     let matches = match origin {
                         Origin::Existing(original) => {
                             let (file, length) = self.input(*expected)?;
-                            if !archive.entries().any(|entry| {
-                                entry.path == original && !entry.directory && entry.size == length
-                            }) {
+                            if !archive.entry(&original).is_some_and(|entry| !entry.directory && entry.size == length) {
                                 false
                             } else {
                                 let mut comparison = Compare {
@@ -246,15 +256,15 @@ impl Staging {
             }
         }
         let mut output = tempfile::tempfile()?;
-        archive.rewrite(
+        archive.write_replacement(
             &plan,
             &mut CheckedOutput {
                 file: &mut output,
                 cancelled,
             },
-            |source, sink| {
+            &mut |source, sink| {
                 let (file, length) = self.input(source)?;
-                let count = io::copy(&mut file.take(length), sink)?;
+                let count = io::copy(&mut file.take(length), &mut CheckedInput { sink, cancelled })?;
                 if count != length {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -269,10 +279,41 @@ impl Staging {
     }
 }
 
+impl<A: EditableArchive> ContainerStaging<A> for Staging {
+    fn new(changes: Vec<ContainerChange>, inputs: Vec<u64>) -> io::Result<Self> {
+        Self::new(changes, inputs)
+    }
+
+    fn chunk(&mut self, offset: u64, encoded: &str) -> io::Result<u64> {
+        self.chunk(offset, encoded)
+    }
+
+    fn rewrite(&self, archive: &A, cancelled: &AtomicBool) -> io::Result<std::fs::File> {
+        self.rewrite(archive, cancelled)
+    }
+}
+
 struct Compare<'a> {
     file: std::fs::File,
     remaining: u64,
     cancelled: &'a AtomicBool,
+}
+
+struct CheckedInput<'a> {
+    sink: &'a mut dyn Write,
+    cancelled: &'a AtomicBool,
+}
+
+impl Write for CheckedInput<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        check(self.cancelled)?;
+        self.sink.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        check(self.cancelled)?;
+        self.sink.flush()
+    }
 }
 
 impl Write for Compare<'_> {
