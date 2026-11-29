@@ -6568,6 +6568,10 @@ impl eframe::App for XcmdApp {
             self.viewer_focus = false;
             match a {
                 PanelAction::Focus => self.active = i,
+                PanelAction::GoTo => {
+                    self.active = i;
+                    self.run(ctx, CommandId::GoTo);
+                }
                 PanelAction::Activate => {
                     self.active = i;
                     self.open_at_cursor(i);
@@ -7209,6 +7213,56 @@ mod key_tests {
         finish_requests(&mut app);
         assert_eq!(app.panel(0).listing.path, "");
         assert_eq!(app.panel(0).tab_label(), "SFTP");
+    }
+
+    #[test]
+    fn double_clicking_inactive_address_opens_that_panels_path() {
+        for side in 0..2 {
+            let ctx = egui::Context::default();
+            let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
+            let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+            finish_requests(&mut app);
+            app.active = 1 - side;
+            app.panel_mut(0).listing.path = "/left-address-test".into();
+            app.panel_mut(1).listing.path = "/right-address-test".into();
+            let mut frame = eframe::Frame::_new_kittest();
+            let input = |time, events| egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input(0.0, vec![]), |ui| eframe::App::ui(&mut app, ui, &mut frame))
+                .drop_without_applying_deltas();
+            let rect = app.panel(side).last_rect;
+            let pos = pos2(rect.left() + 40.0, rect.top() + 19.0);
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            for (step, events) in [
+                vec![egui::Event::PointerMoved(pos)],
+                vec![button(true)],
+                vec![button(false)],
+                vec![button(true)],
+                vec![button(false)],
+            ].into_iter().enumerate() {
+                ctx.run_ui(input(1.0 + step as f64 * 0.05, events), |ui| eframe::App::ui(&mut app, ui, &mut frame))
+                    .drop_without_applying_deltas();
+            }
+            assert_eq!(app.active, side);
+            assert!(app.palette.is_open());
+            ctx.run_ui(input(1.3, vec![]), |ui| eframe::App::ui(&mut app, ui, &mut frame))
+                .drop_without_applying_deltas();
+            let output = ctx.run_ui(input(1.35, vec![]), |ui| eframe::App::ui(&mut app, ui, &mut frame));
+            let path = if side == 0 { "/left-address-test" } else { "/right-address-test" };
+            let choice = format!("Open  {path}");
+            let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            }).collect();
+            output.drop_without_applying_deltas();
+            assert!(texts.contains(&choice), "Go to input should contain {path}: {texts:?}");
+        }
     }
 
     #[test]

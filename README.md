@@ -1197,7 +1197,7 @@ commit errors may require inspecting the source.
 | `Backspace`, `Ctrl+PgUp`, `Alt+↑`  | Parent folder           |
 | `Alt+←` / `Alt+→`, mouse back / forward buttons | Back / forward in the tab's history |
 | `Tab`                       | Switch panel                   |
-| `Ctrl+L`                    | Go to path (also `~/…` and paths relative to the current folder) |
+| `Ctrl+L`, double-click address | Go to path (also `~/…` and paths relative to the current folder) |
 | `Alt+F1` / `Alt+F2`, ▾ after + | Drives and places of the left / right panel |
 | `Ctrl+D` / `Ctrl+Shift+D`    | Bookmarks / bookmark this folder (or remove its bookmark) |
 | `Ctrl+R`                    | Refresh                        |

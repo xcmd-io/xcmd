@@ -64,6 +64,8 @@ impl Autoscroll {
 
 pub enum PanelAction {
     Focus,
+    /// Edit this panel's current path.
+    GoTo,
     /// Items dragged from a panel were dropped onto folder `dst` (this
     /// panel's folder, its parent, or a folder in it).
     Drop { dst: String, items: Arc<DragItems> },
@@ -1032,17 +1034,32 @@ impl Panel {
         // Header: path + status.
         let header = Rect::from_min_size(outer.min, vec2(outer.width(), HEADER_H));
         let status_w = 110.0;
-        let path_w = (header.width() - 24.0 - status_w).max(40.0);
+        let path_area = Rect::from_min_max(
+            pos2(header.left() + 1.0, header.top()),
+            pos2((header.right() - status_w - 12.0).max(header.left() + 1.0), header.bottom()),
+        );
+        let path_painter = painter.with_clip_rect(path_area);
+        crate::tabs::root_icon(
+            &path_painter,
+            pos2(header.left() + 19.0, header.center().y),
+            theme.file_icon,
+            crate::tabs::RootIcon::from_name(self.root_icon.as_deref()),
+        );
+        let path_x = header.left() + 34.0;
+        let path_w = (path_area.right() - path_x).max(0.0);
         let path_color = if active { theme.text } else { theme.muted };
         let shown_path = self.display_path();
         let galley = elide_start(ui, &shown_path, FontId::proportional(15.0), path_color, path_w);
         // Shortened (…): the whole path shows on hover.
         let cut = galley.elided || galley.text() != shown_path.as_str();
-        let path_at = pos2(header.left() + 12.0, header.center().y - galley.size().y / 2.0);
-        let path_rect = Rect::from_min_size(path_at, galley.size());
-        painter.galley(path_at, galley, path_color);
+        let path_at = pos2(path_x, header.center().y - galley.size().y / 2.0);
+        path_painter.galley(path_at, galley, path_color);
+        let resp = ui.interact(path_area, Id::unique(("xcmd-path", self.uid)), CLICK);
+        if resp.double_clicked() {
+            actions.push(PanelAction::GoTo);
+        }
         if cut {
-            ui.interact(path_rect, Id::unique(("xcmd-path", self.uid)), Sense::hover()).on_hover_text(shown_path);
+            resp.on_hover_text(shown_path);
         }
         let status_pos = pos2(header.right() - 12.0, header.center().y);
         if opening {
@@ -2433,6 +2450,80 @@ mod tests {
         listing.finish(Some("/".to_owned()));
         listing.refresh_view();
         Panel::new(1, listing, "/".to_owned())
+    }
+
+    #[test]
+    fn address_shows_plugin_icon_beyond_the_root() {
+        let mut panel = panel_with(&[]);
+        let mut info = xcmd_plugin_local::info();
+        info.local = false;
+        info.root_icon = Some(xcmd_protocol::root_icon::TERMINAL.into());
+        panel.set_plugin_info(&info);
+        assert_eq!(panel.root_icon(), None);
+        let ctx = egui::Context::default();
+        let theme = Theme::light();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| { panel.show(ui, 0, None, None, true, true, false, &theme); },
+        );
+        let center = pos2(panel.last_rect.left() + 19.0, panel.last_rect.top() + HEADER_H / 2.0);
+        let icon_drawn = output.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            Shape::Rect(rect) if rect.rect == Rect::from_center_size(center, vec2(14.0, 11.0))
+                && rect.stroke.color == theme.file_icon
+        ));
+        let path_after_icon = output.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            Shape::Text(text) if text.galley.text() == "/x" && text.pos.x > center.x + 7.0
+        ));
+        output.drop_without_applying_deltas();
+        assert!(icon_drawn);
+        assert!(path_after_icon);
+    }
+
+    #[test]
+    fn double_clicking_address_opens_goto_but_status_does_not() {
+        for target in ["icon", "path", "blank", "status"] {
+            let mut panel = panel_with(&[]);
+            let ctx = egui::Context::default();
+            let input = |time, events| egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input(0.0, vec![]), |ui| {
+                panel.show(ui, 1, None, None, false, true, false, &Theme::light());
+            }).drop_without_applying_deltas();
+            let rect = panel.last_rect;
+            let x = match target {
+                "icon" => rect.left() + 19.0,
+                "path" => rect.left() + 40.0,
+                "blank" => rect.left() + 250.0,
+                _ => rect.right() - 20.0,
+            };
+            let pos = pos2(x, rect.top() + HEADER_H / 2.0);
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            for (step, events) in [
+                vec![egui::Event::PointerMoved(pos)],
+                vec![button(true)],
+                vec![button(false)],
+                vec![button(true)],
+                vec![button(false)],
+            ].into_iter().enumerate() {
+                let mut actions = Vec::new();
+                ctx.run_ui(input(1.0 + step as f64 * 0.05, events), |ui| {
+                    actions = panel.show(ui, 1, None, None, false, true, false, &Theme::light());
+                }).drop_without_applying_deltas();
+                let goto = actions.iter().any(|action| matches!(action, PanelAction::GoTo));
+                assert_eq!(goto, target != "status" && step == 4, "{target}, step {step}");
+            }
+        }
     }
 
     #[test]
