@@ -89,7 +89,27 @@ jobs:
         env:
           XCMD_BUILD_VERSION: ${{ needs.version.outputs.version }}
           XCMD_BUILD_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/release/') && 'release' || 'prerelease' }}
-        run: cargo build --release --workspace --locked --target ${{ matrix.target }}
+        run: cargo build --release --workspace --locked --target ${{ matrix.target }} --timings
+
+      - name: Upload build timings
+        uses: actions/upload-artifact@v6
+        with:
+          name: timings-build-${{ matrix.target }}
+          path: target/cargo-timings/cargo-timing.html
+          if-no-files-found: error
+
+      - name: Compile tests
+        env:
+          XCMD_BUILD_VERSION: ${{ needs.version.outputs.version }}
+          XCMD_BUILD_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/release/') && 'release' || 'prerelease' }}
+        run: cargo test --release --workspace --locked --target ${{ matrix.target }} --no-run --timings
+
+      - name: Upload test compilation timings
+        uses: actions/upload-artifact@v6
+        with:
+          name: timings-test-${{ matrix.target }}
+          path: target/cargo-timings/cargo-timing.html
+          if-no-files-found: error
 
       - name: Test
         env:
@@ -143,6 +163,7 @@ jobs:
       - uses: actions/download-artifact@v7
         with:
           path: dist
+          pattern: xcmd-*
           merge-multiple: true
 
       - name: Publish prerelease
