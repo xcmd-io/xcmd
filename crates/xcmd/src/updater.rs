@@ -1327,12 +1327,19 @@ mod tests {
         fs::create_dir(&stage).unwrap();
         let exe = dir.path().join(binary("xcmd"));
         fs::write(&exe, b"old executable").unwrap();
-        let runnable = if cfg!(windows) {
-            PathBuf::from(std::env::var_os("COMSPEC").expect("COMSPEC"))
-        } else {
-            PathBuf::from("/bin/true")
-        };
-        fs::copy(runnable, stage.join("xcmd")).unwrap();
+        #[cfg(windows)]
+        fs::copy(
+            PathBuf::from(std::env::var_os("COMSPEC").expect("COMSPEC")),
+            stage.join("xcmd"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let runnable = stage.join("xcmd");
+            fs::write(&runnable, b"#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&runnable, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         fs::write(stage.join("release-marker"), b"marker").unwrap();
         let entry = |source: &str, before: &str| {
             toml::Value::Table(toml::Table::from_iter([
