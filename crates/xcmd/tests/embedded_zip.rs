@@ -9,6 +9,31 @@ use xcmd_core::view::source::{ByteSource, PluginFile};
 use xcmd_protocol::{Request, Response};
 
 #[test]
+fn embedded_7z_provider_reads_snapshot() {
+    let mut snapshot = tempfile::NamedTempFile::new().unwrap();
+    {
+        let mut writer = sevenz_rust2::ArchiveWriter::new(&mut snapshot).unwrap();
+        let entry = sevenz_rust2::ArchiveEntry {
+            name: "hello.txt".into(),
+            ..Default::default()
+        };
+        writer
+            .push_archive_entry(entry, Some(&b"hello"[..]))
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_xcmd"));
+    command.args(["--plugin", "7z"]);
+    let host =
+        Arc::new(PluginHost::spawn_with_snapshot(command, snapshot, Arc::new(|| {})).unwrap());
+    let mut file =
+        PluginFile::open(host, "/hello.txt".into(), Arc::new(AtomicBool::new(false))).unwrap();
+    let mut data = [0; 5];
+    assert_eq!(file.read_at(0, &mut data).unwrap(), 5);
+    assert_eq!(&data, b"hello");
+}
+
+#[test]
 fn embedded_zip_provider_lists_snapshot_contents() {
     let mut snapshot = tempfile::NamedTempFile::new().unwrap();
     {

@@ -264,7 +264,26 @@ impl Staging {
             },
             &mut |source, sink| {
                 let (file, length) = self.input(source)?;
-                let count = io::copy(&mut file.take(length), &mut CheckedInput { sink, cancelled })?;
+                let mut file = file.take(length);
+                let mut checked = CheckedInput { sink, cancelled };
+                let mut buffer = [0; 65536];
+                let mut count = 0;
+                loop {
+                    check(cancelled)?;
+                    let read = file.read(&mut buffer)?;
+                    if read == 0 {
+                        break;
+                    }
+                    let mut written = 0;
+                    while written < read {
+                        let n = checked.write(&buffer[written..read])?;
+                        if n == 0 {
+                            return Err(io::Error::from(io::ErrorKind::WriteZero));
+                        }
+                        written += n;
+                    }
+                    count += read as u64;
+                }
                 if count != length {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -335,7 +354,7 @@ impl Write for Compare<'_> {
         Ok(data.len())
     }
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        check(self.cancelled)
     }
 }
 

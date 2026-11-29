@@ -18,6 +18,7 @@ xcmd-plugin-zip = { path = "../xcmd-plugin-zip" }
 xcmd-plugin-tar = { path = "../xcmd-plugin-tar" }
 xcmd-plugin-gz = { path = "../xcmd-plugin-gz" }
 xcmd-plugin-xz = { path = "../xcmd-plugin-xz" }
+xcmd-plugin-7z = { path = "../xcmd-plugin-7z" }
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11"] }
 fontdb = "0.16"
 skrifa = "0.44"
@@ -40,6 +41,7 @@ flate2 = "1"
 tar = "0.4"
 
 [dev-dependencies]
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress"] }
 rawzip = "0.5"
 flate2 = "1"
 tar = "0.4"

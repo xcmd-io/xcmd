@@ -34,7 +34,7 @@ pub fn find(name: &str, prefix: &[u8], cancelled: &AtomicBool) -> io::Result<(St
         .parent()
         .ok_or_else(|| io::Error::other("Cannot find plugin directory"))?;
     #[cfg(not(test))]
-    let mut commands: Vec<_> = ["zip", "tar", "gz", "xz"].into_iter().map(|key| {
+    let mut commands: Vec<_> = ["zip", "tar", "gz", "xz", "7z"].into_iter().map(|key| {
         let standalone = directory.join(format!("xcmd-plugin-{key}{}", std::env::consts::EXE_SUFFIX));
         if standalone.is_file() {
             (key.to_owned(), standalone, Vec::new())
@@ -145,7 +145,7 @@ fn standalone_providers(directory: &Path) -> io::Result<Vec<(String, PathBuf, Ve
         let Some(key) = stem.strip_prefix("xcmd-plugin-") else {
             continue;
         };
-        if key.is_empty() || ["zip", "tar", "gz", "xz"].contains(&key) {
+        if key.is_empty() || ["zip", "tar", "gz", "xz", "7z"].contains(&key) {
             continue;
         }
         commands.push((key.to_owned(), entry.path(), Vec::new()));

@@ -13,6 +13,7 @@ members = [
     "crates/xcmd-compressed",
     "crates/xcmd-plugin-gz",
     "crates/xcmd-plugin-xz",
+    "crates/xcmd-plugin-7z",
     "crates/xcmd-plugin-zip",
 ]
 # `cargo run` / `cargo build` at the root build the app (which embeds the

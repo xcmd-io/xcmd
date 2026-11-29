@@ -518,7 +518,7 @@ pub(crate) fn is_zip_file(name: &str) -> bool {
 
 fn is_searchable_archive(name: &str) -> bool {
     is_zip_file(name) || name.rsplit_once('.').is_some_and(|(stem, ext)| {
-        !stem.is_empty() && ["tar", "gz", "tgz", "xz", "txz"].iter().any(|candidate| candidate.eq_ignore_ascii_case(ext))
+        !stem.is_empty() && ["tar", "gz", "tgz", "xz", "txz", "7z"].iter().any(|candidate| candidate.eq_ignore_ascii_case(ext))
     })
 }
 

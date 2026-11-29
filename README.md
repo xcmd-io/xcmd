@@ -212,7 +212,7 @@ that can't be read are counted with the folders that couldn't.
 **Find**:
 
 * **Files** and **Folders**: what to find (at least one of them);
-* **In archives**: ZIP, TAR, GZ and XZ files found are searched too, as folders. Each
+* **In archives**: ZIP, 7z, TAR, GZ and XZ files found are searched too, as folders. Each
   is read by its provider, as when you open it with `Ctrl+PgDn`, so this
   works with any plugin that can read files. Archives inside archives
   aren't opened;
@@ -1123,6 +1123,23 @@ report an error without replacing the archive.
 After a restart, a tab inside an archive returns to the containing source
 folder rather than reopening the archive.
 
+### 7z archives
+
+The bundled 7z provider opens `.7z` files and recognizes the 7z signature.
+It reads solid and non-solid archives, including nested archives. Opening a
+remote archive first copies it to temporary storage. Entry reads decode and
+verify the data, including earlier entries in the same solid block.
+
+Edits use the same conditional write-back as ZIP, but are deliberately
+conservative: the provider first checks that the original can be reproduced
+byte-for-byte using its supported metadata. Many otherwise readable 7z
+archives, including archives created by other tools, may therefore be
+read-only. Encrypted archives and special entries cannot be rewritten;
+encrypted and link entries, and streamed entries without an entry or block
+checksum, cannot be read as files. Rewriting decompresses
+and recompresses data and can require substantial temporary disk space. The
+decoder's header and dictionary memory limits are each 256 MiB.
+
 ### TAR and compressed streams
 
 `Ctrl+PgDn` also opens TAR, GZ and XZ files with the bundled TAR, gzip and
@@ -1225,6 +1242,7 @@ crates/
   xcmd-plugin-s3     S3 and compatible object-store plugin
   xcmd-plugin-sftp   SSH/SFTP plugin with saved connections and OS credentials
   xcmd-plugin-zip    ZIP archive engine and container provider (in development)
+  xcmd-plugin-7z     7z archive engine and container provider
   xcmd-plugin-tar    TAR archive engine and container provider
   xcmd-compressed    shared compressed-stream provider infrastructure
   xcmd-plugin-gz     gzip provider

@@ -64,7 +64,7 @@ fn main() -> Result<(), eframe::Error> {
     if args.get(1).is_some_and(|arg| arg == "--plugin") {
         match args.get(2).and_then(|arg| arg.to_str()) {
             Some("local") => xcmd_plugin_local::run(),
-            Some(plugin @ ("zip" | "tar" | "gz" | "xz")) => {
+            Some(plugin @ ("zip" | "tar" | "gz" | "xz" | "7z")) => {
                 let snapshot = match &args[3..] {
                     [] => None,
                     [path] => Some(std::path::Path::new(path)),
@@ -78,6 +78,7 @@ fn main() -> Result<(), eframe::Error> {
                     "tar" => xcmd_plugin_tar::run(snapshot),
                     "gz" => xcmd_plugin_gz::run(snapshot),
                     "xz" => xcmd_plugin_xz::run(snapshot),
+                    "7z" => xcmd_plugin_7z::run(snapshot),
                     _ => unreachable!(),
                 };
                 if let Err(error) = result {
