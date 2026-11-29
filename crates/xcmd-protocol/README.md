@@ -93,12 +93,15 @@ The plugin may send `progress` while initializing before its response:
 #### Container providers
 
 A container provider advertises, for example,
-`"container":{"extensions":["zip","jar"],"prefixes":["504b0304","504b0506"]}`.
-Extensions omit the dot and are matched case-insensitively. Prefixes are
-alternative even-length hexadecimal byte sequences at offset zero, at most
-4096 bytes each. A matching extension **or** prefix identifies a candidate;
-matching content takes precedence over extension-only matches. Ambiguous
-matches are reported.
+`"container":{"extensions":["zip","jar"],"signatures":[{"bytes":"504b0304"},{"bytes":"504b0506"}]}`.
+Extensions omit the dot and are matched case-insensitively. Signatures are
+alternative hexadecimal byte sequences; each has an optional non-negative
+integer `offset` from the start of the file, defaulting to zero. For example,
+`{"offset":257,"bytes":"757374617200"}` matches bytes at offset 257.
+Sequences must be nonempty, even-length hexadecimal, and fit entirely within
+the first 4096 bytes. A matching extension **or** signature identifies a
+candidate; matching content takes precedence over extension-only matches.
+Ambiguous matches are reported.
 
 To discover rules before opening a file, xcmd launches providers without
 arguments, sends the usual `hello`, and reads the usual `hello` response

@@ -63,11 +63,11 @@ fn describes_container_rules_without_opening_an_archive() {
     assert!(rules.matches_name("archive.ZIP"));
     assert!(rules.matches_name("library.jar"));
     assert!(!rules.matches_name("archive.txt"));
-    assert!(rules.matches_prefix(b"PK\x03\x04more"));
-    assert!(rules.matches_prefix(b"PK\x05\x06"));
-    assert!(!rules.matches_prefix(b"PK\x07\x08"));
-    assert!(!rules.matches_prefix(b"PK\x03"));
-    assert!(!rules.matches_prefix(b"not a zip"));
+    assert!(rules.matches_content(b"PK\x03\x04more"));
+    assert!(rules.matches_content(b"PK\x05\x06"));
+    assert!(!rules.matches_content(b"PK\x07\x08"));
+    assert!(!rules.matches_content(b"PK\x03"));
+    assert!(!rules.matches_content(b"not a zip"));
 }
 
 #[test]

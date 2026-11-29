@@ -1843,7 +1843,7 @@ impl XcmdApp {
                     parent.revision = Some(source.revision().to_owned());
                     Box::new(source)
                 };
-                let mut prefix = vec![0; source.len().min(4096) as usize];
+                let mut prefix = vec![0; source.len().min(xcmd_protocol::MAX_CONTAINER_PROBE_BYTES as u64) as usize];
                 let count = source.read_at(0, &mut prefix)?;
                 prefix.truncate(count);
                 let (key, command) = crate::containers::find(&worker_name, &prefix, &worker_cancelled)?;
@@ -1855,7 +1855,7 @@ impl XcmdApp {
                 if source_host.info.local {
                     let snapshot = xcmd_core::mount::local_snapshot(std::path::Path::new(&file), &worker_cancelled)?;
                     let mut snapshot_source = LocalFile::open(snapshot.path())?;
-                    let mut snapshot_prefix = vec![0; snapshot_source.len().min(4096) as usize];
+                    let mut snapshot_prefix = vec![0; snapshot_source.len().min(xcmd_protocol::MAX_CONTAINER_PROBE_BYTES as u64) as usize];
                     let count = snapshot_source.read_at(0, &mut snapshot_prefix)?;
                     snapshot_prefix.truncate(count);
                     if prefix != snapshot_prefix {
@@ -3415,7 +3415,7 @@ impl XcmdApp {
                 } else {
                     Box::new(PluginFile::open(source.clone(), file.clone(), cancelled.clone())?)
                 };
-                let mut prefix = vec![0; bytes.len().min(4096) as usize];
+                let mut prefix = vec![0; bytes.len().min(xcmd_protocol::MAX_CONTAINER_PROBE_BYTES as u64) as usize];
                 let count = bytes.read_at(0, &mut prefix)?;
                 prefix.truncate(count);
                 drop(bytes);
@@ -7373,7 +7373,7 @@ mod key_tests {
             xcmd_plugin_local::run();
             return;
         }
-        if name == "zip-fixture" || name == "gz-fixture" {
+        if name == "zip-fixture" || name == "gz-fixture" || name == "tar-fixture" {
             if let Some(log) = std::env::var_os("XCMD_TEST_CONTAINER_LOG") {
                 let mut file = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
                 writeln!(file, "started").unwrap();
@@ -7386,6 +7386,8 @@ mod key_tests {
             let snapshot = snapshot.as_deref().map(std::path::Path::new);
             if name == "zip-fixture" {
                 xcmd_plugin_zip::run(snapshot).unwrap();
+            } else if name == "tar-fixture" {
+                xcmd_plugin_tar::run(snapshot).unwrap();
             } else {
                 xcmd_plugin_gz::run(snapshot).unwrap();
             }
@@ -8425,6 +8427,42 @@ mod key_tests {
         app.open_container_at_cursor(0);
         finish_mount(&mut app);
         assert_eq!(app.panel(0).plugin, LOCAL);
+    }
+
+    #[test]
+    fn ctrl_page_down_detects_tar_by_offset_signature() {
+        let mut bytes = Vec::new();
+        {
+            let mut archive = tar::Builder::new(&mut bytes);
+            let mut header = tar::Header::new_ustar();
+            header.set_mode(0o644);
+            header.set_size(5);
+            archive.append_data(&mut header, "hello.txt", &b"hello"[..]).unwrap();
+            archive.finish().unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("mystery.bin");
+        std::fs::write(&archive, bytes).unwrap();
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local-files")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.navigate(0, dir.path().to_str().unwrap().into(), None);
+        finish_requests(&mut app);
+        let panel = app.panel_mut(0);
+        panel.cursor = panel.listing.position_of("mystery.bin").unwrap() + usize::from(panel.has_up());
+        app.open_container_at_cursor(0);
+        finish_mount(&mut app);
+        assert!(app.panel(0).listing.row_by_name("hello.txt").is_some());
+
+        let hosts = [Some(fixture_host("local")), Some(archive_fixture_host(&archive)), None];
+        let mut remote = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        remote.select_plugin_place(0, S3, "/".into(), false);
+        finish_requests(&mut remote);
+        let panel = remote.panel_mut(0);
+        panel.cursor = panel.listing.position_of("notes.txt").unwrap() + usize::from(panel.has_up());
+        remote.open_container_at_cursor(0);
+        finish_mount(&mut remote);
+        assert!(remote.panel(0).listing.row_by_name("hello.txt").is_some());
     }
 
     #[test]

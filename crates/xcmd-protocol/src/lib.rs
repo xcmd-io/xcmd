@@ -633,16 +633,43 @@ impl NameRules {
     }
 }
 
+/// Maximum number of leading file bytes inspected for container identification.
+pub const MAX_CONTAINER_PROBE_BYTES: usize = 4096;
+
+/// A hexadecimal byte sequence at a fixed offset from the start of a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerSignature {
+    pub offset: u16,
+    pub bytes: String,
+}
+
 /// Rules identifying files a container provider can mount.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerRules {
     /// Case-insensitive extensions without the leading dot.
     pub extensions: Vec<String>,
-    /// Alternative hexadecimal byte prefixes at offset zero.
-    pub prefixes: Vec<String>,
+    /// Alternative hexadecimal byte sequences at specified offsets.
+    pub signatures: Vec<ContainerSignature>,
 }
 
 impl ContainerRules {
+    /// Returns whether these rules can be checked within the probe limit.
+    pub fn is_valid(&self) -> bool {
+        let valid_hex = |hex: &str| {
+            !hex.is_empty() && hex.len().is_multiple_of(2)
+                && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        };
+        (!self.extensions.is_empty() || !self.signatures.is_empty())
+            && self.extensions.iter().all(|extension| {
+                !extension.is_empty() && !extension.contains('.')
+            })
+            && self.signatures.iter().all(|signature| {
+                valid_hex(&signature.bytes)
+                    && usize::from(signature.offset).checked_add(signature.bytes.len() / 2)
+                        .is_some_and(|end| end <= MAX_CONTAINER_PROBE_BYTES)
+            })
+    }
+
     /// Returns whether a filename has an advertised extension.
     pub fn matches_name(&self, name: &str) -> bool {
         name.rsplit_once('.').is_some_and(|(stem, ext)| {
@@ -650,15 +677,21 @@ impl ContainerRules {
         })
     }
 
-    /// Returns whether the file starts with any advertised hexadecimal prefix.
-    pub fn matches_prefix(&self, bytes: &[u8]) -> bool {
-        self.prefixes.iter().any(|prefix| {
-            !prefix.is_empty() && prefix.len().is_multiple_of(2) && prefix.len() / 2 <= bytes.len()
-                && prefix.as_bytes().chunks_exact(2).zip(bytes).all(|(hex, byte)| {
-                    let digit = |c: u8| (c as char).to_digit(16);
-                    digit(hex[0]).zip(digit(hex[1]))
-                        .is_some_and(|(hi, lo)| (hi * 16 + lo) == u32::from(*byte))
-                })
+    /// Returns whether any advertised signature matches the leading file bytes.
+    pub fn matches_content(&self, bytes: &[u8]) -> bool {
+        self.signatures.iter().any(|signature| {
+            let offset = usize::from(signature.offset);
+            let hex = &signature.bytes;
+            !hex.is_empty() && hex.len().is_multiple_of(2)
+                && offset.checked_add(hex.len() / 2)
+                    .and_then(|end| bytes.get(offset..end))
+                    .is_some_and(|bytes| {
+                        hex.as_bytes().chunks_exact(2).zip(bytes).all(|(hex, byte)| {
+                            let digit = |c: u8| (c as char).to_digit(16);
+                            digit(hex[0]).zip(digit(hex[1]))
+                                .is_some_and(|(hi, lo)| (hi * 16 + lo) == u32::from(*byte))
+                        })
+                    })
         })
     }
 }
@@ -1351,7 +1384,20 @@ impl Response {
                 if let Some(container) = &info.container {
                     let mut rules = ObjWriter::new(String::new());
                     rules.str_array("extensions", &container.extensions);
-                    rules.str_array("prefixes", &container.prefixes);
+                    if !container.signatures.is_empty() {
+                        let out = rules.key("signatures");
+                        out.push('[');
+                        for (i, signature) in container.signatures.iter().enumerate() {
+                            if i > 0 { out.push(','); }
+                            let mut item = ObjWriter::new(String::new());
+                            if signature.offset != 0 {
+                                item.int("offset", i64::from(signature.offset));
+                            }
+                            item.str("bytes", &signature.bytes);
+                            out.push_str(&item.finish());
+                        }
+                        out.push(']');
+                    }
                     o.raw("container", &rules.finish());
                 }
                 let out = o.key("columns");
@@ -1558,13 +1604,30 @@ impl Response {
                     ops: str_array(v.get("ops")),
                     names: NameRules::from_json(v.get("names"), s("sep").as_deref().unwrap_or("/")),
                     local: v.get("local").and_then(Json::as_bool).unwrap_or(false),
-                    container: v.get("container").and_then(Json::as_object).map(|_| {
-                        let rules = v.get("container").expect("container");
-                        ContainerRules {
+                    container: match v.get("container") {
+                        Some(rules) if rules.as_object().is_some() => Some(ContainerRules {
                             extensions: str_array(rules.get("extensions")),
-                            prefixes: str_array(rules.get("prefixes")),
-                        }
-                    }),
+                            signatures: match rules.get("signatures") {
+                                None => Vec::new(),
+                                Some(signatures) => signatures.as_array()
+                                    .ok_or("invalid container signatures")?
+                                    .iter()
+                                    .map(|signature| {
+                                        let offset = match signature.get("offset") {
+                                            None => 0,
+                                            Some(offset) => offset.as_u64()
+                                                .and_then(|value| u16::try_from(value).ok())
+                                                .ok_or("invalid container signature offset")?,
+                                        };
+                                        let bytes = signature.get("bytes").and_then(Json::as_str)
+                                            .ok_or("invalid container signature bytes")?.to_owned();
+                                        Ok(ContainerSignature { offset, bytes })
+                                    })
+                                    .collect::<Result<Vec<_>, &str>>()?,
+                            },
+                        }),
+                        _ => None,
+                    },
                     columns: v
                         .get("columns")
                         .and_then(Json::as_array)
@@ -2067,16 +2130,65 @@ mod tests {
 
     #[test]
     fn container_rules_round_trip_and_match() {
-        let line = r#"{"id":0,"type":"hello","container":{"extensions":["zip","jar"],"prefixes":["504b0304","504b0506"]}}"#;
+        let line = r#"{"id":0,"type":"hello","container":{"extensions":["zip","jar"],"signatures":[{"bytes":"504b0304"},{"offset":0,"bytes":"504b0506"}]}}"#;
         let response = Response::from_line(line).unwrap();
         assert_eq!(Response::from_line(&response.to_line()).unwrap(), response);
+        assert!(!response.to_line().contains("\"offset\""));
         let Response::Hello { info, .. } = response else { panic!() };
         let rules = info.container.unwrap();
         assert!(rules.matches_name("thing.JAR"));
         assert!(!rules.matches_name("thing.jar.txt"));
-        assert!(rules.matches_prefix(b"PK\x03\x04"));
-        assert!(rules.matches_prefix(b"PK\x05\x06"));
-        assert!(!rules.matches_prefix(b"PK\x03"));
+        assert!(rules.matches_content(b"PK\x03\x04"));
+        assert!(rules.matches_content(b"PK\x05\x06"));
+        assert!(!rules.matches_content(b"PK\x03"));
+    }
+
+    #[test]
+    fn container_signatures_round_trip_and_respect_offsets_and_limits() {
+        let line = r#"{"id":0,"type":"hello","container":{"extensions":[],"signatures":[{"bytes":"aabb"},{"offset":257,"bytes":"757374617200"}]}}"#;
+        let response = Response::from_line(line).unwrap();
+        assert_eq!(Response::from_line(&response.to_line()).unwrap(), response);
+        assert!(response.to_line().contains("\"offset\":257"));
+        let Response::Hello { info, .. } = response else { panic!() };
+        let mut rules = info.container.unwrap();
+        assert!(rules.is_valid());
+        assert!(rules.matches_content(&[0xaa, 0xbb]));
+        rules.signatures.remove(0);
+        assert!(rules.is_valid());
+        let mut data = vec![0; 263];
+        data[257..].copy_from_slice(b"ustar\0");
+        assert!(rules.matches_content(&data));
+        assert!(!rules.matches_content(&data[..262]));
+        data[257] = 0;
+        data[256] = b'u';
+        assert!(!rules.matches_content(&data));
+        rules.signatures[0].offset = 4091;
+        assert!(!rules.is_valid());
+        rules.signatures[0].offset = 4090;
+        assert!(rules.is_valid());
+        let mut boundary = vec![0; MAX_CONTAINER_PROBE_BYTES];
+        boundary[4090..].copy_from_slice(b"ustar\0");
+        assert!(rules.matches_content(&boundary));
+        assert!(!rules.matches_content(&boundary[..4095]));
+        rules.signatures[0].bytes = "xyz".into();
+        assert!(!rules.is_valid());
+        rules.signatures[0].bytes.clear();
+        assert!(!rules.is_valid());
+    }
+
+    #[test]
+    fn container_signatures_reject_invalid_wire_values() {
+        for signatures in [
+            "null",
+            r#"[{"offset":-1,"bytes":"00"}]"#,
+            r#"[{"offset":65536,"bytes":"00"}]"#,
+            r#"[{"offset":null,"bytes":"00"}]"#,
+            r#"[{"offset":1}]"#,
+            r#"["not an object"]"#,
+        ] {
+            let line = format!(r#"{{"id":0,"type":"hello","container":{{"signatures":{signatures}}}}}"#);
+            assert!(Response::from_line(&line).is_err(), "{line}");
+        }
     }
 
     fn windows_rules() -> NameRules {

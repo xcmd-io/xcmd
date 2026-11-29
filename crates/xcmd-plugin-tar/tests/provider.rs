@@ -41,6 +41,18 @@ fn standalone_provider_mounts_and_rewrites_a_tar_snapshot() {
     let mut original = Vec::new();
     snapshot.seek(SeekFrom::Start(0)).unwrap();
     snapshot.read_to_end(&mut original).unwrap();
+    assert!(discovery
+        .info
+        .container
+        .as_ref()
+        .unwrap()
+        .matches_content(&original));
+    assert!(!discovery
+        .info
+        .container
+        .as_ref()
+        .unwrap()
+        .matches_content(&original[..262]));
     let host = Arc::new(
         PluginHost::spawn_with_snapshot(Command::new(executable), snapshot, Arc::new(|| {}))
             .unwrap(),

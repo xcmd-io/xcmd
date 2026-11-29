@@ -20,8 +20,8 @@ impl Provider {
         let mut command = Command::new(&self.executable);
         command.args(&self.args);
         #[cfg(test)]
-        if self.key == "zip" {
-            command.env("XCMD_TEST_PLUGIN", "zip-fixture");
+        if self.key == "zip" || self.key == "tar" {
+            command.env("XCMD_TEST_PLUGIN", format!("{}-fixture", self.key));
         }
         command
     }
@@ -43,9 +43,9 @@ pub fn find(name: &str, prefix: &[u8], cancelled: &AtomicBool) -> io::Result<(St
         }
     }).collect();
     #[cfg(test)]
-    let mut commands = {
-        vec![(
-            "zip".to_owned(),
+    let mut commands: Vec<_> = {
+        ["zip", "tar"].into_iter().map(|key| (
+            key.to_owned(),
             exe.clone(),
             vec![
                 "--exact".into(),
@@ -53,7 +53,7 @@ pub fn find(name: &str, prefix: &[u8], cancelled: &AtomicBool) -> io::Result<(St
                 "--nocapture".into(),
                 "--".into(),
             ],
-        )]
+        )).collect()
     };
     commands.extend(standalone_providers(directory)?);
     commands.sort_by(|a, b| a.0.cmp(&b.0));
@@ -83,8 +83,8 @@ fn discover(
         let mut command = Command::new(&executable);
         command.args(&args);
         #[cfg(test)]
-        if key == "zip" {
-            command.env("XCMD_TEST_PLUGIN", "zip-fixture");
+        if key == "zip" || key == "tar" {
+            command.env("XCMD_TEST_PLUGIN", format!("{key}-fixture"));
         }
         let host = match PluginHost::spawn_cancellable(command, Arc::new(|| {}), cancelled) {
             Ok(host) => host,
@@ -102,18 +102,7 @@ fn discover(
         let Some(rules) = host.info.container.clone() else {
             continue;
         };
-        if rules
-            .extensions
-            .iter()
-            .any(|extension| extension.is_empty() || extension.contains('.'))
-            || rules.prefixes.iter().any(|prefix| {
-                prefix.is_empty()
-                    || prefix.len() > 8192
-                    || !prefix.len().is_multiple_of(2)
-                    || !prefix.bytes().all(|byte| byte.is_ascii_hexdigit())
-            })
-            || (rules.extensions.is_empty() && rules.prefixes.is_empty())
-        {
+        if !rules.is_valid() {
             return Err(io::Error::other(format!(
                 "Container plugin {key} advertised invalid rules"
             )));
@@ -156,7 +145,7 @@ fn standalone_providers(directory: &Path) -> io::Result<Vec<(String, PathBuf, Ve
 fn choose<'a>(providers: &'a [Provider], name: &str, prefix: &[u8]) -> io::Result<&'a Provider> {
     let by_content: Vec<_> = providers
         .iter()
-        .filter(|p| p.rules.matches_prefix(prefix))
+        .filter(|p| p.rules.matches_content(prefix))
         .collect();
     let by_name: Vec<_> = providers
         .iter()
@@ -195,7 +184,7 @@ mod tests {
             args: Vec::new(),
             rules: ContainerRules {
                 extensions: vec![ext.into()],
-                prefixes: vec![prefix.into()],
+                signatures: vec![xcmd_protocol::ContainerSignature { offset: 0, bytes: prefix.into() }],
             },
         }
     }
@@ -227,6 +216,24 @@ mod tests {
     }
 
     #[test]
+    fn tar_signature_selects_provider_without_extension() {
+        let tar = Provider {
+            key: "tar".into(),
+            executable: PathBuf::from("tar"),
+            args: Vec::new(),
+            rules: xcmd_plugin_tar::plugin_info().container.unwrap(),
+        };
+        let zip = provider("zip", "zip", "504b0304");
+        let providers = vec![tar, zip];
+        for header in [tar::Header::new_ustar(), tar::Header::new_gnu()] {
+            assert_eq!(choose(&providers, "archive.bin", header.as_bytes()).unwrap().key, "tar");
+            assert_eq!(choose(&providers, "archive.zip", header.as_bytes()).unwrap().key, "tar");
+            assert!(choose(&providers, "archive.bin", &header.as_bytes()[..262]).is_err());
+        }
+        assert_eq!(choose(&providers, "old.tar", &[0; 512]).unwrap().key, "tar");
+    }
+
+    #[test]
     fn discovers_independent_container_plugins_in_directory() {
         let dir = tempfile::tempdir().unwrap();
         let plugin = format!("xcmd-plugin-example{}", std::env::consts::EXE_SUFFIX);
@@ -255,6 +262,12 @@ mod tests {
                 let mut info = xcmd_plugin_local::info();
                 if mode == "container" {
                     info.container = xcmd_plugin_zip::plugin_info().container;
+                } else if mode == "tar" {
+                    info.container = xcmd_plugin_tar::plugin_info().container;
+                } else if mode == "invalid" {
+                    let mut rules = xcmd_plugin_tar::plugin_info().container.unwrap();
+                    rules.signatures[0].offset = 4095;
+                    info.container = Some(rules);
                 }
                 println!("{}", xcmd_protocol::Response::Hello { id, info: Box::new(info) }.to_line());
                 std::io::stdout().flush().unwrap();
@@ -278,6 +291,16 @@ mod tests {
         assert_eq!(choose(&providers, "archive.zip", b"").unwrap().key, "container");
         assert_eq!(failures.len(), 1);
         assert!(failures[0].contains("fail"), "{failures:?}");
+    }
+
+    #[test]
+    fn discovers_offset_signatures_and_rejects_out_of_range_rules() {
+        let executable = std::env::current_exe().unwrap();
+        let command = |mode: &str| (mode.to_owned(), executable.clone(),
+            vec!["--exact".into(), "containers::tests::plugin_probe_fixture".into(), "--nocapture".into(), "--".into(), mode.into()]);
+        let (providers, _) = discover(vec![command("tar")], &AtomicBool::new(false)).unwrap();
+        assert_eq!(choose(&providers, "archive.bin", tar::Header::new_ustar().as_bytes()).unwrap().key, "tar");
+        assert!(discover(vec![command("invalid")], &AtomicBool::new(false)).is_err());
     }
 
     #[test]

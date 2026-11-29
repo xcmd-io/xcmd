@@ -27,9 +27,12 @@ pub fn info() -> PluginInfo {
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
-            prefixes: ["504b0304", "504b0506"]
+            signatures: ["504b0304", "504b0506"]
                 .into_iter()
-                .map(str::to_owned)
+                .map(|bytes| xcmd_protocol::ContainerSignature {
+                    offset: 0,
+                    bytes: bytes.into(),
+                })
                 .collect(),
         }),
     }

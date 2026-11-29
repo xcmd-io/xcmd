@@ -32,9 +32,9 @@ fn providers_advertise_their_own_extensions_and_signatures() {
     let rules = host.info.container.as_ref().unwrap();
     assert!(rules.matches_name(&format!("archive.{EXTENSION}")));
     assert!(rules.matches_name(&format!("archive.{ALTERNATE}")));
-    assert!(rules.matches_prefix(PREFIX));
+    assert!(rules.matches_content(PREFIX));
     assert!(!rules.matches_name(&format!("archive.{OTHER_EXTENSION}")));
-    assert!(!rules.matches_prefix(OTHER_PREFIX));
+    assert!(!rules.matches_content(OTHER_PREFIX));
 }
 
 pub(super) fn start(name: &str, bytes: &[u8]) -> Arc<PluginHost> {

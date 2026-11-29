@@ -5,7 +5,8 @@ use xcmd_container::{
     ArchiveEntry, ContainerArchive, EditPlan, EditableArchive, Output, Source, Staging,
 };
 use xcmd_protocol::{
-    op, ColumnDef, ColumnType, ContainerRules, NameRules, PluginInfo, PROTOCOL_VERSION,
+    op, ColumnDef, ColumnType, ContainerRules, ContainerSignature, NameRules, PluginInfo,
+    PROTOCOL_VERSION,
 };
 
 use crate::{Archive, Entry};
@@ -28,7 +29,10 @@ pub fn info() -> PluginInfo {
         local: false,
         container: Some(ContainerRules {
             extensions: vec!["7z".into()],
-            prefixes: vec!["377abcaf271c".into()],
+            signatures: vec![ContainerSignature {
+                offset: 0,
+                bytes: "377abcaf271c".into(),
+            }],
         }),
     }
 }

@@ -8,7 +8,8 @@ use xcmd_container::{
     ArchiveEntry, ContainerArchive, EditPlan, EditableArchive, Origin, Output, Source, Staging,
 };
 use xcmd_protocol::{
-    op, ColumnDef, ColumnType, ContainerRules, NameRules, PluginInfo, PROTOCOL_VERSION,
+    op, ColumnDef, ColumnType, ContainerRules, ContainerSignature, NameRules, PluginInfo,
+    PROTOCOL_VERSION,
 };
 
 pub trait Codec: Send + Sync + 'static {
@@ -63,7 +64,7 @@ fn info<C: Codec>() -> PluginInfo {
                 .iter()
                 .map(|value| (*value).to_owned())
                 .collect(),
-            prefixes: vec![C::PREFIX.into()],
+            signatures: vec![ContainerSignature { offset: 0, bytes: C::PREFIX.into() }],
         }),
     }
 }

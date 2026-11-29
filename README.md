@@ -1149,6 +1149,11 @@ single-file GZ or XZ stream shows one file named after the compressed file
 without its extension. Its contents can be replaced, but it cannot contain
 additional files or folders.
 
+TAR files with POSIX or GNU ustar headers can also be recognized by their
+signature at byte offset 257, even without a `.tar` extension. Older TAR
+formats and empty TAR files still rely on the extension. Archive search
+selects files by extension, including for TAR.
+
 These formats are decompressed or copied to temporary files before browsing,
 including for remote sources, so opening them needs disk space proportional to
 the uncompressed data. Edits use the same conditional write-back as ZIP.

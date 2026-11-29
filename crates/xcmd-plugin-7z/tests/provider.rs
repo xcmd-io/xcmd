@@ -57,7 +57,7 @@ fn standalone_provider_reads_solid_entries_and_rewrites() {
     let discovery = PluginHost::spawn(Command::new(exe), Arc::new(|| {})).unwrap();
     let rules = discovery.info.container.as_ref().unwrap();
     assert!(rules.matches_name("data.7Z"));
-    assert!(rules.matches_prefix(&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]));
+    assert!(rules.matches_content(&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]));
     let snapshot = archive(true);
     let host = Arc::new(
         PluginHost::spawn_with_snapshot(Command::new(exe), snapshot, Arc::new(|| {})).unwrap(),
