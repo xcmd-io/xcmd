@@ -1,10 +1,11 @@
 param(
-    [ValidateSet('release', 'prerelease')]
     [string]$Channel,
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\xcmd')
 )
 
 $ErrorActionPreference = 'Stop'
+if (($Channel -or ($PSBoundParameters -and $PSBoundParameters.ContainsKey('Channel'))) -and
+    $Channel -notin @('release', 'prerelease')) { throw 'Channel must be release or prerelease' }
 if (-not $Channel) {
     $marker = Join-Path $InstallDir '.xcmd-release'
     if (Test-Path -LiteralPath $marker -PathType Leaf) {

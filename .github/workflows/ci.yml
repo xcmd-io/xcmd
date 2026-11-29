@@ -66,6 +66,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Test Windows installer
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\tests\install-windows.ps1
+
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
