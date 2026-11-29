@@ -26,8 +26,8 @@ search and filter, find files.
 
 The terminal line is below the panels; click it to type, or press `Ctrl+O`
 to expand it over the panels and press `Ctrl+O` again to restore them. The
-line can be shown or hidden with Ctrl+`, in Settings, or from the command
-palette. Ctrl+` also hides the expanded terminal. The expanded
+line can be shown or hidden with `` Ctrl+` ``, in Settings, or from the command
+palette. `` Ctrl+` `` also hides the expanded terminal. The expanded
 terminal keeps the tabs visible, the cursor line at the bottom, and reveals
 the screen above it; use the mouse wheel to browse the buffer.
 
@@ -44,11 +44,11 @@ panels keep their minimum, so all of it shows; it goes back to its size when
 you press Enter. This needs the shell to report its prompts, as it does for
 following folders.
 
-The buttons at the terminal's top right close it, like Ctrl+`, and open it
+The buttons at the terminal's top right close it, like `` Ctrl+` ``, and open it
 in a window of its own. Its shell goes with it: from then on it is a
 separate terminal, no longer following the panels' tabs and folders, and
 the window's keys go to it while that is the active window. The terminal
-below the panels is closed then; Ctrl+` opens a new one, which follows the
+below the panels is closed then; `` Ctrl+` `` opens a new one, which follows the
 panels again. Several terminals can be popped out this way. Closing a
 terminal's window ends its shell.
 
