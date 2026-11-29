@@ -1042,8 +1042,8 @@ to the containing folder. The built-in ZIP provider runs in a separate process;
 a matching standalone `xcmd-plugin-zip` next to xcmd is used when present.
 The ZIP provider advertises extensions including ZIP, JAR, WAR, EAR, APK,
 AAB, CBZ and XPI, and ZIP byte signatures, so archives with other names can
-also be recognized. Container providers named `xcmd-container-<id>` next to
-the app advertise their own rules; content signatures take precedence over
+also be recognized. Plugins named `xcmd-plugin-<id>` next to the app can
+advertise container rules; content signatures take precedence over
 extensions, and ambiguous matches are reported instead of chosen silently.
 While an archive is opening, the panel shows an indicator; press `Esc` or use
 the background tasks menu to cancel. Moving the cursor to another item also

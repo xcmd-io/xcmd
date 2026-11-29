@@ -7201,14 +7201,11 @@ mod key_tests {
                 writeln!(file, "started").unwrap();
             }
             println!();
-            let path = std::env::args_os().last().unwrap();
-            if path == "--describe-container" {
-                xcmd_plugin_zip::describe().unwrap();
-            } else if path == "--range" {
-                xcmd_plugin_zip::run_ranges().unwrap();
-            } else {
-                xcmd_plugin_zip::run(std::path::Path::new(&path)).unwrap();
-            }
+            let mut args = std::env::args_os().skip_while(|arg| arg != "--");
+            args.next();
+            let snapshot = args.next();
+            assert!(args.next().is_none());
+            xcmd_plugin_zip::run(snapshot.as_deref().map(std::path::Path::new)).unwrap();
             return;
         }
         let mut info = xcmd_plugin_local::info();

@@ -1,5 +1,5 @@
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,8 +57,7 @@ fn responses(host: &Arc<PluginHost>, request: Request) -> Vec<Response> {
 
 #[test]
 fn describes_container_rules_without_opening_an_archive() {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_xcmd-plugin-zip"));
-    command.arg("--describe-container");
+    let command = Command::new(env!("CARGO_BIN_EXE_xcmd-plugin-zip"));
     let host = PluginHost::spawn(command, Arc::new(|| {})).unwrap();
     let rules = host.info.container.as_ref().unwrap();
     assert!(rules.matches_name("archive.ZIP"));
@@ -69,6 +68,24 @@ fn describes_container_rules_without_opening_an_archive() {
     assert!(!rules.matches_prefix(b"PK\x07\x08"));
     assert!(!rules.matches_prefix(b"PK\x03"));
     assert!(!rules.matches_prefix(b"not a zip"));
+}
+
+#[test]
+fn rejects_invalid_range_configuration_without_a_mode_argument() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xcmd-plugin-zip"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "XCMD-RANGE-1 invalid").unwrap();
+    writeln!(stdin, "{}", Request::Hello { id: 7, protocol: xcmd_protocol::PROTOCOL_VERSION }.to_line()).unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let response = Response::from_line(std::str::from_utf8(&output.stdout).unwrap().trim()).unwrap();
+    assert!(matches!(response, Response::Error { id: 7, .. }));
+    assert_eq!(response.error_code(), Some(code::INVALID_PATH));
 }
 
 #[test]

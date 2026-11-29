@@ -3,7 +3,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use xcmd_core::host::PluginHost;
 use xcmd_protocol::ContainerRules;
@@ -27,7 +27,7 @@ impl Provider {
     }
 }
 
-/// Finds standalone `xcmd-container-*` providers and the bundled ZIP provider.
+/// Finds standalone container-capable plugins and the bundled ZIP provider.
 pub fn find(name: &str, prefix: &[u8], cancelled: &AtomicBool) -> io::Result<(String, Command)> {
     let exe = std::env::current_exe()?;
     let directory = exe
@@ -60,27 +60,49 @@ pub fn find(name: &str, prefix: &[u8], cancelled: &AtomicBool) -> io::Result<(St
     };
     commands.extend(standalone_providers(directory)?);
     commands.sort_by(|a, b| a.0.cmp(&b.0));
+    let (providers, failures) = discover(commands, cancelled)?;
+    let provider = choose(&providers, name, prefix).map_err(|error| {
+        if error.kind() == io::ErrorKind::Unsupported && !failures.is_empty() {
+            io::Error::new(error.kind(), format!("{error}; {}", failures.join("; ")))
+        } else {
+            error
+        }
+    })?;
+    Ok((provider.key.clone(), provider.command()))
+}
+
+fn discover(
+    commands: Vec<(String, PathBuf, Vec<String>)>,
+    cancelled: &AtomicBool,
+) -> io::Result<(Vec<Provider>, Vec<String>)> {
     let mut providers = Vec::new();
+    let mut failures = Vec::new();
     for (key, executable, args) in commands {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Mount cancelled"));
+        }
         let mut command = Command::new(&executable);
-        command.args(&args).arg("--describe-container");
+        command.args(&args);
         #[cfg(test)]
         if key == "zip" {
             command.env("XCMD_TEST_PLUGIN", "zip-fixture");
         }
-        let host = PluginHost::spawn_cancellable(command, Arc::new(|| {}), cancelled).map_err(
-            |error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("Cannot describe container plugin {key}: {error}"),
-                )
-            },
-        )?;
-        let rules = host.info.container.clone().ok_or_else(|| {
-            io::Error::other(format!(
-                "Container plugin {key} did not advertise container rules"
-            ))
-        })?;
+        let host = match PluginHost::spawn_cancellable(command, Arc::new(|| {}), cancelled) {
+            Ok(host) => host,
+            Err(_) if cancelled.load(Ordering::Acquire) => {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Mount cancelled"));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+            Err(error) => {
+                let message = format!("Cannot inspect plugin {key}: {error}");
+                eprintln!("xcmd: {message}");
+                failures.push(message);
+                continue;
+            }
+        };
+        let Some(rules) = host.info.container.clone() else {
+            continue;
+        };
         if rules
             .extensions
             .iter()
@@ -104,8 +126,7 @@ pub fn find(name: &str, prefix: &[u8], cancelled: &AtomicBool) -> io::Result<(St
             rules,
         });
     }
-    let provider = choose(&providers, name, prefix)?;
-    Ok((provider.key.clone(), provider.command()))
+    Ok((providers, failures))
 }
 
 fn standalone_providers(directory: &Path) -> io::Result<Vec<(String, PathBuf, Vec<String>)>> {
@@ -122,7 +143,7 @@ fn standalone_providers(directory: &Path) -> io::Result<Vec<(String, PathBuf, Ve
         let Some(stem) = filename.strip_suffix(std::env::consts::EXE_SUFFIX) else {
             continue;
         };
-        let Some(key) = stem.strip_prefix("xcmd-container-") else {
+        let Some(key) = stem.strip_prefix("xcmd-plugin-") else {
             continue;
         };
         if key.is_empty() || key == "zip" {
@@ -209,12 +230,61 @@ mod tests {
     #[test]
     fn discovers_independent_container_plugins_in_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let plugin = format!("xcmd-container-example{}", std::env::consts::EXE_SUFFIX);
+        let plugin = format!("xcmd-plugin-example{}", std::env::consts::EXE_SUFFIX);
         std::fs::write(dir.path().join(&plugin), b"").unwrap();
-        std::fs::write(dir.path().join("unrelated"), b"").unwrap();
+        std::fs::write(dir.path().join(format!("xcmd-container-old{}", std::env::consts::EXE_SUFFIX)), b"").unwrap();
+        std::fs::write(dir.path().join(format!("xcmd-plugin-zip{}", std::env::consts::EXE_SUFFIX)), b"").unwrap();
         let providers = standalone_providers(dir.path()).unwrap();
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].0, "example");
         assert_eq!(providers[0].1, dir.path().join(plugin));
+    }
+
+    #[test]
+    fn plugin_probe_fixture() {
+        use std::io::{BufRead, Write};
+        let Some(mode) = std::env::args().skip_while(|arg| arg != "--").nth(1) else {
+            return;
+        };
+        if mode == "fail" {
+            return;
+        }
+        println!();
+        for line in std::io::stdin().lock().lines() {
+            let line = line.unwrap();
+            if let Ok(xcmd_protocol::Request::Hello { id, .. }) = xcmd_protocol::Request::from_line(&line) {
+                let mut info = xcmd_plugin_local::info();
+                if mode == "container" {
+                    info.container = xcmd_plugin_zip::plugin_info().container;
+                }
+                println!("{}", xcmd_protocol::Response::Hello { id, info: Box::new(info) }.to_line());
+                std::io::stdout().flush().unwrap();
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn detects_capabilities_and_skips_failed_plugins() {
+        let executable = std::env::current_exe().unwrap();
+        let commands = ["ordinary", "fail", "container"].into_iter().map(|mode| {
+            (
+                mode.to_owned(),
+                executable.clone(),
+                vec!["--exact".into(), "containers::tests::plugin_probe_fixture".into(), "--nocapture".into(), "--".into(), mode.into()],
+            )
+        }).collect();
+        let (providers, failures) = discover(commands, &AtomicBool::new(false)).unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(choose(&providers, "archive.zip", b"").unwrap().key, "container");
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("fail"), "{failures:?}");
+    }
+
+    #[test]
+    fn cancelled_discovery_does_not_skip_the_cancellation() {
+        let commands = vec![("plugin".into(), std::env::current_exe().unwrap(), Vec::new())];
+        let error = discover(commands, &AtomicBool::new(true)).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     }
 }

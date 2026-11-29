@@ -7,7 +7,7 @@ mod rewrite;
 mod transaction;
 
 pub use edit::{EditPlan, Origin, PlannedEntry};
-pub use provider::{describe, info as plugin_info, run, run_ranges};
+pub use provider::{info as plugin_info, run};
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Seek, Write};

@@ -113,7 +113,7 @@ fn etag(data: &[u8]) -> String {
 fn zip_range_fixture() {
     if std::env::var_os("XCMD_TEST_ZIP_RANGES").is_some() {
         println!();
-        xcmd_plugin_zip::run_ranges().unwrap();
+        xcmd_plugin_zip::run(None).unwrap();
         std::process::exit(0);
     }
 }

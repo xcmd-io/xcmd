@@ -100,13 +100,15 @@ alternative even-length hexadecimal byte sequences at offset zero, at most
 matching content takes precedence over extension-only matches. Ambiguous
 matches are reported.
 
-To discover rules before opening a file, xcmd launches providers with
-`--describe-container`, sends the usual `hello`, and reads the usual `hello`
-response without mounting an archive. Standalone providers are named
-`xcmd-container-<id>` next to xcmd. The built-in ZIP provider has an existing
+To discover rules before opening a file, xcmd launches providers without
+arguments, sends the usual `hello`, and reads the usual `hello` response
+without mounting an archive. Standalone plugins are named
+`xcmd-plugin-<id>` next to xcmd; those advertising `container` can provide
+containers. A plugin that fails its handshake is logged and skipped.
+The built-in ZIP provider has an existing
 `xcmd-plugin-zip` standalone override. When mounting, xcmd starts the chosen
-provider with a private immutable snapshot path, or `--range` followed by
-the private range configuration on stdin before the protocol handshake.
+provider with a private immutable snapshot path, or without arguments with
+the private `XCMD-RANGE-1` configuration on stdin before the protocol handshake.
 Providers must support both launch modes. Writable providers advertise
 `container_rewrite` and implement the transaction below. The provider owns
 the container format; xcmd commits its resulting bytes through the parent

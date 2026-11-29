@@ -279,10 +279,9 @@ impl PluginHost {
         Ok(host)
     }
 
-    /// Starts a ZIP provider backed by a revision-pinned plugin source.
+    /// Starts a container provider backed by a revision-pinned plugin source.
     pub fn spawn_with_ranges(mut cmd: Command, source: crate::view::source::PluginFile, cancelled: Arc<AtomicBool>, waker: Waker) -> io::Result<Self> {
         let ranges = crate::range::RangeServer::start(source, cancelled.clone())?;
-        cmd.arg("--range");
         let mut host = Self::spawn_inner(&mut cmd, waker, Some(ranges.config()), Some(&cancelled))?;
         host.ranges = Some(ranges);
         Ok(host)

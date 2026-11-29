@@ -52,24 +52,17 @@ fn main() -> Result<(), eframe::Error> {
         match args.get(2).and_then(|arg| arg.to_str()) {
             Some("local") => xcmd_plugin_local::run(),
             Some("zip") => {
-                match args.get(3) {
-                    Some(path) if args.len() == 4 => {
-                        let result = if path == "--describe-container" {
-                            xcmd_plugin_zip::describe()
-                        } else if path == "--range" {
-                            xcmd_plugin_zip::run_ranges()
-                        } else {
-                            xcmd_plugin_zip::run(std::path::Path::new(path))
-                        };
-                        if let Err(error) = result {
-                            eprintln!("xcmd: cannot open ZIP snapshot: {error}");
-                            std::process::exit(1);
-                        }
-                    }
+                let snapshot = match &args[3..] {
+                    [] => None,
+                    [path] => Some(std::path::Path::new(path)),
                     _ => {
-                        eprintln!("xcmd: ZIP plugin requires one snapshot path");
+                        eprintln!("xcmd: ZIP plugin accepts at most one snapshot path");
                         std::process::exit(1);
                     }
+                };
+                if let Err(error) = xcmd_plugin_zip::run(snapshot) {
+                    eprintln!("xcmd: ZIP plugin failed: {error}");
+                    std::process::exit(1);
                 }
             }
             other => eprintln!("xcmd: unknown built-in plugin {other:?}"),

@@ -409,48 +409,32 @@ fn read<R: ReaderAt>(
     Ok(())
 }
 
-/// Serves a ZIP provider from a privately owned, immutable snapshot.
-/// The caller must keep the snapshot unchanged until this process exits.
-pub fn run(snapshot: &Path) -> io::Result<()> {
-    let stdin = io::stdin();
-    serve(stdin.lock().lines(), || File::open(snapshot))
-}
-
-/// Serves a ZIP over a private range connection supplied by xcmd.
-pub fn run_ranges() -> io::Result<()> {
+/// Serves a ZIP provider from a snapshot, a private range connection, or no
+/// source when discovering its container rules. Snapshots must remain immutable.
+pub fn run(snapshot: Option<&Path>) -> io::Result<()> {
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
-    let config = lines
-        .next()
-        .ok_or_else(|| io::Error::other("Missing ZIP range configuration"))??;
-    serve(lines, || crate::range::RangeSource::connect(&config))
-}
-
-/// Describes this container provider without opening an archive.
-pub fn describe() -> io::Result<()> {
-    for line in io::stdin().lock().lines() {
+    if let Some(snapshot) = snapshot {
+        return serve(lines, Some(|| File::open(snapshot)));
+    }
+    loop {
+        let Some(line) = lines.next() else {
+            return Ok(());
+        };
         let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        match Request::from_line(&line) {
-            Ok(Request::Hello { id, .. }) => {
-                send(Response::Hello { id, info: Box::new(info()) });
-                return Ok(());
-            }
-            Ok(request) => {
-                send(Response::error(request.id(), code::UNSUPPORTED, "Hello must be the first request"));
-                return Ok(());
-            }
-            Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+        if !line.trim().is_empty() {
+            return if line.starts_with("XCMD-RANGE-") {
+                serve(lines, Some(|| crate::range::RangeSource::connect(&line)))
+            } else {
+                serve(std::iter::once(Ok(line)).chain(lines), None::<fn() -> io::Result<File>>)
+            };
         }
     }
-    Ok(())
 }
 
 fn serve<R, F>(
     mut lines: impl Iterator<Item = io::Result<String>>,
-    open_source: F,
+    open_source: Option<F>,
 ) -> io::Result<()>
 where
     R: Read + Seek + Send + 'static,
@@ -474,8 +458,15 @@ where
                 ));
                 return Ok(());
             }
+            Err(error) if open_source.is_none() => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+            }
             Err(error) => eprintln!("xcmd-plugin-zip: bad request: {error}"),
         }
+    };
+    let Some(open_source) = open_source else {
+        send(Response::Hello { id: hello_id, info: Box::new(info()) });
+        return Ok(());
     };
     let opened = with_progress(hello_id, None, None, PROGRESS_INTERVAL, &send, |_| {
         open_source().and_then(crate::open)
