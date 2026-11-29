@@ -21,16 +21,13 @@ pub fn bashrc(marker: &str, windows: bool) -> String {
 }
 
 pub const QUIET_CD_KEY: &str = "\x1b[9001~";
-pub const BASH_CD_KEY: &str = QUIET_CD_KEY;
+// Bash 3.2 can execute bindings with at most one nested keymap.
+pub const BASH_CD_KEY: &str = "\x18\x1d";
 
 pub fn bash_cd(path: &str) -> Vec<u8> {
-    quiet_cd(path)
-}
-
-pub fn quiet_cd(path: &str) -> Vec<u8> {
     use base64::Engine;
     format!(
-        "{QUIET_CD_KEY}{}\n",
+        "{BASH_CD_KEY}{}\n",
         base64::engine::general_purpose::STANDARD.encode(path)
     )
     .into_bytes()
@@ -53,7 +50,7 @@ fn remote_bashrc(marker: &str) -> String {
            __xcmd_prompt\n\
            PS1=$PS1\n\
          }}\n\
-         if bind -m emacs-standard -x '\"\\e[9001~\":__xcmd_cd' && bind -m vi-insert -x '\"\\e[9001~\":__xcmd_cd'; then\n\
+         if bind -m emacs-standard -x '\"\\C-x\\C-]\":__xcmd_cd' && bind -m vi-insert -x '\"\\C-x\\C-]\":__xcmd_cd'; then\n\
            printf '\\033]1337;SetUserVar={marker}_CD=YmFzaA==\\007'\n\
            __xcmd_ready='\\[\\e]1337;SetUserVar={marker}_CD=cmVhZHk=\\a\\]'\n\
            __xcmd_ready_prompt() {{ local s=$?; case $PS1 in *\"$__xcmd_ready\") ;; *) PS1=$PS1$__xcmd_ready ;; esac; return \"$s\"; }}\n\
@@ -72,6 +69,7 @@ pub fn fish_init(marker: &str) -> String {
 
 /// ZLE may buffer input after a key sequence, so the widget requests its
 /// payload only once it is ready to read directly from the terminal.
+/// An extra line after errors prevents ZLE's prompt redraw from erasing them.
 pub fn zshrc(marker: &str) -> String {
     format!(
         "ZDOTDIR=$XCMD_ZDOTDIR\nif [[ -f \"$ZDOTDIR/.zshrc\" ]]; then source \"$ZDOTDIR/.zshrc\"; fi\n\
@@ -88,9 +86,9 @@ pub fn zshrc(marker: &str) -> String {
            if (( __xcmd_complete )); then\n\
              if __xcmd_dir=$(printf %s \"$__xcmd_encoded\" | base64 -d 2>/dev/null && printf .) ||\n\
                 __xcmd_dir=$(printf %s \"$__xcmd_encoded\" | base64 -D 2>/dev/null && printf .); then\n\
-               builtin cd -- \"${{__xcmd_dir%.}}\"\n\
-             else printf '%s\\n' 'xcmd: invalid directory control data' >&2; fi\n\
-           else printf '%s\\n' 'xcmd: directory control input timed out' >&2; fi\n\
+               builtin cd -- \"${{__xcmd_dir%.}}\" || printf '\\n'\n\
+             else printf '%s\\n\\n' 'xcmd: invalid directory control data' >&2; fi\n\
+           else printf '%s\\n\\n' 'xcmd: directory control input timed out' >&2; fi\n\
            __xcmd_prompt\n\
            zle reset-prompt\n\
            printf '\\033]1337;SetUserVar={marker}_CD=cmVhZHk=\\007'\n\

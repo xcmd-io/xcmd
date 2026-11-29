@@ -881,7 +881,7 @@ impl LocalTerminal {
 
     /// The one-line terminal (`expanded`: filling the space it is given).
     /// For the tests; the app uses [`Self::show_lines`].
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -2322,7 +2322,11 @@ mod tests {
                 assert!(text.contains("XCMD_RESULT:") && text.contains("quotes ' $HOME"), "{text}");
                 assert!(!text.contains(&STANDARD.encode(target.to_str().unwrap())), "{text}");
                 assert!(!text.contains("cd --"), "{text}");
-                assert!(text.to_lowercase().contains("no such file or directory"), "{text}");
+                assert!(
+                    text.to_lowercase().contains("no such file or directory"),
+                    "remote={remote}, vi={vi}; screen={text}; raw={:?}",
+                    String::from_utf8_lossy(&output)
+                );
             }
         }
     }

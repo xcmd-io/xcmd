@@ -655,10 +655,11 @@ fn moves_items() {
 }
 
 #[test]
-fn stops_inside_a_big_file() {
+fn cancel_during_copy_or_after_completion() {
     let dir = scratch("stop");
     std::fs::create_dir_all(dir.join("dst")).unwrap();
-    std::fs::write(dir.join("huge"), vec![7u8; 400 << 20]).unwrap();
+    let contents = vec![7u8; 16 << 20];
+    std::fs::write(dir.join("huge"), &contents).unwrap();
     let host = start();
     let id = host.next_id();
     host.send(&copy_req(&dir, &["huge"], "dst", false)(id)).unwrap();
@@ -682,10 +683,60 @@ fn stops_inside_a_big_file() {
             }
         }
     };
-    assert_eq!(last.error_code(), Some(code::CANCELLED), "{last:?}");
     let left: Vec<_> = std::fs::read_dir(dir.join("dst")).unwrap().map(|e| e.unwrap().file_name()).collect();
-    assert!(left.is_empty(), "nothing half-written stays: {left:?}");
+    match last {
+        Response::Error { ref code, .. } if code.as_deref() == Some(code::CANCELLED) => {
+            assert!(cancelled, "the request must have been cancelled");
+            assert!(left.is_empty(), "nothing half-written stays: {left:?}");
+        }
+        Response::Done { .. } => {
+            assert_eq!(left, [std::ffi::OsString::from("huge")]);
+            assert_eq!(std::fs::read(dir.join("dst/huge")).unwrap(), contents);
+        }
+        other => panic!("unexpected copy outcome: {other:?}"),
+    }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn stops_inside_a_big_file() {
+    use std::io::Read;
+    use std::sync::mpsc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("huge");
+    let dst = dir.path().join("dst");
+    std::fs::create_dir(&dst).unwrap();
+    std::fs::File::create(&source).unwrap().set_len(16 << 20).unwrap();
+
+    let pipe = dst.join(".huge.xcmd-part");
+    let status = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(status.success(), "mkfifo failed: {status}");
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut fifo = std::fs::File::open(pipe).unwrap();
+        let mut chunk = vec![0; 1 << 20];
+        fifo.read_exact(&mut chunk).unwrap();
+        ready_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        while fifo.read(&mut chunk).unwrap() != 0 {}
+    });
+
+    let host = start();
+    let id = host.next_id();
+    host.send(&copy_req(dir.path(), &["huge"], "dst", false)(id)).unwrap();
+    ready_rx.recv_timeout(Duration::from_secs(20)).expect("copy did not start");
+    host.send(&Request::Cancel { id: host.next_id(), target: id }).unwrap();
+    let barrier = host.next_id();
+    host.send(&Request::Roots { id: barrier }).unwrap();
+    assert!(matches!(collect(&host, barrier).last(), Some(Response::Done { .. })));
+    release_tx.send(()).unwrap();
+    let last = collect(&host, id).pop().unwrap();
+    reader.join().unwrap();
+    assert_eq!(last.error_code(), Some(code::CANCELLED), "{last:?}");
+    assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 0, "partial copy must be removed");
 }
 
 /// Operations on the same drive run one after another, in order; a waiting

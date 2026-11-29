@@ -1203,7 +1203,7 @@ impl ShellPrompt {
             self.zsh_control_active = true;
             Some(xcmd_core::shell::QUIET_CD_KEY.as_bytes().to_vec())
         } else {
-            Some(xcmd_core::shell::quiet_cd(&path))
+            Some(xcmd_core::shell::bash_cd(&path))
         }
     }
 
@@ -1424,6 +1424,15 @@ mod fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bash_directory_control_uses_the_bash_binding_after_the_prompt() {
+        let mut prompt = ShellPrompt::new();
+        shell_markers(1, "server", b"\x1b]1337;SetUserVar=XCMD_SHELL_CD=YmFzaA==\x07", &mut prompt).unwrap();
+        assert!(prompt.cd("/one".into()).is_none());
+        shell_markers(1, "server", b"\x1b]1337;SetUserVar=XCMD_SHELL_CD=cmVhZHk=\x07", &mut prompt).unwrap();
+        assert_eq!(prompt.ready_cd().unwrap(), b"\x18\x1dL29uZQ==\n");
+    }
 
     #[test]
     fn zsh_directory_control_waits_for_the_widget_before_sending_the_path() {
