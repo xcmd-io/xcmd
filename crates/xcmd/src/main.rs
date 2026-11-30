@@ -17,6 +17,7 @@ mod drives;
 mod find_dlg;
 mod fmt;
 mod fonts;
+mod highlight;
 mod palette;
 mod panel;
 mod picture;

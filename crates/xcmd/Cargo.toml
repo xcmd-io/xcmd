@@ -36,6 +36,7 @@ toml = "0.9"
 sha2 = "0.10"
 semver = "1"
 ureq = { version = "2", default-features = false, features = ["tls", "proxy-from-env"] }
+irosashi = "0.3.2"
 
 [target.'cfg(unix)'.dependencies]
 flate2 = "1"

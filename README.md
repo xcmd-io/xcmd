@@ -359,6 +359,16 @@ without a byte order mark) or Windows-1252, and anything else as hex. A
 mode you pick stays for the files of the same kind that follow. `W` wraps
 long lines.
 
+Text mode colours code with the TextMate grammars VS Code uses (run by
+[irosashi](https://github.com/frostybee/irosashi), with the Dark+ and Light+
+colours made readable on the viewer's background). The language is found
+from the file name, or from the first line (`#!/usr/bin/env node`,
+`<?xml …?>`). JSON, HTML, XML, JavaScript/JSX, TypeScript/TSX, Java, C#,
+Rust, CSS and Markdown are among the more than 200 languages included.
+Colouring never holds up the viewer: it is done on a thread of its own, and
+the lines on screen stay plain until their colours are ready. Lines over
+32 KB aren't coloured.
+
 An image is fitted to the view (small ones aren't enlarged). The wheel
 zooms where the mouse is, `+` and `-` zoom, `0` fits it again, `Z` shows it
 at 100 % (one pixel of the image on one pixel of the screen), and a
@@ -1304,6 +1314,12 @@ examples/plugins/    plugins in other languages
   estimate moves the scrollbar thumb but never the text. A line with no
   newline for a whole block is broken at the block's end, so finding where
   a line starts never needs more than two blocks.
+* Syntax highlighting (`highlight.rs`) tokenizes rows on a worker thread,
+  a chunk of at most 256 KB at a time. It keeps the grammar state at the
+  start of every 64th row reached from the file's start, so going back or a
+  page on only takes a few rows. After a jump far into a file, the rows on
+  screen are first coloured from a guess (the grammar started 200 rows
+  earlier). Exact states then catch up for up to 4 MB.
 
 ## Icon
 

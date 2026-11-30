@@ -32,6 +32,7 @@ use xcmd_core::view::text::{self, RowLayout, TextPos};
 
 use crate::dialog::{DialogWindow, WindowEnv};
 use crate::fmt;
+use crate::highlight::{self, Highlight};
 use crate::picture::{self, Decoder};
 use crate::theme::Theme;
 
@@ -402,6 +403,8 @@ pub struct Viewer {
     /// it: when the text of an Alt shortcut comes before its key, the
     /// shortcut takes it out again.
     just_typed: Option<(String, LineEdit)>,
+    /// Text mode: the colours of the code (see `highlight`).
+    syntax: Highlight,
     ctx: egui::Context,
 }
 
@@ -470,6 +473,7 @@ impl Viewer {
             last_find: (String::new(), false, false, false),
             after_alt: false,
             just_typed: None,
+            syntax: Highlight::new(&own),
             ctx: own,
         }
     }
@@ -1894,6 +1898,15 @@ impl Viewer {
                 self.picture = None;
             }
         }
+        let source = (self.mode == Mode::Text).then(|| highlight::Source {
+            file: Arc::as_ptr(view) as usize,
+            version: *version,
+            encoding: doc.encoding(),
+            name: self.shown_name(),
+            dark: theme.dark,
+            bg: theme.panel,
+        });
+        self.syntax.set_source(source);
         if self.mode == Mode::Image {
             let (len, modified) = (doc.len(), *modified);
             drop(state);
@@ -2431,6 +2444,7 @@ impl Viewer {
             let end_selected = sel_from <= line_end && sel_to > line_end && lay.len > lay.content;
             let last_row = row + u64::from(lay.len) >= doc.len();
             let caret = (blink_on && self.caret >= row && (self.caret < row + u64::from(lay.len) || last_row)).then(|| index(self.caret));
+            let spans = self.syntax.row(row);
             for k in pos.sub..count {
                 let (start, stop, left) = match cols {
                     Some(c) => ((k * c).min(n), ((k + 1) * c).min(n), k * c),
@@ -2461,8 +2475,17 @@ impl Viewer {
                     let x = x_of(n);
                     p.rect_filled(Rect::from_min_max(pos2(x, y), pos2(x + char_w * 0.6, y + LINE_H)), 0.0, sel_color);
                 }
-                let piece: String = lay.cells[start..stop].iter().map(|c| c.ch).collect();
-                p.text(pos2(content.left(), y + LINE_H / 2.0), Align2::LEFT_CENTER, piece, font.clone(), theme.text);
+                let cells = &lay.cells[start..stop];
+                match &spans {
+                    Some(spans) => {
+                        let galley = p.layout_job(highlight::layout(cells, spans, font, theme.text));
+                        p.galley(pos2(content.left(), y + (LINE_H - galley.size().y) / 2.0), galley, theme.text);
+                    }
+                    None => {
+                        let piece: String = cells.iter().map(|c| c.ch).collect();
+                        p.text(pos2(content.left(), y + LINE_H / 2.0), Align2::LEFT_CENTER, piece, font.clone(), theme.text);
+                    }
+                }
                 if let Some(c) = caret {
                     if lay.line_of(c, cols) == k {
                         let x = x_of(c).max(content.left());
@@ -2514,6 +2537,11 @@ impl Viewer {
                 ui.ctx().request_repaint();
             }
         }
+        // Colours for the rows on screen come from another thread, for a
+        // frame to come.
+        let mut shown: Vec<u64> = lines.iter().map(|l| l.row).collect();
+        shown.dedup();
+        self.syntax.prepare(doc, &shown, want);
         self.autoscroll(ui, p, content, !self.wrap, theme);
         self.text_mouse(ui, content, char_w, &lines, &lays);
         self.a11y_text(ui, content, char_w, &lines, &lays);
@@ -3841,6 +3869,38 @@ mod tests {
         }
         viewer.set_mode(Mode::Text, viewer.shown_kind());
         assert_eq!(viewer.mode, Mode::Text);
+    }
+
+    #[test]
+    fn code_is_shown_in_colour() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.rs");
+        std::fs::write(&path, "fn main() {\n    let s = \"hi\";\n}\n").unwrap();
+        let ctx = egui::Context::default();
+        let theme = Theme::current(&ctx);
+        let mut viewer = Viewer::new(&ctx);
+        viewer.follow(Target::File { path: path.to_string_lossy().into_owned(), name: "main.rs".into() });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                viewer.show(ui, Look { theme: &theme, focused: true, in_window: true, attached: None });
+            });
+            let colours: Vec<Color32> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text.contains("main") => Some(t.galley.job.sections.iter().map(|s| s.format.color).collect::<Vec<_>>()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            output.drop_without_applying_deltas();
+            if colours.iter().any(|c| *c != theme.text) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the code was not coloured");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
