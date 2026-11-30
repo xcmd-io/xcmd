@@ -90,6 +90,11 @@ pub struct Theme {
     pub folder_edge: Option<Color32>,
     pub file_icon: Color32,
     pub error: Color32,
+    /// Compare mode: new items, deleted items, and the cells that changed
+    /// (markers in these colours reach 3:1; rows and cells get light tints).
+    pub added: Color32,
+    pub removed: Color32,
+    pub changed: Color32,
 }
 
 impl Theme {
@@ -114,6 +119,9 @@ impl Theme {
             folder_edge: None,
             file_icon: Color32::from_rgb(0x8b, 0x91, 0x9d),
             error: Color32::from_rgb(0xff, 0x6d, 0x6d),
+            added: Color32::from_rgb(0x4c, 0xc3, 0x8a),
+            removed: Color32::from_rgb(0xff, 0x6d, 0x6d),
+            changed: Color32::from_rgb(0xe5, 0xb4, 0x54),
         }
     }
 
@@ -141,6 +149,9 @@ impl Theme {
             folder_edge: Some(Color32::from_rgb(0xae, 0x7b, 0x18)),
             file_icon: Color32::from_rgb(0x5f, 0x66, 0x72),
             error: Color32::from_rgb(0xc7, 0x28, 0x28),
+            added: Color32::from_rgb(0x1a, 0x7f, 0x37),
+            removed: Color32::from_rgb(0xc7, 0x28, 0x28),
+            changed: Color32::from_rgb(0x9a, 0x67, 0x00),
         }
     }
 

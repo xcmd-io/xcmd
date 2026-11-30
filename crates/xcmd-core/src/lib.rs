@@ -10,6 +10,7 @@
 //!   shows its contents instantly while it is being re-read.
 //! * [`path`] — separator-aware path helpers (plugins decide their separator).
 //! * [`select`] — selecting items by wildcard pattern.
+//! * [`compare`] — compare mode: the items of two folders paired up as a diff.
 //! * [`search`] — quick search and the panel filter: matching names as typed.
 //! * [`edit`] — the one-line text of the search box, with a caret and a selection.
 //! * [`find`] — Find files (Alt+F7): what to look for, and the search below folders.
@@ -17,6 +18,7 @@
 
 pub mod cache;
 pub mod columns;
+pub mod compare;
 pub mod config;
 pub mod cross_transfer;
 pub mod fmt;

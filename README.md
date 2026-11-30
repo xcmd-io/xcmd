@@ -483,6 +483,51 @@ are selected and their size.
 
 Going to another folder clears the selection; refreshing keeps it.
 
+## Comparing folders
+
+`Shift+F2` (or *Compare folders* in the command palette) compares the folders
+of the two panels: they are listed side by side as a diff, the left folder
+being *before* and the right one *after*. `Shift+F2` again ends it.
+
+* Both panels list the same rows. An item that is only on one side has a
+  hatched blank row on the other: marked `−` (deleted) and tinted red when it
+  is only on the left, `+` (new) and green when it is only on the right.
+* An item on both sides is marked `~` (changed) when its size or modification
+  time differs; the cells that differ are highlighted, and the newer time is
+  drawn stronger. Times up to 2 seconds apart count as the same (FAT keeps
+  times in 2-second steps); *Ignore 1 h* in the compare bar also lets times
+  exactly an hour apart count as the same (daylight saving time). The
+  contents of files are not compared, and a folder on both sides counts as
+  the same unless both its sizes were calculated (`Space`) and differ.
+* Names are paired as the plugins compare them: ignoring case unless both
+  tell `a.txt` from `A.TXT`, and composed (`é` written either way is the same
+  name). Names that stand for two items on one side once case is ignored are
+  marked `!` and not paired. A file and a folder of the same name are two
+  items.
+* While a folder is still being read, its `−` and `+` rows are dimmed and not
+  counted; a folder that can't be read (other than one that isn't there)
+  marks nothing as deleted or new.
+* There is one cursor, on the same row in both panels (it can rest on a blank
+  row), one scroll position, one sort order and one filter. `Tab` switches
+  panels as usual; selections are each panel's own.
+* `Enter` on a folder (on either side, also on its blank row) opens it in
+  both panels; a panel whose folder doesn't have it says *Not on this side*.
+  `Backspace` goes up in both. From the compared folders too, if they have
+  the same name (two copies of one tree): their parents are compared then.
+  Otherwise it ends compare mode, and neither panel moves.
+* Copying, deleting and the other commands work as usual; the panels are
+  compared again as they change. *Compare: select differences* selects, on
+  each side, what is only there or newer there (items that differ only in
+  size are left out).
+* The bar below the panels shows both folders, where you are below them, how
+  many items are new, deleted, changed and the same, *Only differences* (hides
+  the items that are the same) and *Ignore 1 h*, and × to end compare mode.
+* Compare mode also ends when either panel goes anywhere else (the path bar,
+  bookmarks, the drive menu, the history, the terminal), shows another tab,
+  or the quick view opens, and on `Esc` once `Esc` has nothing else to do (no
+  search box, selection or filter). `Ctrl+U` swaps the panels and keeps
+  comparing: the left one is then *before*.
+
 ## Creating folders, renaming and deleting
 
 * **New folder (`F7`):** opens a small window showing the full path of the
@@ -1239,6 +1284,7 @@ commit errors may require inspecting the source.
 | `F2`                        | Rename                         |
 | `Insert`, `Space`           | Select / deselect (Insert also moves down; Space on a folder calculates its size) |
 | `Alt+Shift+Enter`           | Calculate folder sizes (selected, or all) |
+| `Shift+F2`                  | Compare the panels' folders (again: stop comparing) |
 | `Shift`+arrows, `Shift+click`, `Ctrl+click` | Select a range / one item |
 | `Ctrl+A`, `Ctrl+Shift+A`, `Esc` | Select all / nothing (`Esc` with nothing selected: clear the filter) |
 | Letters, digits…, `Ctrl+S`  | Search (see above)             |

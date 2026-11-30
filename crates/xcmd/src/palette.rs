@@ -38,6 +38,16 @@ pub enum CommandId {
     MoveHere,
     /// Adds up the sizes of the selected folders, or of all (Alt+Shift+Enter).
     CalcSizes,
+    /// Compare mode (Shift+F2): the two panels' folders side by side as a
+    /// diff, navigated together; again: back to the usual panels.
+    Compare,
+    /// Compare mode: list only the items that differ (again: all).
+    CompareOnlyDifferences,
+    /// Compare mode: times exactly an hour apart count as the same (again:
+    /// they differ).
+    CompareIgnoreHour,
+    /// Compare mode: selects what is newer or only on each side.
+    SelectDifferences,
     /// The selected items to the clipboard, to paste in Explorer (or back here).
     CopyToClipboard,
     CutToClipboard,
@@ -186,6 +196,10 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::CopyHere, title: "Copy within this folder…", keys: "Shift+F5" },
     Command { id: CommandId::MoveHere, title: "Move or rename in this folder…", keys: "Shift+F6" },
     Command { id: CommandId::CalcSizes, title: "Calculate folder sizes", keys: "Alt+Shift+Enter, Space" },
+    Command { id: CommandId::Compare, title: "Compare folders (compare mode on or off)", keys: "Shift+F2" },
+    Command { id: CommandId::CompareOnlyDifferences, title: "Compare: show only differences (or all items)", keys: "" },
+    Command { id: CommandId::CompareIgnoreHour, title: "Compare: ignore time differences of exactly one hour (or not)", keys: "" },
+    Command { id: CommandId::SelectDifferences, title: "Compare: select differences", keys: "" },
     Command { id: CommandId::CopyToClipboard, title: "Copy to clipboard", keys: "Ctrl+C" },
     Command { id: CommandId::CutToClipboard, title: "Cut to clipboard", keys: "Ctrl+X" },
     Command { id: CommandId::Paste, title: "Paste files from clipboard", keys: "Ctrl+V" },

@@ -11,6 +11,7 @@ use eframe::egui::{
     LayerId, Order, Painter, PointerButton, Pos2, Rect, Sense, Shape, Stroke, TextFormat, Ui,
 };
 use xcmd_core::columns::{can_hide, can_resize, MIN_WIDTH};
+use xcmd_core::compare::{self, Pair, Pairs, Side, State};
 use xcmd_core::listing::{split_ext, Columns, Listing, LoadState, Row, Sort};
 use xcmd_core::path;
 use xcmd_core::edit::LineEdit;
@@ -36,6 +37,8 @@ const CLICK: Sense = Sense::CLICK;
 /// readers announce the item under the cursor.
 const ROW: Sense = Sense::CLICK.union(Sense::DRAG).union(Sense::FOCUSABLE);
 pub const UP_NAME: &str = "..";
+/// Compare mode: how much further right the columns start, for the markers.
+const GUTTER: f32 = 10.0;
 /// Middle-button autoscroll: moving this far from where the button went down
 /// turns a press into a drag (same as egui's click distance, so a drag never
 /// also counts as a middle-click).
@@ -91,6 +94,13 @@ pub enum PanelAction {
     ChangeSearch,
     /// Search again, for a search whose items are no longer kept.
     SearchAgain,
+}
+
+/// Compare mode (Shift+F2): this tab is one side of the comparison, and
+/// lists the pairs (both panels list the same ones, row for row).
+pub struct CompareView {
+    pub side: Side,
+    pub pairs: Arc<Pairs>,
 }
 
 /// A place in a tab's history (Alt+← / Alt+→): a folder of a plugin, with
@@ -320,6 +330,11 @@ pub struct Panel {
     /// The next navigation shows this search (from the history), not the
     /// folder's items.
     pub next_search: Option<Arc<SearchSpec>>,
+    /// In compare mode: its side, and the rows both panels list.
+    pub compare: Option<CompareView>,
+    /// Scroll the list to this offset in the next frame (compare mode
+    /// keeps both lists at the same place).
+    force_scroll: Option<f32>,
 }
 
 impl Panel {
@@ -370,6 +385,8 @@ impl Panel {
             column_sets: ColumnSetMenu::default(),
             results: None,
             next_search: None,
+            compare: None,
+            force_scroll: None,
         }
     }
 
@@ -402,20 +419,73 @@ impl Panel {
             || (self.mounted && self.listing.path == self.sep)
     }
 
+    /// Compare mode lists ".." at the compared folders too: going up there
+    /// ends compare mode.
     fn up_offset(&self) -> usize {
-        usize::from(self.has_up())
+        if self.compare.is_some() { 1 } else { usize::from(self.has_up()) }
     }
 
     pub fn ui_len(&self) -> usize {
-        self.listing.len() + self.up_offset()
+        match &self.compare {
+            Some(c) => c.pairs.len() + 1,
+            None => self.listing.len() + self.up_offset(),
+        }
     }
 
+    /// The item at UI row `i`. In compare mode, None also for a row whose
+    /// item is only on the other side (a blank row here).
     pub fn item(&self, i: usize) -> Option<Item<'_>> {
         let up = self.up_offset();
         if i < up {
-            Some(Item::Up)
-        } else {
-            self.listing.get(i - up).map(Item::Row)
+            return Some(Item::Up);
+        }
+        match &self.compare {
+            Some(c) => c.pairs.get(i - up)?.on(c.side).and_then(|v| self.listing.get(v)).map(Item::Row),
+            None => self.listing.get(i - up).map(Item::Row),
+        }
+    }
+
+    /// Compare mode: the pair at UI row `i` (not "..").
+    pub fn pair_at(&self, i: usize) -> Option<&Pair> {
+        self.compare.as_ref()?.pairs.get(i.checked_sub(1)?)
+    }
+
+    /// The UI row of the item at view position `pos`.
+    fn ui_row(&self, pos: usize) -> Option<usize> {
+        match &self.compare {
+            Some(c) => c.pairs.pair_of(c.side, pos).map(|p| p + 1),
+            None => Some(pos + self.up_offset()),
+        }
+    }
+
+    /// Compare mode puts the cursor of both panels on the same row.
+    pub fn set_cursor_row(&mut self, i: usize) {
+        let i = i.min(self.ui_len().saturating_sub(1));
+        if i != self.cursor {
+            self.cursor = i;
+            self.anchor = None;
+            self.pending_select = None;
+            self.scroll_to_cursor = true;
+        }
+    }
+
+    /// Where the list is scrolled to.
+    pub fn scroll_offset(&self) -> f32 {
+        self.scroll_offset
+    }
+
+    /// Scrolls the list to `offset` in the next frame.
+    pub fn scroll_to(&mut self, offset: f32) {
+        self.force_scroll = Some(offset);
+        self.scroll_offset = offset;
+    }
+
+    /// Shows only the items `text` lets through (None: all), as the filter
+    /// box would; compare mode filters both panels the same way.
+    pub fn set_filter_text(&mut self, text: Option<String>) {
+        if self.filter != text {
+            self.filter = text;
+            self.apply_filter();
         }
     }
 
@@ -427,10 +497,10 @@ impl Panel {
     }
 
     pub(crate) fn select_name(&mut self, name: &str) -> bool {
-        let pos = if name == UP_NAME && self.has_up() {
+        let pos = if name == UP_NAME && self.up_offset() > 0 {
             Some(0)
         } else {
-            self.listing.position_of(name).map(|p| p + self.up_offset())
+            self.listing.position_of(name).and_then(|p| self.ui_row(p))
         };
         match pos {
             Some(p) => {
@@ -446,10 +516,13 @@ impl Panel {
 
     /// Re-sorts/filters the listing, keeping the cursor on the same item.
     pub fn refresh(&mut self) {
-        let keep = if self.pending_select.is_none() { self.cursor_name() } else { None };
+        // In compare mode the rows are the pairs, made again from the new
+        // view by the app, which also keeps the cursor on its pair.
+        let comparing = self.compare.is_some();
+        let keep = if self.pending_select.is_none() && !comparing { self.cursor_name() } else { None };
         self.listing.refresh_view();
         self.last_refresh = Instant::now();
-        if let Some(name) = self.pending_select.clone() {
+        if let (false, Some(name)) = (comparing, self.pending_select.clone()) {
             if self.select_name(&name) {
                 self.pending_select = None;
             }
@@ -614,8 +687,14 @@ impl Panel {
             return;
         };
         let up = self.up_offset();
-        let items = (0..self.listing.len()).filter_map(|i| self.listing.get(i)).map(|r| (r.entry.name.as_str(), r.entry.is_dir()));
-        let matches: Vec<usize> = query.find(items).into_iter().map(|p| p + up).collect();
+        // Compare mode: the names on either side.
+        let matches: Vec<usize> = match &self.compare {
+            Some(c) => query.find(c.pairs.items.iter().map(|p| (p.name.as_str(), p.is_dir))).into_iter().map(|p| p + 1).collect(),
+            None => {
+                let items = (0..self.listing.len()).filter_map(|i| self.listing.get(i)).map(|r| (r.entry.name.as_str(), r.entry.is_dir()));
+                query.find(items).into_iter().map(|p| p + up).collect()
+            }
+        };
         if !matches.is_empty() && !matches.contains(&self.cursor) {
             // A regular expression finds the next match after the cursor,
             // as in `less`; plain text the first one.
@@ -1083,7 +1162,10 @@ impl Panel {
         // Column header: the plugin's columns, laid out to fit.
         let cols_rect = Rect::from_min_size(pos2(outer.left(), header.bottom()), vec2(outer.width(), COLUMNS_H));
         let columns = self.listing.columns().clone();
-        let layout = ColLayout::new(cols_rect.width(), &columns);
+        // Compare mode: room at the left for the rows' markers.
+        let gutter = if self.compare.is_some() { GUTTER } else { 0.0 };
+        let layout = ColLayout::new(cols_rect.width() - gutter, &columns);
+        let layout = if gutter > 0.0 { layout.shifted(&vec![gutter; layout.cells.len()]) } else { layout };
         let (offsets, floating) = self.column_header(ui, idx, cols_rect, &layout, &columns, hover, theme, &mut actions);
         // While a header is moved, its column's values move with it and the
         // other columns' values slide aside with theirs.
@@ -1156,8 +1238,16 @@ impl Panel {
         // A search whose items are no longer kept: where the button that
         // runs it again goes (drawn over the list, after it).
         let mut search_again = None;
-        if self.listing.is_empty() {
+        // Compare mode lists the pairs: a message only when there are none.
+        let nothing = match &self.compare {
+            Some(c) => c.pairs.is_empty(),
+            None => self.listing.is_empty(),
+        };
+        if nothing {
+            let only_differences = self.compare.as_ref().is_some_and(|c| c.pairs.counts.same > 0);
             let msg = match &self.listing.state {
+                _ if only_differences => "No differences",
+                LoadState::Failed(_) if self.compare.is_some() && self.listing.missing => "Not on this side",
                 _ if self.results.as_ref().is_some_and(|r| r.expired) => "The items this search found are no longer kept",
                 _ if self.listing.stats().filtered > 0 && !self.listing.is_loading() => "Nothing matches the filter",
                 _ if self.results.as_ref().is_some_and(FindResults::is_running) => "Searching…",
@@ -1183,6 +1273,12 @@ impl Panel {
             let vh = if self.viewport_h > 0.0 { self.viewport_h } else { list_rect.height() };
             let max = (n as f32 * ROW_H - vh).max(0.0);
             scroll = scroll.vertical_scroll_offset((self.scroll_offset + autoscroll_speed * dt).clamp(0.0, max));
+        } else if let Some(off) = self.force_scroll.take() {
+            // Compare mode: where the other list is.
+            let vh = if self.viewport_h > 0.0 { self.viewport_h } else { list_rect.height() };
+            let max = (n as f32 * ROW_H - vh).max(0.0);
+            scroll = scroll.vertical_scroll_offset(off.clamp(0.0, max));
+            self.scroll_to_cursor = false;
         } else if self.scroll_to_cursor {
             let vh = if self.viewport_h > 0.0 { self.viewport_h } else { list_rect.height() };
             let y = self.cursor as f32 * ROW_H;
@@ -1712,6 +1808,9 @@ impl Panel {
     }
 
     fn footer_text(&self, theme: &Theme) -> (String, Color32) {
+        if self.compare.is_some() && self.listing.missing {
+            return (format!("Not on this side: {}", self.display_path()), theme.muted);
+        }
         if let LoadState::Failed(msg) = &self.listing.state {
             return (format!("Error: {msg}"), theme.error);
         }
@@ -1779,21 +1878,34 @@ impl Panel {
         stale_dim: bool,
         actions: &mut Vec<PanelAction>,
     ) {
+        // Compare mode: the pair this row is, and this panel's side of it.
+        let pair = self.pair_at(i).cloned();
+        let side = self.compare.as_ref().map_or(Side::Left, |c| c.side);
         // Collect what to draw (owned) so we can mutate `self` afterwards.
         let (name, is_dir, hidden, stale, cells, label) = match self.item(i) {
             Some(Item::Up) => (UP_NAME.to_owned(), true, false, false, Vec::new(), "Parent folder".to_owned()),
             Some(Item::Row(r)) => {
                 let cells: Vec<String> = layout.cells.iter().map(|cell| cell_text(cell, r, columns, layout.show_ext)).collect();
+                let label = accessible_label(r, columns);
                 (
                     r.entry.name.clone(),
                     r.entry.is_dir(),
                     r.entry.hidden,
                     stale_dim && !r.fresh,
                     cells,
-                    accessible_label(r, columns),
+                    match &pair {
+                        Some(p) => compare_label(label, p, side),
+                        None => label,
+                    },
                 )
             }
-            None => return,
+            // The item is only on the other side: a blank row here.
+            None => {
+                if let Some(p) = &pair {
+                    self.blank_row_ui(ui, panel_idx, i, count, active, hover, p, theme, actions);
+                }
+                return;
+            }
         };
 
         // Stable id per item, so focus stays on it while rows re-sort.
@@ -1807,6 +1919,25 @@ impl Panel {
 
         let row_rect = rect.shrink2(vec2(4.0, 1.0));
         let marked = name != UP_NAME && self.selected.contains(&name);
+        // Compare mode: deleted items are tinted on the left, new ones on
+        // the right (the gutter's marker says it without colour).
+        if let Some(p) = &pair {
+            let tint = match p.state {
+                State::Deleted if side == Side::Left => Some(theme.removed),
+                State::New if side == Side::Right => Some(theme.added),
+                State::Collision => Some(theme.changed),
+                _ => None,
+            };
+            if let Some(color) = tint {
+                let strength = match (p.provisional, theme.dark) {
+                    (true, true) => 0.07,
+                    (true, false) => 0.04,
+                    (false, true) => 0.16,
+                    (false, false) => 0.09,
+                };
+                painter.rect_filled(row_rect, 5.0, color.gamma_multiply(strength));
+            }
+        }
         // The selection's bar, drawn after the cursor (see below).
         let mut selection_edge = None;
         if marked {
@@ -1885,6 +2016,24 @@ impl Panel {
         let text_color = if marked { theme.selected_text } else if dim { theme.muted } else { theme.text };
         let meta_color = if marked { theme.selected_text } else { theme.muted };
         let meta_font = FontId::proportional(12.5);
+        // Compare mode: the cells that differ are highlighted, and the newer
+        // time is drawn in the text colour (the other in the usual muted one).
+        let (size_col, time_col) = (compare::size_column(columns), compare::time_column(columns));
+        let (size_differs, time_differs) = pair.as_ref().map_or((false, false), |p| (p.size_differs, p.time_differs));
+        let newer_here = pair.as_ref().is_some_and(|p| p.newer == Some(side));
+        if size_differs || time_differs {
+            let tint = theme.changed.gamma_multiply(if theme.dark { 0.24 } else { 0.14 });
+            for cell in &layout.cells {
+                let differs = cell.col.is_some() && ((size_differs && cell.col == size_col) || (time_differs && cell.col == time_col));
+                if differs {
+                    let r = Rect::from_min_max(pos2(left + cell.x0 - 4.0, row_rect.top() + 1.0), pos2(left + cell.x1 + 4.0, row_rect.bottom() - 1.0));
+                    painter.rect_filled(r, 3.0, tint);
+                }
+            }
+        }
+        if let Some(p) = &pair {
+            gutter_marker(&painter, rect, p, theme);
+        }
 
         // Where the name was cut short (…), if it was: the full name shows
         // on hover there.
@@ -1904,9 +2053,11 @@ impl Panel {
                 return;
             }
             let Some(text) = cells.get(c).filter(|t| !t.is_empty()) else { return };
-            let g = elide_end(ui, text, meta_font.clone(), meta_color, x1 - x0);
+            let strong = newer_here && !marked && cell.col.is_some() && cell.col == time_col;
+            let color = if strong { theme.text } else { meta_color };
+            let g = elide_end(ui, text, meta_font.clone(), color, x1 - x0);
             let x = if cell.kind.right_aligned() { x1 - g.size().x } else { x0 };
-            painter.galley(pos2(x, cy - g.size().y / 2.0), g, meta_color);
+            painter.galley(pos2(x, cy - g.size().y / 2.0), g, color);
         };
         for (c, cell) in layout.cells.iter().enumerate() {
             if Some(c) != floating {
@@ -1963,6 +2114,122 @@ impl Panel {
             actions.push(PanelAction::Focus);
             actions.push(PanelAction::OpenInNewTab);
         }
+    }
+}
+
+impl Panel {
+    /// Compare mode: a row whose item is only on the other side. Blank and
+    /// hatched; it takes the cursor and clicks like any row (Enter on a
+    /// folder's blank row enters it on both sides).
+    #[allow(clippy::too_many_arguments)]
+    fn blank_row_ui(
+        &mut self,
+        ui: &mut Ui,
+        panel_idx: usize,
+        i: usize,
+        count: usize,
+        active: bool,
+        hover: bool,
+        pair: &Pair,
+        theme: &Theme,
+        actions: &mut Vec<PanelAction>,
+    ) {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+        let resp = ui.interact(rect, Id::unique(("xcmd-blank-row", panel_idx, self.uid, &pair.name, pair.is_dir)), ROW);
+        let painter = ui.painter_at(rect);
+        let row_rect = rect.shrink2(vec2(4.0, 1.0));
+        hatch(&painter, row_rect, theme.border);
+        let is_cursor = i == self.cursor;
+        if is_cursor {
+            self.cursor_row_id = Some(resp.id);
+        }
+        if is_cursor && active {
+            let cursor_rect = row_rect.expand2(vec2(0.0, 1.0));
+            painter.rect_stroke(cursor_rect, 5.0, Stroke::new(1.5_f32, theme.accent), egui::StrokeKind::Inside);
+        } else if is_cursor {
+            painter.rect_filled(row_rect, 5.0, theme.selection_inactive);
+        } else if hover && resp.hovered() {
+            painter.rect_filled(row_rect, 5.0, theme.hover);
+        }
+        gutter_marker(&painter, rect, pair, theme);
+        let what = if pair.is_dir { "folder" } else { "item" };
+        let label = match pair.state {
+            State::New => format!("{}, {what} only in the right folder, new", pair.name),
+            State::Deleted => format!("{}, {what} only in the left folder, deleted", pair.name),
+            _ => format!("{}, {what} only on the other side", pair.name),
+        };
+        ui.ctx().accesskit_node_builder(resp.id, |b| {
+            b.set_role(accesskit::Role::ListBoxOption);
+            b.set_label(label);
+            b.set_position_in_set(i + 1);
+            b.set_size_of_set(count);
+            b.add_action(accesskit::Action::Click);
+        });
+        if self.swallow_click || self.autoscroll.is_some_and(|a| a.scrolling()) {
+            return;
+        }
+        if resp.clicked() || resp.double_clicked() {
+            self.cursor = i;
+            self.anchor = None;
+            self.pending_select = None;
+            actions.push(PanelAction::Focus);
+        }
+        if resp.double_clicked() {
+            actions.push(PanelAction::Activate);
+        }
+    }
+}
+
+/// Compare mode: the pair's marker (− + ~ !) at the row's left edge, so its
+/// state shows without relying on colour.
+fn gutter_marker(painter: &Painter, rect: Rect, pair: &Pair, theme: &Theme) {
+    let marker = pair.state.marker();
+    if marker.is_empty() {
+        return;
+    }
+    let color = match pair.state {
+        _ if pair.provisional => theme.faint,
+        State::New => theme.added,
+        State::Deleted => theme.removed,
+        _ => theme.changed,
+    };
+    painter.text(pos2(rect.left() + GUTTER - 1.0, rect.center().y), Align2::CENTER_CENTER, marker, FontId::proportional(12.5), color);
+}
+
+/// Diagonal lines across a blank row (an item only on the other side).
+fn hatch(painter: &Painter, r: Rect, color: Color32) {
+    let painter = painter.with_clip_rect(r.intersect(painter.clip_rect()));
+    let stroke = Stroke::new(1.0_f32, color);
+    let step = 8.0;
+    let mut x = r.left() - r.height();
+    while x < r.right() {
+        painter.line_segment([pos2(x, r.bottom()), pos2(x + r.height(), r.top())], stroke);
+        x += step;
+    }
+}
+
+/// What a screen reader says for a row in compare mode: the item, then how
+/// it compares ("changed: size, modified, newer here").
+fn compare_label(label: String, pair: &Pair, side: Side) -> String {
+    match pair.state {
+        State::Same => format!("{label}, same"),
+        State::Changed => {
+            let mut what = Vec::new();
+            if pair.size_differs {
+                what.push("size");
+            }
+            if pair.time_differs {
+                what.push("modified");
+            }
+            let newer = match pair.newer {
+                Some(s) if s == side => ", newer here",
+                Some(_) => ", older here",
+                None => "",
+            };
+            format!("{label}, changed: {}{newer}", what.join(" and "))
+        }
+        _ if pair.provisional => format!("{label}, only on this side so far"),
+        state => format!("{label}, {}", state.describe()),
     }
 }
 

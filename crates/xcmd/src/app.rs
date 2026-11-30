@@ -37,6 +37,8 @@ use crate::status::{Popup, StatusAction, StatusBar, StatusView, TaskId, TaskInfo
 use crate::theme::{Theme, ThemeMode};
 use crate::viewer::{self, Look, Viewer, ViewerWindow};
 
+mod compare_mode;
+
 /// Listing cache limits: number of folders and estimated memory of their
 /// rows (roughly 150–250 bytes per item, so ~600k items).
 const CACHE_DIRS: usize = 400;
@@ -651,6 +653,10 @@ pub struct XcmdApp {
     terminal_windows: Vec<TerminalWindow>,
     /// Numbers their windows (each window needs its own id).
     next_terminal_window: u64,
+    /// Compare mode (Shift+F2), while on.
+    compare: Option<compare_mode::Compare>,
+    /// Compare mode itself is moving its tabs (other navigation ends it).
+    compare_nav: bool,
 }
 
 /// Finds the local plugin: the standalone executable next to xcmd if
@@ -857,6 +863,8 @@ impl XcmdApp {
             terminal_start_error: None,
             terminal_windows: Vec::new(),
             next_terminal_window: 0,
+            compare: None,
+            compare_nav: false,
         };
         for (side, path) in start {
             app.navigate(side, path, None);
@@ -1337,6 +1345,14 @@ impl XcmdApp {
     }
 
     fn navigate_plugin(&mut self, idx: usize, tab: usize, plugin: usize, path: String, base: Option<String>, select: Option<String>) {
+        // Going anywhere else in a compared tab ends compare mode (reading
+        // its folder again doesn't).
+        if !self.compare_nav && self.compared(self.sides[idx].tabs[tab].uid) {
+            let p = &self.sides[idx].tabs[tab];
+            if p.plugin != plugin || p.listing.path != path || base.is_some() || p.results.is_some() || p.next_search.is_some() {
+                self.end_compare();
+            }
+        }
         let Some(host) = &self.hosts[plugin] else {
             self.sides[idx].tabs[tab].history_nav = false;
             self.sides[idx].tabs[tab].next_search = None;
@@ -1771,6 +1787,9 @@ impl XcmdApp {
     }
 
     fn open_at_cursor(&mut self, idx: usize) {
+        if self.compare_open(idx) {
+            return;
+        }
         if let Some(name) = self.panel(idx).cursor_name().filter(|n| self.found_in_archive(idx, n)) {
             return self.open_in_archive(idx, &name);
         }
@@ -2334,7 +2353,10 @@ impl XcmdApp {
             }
         }
         let current = enabled.then(|| (self.panel(self.active).uid, self.panel(self.active).listing.path.clone()));
-        if current != self.terminal_panel {
+        // A folder that isn't there (compare mode shows where it would be):
+        // the shell can't go there, and stays where it is.
+        let missing = self.panel(self.active).listing.missing;
+        if current != self.terminal_panel && !missing {
             self.terminal_panel = current.clone();
             if let (Some((_, path)), Some(terminal)) = (&current, &mut self.terminal) {
                 terminal.pending = Some(path.clone());
@@ -2351,7 +2373,7 @@ impl XcmdApp {
         }
         let error = terminal.error.take();
         if let Some(path) = path {
-            if self.panel(self.active).listing.path != path {
+            if self.panel(self.active).listing.path != path && !missing {
                 self.terminal_panel = Some((self.panel(self.active).uid, path.clone()));
                 self.navigate(self.active, path, None);
             }
@@ -2500,6 +2522,9 @@ impl XcmdApp {
     fn go_up(&mut self, idx: usize) {
         if self.panel(idx).in_search() {
             return self.leave_search(idx);
+        }
+        if self.compared(self.panel(idx).uid) {
+            return self.compare_up();
         }
         let p = self.panel(idx);
         let cur = p.listing.path.clone();
@@ -2785,6 +2810,9 @@ impl XcmdApp {
                             // Gone: drop its rows and everything cached below it.
                             p.listing.clear_rows();
                             p.listing.fail(message);
+                            // (Compare mode tells a folder that isn't there
+                            // from one it can't read.)
+                            p.listing.missing = code.as_deref() == Some(code::NOT_FOUND);
                             p.refresh();
                             let (plugin, dir) = (p.plugin, p.listing.path.clone());
                             let prefix = path::join(&dir, "", &p.sep);
@@ -5151,12 +5179,17 @@ impl XcmdApp {
                 self.status.close();
                 self.palette.open_goto(&self.sides[a].cur().listing.path);
             }
+            CommandId::Refresh if self.compare.is_some() => self.compare_refresh(),
             CommandId::Refresh => self.refresh(a),
             CommandId::Copy => self.start_transfer(ctx, Op::Copy, false),
             CommandId::Move => self.start_transfer(ctx, Op::Move, false),
             CommandId::CopyHere => self.start_transfer(ctx, Op::Copy, true),
             CommandId::MoveHere => self.start_transfer(ctx, Op::Move, true),
             CommandId::CalcSizes => self.calculate_sizes_command(),
+            CommandId::Compare => self.toggle_compare(),
+            CommandId::CompareOnlyDifferences | CommandId::CompareIgnoreHour | CommandId::SelectDifferences => {
+                self.compare_command(cmd)
+            }
             CommandId::CopyToClipboard => self.copy_to_clipboard(false),
             CommandId::CutToClipboard => self.copy_to_clipboard(true),
             CommandId::Paste => self.paste(ctx, true),
@@ -5686,6 +5719,9 @@ impl XcmdApp {
                         r.stop();
                     } else if p.in_search() {
                         self.leave_search(a);
+                    } else if self.compare.is_some() {
+                        // Last: nothing else for Esc to do.
+                        self.end_compare();
                     }
                 }
                 KeyAction::Run(c) => self.run(ctx, c),
@@ -6224,6 +6260,7 @@ impl eframe::App for XcmdApp {
                 ctx.request_repaint_after(wait);
             }
         }
+        self.sync_compare();
         if let Some((_, at)) = &self.toast {
             let left = Duration::from_secs(4).saturating_sub(at.elapsed());
             if left.is_zero() {
@@ -6238,6 +6275,7 @@ impl eframe::App for XcmdApp {
         }
         self.wheel_zoom(ctx);
         self.handle_keys(ctx);
+        self.sync_compare();
         self.cancel_moved_mounts();
         self.follow_cursor();
         let theme = self.theme.clone();
@@ -6375,6 +6413,9 @@ impl eframe::App for XcmdApp {
         let mut split = self.settings.split;
         let drives_side = self.drives.side();
         let mut drive_buttons = self.drive_buttons;
+        let compared = self.compare.as_ref().map(|_| [self.panel(0).uid, self.panel(1).uid]);
+        let compare_bar = if self.terminal_expanded { None } else { self.compare_bar_view() };
+        let mut bar_actions = Vec::new();
         {
             let terminal_expanded = self.terminal_expanded;
             egui::CentralPanel::default()
@@ -6391,7 +6432,13 @@ impl eframe::App for XcmdApp {
                     let pane = &mut self.pane;
                     // Two panels with a splitter in the gap between them: drag it
                     // to resize, double-click it to make them equal again.
-                    let full = ui.available_rect_before_wrap();
+                    let mut full = ui.available_rect_before_wrap();
+                    // Compare mode's bar, below the panels.
+                    if let Some(view) = &compare_bar {
+                        let bar = Rect::from_min_max(pos2(full.left(), full.bottom() - compare_mode::BAR_H), full.max);
+                        full.max.y = bar.top();
+                        bar_actions = compare_mode::compare_bar(ui, bar, view, &theme);
+                    }
                     let gap = 4.0;
                     let avail = (full.width() - gap).max(0.0);
                     let min_w = MIN_PANEL_W.min(avail / 2.0);
@@ -6454,7 +6501,7 @@ impl eframe::App for XcmdApp {
                             .iter()
                             .map(|t| TabInfo {
                                 icon: t.root_icon().map(|name| crate::tabs::RootIcon::from_name(Some(name))),
-                                label: t.tab_label(),
+                                label: if compared.is_some_and(|c| c.contains(&t.uid)) { format!("⇄ {}", t.tab_label()) } else { t.tab_label() },
                                 path: t.display_path(),
                                 loading: (t.listing.is_loading() && !t.needs_load) || mounting.contains_key(&t.uid),
                                 drop_ok: dragged.as_ref().is_some_and(|d| t.can_accept_drop(d)),
@@ -6514,6 +6561,9 @@ impl eframe::App for XcmdApp {
         }
         if let Some(action) = terminal_action {
             self.terminal_action(ctx, action);
+        }
+        for a in bar_actions {
+            self.compare_bar_action(a);
         }
         if self.cancel_moved_mounts() {
             ctx.request_repaint();
@@ -6623,6 +6673,10 @@ impl eframe::App for XcmdApp {
         }
 
         self.finish_mounts_after_input(ctx);
+        // Clicks and scrolling in either compared list, for the other one.
+        if self.sync_compare() {
+            ctx.request_repaint();
+        }
         if self.follow_cursor() {
             ctx.request_repaint();
         }
@@ -6927,6 +6981,7 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
         Key::Space => T(false),
         Key::Escape => KeyAction::Escape,
         Key::F1 => R(C::ShowPalette),
+        Key::F2 if m.shift => R(C::Compare),
         Key::F2 => R(C::Rename),
         Key::F3 if m.shift => R(C::QuickView),
         Key::F3 => R(C::View),
@@ -9452,6 +9507,7 @@ mod key_tests {
         assert!(matches!(key_action(Key::F6, shift), Some(KeyAction::Run(CommandId::MoveHere))));
         assert!(matches!(key_action(Key::F5, shift), Some(KeyAction::Run(CommandId::CopyHere))));
         assert!(matches!(key_action(Key::F2, none), Some(KeyAction::Run(CommandId::Rename))));
+        assert!(matches!(key_action(Key::F2, Modifiers::SHIFT), Some(KeyAction::Run(CommandId::Compare))));
         assert!(matches!(key_action(Key::F6, none), Some(KeyAction::Run(CommandId::Move))));
         assert!(matches!(key_action(Key::F5, none), Some(KeyAction::Run(CommandId::Copy))));
         assert!(matches!(key_action(Key::R, ctrl()), Some(KeyAction::Run(CommandId::Refresh))));
@@ -9549,6 +9605,142 @@ mod key_tests {
         assert!(transfer_check(Op::Move, &rules, "/", "", &names, &folders, "", Some("papers"), true).is_ok());
         assert!(transfer_check(Op::Move, &rules, "/", "", &names, &folders, "/docs/sub", Some("docs"), true).is_err());
         assert!(transfer_check(Op::Move, &rules, "/", "/a", &names, &folders, "", Some("docs"), true).is_ok());
+    }
+
+    #[test]
+    fn compare_mode_lists_both_folders_as_one_and_moves_them_together() {
+        let (before, after) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let write = |d: &std::path::Path, name: &str, text: &str| std::fs::write(d.join(name), text).unwrap();
+        for d in [before.path(), after.path()] {
+            std::fs::create_dir(d.join("src")).unwrap();
+            write(d, "same.txt", "x");
+        }
+        std::fs::create_dir(after.path().join("docs")).unwrap();
+        write(before.path(), "gone.txt", "x");
+        write(after.path(), "new.txt", "x");
+        write(before.path(), "grew.txt", "x");
+        write(after.path(), "grew.txt", "xyz");
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local-files")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        let (b, a) = (before.path().to_str().unwrap().to_owned(), after.path().to_str().unwrap().to_owned());
+        app.navigate(0, b, None);
+        app.navigate(1, a, None);
+        finish_requests(&mut app);
+        // As the plugin wrote them.
+        let (b, a) = (app.panel(0).listing.path.clone(), app.panel(1).listing.path.clone());
+        app.active = 0;
+        app.toggle_compare();
+        let shown = |app: &XcmdApp| -> Vec<String> {
+            let pairs = &app.panel(0).compare.as_ref().expect("compare mode").pairs;
+            pairs.items.iter().map(|p| format!("{}{}", p.state.marker(), p.name)).collect()
+        };
+        assert_eq!(shown(&app), ["+docs", "src", "−gone.txt", "~grew.txt", "+new.txt", "same.txt"]);
+        // Row for row: blank where a side has no item.
+        assert_eq!(app.panel(0).ui_len(), app.panel(1).ui_len());
+        let row = |app: &XcmdApp, name: &str, dir: bool| app.panel(0).compare.as_ref().unwrap().pairs.find(name, dir).unwrap() + 1;
+        let docs = row(&app, "docs", true);
+        assert!(app.panel(0).item(docs).is_none() && app.panel(1).item(docs).is_some());
+        assert!(app.panel(1).item(row(&app, "gone.txt", false)).is_none());
+        // One cursor.
+        app.panel_mut(0).move_cursor(Move::Down);
+        app.panel_mut(0).move_cursor(Move::Down);
+        app.sync_compare();
+        assert_eq!((app.panel(0).cursor, app.panel(1).cursor), (2, 2));
+
+        // A folder only on the right, entered from the left's blank row:
+        // both sides go there.
+        app.panel_mut(0).set_cursor_row(docs);
+        app.sync_compare();
+        app.open_at_cursor(0);
+        finish_requests(&mut app);
+        app.sync_compare();
+        assert!(app.compare.is_some());
+        assert!(app.panel(0).listing.missing, "not on the left");
+        assert!(app.panel(1).listing.path.ends_with("docs"));
+        assert!(app.panel(0).listing.path.ends_with("docs"));
+        // Up: both, with the cursor on the folder they came from.
+        app.go_up(1);
+        finish_requests(&mut app);
+        app.sync_compare();
+        assert_eq!((app.panel(0).listing.path.as_str(), app.panel(1).listing.path.as_str()), (b.as_str(), a.as_str()));
+        assert_eq!(app.panel(0).pair_at(app.panel(0).cursor).map(|p| p.name.as_str()), Some("docs"));
+        assert_eq!(app.panel(1).cursor, app.panel(0).cursor);
+
+        // Swapped panels: still comparing, the other way round.
+        app.run(&ctx, CommandId::SwapPanels);
+        app.sync_compare();
+        assert_eq!(shown(&app), ["−docs", "src", "+gone.txt", "~grew.txt", "−new.txt", "same.txt"]);
+        app.run(&ctx, CommandId::SwapPanels);
+        app.sync_compare();
+
+        // Only differences.
+        app.compare_command(CommandId::CompareOnlyDifferences);
+        assert_eq!(shown(&app), ["+docs", "−gone.txt", "~grew.txt", "+new.txt"]);
+        app.compare_command(CommandId::SelectDifferences);
+        assert!(app.panel(0).selected.contains("gone.txt") && app.panel(1).selected.contains("new.txt"));
+        assert!(!app.panel(0).selected.contains("grew.txt"), "same time, only the size differs");
+
+        // Up from the compared folders: compare mode ends, nobody moves.
+        app.go_up(0);
+        assert!(app.compare.is_none());
+        assert!(app.panel(0).compare.is_none() && app.panel(1).compare.is_none());
+        assert_eq!(app.panel(0).listing.path, b);
+
+        // Going elsewhere in a compared tab ends it too.
+        app.toggle_compare();
+        assert!(app.compare.is_some());
+        let sep = app.panel(0).sep.clone();
+        app.navigate(0, path::join(&b, "src", &sep), None);
+        assert!(app.compare.is_none());
+        finish_requests(&mut app);
+        // As does another tab.
+        app.navigate(0, b.clone(), None);
+        finish_requests(&mut app);
+        app.toggle_compare();
+        app.run(&ctx, CommandId::NewTab);
+        app.sync_compare();
+        assert!(app.compare.is_none());
+        assert!(app.sides[0].tabs.iter().all(|t| t.compare.is_none()));
+    }
+
+    #[test]
+    fn compare_mode_goes_on_in_the_parents_of_folders_of_the_same_name() {
+        // Two copies of a tree: …/x/proj and …/y/proj.
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for d in [one.path(), two.path()] {
+            std::fs::create_dir_all(d.join("proj").join("src")).unwrap();
+        }
+        std::fs::write(one.path().join("only-here.txt"), "x").unwrap();
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local-files")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.navigate(0, one.path().join("proj").to_str().unwrap().to_owned(), None);
+        app.navigate(1, two.path().join("proj").to_str().unwrap().to_owned(), None);
+        finish_requests(&mut app);
+        let parents = [0, 1].map(|s| app.panel(s).listing.parent.clone().unwrap());
+        app.toggle_compare();
+        // Up from proj and proj: their parents, with the cursor on proj.
+        app.go_up(0);
+        finish_requests(&mut app);
+        app.sync_compare();
+        assert!(app.compare.is_some());
+        assert_eq!([app.panel(0).listing.path.clone(), app.panel(1).listing.path.clone()], parents);
+        assert_eq!(app.panel(0).pair_at(app.panel(0).cursor).map(|p| (p.name.as_str(), p.is_dir)), Some(("proj", true)));
+        let pairs = &app.panel(0).compare.as_ref().unwrap().pairs;
+        assert_eq!(pairs.counts.deleted, 1, "only-here.txt");
+        // Into proj and back out: still compared, from the parents now.
+        app.open_at_cursor(0);
+        finish_requests(&mut app);
+        app.go_up(0);
+        finish_requests(&mut app);
+        app.sync_compare();
+        assert!(app.compare.is_some());
+        assert_eq!(app.panel(1).listing.path, parents[1]);
+        // The temporary folders' names differ: up from there ends it, in place.
+        app.go_up(0);
+        assert!(app.compare.is_none());
+        assert_eq!(app.panel(0).listing.path, parents[0]);
     }
 }
 

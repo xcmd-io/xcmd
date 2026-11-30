@@ -8,6 +8,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 use xcmd_protocol::{ColumnDef, ColumnType, DetailItem, Entry, NameRules, PluginInfo, Value};
@@ -215,6 +216,13 @@ pub struct Listing {
     /// Where the initial rows came from: `None` = nothing cached,
     /// `Some(true)` = a complete earlier read, `Some(false)` = a partial one.
     pub cached: Option<bool>,
+    /// The folder doesn't exist (the plugin answered `not_found`): there is
+    /// nothing in it, which compare mode tells apart from not being able
+    /// to read it.
+    pub missing: bool,
+    /// Changes each time the view is rebuilt, so what was worked out from
+    /// view positions (compare mode's pairs) knows when to work it out again.
+    generation: u64,
 }
 
 impl Listing {
@@ -247,6 +255,8 @@ impl Listing {
             filter: None,
             stats: Stats::default(),
             cached: cached_flag,
+            missing: false,
+            generation: 0,
         };
         l.refresh_view();
         l
@@ -319,6 +329,12 @@ impl Listing {
 
     pub fn stats(&self) -> Stats {
         self.stats
+    }
+
+    /// Changes whenever the view (what `get` returns at each position) may
+    /// have changed.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// The sort column, if it is a lazy one (its values come from `details`).
@@ -518,6 +534,10 @@ impl Listing {
         }
         self.stats = stats;
         self.dirty = false;
+        // Unique across listings: a new listing (another folder) never has
+        // the number an old one had.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.generation = NEXT.fetch_add(1, AtomicOrdering::Relaxed);
     }
 
     /// Copies the rows into a cache entry (used when another panel shows
@@ -587,6 +607,67 @@ fn compare(a: &Row, b: &Row, by: &SortBy, columns: &Columns, descending: bool) -
     // are always listed by name, A to Z.
     let primary = if descending { primary.reverse() } else { primary };
     primary.then_with(by_name)
+}
+
+/// One sort order for the rows of two listings together, each row with its
+/// own listing's columns (compare mode lists both folders' items as one
+/// list). Ordered as a listing orders its rows: folders first, the column
+/// in its direction, then by name.
+pub struct CrossSort {
+    by: CrossBy,
+    column: String,
+    /// The column's type, where the deciding listing has it: a listing
+    /// without a column of that key uses its first column of that type
+    /// (another plugin's Size column may have another key).
+    kind: Option<ColumnType>,
+    descending: bool,
+}
+
+#[derive(Clone, Copy)]
+enum CrossBy {
+    Name,
+    Ext,
+    /// A column's values (each listing has its own column of that key).
+    Value,
+}
+
+impl CrossSort {
+    /// What `sort` means is decided once, from the first listing's columns
+    /// (or the second's, if only that one has the column), so that every
+    /// two rows compare the same way: the order is total.
+    pub fn new(sort: &Sort, a: &Columns, b: &Columns) -> Self {
+        let resolve = |c: &Columns| match SortBy::resolve(sort, c) {
+            SortBy::Name => CrossBy::Name,
+            SortBy::Ext => CrossBy::Ext,
+            SortBy::Column(_) => CrossBy::Value,
+        };
+        let decides = if a.find(&sort.column).is_some() || b.find(&sort.column).is_none() { a } else { b };
+        let kind = decides.find(&sort.column).map(|c| decides.defs[c].kind);
+        CrossSort { by: resolve(decides), column: sort.column.clone(), kind, descending: sort.descending }
+    }
+
+    fn value<'a>(&self, row: &'a Row, columns: &Columns) -> Option<&'a Value> {
+        let c = columns.find(&self.column).or_else(|| columns.of_type(self.kind?))?;
+        match columns.defs[c].kind {
+            ColumnType::Name | ColumnType::Ext => None,
+            _ => columns.value(row, c),
+        }
+    }
+
+    pub fn cmp(&self, a: &Row, ca: &Columns, b: &Row, cb: &Columns) -> Ordering {
+        let (da, db) = (a.entry.is_dir(), b.entry.is_dir());
+        if da != db {
+            return if da { Ordering::Less } else { Ordering::Greater };
+        }
+        let by_name = || natural_cmp(&a.key, &b.key).then_with(|| a.entry.name.cmp(&b.entry.name));
+        let primary = match self.by {
+            CrossBy::Name => by_name(),
+            CrossBy::Ext => natural_cmp(a.ext(), b.ext()),
+            CrossBy::Value => compare_values(self.value(a, ca), self.value(b, cb)),
+        };
+        let primary = if self.descending { primary.reverse() } else { primary };
+        primary.then_with(by_name)
+    }
 }
 
 /// Missing values first; numbers by value; text (and versions) naturally,
