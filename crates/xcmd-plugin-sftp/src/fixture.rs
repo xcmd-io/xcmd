@@ -66,6 +66,8 @@ impl CredentialBuilderApi for TestCredentials {
 #[derive(Clone, Default)]
 struct Fixture {
     files: Arc<Mutex<BTreeMap<String, Option<Vec<u8>>>>>,
+    /// Modification times set with `setstat` (others are 1).
+    times: Arc<Mutex<BTreeMap<String, u32>>>,
     passwords: Arc<AtomicUsize>,
     reads: Arc<AtomicUsize>,
     shell_commands: Arc<Mutex<Vec<String>>>,
@@ -270,6 +272,16 @@ fn attrs(data: &Option<Vec<u8>>) -> FileAttributes {
     }
 }
 
+impl Fs {
+    fn attrs_of(&self, path: &str, data: &Option<Vec<u8>>) -> FileAttributes {
+        let mut attrs = attrs(data);
+        if let Some(&mtime) = self.fixture.times.lock().unwrap().get(path) {
+            attrs.mtime = Some(mtime);
+        }
+        attrs
+    }
+}
+
 fn path(handle: &SftpHandle) -> String {
     String::from_utf8(handle.as_bytes().to_vec()).unwrap()
 }
@@ -355,7 +367,7 @@ impl russh_sftp::server::Handler for Fs {
         let files = self.fixture.files.lock().unwrap();
         Ok(Attrs {
             id,
-            attrs: attrs(files.get(&path).ok_or(StatusCode::NoSuchFile)?),
+            attrs: self.attrs_of(&path, files.get(&path).ok_or(StatusCode::NoSuchFile)?),
         })
     }
     async fn lstat(&mut self, id: u32, path: String) -> std::result::Result<Attrs, StatusCode> {
@@ -396,7 +408,7 @@ impl russh_sftp::server::Handler for Fs {
             .iter()
             .filter_map(|(p, data)| {
                 let name = p.strip_prefix(&prefix)?;
-                (!name.is_empty() && !name.contains('/')).then(|| File::new(name, attrs(data)))
+                (!name.is_empty() && !name.contains('/')).then(|| File::new(name, self.attrs_of(p, data)))
             })
             .collect();
         Ok(Name { id, files: entries })
@@ -425,7 +437,25 @@ impl russh_sftp::server::Handler for Fs {
             return Err(StatusCode::Failure);
         }
         let data = files.remove(&from).ok_or(StatusCode::NoSuchFile)?;
+        let mut times = self.fixture.times.lock().unwrap();
+        if let Some(mtime) = times.remove(&from) {
+            times.insert(to.clone(), mtime);
+        }
         files.insert(to, data);
+        Ok(ok(id))
+    }
+    async fn setstat(
+        &mut self,
+        id: u32,
+        path: String,
+        attrs: FileAttributes,
+    ) -> std::result::Result<Status, StatusCode> {
+        if !self.fixture.files.lock().unwrap().contains_key(&path) {
+            return Err(StatusCode::NoSuchFile);
+        }
+        if let Some(mtime) = attrs.mtime {
+            self.fixture.times.lock().unwrap().insert(path, mtime);
+        }
         Ok(ok(id))
     }
     async fn remove(&mut self, id: u32, path: String) -> std::result::Result<Status, StatusCode> {
@@ -737,7 +767,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
         );
         let mut stage = NamedTempFile::new().unwrap();
         stage.write_all(b"uploaded").unwrap();
-        upload(&session.sftp, "/upload", &mut stage, &job)
+        upload(&session.sftp, "/upload", &mut stage, Some(1_600_000_000), &job)
             .await
             .unwrap();
         assert_eq!(
@@ -745,7 +775,12 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             Some(b"uploaded".as_slice())
         );
         assert_eq!(
-            upload(&session.sftp, "/upload", &mut stage, &job)
+            session.sftp.metadata("/upload").await.unwrap().mtime,
+            Some(1_600_000_000),
+            "An upload keeps the given modification time"
+        );
+        assert_eq!(
+            upload(&session.sftp, "/upload", &mut stage, None, &job)
                 .await
                 .unwrap_err()
                 .code,
@@ -754,7 +789,14 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
         copy_tree(&session.sftp, "/upload".into(), "/copy".into(), &job)
             .await
             .unwrap();
+        assert_eq!(fixture.times.lock().unwrap().get("/copy"), Some(&1_600_000_000));
         session.sftp.create_dir("/folder").await.unwrap();
+        set_times(&session.sftp, "/folder", 1_500_000_000).await.unwrap();
+        assert_eq!(fixture.times.lock().unwrap().get("/folder"), Some(&1_500_000_000));
+        assert_eq!(
+            set_times(&session.sftp, "/folder", -1).await.unwrap_err().code,
+            code::UNSUPPORTED
+        );
         session.sftp.rename("/copy", "/folder/copy").await.unwrap();
         delete_tree(&session.sftp, "/folder".into(), &job)
             .await

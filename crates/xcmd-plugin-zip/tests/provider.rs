@@ -334,7 +334,7 @@ fn reads_and_mounts_an_entry_larger_than_256_mib() {
 
     let destination = tempfile::tempdir().unwrap();
     let extracted = destination.path().join("inner.zip");
-    xcmd_core::transfer::create_local(&extracted, &mut source, &cancelled).unwrap();
+    xcmd_core::transfer::create_local(&extracted, &mut source, None, &cancelled).unwrap();
     assert_eq!(std::fs::metadata(&extracted).unwrap().len(), size);
     inner.seek(SeekFrom::Start(0)).unwrap();
     let mut extracted = std::fs::File::open(extracted).unwrap();

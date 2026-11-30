@@ -601,6 +601,7 @@ fn staged_writes_are_conditional_and_reject_invalid_sequences() {
             path: format!("/@default/bucket/{path}"),
             size,
             revision,
+            mtime: None,
         })
         .unwrap();
         assert!(matches!(collect(&host, id, None).last(), Some(Response::WriteReady { offset: 0, .. })));
@@ -680,6 +681,7 @@ fn staged_writes_use_conditional_multipart_completion() {
         path: "/@default/bucket/large.zip".into(),
         size: size as u64,
         revision: Some(etag(b"old")),
+        mtime: None,
     })
     .unwrap();
     assert!(matches!(collect(&host, transaction, None).last(), Some(Response::WriteReady { offset: 0, .. })));

@@ -176,6 +176,8 @@ pub fn run() {
             | Request::ContainerRead { id, .. } | Request::ContainerAbort { id, .. }
             | Request::RemoveIfRevision { id, .. } | Request::RemoveEmptyDir { id, .. } =>
                 send(&Response::error(id, code::UNSUPPORTED, "unsupported operation \"write\"")),
+            Request::SetMtime { id, .. } =>
+                send(&Response::error(id, code::UNSUPPORTED, "unsupported operation \"set_mtime\"")),
             Request::Unknown { id, op } => {
                 send(&Response::error(id, code::UNSUPPORTED, format!("unsupported operation {op:?}")))
             }

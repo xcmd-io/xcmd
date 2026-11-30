@@ -141,6 +141,7 @@ fn main() -> io::Result<()> {
                 path,
                 size,
                 revision,
+                ..
             } => match s3::stage_write(&writes, id, path, size, revision) {
                 Ok(()) => send(Response::WriteReady { id, offset: 0 }),
                 Err(error) => send(error.response(id)),

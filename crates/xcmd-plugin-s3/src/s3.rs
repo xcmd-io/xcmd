@@ -2279,7 +2279,8 @@ pub async fn handle(
         Request::Details { .. } | Request::Size { .. } | Request::FormAnswer { .. }
         | Request::ContainerBegin { .. } | Request::ContainerCommit { .. }
         | Request::ContainerRead { .. } | Request::ContainerAbort { .. }
-        | Request::ShellOpen { .. } | Request::ShellInput { .. } | Request::ShellResize { .. } | Request::ShellCd { .. } => Err(Failure::new(
+        | Request::ShellOpen { .. } | Request::ShellInput { .. } | Request::ShellResize { .. } | Request::ShellCd { .. }
+        | Request::SetMtime { .. } => Err(Failure::new(
             code::UNSUPPORTED,
             "Operation is not supported",
         )),

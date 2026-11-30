@@ -66,6 +66,9 @@ pub mod op {
     pub const ROOTS: &str = "roots";
     /// Add up the size of folders (`size`).
     pub const SIZE: &str = "size";
+    /// Set modification times: honour `mtime` in `write_begin`, and
+    /// `set_mtime` for existing items (folders, after their contents).
+    pub const MTIME: &str = "mtime";
 }
 
 /// Maximum bytes requested in a single `read`.
@@ -855,7 +858,9 @@ pub enum Request {
     /// Reads a bounded range, or metadata alone when `length` is zero.
     Read { id: u64, path: String, offset: u64, length: u64, revision: Option<String> },
     /// Starts a staged write. The request id identifies the transaction.
-    WriteBegin { id: u64, path: String, size: u64, revision: Option<String> },
+    /// `mtime` (seconds since the Unix epoch; sent only to plugins with
+    /// [`op::MTIME`]): the file's modification time once committed.
+    WriteBegin { id: u64, path: String, size: u64, revision: Option<String>, mtime: Option<i64> },
     /// Stages expected bytes followed by replacement bytes for an exact comparison.
     WriteCompareBegin { id: u64, path: String, expected_size: u64, size: u64 },
     /// Appends base64-encoded bytes at the current staged offset.
@@ -876,6 +881,10 @@ pub enum Request {
     RemoveIfRevision { id: u64, path: String, revision: String },
     /// Removes an empty folder without deleting its children.
     RemoveEmptyDir { id: u64, path: String },
+    /// `{"id":16,"op":"set_mtime","path":"/a/dir","mtime":1700000000}` —
+    /// sets an item's modification time (seconds since the Unix epoch).
+    /// Answered with `done`. Requires [`op::MTIME`].
+    SetMtime { id: u64, path: String, mtime: i64 },
     /// Any op this version does not know; plugins answer with an `error`.
     Unknown { id: u64, op: String },
 }
@@ -911,6 +920,7 @@ impl Request {
             | Request::ContainerAbort { id, .. }
             | Request::RemoveIfRevision { id, .. }
             | Request::RemoveEmptyDir { id, .. }
+            | Request::SetMtime { id, .. }
             | Request::Unknown { id, .. } => id,
         }
     }
@@ -1017,12 +1027,15 @@ impl Request {
                     o.str("revision", revision);
                 }
             }
-            Request::WriteBegin { path, size, revision, .. } => {
+            Request::WriteBegin { path, size, revision, mtime, .. } => {
                 o.str("op", "write_begin");
                 o.str("path", path);
                 o.int("size", *size as i64);
                 if let Some(revision) = revision {
                     o.str("revision", revision);
+                }
+                if let Some(mtime) = mtime {
+                    o.int("mtime", *mtime);
                 }
             }
             Request::WriteCompareBegin { path, expected_size, size, .. } => {
@@ -1075,6 +1088,11 @@ impl Request {
             Request::RemoveEmptyDir { path, .. } => {
                 o.str("op", "remove_empty_dir");
                 o.str("path", path);
+            }
+            Request::SetMtime { path, mtime, .. } => {
+                o.str("op", "set_mtime");
+                o.str("path", path);
+                o.int("mtime", *mtime);
             }
             Request::Unknown { op, .. } => {
                 o.str("op", op);
@@ -1184,6 +1202,10 @@ impl Request {
                     Some(Json::Str(value)) if !value.is_empty() => Some(value.clone()),
                     _ => return Err("invalid \"revision\"".into()),
                 },
+                mtime: match v.get("mtime") {
+                    None | Some(Json::Null) => None,
+                    Some(value) => Some(value.as_i64().ok_or("invalid \"mtime\"")?),
+                },
             },
             "write_compare_begin" => Request::WriteCompareBegin {
                 id,
@@ -1221,6 +1243,11 @@ impl Request {
                 revision: s("revision").filter(|revision| !revision.is_empty()).ok_or("invalid \"revision\"")?,
             },
             "remove_empty_dir" => Request::RemoveEmptyDir { id, path: s("path").ok_or("missing \"path\"")? },
+            "set_mtime" => Request::SetMtime {
+                id,
+                path: s("path").ok_or("missing \"path\"")?,
+                mtime: v.get("mtime").and_then(Json::as_i64).ok_or("invalid \"mtime\"")?,
+            },
             other => Request::Unknown { id, op: other.to_owned() },
         })
     }
@@ -1906,8 +1933,9 @@ mod tests {
             Request::Roots { id: 9 },
             Request::Size { id: 10, path: "/x".into(), names: vec!["a".into(), "b c".into()] },
             Request::Read { id: 11, path: "/bucket/key".into(), offset: 2, length: 3, revision: Some("\"etag\"".into()) },
-            Request::WriteBegin { id: 12, path: "/bucket/key".into(), size: 3, revision: Some("\"etag\"".into()) },
-            Request::WriteBegin { id: 13, path: "/bucket/new".into(), size: 0, revision: None },
+            Request::WriteBegin { id: 12, path: "/bucket/key".into(), size: 3, revision: Some("\"etag\"".into()), mtime: None },
+            Request::WriteBegin { id: 13, path: "/bucket/new".into(), size: 0, revision: None, mtime: Some(1_700_000_000) },
+            Request::WriteBegin { id: 13, path: "/old".into(), size: 0, revision: None, mtime: Some(-86_400) },
             Request::WriteCompareBegin { id: 14, path: "/file".into(), expected_size: 12, size: 34 },
             Request::WriteChunk { id: 12, offset: 0, data: "YWJj".into() },
             Request::WriteCommit { id: 12 },
@@ -1925,6 +1953,7 @@ mod tests {
             Request::ContainerAbort { id: 20 },
             Request::RemoveIfRevision { id: 14, path: "/bucket/file".into(), revision: "\"etag\"".into() },
             Request::RemoveEmptyDir { id: 15, path: "/bucket/folder".into() },
+            Request::SetMtime { id: 16, path: "/a/dir".into(), mtime: 1_700_000_000 },
             Request::Copy {
                 id: 8,
                 path: "C:\\a".into(),
@@ -1941,6 +1970,23 @@ mod tests {
             assert_eq!(Request::from_line(&line).unwrap(), r, "{line}");
         }
 
+    }
+
+    #[test]
+    fn mtime_requests_reject_invalid_times() {
+        for line in [
+            r#"{"id":1,"op":"write_begin","path":"/f","size":0,"mtime":"x"}"#,
+            r#"{"id":1,"op":"write_begin","path":"/f","size":0,"mtime":1.5}"#,
+            r#"{"id":1,"op":"set_mtime","path":"/d"}"#,
+            r#"{"id":1,"op":"set_mtime","path":"/d","mtime":null}"#,
+            r#"{"id":1,"op":"set_mtime","mtime":1}"#,
+        ] {
+            assert!(Request::from_line(line).is_err(), "{line}");
+        }
+        assert_eq!(
+            Request::from_line(r#"{"id":1,"op":"write_begin","path":"/f","size":0,"mtime":null}"#).unwrap(),
+            Request::WriteBegin { id: 1, path: "/f".into(), size: 0, revision: None, mtime: None },
+        );
     }
 
     #[test]

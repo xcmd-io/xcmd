@@ -207,8 +207,9 @@ fn main() -> io::Result<()> {
                 path,
                 size,
                 revision,
+                mtime,
             } => {
-                let result = sftp::stage_write(&writes, id, path, size, revision);
+                let result = sftp::stage_write(&writes, id, path, size, revision, mtime);
                 match result {
                     Ok(()) => send(Response::WriteReady { id, offset: 0 }),
                     Err(error) => send(error.response(id)),

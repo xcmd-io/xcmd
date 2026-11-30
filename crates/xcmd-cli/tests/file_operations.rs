@@ -192,6 +192,12 @@ fn native_operations_confirm_modify_refresh_and_handle_overwrites() {
 struct Staged {
     path: PathBuf,
     data: Vec<u8>,
+    mtime: Option<i64>,
+}
+
+/// Modification time of a local item, in Unix seconds.
+fn mtime(path: &Path) -> Option<i64> {
+    xcmd_core::transfer::unix_seconds(std::fs::metadata(path).unwrap().modified().unwrap())
 }
 
 fn remote_path(root: &Path, path: &str) -> PathBuf {
@@ -252,7 +258,7 @@ fn remote_fixture() {
                     info.sep = "/".into();
                     info.local = false;
                     info.name = "Remote fixture".into();
-                    info.ops = [op::READ, op::WRITE, op::MKDIR, op::REMOVE_IF_REVISION]
+                    info.ops = [op::READ, op::WRITE, op::MKDIR, op::REMOVE_IF_REVISION, op::MTIME]
                         .map(String::from)
                         .to_vec();
                     if std::env::var_os("XCMD_CLI_REMOTE_NATIVE").is_some() {
@@ -278,7 +284,14 @@ fn remote_fixture() {
                                 },
                                 hidden: false,
                                 link: false,
-                                values: vec![Value::Int(metadata.len() as i64), Value::Null],
+                                values: vec![
+                                    Value::Int(metadata.len() as i64),
+                                    metadata
+                                        .modified()
+                                        .ok()
+                                        .and_then(xcmd_core::transfer::unix_seconds)
+                                        .map_or(Value::Null, Value::Int),
+                                ],
                             }
                         })
                         .collect();
@@ -329,7 +342,7 @@ fn remote_fixture() {
                         done(),
                     ])
                 }
-                Request::WriteBegin { path, .. } => {
+                Request::WriteBegin { path, mtime, .. } => {
                     let path = remote_path(&root, &path);
                     if path.exists() {
                         return Ok(vec![Response::error(
@@ -344,6 +357,7 @@ fn remote_fixture() {
                         Staged {
                             path,
                             data: Vec::new(),
+                            mtime,
                         },
                     );
                     if std::env::var_os("XCMD_CLI_REMOTE_DELAY").is_some() {
@@ -368,6 +382,9 @@ fn remote_fixture() {
                         .open(stage.path)
                         .map_err(|e| e.to_string())?;
                     file.write_all(&stage.data).map_err(|e| e.to_string())?;
+                    if let Some(time) = stage.mtime.and_then(xcmd_core::transfer::from_unix_seconds) {
+                        file.set_modified(time).map_err(|e| e.to_string())?;
+                    }
                     Ok(vec![done()])
                 }
                 Request::WriteAbort { .. } => {
@@ -390,6 +407,11 @@ fn remote_fixture() {
                 }
                 Request::RemoveEmptyDir { path, .. } => {
                     std::fs::remove_dir(remote_path(&root, &path)).map_err(|e| e.to_string())?;
+                    Ok(vec![done()])
+                }
+                Request::SetMtime { path, mtime, .. } => {
+                    xcmd_core::transfer::set_local_mtime(&remote_path(&root, &path), mtime)
+                        .map_err(|e| e.to_string())?;
                     Ok(vec![done()])
                 }
                 Request::Copy { .. } => {
@@ -460,6 +482,14 @@ fn cross_plugin_folders_copy_and_move_with_worker_forms_and_no_overwrites() {
         b"cross-plugin",
     )
     .unwrap();
+    // Every hop keeps the dates: the file's, and the folder's (set after
+    // the file is written into it).
+    const FILE_TIME: i64 = 1_600_000_000;
+    const FOLDER_TIME: i64 = 1_500_000_000;
+    xcmd_core::transfer::set_local_mtime(&local.path().join("folder").join("notes.txt"), FILE_TIME).unwrap();
+    xcmd_core::transfer::set_local_mtime(&local.path().join("folder"), FOLDER_TIME).unwrap();
+    let dates = |folder: &Path| (mtime(folder), mtime(&folder.join("notes.txt")));
+    let expected = (Some(FOLDER_TIME), Some(FILE_TIME));
     let mut app = app::App::with_hosts(
         vec![
             local_host(local.path()),
@@ -480,6 +510,7 @@ fn cross_plugin_folders_copy_and_move_with_worker_forms_and_no_overwrites() {
         std::fs::read(remote.path().join("folder").join("notes.txt")).unwrap(),
         b"cross-plugin"
     );
+    assert_eq!(dates(&remote.path().join("folder")), expected, "local to plugin");
 
     select(&mut app, 0, "folder");
     key(&mut app, KeyCode::F(5), KeyModifiers::NONE);
@@ -503,6 +534,7 @@ fn cross_plugin_folders_copy_and_move_with_worker_forms_and_no_overwrites() {
         std::fs::read(local.path().join("returned").join("notes.txt")).unwrap(),
         b"cross-plugin"
     );
+    assert_eq!(dates(&local.path().join("returned")), expected, "plugin to local");
 
     select(&mut app, 0, "folder");
     key(&mut app, KeyCode::F(6), KeyModifiers::NONE);
@@ -522,6 +554,7 @@ fn cross_plugin_folders_copy_and_move_with_worker_forms_and_no_overwrites() {
         std::fs::read(second_remote.path().join("folder").join("notes.txt")).unwrap(),
         b"cross-plugin"
     );
+    assert_eq!(dates(&second_remote.path().join("folder")), expected, "plugin to plugin");
 }
 
 #[test]

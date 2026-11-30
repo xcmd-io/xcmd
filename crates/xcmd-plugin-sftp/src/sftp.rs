@@ -46,6 +46,7 @@ pub fn info() -> PluginInfo {
             op::COPY,
             op::MOVE,
             op::SHELL,
+            op::MTIME,
         ]
         .map(String::from)
         .to_vec(),
@@ -494,6 +495,7 @@ pub struct StagedWrite {
     path: String,
     size: u64,
     offset: u64,
+    mtime: Option<i64>,
     file: NamedTempFile,
 }
 
@@ -503,6 +505,7 @@ pub fn stage_write(
     path: String,
     size: u64,
     revision: Option<String>,
+    mtime: Option<i64>,
 ) -> Result<()> {
     if revision.is_some() {
         return Err(Failure::new(
@@ -524,6 +527,7 @@ pub fn stage_write(
             path,
             size,
             offset: 0,
+            mtime,
             file: NamedTempFile::new()?,
         },
     );
@@ -619,10 +623,35 @@ async fn read_file(
     })
 }
 
+/// Sets the modification time (Unix seconds) of `path`; the access time
+/// becomes the current time, as SFTP sets both together.
+async fn set_times(sftp: &SftpSession, path: &str, mtime: i64) -> Result<()> {
+    let mtime = u32::try_from(mtime).map_err(|_| {
+        Failure::new(code::UNSUPPORTED, "SFTP cannot store this modification time")
+    })?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|now| u32::try_from(now.as_secs()).ok())
+        .unwrap_or(mtime);
+    sftp.set_metadata(
+        path,
+        FileAttributes {
+            atime: Some(now),
+            mtime: Some(mtime),
+            ..FileAttributes::empty()
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Uploads a new file; `mtime` (Unix seconds) is applied best effort.
 async fn upload(
     sftp: &SftpSession,
     path: &str,
     stage: &mut NamedTempFile,
+    mtime: Option<i64>,
     job: &Job,
 ) -> Result<()> {
     if exists(sftp, path).await? {
@@ -659,6 +688,11 @@ async fn upload(
         }
         target.shutdown().await?;
         job.check()?;
+        if let Some(mtime) = mtime {
+            // The bytes matter more than their date: a server that refuses
+            // the time still gets the file. The rename keeps the time.
+            let _ = set_times(sftp, &temporary, mtime).await;
+        }
         // Standard SFTP v3 rename fails if the destination exists. Never use
         // OpenSSH's posix-rename extension, which would overwrite it.
         sftp.rename(&temporary, path).await?;
@@ -708,6 +742,8 @@ async fn copy_tree(
     job: &Job,
 ) -> Result<()> {
     let mut stack = vec![(source, destination)];
+    // Folder times are set once everything in them is copied.
+    let mut folders = Vec::new();
     while let Some((source, destination)) = stack.pop() {
         job.check()?;
         if exists(sftp, &destination).await? {
@@ -719,6 +755,9 @@ async fn copy_tree(
             sftp.symlink(&destination, target).await?;
         } else if attrs.is_dir() {
             sftp.create_dir(&destination).await?;
+            if let Some(mtime) = attrs.mtime {
+                folders.push((destination.clone(), mtime));
+            }
             for item in sftp.read_dir(&source).await? {
                 let name = item.file_name();
                 child_name(&name)?;
@@ -745,13 +784,17 @@ async fn copy_tree(
                 return Err(Failure::new("changed", "Source changed while copying"));
             }
             file.shutdown().await?;
-            upload(sftp, &destination, &mut stage, job).await?;
+            upload(sftp, &destination, &mut stage, after.mtime.map(i64::from), job).await?;
         } else {
             return Err(Failure::new(
                 code::UNSUPPORTED,
                 "Cannot copy a special SFTP file",
             ));
         }
+    }
+    for (folder, mtime) in folders.into_iter().rev() {
+        job.check()?;
+        let _ = set_times(sftp, &folder, i64::from(mtime)).await;
     }
     Ok(())
 }
@@ -916,7 +959,8 @@ pub async fn handle(
         | Request::Delete { path, .. }
         | Request::Copy { path, .. }
         | Request::Read { path, .. }
-        | Request::RemoveEmptyDir { path, .. } => normalize(path, None)?,
+        | Request::RemoveEmptyDir { path, .. }
+        | Request::SetMtime { path, .. } => normalize(path, None)?,
         Request::WriteCommit { .. } => normalize(&staged.as_ref().unwrap().path, None)?,
         _ => {
             return Err(Failure::new(
@@ -1095,11 +1139,15 @@ pub async fn handle(
                         "Write transaction is incomplete",
                     ));
                 }
-                upload(sftp, &remote, &mut stage.file, job).await?;
+                upload(sftp, &remote, &mut stage.file, stage.mtime, job).await?;
                 done(id, None, None);
             }
             Request::RemoveEmptyDir { .. } => {
                 sftp.remove_dir(remote).await?;
+                done(id, None, None);
+            }
+            Request::SetMtime { mtime, .. } => {
+                set_times(sftp, &remote, mtime).await?;
                 done(id, None, None);
             }
             _ => {
@@ -1484,10 +1532,11 @@ mod tests {
             1,
             "/server/file".into(),
             1,
-            Some("revision".into())
+            Some("revision".into()),
+            None
         )
         .is_err());
-        stage_write(&writes, 1, "/server/file".into(), 1, None).unwrap();
+        stage_write(&writes, 1, "/server/file".into(), 1, None, Some(1_600_000_000)).unwrap();
         assert!(stage_chunk(&writes, 1, 1, "YQ==").is_err());
         assert!(stage_chunk(&writes, 1, 0, "YWI=").is_err());
         assert_eq!(stage_chunk(&writes, 1, 0, "YQ==").unwrap(), 1);

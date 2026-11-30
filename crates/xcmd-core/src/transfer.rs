@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use xcmd_protocol::{code, op, Request, Response, MAX_WRITE_BYTES};
@@ -79,6 +79,20 @@ pub fn write(
     source: &mut dyn ByteSource,
     cancelled: &AtomicBool,
 ) -> io::Result<()> {
+    write_with_mtime(host, path, revision, None, source, cancelled)
+}
+
+/// Like [`write`], also giving the file modification time `mtime` (Unix
+/// seconds). Only plugins offering [`op::MTIME`] are sent it; the others
+/// keep their own time.
+pub fn write_with_mtime(
+    host: &Arc<PluginHost>,
+    path: &str,
+    revision: Option<&str>,
+    mtime: Option<i64>,
+    source: &mut dyn ByteSource,
+    cancelled: &AtomicBool,
+) -> io::Result<()> {
     if !host.info.supports(op::WRITE) {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "Destination plugin cannot write files"));
     }
@@ -91,6 +105,7 @@ pub fn write(
         path: path.to_owned(),
         size: source.len(),
         revision: revision.map(str::to_owned),
+        mtime: mtime.filter(|_| host.info.supports(op::MTIME)),
     };
     let mut commit_started = false;
     write_staged(host, begin, &mut [source], cancelled, &mut commit_started)
@@ -195,10 +210,83 @@ fn write_staged(
     }
 }
 
-/// Creates a local file without replacing an existing destination.
+/// Sets the modification time (Unix seconds) of plugin item `path`, if the
+/// plugin offers [`op::MTIME`]; otherwise does nothing.
+pub fn set_plugin_mtime(
+    host: &Arc<PluginHost>,
+    path: &str,
+    mtime: i64,
+    cancelled: &AtomicBool,
+) -> io::Result<()> {
+    if !host.info.supports(op::MTIME) {
+        return Ok(());
+    }
+    let id = host.next_id();
+    let mut replies = host.request(&Request::SetMtime { id, path: path.to_owned(), mtime })?;
+    let mut deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Transfer cancelled"));
+        }
+        replies.extend_deadline_for_form(&mut deadline, Duration::from_secs(30));
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "Setting a modification time timed out"));
+        }
+        match replies.recv_timeout(Duration::from_millis(100)) {
+            Ok(Response::Done { .. }) => return Ok(()),
+            Ok(Response::Error { code, message, .. }) => return Err(plugin_error(code, message)),
+            Ok(_) => return Err(io::Error::other("Unexpected set-time response")),
+            Err(RecvTimeoutError::Disconnected) => return Err(io::Error::other("Plugin stopped while setting a time")),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+/// Unix seconds of `time` (rounded down).
+pub fn unix_seconds(time: SystemTime) -> Option<i64> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_secs()).ok(),
+        Err(before) => {
+            let before = before.duration();
+            let seconds = before.as_secs() + u64::from(before.subsec_nanos() > 0);
+            i64::try_from(seconds).ok().map(|seconds| -seconds)
+        }
+    }
+}
+
+/// The time `seconds` after (or before, if negative) the Unix epoch.
+pub fn from_unix_seconds(seconds: i64) -> Option<SystemTime> {
+    let offset = Duration::from_secs(seconds.unsigned_abs());
+    if seconds >= 0 { UNIX_EPOCH.checked_add(offset) } else { UNIX_EPOCH.checked_sub(offset) }
+}
+
+/// Sets the modification time (Unix seconds) of a local file or folder.
+pub fn set_local_mtime(path: &Path, mtime: i64) -> io::Result<()> {
+    let time = from_unix_seconds(mtime)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Modification time out of range"))?;
+    // Folders can only be opened read-only on Unix (where that is enough to
+    // set times as their owner); Windows needs the right to write attributes.
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?
+    };
+    #[cfg(not(windows))]
+    let file = std::fs::File::open(path)?;
+    file.set_modified(time)
+}
+
+/// Creates a local file without replacing an existing destination, with
+/// modification time `mtime` (Unix seconds) if given and representable.
 pub fn create_local(
     path: &Path,
     source: &mut dyn ByteSource,
+    mtime: Option<i64>,
     cancelled: &AtomicBool,
 ) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Destination has no parent"))?;
@@ -221,6 +309,10 @@ pub fn create_local(
         return Err(io::Error::new(io::ErrorKind::Interrupted, "Transfer cancelled"));
     }
     staged.flush()?;
+    if let Some(time) = mtime.and_then(from_unix_seconds) {
+        // Best effort: the bytes matter more than their date.
+        let _ = staged.as_file().set_modified(time);
+    }
     staged.persist_noclobber(path).map_err(|error| error.error)?;
     Ok(())
 }
@@ -235,14 +327,39 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("file");
         let cancelled = AtomicBool::new(false);
-        create_local(&path, &mut MemSource(Vec::new()), &cancelled).unwrap();
+        create_local(&path, &mut MemSource(Vec::new()), None, &cancelled).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"");
-        let error = create_local(&path, &mut MemSource(b"new".to_vec()), &cancelled).unwrap_err();
+        let error = create_local(&path, &mut MemSource(b"new".to_vec()), None, &cancelled).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&path).unwrap(), b"");
         cancelled.store(true, Ordering::Release);
-        let error = create_local(&dir.path().join("cancelled"), &mut MemSource(b"new".to_vec()), &cancelled).unwrap_err();
+        let error = create_local(&dir.path().join("cancelled"), &mut MemSource(b"new".to_vec()), None, &cancelled).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn local_creation_and_folders_keep_given_modification_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let modified = |path: &Path| unix_seconds(std::fs::metadata(path).unwrap().modified().unwrap());
+        let file = dir.path().join("file");
+        create_local(&file, &mut MemSource(b"x".to_vec()), Some(1_600_000_000), &cancelled).unwrap();
+        assert_eq!(modified(&file), Some(1_600_000_000));
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        set_local_mtime(&folder, 1_500_000_000).unwrap();
+        assert_eq!(modified(&folder), Some(1_500_000_000));
+        set_local_mtime(&file, 1_400_000_000).unwrap();
+        assert_eq!(modified(&file), Some(1_400_000_000));
+    }
+
+    #[test]
+    fn unix_seconds_round_down_and_back() {
+        for seconds in [0, 1, 1_700_000_000, -1, -86_400] {
+            assert_eq!(unix_seconds(from_unix_seconds(seconds).unwrap()), Some(seconds));
+        }
+        assert_eq!(unix_seconds(UNIX_EPOCH + Duration::from_millis(1500)), Some(1));
+        assert_eq!(unix_seconds(UNIX_EPOCH - Duration::from_millis(1500)), Some(-2));
     }
 }

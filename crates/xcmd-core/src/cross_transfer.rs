@@ -30,6 +30,8 @@ pub struct TreeEntry {
     pub source: String,
     pub destination: String,
     pub directory: bool,
+    /// The source's modification time (Unix seconds), if known.
+    pub modified: Option<i64>,
 }
 
 pub enum Removal {
@@ -196,6 +198,7 @@ pub fn tree(
         destination.to_owned(),
         root,
     )];
+    let slots = crate::find::Slots::of(&host.info);
     let mut tree = Vec::new();
     while let Some((source, destination, entry)) = pending.pop() {
         cancelled(cancel)?;
@@ -226,13 +229,42 @@ pub fn tree(
                 ));
             }
         }
+        let modified = if host.info.local {
+            std::fs::symlink_metadata(&source)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(crate::transfer::unix_seconds)
+        } else {
+            slots.modified(&entry)
+        };
         tree.push(TreeEntry {
             source,
             destination,
             directory,
+            modified,
         });
     }
     Ok(tree)
+}
+
+/// Best effort: a folder keeps the copy's time if its time can't be set;
+/// only cancellation stops the transfer.
+fn set_folder_time(
+    host: &Arc<PluginHost>,
+    path: &str,
+    modified: i64,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    cancelled(cancel)?;
+    let result = if host.info.local {
+        crate::transfer::set_local_mtime(Path::new(path), modified)
+    } else {
+        crate::transfer::set_plugin_mtime(host, path, modified, cancel)
+    };
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Err(error),
+        _ => Ok(()),
+    }
 }
 
 fn create_directory(host: &Arc<PluginHost>, path: &str, cancel: &AtomicBool) -> io::Result<()> {
@@ -344,11 +376,16 @@ pub fn copy(request: Copy<'_>, send: impl Fn(Response)) {
                     local.check_destination(Path::new(request.dst))?;
                 }
             }
+            // Folder times are set once everything in them is written.
+            let mut folder_times = Vec::new();
             for entry in entries {
                 cancelled(&request.cancelled)?;
                 if entry.directory {
                     create_directory(&request.destination, &entry.destination, &request.cancelled)?;
                     partially_written = true;
+                    if let Some(modified) = entry.modified {
+                        folder_times.push((entry.destination.clone(), modified));
+                    }
                     if conditional_move {
                         removals.push(Removal::Directory { path: entry.source });
                     } else if let Some(local) = &mut local_move {
@@ -382,19 +419,25 @@ pub fn copy(request: Copy<'_>, send: impl Fn(Response)) {
                     crate::transfer::create_local(
                         Path::new(&entry.destination),
                         source.as_mut(),
+                        entry.modified,
                         &request.cancelled,
                     )?;
                 } else {
-                    crate::transfer::write(
+                    crate::transfer::write_with_mtime(
                         &request.destination,
                         &entry.destination,
                         None,
+                        entry.modified,
                         source.as_mut(),
                         &request.cancelled,
                     )?;
                 }
                 bytes = bytes.saturating_add(source.len());
                 partially_written = true;
+            }
+            // Deepest first (the tree lists folders before their contents).
+            for (folder, modified) in folder_times.into_iter().rev() {
+                set_folder_time(&request.destination, &folder, modified, &request.cancelled)?;
             }
             if !request.moving {
                 send(Response::Item {

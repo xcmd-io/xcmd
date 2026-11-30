@@ -85,7 +85,7 @@ The plugin may send `progress` while initializing before its response:
 | root_name | Optional label for the empty root's tab and panel title; defaults to `Drives` for local plugins and the plugin's name otherwise. Use the same name as the `roots` group. |
 | root_icon | Optional icon for the empty root's tab and places heading: `drive`, `bucket`, or `terminal`. Unknown or omitted icons use `drive`. |
 | columns  | The columns, in display order (see below)                      |
-| ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for revision-conditional writes, `write_compare` for byte-conditional writes, `container_rewrite` for rewriting a mounted container, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots`, `shell`, and `size` |
+| ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for revision-conditional writes, `write_compare` for byte-conditional writes, `container_rewrite` for rewriting a mounted container, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots`, `shell`, `size`, and `mtime` for setting modification times |
 | names    | Which names it accepts for new and renamed items (see below)    |
 | local    | `true`: its paths are paths in this computer's file system (default `false`). xcmd then opens and edits files in place, with the system's default app or the editor, and lets items be dragged into other programs. Files of other plugins are opened and edited in temporary copies (see [How xcmd uses the protocol](#how-xcmd-uses-the-protocol)) |
 | container | Optional container-provider identification rules (see below). Absent for ordinary filesystem plugins. |
@@ -363,6 +363,10 @@ ID until it has ended. The nonempty `revision` must be the value from `read`; om
 create a file only if no file exists at that path. Chunks contain nonempty
 standard base64, decode to at most 1 MiB, and must be consecutive starting at
 offset zero. Their total must equal `size`; an empty file needs no chunks.
+Plugins advertising `mtime` also accept `"mtime"` in `write_begin`: the
+file's modification time in Unix seconds, applied as part of the commit
+(see [`mtime`](#mtime--set-modification-times)). xcmd sends it only to
+those plugins.
 An incomplete commit fails and discards the transaction. An accepted
 complete commit changes the destination only if the expected
 revision still matches, or the destination is still absent for a creation.
@@ -459,6 +463,26 @@ The second removes only an empty folder; it must never remove children or
 discard data stored in a folder marker. Both return `done` or `error`.
 An interrupted request can have an uncertain outcome and must not be blindly
 retried as an unconditional deletion.
+
+### `mtime` — set modification times
+
+Plugins advertising `mtime` keep the modification time xcmd gives them:
+
+```json
+{"id":30,"op":"write_begin","path":"/srv/a.txt","size":3,"mtime":1700000000}
+{"id":33,"op":"set_mtime","path":"/srv/dir","mtime":1700000000}
+```
+
+Times are Unix seconds (`mtime` may be negative for dates before 1970).
+In `write_begin` the time is applied to the file once its bytes are
+committed, before `done`. `set_mtime` changes an existing item, file or
+folder, and returns `done` or `error`; xcmd uses it for folders after
+everything in them has been written, since writing into a folder changes
+its time. A plugin whose storage keeps a coarser time, or cannot represent
+the value, stores the nearest it can. In `write_begin` the time is best
+effort: if the storage refuses it, the commit still succeeds, since the
+bytes are what matters. `set_mtime` reports a failure with `error`; xcmd
+does not fail a copy because of it.
 
 ### `cancel` — stop a running request
 
@@ -753,6 +777,12 @@ optional and lets xcmd react to the kind of failure:
   `copy` deselects it. When the request ends, however it ends, every tab
   showing the destination is read again, with the cursor on the item if
   there was only one.
+* Copying or moving between two plugins (or a plugin and the local file
+  system) lists the source with `list`, reads each file with `read` and
+  writes it with `write`. Each file and folder keeps the source's `modified`
+  time when the source lists one: local destinations are set directly, a
+  destination plugin gets `mtime` in `write_begin` and `set_mtime` for
+  folders, if it offers `mtime`. Without it, copies get the time of the copy.
 * `Space` on a folder that it selects, and the *Calculate folder sizes*
   command (`Alt+Shift+Enter`: the selected folders, or all), send `size`.
   The totals so far show in the folder's Size column, marked as unfinished,
