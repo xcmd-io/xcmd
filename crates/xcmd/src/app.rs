@@ -5360,7 +5360,10 @@ impl XcmdApp {
                 self.terminal_start_error = None;
                 self.plugin_terminal_errors.clear();
                 self.settings.save();
-                if !self.settings.show_terminal && !self.terminal_expanded {
+                if self.settings.show_terminal {
+                    // Shown: it takes the keyboard, ready to type into.
+                    self.terminal_focus = self.terminal_enabled();
+                } else if !self.terminal_expanded {
                     self.terminal_focus = false;
                 }
             }
@@ -5496,15 +5499,36 @@ impl XcmdApp {
                 if self.settings.show_terminal {
                     self.run(ctx, CommandId::ToggleTerminal);
                 }
+            } else if self.settings.show_terminal && !self.terminal_focus && self.terminal_enabled() {
+                // Shown but without the keyboard: Ctrl+` gives it the
+                // keyboard; pressed again there, it hides the terminal.
+                self.terminal_focus = true;
             } else {
                 self.run(ctx, CommandId::ToggleTerminal);
+            }
+        }
+        // Typing while the terminal is shown goes into the terminal rather
+        // than starting a quick search; from the first character typed on,
+        // the terminal has the keyboard. (+ - * and Space keep their jobs
+        // in the list, and an open search box keeps its typing.)
+        let mut typed_from = 0;
+        if self.settings.show_terminal && !self.terminal_expanded && !self.terminal_focus && !self.viewer_focus
+            && self.panel(self.active).search.is_none() && self.terminal_enabled() && self.active_terminal().is_some()
+        {
+            let after_alt_key = self.after_alt_key;
+            if let Some(at) = ctx.input(|i| first_typed(&i.events, i.modifiers, after_alt_key)) {
+                self.terminal_focus = true;
+                self.after_alt_key = false;
+                typed_from = at;
             }
         }
         if self.terminal_focus && self.terminal_enabled() {
             let events = ctx.input_mut(|input| {
                 let mut events = Vec::new();
+                let mut index = 0;
                 input.events.retain(|event| {
-                    if matches!(event, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy
+                    index += 1;
+                    if index > typed_from && matches!(event, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy
                         | egui::Event::Cut | egui::Event::Key { .. })
                     {
                         events.push(event.clone());
@@ -5515,10 +5539,24 @@ impl XcmdApp {
                 });
                 events
             });
+            // Esc goes to the shell (it clears the line being typed), and in
+            // the terminal below the panels it also gives the keyboard back
+            // to the list. A full-screen program (vim, less…) keeps the
+            // keyboard: Esc is its own key there. The expanded terminal,
+            // with no list to go to, keeps it too.
+            let escape = events.iter().any(|e| matches!(e,
+                egui::Event::Key { key: Key::Escape, pressed: true, modifiers, .. } if modifiers.is_none()));
+            let expanded = self.terminal_expanded;
             if let Some(terminal) = self.active_terminal() {
+                let full_screen = terminal.full_screen();
                 if let Err(error) = terminal.input(&events) {
                     self.toast(error);
                 }
+                if escape && !expanded && !full_screen {
+                    self.terminal_focus = false;
+                }
+            } else if escape && !expanded {
+                self.terminal_focus = false;
             }
             return;
         }
@@ -6388,15 +6426,28 @@ impl eframe::App for XcmdApp {
             let top = shown.response.rect.top();
             terminal_grip = Some(Rect::from_min_max(pos2(region.left(), top - 4.0), pos2(region.right(), top + 4.0)));
         }
+        if self.terminal_expanded {
+            // The expanded terminal's top edge, under the tabs (the central
+            // panel's 4 pt margin, then the tab bar): a thin strip just
+            // inside the terminal, so it doesn't take presses from the tabs.
+            let top = region.top() + 4.0 + crate::tabs::BAR_H;
+            if top + 5.0 < region.bottom() {
+                terminal_grip = Some(Rect::from_min_max(pos2(region.left(), top), pos2(region.right(), top + 5.0)));
+            }
+        }
         let mut terminal_line = None;
         if terminal_grip.is_some() || self.terminal_expanded {
             let grip = terminal_grip.unwrap_or(Rect::NOTHING);
-            let blocked = self.terminal_expanded || crate::panel::dragged(ctx).is_some() || crate::tabs::dragging(ctx);
+            let blocked = crate::panel::dragged(ctx).is_some() || crate::tabs::dragging(ctx);
             let split = splitter_input(ui, grip, "xcmd-terminal-splitter-drag", blocked);
             splitter_pressed |= split.pressed;
             if split.double {
                 // Back to one line.
                 self.terminal_expanded = false;
+                if !self.settings.show_terminal {
+                    self.settings.show_terminal = true;
+                    self.mark_settings_dirty();
+                }
                 if self.settings.terminal_lines != 1 {
                     self.settings.terminal_lines = 1;
                     self.mark_settings_dirty();
@@ -6412,6 +6463,12 @@ impl eframe::App for XcmdApp {
                     }
                 } else {
                     self.terminal_expanded = false;
+                    // Expanded with Ctrl+O while the line was hidden: made
+                    // smaller, it stays as the line below the panels.
+                    if !self.settings.show_terminal {
+                        self.settings.show_terminal = true;
+                        self.mark_settings_dirty();
+                    }
                     let n = crate::terminal::lines_for_height(ui, height).min(crate::settings::MAX_TERMINAL_LINES);
                     if n != self.settings.terminal_lines {
                         self.settings.terminal_lines = n;
@@ -6422,7 +6479,9 @@ impl eframe::App for XcmdApp {
             if split.over || split.dragging {
                 ctx.set_cursor_icon(CursorIcon::ResizeVertical);
             }
-            if splitter_lit(ctx, "xcmd-terminal-splitter-hover", split.over, split.dragging) && !self.terminal_expanded {
+            // Expanded, the line is inside the terminal's top edge (the
+            // strip's middle), below the active tab's border.
+            if splitter_lit(ctx, "xcmd-terminal-splitter-hover", split.over, split.dragging) {
                 terminal_line = Some((grip.center().y, theme.border_active));
             }
         }
@@ -6897,6 +6956,26 @@ fn box_key(key: Key, m: Modifiers) -> BoxInput {
 /// Typed text that opens quick search in a list: not `+`, `-`, `*` (select
 /// by pattern, invert) and not Space (select), which keep their meaning
 /// as the first key.
+/// Where in `events` the first text typed is that would start a quick
+/// search (not the text an Alt shortcut sends after its key).
+fn first_typed(events: &[egui::Event], held: Modifiers, mut after_alt_key: bool) -> Option<usize> {
+    for (i, e) in events.iter().enumerate() {
+        match e {
+            egui::Event::Text(t) => {
+                if !after_alt_key && starts_search(t) {
+                    return Some(i);
+                }
+                after_alt_key = false;
+            }
+            egui::Event::Key { pressed: true, modifiers: m, .. } => {
+                after_alt_key = m.alt && !m.command && event_action(e, held).is_some();
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn starts_search(t: &str) -> bool {
     !t.is_empty() && !t.chars().any(char::is_control) && !matches!(t, "+" | "-" | "*" | " ")
 }
@@ -7420,12 +7499,14 @@ mod key_tests {
         };
         ctx.run_ui(input(vec![egui::Event::PointerMoved(edge), edge_button(edge, true)]), |ui| eframe::App::ui(&mut app, ui, &mut frame))
             .drop_without_applying_deltas();
-        let below = edge + vec2(0.0, 150.0);
+        let below = edge + vec2(0.0, 250.0);
         ctx.run_ui(input(vec![egui::Event::PointerMoved(below)]), |ui| eframe::App::ui(&mut app, ui, &mut frame))
             .drop_without_applying_deltas();
         ctx.run_ui(input(vec![edge_button(below, false)]), |ui| eframe::App::ui(&mut app, ui, &mut frame))
             .drop_without_applying_deltas();
-        assert!(app.terminal_expanded, "the expanded terminal has no splitter at its top edge");
+        assert!(!app.terminal_expanded, "the expanded terminal's top edge resizes it");
+        assert!(app.settings.show_terminal, "made smaller, it stays as the line below the panels");
+        assert!(app.settings.terminal_lines > 1);
     }
 
     #[test]
@@ -7461,8 +7542,20 @@ mod key_tests {
         assert!(!app.settings.show_terminal && !app.terminal_focus);
         press(&mut app, Modifiers::CTRL);
         assert!(app.settings.show_terminal);
+        assert_eq!(app.terminal_focus, app.terminal_enabled(), "shown, it takes the keyboard");
         press(&mut app, Modifiers::NONE);
         assert!(app.settings.show_terminal);
+        if app.terminal_enabled() {
+            // Esc gives the keyboard back to the list; Ctrl+` takes it
+            // into the terminal again, still shown.
+            ctx.run_ui(egui::RawInput {
+                events: vec![egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }],
+                ..Default::default()
+            }, |_| app.handle_keys(&ctx)).drop_without_applying_deltas();
+            assert!(app.settings.show_terminal && !app.terminal_focus);
+            press(&mut app, Modifiers::CTRL);
+            assert!(app.settings.show_terminal && app.terminal_focus);
+        }
         let held = |pressed| egui::Event::Key {
             key: Key::Backtick, physical_key: None, pressed, repeat: false, modifiers: Modifiers::CTRL,
         };

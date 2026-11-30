@@ -27,14 +27,23 @@ search and filter, find files.
 The terminal line is below the panels; click it to type, or press `Ctrl+O`
 to expand it over the panels and press `Ctrl+O` again to restore them. The
 line can be shown or hidden with `` Ctrl+` ``, in Settings, or from the command
-palette. `` Ctrl+` `` also hides the expanded terminal. The expanded
-terminal keeps the tabs visible, the cursor line at the bottom, and reveals
+palette. Shown, the terminal takes the keyboard; while it is shown but the
+list has the keyboard, `` Ctrl+` `` moves the keyboard to the terminal, and
+pressed there it hides the terminal. `Esc` in the terminal goes to the shell
+(clearing the line being typed) and gives the keyboard back to the list;
+while a full-screen program such as `vim` or `less` runs, `Esc` is only
+its own and the terminal keeps the keyboard. While the terminal is shown,
+typing in the list goes into the terminal instead of starting a quick
+search (`+`, `-`, `*` and `Space` keep their usual jobs). `` Ctrl+` `` also
+hides the expanded terminal. The expanded terminal keeps the tabs visible, the cursor line at the bottom, and reveals
 the screen above it; use the mouse wheel to browse the buffer.
 
 Drag the gap between the panels and the terminal to make the terminal
 taller or shorter, a whole row at a time; drag it up below the tabs
-to expand the terminal. Press `Ctrl+O` to bring the panels back.
-Double-click the gap while it is visible to go back to one line. The height is
+to expand the terminal. Press `Ctrl+O` to bring the panels back, or drag
+the expanded terminal's top edge, just below the tabs, down to the height
+you want. Double-click the gap, or the expanded terminal's top edge, to go
+back to one line. The height is
 remembered. A taller terminal shows that many rows, which is then also the
 shell's size, so full-screen programs fit it.
 

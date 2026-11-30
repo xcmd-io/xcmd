@@ -651,6 +651,11 @@ impl LocalTerminal {
     /// the cursor (or the command's last row below it): more than one when
     /// a long command wraps or a command has several lines. One while a
     /// command runs, in a full-screen program, or without a known prompt.
+    /// A full-screen program (vim, less…) has the screen.
+    pub fn full_screen(&self) -> bool {
+        self.terminal.is_alt_screen_active()
+    }
+
     pub fn command_rows(&self) -> u16 {
         let Some(stable) = self.prompt_row else {
             return 1;
