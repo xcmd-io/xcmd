@@ -125,7 +125,7 @@ pub fn run() {
                 }
             }
             Request::Roots { id } => spawn_job(&jobs, id, move |_| roots::run(id)),
-            Request::Size { id, path, names } => spawn_job(&jobs, id, move |cancel| size::run(id, &path, &names, cancel)),
+            Request::Size { id, path, names, subfolders } => spawn_job(&jobs, id, move |cancel| size::run(id, &path, &names, subfolders, cancel)),
             Request::Read { id, .. } => send(&Response::error(id, code::UNSUPPORTED, "unsupported operation \"read\"")),
             Request::WriteCompareBegin { id, path, expected_size, size } => {
                 if writes.contains_key(&id) || jobs.lock().unwrap().contains_key(&id) {
@@ -225,7 +225,7 @@ pub fn info() -> PluginInfo {
         root_name: Some("Drives".into()),
         root_icon: Some(xcmd_protocol::root_icon::DRIVE.into()),
         columns: columns(),
-        ops: [op::MKDIR, op::RENAME, op::DELETE, op::TRASH, op::COPY, op::MOVE, op::ROOTS, op::SIZE, op::WRITE_COMPARE].map(String::from).to_vec(),
+        ops: [op::MKDIR, op::RENAME, op::DELETE, op::TRASH, op::COPY, op::MOVE, op::ROOTS, op::SIZE, op::SIZE_SUBFOLDERS, op::WRITE_COMPARE].map(String::from).to_vec(),
         names: name_rules(),
         local: true,
         container: None,

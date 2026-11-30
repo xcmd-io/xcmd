@@ -85,7 +85,7 @@ The plugin may send `progress` while initializing before its response:
 | root_name | Optional label for the empty root's tab and panel title; defaults to `Drives` for local plugins and the plugin's name otherwise. Use the same name as the `roots` group. |
 | root_icon | Optional icon for the empty root's tab and places heading: `drive`, `bucket`, or `terminal`. Unknown or omitted icons use `drive`. |
 | columns  | The columns, in display order (see below)                      |
-| ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for revision-conditional writes, `write_compare` for byte-conditional writes, `container_rewrite` for rewriting a mounted container, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots`, `shell`, `size`, and `mtime` for setting modification times |
+| ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for revision-conditional writes, `write_compare` for byte-conditional writes, `container_rewrite` for rewriting a mounted container, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots`, `shell`, `size`, `size_subfolders` if `size` can also report subfolders' totals, and `mtime` for setting modification times |
 | names    | Which names it accepts for new and renamed items (see below)    |
 | local    | `true`: its paths are paths in this computer's file system (default `false`). xcmd then opens and edits files in place, with the system's default app or the editor, and lets items be dragged into other programs. Files of other plugins are opened and edited in temporary copies (see [How xcmd uses the protocol](#how-xcmd-uses-the-protocol)) |
 | container | Optional container-provider identification rules (see below). Absent for ordinary filesystem plugins. |
@@ -316,11 +316,38 @@ total so far) and once with `complete` when the name is done; then `done`:
 | files    | How many files (links count as files)                           |
 | folders  | How many folders in it (not counting itself)                    |
 | complete | The whole folder has been counted                               |
+| partial  | Optional, with `complete`: something in it couldn't be read, so the total is short (xcmd shows it, but doesn't keep it) |
 
-Folders the plugin can't read add nothing and don't stop the count; a name
-that is gone or not a folder answers zeros. The local plugin doesn't follow
+Folders the plugin can't read add nothing and don't stop the count (the
+complete answer then says `"partial":true`); a name that is gone or not a
+folder answers zeros. The local plugin doesn't follow
 links (a link counts as a file of no bytes) and sends the total so far at
 most ten times a second. Cancelled, it ends with the `cancelled` error.
+
+**Subfolders.** A plugin that announced `size_subfolders` also takes
+`"subfolders":true`: then, while adding up the named folders, it reports
+the totals of the folders below them, which xcmd keeps in its folder size
+cache (so entering one of them shows its folders' sizes at once):
+
+```json
+{"id":12,"op":"size","path":"C:\\Users\\me","names":["Documents"],"subfolders":true,"max_depth":2,"min_bytes":1048576,"max_reported":20000}
+{"id":12,"type":"subsize","path":"C:\\Users\\me\\Documents\\Taxes\\2025","bytes":3145728,"files":12,"folders":0}
+{"id":12,"type":"subsize","path":"C:\\Users\\me\\Documents\\Taxes","bytes":9437184,"files":40,"folders":3}
+{"id":12,"type":"size","name":"Documents","bytes":104857600,"files":2410,"folders":170,"complete":true}
+```
+
+| member       | meaning                                                     |
+|--------------|-------------------------------------------------------------|
+| subfolders   | `true`: report subfolders' totals (default `false`)         |
+| max_depth    | Every folder down to this many levels below a named folder is reported (1: those directly in it; default 2) |
+| min_bytes    | Deeper ones only if they hold at least this many bytes (default 1048576) |
+| max_reported | At most this many `subsize` answers per request (default 20000) |
+
+A `subsize` gives a subfolder's full `path` and the same `bytes`, `files`
+and `folders` as `size`, once the whole of it was read; a subfolder with
+something it couldn't read isn't reported. They come deepest first, before
+the `size` of their named folder. Plugins that don't know `subfolders`
+ignore it.
 
 ### `read` — read a remote file
 

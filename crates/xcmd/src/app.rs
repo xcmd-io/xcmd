@@ -18,7 +18,8 @@ use xcmd_core::find::Criteria;
 use xcmd_core::path;
 use xcmd_core::view::source::{ByteSource, LocalFile, PluginFile};
 use xcmd_core::select::Pattern;
-use xcmd_protocol::{code, op, ColumnDef, Entry, NameRules, Request, Response, Value};
+use xcmd_core::size_cache::SizeCache;
+use xcmd_protocol::{code, op, ColumnDef, Entry, NameRules, Request, Response, SubSizes, Value};
 
 use crate::fmt;
 use crate::palette::{CommandId, DynCommand, Outcome, Palette};
@@ -38,6 +39,7 @@ use crate::theme::{Theme, ThemeMode};
 use crate::viewer::{self, Look, Viewer, ViewerWindow};
 
 mod compare_mode;
+mod folder_sizes;
 
 /// Listing cache limits: number of folders and estimated memory of their
 /// rows (roughly 150–250 bytes per item, so ~600k items).
@@ -554,6 +556,8 @@ pub struct XcmdApp {
     mount_targets: HashMap<u64, (Vec<String>, String)>,
     waker: Waker,
     cache: DirCache<CacheKey>,
+    /// Folder sizes added up before (see `app/folder_sizes.rs`).
+    size_cache: SizeCache,
     sides: [Side; 2],
     /// Side with the keyboard focus (0 = left).
     active: usize,
@@ -812,6 +816,7 @@ impl XcmdApp {
             new_files: HashMap::new(),
             waker,
             cache: DirCache::new(CACHE_DIRS, CACHE_BYTES),
+            size_cache: SizeCache::default(),
             sides,
             active,
             next_uid: next_uid + 1,
@@ -2739,10 +2744,12 @@ impl XcmdApp {
                 // The created or renamed item, as it is now.
                 Some(Pending::Mkdir { dir, .. }) => {
                     let dir = dir.clone();
+                    self.sizes_changed(plugin, &dir, &[]);
                     self.update_folder(plugin, &dir, &[], items);
                 }
                 Some(Pending::Rename { dir, old, .. }) => {
                     let (dir, old) = (dir.clone(), old.clone());
+                    self.sizes_changed(plugin, &dir, &[&old]);
                     self.update_folder(plugin, &dir, &[&old], items);
                 }
                 _ => {}
@@ -2757,11 +2764,28 @@ impl XcmdApp {
                     }
                 }
             }
-            Response::Size { id, name, bytes, files, folders, complete } => {
+            Response::Size { id, name, bytes, files, folders, complete, partial } => {
                 if let Some(Pending::Size { uid, dir, .. }) = self.pending.get(&id) {
                     let (uid, dir) = (*uid, dir.clone());
-                    let size = FolderSize { bytes: Value::Int(bytes.min(i64::MAX as u64) as i64), files, folders, complete };
+                    // (Not all of it could be read: shown, but not kept.)
+                    if complete && !partial {
+                        if let Some(sep) = self.hosts[plugin].as_ref().map(|h| h.info.sep.clone()) {
+                            self.cache_size(plugin, &path::join(&dir, &name, &sep), bytes, files, folders);
+                        }
+                    }
+                    let size = FolderSize { bytes: Value::Int(bytes.min(i64::MAX as u64) as i64), files, folders, complete, cached: None };
                     self.set_folder_size(uid, &dir, &name, size);
+                }
+            }
+            Response::SubSize { id, path: sub, bytes, files, folders } => {
+                if let Some(Pending::Size { .. }) = self.pending.get(&id) {
+                    self.cache_size(plugin, &sub, bytes, files, folders);
+                    // Shown at once where its folder is.
+                    if let Some(sep) = self.hosts[plugin].as_ref().map(|h| h.info.sep.clone()) {
+                        if let Some(parent) = path::parent(&sub, &sep) {
+                            self.show_cached_sizes(plugin, &parent);
+                        }
+                    }
                 }
             }
             Response::Done { id, path, parent, name } => match self.pending.remove(&id) {
@@ -2791,6 +2815,7 @@ impl XcmdApp {
                         };
                         self.announce(msg);
                     }
+                    self.listed_for_sizes(uid);
                 }
                 _ => {}
             },
@@ -3579,7 +3604,9 @@ impl XcmdApp {
         let plugin = p.plugin;
         let Some(host) = &self.hosts[plugin] else { return };
         let id = host.next_id();
-        if host.send(&Request::Size { id, path: dir.clone(), names: names.clone() }).is_err() {
+        // Its folders' sizes too, for the folder size cache.
+        let subfolders = host.info.supports(op::SIZE_SUBFOLDERS).then(SubSizes::default);
+        if host.send(&Request::Size { id, path: dir.clone(), names: names.clone(), subfolders }).is_err() {
             return;
         }
         self.started.insert(id, Instant::now());
@@ -4623,6 +4650,7 @@ impl XcmdApp {
     /// the cursors where they are.
     fn reread_folder(&mut self, plugin: usize, dir: &str) {
         self.cache.remove(&(plugin, dir.to_owned()));
+        self.sizes_changed(plugin, dir, &[]);
         let showing: Vec<(usize, usize, Option<String>)> = self
             .sides
             .iter()
@@ -5086,6 +5114,9 @@ impl XcmdApp {
         if !dst.is_empty() || self.hosts[o.destination_plugin].as_ref().is_some_and(|h| !h.info.local && h.info.home.is_empty()) {
             let plugin = o.destination_plugin;
             self.cache.remove(&(plugin, dst.clone()));
+            // What arrived may have been merged into folders there.
+            let replaced: Vec<&str> = arrived.iter().chain(&names).map(String::as_str).collect();
+            self.sizes_changed(plugin, &dst, &replaced);
             let showing: Vec<(usize, usize, Option<String>)> = self
                 .sides
                 .iter()
@@ -5150,6 +5181,7 @@ impl XcmdApp {
         let item = path::join(dir, name, sep);
         let below = path::join(&item, "", sep);
         self.cache.retain(|(pl, k)| *pl != plugin || (k != &item && !k.starts_with(&below)));
+        self.size_removed(plugin, &item);
         let inside: Vec<(usize, usize, String)> = self
             .sides
             .iter()
@@ -5206,7 +5238,10 @@ impl XcmdApp {
                 self.palette.open_goto(&self.sides[a].cur().listing.path);
             }
             CommandId::Refresh if self.compare.is_some() => self.compare_refresh(),
-            CommandId::Refresh => self.refresh(a),
+            CommandId::Refresh => {
+                self.forget_sizes_here(a);
+                self.refresh(a);
+            }
             CommandId::Copy => self.start_transfer(ctx, Op::Copy, false),
             CommandId::Move => self.start_transfer(ctx, Op::Move, false),
             CommandId::CopyHere => self.start_transfer(ctx, Op::Copy, true),

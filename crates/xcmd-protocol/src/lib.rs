@@ -66,9 +66,36 @@ pub mod op {
     pub const ROOTS: &str = "roots";
     /// Add up the size of folders (`size`).
     pub const SIZE: &str = "size";
+    /// With `size`, also report the totals of subfolders (`subsize`) when
+    /// asked to (`"subfolders":true`).
+    pub const SIZE_SUBFOLDERS: &str = "size_subfolders";
     /// Set modification times: honour `mtime` in `write_begin`, and
     /// `set_mtime` for existing items (folders, after their contents).
     pub const MTIME: &str = "mtime";
+}
+
+/// Which subfolder totals a `size` request asks for (`"subfolders":true`):
+/// each subfolder at most `max_depth` levels below an asked folder, and
+/// deeper ones of at least `min_bytes`; at most `max_reported` per request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubSizes {
+    pub max_depth: u32,
+    pub min_bytes: u64,
+    pub max_reported: u64,
+}
+
+impl Default for SubSizes {
+    fn default() -> Self {
+        SubSizes { max_depth: 2, min_bytes: 1024 * 1024, max_reported: 20_000 }
+    }
+}
+
+impl SubSizes {
+    /// Is a subfolder `depth` levels below an asked folder (1: directly in
+    /// it), holding `bytes`, reported?
+    pub fn wants(&self, depth: u32, bytes: u64) -> bool {
+        depth >= 1 && (depth <= self.max_depth || bytes >= self.min_bytes)
+    }
 }
 
 /// Maximum bytes requested in a single `read`.
@@ -853,8 +880,10 @@ pub enum Request {
     Roots { id: u64 },
     /// `{"id":10,"op":"size","path":"/home/me","names":["src","docs"]}` —
     /// adds up what is in the folders `names` of `path`. Answered with
-    /// `size` messages, then `done`.
-    Size { id: u64, path: String, names: Vec<String> },
+    /// `size` messages, then `done`. With `"subfolders":true` (plugins
+    /// announcing `size_subfolders`), also `subsize` messages for the
+    /// subfolders `subfolders` asks for.
+    Size { id: u64, path: String, names: Vec<String>, subfolders: Option<SubSizes> },
     /// Reads a bounded range, or metadata alone when `length` is zero.
     Read { id: u64, path: String, offset: u64, length: u64, revision: Option<String> },
     /// Starts a staged write. The request id identifies the transaction.
@@ -1013,10 +1042,16 @@ impl Request {
                 out.push('}');
             }
             Request::Roots { .. } => o.str("op", "roots"),
-            Request::Size { path, names, .. } => {
+            Request::Size { path, names, subfolders, .. } => {
                 o.str("op", "size");
                 o.str("path", path);
                 o.str_array("names", names);
+                if let Some(sub) = subfolders {
+                    o.raw("subfolders", "true");
+                    o.int("max_depth", i64::from(sub.max_depth));
+                    o.int("min_bytes", sub.min_bytes.min(i64::MAX as u64) as i64);
+                    o.int("max_reported", sub.max_reported.min(i64::MAX as u64) as i64);
+                }
             }
             Request::Read { path, offset, length, revision, .. } => {
                 o.str("op", "read");
@@ -1181,7 +1216,19 @@ impl Request {
                 }
             },
             "roots" => Request::Roots { id },
-            "size" => Request::Size { id, path: s("path").unwrap_or_default(), names: str_array(v.get("names")) },
+            "size" => Request::Size {
+                id,
+                path: s("path").unwrap_or_default(),
+                names: str_array(v.get("names")),
+                subfolders: v.get("subfolders").and_then(Json::as_bool).unwrap_or(false).then(|| {
+                    let d = SubSizes::default();
+                    SubSizes {
+                        max_depth: v.get("max_depth").and_then(Json::as_u64).map_or(d.max_depth, |n| n.min(u64::from(u32::MAX)) as u32),
+                        min_bytes: v.get("min_bytes").and_then(Json::as_u64).unwrap_or(d.min_bytes),
+                        max_reported: v.get("max_reported").and_then(Json::as_u64).unwrap_or(d.max_reported),
+                    }
+                }),
+            },
             "read" => Request::Read {
                 id,
                 path: s("path").ok_or("missing \"path\"")?,
@@ -1329,7 +1376,13 @@ pub enum Response {
     /// `{"id":10,"type":"size","name":"src","bytes":81920,"files":12,"folders":3,"complete":true}`
     /// — how much is in folder `name` of a `size` request: the total so
     /// far while it is being added up, then (`complete`) the whole.
-    Size { id: u64, name: String, bytes: u64, files: u64, folders: u64, complete: bool },
+    /// `partial`: some folders in it could not be read (their contents are
+    /// missing from the total).
+    Size { id: u64, name: String, bytes: u64, files: u64, folders: u64, complete: bool, partial: bool },
+    /// `{"id":10,"type":"subsize","path":"/home/me/src/util","bytes":4096,"files":2,"folders":0}`
+    /// — the whole of a subfolder (by its full path) of a `size` request
+    /// with `"subfolders":true`, once all of it was read.
+    SubSize { id: u64, path: String, bytes: u64, files: u64, folders: u64 },
     /// Metadata and base64-encoded bytes from a `read` request.
     Data { id: u64, size: u64, revision: String, data: String },
     /// A staged write is ready for its next chunk at `offset`.
@@ -1369,6 +1422,7 @@ impl Response {
             | Response::Form { id, .. }
             | Response::Roots { id, .. }
             | Response::Size { id, .. }
+            | Response::SubSize { id, .. }
             | Response::Data { id, .. }
             | Response::WriteReady { id, .. }
             | Response::Error { id, .. } => id,
@@ -1584,13 +1638,23 @@ impl Response {
                 }
                 out.push(']');
             }
-            Response::Size { name, bytes, files, folders, complete, .. } => {
+            Response::Size { name, bytes, files, folders, complete, partial, .. } => {
                 o.str("type", "size");
                 o.str("name", name);
                 o.int("bytes", *bytes as i64);
                 o.int("files", *files as i64);
                 o.int("folders", *folders as i64);
                 o.raw("complete", if *complete { "true" } else { "false" });
+                if *partial {
+                    o.raw("partial", "true");
+                }
+            }
+            Response::SubSize { path, bytes, files, folders, .. } => {
+                o.str("type", "subsize");
+                o.str("path", path);
+                o.int("bytes", *bytes as i64);
+                o.int("files", *files as i64);
+                o.int("folders", *folders as i64);
             }
             Response::Data { size, revision, data, .. } => {
                 o.str("type", "data");
@@ -1783,6 +1847,14 @@ impl Response {
                 files: v.get("files").and_then(Json::as_u64).unwrap_or(0),
                 folders: v.get("folders").and_then(Json::as_u64).unwrap_or(0),
                 complete: v.get("complete").and_then(Json::as_bool).unwrap_or(false),
+                partial: v.get("partial").and_then(Json::as_bool).unwrap_or(false),
+            },
+            "subsize" => Response::SubSize {
+                id,
+                path: s("path").ok_or("subsize without \"path\"")?,
+                bytes: v.get("bytes").and_then(Json::as_u64).unwrap_or(0),
+                files: v.get("files").and_then(Json::as_u64).unwrap_or(0),
+                folders: v.get("folders").and_then(Json::as_u64).unwrap_or(0),
             },
             "data" => Response::Data {
                 id,
@@ -1931,7 +2003,9 @@ mod tests {
             Request::Delete { id: 6, path: "/x".into(), names: vec![], trash: false },
             Request::Answer { id: 7, target: 6, q: 1, choice: "skip".into(), all: true },
             Request::Roots { id: 9 },
-            Request::Size { id: 10, path: "/x".into(), names: vec!["a".into(), "b c".into()] },
+            Request::Size { id: 10, path: "/x".into(), names: vec!["a".into(), "b c".into()], subfolders: None },
+            Request::Size { id: 10, path: "/x".into(), names: vec!["a".into()], subfolders: Some(SubSizes::default()) },
+            Request::Size { id: 10, path: "/x".into(), names: vec![], subfolders: Some(SubSizes { max_depth: 0, min_bytes: 0, max_reported: 5 }) },
             Request::Read { id: 11, path: "/bucket/key".into(), offset: 2, length: 3, revision: Some("\"etag\"".into()) },
             Request::WriteBegin { id: 12, path: "/bucket/key".into(), size: 3, revision: Some("\"etag\"".into()), mtime: None },
             Request::WriteBegin { id: 13, path: "/bucket/new".into(), size: 0, revision: None, mtime: Some(1_700_000_000) },
@@ -2148,8 +2222,10 @@ mod tests {
             },
             Response::Roots { id: 9, group: "SFTP".into(), path: Some("/".into()), items: vec![] },
             Response::Roots { id: 9, group: String::new(), path: None, items: vec![] },
-            Response::Size { id: 10, name: "src".into(), bytes: 81920, files: 12, folders: 3, complete: true },
-            Response::Size { id: 10, name: "a b".into(), bytes: 0, files: 0, folders: 0, complete: false },
+            Response::Size { id: 10, name: "src".into(), bytes: 81920, files: 12, folders: 3, complete: true, partial: false },
+            Response::Size { id: 10, name: "a b".into(), bytes: 0, files: 0, folders: 0, complete: false, partial: false },
+            Response::Size { id: 10, name: "c".into(), bytes: 1, files: 1, folders: 0, complete: true, partial: true },
+            Response::SubSize { id: 10, path: "/x/src/util".into(), bytes: 4096, files: 2, folders: 0 },
             Response::Error { id: 1, message: "Folder not found".into(), code: Some(code::NOT_FOUND.into()) },
         ];
         for r in resps {

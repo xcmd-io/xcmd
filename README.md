@@ -506,7 +506,9 @@ being *before* and the right one *after*. `Shift+F2` again ends it.
   drawn stronger. Times up to 2 seconds apart count as the same (FAT keeps
   times in 2-second steps); *Ignore 1 h* in the compare bar also lets times
   exactly an hour apart count as the same (daylight saving time). A folder
-  on both sides counts as the same until its contents are compared.
+  on both sides counts as the same until its contents are compared, or
+  until sizes added up show it differs (a remembered size, shown dimmed, is
+  only compared with another remembered one).
 * `Space` on an item that is on both sides compares its contents (and
   selects it, as usual); `Alt+Shift+Enter` compares the pairs with a selected
   item on either side, or else all of them (not those already compared).
@@ -516,7 +518,9 @@ being *before* and the right one *after*. `Shift+F2` again ends it.
   on both sides show growing and are soon whole (as with `Space` elsewhere),
   and a folder shows `≠` as soon as an item is found on one side only or
   with another size; then the files of the same size are read, the smallest
-  first. A folder on one side only has its size added up. Links to folders are not followed. The result shows next to
+  first. A folder on one side only has its size added up. Links to folders
+  are not followed: they count as files of no bytes, and a link on one side
+  with a folder on the other differs. The result shows next to
   the marker: `≡` the same contents, `≠` different (for folders, how many
   items differ is announced), `…` being compared, `?` not compared (the
   reason shows when the mouse is over the row). Items with the same contents
@@ -653,6 +657,17 @@ being *before* and the right one *after*. `Shift+F2` again ends it.
   selection, and they stay while you are in the folder (finished ones are
   also kept when you come back). Leaving the folder stops the calculation;
   it shows among the background tasks, where it can be stopped too.
+* **Cached folder sizes:** xcmd remembers the folder sizes it added up,
+  including those of the folders inside them (on the local file system)
+  and those compare mode found, so entering a folder shows its folders'
+  sizes at once. A remembered size is dimmed and in italics, hovering it
+  says how long ago it was calculated, and a selection total that includes
+  one is shown as `≈`. `Space` or `Alt+Shift+Enter` calculates it again;
+  `Ctrl+R` forgets the remembered sizes in the folder. Copying, moving,
+  deleting, renaming and creating items in xcmd forget the sizes they make
+  wrong, as does a folder whose listing no longer adds up to its remembered
+  total; changes made outside xcmd can still leave a remembered size out of
+  date. Sizes are remembered only while xcmd runs (up to 100,000 folders).
 * **Clipboard (Windows):** `Ctrl+C` puts the selected items (or the one
   under the cursor) on the clipboard as files, the way Explorer does, and
   `Ctrl+X` cuts them: paste them in Explorer, on the desktop or in any

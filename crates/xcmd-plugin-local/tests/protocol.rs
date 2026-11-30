@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use xcmd_core::host::{HostEvent, PluginHost};
-use xcmd_core::protocol::{ask as code_ask, code, op as code_op, Request, Response, Value};
+use xcmd_core::protocol::{ask as code_ask, code, op as code_op, Request, Response, SubSizes, Value};
 use xcmd_core::view::source::MemSource;
 
 #[test]
@@ -843,7 +843,7 @@ fn adds_up_folder_sizes() {
     assert!(host.info.supports(code_op::SIZE));
     let id = host.next_id();
     let names = vec!["tree".to_owned(), "empty".to_owned(), "missing".to_owned()];
-    host.send(&Request::Size { id, path: dir.to_string_lossy().into_owned(), names }).unwrap();
+    host.send(&Request::Size { id, path: dir.to_string_lossy().into_owned(), names, subfolders: None }).unwrap();
     let resps = collect(&host, id);
     assert!(matches!(resps.last(), Some(Response::Done { .. })), "{resps:?}");
     let complete: Vec<(String, u64, u64, u64)> = resps
@@ -862,4 +862,61 @@ fn adds_up_folder_sizes() {
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&outside);
+}
+
+/// Asked for them, the totals of subfolders: deepest first, each once
+/// whole; down to `max_depth`, deeper only if big enough; at most
+/// `max_reported`.
+#[test]
+fn reports_subfolder_sizes() {
+    let dir = scratch("subsize");
+    std::fs::create_dir_all(dir.join("top/a/b/c")).unwrap();
+    std::fs::create_dir_all(dir.join("top/z")).unwrap();
+    std::fs::write(dir.join("top/a/1"), b"1").unwrap();
+    std::fs::write(dir.join("top/a/b/2"), b"22").unwrap();
+    std::fs::write(dir.join("top/a/b/c/big"), vec![0u8; 3000]).unwrap();
+    std::fs::write(dir.join("top/z/3"), b"333").unwrap();
+
+    let host = start();
+    assert!(host.info.supports(code_op::SIZE_SUBFOLDERS));
+    let sizes = |sub: SubSizes| {
+        let id = host.next_id();
+        let path = dir.to_string_lossy().into_owned();
+        host.send(&Request::Size { id, path, names: vec!["top".to_owned()], subfolders: Some(sub) }).unwrap();
+        let resps = collect(&host, id);
+        let subs: Vec<(String, u64, u64, u64)> = resps
+            .iter()
+            .filter_map(|r| match r {
+                Response::SubSize { path, bytes, files, folders, .. } => {
+                    let rel = std::path::Path::new(path).strip_prefix(dir.join("top")).unwrap();
+                    Some((rel.to_string_lossy().replace('\\', "/"), *bytes, *files, *folders))
+                }
+                _ => None,
+            })
+            .collect();
+        let whole = resps.iter().find_map(|r| match r {
+            Response::Size { bytes, complete: true, partial, .. } => Some((*bytes, *partial)),
+            _ => None,
+        });
+        (subs, whole)
+    };
+    // Down to 2 levels; c (3 levels) only if at least 1000 bytes.
+    let (mut subs, whole) = sizes(SubSizes { max_depth: 2, min_bytes: 1000, max_reported: 100 });
+    // (Deepest first within each branch; the order of branches is the file system's.)
+    let a = subs.iter().position(|s| s.0 == "a").unwrap();
+    assert!(subs[..a].iter().any(|s| s.0 == "a/b/c") && subs[..a].iter().any(|s| s.0 == "a/b"));
+    subs.sort();
+    assert_eq!(
+        subs,
+        [("a".to_owned(), 3003, 3, 2), ("a/b".to_owned(), 3002, 2, 1), ("a/b/c".to_owned(), 3000, 1, 0), ("z".to_owned(), 3, 1, 0)],
+        "the asked folder itself is answered with size"
+    );
+    assert_eq!(whole, Some((3006, false)));
+    let (mut subs, _) = sizes(SubSizes { max_depth: 1, min_bytes: u64::MAX, max_reported: 100 });
+    subs.sort();
+    assert_eq!(subs.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["a", "z"]);
+    let (subs, _) = sizes(SubSizes { max_depth: 9, min_bytes: 0, max_reported: 2 });
+    assert_eq!(subs.len(), 2, "capped");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

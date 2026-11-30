@@ -129,12 +129,15 @@ pub struct FolderSize {
     pub folders: u64,
     /// The whole: no longer being added up.
     pub complete: bool,
+    /// Not added up now: from the folder size cache, found then (shown as
+    /// cached, with its age).
+    pub cached: Option<std::time::SystemTime>,
 }
 
 impl FolderSize {
     /// Being added up, nothing known yet.
     pub fn pending() -> FolderSize {
-        FolderSize { bytes: Value::Null, files: 0, folders: 0, complete: false }
+        FolderSize { bytes: Value::Null, files: 0, folders: 0, complete: false, cached: None }
     }
 }
 
@@ -431,6 +434,74 @@ impl Listing {
             row.folder_size = None;
             self.dirty = true;
         }
+    }
+
+    /// What the folder holds directly, as sizes are added up (a link counts
+    /// as a file of no bytes), and the names of its folders: what the folder
+    /// size cache checks a cached total against.
+    pub fn direct(&self) -> (crate::size_cache::Direct, Vec<&str>) {
+        let mut d = crate::size_cache::Direct::default();
+        let mut folders = Vec::new();
+        let size = self.columns.of_type(ColumnType::Size).and_then(|c| self.columns.slots[c]);
+        for r in &self.rows {
+            if r.entry.is_dir() && !r.entry.link {
+                d.folders += 1;
+                folders.push(r.entry.name.as_str());
+            } else {
+                d.files += 1;
+                if !r.entry.link {
+                    d.bytes += size.and_then(|slot| r.entry.value(slot).as_i64()).unwrap_or(0).max(0) as u64;
+                }
+            }
+        }
+        (d, folders)
+    }
+
+    /// Folders with no size of their own get what `cached` has for them
+    /// (by name), shown as cached. True if any did.
+    pub fn apply_cached_sizes(&mut self, mut cached: impl FnMut(&str) -> Option<crate::size_cache::CachedSize>) -> bool {
+        let mut any = false;
+        for row in &mut self.rows {
+            if !row.entry.is_dir() || row.entry.link || row.folder_size.is_some() {
+                continue;
+            }
+            if let Some(c) = cached(&row.entry.name) {
+                let bytes = Value::Int(c.bytes.min(i64::MAX as u64) as i64);
+                row.folder_size = Some(FolderSize { bytes, files: c.files, folders: c.folders, complete: true, cached: Some(c.at) });
+                any = true;
+            }
+        }
+        if any {
+            self.dirty = true;
+        }
+        any
+    }
+
+    /// Drops the sizes that came from the folder size cache (Ctrl+R), and
+    /// says whose they were.
+    pub fn forget_cached_sizes(&mut self) -> Vec<String> {
+        let mut names = Vec::new();
+        self.retain_cached_sizes(|name| {
+            names.push(name.to_owned());
+            false
+        });
+        names
+    }
+
+    /// Keeps the sizes from the folder size cache that `keep` (given the
+    /// row's name) says yes to; true if any went.
+    pub fn retain_cached_sizes(&mut self, mut keep: impl FnMut(&str) -> bool) -> bool {
+        let mut any = false;
+        for row in &mut self.rows {
+            if row.folder_size.as_ref().is_some_and(|f| f.cached.is_some()) && !keep(&row.entry.name) {
+                row.folder_size = None;
+                any = true;
+            }
+        }
+        if any {
+            self.dirty = true;
+        }
+        any
     }
 
     /// The plugin finished reading: drop rows that no longer exist.
@@ -1001,8 +1072,8 @@ mod tests {
         l.apply_items(vec![e("big", true, 0), e("small", true, 0), e("unknown", true, 0), e("f.txt", false, 50)]);
         l.refresh_view();
         let size = l.columns().of_type(ColumnType::Size).unwrap();
-        assert!(l.set_folder_size("big", FolderSize { bytes: Value::Int(900), files: 3, folders: 1, complete: true }));
-        assert!(l.set_folder_size("small", FolderSize { bytes: Value::Int(10), files: 1, folders: 0, complete: false }));
+        assert!(l.set_folder_size("big", FolderSize { bytes: Value::Int(900), files: 3, folders: 1, complete: true, cached: None }));
+        assert!(l.set_folder_size("small", FolderSize { bytes: Value::Int(10), files: 1, folders: 0, complete: false, cached: None }));
         assert!(!l.set_folder_size("f.txt", FolderSize::pending()), "files have their own size");
         assert!(!l.set_folder_size("nope", FolderSize::pending()));
         l.refresh_view();
@@ -1020,6 +1091,30 @@ mod tests {
         let cached = l.to_cached();
         let small = cached.rows.iter().find(|r| r.entry.name == "small").unwrap();
         assert!(small.folder_size.is_none(), "unfinished sizes are not cached");
+    }
+
+    #[test]
+    fn cached_folder_sizes_and_what_a_folder_holds_directly() {
+        use crate::size_cache::CachedSize;
+        let mut l = Listing::new("/".into(), None, Sort::default(), true, cols());
+        let link = Entry { link: true, ..e("link", true, 0) };
+        l.apply_items(vec![e("a", true, 0), e("b", true, 0), link, e("f", false, 50), e("g", false, 7)]);
+        l.refresh_view();
+        let (direct, folders) = l.direct();
+        assert_eq!(direct, crate::size_cache::Direct { bytes: 57, files: 3, folders: 2 }, "the link is a file of no bytes");
+        assert_eq!(folders, ["a", "b"]);
+        let at = std::time::SystemTime::UNIX_EPOCH;
+        l.set_folder_size("b", FolderSize { bytes: Value::Int(1), files: 1, folders: 0, complete: true, cached: None });
+        assert!(l.apply_cached_sizes(|name| (name != "f").then_some(CachedSize { bytes: 10, files: 1, folders: 0, at })));
+        fn size(l: &Listing, n: &str) -> Option<FolderSize> {
+            l.row_by_name(n).unwrap().folder_size.clone()
+        }
+        assert_eq!(size(&l, "a").map(|f| (f.bytes, f.cached)), Some((Value::Int(10), Some(at))));
+        assert_eq!(size(&l, "b").map(|f| f.cached), Some(None), "its own size stays");
+        assert!(size(&l, "link").is_none(), "links are not folders here");
+        assert!(!l.retain_cached_sizes(|name| name == "a"));
+        assert_eq!(l.forget_cached_sizes(), ["a"]);
+        assert!(size(&l, "a").is_none() && size(&l, "b").is_some());
     }
 
     #[test]

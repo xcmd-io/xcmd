@@ -760,9 +760,13 @@ impl XcmdApp {
         // Folder sizes: (folder, name, what is in it, whole); None: not
         // known after all (the comparison failed or stopped).
         let mut sizes: Vec<(String, String, Option<(compare_content::Totals, bool)>)> = Vec::new();
+        // Every folder walked to the end, for the folder size cache.
+        let mut walked: Vec<compare_content::FolderTotal> = Vec::new();
         c.runs.retain_mut(|run| {
             // (Asked first: a result may come in after the last one taken.)
             let running = run.comparer.is_running();
+            // Trees read, even if their contents are still being compared.
+            walked.extend(run.comparer.take_walked());
             // Folders still being compared: their sizes so far (whole once
             // both trees were read), and what already differs.
             for (i, now) in run.comparer.take_partial() {
@@ -805,6 +809,9 @@ impl XcmdApp {
             }
             running
         });
+        for s in 0..2 {
+            self.cache_compared_sizes(c.roots[s].0, s, &walked);
+        }
         self.show_folder_sizes(sizes);
         changed
     }
@@ -820,7 +827,7 @@ impl XcmdApp {
                 }
                 match size {
                     Some((t, complete)) => {
-                        let size = FolderSize { bytes: Value::Int(t.bytes as i64), files: t.files, folders: t.folders, complete };
+                        let size = FolderSize { bytes: Value::Int(t.bytes as i64), files: t.files, folders: t.folders, complete, cached: None };
                         p.listing.set_folder_size(&name, size);
                     }
                     None => p.listing.forget_unfinished_size(&name),
@@ -840,8 +847,11 @@ impl XcmdApp {
 
     fn drop_runs(&mut self, c: &mut Compare) {
         let mut sizes = Vec::new();
+        let mut walked = Vec::new();
         for run in c.runs.drain(..) {
             run.comparer.stop();
+            // The trees read before it stopped: their sizes are kept.
+            walked.extend(run.comparer.take_walked());
             for (job, done) in run.jobs.iter().zip(&run.done) {
                 if job.is_dir && !done {
                     for s in 0..2 {
@@ -849,6 +859,9 @@ impl XcmdApp {
                     }
                 }
             }
+        }
+        for s in 0..2 {
+            self.cache_compared_sizes(c.roots[s].0, s, &walked);
         }
         self.show_folder_sizes(sizes);
     }

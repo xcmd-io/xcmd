@@ -8,6 +8,8 @@
 //!   on top of the columns a plugin declares.
 //! * [`cache`] — an LRU cache of directory listings, so revisiting a folder
 //!   shows its contents instantly while it is being re-read.
+//! * [`size_cache`] — folder sizes calculated before, kept so folders show
+//!   them on entering (dimmed, until calculated again).
 //! * [`path`] — separator-aware path helpers (plugins decide their separator).
 //! * [`select`] — selecting items by wildcard pattern.
 //! * [`compare`] — compare mode: the items of two folders paired up as a diff.
@@ -24,6 +26,7 @@ pub mod config;
 pub mod cross_transfer;
 pub mod fmt;
 pub mod shell;
+pub mod size_cache;
 pub mod edit;
 pub mod find;
 pub mod host;

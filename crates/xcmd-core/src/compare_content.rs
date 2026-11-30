@@ -88,6 +88,32 @@ pub struct Outcome {
     pub totals: Option<[Totals; 2]>,
 }
 
+/// What is in one folder, all the way down.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderTotal {
+    /// 0: the left side, 1: the right one.
+    pub side: usize,
+    pub path: String,
+    pub totals: Totals,
+}
+
+impl std::ops::AddAssign for Totals {
+    fn add_assign(&mut self, o: Totals) {
+        self.bytes += o.bytes;
+        self.files += o.files;
+        self.folders += o.folders;
+    }
+}
+
+/// A folder read in pass 1: on both sides, or on one only (read for its
+/// size alone).
+struct Node {
+    paths: [Option<String>; 2],
+    parent: Option<usize>,
+    /// What it holds directly, then (added up) all the way down.
+    totals: [Totals; 2],
+}
+
 /// Are the bytes of `a` and `b` the same? Reads both to the first
 /// difference; `progress` is told how many bytes of each were compared.
 pub fn same_bytes(a: &mut dyn ByteSource, b: &mut dyn ByteSource, stop: &AtomicBool, progress: &mut dyn FnMut(u64)) -> io::Result<bool> {
@@ -156,6 +182,8 @@ pub struct Partial {
 /// and items on one side only or of different sizes already differ), then
 /// the files of the same size are read, the smallest first. `partial` is
 /// told how far it is after each folder read and each file found to differ.
+/// Once both trees were read, `walked` gets the whole of every folder in
+/// them, on each side (for the folder size cache), the compared ones first.
 pub fn compare_folders(
     left: &Side,
     right: &Side,
@@ -163,61 +191,136 @@ pub fn compare_folders(
     stop: &Arc<AtomicBool>,
     progress: &mut dyn FnMut(u64),
     partial: &mut dyn FnMut(&Partial),
+    walked: &mut dyn FnMut(Vec<FolderTotal>),
 ) -> Outcome {
+    let readers = [&left.reader, &right.reader];
+    let failed_with = |verdict| Outcome { verdict, totals: None };
     let mut now = Partial::default();
     // Files on both sides of the same (or an unknown) size: read in pass 2.
     let mut files: Vec<(u64, Side, Side)> = Vec::new();
-    let mut folders = vec![(left.path.clone(), right.path.clone())];
-    while let Some((lp, rp)) = folders.pop() {
+    let mut nodes = vec![Node { paths: [Some(left.path.clone()), Some(right.path.clone())], parent: None, totals: Default::default() }];
+    let mut todo = vec![0];
+    while let Some(n) = todo.pop() {
         if stop.load(Ordering::Acquire) {
-            return Outcome { verdict: failed(stopped()), totals: None };
+            return failed_with(failed(stopped()));
         }
-        let listed = left.reader.list(&lp, stop).and_then(|l| Ok((l, right.reader.list(&rp, stop)?)));
-        let (l, r) = match listed {
-            Ok(both) => both,
-            Err(e) => return Outcome { verdict: failed(e), totals: None },
-        };
-        for (side, items) in [(0, &l), (1, &r)] {
-            let reader = if side == 0 { &left.reader } else { &right.reader };
-            for e in items.iter() {
-                if e.is_dir() {
-                    now.totals[side].folders += 1;
-                } else {
-                    now.totals[side].files += 1;
-                    now.totals[side].bytes += reader.size(e).unwrap_or(0);
+        // Each side's items (none for a side the folder isn't on).
+        let mut items: [Vec<Entry>; 2] = [Vec::new(), Vec::new()];
+        for s in 0..2 {
+            if let Some(path) = &nodes[n].paths[s] {
+                match readers[s].list(path, stop) {
+                    Ok(list) => items[s] = list,
+                    Err(e) => return failed_with(failed(e)),
                 }
             }
         }
+        // What it holds directly, counted as sizes are added up: a link is
+        // a file of no bytes, and is not followed.
+        for s in 0..2 {
+            let mut t = Totals::default();
+            for e in &items[s] {
+                if e.is_dir() && !e.link {
+                    t.folders += 1;
+                } else {
+                    t.files += 1;
+                    if !e.link {
+                        t.bytes += readers[s].size(e).unwrap_or(0);
+                    }
+                }
+            }
+            nodes[n].totals[s] = t;
+            now.totals[s] += t;
+        }
+        let both = nodes[n].paths.iter().all(Option::is_some);
+        let paths = nodes[n].paths.clone();
+        let below = |nodes: &mut Vec<Node>, s: usize, name: &str| {
+            let mut p = [None, None];
+            p[s] = paths[s].as_ref().map(|dir| readers[s].join(dir, name));
+            nodes.push(Node { paths: p, parent: Some(n), totals: Default::default() });
+            nodes.len() - 1
+        };
+        if !both {
+            // On one side only: its folders are read for their sizes.
+            let s = if paths[0].is_some() { 0 } else { 1 };
+            for e in &items[s] {
+                if e.is_dir() && !e.link {
+                    let i = below(&mut nodes, s, &e.name);
+                    todo.push(i);
+                }
+            }
+            partial(&now);
+            continue;
+        }
         // Paired by name (and kind), as compare mode pairs rows.
+        let [l, r] = &items;
         let mut right_items: HashMap<(bool, String), &Entry> = HashMap::new();
-        for e in &r {
+        for e in r {
             if right_items.insert((e.is_dir(), name_key(&e.name, case_sensitive)), e).is_some() {
                 now.differ += 1; // two names for one, once case is ignored
             }
         }
-        for e in &l {
+        let (lp, rp) = (paths[0].clone().unwrap_or_default(), paths[1].clone().unwrap_or_default());
+        for e in l {
             let Some(other) = right_items.remove(&(e.is_dir(), name_key(&e.name, case_sensitive))) else {
                 now.differ += 1;
+                if e.is_dir() && !e.link {
+                    let i = below(&mut nodes, 0, &e.name);
+                    todo.push(i);
+                }
                 continue;
             };
-            let (ls, rs) = (Side { reader: left.reader.clone(), path: left.reader.join(&lp, &e.name) }, Side { reader: right.reader.clone(), path: right.reader.join(&rp, &other.name) });
             if e.is_dir() {
-                if !(e.link || other.link) {
-                    folders.push((ls.path, rs.path)); // links: not followed (no loops, nothing outside)
+                match (e.link, other.link) {
+                    (false, false) => {
+                        let mut p = [None, None];
+                        p[0] = Some(readers[0].join(&lp, &e.name));
+                        p[1] = Some(readers[1].join(&rp, &other.name));
+                        nodes.push(Node { paths: p, parent: Some(n), totals: Default::default() });
+                        todo.push(nodes.len() - 1);
+                    }
+                    (true, true) => {} // not followed (no loops, nothing outside)
+                    // A link on one side, a folder on the other: they differ.
+                    (left_link, _) => {
+                        now.differ += 1;
+                        let (s, name) = if left_link { (1, &other.name) } else { (0, &e.name) };
+                        let i = below(&mut nodes, s, name);
+                        todo.push(i);
+                    }
                 }
                 continue;
             }
+            let (ls, rs) = (Side { reader: left.reader.clone(), path: left.reader.join(&lp, &e.name) }, Side { reader: right.reader.clone(), path: right.reader.join(&rp, &other.name) });
             match (left.reader.size(e), right.reader.size(other)) {
                 (Some(a), Some(b)) if a != b => now.differ += 1,
                 (size, _) => files.push((size.unwrap_or(u64::MAX), ls, rs)),
             }
         }
-        now.differ += right_items.len() as u64;
+        for e in right_items.values() {
+            now.differ += 1;
+            if e.is_dir() && !e.link {
+                let i = below(&mut nodes, 1, &e.name);
+                todo.push(i);
+            }
+        }
         partial(&now);
     }
     now.listed = true;
     partial(&now);
-    let totals = Some(now.totals);
+    // Each folder's whole: its own, plus its folders' (read after it).
+    for i in (1..nodes.len()).rev() {
+        let (t, parent) = (nodes[i].totals, nodes[i].parent.unwrap_or(0));
+        for s in 0..2 {
+            nodes[parent].totals[s] += t[s];
+        }
+    }
+    let totals = Some(nodes[0].totals);
+    // (Before the contents are read, which may be stopped.)
+    walked(
+        nodes
+            .iter()
+            .flat_map(|node| (0..2).filter_map(move |s| node.paths[s].clone().map(|path| FolderTotal { side: s, path, totals: node.totals[s] })))
+            .collect(),
+    );
 
     // Pass 2: the contents, small files first (most differences show soon).
     files.sort_by_key(|(size, ..)| *size);
@@ -237,9 +340,15 @@ pub fn compare_folders(
 }
 
 /// Runs a job.
-pub fn run(job: &Job, stop: &Arc<AtomicBool>, progress: &mut dyn FnMut(u64), partial: &mut dyn FnMut(&Partial)) -> Outcome {
+pub fn run(
+    job: &Job,
+    stop: &Arc<AtomicBool>,
+    progress: &mut dyn FnMut(u64),
+    partial: &mut dyn FnMut(&Partial),
+    walked: &mut dyn FnMut(Vec<FolderTotal>),
+) -> Outcome {
     if job.is_dir {
-        compare_folders(&job.left, &job.right, job.case_sensitive, stop, progress, partial)
+        compare_folders(&job.left, &job.right, job.case_sensitive, stop, progress, partial, walked)
     } else {
         Outcome { verdict: compare_files(&job.left, &job.right, stop, progress), totals: None }
     }
@@ -256,6 +365,8 @@ struct Inner {
     results: Mutex<Vec<(usize, Outcome)>>,
     /// How far the folders being compared are, by job.
     partial: Mutex<HashMap<usize, Partial>>,
+    /// Folders whose trees were read, not yet taken.
+    walked: Mutex<Vec<FolderTotal>>,
     /// When the waker was last called for `partial`.
     woken: Mutex<Instant>,
     stop: Arc<AtomicBool>,
@@ -278,6 +389,7 @@ impl Comparer {
             queue: Mutex::new(jobs.into_iter().enumerate().collect()),
             results: Mutex::new(Vec::new()),
             partial: Mutex::new(HashMap::new()),
+            walked: Mutex::new(Vec::new()),
             woken: Mutex::new(Instant::now()),
             stop: Arc::new(AtomicBool::new(false)),
             running: AtomicU64::new(threads as u64),
@@ -306,6 +418,12 @@ impl Comparer {
     /// it changed since this was last called.
     pub fn take_partial(&self) -> Vec<(usize, Partial)> {
         lock(&self.inner.partial).drain().collect()
+    }
+
+    /// The whole of every folder in the trees read since this was last
+    /// called (both sides; see [`FolderTotal`]).
+    pub fn take_walked(&self) -> Vec<FolderTotal> {
+        std::mem::take(&mut *lock(&self.inner.walked))
     }
 
     pub fn is_running(&self) -> bool {
@@ -358,6 +476,7 @@ impl Inner {
                         (self.waker)();
                     }
                 },
+                &mut |folders| lock(&self.walked).extend(folders),
             );
             self.done.fetch_add(1, Ordering::Relaxed);
             lock(&self.partial).remove(&i);
@@ -381,7 +500,8 @@ mod tests {
     use std::sync::mpsc;
     use xcmd_protocol::{Kind, Value};
 
-    /// A tree in memory: paths ("/a/b") to file contents, or None for folders.
+    /// A tree in memory: paths ("/a/b") to file contents, or None for
+    /// folders ("@dir" is a link to a folder).
     struct Tree(HashMap<String, Option<Vec<u8>>>);
 
     fn tree(items: &[(&str, Option<&str>)]) -> Arc<dyn Reader> {
@@ -403,12 +523,15 @@ mod tests {
                 .0
                 .iter()
                 .filter(|(p, _)| p.rsplit_once('/').is_some_and(|(dir, _)| dir == path))
-                .map(|(p, c)| Entry {
-                    name: p.rsplit_once('/').unwrap().1.to_owned(),
-                    kind: if c.is_some() { Kind::File } else { Kind::Dir },
-                    hidden: false,
-                    link: false,
-                    values: vec![c.as_ref().map_or(Value::Null, |c| Value::Int(c.len() as i64))],
+                .map(|(p, c)| {
+                    let link = c.as_deref() == Some(b"@dir".as_slice());
+                    Entry {
+                        name: p.rsplit_once('/').unwrap().1.to_owned(),
+                        kind: if c.is_some() && !link { Kind::File } else { Kind::Dir },
+                        hidden: false,
+                        link,
+                        values: vec![c.as_ref().filter(|_| !link).map_or(Value::Null, |c| Value::Int(c.len() as i64))],
+                    }
                 })
                 .collect();
             items.sort_by(|a, b| a.name.cmp(&b.name));
@@ -484,7 +607,7 @@ mod tests {
             ("/q/case.txt", Some("c")),
         ]);
         let mut seen = Vec::new();
-        let out = compare_folders(&side(&before, "/p"), &side(&after, "/q"), false, &stop(), &mut |_| {}, &mut |p| seen.push(*p));
+        let out = compare_folders(&side(&before, "/p"), &side(&after, "/q"), false, &stop(), &mut |_| {}, &mut |p| seen.push(*p), &mut |_| {});
         let files: Vec<(u64, u64, bool)> = seen.iter().map(|p| (p.totals[0].files, p.differ, p.listed)).collect();
         // Each folder read; then both trees read (gone and new already
         // differ); then each file found to differ, smallest first.
@@ -495,18 +618,67 @@ mod tests {
         assert_eq!(totals[0], Totals { bytes: 1 + 3 + 1 + 4 + 1, files: 5, folders: 1 });
         assert_eq!(totals[1].files, 5);
         // Case-sensitive: Case.txt and case.txt are two more.
-        let out = compare_folders(&side(&before, "/p"), &side(&after, "/q"), true, &stop(), &mut |_| {}, &mut |_| {});
+        let out = compare_folders(&side(&before, "/p"), &side(&after, "/q"), true, &stop(), &mut |_| {}, &mut |_| {}, &mut |_| {});
         assert_eq!(out.verdict, Verdict::Differ { items: 6 });
         // A folder and its copy.
         let copy = tree(&[("/p", None), ("/p/same.txt", Some("x")), ("/p/edited.txt", Some("abc")), ("/p/gone.txt", Some("1")), ("/p/sub", None), ("/p/sub/deep.txt", Some("deep")), ("/p/Case.txt", Some("c"))]);
-        let out = compare_folders(&side(&before, "/p"), &side(&copy, "/p"), true, &stop(), &mut |_| {}, &mut |_| {});
+        let out = compare_folders(&side(&before, "/p"), &side(&copy, "/p"), true, &stop(), &mut |_| {}, &mut |_| {}, &mut |_| {});
         assert_eq!(out.verdict, Verdict::Same);
         // A folder that can't be read: no verdict, no totals.
-        let out = compare_folders(&side(&before, "/p"), &side(&copy, "/nope"), true, &stop(), &mut |_| {}, &mut |_| {});
+        let out = compare_folders(&side(&before, "/p"), &side(&copy, "/nope"), true, &stop(), &mut |_| {}, &mut |_| {}, &mut |_| {});
         assert!(matches!(out.verdict, Verdict::Failed(_)) && out.totals.is_none());
         // Stopped.
-        let out = compare_folders(&side(&before, "/p"), &side(&copy, "/p"), true, &Arc::new(AtomicBool::new(true)), &mut |_| {}, &mut |_| {});
+        let out = compare_folders(&side(&before, "/p"), &side(&copy, "/p"), true, &Arc::new(AtomicBool::new(true)), &mut |_| {}, &mut |_| {}, &mut |_| {});
         assert_eq!(out.verdict, Verdict::Failed("Stopped".into()));
+    }
+
+    #[test]
+    fn every_folder_is_added_up_on_its_side() {
+        let before = tree(&[
+            ("/p", None),
+            ("/p/a.txt", Some("aa")),
+            ("/p/only", None),
+            ("/p/only/x.txt", Some("xxx")),
+            ("/p/only/in", None),
+            ("/p/only/in/y.txt", Some("yyyy")),
+            ("/p/both", None),
+            ("/p/both/z.txt", Some("z")),
+            ("/p/linked", None),
+            ("/p/linked/w.txt", Some("wwwww")),
+            ("/p/same_link", Some("@dir")),
+        ]);
+        let after = tree(&[
+            ("/q", None),
+            ("/q/a.txt", Some("aa")),
+            ("/q/both", None),
+            ("/q/both/z.txt", Some("z")),
+            ("/q/linked", Some("@dir")),
+            ("/q/same_link", Some("@dir")),
+        ]);
+        let mut walked = Vec::new();
+        let out = compare_folders(&side(&before, "/p"), &side(&after, "/q"), false, &stop(), &mut |_| {}, &mut |_| {}, &mut |f| walked.extend(f));
+        // "only" (on the left only), "linked" (a folder and a link).
+        assert_eq!(out.verdict, Verdict::Differ { items: 2 });
+        let totals = out.totals.unwrap();
+        // Links are files of no bytes; one-sided folders count in full.
+        assert_eq!(totals[0], Totals { bytes: 2 + 3 + 4 + 1 + 5, files: 6, folders: 4 });
+        assert_eq!(totals[1], Totals { bytes: 2 + 1, files: 4, folders: 1 });
+        let mut folders: Vec<(usize, &str, u64, u64, u64)> = walked.iter().map(|f| (f.side, f.path.as_str(), f.totals.bytes, f.totals.files, f.totals.folders)).collect();
+        folders.sort();
+        assert_eq!(
+            folders,
+            [
+                (0, "/p", 15, 6, 4),
+                (0, "/p/both", 1, 1, 0),
+                (0, "/p/linked", 5, 1, 0),
+                (0, "/p/only", 7, 2, 1),
+                (0, "/p/only/in", 4, 1, 0),
+                (1, "/q", 3, 4, 1),
+                (1, "/q/both", 1, 1, 0),
+            ]
+        );
+        // The compared folders come first.
+        assert_eq!((walked[0].path.as_str(), walked[1].path.as_str()), ("/p", "/q"));
     }
 
     #[test]

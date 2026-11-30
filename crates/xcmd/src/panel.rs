@@ -907,23 +907,29 @@ impl Panel {
 
     /// Folders, files and bytes selected (as the footer shows them);
     /// folders count with their sizes, where added up.
-    fn selection_stats(&self) -> (usize, usize, u64) {
+    fn selection_stats(&self) -> SelectionStats {
         let columns = self.listing.columns();
         let size_col = columns.of_type(ColumnType::Size);
-        let (mut dirs, mut files, mut bytes) = (0, 0, 0u64);
+        let mut st = SelectionStats::default();
         for name in &self.selected {
             if let Some(r) = self.listing.row_by_name(name) {
                 if r.entry.is_dir() {
-                    dirs += 1;
+                    st.dirs += 1;
                 } else {
-                    files += 1;
+                    st.files += 1;
                 }
                 if let Some(v) = size_col.and_then(|c| columns.value(r, c)) {
-                    bytes += v.as_i64().unwrap_or(0).max(0) as u64;
+                    st.bytes += v.as_i64().unwrap_or(0).max(0) as u64;
+                    if r.entry.is_dir() {
+                        st.sized_dirs = true;
+                    }
+                }
+                if r.folder_size.as_ref().is_some_and(|f| f.cached.is_some()) {
+                    st.approx = true;
                 }
             }
         }
-        (dirs, files, bytes)
+        st
     }
 
     /// Applies pending changes, throttled while loading or while lazy values
@@ -1824,14 +1830,18 @@ impl Panel {
             parts.push(format!("{}{click}", r.footer_text()));
         }
         if !self.selected.is_empty() {
-            let (dirs, files, bytes) = self.selection_stats();
+            let st = self.selection_stats();
             let mut what = vec![];
-            if dirs > 0 {
-                what.push(fmt::plural(dirs, "folder", "folders"));
+            if st.dirs > 0 {
+                what.push(fmt::plural(st.dirs, "folder", "folders"));
             }
-            if files > 0 {
-                what.push(fmt::plural(files, "file", "files"));
-                what.push(fmt::size(bytes));
+            if st.files > 0 {
+                what.push(fmt::plural(st.files, "file", "files"));
+            }
+            if st.files > 0 || st.sized_dirs {
+                // "≈": a size from the folder size cache is in it.
+                let about = if st.approx { "≈" } else { "" };
+                what.push(format!("{about}{}", fmt::size(st.bytes)));
             }
             parts.push(format!("Selected: {}", what.join(", ")));
         }
@@ -1883,8 +1893,8 @@ impl Panel {
         let pair = self.pair_at(i).cloned();
         let side = self.compare.as_ref().map_or(Side::Left, |c| c.side);
         // Collect what to draw (owned) so we can mutate `self` afterwards.
-        let (name, is_dir, hidden, stale, cells, label) = match self.item(i) {
-            Some(Item::Up) => (UP_NAME.to_owned(), true, false, false, Vec::new(), "Parent folder".to_owned()),
+        let (name, is_dir, hidden, stale, cells, label, cached) = match self.item(i) {
+            Some(Item::Up) => (UP_NAME.to_owned(), true, false, false, Vec::new(), "Parent folder".to_owned(), None),
             Some(Item::Row(r)) => {
                 let cells: Vec<String> = layout.cells.iter().map(|cell| cell_text(cell, r, columns, layout.show_ext)).collect();
                 let label = accessible_label(r, columns);
@@ -1898,6 +1908,8 @@ impl Panel {
                         Some(p) => compare_label(label, p, side),
                         None => label,
                     },
+                    // A folder size from the folder size cache.
+                    r.folder_size.as_ref().and_then(|f| f.cached).filter(|_| r.entry.is_dir()),
                 )
             }
             // The item is only on the other side: a blank row here.
@@ -2048,6 +2060,8 @@ impl Panel {
         // Where the name was cut short (…), if it was: the full name shows
         // on hover there.
         let name_cut: std::cell::Cell<Option<Rect>> = std::cell::Cell::new(None);
+        // Where a cached folder size is drawn: its age shows on hover there.
+        let cached_cell: std::cell::Cell<Option<Rect>> = std::cell::Cell::new(None);
         let sep = self.sep.clone();
         let draw_cell = |painter: &Painter, c: usize, cell: &Cell| {
             let (x0, x1) = (left + cell.x0, left + cell.x1);
@@ -2065,7 +2079,13 @@ impl Panel {
             let Some(text) = cells.get(c).filter(|t| !t.is_empty()) else { return };
             let strong = newer_here && !marked && cell.col.is_some() && cell.col == time_col;
             let color = if strong { theme.text } else { meta_color };
-            let g = elide_end(ui, text, meta_font.clone(), color, x1 - x0);
+            // A cached folder size: dimmed, and italic (not by colour only).
+            let cached_size = cached.is_some() && cell.kind == ColumnType::Size;
+            let color = if cached_size && !marked { color.gamma_multiply(0.75) } else { color };
+            if cached_size {
+                cached_cell.set(Some(Rect::from_min_max(pos2(x0, rect.top()), pos2(x1, rect.bottom()))));
+            }
+            let g = layout_line_styled(ui, text, meta_font.clone(), color, cached_size, x1 - x0);
             let x = if cell.kind.right_aligned() { x1 - g.size().x } else { x0 };
             painter.galley(pos2(x, cy - g.size().y / 2.0), g, color);
         };
@@ -2083,6 +2103,12 @@ impl Panel {
         }
         let resp = match name_cut.get() {
             Some(cut) if resp.hover_pos().is_some_and(|p| cut.contains(p)) => resp.on_hover_text(name.clone()),
+            _ => resp,
+        };
+        let resp = match (cached, cached_cell.get()) {
+            (Some(at), Some(cell)) if resp.hover_pos().is_some_and(|p| cell.contains(p)) => {
+                resp.on_hover_text(format!("Calculated {}; Space calculates it again", ago(at)))
+            }
             _ => resp,
         };
         // Compare mode: why the contents couldn't be compared.
@@ -2407,6 +2433,29 @@ impl ColLayout {
     }
 }
 
+/// What is selected, as the footer says it.
+#[derive(Default)]
+struct SelectionStats {
+    dirs: usize,
+    files: usize,
+    bytes: u64,
+    /// A selected folder has a size (added up, or cached).
+    sized_dirs: bool,
+    /// A size from the folder size cache is in `bytes`.
+    approx: bool,
+}
+
+/// How long ago `at` was, e.g. "5 minutes ago".
+pub(crate) fn ago(at: std::time::SystemTime) -> String {
+    let secs = at.elapsed().map_or(0, |d| d.as_secs()) as usize;
+    match secs {
+        0..=59 => "less than a minute ago".to_owned(),
+        60..=3599 => format!("{} ago", fmt::plural(secs / 60, "minute", "minutes")),
+        3600..=86_399 => format!("{} ago", fmt::plural(secs / 3600, "hour", "hours")),
+        _ => format!("{} ago", fmt::plural(secs / 86_400, "day", "days")),
+    }
+}
+
 /// The text of one cell, formatted by the column's type.
 fn cell_text(cell: &Cell, row: &Row, columns: &Columns, show_ext: bool) -> String {
     let is_dir = row.entry.is_dir();
@@ -2470,8 +2519,11 @@ fn accessible_label(row: &Row, columns: &Columns) -> String {
         if text.is_empty() {
             continue;
         }
+        let cached = row.entry.is_dir() && def.kind == ColumnType::Size;
+        let cached = row.folder_size.as_ref().and_then(|f| f.cached).filter(|_| cached);
         parts.push(match def.kind {
             ColumnType::Size if adding_up => format!("{text} so far"),
+            ColumnType::Size if cached.is_some() => format!("about {text}, calculated {}", cached.map(ago).unwrap_or_default()),
             ColumnType::Size => text,
             ColumnType::DateTime => format!("{} {text}", def.label.to_lowercase()),
             _ => format!("{} {text}", def.label),

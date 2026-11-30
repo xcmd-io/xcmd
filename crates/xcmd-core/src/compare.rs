@@ -390,9 +390,11 @@ pub fn compare_with(left: &Listing, right: &Listing, sort: &Sort, opts: &Options
 fn paired(lp: usize, l: &Row, lc: &Columns, rp: usize, r: &Row, rc: &Columns, opts: &Options) -> Pair {
     let is_dir = l.entry.is_dir();
     // A folder's size is known only once added up (Space); its time
-    // changes with whatever happens in it, so it is not compared.
+    // changes with whatever happens in it, so it is not compared. A cached
+    // size is compared only with another cached one (a stale size against
+    // a fresh one would mislead).
     let size_differs = match (size_of(l, lc), size_of(r, rc)) {
-        (Some(a), Some(b)) => a != b,
+        (Some((a, ca)), Some((b, cb))) => ca == cb && a != b,
         _ => false,
     };
     let (time_differs, newer) = match (is_dir, time_of(l, lc), time_of(r, rc)) {
@@ -428,11 +430,13 @@ pub fn time_column(columns: &Columns) -> Option<usize> {
     columns.find("modified").filter(|&c| columns.defs[c].kind == ColumnType::DateTime).or_else(|| columns.of_type(ColumnType::DateTime))
 }
 
-fn size_of(row: &Row, columns: &Columns) -> Option<i64> {
+/// The size, and whether it is from the folder size cache.
+fn size_of(row: &Row, columns: &Columns) -> Option<(i64, bool)> {
     if row.entry.is_dir() && !row.folder_size.as_ref().is_some_and(|f| f.complete) {
         return None;
     }
-    columns.value(row, size_column(columns)?).and_then(Value::as_i64)
+    let cached = row.folder_size.as_ref().is_some_and(|f| f.cached.is_some());
+    columns.value(row, size_column(columns)?).and_then(Value::as_i64).map(|v| (v, cached))
 }
 
 fn time_of(row: &Row, columns: &Columns) -> Option<i64> {
@@ -583,18 +587,23 @@ mod tests {
 
     #[test]
     fn folders_compare_by_added_up_size_only() {
-        let mut left = listing(vec![dir("a"), dir("b"), dir("c")]);
-        let mut right = listing(vec![dir("a"), dir("b"), dir("c")]);
+        let mut left = listing(vec![dir("a"), dir("b"), dir("c"), dir("d"), dir("e")]);
+        let mut right = listing(vec![dir("a"), dir("b"), dir("c"), dir("d"), dir("e")]);
         // Times differ (5 vs 9) but folders' times are not compared.
         right.apply_items(vec![Entry { values: vec![Value::Null, Value::Int(9)], ..dir("a") }]);
-        let size = |b: i64, complete: bool| FolderSize { bytes: Value::Int(b), files: 1, folders: 0, complete };
+        let size = |b: i64, complete: bool| FolderSize { bytes: Value::Int(b), files: 1, folders: 0, complete, cached: None };
+        let cached = |b: i64| FolderSize { cached: Some(std::time::SystemTime::UNIX_EPOCH), ..size(b, true) };
         left.set_folder_size("b", size(10, true));
         right.set_folder_size("b", size(20, true));
         left.set_folder_size("c", size(10, true));
         right.set_folder_size("c", size(20, false)); // still being added up
+        left.set_folder_size("d", cached(10));
+        right.set_folder_size("d", size(20, true)); // cached against fresh
+        left.set_folder_size("e", cached(10));
+        right.set_folder_size("e", cached(20));
         left.refresh_view();
         right.refresh_view();
-        assert_eq!(shown(&run(&left, &right, sensitive())), ["=a", "~b size", "=c"]);
+        assert_eq!(shown(&run(&left, &right, sensitive())), ["=a", "~b size", "=c", "=d", "~e size"]);
     }
 
     #[test]
