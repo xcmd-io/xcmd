@@ -143,7 +143,9 @@ fn list(host: &Arc<PluginHost>, dir: &str, cancel: &AtomicBool) -> io::Result<Ve
                 entries.extend(items);
                 deadline = Instant::now() + Duration::from_secs(30);
             }
-            Ok(Response::Location { .. }) => {}
+            // Listings may carry navigation metadata (the normalized path,
+            // the terminal context) that a transfer does not need.
+            Ok(Response::Location { .. } | Response::ShellContext { .. }) => {}
             Ok(Response::Done { .. }) => return Ok(entries),
             Ok(Response::Error { message, .. }) => return Err(io::Error::other(message)),
             Ok(_) => return Err(io::Error::other("Unexpected folder listing response")),

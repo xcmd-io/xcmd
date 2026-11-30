@@ -282,7 +282,19 @@ fn remote_fixture() {
                             }
                         })
                         .collect();
+                    // Like the SFTP plugin: location and terminal context
+                    // come before the items.
                     Ok(vec![
+                        Response::Location {
+                            id,
+                            path: path.clone(),
+                            parent: (path != "/").then_some("/".into()),
+                        },
+                        Response::ShellContext {
+                            id,
+                            path: path.clone(),
+                            key: Some("remote-fixture".into()),
+                        },
                         Response::Items { id, items: entries },
                         Response::Done {
                             id,
