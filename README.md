@@ -930,10 +930,8 @@ XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
 
 [CI](.github/workflows/ci.yml) builds and tests the workspace in parallel jobs on
 Windows x64, Linux x64 and macOS (Apple Silicon) for pushes, pull requests and
-manual runs. Build and test jobs upload compilation timings; builds also upload a
-`cargo-bloat` per-crate report for the xcmd executable as workflow artifacts,
-separate from release packages.
-The report estimates code size; Windows analysis rebuilds with debug information.
+manual runs. Build and test jobs upload compilation timings as workflow
+artifacts, separate from release packages.
 After both build and tests succeed on `main`, CI replaces the `prerelease`
 GitHub prerelease with archives of the app and plugins, versioned by the UTC
 build time (for example `20260115-143000`). Run on a tag such as

@@ -126,25 +126,6 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-      - name: Install cargo-bloat
-        run: cargo install cargo-bloat --version 0.12.1 --locked
-
-      - name: Analyze binary size by crate
-        shell: bash
-        env:
-          XCMD_BUILD_VERSION: ${{ needs.version.outputs.version }}
-          XCMD_BUILD_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/release/') && 'release' || 'prerelease' }}
-        run: |
-          cargo bloat --release --locked -p xcmd --bin xcmd \
-            --target ${{ matrix.target }} --crates -n 0 --wide > cargo-bloat.txt
-
-      - name: Upload binary size report
-        uses: actions/upload-artifact@v6
-        with:
-          name: cargo-bloat-${{ matrix.target }}
-          path: cargo-bloat.txt
-          if-no-files-found: error
-
   test:
     name: Test (${{ matrix.name }})
     needs: version
