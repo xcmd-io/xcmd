@@ -66,11 +66,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Test Windows installer
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: .\tests\install-windows.ps1
-
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
@@ -86,7 +81,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: build-${{ matrix.target }}
           # PRs and tags restore main's cache but don't write their own.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -102,25 +97,6 @@ jobs:
           name: timings-build-${{ matrix.target }}
           path: target/cargo-timings/cargo-timing.html
           if-no-files-found: error
-
-      - name: Compile tests
-        env:
-          XCMD_BUILD_VERSION: ${{ needs.version.outputs.version }}
-          XCMD_BUILD_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/release/') && 'release' || 'prerelease' }}
-        run: cargo test --release --workspace --locked --target ${{ matrix.target }} --no-run --timings
-
-      - name: Upload test compilation timings
-        uses: actions/upload-artifact@v6
-        with:
-          name: timings-test-${{ matrix.target }}
-          path: target/cargo-timings/cargo-timing.html
-          if-no-files-found: error
-
-      - name: Test
-        env:
-          XCMD_BUILD_VERSION: ${{ needs.version.outputs.version }}
-          XCMD_BUILD_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/release/') && 'release' || 'prerelease' }}
-        run: cargo test --release --workspace --locked --target ${{ matrix.target }}
 
       - name: Package
         if: github.event_name != 'pull_request'
@@ -169,9 +145,72 @@ jobs:
           path: cargo-bloat.txt
           if-no-files-found: error
 
+  test:
+    name: Test (${{ matrix.name }})
+    needs: version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: Linux x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - name: macOS Apple Silicon
+            os: macos-latest
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Test Windows installer
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\tests\install-windows.ps1
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgl1-mesa-dev libwayland-dev libx11-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxi-dev \
+            libxkbcommon-dev libxrandr-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.target }}
+          # PRs and tags restore main's cache but don't write their own.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Compile tests
+        env:
+          XCMD_BUILD_VERSION: ${{ needs.version.outputs.version }}
+          XCMD_BUILD_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/release/') && 'release' || 'prerelease' }}
+        run: cargo test --release --workspace --locked --target ${{ matrix.target }} --no-run --timings
+
+      - name: Upload test compilation timings
+        uses: actions/upload-artifact@v6
+        with:
+          name: timings-test-${{ matrix.target }}
+          path: target/cargo-timings/cargo-timing.html
+          if-no-files-found: error
+
+      - name: Test
+        env:
+          XCMD_BUILD_VERSION: ${{ needs.version.outputs.version }}
+          XCMD_BUILD_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/release/') && 'release' || 'prerelease' }}
+        run: cargo test --release --workspace --locked --target ${{ matrix.target }}
+
   publish:
     name: Publish
-    needs: [version, build]
+    needs: [version, build, test]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
