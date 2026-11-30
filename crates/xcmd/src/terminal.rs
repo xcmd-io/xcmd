@@ -272,7 +272,23 @@ pub struct LocalTerminal {
     /// A prompt was reported in this batch of output: its row is noted once
     /// the batch is on the screen (the cursor is on the prompt then).
     prompt_reported: bool,
+    /// The size asked for while it keeps changing (a splitter dragged), and
+    /// since when: the shell gets it once it has stayed the same a moment.
+    /// Every resize makes the shell (ConPTY on Windows) draw its prompt
+    /// again, which left copies of it behind.
+    wanted_size: Option<((u16, u16), Instant)>,
+    /// The shell has been given a size (the first one is applied at once).
+    sized: bool,
+    /// When the shell was last resized (not counting its first size): until
+    /// its redraw is in, the prompt's row is found again after each batch
+    /// of output; and resizes right after it wait for the size to settle.
+    resized_at: Option<Instant>,
 }
+
+/// How long a new size must stay the same before the shell gets it.
+const RESIZE_SETTLE: Duration = Duration::from_millis(150);
+/// How long after a resize the shell's redraw may still come.
+const RESIZE_REDRAW: Duration = Duration::from_secs(1);
 
 impl LocalTerminal {
     pub fn spawn_plugin(
@@ -365,6 +381,9 @@ impl LocalTerminal {
             prompt_warning: false,
             prompt_row: None,
             prompt_reported: false,
+            wanted_size: None,
+            sized: false,
+            resized_at: None,
         })
     }
 
@@ -507,6 +526,9 @@ impl LocalTerminal {
             prompt_warning: false,
             prompt_row: None,
             prompt_reported: false,
+            wanted_size: None,
+            sized: false,
+            resized_at: None,
         })
     }
 
@@ -643,19 +665,21 @@ impl LocalTerminal {
         if std::mem::take(&mut self.prompt_reported) {
             let cursor = self.terminal.cursor_pos();
             self.prompt_row = Some(self.terminal.screen().visible_row_to_stable_row(cursor.y));
+        } else if self.resized_at.is_some_and(|at| at.elapsed() < RESIZE_REDRAW) {
+            self.reanchor_prompt();
         }
         changed
+    }
+
+    /// A full-screen program (vim, less…) has the screen.
+    pub fn full_screen(&self) -> bool {
+        self.terminal.is_alt_screen_active()
     }
 
     /// How many rows the command being typed takes, from the prompt's row to
     /// the cursor (or the command's last row below it): more than one when
     /// a long command wraps or a command has several lines. One while a
     /// command runs, in a full-screen program, or without a known prompt.
-    /// A full-screen program (vim, less…) has the screen.
-    pub fn full_screen(&self) -> bool {
-        self.terminal.is_alt_screen_active()
-    }
-
     pub fn command_rows(&self) -> u16 {
         let Some(stable) = self.prompt_row else {
             return 1;
@@ -797,6 +821,60 @@ impl LocalTerminal {
         Ok(())
     }
 
+    /// Resizes at once, unless the shell was resized less than
+    /// [`RESIZE_SETTLE`] ago: then once the size asked for has stayed the
+    /// same that long, so dragging a splitter resizes the shell when the
+    /// drag pauses, not on every row.
+    fn resize_settled(&mut self, cols: u16, rows: u16) -> Result<(), String> {
+        let size = (cols.max(1), rows.max(1));
+        if size == (self.cols, self.rows) && self.sized {
+            self.wanted_size = None;
+            return Ok(());
+        }
+        let quiet = self.resized_at.is_none_or(|at| at.elapsed() >= RESIZE_SETTLE);
+        if !self.sized || (quiet && self.wanted_size.is_none()) {
+            self.wanted_size = None;
+            return self.resize(size.0, size.1);
+        }
+        let since = match self.wanted_size {
+            Some((wanted, since)) if wanted == size => since,
+            _ => {
+                let now = Instant::now();
+                self.wanted_size = Some((size, now));
+                now
+            }
+        };
+        let waited = since.elapsed();
+        if waited >= RESIZE_SETTLE {
+            self.wanted_size = None;
+            self.resize(size.0, size.1)
+        } else {
+            self.ctx.request_repaint_after(RESIZE_SETTLE - waited);
+            Ok(())
+        }
+    }
+
+    /// After a resize, the command being typed is wherever the shell has
+    /// drawn it again: its prompt's row is taken as the first row of the
+    /// cursor's line (a long command wraps onto the rows below it). The
+    /// earlier row may now hold an old copy of the prompt, or other output.
+    fn reanchor_prompt(&mut self) {
+        if self.prompt_row.is_none() || self.terminal.is_alt_screen_active() {
+            return;
+        }
+        let screen = self.terminal.screen();
+        let mut start = screen.phys_row(self.terminal.cursor_pos().y);
+        while start > 0
+            && screen
+                .lines_in_phys_range(start - 1..start)
+                .first()
+                .is_some_and(|line| line.last_cell_was_wrapped())
+        {
+            start -= 1;
+        }
+        self.prompt_row = Some(screen.phys_to_stable_row_index(start));
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), String> {
         let cols = cols.max(1);
         let rows = rows.max(1);
@@ -833,7 +911,13 @@ impl LocalTerminal {
             }
             self.cols = cols;
             self.rows = rows;
+            // Not the first size: the shell had nothing to redraw then.
+            if self.sized {
+                self.resized_at = Some(Instant::now());
+                self.reanchor_prompt();
+            }
         }
+        self.sized = true;
         Ok(())
     }
 
@@ -1043,7 +1127,7 @@ impl LocalTerminal {
             Some(1) => self.rows,
             Some(n) => n,
         };
-        if let Err(error) = self.resize(cols, rows) {
+        if let Err(error) = self.resize_settled(cols, rows) {
             self.error = Some(error);
         }
         let painter = ui.painter().with_clip_rect(rect);
