@@ -38,7 +38,8 @@ impl Style {
 ///   removes the previous component (never going above the root);
 /// * Windows: `/` becomes `\`, the drive letter is upper-case, `C:` and
 ///   `C:foo` mean `C:\` and `C:\foo`, `\foo` is on `base`'s drive, `\\?\`
-///   prefixes are dropped, UNC paths (`\\server\share\…`) are kept;
+///   prefixes are dropped, UNC paths (`\\server\share\…`) are kept, and
+///   `\\server` alone is a server (the list of its shares);
 /// * `""` is the virtual top level (Windows drive list; `/` on Unix).
 pub fn normalize(path: &str, base: Option<&str>, home: &str, style: Style) -> Result<String, String> {
     let sep = style.sep();
@@ -70,8 +71,11 @@ pub fn normalize(path: &str, base: Option<&str>, home: &str, style: Style) -> Re
             }
             if let Some(unc) = p.strip_prefix(r"\\") {
                 let parts: Vec<&str> = unc.split('\\').filter(|s| !s.is_empty()).collect();
-                if parts.len() < 2 {
-                    return Err("Incomplete network path (expected \\\\server\\share)".into());
+                match parts.len() {
+                    0 => return Err("Incomplete network path (expected \\\\server)".into()),
+                    // A server: listed as its shares (see `unc_server`).
+                    1 => return Ok(format!(r"\\{}", parts[0])),
+                    _ => {}
                 }
                 (format!(r"\\{}\{}", parts[0], parts[1]), parts[2..].join("\\"))
             } else if p.len() >= 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':' {
@@ -111,6 +115,25 @@ pub fn normalize(path: &str, base: Option<&str>, home: &str, style: Style) -> Re
         }
         Style::Windows => format!(r"{root}\{}", parts.join("\\")),
     })
+}
+
+/// The server's name if `path` (normalized) is a server, `\\server`,
+/// rather than a share or a folder in one.
+pub fn unc_server(path: &str) -> Option<&str> {
+    let s = path.strip_prefix(r"\\")?;
+    (!s.is_empty() && !s.contains('\\')).then_some(s)
+}
+
+/// The parent of a network root: `\\server\share` → `\\server`, and
+/// `\\server` → `""` (the drive list). `None` for any other path.
+pub fn unc_root_parent(path: &str) -> Option<String> {
+    let s = path.strip_prefix(r"\\")?;
+    let parts: Vec<&str> = s.split('\\').filter(|p| !p.is_empty()).collect();
+    match parts.len() {
+        1 => Some(String::new()),
+        2 => Some(format!(r"\\{}", parts[0])),
+        _ => None,
+    }
 }
 
 fn relative(p: &str, base: Option<&str>, home: &str, style: Style) -> Result<String, String> {
@@ -228,7 +251,24 @@ mod tests {
         assert_eq!(w(r"\\data\data\x", None).unwrap(), r"\\data\data\x");
         assert!(w("relative", None).is_err());
         assert!(w(r"\Temp", None).is_err());
-        assert!(w(r"\\server", None).is_err());
+        assert_eq!(w(r"\\server", None).unwrap(), r"\\server");
+        assert_eq!(w(r"\\server\", None).unwrap(), r"\\server");
+        assert_eq!(w(r"//server/", None).unwrap(), r"\\server");
+        assert_eq!(w(r"\\?\UNC\server", None).unwrap(), r"\\server");
+        assert!(w(r"\\", None).is_err());
+    }
+
+    #[test]
+    fn network_roots() {
+        assert_eq!(unc_server(r"\\incoming"), Some("incoming"));
+        assert_eq!(unc_server(r"\\incoming\incoming"), None);
+        assert_eq!(unc_server(r"C:\"), None);
+        assert_eq!(unc_server(""), None);
+        assert_eq!(unc_root_parent(r"\\srv\share").as_deref(), Some(r"\\srv"));
+        assert_eq!(unc_root_parent(r"\\srv\share\").as_deref(), Some(r"\\srv"));
+        assert_eq!(unc_root_parent(r"\\srv").as_deref(), Some(""));
+        assert_eq!(unc_root_parent(r"\\srv\share\x"), None);
+        assert_eq!(unc_root_parent(r"C:\x"), None);
     }
 
     #[test]
@@ -248,7 +288,7 @@ mod tests {
 
     #[test]
     fn idempotent() {
-        for p in [r"C:\", r"C:\a\b", "", r"\\s\h", r"\\s\h\x"] {
+        for p in [r"C:\", r"C:\a\b", "", r"\\s", r"\\s\h", r"\\s\h\x"] {
             assert_eq!(w(&w(p, None).unwrap(), None).unwrap(), w(p, None).unwrap(), "{p}");
         }
         for p in ["/", "/a/b"] {

@@ -284,10 +284,16 @@ fn home_dir() -> String {
 }
 
 /// Parent of `path` in this plugin's path space. On Windows the parent of a
-/// drive root (`C:\`) is `""`, the virtual list of drives.
+/// drive root (`C:\`) is `""`, the virtual list of drives; a share
+/// (`\\server\share`) is in its server (`\\server`), and a server in `""`.
 pub fn parent_of(path: &str) -> Option<String> {
     if path.is_empty() {
         return None;
+    }
+    if cfg!(windows) {
+        if let Some(p) = paths::unc_root_parent(path) {
+            return Some(p);
+        }
     }
     match Path::new(path).parent() {
         Some(p) => Some(p.to_string_lossy().into_owned()),
@@ -358,6 +364,25 @@ fn list(id: u64, path: &str, base: Option<&str>, cancel: &AtomicBool) {
             }
             b.flush();
             send(&Response::Done { id, path: Some(String::new()), parent: None, name: None });
+            return;
+        }
+    }
+
+    // A server (`\\server`) is no folder: its shares are asked for instead.
+    #[cfg(windows)]
+    {
+        if let Some(server) = paths::unc_server(&dir) {
+            match windows::shares(server) {
+                Ok(shares) => {
+                    let mut b = Batcher::new(id);
+                    for (name, hidden) in shares {
+                        b.push(Entry { name, kind: Kind::Dir, hidden, link: false, values: Vec::new() });
+                    }
+                    b.flush();
+                    send(&Response::Done { id, path: Some(dir), parent, name: None });
+                }
+                Err(e) => send(&error_response(id, &e)),
+            }
             return;
         }
     }
@@ -573,6 +598,72 @@ mod windows {
         // SAFETY: GetLogicalDrives has no preconditions.
         let mask = unsafe { GetLogicalDrives() };
         (0..26u8).filter(|i| mask & (1 << i) != 0).map(|i| format!("{}:\\", (b'A' + i) as char)).collect()
+    }
+
+    #[repr(C)]
+    struct ShareInfo1 {
+        name: *const u16,
+        kind: u32,
+        remark: *const u16,
+    }
+
+    #[link(name = "netapi32")]
+    extern "system" {
+        fn NetShareEnum(
+            server: *const u16,
+            level: u32,
+            buf: *mut *mut u8,
+            max_len: u32,
+            read: *mut u32,
+            total: *mut u32,
+            resume: *mut u32,
+        ) -> u32;
+        fn NetApiBufferFree(buf: *mut u8) -> u32;
+    }
+
+    const MAX_PREFERRED_LENGTH: u32 = u32::MAX;
+    const STYPE_MASK: u32 = 0xff;
+    const STYPE_DISKTREE: u32 = 0;
+    const STYPE_SPECIAL: u32 = 0x8000_0000;
+
+    /// The folders a server (`\\server`) shares, each with whether it is
+    /// hidden (administrative shares like `C$`, and any name ending in `$`).
+    /// Printers and the like are left out.
+    pub fn shares(server: &str) -> std::io::Result<Vec<(String, bool)>> {
+        let wide: Vec<u16> = format!(r"\\{server}").encode_utf16().chain(Some(0)).collect();
+        let mut buf: *mut u8 = std::ptr::null_mut();
+        let (mut read, mut total) = (0u32, 0u32);
+        // SAFETY: `wide` is NUL-terminated; on success the API allocates
+        // `buf`, which holds `read` SHARE_INFO_1 records and is freed below.
+        let err = unsafe {
+            NetShareEnum(wide.as_ptr(), 1, &mut buf, MAX_PREFERRED_LENGTH, &mut read, &mut total, std::ptr::null_mut())
+        };
+        if err != 0 {
+            if !buf.is_null() {
+                // SAFETY: allocated by NetShareEnum.
+                unsafe { NetApiBufferFree(buf) };
+            }
+            return Err(std::io::Error::from_raw_os_error(err as i32));
+        }
+        let mut out = Vec::with_capacity(read as usize);
+        if !buf.is_null() {
+            // SAFETY: as above; the records and their strings live until
+            // the buffer is freed.
+            unsafe {
+                let infos = std::slice::from_raw_parts(buf as *const ShareInfo1, read as usize);
+                for info in infos {
+                    if info.kind & STYPE_MASK != STYPE_DISKTREE || info.name.is_null() {
+                        continue;
+                    }
+                    let len = (0..).take_while(|&i| *info.name.add(i) != 0).count();
+                    let name = String::from_utf16_lossy(std::slice::from_raw_parts(info.name, len));
+                    let hidden = info.kind & STYPE_SPECIAL != 0 || name.ends_with('$');
+                    out.push((name, hidden));
+                }
+                NetApiBufferFree(buf);
+            }
+        }
+        Ok(out)
     }
 }
 
