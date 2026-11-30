@@ -1836,6 +1836,11 @@ impl XcmdApp {
             let mut parent = parent;
             let mut provider = String::new();
             let result = (|| {
+                let local_version = if source_host.info.local {
+                    Some(xcmd_core::mount::LocalVersion::of(std::path::Path::new(&file))?)
+                } else {
+                    None
+                };
                 let mut source: Box<dyn ByteSource> = if source_host.info.local {
                     Box::new(LocalFile::open(std::path::Path::new(&file))?)
                 } else {
@@ -1852,17 +1857,9 @@ impl XcmdApp {
                 if worker_cancelled.load(Ordering::Acquire) {
                     return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Mount cancelled"));
                 }
-                if source_host.info.local {
-                    let snapshot = xcmd_core::mount::local_snapshot(std::path::Path::new(&file), &worker_cancelled)?;
-                    let mut snapshot_source = LocalFile::open(snapshot.path())?;
-                    let mut snapshot_prefix = vec![0; snapshot_source.len().min(xcmd_protocol::MAX_CONTAINER_PROBE_BYTES as u64) as usize];
-                    let count = snapshot_source.read_at(0, &mut snapshot_prefix)?;
-                    snapshot_prefix.truncate(count);
-                    if prefix != snapshot_prefix {
-                        return Err(std::io::Error::other("File changed during container detection"));
-                    }
+                if let Some(version) = local_version {
                     parent.revision = Some("local".into());
-                    PluginHost::spawn_with_snapshot(command, snapshot, waker.clone())
+                    PluginHost::spawn_with_local(command, std::path::Path::new(&file), version, &worker_cancelled, waker.clone())
                 } else {
                     let source = PluginFile::open(source_host, file, worker_cancelled.clone())?;
                     if parent.revision.as_deref() != Some(source.revision()) {
@@ -1912,12 +1909,13 @@ impl XcmdApp {
             let mut parent = parent;
             let result = (|| {
                 if source_host.info.local {
-                    let snapshot = xcmd_core::mount::local_snapshot(std::path::Path::new(&file), &worker_cancelled)?;
+                    let path = std::path::Path::new(&file);
+                    let version = xcmd_core::mount::LocalVersion::of(path)?;
                     parent.revision = Some("local".into());
                     if worker_cancelled.load(Ordering::Acquire) {
                         return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Mount cancelled"));
                     }
-                    PluginHost::spawn_with_snapshot(command, snapshot, waker.clone())
+                    PluginHost::spawn_with_local(command, path, version, &worker_cancelled, waker.clone())
                 } else {
                     let source = PluginFile::open(source_host, file, worker_cancelled.clone())?;
                     parent.revision = Some(source.revision().to_owned());
@@ -9007,7 +9005,7 @@ mod key_tests {
     }
 
     #[test]
-    fn move_keeps_changed_source_after_destination_was_written() {
+    fn move_from_an_archive_changed_on_disk_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.zip");
         let destination = dir.path().join("destination.zip");
@@ -9029,17 +9027,15 @@ mod key_tests {
         let panel = app.panel_mut(0);
         panel.cursor = panel.listing.position_of("folder").unwrap() + usize::from(panel.has_up());
         app.active = 0;
-        app.start_transfer(&ctx, Op::Move, false);
-        app.op_action(0, OpAction::Start);
         let changed = zip_data(&[("external.txt", b"external")]);
         std::fs::write(&source, &changed).unwrap();
+        let before = std::fs::read(&destination).unwrap();
+        app.start_transfer(&ctx, Op::Move, false);
+        app.op_action(0, OpAction::Start);
         finish_requests(&mut app);
         assert_eq!(std::fs::read(&source).unwrap(), changed);
-        assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.as_ref().unwrap().contains("copied"));
-        let result = xcmd_plugin_zip::open(std::fs::File::open(&destination).unwrap()).unwrap();
-        let mut data = Vec::new();
-        result.read_file("folder/data.txt", &mut data, 100).unwrap();
-        assert_eq!(data, b"data");
+        assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.as_ref().unwrap().contains("changed on disk"));
+        assert_eq!(std::fs::read(&destination).unwrap(), before);
     }
 
     #[test]

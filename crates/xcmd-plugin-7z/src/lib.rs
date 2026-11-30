@@ -6,7 +6,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
 
 use sevenz_rust2::{ArchiveReader, ArchiveWriter, BlockDecoder, Password};
-use xcmd_container::{EditPlan, Origin, Output};
+use xcmd_container::{EditPlan, Origin, Output, Source};
 
 mod provider;
 pub use provider::{info as plugin_info, run};
@@ -24,7 +24,7 @@ struct Entry {
 }
 
 pub struct Archive {
-    source: Mutex<File>,
+    source: Mutex<Box<dyn Source>>,
     metadata: sevenz_rust2::Archive,
     entries: BTreeMap<String, Entry>,
     identity: Arc<()>,
@@ -139,8 +139,9 @@ fn file_type(entry: &sevenz_rust2::ArchiveEntry) -> (bool, bool) {
     (link, ordinary && !link)
 }
 
-/// Indexes a private immutable 7z snapshot without extracting its contents.
-pub fn open(mut source: File) -> io::Result<Archive> {
+/// Indexes an immutable 7z source by its header without extracting its contents.
+pub fn open(source: impl Source + 'static) -> io::Result<Archive> {
+    let mut source: Box<dyn Source> = Box::new(source);
     source.seek(SeekFrom::Start(0))?;
     let reader =
         ArchiveReader::new_with_memory_limit(&mut source, Password::empty(), MEMORY_LIMIT_KB)
@@ -299,7 +300,7 @@ impl Archive {
         Ok(entry.size)
     }
 
-    fn verify_rewrite_safe(&self, source: &mut File, check: &mut dyn Output) -> io::Result<()> {
+    fn verify_rewrite_safe(&self, source: &mut Box<dyn Source>, check: &mut dyn Output) -> io::Result<()> {
         if self.metadata.files.iter().any(|entry| !file_type(entry).1)
             || self.entries.values().any(|entry| {
                 entry.link || (entry.index.is_some() && !entry.directory && !entry.readable)

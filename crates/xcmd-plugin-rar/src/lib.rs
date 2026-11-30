@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use rars::{ArchiveMember, ArchiveMemberDetail, ArchiveReadOptions, AttrSource, EntrySource};
-use xcmd_container::{EditPlan, Origin, Output};
+use xcmd_container::{EditPlan, Origin, Output, Source};
 
 mod provider;
 pub use provider::{info as plugin_info, run};
@@ -149,9 +149,10 @@ fn has_checksum(member: &ArchiveMember) -> bool {
     }
 }
 
-/// Index a private immutable archive snapshot.
-pub fn open(source: File) -> io::Result<Archive> {
-    let source_len = source.metadata()?.len();
+/// Indexes an immutable RAR source by its headers without extracting its contents.
+pub fn open(mut source: impl Source + 'static) -> io::Result<Archive> {
+    let source_len = source.seek(SeekFrom::End(0))?;
+    source.seek(SeekFrom::Start(0))?;
     let cancel = rars::ReadCancellation::new();
     let archive =
         rars::ArchiveReader::read_reader_with_options(source, options(&cancel)).map_err(convert)?;

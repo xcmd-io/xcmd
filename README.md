@@ -1110,8 +1110,14 @@ extensions, and ambiguous matches are reported instead of chosen silently.
 While an archive is opening, the panel shows an indicator; press `Esc` or use
 the background tasks menu to cancel. Moving the cursor to another item also
 cancels the pending open.
-Local archives use a private snapshot. For plugin sources such as S3, browsing
-reads revision-pinned ranges for the ZIP directory and requested entries rather
+Local archives are read in place: ZIP, TAR, 7z and RAR providers read only
+their index (the ZIP central directory, or the TAR, 7z and RAR headers) and
+then the requested entries, so opening does not copy the archive. If the file
+changes on disk while it is open, further reads fail and it has to be opened
+again. GZ and XZ streams have no index of their contents, so opening one
+(including a `.tar.gz` or `.tar.xz`) decompresses it into a temporary file.
+For plugin sources such as S3, browsing
+reads revision-pinned ranges for the archive index and requested entries rather
 than downloading the entire archive. Reads use up to 256 KiB blocks and opening
 an archive reads its complete central directory, so small archives may be
 downloaded entirely and large directories still require multiple requests.

@@ -22,6 +22,39 @@ type Jobs = Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>;
 pub trait Source: Read + Seek + Send {}
 impl<T: Read + Seek + Send> Source for T {}
 
+/// A file read in place. Reads fail once its size or modification time
+/// changes, so an index built from one version never serves another's bytes.
+struct PinnedFile {
+    file: File,
+    len: u64,
+    modified: SystemTime,
+}
+
+impl PinnedFile {
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let metadata = file.metadata()?;
+        Ok(Self { len: metadata.len(), modified: metadata.modified()?, file })
+    }
+}
+
+impl Read for PinnedFile {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.file.read(buffer)?;
+        let metadata = self.file.metadata()?;
+        if metadata.len() != self.len || metadata.modified()? != self.modified {
+            return Err(io::Error::other("The archive changed on disk; open it again"));
+        }
+        Ok(count)
+    }
+}
+
+impl Seek for PinnedFile {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.file.seek(position)
+    }
+}
+
 pub struct ArchiveEntry<'a> {
     pub path: &'a str,
     pub directory: bool,
@@ -401,7 +434,7 @@ fn read<A: ContainerArchive>(
     Ok(())
 }
 
-/// Serves a provider from an immutable snapshot, private ranges, or discovery.
+/// Serves a provider from a file read in place, private ranges, or discovery.
 pub fn run<A, F>(snapshot: Option<&Path>, info: PluginInfo, open: F) -> io::Result<()>
 where
     A: ContainerArchive,
@@ -410,7 +443,7 @@ where
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
     if let Some(snapshot) = snapshot {
-        return serve(lines, Some(|| File::open(snapshot).map(|file| Box::new(file) as Box<dyn Source>)), info, open);
+        return serve(lines, Some(|| PinnedFile::open(snapshot).map(|file| Box::new(file) as Box<dyn Source>)), info, open);
     }
     loop {
         let Some(line) = lines.next() else {

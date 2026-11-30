@@ -452,6 +452,37 @@ fn standalone_provider_mounts_a_nested_zip_through_ranges() {
 }
 
 #[test]
+fn local_mount_reads_in_place_until_the_file_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = &dir.path().join("archive.zip");
+    std::fs::copy(snapshot().path(), path).unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let host = Arc::new(
+        PluginHost::spawn_with_local(
+            Command::new(env!("CARGO_BIN_EXE_xcmd-plugin-zip")),
+            path,
+            mount::LocalVersion::of(path).unwrap(),
+            &cancelled,
+            Arc::new(|| {}),
+        )
+        .unwrap(),
+    );
+    let mut file = PluginFile::open(host.clone(), "/two.txt".into(), cancelled.clone()).unwrap();
+    let mut bytes = [0; 3];
+    file.read_at(0, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"two");
+    let mut copy = Vec::new();
+    host.snapshot(cancelled.clone()).unwrap().read_to_end(&mut copy).unwrap();
+    assert_eq!(copy, std::fs::read(path).unwrap());
+
+    std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(b"x").unwrap();
+    assert!(PluginFile::open(host.clone(), "/folder/one.txt".into(), cancelled.clone())
+        .and_then(|mut file| file.read_at(0, &mut bytes))
+        .is_err());
+    assert!(host.snapshot(cancelled).is_err());
+}
+
+#[test]
 fn failed_provider_start_discards_the_snapshot() {
     let staged = mount::snapshot(
         &mut xcmd_core::view::source::MemSource(b"not a zip".to_vec()),

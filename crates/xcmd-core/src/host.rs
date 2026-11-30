@@ -78,6 +78,7 @@ pub struct PluginHost {
     replies: Arc<Mutex<HashMap<u64, Subscriber>>>,
     questions: Arc<Mutex<Questions>>,
     snapshot: Option<NamedTempFile>,
+    local: Option<(std::path::PathBuf, crate::mount::LocalVersion)>,
     ranges: Option<crate::range::RangeServer>,
 }
 
@@ -265,6 +266,7 @@ impl PluginHost {
             replies,
             questions,
             snapshot: None,
+            local: None,
             ranges: None,
         })
     }
@@ -279,6 +281,26 @@ impl PluginHost {
         Ok(host)
     }
 
+    /// Starts a provider that reads the local file `path` in place, with the
+    /// path appended to its arguments. Fails if the file is no longer
+    /// `version` once the provider has indexed it; the provider rejects reads
+    /// after the file changes.
+    pub fn spawn_with_local(
+        mut cmd: Command,
+        path: &std::path::Path,
+        version: crate::mount::LocalVersion,
+        cancelled: &AtomicBool,
+        waker: Waker,
+    ) -> io::Result<Self> {
+        cmd.arg(path);
+        let mut host = Self::spawn_inner(&mut cmd, waker, None, Some(cancelled))?;
+        if crate::mount::LocalVersion::of(path)? != version {
+            return Err(io::Error::other("Source file changed while the archive was being opened"));
+        }
+        host.local = Some((path.to_owned(), version));
+        Ok(host)
+    }
+
     /// Starts a container provider backed by a revision-pinned plugin source.
     pub fn spawn_with_ranges(mut cmd: Command, source: crate::view::source::PluginFile, cancelled: Arc<AtomicBool>, waker: Waker) -> io::Result<Self> {
         let ranges = crate::range::RangeServer::start(source, cancelled.clone())?;
@@ -287,18 +309,23 @@ impl PluginHost {
         Ok(host)
     }
 
-    /// Opens an independent handle to this provider's immutable snapshot.
+    /// Opens an independent handle to this provider's immutable snapshot
+    /// (for a local file read in place, a copy of the version it indexed).
     pub fn snapshot(&self, cancelled: Arc<AtomicBool>) -> io::Result<std::fs::File> {
         if cancelled.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Archive edit cancelled"));
         }
-        if let Some(snapshot) = &self.snapshot {
-            snapshot.reopen()
+        let mut file = if let Some(snapshot) = &self.snapshot {
+            snapshot.reopen()?
+        } else if let Some((path, version)) = &self.local {
+            crate::mount::pinned_local_snapshot(path, version, &cancelled)?.into_file()
         } else if let Some(ranges) = &self.ranges {
-            ranges.snapshot(cancelled)
+            ranges.snapshot(cancelled)?
         } else {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "Provider has no snapshot"))
-        }
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "Provider has no snapshot"));
+        };
+        io::Seek::rewind(&mut file)?;
+        Ok(file)
     }
 
     pub fn next_id(&self) -> u64 {

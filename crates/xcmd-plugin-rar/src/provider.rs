@@ -2,7 +2,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use xcmd_container::{
-    ArchiveEntry, ContainerArchive, EditPlan, EditableArchive, Output, Source, Staging,
+    ArchiveEntry, ContainerArchive, EditPlan, EditableArchive, Output, Staging,
 };
 use xcmd_protocol::{
     op, ColumnDef, ColumnType, ContainerRules, ContainerSignature, NameRules, PluginInfo,
@@ -93,9 +93,5 @@ impl EditableArchive for Archive {
 }
 
 pub fn run(snapshot: Option<&Path>) -> io::Result<()> {
-    xcmd_container::run(snapshot, info(), |mut source: Box<dyn Source>| {
-        let mut file = tempfile::tempfile()?;
-        crate::copy(&mut source, &mut file)?;
-        crate::open(file)
-    })
+    xcmd_container::run(snapshot, info(), crate::open)
 }

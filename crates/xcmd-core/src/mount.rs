@@ -3,44 +3,74 @@
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 use tempfile::NamedTempFile;
 
 use crate::view::source::{ByteSource, LocalFile};
 
+/// One version of a local file, told apart by its size and change times
+/// (and, on Unix, its inode). Detection is best-effort: a rewrite that keeps
+/// the size and the modification time goes unnoticed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalVersion {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    inode: (u64, u64, i64, i64),
+}
+
+impl LocalVersion {
+    pub fn of(path: &Path) -> io::Result<Self> {
+        Self::from_metadata(&std::fs::metadata(path)?)
+    }
+
+    fn from_metadata(metadata: &std::fs::Metadata) -> io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            inode: (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
 /// Stages a local file, rejecting detected changes during the copy. On
 /// Windows the source is opened without write or delete sharing; elsewhere
 /// metadata checks detect changes on a best-effort basis.
 pub fn local_snapshot(path: &Path, cancelled: &AtomicBool) -> io::Result<NamedTempFile> {
-    let mut source = LocalFile::open_for_snapshot(path)?;
-    let before = source.metadata()?;
-    let staged = snapshot(&mut source, cancelled)?;
-    let after = source.metadata()?;
-    let at_path = std::fs::metadata(path)?;
-    if !same_version(&before, &after)? || !same_version(&after, &at_path)? {
-        return Err(io::Error::other(
-            "Source file changed while the archive was being opened",
-        ));
+    local_snapshot_with_version(path, cancelled).map(|(staged, _)| staged)
+}
+
+/// Stages a local file only if it is still the `expected` version.
+pub fn pinned_local_snapshot(
+    path: &Path,
+    expected: &LocalVersion,
+    cancelled: &AtomicBool,
+) -> io::Result<NamedTempFile> {
+    let (staged, version) = local_snapshot_with_version(path, cancelled)?;
+    if version != *expected {
+        return Err(io::Error::other("The archive changed on disk since it was opened"));
     }
     Ok(staged)
 }
 
-fn same_version(a: &std::fs::Metadata, b: &std::fs::Metadata) -> io::Result<bool> {
-    if a.len() != b.len() || a.modified()? != b.modified()? {
-        return Ok(false);
+fn local_snapshot_with_version(
+    path: &Path,
+    cancelled: &AtomicBool,
+) -> io::Result<(NamedTempFile, LocalVersion)> {
+    let mut source = LocalFile::open_for_snapshot(path)?;
+    let before = LocalVersion::from_metadata(&source.metadata()?)?;
+    let staged = snapshot(&mut source, cancelled)?;
+    let after = LocalVersion::from_metadata(&source.metadata()?)?;
+    if before != after || after != LocalVersion::of(path)? {
+        return Err(io::Error::other(
+            "Source file changed while the archive was being opened",
+        ));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if a.dev() != b.dev()
-            || a.ino() != b.ino()
-            || a.ctime() != b.ctime()
-            || a.ctime_nsec() != b.ctime_nsec()
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    Ok((staged, before))
 }
 
 /// Copies a source to a private temporary file, with bounded memory.

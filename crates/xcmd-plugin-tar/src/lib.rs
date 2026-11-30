@@ -1,11 +1,10 @@
 //! TAR archive indexing and transactional rewriting.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
 
-use xcmd_container::{EditPlan, Origin};
+use xcmd_container::{EditPlan, Origin, Source};
 
 mod provider;
 pub use provider::{info as plugin_info, run};
@@ -31,7 +30,7 @@ pub struct Entry {
 }
 
 pub struct Archive {
-    source: Mutex<File>,
+    source: Mutex<Box<dyn Source>>,
     entries: BTreeMap<String, Entry>,
     root: Option<Stored>,
     identity: Arc<()>,
@@ -62,9 +61,10 @@ fn archive_path(bytes: &[u8]) -> io::Result<Option<String>> {
     Ok(Some(path.to_owned()))
 }
 
-/// Indexes a private immutable TAR snapshot without extracting its contents.
-pub fn open(mut source: File) -> io::Result<Archive> {
-    let length = source.metadata()?.len();
+/// Indexes an immutable TAR source by its headers, seeking past the contents.
+pub fn open(source: impl Source + 'static) -> io::Result<Archive> {
+    let mut source: Box<dyn Source> = Box::new(source);
+    let length = source.seek(SeekFrom::End(0))?;
     source.seek(SeekFrom::Start(0))?;
     {
         let mut archive = tar::Archive::new(&mut source);
@@ -274,6 +274,7 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
 
     fn snapshot(files: &[(&str, &[u8])]) -> File {
         let mut file = tempfile::tempfile().unwrap();
@@ -703,7 +704,7 @@ impl Archive {
 }
 
 fn copy_record(
-    source: &mut File,
+    source: &mut Box<dyn Source>,
     builder: &mut tar::Builder<&mut impl Write>,
     stored: &Stored,
 ) -> io::Result<()> {
@@ -711,14 +712,14 @@ fn copy_record(
 }
 
 fn copy_range(
-    source: &mut File,
+    source: &mut Box<dyn Source>,
     builder: &mut tar::Builder<&mut impl Write>,
     start: u64,
     end: u64,
 ) -> io::Result<()> {
     source.seek(SeekFrom::Start(start))?;
     let size = end - start;
-    let copied = io::copy(&mut source.take(size), builder.get_mut())?;
+    let copied = io::copy(&mut Read::take(&mut **source, size), builder.get_mut())?;
     if copied != size {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
