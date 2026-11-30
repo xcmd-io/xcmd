@@ -657,6 +657,8 @@ pub struct XcmdApp {
     compare: Option<compare_mode::Compare>,
     /// Compare mode itself is moving its tabs (other navigation ends it).
     compare_nav: bool,
+    /// A folder compare mode showed as missing, being created for a copy.
+    compare_creating: Option<compare_mode::Creating>,
 }
 
 /// Finds the local plugin: the standalone executable next to xcmd if
@@ -865,6 +867,7 @@ impl XcmdApp {
             next_terminal_window: 0,
             compare: None,
             compare_nav: false,
+            compare_creating: None,
         };
         for (side, path) in start {
             app.navigate(side, path, None);
@@ -2547,6 +2550,10 @@ impl XcmdApp {
     /// A search in the history shows again: its items as they were kept
     /// (with the folders' listings), or the offer to search again.
     fn go_history(&mut self, idx: usize, back: bool) {
+        // Compare mode: both tabs together, if both places pair up.
+        if self.compared(self.panel(idx).uid) && self.compare_history(back) {
+            return;
+        }
         let p = self.panel_mut(idx);
         let here = p.visit();
         let (from, to) = if back { (&mut p.back, &mut p.forward) } else { (&mut p.forward, &mut p.back) };
@@ -3528,19 +3535,25 @@ impl XcmdApp {
     /// Adds up the sizes of folders `names` of the active panel's folder.
     /// `quiet`: nothing is said if the plugin can't (Space on a folder).
     fn calculate_sizes(&mut self, names: Vec<String>, quiet: bool) {
-        if self.panel(self.active).in_search() {
+        self.calculate_sizes_on(self.active, names, quiet);
+    }
+
+    /// The same, in side `side`'s panel.
+    fn calculate_sizes_on(&mut self, side: usize, names: Vec<String>, quiet: bool) {
+        if self.panel(side).in_search() {
             if !quiet {
                 self.toast("Folder sizes can't be added up in search results yet");
             }
             return;
         }
-        if !self.plugin_supports(op::SIZE) {
+        let plugin = self.panel(side).plugin;
+        if !self.hosts[plugin].as_ref().is_some_and(|h| h.info.supports(op::SIZE)) {
             if !quiet {
                 self.toast("This file system can't calculate folder sizes");
             }
             return;
         }
-        let p = self.panel(self.active);
+        let p = self.panel(side);
         let (uid, dir) = (p.uid, p.listing.path.clone());
         if p.is_drives() {
             return; // the list of drives
@@ -3579,6 +3592,9 @@ impl XcmdApp {
 
     /// Alt+Shift+Enter: the selected folders, or else all of them.
     fn calculate_sizes_command(&mut self) {
+        if self.compared(self.panel(self.active).uid) {
+            return self.compare_sizes(true);
+        }
         let names = self.panel(self.active).folders_to_size();
         let n = names.len();
         self.calculate_sizes(names, false);
@@ -4184,6 +4200,9 @@ impl XcmdApp {
     }
 
     fn mkdir_done(&mut self, req: u64, uid: u64, dir: &str, name: Option<String>) {
+        if self.compare_folder_created(req, None) {
+            return;
+        }
         if let Some(k) = self.prompt_of(req) {
             self.prompts.remove(k);
         }
@@ -4197,6 +4216,9 @@ impl XcmdApp {
     }
 
     fn mkdir_failed(&mut self, req: u64, uid: u64, dir: &str, typed: &str, code: Option<String>, message: String) {
+        if self.compare_folder_created(req, Some((code.clone(), message.clone()))) {
+            return;
+        }
         // The folder is already there: go to it, as if it had been created.
         if code.as_deref() == Some(code::EXISTS) {
             let sep = self.prompt_of(req).map(|k| self.prompts[k].sep.clone())
@@ -4746,6 +4768,10 @@ impl XcmdApp {
     }
 
     fn op_action(&mut self, k: usize, action: OpAction) {
+        // Into a folder compare mode showed as missing: created first.
+        if matches!(action, OpAction::Start) && self.compare_create_first(k) {
+            return;
+        }
         // Starting: the request is for the current group's items.
         let start = matches!(action, OpAction::Start);
         if start {
@@ -5699,7 +5725,10 @@ impl XcmdApp {
                     // Space on a folder also adds up its size (as in Total
                     // Commander); Insert only selects.
                     let folder = now.filter(|n| !advance && p.is_folder(n));
-                    if let Some(name) = folder {
+                    if !advance && self.compared(self.panel(a).uid) {
+                        // Compare mode: both sides' folders, also from a blank row.
+                        self.compare_sizes(false);
+                    } else if let Some(name) = folder {
                         self.calculate_sizes(vec![name], true);
                     }
                 }
@@ -9702,6 +9731,95 @@ mod key_tests {
         app.sync_compare();
         assert!(app.compare.is_none());
         assert!(app.sides[0].tabs.iter().all(|t| t.compare.is_none()));
+    }
+
+    #[test]
+    fn compare_mode_sizes_both_sides_moves_through_history_and_creates_missing_folders() {
+        let (before, after) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for d in [before.path(), after.path()] {
+            std::fs::create_dir(d.join("src")).unwrap();
+        }
+        std::fs::write(before.path().join("src").join("a.rs"), "1").unwrap();
+        std::fs::write(after.path().join("src").join("a.rs"), "123").unwrap();
+        std::fs::create_dir(after.path().join("docs")).unwrap();
+        std::fs::write(after.path().join("docs").join("readme.md"), "hello").unwrap();
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local-files")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.navigate(0, before.path().to_str().unwrap().to_owned(), None);
+        app.navigate(1, after.path().to_str().unwrap().to_owned(), None);
+        finish_requests(&mut app);
+        let roots = [app.panel(0).listing.path.clone(), app.panel(1).listing.path.clone()];
+        app.active = 0;
+        app.toggle_compare();
+        let row = |app: &XcmdApp, name: &str| app.panel(0).compare.as_ref().unwrap().pairs.find(name, true).unwrap() + 1;
+
+        // Space on a pair of folders: both sides' sizes, which then differ.
+        let src = row(&app, "src");
+        app.panel_mut(0).set_cursor_row(src);
+        app.sync_compare();
+        app.compare_sizes(false);
+        finish_requests(&mut app);
+        for s in 0..2 {
+            app.panel_mut(s).refresh(); // (as the next frame does)
+        }
+        app.sync_compare();
+        for s in 0..2 {
+            let size = app.panel(s).listing.row_by_name("src").and_then(|r| r.folder_size.clone());
+            assert!(size.is_some_and(|f| f.complete), "side {s}");
+        }
+        assert!(app.panel(0).pair_at(row(&app, "src")).unwrap().size_differs);
+
+        // Into docs (only on the right) and back up; then back again
+        // through the history: both sides, still comparing.
+        let docs = row(&app, "docs");
+        app.panel_mut(0).set_cursor_row(docs);
+        app.sync_compare();
+        app.open_at_cursor(0);
+        finish_requests(&mut app);
+        app.go_up(0);
+        finish_requests(&mut app);
+        app.sync_compare();
+        assert_eq!(app.panel(1).listing.path, roots[1]);
+        app.go_history(0, true);
+        finish_requests(&mut app);
+        app.sync_compare();
+        assert!(app.compare.is_some());
+        assert!(app.panel(0).listing.missing && app.panel(1).listing.path.ends_with("docs"));
+        app.go_history(1, false);
+        finish_requests(&mut app);
+        app.sync_compare();
+        assert!(app.compare.is_some());
+        assert_eq!([app.panel(0).listing.path.clone(), app.panel(1).listing.path.clone()], roots);
+        app.go_history(0, true);
+        finish_requests(&mut app);
+        app.sync_compare();
+
+        // F5 from the right into the left's missing docs: the dialog says
+        // the folder will be created, and Copy creates it first.
+        app.active = 1;
+        let readme = app.panel(1).compare.as_ref().unwrap().pairs.find("readme.md", false).unwrap() + 1;
+        app.panel_mut(1).set_cursor_row(readme);
+        app.sync_compare();
+        app.start_transfer(&ctx, Op::Copy, false);
+        assert_eq!(app.ops.len(), 1);
+        app.sync_compare();
+        let missing = app.panel(0).listing.path.clone();
+        assert_eq!(app.ops[0].dlg.dest.as_ref().unwrap().creates.as_deref(), Some(missing.as_str()));
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert_eq!(std::fs::read_to_string(before.path().join("docs").join("readme.md")).unwrap(), "hello");
+        assert!(app.ops.is_empty());
+        app.sync_compare();
+        assert!(!app.panel(0).listing.missing);
+
+        // History out of the compared folders: compare mode ends first.
+        for _ in 0..4 {
+            app.go_history(0, true);
+            finish_requests(&mut app);
+            app.sync_compare();
+        }
+        assert!(app.compare.is_none());
     }
 
     #[test]

@@ -17,9 +17,11 @@ use eframe::egui::{self, pos2, vec2, FontId, Rect, Stroke, Ui, UiBuilder};
 use xcmd_core::compare::{self, Options, Pairs, Side as CompareSide};
 use xcmd_core::listing::Sort;
 use xcmd_core::path;
+use xcmd_protocol::{code, op, Request};
 
-use super::XcmdApp;
+use super::{Pending, XcmdApp};
 use crate::fmt;
+use crate::op_dlg::{Op, OpAction, Stage};
 use crate::panel::CompareView;
 use crate::theme::Theme;
 
@@ -48,6 +50,17 @@ pub(super) struct Compare {
     filter: Option<String>,
     /// The pairs must be made again (the options changed).
     stale: bool,
+}
+
+/// A copy or move into a folder that compare mode showed as missing: the
+/// folder is being created first (by request `req`), then the operation
+/// (found by what it acts on) starts.
+pub(super) struct Creating {
+    req: u64,
+    uid: u64,
+    dir: String,
+    names: Vec<String>,
+    op: Op,
 }
 
 /// What the compare bar shows (made before the panels are drawn).
@@ -145,6 +158,12 @@ impl XcmdApp {
     }
 
     fn finish_compare(&mut self, c: Compare) {
+        // Copy dialogs no longer offer to create a compared folder.
+        for o in &mut self.ops {
+            if let Some(d) = &mut o.dlg.dest {
+                d.creates = None;
+            }
+        }
         for uid in c.uids {
             let Some(p) = self.tab_by_uid(uid) else { continue };
             let at = p.pair_at(p.cursor).map(|pair| pair.name.clone());
@@ -426,7 +445,8 @@ impl XcmdApp {
                 self.panel_mut(s).compare = Some(CompareView { side: CompareSide::of(s), pairs: c.pairs.clone() });
             }
             if let Some((name, dir)) = &c.cursor {
-                if let Some(i) = c.pairs.find(name, *dir) {
+                // (From the history only the name is known: a folder first.)
+                if let Some(i) = c.pairs.find(name, *dir).or_else(|| c.pairs.find(name, !*dir)) {
                     c.row = i + 1;
                 }
             } else {
@@ -454,7 +474,177 @@ impl XcmdApp {
             c.scroll = offsets[0];
         }
         self.compare = Some(c);
+        self.note_folders_to_create();
         changed
+    }
+
+    /// A compared folder that isn't there, of `plugin`: its side and path.
+    fn missing_compared(&self, plugin: usize) -> Option<(usize, String)> {
+        self.compare.as_ref()?;
+        (0..2).map(|s| self.panel(s)).enumerate().find(|(_, p)| p.plugin == plugin && p.listing.missing).map(|(s, p)| (s, p.listing.path.clone()))
+    }
+
+    /// Copy and Move dialogs whose destination is a compared folder that
+    /// isn't there say that it will be created.
+    fn note_folders_to_create(&mut self) {
+        let missing: Vec<(usize, String)> = (0..2).filter(|&s| self.panel(s).listing.missing).map(|s| (self.panel(s).plugin, self.panel(s).listing.path.clone())).collect();
+        for o in &mut self.ops {
+            if !matches!(o.dlg.stage, Stage::Confirm) {
+                continue;
+            }
+            let plugin = o.destination_plugin;
+            if let Some(d) = &mut o.dlg.dest {
+                d.creates = missing.iter().find(|(p, _)| *p == plugin).map(|(_, path)| path.clone());
+            }
+        }
+    }
+
+    /// Starting op `k` (Copy, Move) into a compared folder that isn't
+    /// there: the folder is created first, below the compared folder, and
+    /// the operation starts once it is (see `compare_folder_created`). True
+    /// if so.
+    pub(super) fn compare_create_first(&mut self, k: usize) -> bool {
+        let o = &self.ops[k];
+        let Some(dest) = &o.dlg.dest else { return false };
+        let Some((side, missing)) = self.missing_compared(o.destination_plugin) else { return false };
+        if dest.dir.trim() != missing || self.mount_parents[o.destination_plugin].is_some() {
+            return false;
+        }
+        let Some(c) = &self.compare else { return false };
+        if c.rel.is_empty() {
+            return false; // the compared folder itself: nothing to create it in
+        }
+        let plugin = o.destination_plugin;
+        let Some(host) = self.hosts[plugin].clone() else { return false };
+        if !(host.info.local || host.info.supports(op::MKDIR)) {
+            return false;
+        }
+        let base = c.roots[side].1.clone();
+        let rel: Vec<&str> = c.rel.iter().map(|n| n[side].as_str()).collect();
+        let name = rel.join(&host.info.sep);
+        let id = host.next_id();
+        if host.send(&Request::Mkdir { id, path: base.clone(), name: name.clone() }).is_err() {
+            return false;
+        }
+        let uid = self.panel(side).uid;
+        self.pending.insert(id, Pending::Mkdir { uid, dir: base, typed: name });
+        self.request_plugins.insert(id, plugin);
+        let o = &mut self.ops[k];
+        self.compare_creating = Some(Creating { req: id, uid: o.uid, dir: o.dir.clone(), names: o.names.clone(), op: o.dlg.op });
+        o.dlg.stage = Stage::Running;
+        o.dlg.current = Some(format!("Creating {missing}"));
+        true
+    }
+
+    /// The folder `compare_create_first` asked for was created (`error`:
+    /// None), or not. True if the request was that one: the compared side
+    /// is read again (it is there now), and the operation starts, or shows
+    /// why the folder could not be made.
+    pub(super) fn compare_folder_created(&mut self, req: u64, error: Option<(Option<String>, String)>) -> bool {
+        if self.compare_creating.as_ref().is_none_or(|c| c.req != req) {
+            return false;
+        }
+        let Some(made) = self.compare_creating.take() else { return false };
+        let k = self.ops.iter().position(|o| o.uid == made.uid && o.dir == made.dir && o.names == made.names && o.dlg.op == made.op);
+        let failed = error.filter(|(code_, _)| code_.as_deref() != Some(code::EXISTS));
+        if let Some((_, message)) = failed {
+            if let Some(k) = k {
+                self.ops[k].dlg.refused(format!("The folder could not be created: {message}"));
+            }
+            return true;
+        }
+        for s in 0..2 {
+            if self.panel(s).listing.missing {
+                let path = self.panel(s).listing.path.clone();
+                self.navigate(s, path, None);
+            }
+        }
+        if let Some(k) = k {
+            let o = &mut self.ops[k];
+            o.dlg.stage = Stage::Confirm;
+            o.dlg.current = None;
+            if let Some(d) = &mut o.dlg.dest {
+                d.creates = None;
+            }
+            self.op_action(k, OpAction::Start);
+        }
+        true
+    }
+
+    /// Space (`all`: false) on a pair of folders in compare mode: the size
+    /// of each side's folder is added up, so the two can be compared.
+    /// Alt+Shift+Enter (`all`): each side's selected folders, or all.
+    pub(super) fn compare_sizes(&mut self, all: bool) {
+        let mut n = 0;
+        for s in 0..2 {
+            let p = self.panel(s);
+            let names = if all {
+                p.folders_to_size()
+            } else {
+                let Some(pair) = p.pair_at(p.cursor).filter(|pair| pair.is_dir) else { return };
+                match pair.on(CompareSide::of(s)).and_then(|v| p.listing.get(v)) {
+                    Some(row) => vec![row.entry.name.clone()],
+                    None => continue,
+                }
+            };
+            n += names.len();
+            self.calculate_sizes_on(s, names, !all);
+        }
+        if all && n > 0 {
+            self.announce(format!("Calculating the size of {} on both sides", fmt::plural(n, "folder", "folders")));
+        }
+    }
+
+    /// Alt+← / Alt+→ in compare mode: both tabs move through their
+    /// histories together, if both places they come to are below the
+    /// compared folders, at the same place there (compare mode moved them
+    /// there together). True if so; otherwise compare mode isn't for it.
+    pub(super) fn compare_history(&mut self, back: bool) -> bool {
+        let Some(c) = &self.compare else { return false };
+        let mut found = Vec::new();
+        for s in 0..2 {
+            let p = self.panel(s);
+            let here = p.visit();
+            let stack = if back { &p.back } else { &p.forward };
+            let Some(v) = stack.iter().rev().find(|v| !v.same(&here)) else { return false };
+            if v.search.is_some() || v.plugin != c.roots[s].0 {
+                return false;
+            }
+            let Some(rel) = below_root(&c.roots[s].1, &v.path, &p.sep) else { return false };
+            found.push((rel, v.select.clone()));
+        }
+        let key = |n: &str| compare::name_key(n, c.opts.case_sensitive);
+        let (left, right) = (&found[0].0, &found[1].0);
+        if left.len() != right.len() || left.iter().zip(right).any(|(a, b)| key(a) != key(b)) {
+            return false;
+        }
+        let rel: Vec<[String; 2]> = left.iter().cloned().zip(right.iter().cloned()).map(|(a, b)| [a, b]).collect();
+        let select = found[self.active].1.clone();
+        // As go_history does, on both sides.
+        let mut targets = Vec::new();
+        for s in 0..2 {
+            let p = self.panel_mut(s);
+            let here = p.visit();
+            let (from, to) = if back { (&mut p.back, &mut p.forward) } else { (&mut p.forward, &mut p.back) };
+            let Some(visit) = std::iter::from_fn(|| from.pop()).find(|v| !v.same(&here)) else { return false };
+            to.push(here);
+            p.history_nav = true;
+            p.next_search = None;
+            targets.push((visit.plugin, visit.path));
+        }
+        let Some(c) = &mut self.compare else { return false };
+        c.rel = rel;
+        c.cursor = select.map(|n| (n, true));
+        c.row = 0;
+        c.stale = true;
+        self.compare_nav = true;
+        for (s, (plugin, path)) in targets.into_iter().enumerate() {
+            let tab = self.sides[s].current;
+            self.navigate_plugin(s, tab, plugin, path, None, None);
+        }
+        self.compare_nav = false;
+        self.sync_compare();
+        true
     }
 
     /// What the compare bar shows, if compare mode is on.
@@ -483,6 +673,18 @@ impl XcmdApp {
             BarAction::Close => self.end_compare(),
         }
     }
+}
+
+/// The folder names leading from `root` to `path` (empty: `root` itself),
+/// or None if `path` is not `root` or below it.
+fn below_root(root: &str, path: &str, sep: &str) -> Option<Vec<String>> {
+    let rest = path.strip_prefix(root)?;
+    // "/a" is not below "/ab"; a root that ends with the separator ("C:\",
+    // "/") is followed by a name directly.
+    if !rest.is_empty() && !root.ends_with(sep) && !rest.starts_with(sep) {
+        return None;
+    }
+    Some(rest.split(sep).filter(|n| !n.is_empty()).map(str::to_owned).collect())
 }
 
 /// "3 new, 1 deleted, 5 changed", or None if nothing differs.

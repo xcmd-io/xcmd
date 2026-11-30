@@ -498,7 +498,9 @@ being *before* and the right one *after*. `Shift+F2` again ends it.
   times in 2-second steps); *Ignore 1 h* in the compare bar also lets times
   exactly an hour apart count as the same (daylight saving time). The
   contents of files are not compared, and a folder on both sides counts as
-  the same unless both its sizes were calculated (`Space`) and differ.
+  the same unless both its sizes were calculated and differ: `Space` on a
+  folder adds up its size on both sides, `Alt+Shift+Enter` each side's
+  selected folders (or all).
 * Names are paired as the plugins compare them: ignoring case unless both
   tell `a.txt` from `A.TXT`, and composed (`é` written either way is the same
   name). Names that stand for two items on one side once case is ignored are
@@ -514,16 +516,20 @@ being *before* and the right one *after*. `Shift+F2` again ends it.
   both panels; a panel whose folder doesn't have it says *Not on this side*.
   `Backspace` goes up in both. From the compared folders too, if they have
   the same name (two copies of one tree): their parents are compared then.
-  Otherwise it ends compare mode, and neither panel moves.
+  Otherwise it ends compare mode, and neither panel moves. `Alt+←` and
+  `Alt+→` move both panels through their histories together while both
+  places are below the compared folders, at the same place there.
 * Copying, deleting and the other commands work as usual; the panels are
-  compared again as they change. *Compare: select differences* selects, on
+  compared again as they change. Copying or moving into a folder that is
+  not on the other side creates it first (the dialog says so). *Compare: select differences* selects, on
   each side, what is only there or newer there (items that differ only in
   size are left out).
 * The bar below the panels shows both folders, where you are below them, how
   many items are new, deleted, changed and the same, *Only differences* (hides
   the items that are the same) and *Ignore 1 h*, and × to end compare mode.
 * Compare mode also ends when either panel goes anywhere else (the path bar,
-  bookmarks, the drive menu, the history, the terminal), shows another tab,
+  bookmarks, the drive menu, the history out of the compared folders, the
+  terminal), shows another tab,
   or the quick view opens, and on `Esc` once `Esc` has nothing else to do (no
   search box, selection or filter). `Ctrl+U` swaps the panels and keeps
   comparing: the left one is then *before*.

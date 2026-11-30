@@ -145,6 +145,9 @@ pub struct Destination {
     pub name: Option<String>,
     /// The plugin refused to start (no such folder…); cleared on typing.
     pub error: Option<String>,
+    /// A folder that isn't there yet and is created first if it is still
+    /// the destination (compare mode: the other side lacks the folder).
+    pub creates: Option<String>,
     /// Which field gets the focus next frame (0 folder, 1 name).
     focus: Option<usize>,
     /// Text to select in each field once it exists.
@@ -171,6 +174,7 @@ impl Destination {
             dir,
             name,
             error: None,
+            creates: None,
             select: [Some((0, all)), stem],
             field_focus: false,
             name_focus: false,
@@ -536,7 +540,9 @@ impl OpDialog {
             (None, Err(e)) => Some(e.clone()),
             _ => None,
         };
-        status_line(ui, theme, problem.as_deref(), valid.as_ref().ok().cloned().flatten().as_deref(), &self.path);
+        let creating = d.creates.as_deref().filter(|c| d.dir.trim() == *c).map(|_| "This folder isn't there yet: it will be created first".to_owned());
+        let preview = creating.or_else(|| valid.as_ref().ok().cloned().flatten());
+        status_line(ui, theme, problem.as_deref(), preview.as_deref(), &self.path);
         ui.add_space(14.0);
 
         let b = footer(ui, theme, own_window, &[Button::plain("Cancel"), Button::primary(verb).enabled(valid.is_ok())]);
