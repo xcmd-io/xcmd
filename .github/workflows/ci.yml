@@ -102,11 +102,14 @@ jobs:
         with:
           tool: cargo-about@0.9.3
 
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
+
       # Also runs for pull requests so a dependency with an unaccepted or
       # unresolvable license fails before it reaches a release.
       - name: Third-party licenses
-        shell: bash
-        run: scripts/third-party-licenses.sh ${{ matrix.target }} target/THIRD-PARTY-LICENSES.txt
+        run: python scripts/third-party-licenses.py ${{ matrix.target }} target/THIRD-PARTY-LICENSES.txt
 
       - name: Package
         if: github.event_name != 'pull_request'

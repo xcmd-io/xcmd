@@ -947,13 +947,14 @@ GitHub prerelease with archives of the app and plugins, versioned by the UTC
 build time (for example `20260115-143000`). Run on a tag such as
 `release/1.0`, it publishes the release *xcmd 1.0* with the same archives.
 Each archive includes `LICENSE` and `THIRD-PARTY-LICENSES.txt`, written by
-[scripts/third-party-licenses.sh](scripts/third-party-licenses.sh) with
-[cargo-about](https://github.com/EmbarkStudios/cargo-about) from
-[about.toml](about.toml) and [about.hbs](about.hbs). The notices list the crates
-built for that target, plus the TextMate grammars and themes that `irosashi`
-embeds. CI generates them for pull requests too, so a new dependency whose
-license isn't in `accepted` (or can't be identified) fails the build; accept the
-license or add a `clarify` entry in `about.toml`.
+[scripts/third-party-licenses.py](scripts/third-party-licenses.py) from
+[cargo-about](https://github.com/EmbarkStudios/cargo-about) output configured by
+[about.toml](about.toml). The notices list the crates built for that target,
+plus the TextMate grammars and themes that `irosashi` embeds. Each license text
+is printed once, followed by every component's copyright lines; only components
+whose text adds terms get a full copy. CI generates them for pull requests too,
+so a new dependency whose license isn't in `accepted` (or can't be identified)
+fails the build; accept the license or add a `clarify` entry in `about.toml`.
 
 ### SFTP plugin
 

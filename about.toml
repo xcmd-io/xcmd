@@ -22,12 +22,28 @@ accepted = [
 ]
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
-workarounds = ["ring", "rustls"]
+workarounds = ["rustls"]
 
 [private]
 ignore = true
 # Clarifications for crates whose packages lack a usable MIT copyright notice;
 # the checksums pin the upstream files, so a changed file needs a fresh review.
+# ring's own notices; the "ring" workaround would quote whole source files.
+[ring.clarify]
+license = "Apache-2.0 AND ISC"
+[[ring.clarify.files]]
+path = "LICENSE-BoringSSL"
+license = "Apache-2.0"
+checksum = "005fc765ddc5115da796cca915baa9557abae13ff35e0a47c47affc56f6c414d"
+[[ring.clarify.files]]
+path = "LICENSE-other-bits"
+license = "ISC"
+checksum = "f025ccfb7dfb6bdfedc75ca0f67acc69e6fb4998143d834f7c2f38a29989680f"
+[[ring.clarify.files]]
+path = "third_party/fiat/LICENSE"
+license = "Apache-2.0"
+checksum = "9eacbcb81be660840c714a560a9d65ba07913db98dd4baf969f78dd499fdd60f"
+
 [irosashi.clarify]
 license = "MIT"
 [[irosashi.clarify.git]]
