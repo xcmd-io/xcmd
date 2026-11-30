@@ -3593,7 +3593,7 @@ impl XcmdApp {
     /// Alt+Shift+Enter: the selected folders, or else all of them.
     fn calculate_sizes_command(&mut self) {
         if self.compared(self.panel(self.active).uid) {
-            return self.compare_sizes(true);
+            return self.compare_contents(true);
         }
         let names = self.panel(self.active).folders_to_size();
         let n = names.len();
@@ -5726,8 +5726,8 @@ impl XcmdApp {
                     // Commander); Insert only selects.
                     let folder = now.filter(|n| !advance && p.is_folder(n));
                     if !advance && self.compared(self.panel(a).uid) {
-                        // Compare mode: both sides' folders, also from a blank row.
-                        self.compare_sizes(false);
+                        // Compare mode: the pair's contents (also from a blank row).
+                        self.compare_contents(false);
                     } else if let Some(name) = folder {
                         self.calculate_sizes(vec![name], true);
                     }
@@ -6167,6 +6167,7 @@ impl XcmdApp {
                 started: task.started,
             });
         }
+        out.extend(self.compare_tasks());
         out.sort_by_key(|t| t.started);
         out
     }
@@ -6201,6 +6202,7 @@ impl XcmdApp {
                     self.op_action(k, OpAction::Stop);
                 }
             }
+            TaskId::Compare(id) => self.stop_compare_run(id),
             TaskId::Find(uid) => {
                 if let Some(r) = self.tab_by_uid(uid).and_then(|p| p.results.as_ref()) {
                     r.stop();
@@ -9754,21 +9756,21 @@ mod key_tests {
         app.toggle_compare();
         let row = |app: &XcmdApp, name: &str| app.panel(0).compare.as_ref().unwrap().pairs.find(name, true).unwrap() + 1;
 
-        // Space on a pair of folders: both sides' sizes, which then differ.
+        // Space on a pair of folders: their contents are compared, which
+        // also adds up both sides' sizes.
         let src = row(&app, "src");
         app.panel_mut(0).set_cursor_row(src);
         app.sync_compare();
-        app.compare_sizes(false);
-        finish_requests(&mut app);
-        for s in 0..2 {
-            app.panel_mut(s).refresh(); // (as the next frame does)
-        }
-        app.sync_compare();
+        app.compare_contents(false);
+        finish_comparing(&mut app);
         for s in 0..2 {
             let size = app.panel(s).listing.row_by_name("src").and_then(|r| r.folder_size.clone());
             assert!(size.is_some_and(|f| f.complete), "side {s}");
         }
-        assert!(app.panel(0).pair_at(row(&app, "src")).unwrap().size_differs);
+        let pair = app.panel(0).pair_at(row(&app, "src")).unwrap();
+        assert!(pair.size_differs);
+        assert_eq!(pair.content, xcmd_core::compare::Content::Differ(1));
+        assert!(app.tasks().iter().all(|t| !matches!(t.id, TaskId::Compare(_))));
 
         // Into docs (only on the right) and back up; then back again
         // through the history: both sides, still comparing.
@@ -9820,6 +9822,94 @@ mod key_tests {
             app.sync_compare();
         }
         assert!(app.compare.is_none());
+    }
+
+    /// Waits for compare mode's comparisons of contents, taking their
+    /// results as frames do.
+    fn finish_comparing(app: &mut XcmdApp) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.compare_busy() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            app.sync_compare();
+        }
+        assert!(!app.compare_busy(), "comparing contents did not finish");
+        app.sync_compare();
+        for s in 0..2 {
+            app.panel_mut(s).refresh(); // (as the next frame does)
+        }
+        app.sync_compare();
+    }
+
+    #[test]
+    fn compare_mode_compares_contents() {
+        // Copies whose times differ, an edited file of the same size and
+        // time, and two folders differing deep down.
+        let (before, after) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for d in [before.path(), after.path()] {
+            std::fs::create_dir_all(d.join("tree").join("deep")).unwrap();
+            std::fs::write(d.join("tree").join("same.txt"), "same").unwrap();
+            std::fs::create_dir(d.join("copy")).unwrap();
+            std::fs::write(d.join("copy").join("x.txt"), "x").unwrap();
+        }
+        std::fs::write(before.path().join("tree").join("deep").join("d.txt"), "old").unwrap();
+        std::fs::write(after.path().join("tree").join("deep").join("d.txt"), "new").unwrap();
+        std::fs::write(before.path().join("copied.bin"), "abcdef").unwrap();
+        std::fs::write(after.path().join("copied.bin"), "abcdef").unwrap();
+        std::fs::write(before.path().join("edited.bin"), "abcdef").unwrap();
+        std::fs::write(after.path().join("edited.bin"), "abcxef").unwrap();
+        std::fs::write(before.path().join("grew.bin"), "a").unwrap();
+        std::fs::write(after.path().join("grew.bin"), "ab").unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        std::fs::File::options().write(true).open(before.path().join("copied.bin")).unwrap().set_modified(old).unwrap();
+        for f in ["edited.bin"] {
+            let t = std::fs::metadata(before.path().join(f)).unwrap().modified().unwrap();
+            std::fs::File::options().write(true).open(after.path().join(f)).unwrap().set_modified(t).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local-files")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.navigate(0, before.path().to_str().unwrap().to_owned(), None);
+        app.navigate(1, after.path().to_str().unwrap().to_owned(), None);
+        finish_requests(&mut app);
+        app.active = 0;
+        app.toggle_compare();
+        let pair = |app: &XcmdApp, name: &str| {
+            let pairs = &app.panel(0).compare.as_ref().unwrap().pairs;
+            pairs.items.iter().find(|p| p.name == name).unwrap().clone()
+        };
+        use xcmd_core::compare::{Content, State};
+        assert_eq!(pair(&app, "copied.bin").state, State::Changed, "times differ");
+        assert_eq!(pair(&app, "edited.bin").state, State::Same, "same size and time");
+
+        // Alt+Shift+Enter with nothing selected: every pair on both sides.
+        app.compare_contents(true);
+        finish_comparing(&mut app);
+        let found = |app: &XcmdApp, name: &str| {
+            let p = pair(app, name);
+            (p.state, p.content)
+        };
+        assert_eq!(found(&app, "copied.bin"), (State::Same, Content::Same), "the same bytes: the same");
+        assert!(pair(&app, "copied.bin").time_differs, "(its time still shows as different)");
+        assert_eq!(found(&app, "edited.bin"), (State::Changed, Content::Differ(1)));
+        assert_eq!(found(&app, "grew.bin"), (State::Changed, Content::Differ(1)), "by size, unread");
+        assert_eq!(found(&app, "tree"), (State::Changed, Content::Differ(1)), "deep/d.txt");
+        assert_eq!(found(&app, "copy"), (State::Same, Content::Same));
+        assert!(app.panel(0).listing.row_by_name("tree").and_then(|r| r.folder_size.clone()).is_some_and(|f| f.complete && f.files == 2));
+
+        // Into a compared folder and back: still known. Ctrl+R forgets.
+        let tree = app.panel(0).compare.as_ref().unwrap().pairs.find("tree", true).unwrap() + 1;
+        app.panel_mut(0).set_cursor_row(tree);
+        app.sync_compare();
+        app.open_at_cursor(0);
+        finish_requests(&mut app);
+        app.go_up(0);
+        finish_requests(&mut app);
+        app.sync_compare();
+        assert_eq!(pair(&app, "tree").content, Content::Differ(1));
+        app.compare_refresh();
+        finish_requests(&mut app);
+        app.sync_compare();
+        assert_eq!(pair(&app, "tree").content, Content::Unknown);
     }
 
     #[test]

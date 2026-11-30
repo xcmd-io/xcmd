@@ -11,7 +11,7 @@ use eframe::egui::{
     LayerId, Order, Painter, PointerButton, Pos2, Rect, Sense, Shape, Stroke, TextFormat, Ui,
 };
 use xcmd_core::columns::{can_hide, can_resize, MIN_WIDTH};
-use xcmd_core::compare::{self, Pair, Pairs, Side, State};
+use xcmd_core::compare::{self, Content, Pair, Pairs, Side, State};
 use xcmd_core::listing::{split_ext, Columns, Listing, LoadState, Row, Sort};
 use xcmd_core::path;
 use xcmd_core::edit::LineEdit;
@@ -37,8 +37,9 @@ const CLICK: Sense = Sense::CLICK;
 /// readers announce the item under the cursor.
 const ROW: Sense = Sense::CLICK.union(Sense::DRAG).union(Sense::FOCUSABLE);
 pub const UP_NAME: &str = "..";
-/// Compare mode: how much further right the columns start, for the markers.
-const GUTTER: f32 = 10.0;
+/// Compare mode: how much further right the columns start, for the markers
+/// (the pair's state, then what comparing its contents found).
+const GUTTER: f32 = 20.0;
 /// Middle-button autoscroll: moving this far from where the button went down
 /// turns a press into a drag (same as egui's click distance, so a drag never
 /// also counts as a middle-click).
@@ -2022,7 +2023,16 @@ impl Panel {
         let (size_differs, time_differs) = pair.as_ref().map_or((false, false), |p| (p.size_differs, p.time_differs));
         let newer_here = pair.as_ref().is_some_and(|p| p.newer == Some(side));
         if size_differs || time_differs {
-            let tint = theme.changed.gamma_multiply(if theme.dark { 0.24 } else { 0.14 });
+            // Contents found the same: only the time differs, which matters
+            // less (a copy that didn't keep it), so its cell is lighter.
+            let same_contents = pair.as_ref().is_some_and(|p| p.content == Content::Same);
+            let strength = match (same_contents, theme.dark) {
+                (false, true) => 0.24,
+                (false, false) => 0.14,
+                (true, true) => 0.10,
+                (true, false) => 0.06,
+            };
+            let tint = theme.changed.gamma_multiply(strength);
             for cell in &layout.cells {
                 let differs = cell.col.is_some() && ((size_differs && cell.col == size_col) || (time_differs && cell.col == time_col));
                 if differs {
@@ -2073,6 +2083,11 @@ impl Panel {
         }
         let resp = match name_cut.get() {
             Some(cut) if resp.hover_pos().is_some_and(|p| cut.contains(p)) => resp.on_hover_text(name.clone()),
+            _ => resp,
+        };
+        // Compare mode: why the contents couldn't be compared.
+        let resp = match pair.as_ref().map(|p| &p.content) {
+            Some(Content::Failed(why)) => resp.on_hover_text(format!("Contents not compared: {why}")),
             _ => resp,
         };
 
@@ -2183,17 +2198,28 @@ impl Panel {
 /// Compare mode: the pair's marker (− + ~ !) at the row's left edge, so its
 /// state shows without relying on colour.
 fn gutter_marker(painter: &Painter, rect: Rect, pair: &Pair, theme: &Theme) {
+    let y = rect.center().y;
     let marker = pair.state.marker();
-    if marker.is_empty() {
-        return;
+    if !marker.is_empty() {
+        let color = match pair.state {
+            _ if pair.provisional => theme.faint,
+            State::New => theme.added,
+            State::Deleted => theme.removed,
+            _ => theme.changed,
+        };
+        painter.text(pos2(rect.left() + 9.0, y), Align2::CENTER_CENTER, marker, FontId::proportional(12.5), color);
     }
-    let color = match pair.state {
-        _ if pair.provisional => theme.faint,
-        State::New => theme.added,
-        State::Deleted => theme.removed,
-        _ => theme.changed,
-    };
-    painter.text(pos2(rect.left() + GUTTER - 1.0, rect.center().y), Align2::CENTER_CENTER, marker, FontId::proportional(12.5), color);
+    // What comparing the contents found: ≡ ≠ … ?
+    let content = pair.content.marker();
+    if !content.is_empty() {
+        let color = match pair.content {
+            Content::Differ(_) => theme.changed,
+            Content::Failed(_) => theme.error,
+            Content::Comparing => theme.faint,
+            _ => theme.muted,
+        };
+        painter.text(pos2(rect.left() + GUTTER - 2.0, y), Align2::CENTER_CENTER, content, FontId::proportional(12.5), color);
+    }
 }
 
 /// Diagonal lines across a blank row (an item only on the other side).
@@ -2211,6 +2237,14 @@ fn hatch(painter: &Painter, r: Rect, color: Color32) {
 /// What a screen reader says for a row in compare mode: the item, then how
 /// it compares ("changed: size, modified, newer here").
 fn compare_label(label: String, pair: &Pair, side: Side) -> String {
+    let label = state_label(label, pair, side);
+    match pair.content.describe(pair.is_dir) {
+        Some(content) => format!("{label}; {content}"),
+        None => label,
+    }
+}
+
+fn state_label(label: String, pair: &Pair, side: Side) -> String {
     match pair.state {
         State::Same => format!("{label}, same"),
         State::Changed => {
@@ -2226,7 +2260,11 @@ fn compare_label(label: String, pair: &Pair, side: Side) -> String {
                 Some(_) => ", older here",
                 None => "",
             };
-            format!("{label}, changed: {}{newer}", what.join(" and "))
+            if what.is_empty() {
+                format!("{label}, changed{newer}") // by its contents
+            } else {
+                format!("{label}, changed: {}{newer}", what.join(" and "))
+            }
         }
         _ if pair.provisional => format!("{label}, only on this side so far"),
         state => format!("{label}, {}", state.describe()),

@@ -19,6 +19,7 @@
 pub mod cache;
 pub mod columns;
 pub mod compare;
+pub mod compare_content;
 pub mod config;
 pub mod cross_transfer;
 pub mod fmt;

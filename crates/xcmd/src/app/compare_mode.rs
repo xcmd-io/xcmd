@@ -11,18 +11,22 @@
 //! in either tab, switching tabs, the quick view, and Esc once Esc has
 //! nothing else to do.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use eframe::egui::{self, pos2, vec2, FontId, Rect, Stroke, Ui, UiBuilder};
-use xcmd_core::compare::{self, Options, Pairs, Side as CompareSide};
+use xcmd_core::compare::{self, Content, Options, Pairs, Side as CompareSide};
+use xcmd_core::compare_content::{self, Comparer, Job, PluginReader, Reader, Verdict};
+use xcmd_core::listing::FolderSize;
 use xcmd_core::listing::Sort;
 use xcmd_core::path;
-use xcmd_protocol::{code, op, Request};
+use xcmd_protocol::{code, op, Request, Value};
 
 use super::{Pending, XcmdApp};
 use crate::fmt;
 use crate::op_dlg::{Op, OpAction, Stage};
-use crate::panel::CompareView;
+use crate::panel::{CompareView, Panel};
+use crate::status::{TaskId, TaskInfo};
 use crate::theme::Theme;
 
 /// The compare bar's height, below the panels.
@@ -50,6 +54,51 @@ pub(super) struct Compare {
     filter: Option<String>,
     /// The pairs must be made again (the options changed).
     stale: bool,
+    /// What comparing contents found (Space, Alt+Shift+Enter), by the two
+    /// items as they were.
+    content: HashMap<ContentKey, Content>,
+    /// Comparisons of contents running.
+    runs: Vec<ContentRun>,
+    next_run: u64,
+}
+
+/// Two compared items as they were: on each side its plugin, path, size
+/// (files only: a folder's is added up by the comparison) and time. If
+/// either changes, what was found no longer applies.
+type ContentKey = [(usize, String, Option<i64>, Option<i64>); 2];
+
+/// Contents being compared (one Space, or one Alt+Shift+Enter).
+struct ContentRun {
+    id: u64,
+    comparer: Comparer,
+    jobs: Vec<RunJob>,
+    /// Which jobs have a result.
+    done: Vec<bool>,
+    /// Folders still being compared: how many items were already found to
+    /// differ (shown as different before the comparison ends).
+    early: Vec<u64>,
+    /// What it compares, for the background tasks.
+    path: String,
+}
+
+/// One pair being compared: its key, and where its items are on each side
+/// (for the folders' sizes found).
+struct RunJob {
+    key: ContentKey,
+    /// Folders: their sizes are shown as they are added up.
+    is_dir: bool,
+    dirs: [String; 2],
+    names: [String; 2],
+}
+
+/// The key of the item at view position `pos` of panel `p`.
+fn item_key(p: &Panel, pos: usize) -> Option<(usize, String, Option<i64>, Option<i64>)> {
+    let row = p.listing.get(pos)?;
+    let columns = p.listing.columns();
+    let value = |c: Option<usize>| c.and_then(|c| columns.value(row, c)).and_then(Value::as_i64);
+    let size = if row.entry.is_dir() { None } else { value(compare::size_column(columns)) };
+    let time = value(compare::time_column(columns));
+    Some((p.plugin, p.child_path(&row.entry.name), size, time))
 }
 
 /// A copy or move into a folder that compare mode showed as missing: the
@@ -132,6 +181,9 @@ impl XcmdApp {
             sort: sort.clone(),
             filter: filter.clone(),
             stale: true,
+            content: HashMap::new(),
+            runs: Vec::new(),
+            next_run: 1,
         });
         // Both lists start as the active one is: sorted, filtered and
         // scrolled the same.
@@ -157,7 +209,8 @@ impl XcmdApp {
         self.toast("Compare mode ended");
     }
 
-    fn finish_compare(&mut self, c: Compare) {
+    fn finish_compare(&mut self, mut c: Compare) {
+        self.drop_runs(&mut c);
         // Copy dialogs no longer offer to create a compared folder.
         for o in &mut self.ops {
             if let Some(d) = &mut o.dlg.dest {
@@ -187,6 +240,8 @@ impl XcmdApp {
     /// Both tabs go to `rel` below their compared folders, with the cursor
     /// on `select` (a pair, by name) once it is listed.
     fn compare_go(&mut self, rel: Vec<[String; 2]>, select: Option<(String, bool)>) {
+        // Leaving the folder stops comparing what is in it.
+        self.stop_content_runs();
         let Some(c) = &mut self.compare else { return };
         c.rel = rel;
         c.cursor = select;
@@ -308,12 +363,15 @@ impl XcmdApp {
 
     /// Ctrl+R in compare mode: both folders are read again.
     pub(super) fn compare_refresh(&mut self) {
+        self.stop_content_runs();
         for side in 0..2 {
             let p = self.panel(side);
             let path = p.listing.path.clone();
             self.navigate(side, path, None);
         }
+        // What was found of contents is found again on request.
         if let Some(c) = &mut self.compare {
+            c.content.clear();
             c.stale = true;
         }
     }
@@ -393,6 +451,9 @@ impl XcmdApp {
             for n in &mut c.rel {
                 n.swap(0, 1);
             }
+            // What was found of contents, with its sides swapped too.
+            c.content = c.content.drain().map(|([a, b], found)| ([b, a], found)).collect();
+            self.drop_runs(&mut c);
             c.stale = true;
         } else if cur != c.uids || self.pane.is_some() || (0..2).any(|s| self.panel(s).in_search()) {
             // Another tab, the quick view, or a search shown.
@@ -402,6 +463,10 @@ impl XcmdApp {
         }
         let mut changed = false;
         let a = self.active;
+        if self.take_content_results(&mut c) {
+            c.stale = true;
+            changed = true;
+        }
 
         // The cursor, wherever it was moved (keys move the active panel's,
         // a click either one's). Only while the pairs are the panels' rows.
@@ -439,7 +504,31 @@ impl XcmdApp {
         // The pairs, made again when either list changed.
         let (l, r) = (&self.panel(0).listing, &self.panel(1).listing);
         if c.stale || !c.pairs.current(l, r) {
-            c.pairs = Arc::new(compare::compare(l, r, &c.sort, &c.opts));
+            let pairs = if c.content.is_empty() && c.runs.is_empty() {
+                compare::compare(l, r, &c.sort, &c.opts)
+            } else {
+                // Being compared: with what already differs, if anything.
+                let running: HashMap<&ContentKey, u64> = c
+                    .runs
+                    .iter()
+                    .flat_map(|run| {
+                        run.jobs.iter().zip(&run.done).zip(&run.early).filter(|((_, done), _)| !**done).map(|((j, _), early)| (&j.key, *early))
+                    })
+                    .collect();
+                let (lp, rp) = (self.panel(0), self.panel(1));
+                let found = |a: usize, b: usize| -> Content {
+                    let (Some(ka), Some(kb)) = (item_key(lp, a), item_key(rp, b)) else { return Content::Unknown };
+                    let key = [ka, kb];
+                    match running.get(&key) {
+                        Some(0) => Content::Comparing,
+                        // (Found to differ already; the count may still grow.)
+                        Some(&n) => Content::Differ(n),
+                        None => c.content.get(&key).cloned().unwrap_or_default(),
+                    }
+                };
+                compare::compare_with(l, r, &c.sort, &c.opts, &found)
+            };
+            c.pairs = Arc::new(pairs);
             c.stale = false;
             for s in 0..2 {
                 self.panel_mut(s).compare = Some(CompareView { side: CompareSide::of(s), pairs: c.pairs.clone() });
@@ -571,27 +660,229 @@ impl XcmdApp {
         true
     }
 
-    /// Space (`all`: false) on a pair of folders in compare mode: the size
-    /// of each side's folder is added up, so the two can be compared.
-    /// Alt+Shift+Enter (`all`): each side's selected folders, or all.
-    pub(super) fn compare_sizes(&mut self, all: bool) {
-        let mut n = 0;
-        for s in 0..2 {
-            let p = self.panel(s);
-            let names = if all {
-                p.folders_to_size()
-            } else {
-                let Some(pair) = p.pair_at(p.cursor).filter(|pair| pair.is_dir) else { return };
-                match pair.on(CompareSide::of(s)).and_then(|v| p.listing.get(v)) {
-                    Some(row) => vec![row.entry.name.clone()],
-                    None => continue,
+    /// Space (`all`: false) in compare mode: the contents of the pair
+    /// under the cursor are compared (two files byte by byte, two folders
+    /// all the way down, which also adds up their sizes). Alt+Shift+Enter
+    /// (`all`): the pairs with a selected item on either side, or else all
+    /// pairs on both sides; pairs already found the same or different are
+    /// not compared again (Ctrl+R forgets what was found).
+    pub(super) fn compare_contents(&mut self, all: bool) {
+        let Some(c) = &self.compare else { return };
+        let (lp, rp) = (self.panel(0), self.panel(1));
+        let pairs = c.pairs.clone();
+        let selected = |p: &compare::Pair| {
+            p.left.and_then(|v| lp.listing.get(v)).is_some_and(|r| lp.selected.contains(&r.entry.name))
+                || p.right.and_then(|v| rp.listing.get(v)).is_some_and(|r| rp.selected.contains(&r.entry.name))
+        };
+        let chosen: Vec<&compare::Pair> = if all {
+            let marked: Vec<&compare::Pair> = pairs.items.iter().filter(|p| selected(p)).collect();
+            if marked.is_empty() { pairs.items.iter().collect() } else { marked }
+        } else {
+            lp.pair_at(lp.cursor).into_iter().collect()
+        };
+        let running: HashSet<&ContentKey> = c.runs.iter().flat_map(|run| run.jobs.iter().zip(&run.done).filter(|(_, d)| !**d).map(|(j, _)| &j.key)).collect();
+        let readers: [Option<Arc<dyn Reader>>; 2] =
+            [lp.plugin, rp.plugin].map(|plugin| self.hosts[plugin].clone().map(|h| Arc::new(PluginReader::new(h)) as Arc<dyn Reader>));
+        let mut known: Vec<(ContentKey, Content)> = Vec::new();
+        let mut work: Vec<(RunJob, Job)> = Vec::new();
+        // Folders on one side only: their sizes are added up as usual.
+        let mut sizes: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+        for p in chosen {
+            let (Some(a), Some(b)) = (p.left, p.right) else {
+                let (s, panel, pos) = match (p.left, p.right) {
+                    (Some(a), _) => (0, lp, a),
+                    (_, Some(b)) => (1, rp, b),
+                    _ => continue,
+                };
+                let row = panel.listing.get(pos).filter(|r| r.entry.is_dir());
+                // (With Alt+Shift+Enter, not those already added up.)
+                if let Some(row) = row.filter(|r| !all || !r.folder_size.as_ref().is_some_and(|f| f.complete)) {
+                    sizes[s].push(row.entry.name.clone());
                 }
+                continue;
             };
-            n += names.len();
-            self.calculate_sizes_on(s, names, !all);
+            let (Some(ka), Some(kb)) = (item_key(lp, a), item_key(rp, b)) else { continue };
+            let key: ContentKey = [ka, kb];
+            if running.contains(&key) || (all && matches!(c.content.get(&key), Some(Content::Same | Content::Differ(_)))) {
+                continue;
+            }
+            // Files of different sizes differ: nothing to read.
+            if !p.is_dir && key[0].2.is_some() && key[1].2.is_some() && key[0].2 != key[1].2 {
+                known.push((key, Content::Differ(1)));
+                continue;
+            }
+            let [Some(left), Some(right)] = &readers else {
+                known.push((key, Content::Failed("The plugin is not available".to_owned())));
+                continue;
+            };
+            let names = [lp.listing.get(a), rp.listing.get(b)].map(|r| r.map(|r| r.entry.name.clone()).unwrap_or_default());
+            let job = Job {
+                left: compare_content::Side { reader: left.clone(), path: key[0].1.clone() },
+                right: compare_content::Side { reader: right.clone(), path: key[1].1.clone() },
+                is_dir: p.is_dir,
+                case_sensitive: c.opts.case_sensitive,
+            };
+            work.push((RunJob { key, is_dir: p.is_dir, dirs: [lp.listing.path.clone(), rp.listing.path.clone()], names }, job));
         }
-        if all && n > 0 {
-            self.announce(format!("Calculating the size of {} on both sides", fmt::plural(n, "folder", "folders")));
+        let what = if let [(one, _)] = &work[..] { one.key[0].1.clone() } else { lp.display_path() };
+        let (n, waker) = (work.len() + known.len() + sizes[0].len() + sizes[1].len(), self.waker.clone());
+        let Some(c) = &mut self.compare else { return };
+        for (key, content) in known {
+            c.content.insert(key, content);
+        }
+        if !work.is_empty() {
+            let (jobs, run_jobs): (Vec<Job>, Vec<RunJob>) = work.into_iter().map(|(r, j)| (j, r)).unzip();
+            let id = c.next_run;
+            c.next_run += 1;
+            let n = run_jobs.len();
+            c.runs.push(ContentRun { id, comparer: Comparer::start(jobs, waker), done: vec![false; n], early: vec![0; n], jobs: run_jobs, path: what });
+        }
+        c.stale = true;
+        for (s, names) in sizes.into_iter().enumerate() {
+            if !names.is_empty() {
+                self.calculate_sizes_on(s, names, !all);
+            }
+        }
+        if all {
+            if n == 0 {
+                self.toast("Nothing to compare: no items on both sides that weren't compared already");
+            } else {
+                self.announce(format!("Comparing the contents of {}", fmt::plural(n, "item", "items")));
+            }
+        }
+        self.sync_compare();
+    }
+
+    /// Takes what the comparisons of contents found: kept by the items'
+    /// keys, and the folders' sizes shown. True if anything changed.
+    fn take_content_results(&mut self, c: &mut Compare) -> bool {
+        let mut changed = false;
+        // Folder sizes: (folder, name, what is in it, whole); None: not
+        // known after all (the comparison failed or stopped).
+        let mut sizes: Vec<(String, String, Option<(compare_content::Totals, bool)>)> = Vec::new();
+        c.runs.retain_mut(|run| {
+            // (Asked first: a result may come in after the last one taken.)
+            let running = run.comparer.is_running();
+            // Folders still being compared: their sizes so far (whole once
+            // both trees were read), and what already differs.
+            for (i, now) in run.comparer.take_partial() {
+                let job = &run.jobs[i];
+                for (s, t) in now.totals.into_iter().enumerate() {
+                    sizes.push((job.dirs[s].clone(), job.names[s].clone(), Some((t, now.listed))));
+                }
+                if run.early[i] != now.differ {
+                    run.early[i] = now.differ;
+                    changed = true;
+                }
+            }
+            for (i, outcome) in run.comparer.take_results() {
+                let job = &run.jobs[i];
+                run.done[i] = true;
+                changed = true;
+                for s in 0..2 {
+                    if job.is_dir {
+                        let whole = outcome.totals.map(|t| (t[s], true));
+                        sizes.push((job.dirs[s].clone(), job.names[s].clone(), whole));
+                    }
+                }
+                let content = match outcome.verdict {
+                    Verdict::Same => Content::Same,
+                    Verdict::Differ { items } => Content::Differ(items),
+                    Verdict::Failed(why) if why == "Stopped" => continue,
+                    Verdict::Failed(why) => Content::Failed(why),
+                };
+                c.content.insert(job.key.clone(), content);
+            }
+            if !running {
+                changed = true; // what it didn't do is no longer being compared
+                for (job, done) in run.jobs.iter().zip(&run.done) {
+                    if job.is_dir && !done {
+                        for s in 0..2 {
+                            sizes.push((job.dirs[s].clone(), job.names[s].clone(), None));
+                        }
+                    }
+                }
+            }
+            running
+        });
+        self.show_folder_sizes(sizes);
+        changed
+    }
+
+    /// Folder sizes found by comparing contents, in the compared panels
+    /// that still show the folders they are in.
+    fn show_folder_sizes(&mut self, sizes: Vec<(String, String, Option<(compare_content::Totals, bool)>)>) {
+        for (dir, name, size) in sizes {
+            for s in 0..2 {
+                let p = self.panel_mut(s);
+                if p.listing.path != dir {
+                    continue;
+                }
+                match size {
+                    Some((t, complete)) => {
+                        let size = FolderSize { bytes: Value::Int(t.bytes as i64), files: t.files, folders: t.folders, complete };
+                        p.listing.set_folder_size(&name, size);
+                    }
+                    None => p.listing.forget_unfinished_size(&name),
+                }
+            }
+        }
+    }
+
+    /// Stops comparing contents (the folders' sizes not added up to the end
+    /// are not shown).
+    fn stop_content_runs(&mut self) {
+        if let Some(mut c) = self.compare.take() {
+            self.drop_runs(&mut c);
+            self.compare = Some(c);
+        }
+    }
+
+    fn drop_runs(&mut self, c: &mut Compare) {
+        let mut sizes = Vec::new();
+        for run in c.runs.drain(..) {
+            run.comparer.stop();
+            for (job, done) in run.jobs.iter().zip(&run.done) {
+                if job.is_dir && !done {
+                    for s in 0..2 {
+                        sizes.push((job.dirs[s].clone(), job.names[s].clone(), None));
+                    }
+                }
+            }
+        }
+        self.show_folder_sizes(sizes);
+    }
+
+    /// Comparisons of contents still running (tests wait for them).
+    #[cfg(test)]
+    pub(super) fn compare_busy(&self) -> bool {
+        self.compare.as_ref().is_some_and(|c| c.runs.iter().any(|r| r.comparer.is_running()))
+    }
+
+    /// The comparisons of contents, as background tasks.
+    pub(super) fn compare_tasks(&self) -> Vec<TaskInfo> {
+        let Some(c) = &self.compare else { return Vec::new() };
+        c.runs
+            .iter()
+            .filter(|r| r.comparer.is_running())
+            .map(|r| {
+                let (done, total, bytes) = r.comparer.progress();
+                TaskInfo {
+                    id: TaskId::Compare(r.id),
+                    title: "Comparing contents".to_owned(),
+                    path: r.path.clone(),
+                    place: "Compare mode".to_owned(),
+                    progress: format!("{done} of {}, {} read", fmt::plural(total, "item", "items"), fmt::size(bytes)),
+                    started: r.comparer.started,
+                }
+            })
+            .collect()
+    }
+
+    /// Stops comparison `id` (from the background tasks).
+    pub(super) fn stop_compare_run(&mut self, id: u64) {
+        if let Some(r) = self.compare.as_ref().and_then(|c| c.runs.iter().find(|r| r.id == id)) {
+            r.comparer.stop();
         }
     }
 
@@ -632,6 +923,7 @@ impl XcmdApp {
             p.next_search = None;
             targets.push((visit.plugin, visit.path));
         }
+        self.stop_content_runs();
         let Some(c) = &mut self.compare else { return false };
         c.rel = rel;
         c.cursor = select.map(|n| (n, true));

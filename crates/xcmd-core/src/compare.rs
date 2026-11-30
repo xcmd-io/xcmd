@@ -90,6 +90,47 @@ impl State {
     }
 }
 
+/// What comparing a pair's contents found (Space, Alt+Shift+Enter in
+/// compare mode; see `compare_content`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Content {
+    /// Not compared.
+    #[default]
+    Unknown,
+    /// Being compared.
+    Comparing,
+    Same,
+    /// How many items differ (1 for files).
+    Differ(u64),
+    /// Could not be compared, and why.
+    Failed(String),
+}
+
+impl Content {
+    /// Its marker in the row's gutter.
+    pub fn marker(&self) -> &'static str {
+        match self {
+            Content::Unknown => "",
+            Content::Comparing => "…",
+            Content::Same => "≡",
+            Content::Differ(_) => "≠",
+            Content::Failed(_) => "?",
+        }
+    }
+
+    /// What screen readers are told (None: nothing).
+    pub fn describe(&self, is_dir: bool) -> Option<String> {
+        Some(match self {
+            Content::Unknown => return None,
+            Content::Comparing => "comparing contents".to_owned(),
+            Content::Same => "contents identical".to_owned(),
+            Content::Differ(n) if is_dir => format!("contents differ: {n} {}", if *n == 1 { "item" } else { "items" }),
+            Content::Differ(_) => "contents differ".to_owned(),
+            Content::Failed(why) => format!("contents not compared: {why}"),
+        })
+    }
+}
+
 /// One row of compare mode: an item of the left folder, of the right one,
 /// or the same item in both.
 #[derive(Clone, Debug, PartialEq)]
@@ -109,6 +150,8 @@ pub struct Pair {
     /// On one side only while a side is still being read: it may yet turn
     /// up on the other side.
     pub provisional: bool,
+    /// What comparing its contents found (on both sides only).
+    pub content: Content,
 }
 
 impl Pair {
@@ -225,6 +268,14 @@ fn readable(l: &Listing) -> Readable {
 
 /// Pairs the items the two listings show, and sorts them by `sort`.
 pub fn compare(left: &Listing, right: &Listing, sort: &Sort, opts: &Options) -> Pairs {
+    compare_with(left, right, sort, opts, &|_, _| Content::Unknown)
+}
+
+/// As [`compare`], with what is known of the contents of the items on both
+/// sides (`content`, by their view positions): the same contents make a
+/// pair the same even if its times differ, and different contents make it
+/// changed even if size and time are the same.
+pub fn compare_with(left: &Listing, right: &Listing, sort: &Sort, opts: &Options, content: &dyn Fn(usize, usize) -> Content) -> Pairs {
     let sides = [left, right];
     let state = [readable(left), readable(right)];
     // Per side: each view position with its key; keys that stand for
@@ -262,6 +313,7 @@ pub fn compare(left: &Listing, right: &Listing, sort: &Sort, opts: &Options) -> 
             time_differs: false,
             newer: None,
             provisional,
+            content: Content::Unknown,
         }
     };
     for (pos, k) in keys[0].iter().enumerate() {
@@ -271,7 +323,14 @@ pub fn compare(left: &Listing, right: &Listing, sort: &Sort, opts: &Options) -> 
         match there {
             Some(t) if !collision => {
                 let (l, r) = (left.get(pos).expect("view position"), right.get(t[0]).expect("view position"));
-                items.push(paired(pos, l, left.columns(), t[0], r, right.columns(), opts));
+                let mut pair = paired(pos, l, left.columns(), t[0], r, right.columns(), opts);
+                pair.content = content(pos, t[0]);
+                match pair.content {
+                    Content::Same if !pair.size_differs => pair.state = State::Same,
+                    Content::Differ(_) => pair.state = State::Changed,
+                    _ => {}
+                }
+                items.push(pair);
             }
             _ => items.push(one_sided(Side::Left, pos, collision)),
         }
@@ -354,6 +413,7 @@ fn paired(lp: usize, l: &Row, lc: &Columns, rp: usize, r: &Row, rc: &Columns, op
         time_differs,
         newer,
         provisional: false,
+        content: Content::Unknown,
     }
 }
 
@@ -600,6 +660,26 @@ mod tests {
         // (first), then by name.
         let by_changed = Sort { column: "changed".into(), descending: false };
         assert_eq!(names(&compare(&left, &right, &by_changed, &sensitive())), ["big", "small", "tiny", "mid"]);
+    }
+
+    #[test]
+    fn what_is_known_of_contents_decides_same_and_changed() {
+        let left = listing(vec![file("copied", 5, 100), file("edited", 5, 100), file("grew", 5, 100), file("other", 5, 100)]);
+        let right = listing(vec![file("copied", 5, 900), file("edited", 5, 100), file("grew", 6, 100), file("other", 5, 900)]);
+        let names = |l: &Listing, pos: usize| l.get(pos).unwrap().entry.name.clone();
+        let p = compare_with(&left, &right, &Sort::default(), &sensitive(), &|l, _| match names(&left, l).as_str() {
+            "copied" => Content::Same,
+            "edited" => Content::Differ(1),
+            "grew" => Content::Comparing,
+            _ => Content::Unknown,
+        });
+        // Copied: times differ but the bytes are the same; edited: same size
+        // and time, other bytes.
+        assert_eq!(shown(&p), ["=copied time>", "~edited", "~grew size", "~other time>"]);
+        assert_eq!(p.items[0].content, Content::Same);
+        assert_eq!(p.counts.same, 1);
+        assert_eq!(p.counts.changed, 3);
+        assert_eq!(Content::Differ(3).describe(true).as_deref(), Some("contents differ: 3 items"));
     }
 
     #[test]

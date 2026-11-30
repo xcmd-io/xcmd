@@ -496,11 +496,27 @@ being *before* and the right one *after*. `Shift+F2` again ends it.
   time differs; the cells that differ are highlighted, and the newer time is
   drawn stronger. Times up to 2 seconds apart count as the same (FAT keeps
   times in 2-second steps); *Ignore 1 h* in the compare bar also lets times
-  exactly an hour apart count as the same (daylight saving time). The
-  contents of files are not compared, and a folder on both sides counts as
-  the same unless both its sizes were calculated and differ: `Space` on a
-  folder adds up its size on both sides, `Alt+Shift+Enter` each side's
-  selected folders (or all).
+  exactly an hour apart count as the same (daylight saving time). A folder
+  on both sides counts as the same until its contents are compared.
+* `Space` on an item that is on both sides compares its contents (and
+  selects it, as usual); `Alt+Shift+Enter` compares the pairs with a selected
+  item on either side, or else all of them (not those already compared).
+  Files are compared byte by byte, up to the first difference; files of
+  different sizes differ without being read. Folders are compared all the
+  way down, hidden items included: both trees are read first, so their sizes
+  on both sides show growing and are soon whole (as with `Space` elsewhere),
+  and a folder shows `≠` as soon as an item is found on one side only or
+  with another size; then the files of the same size are read, the smallest
+  first. A folder on one side only has its size added up. Links to folders are not followed. The result shows next to
+  the marker: `≡` the same contents, `≠` different (for folders, how many
+  items differ is announced), `…` being compared, `?` not compared (the
+  reason shows when the mouse is over the row). Items with the same contents
+  count as the same even if their times differ (that cell is then lightly
+  highlighted), and items with different contents as changed even if their
+  sizes and times are the same. Comparisons run in the background, listed
+  among the background tasks, where they can be stopped; going to another
+  folder stops them. What was found is kept until the items change or
+  `Ctrl+R` reads the folders again.
 * Names are paired as the plugins compare them: ignoring case unless both
   tell `a.txt` from `A.TXT`, and composed (`é` written either way is the same
   name). Names that stand for two items on one side once case is ignored are

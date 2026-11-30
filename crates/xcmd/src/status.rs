@@ -50,6 +50,8 @@ pub enum TaskId {
     Size(u64),
     /// Finding files (Alt+F7), by the uid of the tab showing the results.
     Find(u64),
+    /// Comparing contents in compare mode, by its run's number.
+    Compare(u64),
 }
 
 /// One running background task, as the status bar shows it.
