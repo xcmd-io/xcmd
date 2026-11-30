@@ -4,6 +4,7 @@ description = "GUI-independent core of Cross Commander: plugin host, directory c
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]

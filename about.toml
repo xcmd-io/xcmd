@@ -1,0 +1,101 @@
+# Third-party notices shipped with release packages; see the Package step in .github/workflows/ci.yml.
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MPL-2.0",
+    "NCSA",
+    "OFL-1.1",
+    "OpenSSL",
+    "Unicode-3.0",
+    "Ubuntu-font-1.0",
+    "Unicode-DFS-2016",
+    "WTFPL",
+    "Zlib",
+    "bzip2-1.0.6",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+workarounds = ["ring", "rustls"]
+
+[private]
+ignore = true
+# Clarifications for crates whose packages lack a usable MIT copyright notice;
+# the checksums pin the upstream files, so a changed file needs a fresh review.
+[irosashi.clarify]
+license = "MIT"
+[[irosashi.clarify.git]]
+path = "LICENSE"
+checksum = "8114d70a950f74af3299046bd99c0b33a8feb501c6889ab412f4df2e3110606f"
+
+[blake2s_simd.clarify]
+license = "MIT"
+[[blake2s_simd.clarify.git]]
+path = "LICENSE"
+checksum = "27e0387973d6b8507cb15f825f6f26e0278d4d5857082c1f56b49a7b39a90183"
+
+[base64-simd.clarify]
+license = "MIT"
+[[base64-simd.clarify.git]]
+path = "LICENSE"
+checksum = "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d"
+
+[vsimd.clarify]
+license = "MIT"
+[[vsimd.clarify.git]]
+path = "LICENSE"
+checksum = "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d"
+
+[libm.clarify]
+license = "MIT"
+[[libm.clarify.files]]
+path = "LICENSE.txt"
+checksum = "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7"
+
+[dpi.clarify]
+license = "Apache-2.0 AND MIT"
+[[dpi.clarify.files]]
+path = "LICENSE"
+license = "Apache-2.0"
+checksum = "6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a"
+[[dpi.clarify.files]]
+path = "LICENSE-LIBM-MIT"
+license = "MIT"
+checksum = "9eff396a99bafd208e7126602420d6864f6066c08b84485a5b032320a9c01997"
+[wezterm-bidi.clarify]
+license = "MIT AND Unicode-DFS-2016"
+override-git-commit = "89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+[[wezterm-bidi.clarify.git]]
+path = "LICENSE.md"
+license = "MIT"
+checksum = "37db33bbbd7348969eda397b89a16f252d56c1ca7481b6ccaf56ccdcbab5dcca"
+[wezterm-cell.clarify]
+license = "MIT"
+override-git-commit = "89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+[[wezterm-cell.clarify.git]]
+path = "LICENSE.md"
+checksum = "37db33bbbd7348969eda397b89a16f252d56c1ca7481b6ccaf56ccdcbab5dcca"
+[wezterm-char-props.clarify]
+license = "MIT"
+override-git-commit = "89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+[[wezterm-char-props.clarify.git]]
+path = "LICENSE.md"
+checksum = "37db33bbbd7348969eda397b89a16f252d56c1ca7481b6ccaf56ccdcbab5dcca"
+[wezterm-escape-parser.clarify]
+license = "MIT"
+override-git-commit = "89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+[[wezterm-escape-parser.clarify.git]]
+path = "LICENSE.md"
+checksum = "37db33bbbd7348969eda397b89a16f252d56c1ca7481b6ccaf56ccdcbab5dcca"
+[wezterm-surface.clarify]
+license = "MIT"
+override-git-commit = "89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+[[wezterm-surface.clarify.git]]
+path = "LICENSE.md"
+checksum = "37db33bbbd7348969eda397b89a16f252d56c1ca7481b6ccaf56ccdcbab5dcca"

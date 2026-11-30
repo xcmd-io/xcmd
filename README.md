@@ -946,6 +946,14 @@ After both build and tests succeed on `main`, CI replaces the `prerelease`
 GitHub prerelease with archives of the app and plugins, versioned by the UTC
 build time (for example `20260115-143000`). Run on a tag such as
 `release/1.0`, it publishes the release *xcmd 1.0* with the same archives.
+Each archive includes `LICENSE` and `THIRD-PARTY-LICENSES.txt`, written by
+[scripts/third-party-licenses.sh](scripts/third-party-licenses.sh) with
+[cargo-about](https://github.com/EmbarkStudios/cargo-about) from
+[about.toml](about.toml) and [about.hbs](about.hbs). The notices list the crates
+built for that target, plus the TextMate grammars and themes that `irosashi`
+embeds. CI generates them for pull requests too, so a new dependency whose
+license isn't in `accepted` (or can't be identified) fails the build; accept the
+license or add a `clarify` entry in `about.toml`.
 
 ### SFTP plugin
 
@@ -1285,6 +1293,7 @@ docs/                website and documentation
 assets/              application icon: icon.svg (source), icon-small.svg (16–32 px),
                      png/ (16–1024 px), icon.ico (Windows), icon.icns (macOS)
 examples/plugins/    plugins in other languages
+scripts/             release tooling (third-party license notices)
 ```
 
 ### Architecture in brief
@@ -1342,3 +1351,6 @@ licensed under either of [MIT](crates/xcmd-protocol/LICENSE-MIT) or
 plugins under any license can be built on it. Plugins run as separate
 programs and talk to xcmd only over the protocol, so a plugin of your own
 doesn't have to be licensed under the GPL.
+
+Release packages include `THIRD-PARTY-LICENSES.txt` with the licenses and
+notices of the third-party components built into the app and plugins.

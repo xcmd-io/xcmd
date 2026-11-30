@@ -4,6 +4,7 @@ description = "Cross Commander - a modern cross-platform dual-pane file manager"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 rust-version.workspace = true
 
 [[bin]]

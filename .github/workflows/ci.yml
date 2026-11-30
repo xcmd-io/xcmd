@@ -98,6 +98,16 @@ jobs:
           path: target/cargo-timings/cargo-timing.html
           if-no-files-found: error
 
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+
+      # Also runs for pull requests so a dependency with an unaccepted or
+      # unresolvable license fails before it reaches a release.
+      - name: Third-party licenses
+        shell: bash
+        run: scripts/third-party-licenses.sh ${{ matrix.target }} target/THIRD-PARTY-LICENSES.txt
+
       - name: Package
         if: github.event_name != 'pull_request'
         shell: bash
@@ -109,7 +119,7 @@ jobs:
           for bin in xcmd xcmd-plugin-local xcmd-plugin-zip xcmd-plugin-s3 xcmd-plugin-sftp xcmd-plugin-tar xcmd-plugin-gz xcmd-plugin-xz xcmd-plugin-7z xcmd-plugin-rar; do
             cp "target/${{ matrix.target }}/release/${bin}${{ matrix.exe }}" "dist/$name/"
           done
-          cp README.md "dist/$name/"
+          cp README.md LICENSE target/THIRD-PARTY-LICENSES.txt "dist/$name/"
           cd dist
           if [[ "${{ matrix.archive }}" == zip ]]; then
             7z a -tzip "$name.zip" "$name" > /dev/null

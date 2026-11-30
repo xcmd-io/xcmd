@@ -1,0 +1,24 @@
+Cross Commander (xcmd) third-party licenses
+===========================================
+
+Cross Commander is licensed under the GNU General Public License, version 3 or
+later (see LICENSE). It includes the following third-party Rust crates, listed
+by license.
+
+Overview
+--------
+{{#each overview}}
+{{{name}}}: {{count}}
+{{/each}}
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+--------------------------------------------------------------------------------
+Used by:
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}{{#if crate.repository}} ({{crate.repository}}){{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

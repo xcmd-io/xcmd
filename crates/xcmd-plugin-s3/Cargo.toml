@@ -4,6 +4,7 @@ description = "Cross Commander plugin for Amazon S3 and compatible object stores
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
