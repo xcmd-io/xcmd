@@ -5492,6 +5492,31 @@ impl XcmdApp {
                 self.set_theme(ctx, mode);
             }
             CommandId::SetTheme(mode) => self.set_theme(ctx, mode),
+            CommandId::DownloadUpdate => {
+                self.open_settings(ctx, Some(Section::Updates));
+                if self.updater.busy {
+                    self.toast("An update check or download is already in progress");
+                } else if self.updater.downloaded() {
+                    self.toast("Update already downloaded. Choose Install update and restart.");
+                } else if !self.updater.available() {
+                    self.toast("No update available. Choose Check now in Settings > Updates.");
+                } else {
+                    self.updater.download(ctx);
+                }
+            }
+            CommandId::InstallUpdate => {
+                self.open_settings(ctx, Some(Section::Updates));
+                self.updater.restart_and_close(ctx);
+            }
+            CommandId::ToggleAutoRestartUpdates => {
+                self.settings.auto_restart_updates = !self.settings.auto_restart_updates;
+                self.settings.save();
+                self.toast(if self.settings.auto_restart_updates {
+                    "Automatic restart after update downloads enabled"
+                } else {
+                    "Automatic restart after update downloads disabled"
+                });
+            }
             CommandId::ZoomIn => egui::gui_zoom::zoom_in(ctx),
             CommandId::ZoomOut => egui::gui_zoom::zoom_out(ctx),
             CommandId::ZoomReset => ctx.set_zoom_factor(1.0),
@@ -6117,13 +6142,7 @@ impl XcmdApp {
                 }
                 SettingsAction::UpdateChannel(channel) => self.updater.select(channel, ctx),
                 SettingsAction::UpdateCheck => self.updater.start_check(ctx),
-                SettingsAction::UpdateDownload => self.updater.download(ctx),
                 SettingsAction::UpdateReplaceUnknown(replace) => self.updater.replace_unknown = replace,
-                SettingsAction::UpdateRestart => self.updater.restart_and_close(ctx),
-                SettingsAction::UpdateAutoRestart(enabled) => {
-                    self.settings.auto_restart_updates = enabled;
-                    self.settings.save();
-                }
             }
         }
     }
@@ -7613,6 +7632,45 @@ mod key_tests {
         assert!(!app.terminal_expanded, "the expanded terminal's top edge resizes it");
         assert!(app.settings.show_terminal, "made smaller, it stays as the line below the panels");
         assert!(app.settings.terminal_lines > 1);
+    }
+
+    #[test]
+    fn update_palette_commands() {
+        const CHILD: &str = "XCMD_TEST_UPDATE_PALETTE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let config = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "app::key_tests::update_palette_commands", "--nocapture"])
+                .env(CHILD, "1")
+                .env("APPDATA", config.path())
+                .env("XDG_CONFIG_HOME", config.path())
+                .env("HOME", config.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut app = XcmdApp::with_hosts(
+            &ctx, Settings::default(), Restorer::new(None, false),
+            [None, None, None], [None, None, None],
+        );
+        app.run(&ctx, CommandId::DownloadUpdate);
+        assert!(app.settings_win.is_some());
+        assert!(app.toast.as_ref().unwrap().0.contains("No update available"));
+        assert!(!app.updater.busy);
+        app.updater.busy = true;
+        app.run(&ctx, CommandId::DownloadUpdate);
+        assert!(app.toast.as_ref().unwrap().0.contains("already in progress"));
+        app.updater.busy = false;
+        app.run(&ctx, CommandId::InstallUpdate);
+        assert_eq!(app.updater.status, "Cannot install update: No update has been downloaded");
+        for enabled in [true, false] {
+            app.run(&ctx, CommandId::ToggleAutoRestartUpdates);
+            assert_eq!(app.settings.auto_restart_updates, enabled);
+            assert_eq!(Settings::load().auto_restart_updates, enabled);
+            assert!(app.toast.as_ref().unwrap().0.ends_with(if enabled { "enabled" } else { "disabled" }));
+        }
     }
 
     #[test]

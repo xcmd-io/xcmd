@@ -147,6 +147,9 @@ pub enum CommandId {
     ZoomReset,
     /// Opens the Settings window (or brings it to the front).
     OpenSettings,
+    DownloadUpdate,
+    InstallUpdate,
+    ToggleAutoRestartUpdates,
     /// Opens the Settings window at the list of keyboard shortcuts.
     ShowShortcuts,
     /// Opens the background tasks popup in the status bar.
@@ -249,6 +252,9 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::ZoomOut, title: "Zoom out (smaller text)", keys: "Ctrl+-, Ctrl+wheel" },
     Command { id: CommandId::ZoomReset, title: "Reset zoom", keys: "Ctrl+0" },
     Command { id: CommandId::OpenSettings, title: "Settings…", keys: "Ctrl+," },
+    Command { id: CommandId::DownloadUpdate, title: "Download update", keys: "" },
+    Command { id: CommandId::InstallUpdate, title: "Install update and restart", keys: "" },
+    Command { id: CommandId::ToggleAutoRestartUpdates, title: "Toggle automatic restart after update downloads", keys: "" },
     Command { id: CommandId::ShowShortcuts, title: "Keyboard shortcuts", keys: "" },
     Command { id: CommandId::ColumnSettings, title: "Column settings…", keys: "" },
     Command { id: CommandId::ResetColumns, title: "Reset columns", keys: "" },
@@ -566,7 +572,30 @@ pub fn fuzzy(query: &str, text: &str) -> Option<(i32, Vec<usize>)> {
 
 #[cfg(test)]
 mod tests {
-    use super::fuzzy;
+    use super::*;
+
+    #[test]
+    fn update_actions_can_be_chosen_by_search() {
+        let ctx = egui::Context::default();
+        for (query, expected) in [
+            ("download update", CommandId::DownloadUpdate),
+            ("install update", CommandId::InstallUpdate),
+            ("automatic restart", CommandId::ToggleAutoRestartUpdates),
+        ] {
+            let mut palette = Palette::new();
+            palette.open_commands();
+            palette.query = query.into();
+            let mut outcome = None;
+            ctx.run_ui(egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            }, |_| outcome = palette.show(&ctx, &Theme::dark(), &[])).drop_without_applying_deltas();
+            assert!(matches!(outcome, Some(Outcome::Run(command)) if command == expected), "{query}");
+            assert!(!palette.is_open());
+        }
+    }
 
     #[test]
     fn fuzzy_matching() {

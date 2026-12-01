@@ -910,6 +910,11 @@ by default; downloads still require your approval. When off, choose
 as manual installation and keeps unrecognized plugins unless you choose to
 replace them.
 
+The command palette also provides **Download update**, **Install update and
+restart**, and **Toggle automatic restart after update downloads**. Downloading
+or installing from the palette opens Settings → **Updates** to show progress
+or explain why the action is unavailable.
+
 If the saved window position can't be used, because its monitor was
 unplugged or the resolution dropped, Windows centres the window on the
 primary monitor and shrinks it to fit. On other systems the window manager

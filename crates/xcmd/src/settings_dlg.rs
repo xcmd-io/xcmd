@@ -156,10 +156,7 @@ pub enum SettingsAction {
     Bookmark(BookmarkAction),
     UpdateChannel(crate::updater::Channel),
     UpdateCheck,
-    UpdateDownload,
     UpdateReplaceUnknown(bool),
-    UpdateRestart,
-    UpdateAutoRestart(bool),
 }
 
 /// One thing the search can find.
@@ -721,7 +718,7 @@ fn item(
             ui.label(RichText::new(&v.update.status).color(theme.text));
             if v.update.available() && !v.update.downloaded() {
                 if ui.add_enabled(!v.update.busy, egui::Button::new("Download update")).clicked() {
-                    actions.push(SettingsAction::UpdateDownload);
+                    actions.push(SettingsAction::Run(CommandId::DownloadUpdate));
                 }
             }
             if v.update.downloaded() {
@@ -734,7 +731,7 @@ fn item(
                     }
                 }
                 if ui.button("Install and restart").clicked() {
-                    actions.push(SettingsAction::UpdateRestart);
+                    actions.push(SettingsAction::Run(CommandId::InstallUpdate));
                 }
             }
         }
@@ -744,7 +741,7 @@ fn item(
             40.0,
             |ui| {
                 if switch(ui, theme, v.auto_restart_updates, e.title).clicked() {
-                    actions.push(SettingsAction::UpdateAutoRestart(!v.auto_restart_updates));
+                    actions.push(SettingsAction::Run(CommandId::ToggleAutoRestartUpdates));
                 }
             },
         ),
