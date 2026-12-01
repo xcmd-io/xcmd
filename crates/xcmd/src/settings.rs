@@ -16,6 +16,7 @@ pub struct Settings {
     pub theme: ThemeMode,
     pub show_hidden: bool,
     pub show_terminal: bool,
+    pub auto_restart_updates: bool,
     /// The terminal's height below the panels, in rows (1: one line).
     pub terminal_lines: u16,
     /// UI scale (Ctrl+Plus / Ctrl+Minus / Ctrl+0), 1.0 = 100 %.
@@ -141,6 +142,7 @@ impl Default for Settings {
             theme: ThemeMode::System,
             show_hidden: false,
             show_terminal: true,
+            auto_restart_updates: false,
             terminal_lines: 1,
             zoom: 1.0,
             window: None,
@@ -274,6 +276,7 @@ impl Settings {
         if let Some(theme) = string("theme").and_then(ThemeMode::parse) { s.theme = theme; }
         if let Some(v) = app.get("show_hidden").and_then(toml::Value::as_bool) { s.show_hidden = v; }
         if let Some(v) = app.get("show_terminal").and_then(toml::Value::as_bool) { s.show_terminal = v; }
+        if let Some(v) = app.get("auto_restart_updates").and_then(toml::Value::as_bool) { s.auto_restart_updates = v; }
         if let Some(v) = app.get("terminal_lines").and_then(toml::Value::as_integer) {
             s.terminal_lines = v.clamp(1, MAX_TERMINAL_LINES as i64) as u16;
         }
@@ -315,6 +318,7 @@ impl Settings {
         app.insert("theme".into(), self.theme.as_str().into());
         app.insert("show_hidden".into(), self.show_hidden.into());
         app.insert("show_terminal".into(), self.show_terminal.into());
+        app.insert("auto_restart_updates".into(), self.auto_restart_updates.into());
         app.insert("terminal_lines".into(), i64::from(self.terminal_lines).into());
         app.insert("zoom".into(), (self.zoom as f64).into());
         if let Some(window) = self.window { app.insert("window".into(), window.to_setting().into()); }
@@ -514,6 +518,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn automatic_update_restart_is_opt_in_and_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let mut settings = Settings::load_at(&path).unwrap();
+        assert!(!settings.auto_restart_updates);
+        settings.auto_restart_updates = true;
+        settings.save_at(&path).unwrap();
+        assert!(Settings::load_at(&path).unwrap().auto_restart_updates);
+        settings.auto_restart_updates = false;
+        settings.save_at(&path).unwrap();
+        assert!(!Settings::load_at(&path).unwrap().auto_restart_updates);
+    }
+
+    #[test]
     fn roundtrip_and_tolerance() {
         let window = WindowGeometry::parse("10,20,1216,799,1200,760,1.5");
         assert!(window.is_some());
@@ -521,6 +539,7 @@ mod tests {
             theme: ThemeMode::Light,
             show_hidden: true,
             show_terminal: false,
+            auto_restart_updates: false,
             terminal_lines: 6,
             zoom: 1.25,
             window,

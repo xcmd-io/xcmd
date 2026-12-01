@@ -126,6 +126,7 @@ pub struct SettingsView<'a> {
     pub theme_mode: ThemeMode,
     pub show_hidden: bool,
     pub show_terminal: bool,
+    pub auto_restart_updates: bool,
     pub zoom: f32,
     pub config_file: Option<PathBuf>,
     /// The Editor setting (F4).
@@ -158,6 +159,7 @@ pub enum SettingsAction {
     UpdateDownload,
     UpdateReplaceUnknown(bool),
     UpdateRestart,
+    UpdateAutoRestart(bool),
 }
 
 /// One thing the search can find.
@@ -175,6 +177,7 @@ enum Item {
     Shortcut(usize),
     Plugin,
     Version,
+    AutoRestartUpdates,
     About,
 }
 
@@ -243,6 +246,12 @@ fn entries() -> Vec<Entry> {
         section: Section::Updates,
         title: "Version",
         words: "update check release new",
+    });
+    v.push(Entry {
+        item: Item::AutoRestartUpdates,
+        section: Section::Updates,
+        title: "Automatically restart after downloading an update",
+        words: "automatic install updates restart",
     });
     v.push(Entry {
         item: Item::About,
@@ -693,7 +702,7 @@ fn item(
                 theme,
                 first,
                 &version,
-                "Checks at startup and every 24 hours. Downloads and restarts require your approval.",
+                "Checks at startup and every 24 hours. Downloads require your approval.",
                 0.0,
                 |_| {},
             );
@@ -729,6 +738,16 @@ fn item(
                 }
             }
         }
+        Item::AutoRestartUpdates => row(
+            ui, theme, first, e.title,
+            "After a download is verified, install the update and restart xcmd automatically. Off by default.",
+            40.0,
+            |ui| {
+                if switch(ui, theme, v.auto_restart_updates, e.title).clicked() {
+                    actions.push(SettingsAction::UpdateAutoRestart(!v.auto_restart_updates));
+                }
+            },
+        ),
         Item::About => {
             ui.add_space(8.0);
             ui.horizontal(|ui| {

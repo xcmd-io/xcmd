@@ -510,10 +510,11 @@ impl Updater {
         });
     }
 
-    pub fn poll(&mut self, ctx: &egui::Context) {
+    pub fn poll(&mut self, ctx: &egui::Context, auto_restart: bool) {
         if !self.enabled {
             return;
         }
+        let mut downloaded = false;
         while let Ok(event) = self.rx.try_recv() {
             self.busy = false;
             match event {
@@ -538,11 +539,15 @@ impl Updater {
                     self.conflicts = prepared.conflicts.clone();
                     self.status = "Update downloaded and verified. Restart when ready.".into();
                     self.prepared = Some(prepared);
+                    downloaded = true;
                 }
                 Event::Downloaded(Err(error)) => {
                     self.status = format!("Update download failed: {error}")
                 }
             }
+        }
+        if downloaded && auto_restart {
+            self.restart_and_close(ctx);
         }
         let checked = self
             .config
@@ -555,6 +560,13 @@ impl Updater {
             self.start_check(ctx);
         } else if wait > 0 {
             ctx.request_repaint_after(Duration::from_secs(wait));
+        }
+    }
+
+    pub fn restart_and_close(&mut self, ctx: &egui::Context) {
+        match self.restart() {
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(error) => self.status = format!("Cannot install update: {error}"),
         }
     }
 
@@ -1215,6 +1227,58 @@ mod tests {
             Channel::Release
         )
         .is_err());
+    }
+
+    #[test]
+    fn automatic_restart_requires_opt_in_and_still_checks_staged_files() {
+        for automatic in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = dir.path().join(binary("xcmd"));
+            fs::write(&exe, b"app").unwrap();
+            let mut updater = Updater::disabled();
+            updater.enabled = true;
+            updater.exe = exe.clone();
+            updater.config.insert("checked".into(), (now() as i64).into());
+            updater.busy = true;
+            updater.tx.send(Event::Downloaded(Ok(Prepared {
+                dir: tempfile::tempdir().unwrap(),
+                release: parse_release(&metadata(Channel::Release, "1.2.0"), Channel::Release).unwrap(),
+                conflicts: Vec::new(),
+                before: BTreeMap::new(),
+                after: BTreeMap::new(),
+            }))).unwrap();
+            let ctx = egui::Context::default();
+            let output = ctx.run_ui(egui::RawInput::default(), |_| updater.poll(&ctx, automatic));
+            assert!(!output.viewport_output.values().any(|viewport| viewport.commands.contains(&egui::ViewportCommand::Close)));
+            output.drop_without_applying_deltas();
+            assert!(updater.downloaded());
+            assert!(!updater.busy);
+            if automatic {
+                assert!(updater.status.starts_with("Cannot install update: "), "{}", updater.status);
+                assert!(updater.status.contains("changed after the download"), "{}", updater.status);
+            } else {
+                assert_eq!(updater.status, "Update downloaded and verified. Restart when ready.");
+            }
+            assert_eq!(fs::read(&exe).unwrap(), b"app");
+            let status = updater.status.clone();
+            updater.poll(&ctx, true);
+            assert_eq!(updater.status, status, "automatic restarts are only attempted when a download completes");
+        }
+    }
+
+    #[test]
+    fn automatic_restart_is_not_attempted_after_download_failure() {
+        let mut updater = Updater::disabled();
+        updater.enabled = true;
+        updater.busy = true;
+        updater.config.insert("checked".into(), (now() as i64).into());
+        updater.tx.send(Event::Downloaded(Err("digest mismatch".into()))).unwrap();
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(egui::RawInput::default(), |_| updater.poll(&ctx, true));
+        assert!(!output.viewport_output.values().any(|viewport| viewport.commands.contains(&egui::ViewportCommand::Close)));
+        output.drop_without_applying_deltas();
+        assert!(!updater.downloaded());
+        assert_eq!(updater.status, "Update download failed: digest mismatch");
     }
 
     #[test]

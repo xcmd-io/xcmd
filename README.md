@@ -902,6 +902,14 @@ configuration. Updates are locked and written atomically. An existing
 `settings.ini` is imported when no TOML file exists, and left untouched as a
 backup. Malformed TOML is reported and is not overwritten.
 
+In Settings → **Updates**, **Automatically restart after downloading an update**
+installs and restarts xcmd as soon as a download has been verified. It is off
+by default; downloads still require your approval. When off, choose
+**Install and restart** after downloading. The preference is saved as
+`auto_restart_updates` in `[app]`. Automatic installation uses the same checks
+as manual installation and keeps unrecognized plugins unless you choose to
+replace them.
+
 If the saved window position can't be used, because its monitor was
 unplugged or the resolution dropped, Windows centres the window on the
 primary monitor and shrinks it to fit. On other systems the window manager

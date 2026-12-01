@@ -6085,6 +6085,7 @@ impl XcmdApp {
             theme_mode: self.settings.theme,
             show_hidden: self.show_hidden,
             show_terminal: self.settings.show_terminal,
+            auto_restart_updates: self.settings.auto_restart_updates,
             zoom: ctx.zoom_factor(),
             config_file: crate::settings::config_file(),
             editor: &self.settings.editor,
@@ -6118,10 +6119,11 @@ impl XcmdApp {
                 SettingsAction::UpdateCheck => self.updater.start_check(ctx),
                 SettingsAction::UpdateDownload => self.updater.download(ctx),
                 SettingsAction::UpdateReplaceUnknown(replace) => self.updater.replace_unknown = replace,
-                SettingsAction::UpdateRestart => match self.updater.restart() {
-                    Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                    Err(error) => self.updater.status = format!("Cannot install update: {error}"),
-                },
+                SettingsAction::UpdateRestart => self.updater.restart_and_close(ctx),
+                SettingsAction::UpdateAutoRestart(enabled) => {
+                    self.settings.auto_restart_updates = enabled;
+                    self.settings.save();
+                }
             }
         }
     }
@@ -6400,7 +6402,7 @@ impl eframe::App for XcmdApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
-        self.updater.poll(ctx);
+        self.updater.poll(ctx, self.settings.auto_restart_updates);
         if let Some(message) = &self.update_result {
             let mut dismiss = false;
             egui::Window::new("xcmd update").collapsible(false).resizable(true).show(ctx, |ui| {
