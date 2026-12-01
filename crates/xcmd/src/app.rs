@@ -7657,6 +7657,61 @@ mod key_tests {
     }
 
     #[test]
+    fn clicking_active_panel_takes_keyboard_back_from_terminal() {
+        for side in 0..2 {
+            let ctx = egui::Context::default();
+            let hosts = [Some(fixture_host("local")), None, None];
+            let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+            finish_requests(&mut app);
+            app.active = side;
+            app.terminal_start_error = Some("Shell disabled for focus routing test".into());
+            app.terminal_focus = true;
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut time = 0.0;
+            let mut draw = |app: &mut XcmdApp, events| {
+                time += 0.1;
+                ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                    time: Some(time), events, ..Default::default()
+                }, |ui| eframe::App::ui(app, ui, &mut frame)).drop_without_applying_deltas();
+            };
+            let key = |key| vec![
+                egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+                egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+            ];
+            draw(&mut app, vec![]);
+            assert!(app.terminal_enabled());
+            let rect = app.panel(side).last_rect;
+            for (area, pos) in [
+                ("empty list space", pos2(rect.center().x, rect.bottom() - 45.0)),
+                ("header", pos2(rect.right() - 45.0, rect.top() + 19.0)),
+                ("footer", pos2(rect.center().x, rect.bottom() - 13.0)),
+            ] {
+                app.terminal_focus = true;
+                app.panel_mut(side).cursor = 0;
+                draw(&mut app, key(Key::ArrowDown));
+                assert!(app.terminal_focus);
+                assert_eq!(app.panel(side).cursor, 0, "terminal-focused keys must not move the list");
+                draw(&mut app, vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE,
+                    },
+                ]);
+                assert!(!app.terminal_focus, "clicking {area} in active panel {side} must take keyboard focus");
+                assert_eq!(app.active, side);
+                draw(&mut app, vec![egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE,
+                }]);
+                draw(&mut app, key(Key::ArrowDown));
+                assert_eq!(app.panel(side).cursor, 1, "Down must move the list after clicking {area}");
+                draw(&mut app, key(Key::ArrowUp));
+                assert_eq!(app.panel(side).cursor, 0, "Up must move the list after clicking {area}");
+            }
+        }
+    }
+
+    #[test]
     fn double_clicking_inactive_address_opens_that_panels_path() {
         for side in 0..2 {
             let ctx = egui::Context::default();

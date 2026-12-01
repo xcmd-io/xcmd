@@ -32,7 +32,10 @@ list has the keyboard, `` Ctrl+` `` moves the keyboard to the terminal, and
 pressed there it hides the terminal. `Esc` in the terminal goes to the shell
 (clearing the line being typed) and gives the keyboard back to the list;
 while a full-screen program such as `vim` or `less` runs, `Esc` is only
-its own and the terminal keeps the keyboard. While the terminal is shown,
+its own and the terminal keeps the keyboard. Unless **Capture keyboard** is on,
+clicking anywhere in a file panel gives it the keyboard back, even when it is
+already the active panel, so Up/Down move the file cursor instead of shell history.
+While the terminal is shown,
 typing in the list goes into the terminal instead of starting a quick
 search (`+`, `-`, `*` and `Space` keep their usual jobs). `` Ctrl+` `` also
 hides the expanded terminal. The expanded terminal keeps the tabs visible, the cursor line at the bottom, and reveals

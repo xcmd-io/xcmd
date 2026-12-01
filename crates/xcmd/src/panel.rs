@@ -1111,7 +1111,7 @@ impl Panel {
         self.attached = attached;
         ui.allocate_rect(outer, Sense::hover());
         let pressed_here = ui.rect_contains_pointer(outer) && ui.input(|i| i.pointer.any_pressed());
-        if !active && pressed_here {
+        if pressed_here {
             actions.push(PanelAction::Focus);
         }
         // Typing goes to the active panel only, and a click ends a search
