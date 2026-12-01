@@ -1,7 +1,50 @@
-use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
+use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId, TextStyle};
 use fontdb::{Database, Family, Query};
 
-pub fn install(ctx: &egui::Context) {
+pub const DEFAULT_FILE_SIZE: f32 = 13.5;
+pub const MIN_FILE_SIZE: f32 = 8.0;
+pub const MAX_FILE_SIZE: f32 = 48.0;
+
+pub struct SystemFonts {
+    db: Database,
+    definitions: FontDefinitions,
+    pub families: Vec<String>,
+}
+
+pub fn file_list_style() -> TextStyle {
+    TextStyle::Name("file-list".into())
+}
+
+pub fn apply_file_list(ctx: &egui::Context, font: &FontId) {
+    ctx.all_styles_mut(|style| {
+        style.text_styles.insert(file_list_style(), font.clone());
+    });
+    ctx.request_repaint();
+}
+
+impl SystemFonts {
+    pub fn file_list_font(&mut self, ctx: &egui::Context, family: &str, size: f32) -> Result<FontId, String> {
+        if !size.is_finite() || !(MIN_FILE_SIZE..=MAX_FILE_SIZE).contains(&size) {
+            return Err(format!("Font size must be between {MIN_FILE_SIZE} and {MAX_FILE_SIZE} points"));
+        }
+        if family.is_empty() {
+            return Ok(FontId::proportional(size));
+        }
+        let name = format!("file-list:{family}");
+        let font_family = FontFamily::Name(name.clone().into());
+        if !self.definitions.families.contains_key(&font_family) {
+            let fallback = self.definitions.families[&FontFamily::Proportional].clone();
+            if !add_system_font(&self.db, &mut self.definitions, font_family.clone(), &[Family::Name(family)], &name) {
+                return Err(format!("Cannot load font family: {family}"));
+            }
+            self.definitions.families.get_mut(&font_family).unwrap().extend(fallback);
+            ctx.set_fonts(self.definitions.clone());
+        }
+        Ok(FontId::new(size, font_family))
+    }
+}
+
+pub fn install(ctx: &egui::Context) -> SystemFonts {
     let mut db = Database::new();
     db.load_system_fonts();
 
@@ -38,7 +81,11 @@ pub fn install(ctx: &egui::Context) {
             eprintln!("xcmd: no usable {name} font found; using bundled fonts");
         }
     }
-    ctx.set_fonts(fonts);
+    ctx.set_fonts(fonts.clone());
+    let mut families: Vec<_> = db.faces().flat_map(|face| face.families.iter().map(|(name, _)| name.clone())).collect();
+    families.sort_by_cached_key(|name| name.to_lowercase());
+    families.dedup();
+    SystemFonts { db, definitions: fonts, families }
 }
 
 fn add_system_font(
@@ -71,6 +118,35 @@ fn add_system_font(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_list_fonts_load_on_demand_with_fallbacks_and_reject_invalid_choices() {
+        let ctx = egui::Context::default();
+        let definitions = FontDefinitions::default();
+        let fallback = definitions.families[&FontFamily::Proportional].clone();
+        let mut db = Database::new();
+        db.load_font_data(definitions.font_data["Ubuntu-Light"].bytes().to_vec());
+        let mut fonts = SystemFonts { db, definitions, families: vec!["Ubuntu".into()] };
+        let font = fonts.file_list_font(&ctx, "Ubuntu", 24.0).unwrap();
+        let family = &fonts.definitions.families[&font.family];
+        assert_eq!(family[0], "file-list:Ubuntu");
+        assert_eq!(&family[1..], fallback);
+        let loaded = fonts.definitions.clone();
+        let larger = fonts.file_list_font(&ctx, "Ubuntu", 32.0).unwrap();
+        assert_eq!(larger.family, font.family);
+        assert_eq!(fonts.definitions, loaded, "changing size must not reload the font");
+        assert!(fonts.file_list_font(&ctx, "Missing Font", 24.0).unwrap_err().contains("Missing Font"));
+        for size in [f32::NAN, f32::INFINITY, 0.0, 1000.0] {
+            assert!(fonts.file_list_font(&ctx, "Ubuntu", size).is_err());
+        }
+        assert_eq!(fonts.definitions, loaded);
+        let body = ctx.global_style().text_styles[&TextStyle::Body].clone();
+        apply_file_list(&ctx, &larger);
+        ctx.run_ui(Default::default(), |ui| {
+            assert_eq!(ui.style().text_styles[&TextStyle::Body], body);
+            ui.label(egui::RichText::new("File name").font(larger.clone()));
+        }).drop_without_applying_deltas();
+    }
 
     #[test]
     fn system_font_is_preferred_and_bundled_fonts_remain() {

@@ -884,10 +884,31 @@ xcmd prefers installed system fonts (Segoe UI and Consolas on Windows) and
 keeps egui's bundled fonts as fallbacks. Text is still rendered with egui's
 grayscale antialiasing, not Windows ClearType.
 
-xcmd has a light and a dark theme. By default it **follows the system**
-setting, including when you switch the OS theme while xcmd is running. Use
-the palette (`Theme: follow system / light / dark` or `Toggle light / dark
-theme`) to pick one.
+xcmd includes four **dark** themes (Midnight, Graphite, Forest and the classic
+blue/cyan/yellow **Norton Commander**) and three **light** themes (Daylight,
+Sand and Mint). Settings → **Appearance** has one list grouped into light and
+dark themes, including loaded custom themes. **Up/Down**, **Home**, and **End**
+move through the list without changing the appearance; hovering also makes no
+changes. **Click** a row or press **Enter** to preview it throughout the app,
+then click **Select** on the right of that row to save it. Saved preferences show
+**Selected** on the right. Closing Settings or leaving the theme setting
+restores your saved appearance without saving the preview. Midnight and Daylight
+preserve the original palettes and remain the defaults.
+
+**File-list font** in Appearance lets you choose an installed font family and
+a size from 8 to 48 points, independently of the rest of the interface. Changes
+apply and save immediately, including while a theme is being previewed. File
+rows grow to fit the chosen font, and **System default** restores the usual
+system font with bundled glyph fallbacks.
+
+Selecting a dark theme while the saved mode currently displays light switches
+to **Dark**, and selecting a light theme while it displays dark switches to
+**Light**, including when **System** was following the opposite appearance.
+Selecting the same kind preserves System mode. You can also choose **System**,
+**Light**, or **Dark** directly. By default xcmd **follows the system**, including
+changes while running, using your chosen light and dark themes. The command palette's
+`Theme: follow system / light / dark` and `Toggle light / dark theme` commands
+use those same choices.
 The choice, whether hidden files are shown, the zoom level, the panel width, the open tabs, the
 columns, the editor and the window's size, position and maximized state are saved in `settings.toml`:
 
@@ -901,6 +922,46 @@ its other configuration. Saving application settings preserves plugin
 configuration. Updates are locked and written atomically. An existing
 `settings.ini` is imported when no TOML file exists, and left untouched as a
 backup. Malformed TOML is reported and is not overwritten.
+
+**Custom theme files.** In Settings → **Appearance**, enter the absolute path
+to a UTF-8 TOML file under **Custom theme file (.toml)**, then choose
+**Load file**. This adds the theme to the list and previews it; click **Select**
+on its row to save it as your dark or light choice.
+Closing Settings without selecting leaves your theme preferences unchanged. Files are read in place,
+not copied. Selected files are reloaded at startup; use **Load file** again
+to reload edits while running. Other loaded files remain in the list for
+the current session only.
+
+```toml
+name = "Ocean"
+dark = true
+base = "midnight"
+
+[colors]
+bg = "#071119"
+panel = "#10202b"
+accent = "#78c8ff"
+selected_text = "#a0d8ff"
+selection = "#4299cc30"
+```
+
+`name` and the boolean `dark` are required. The optional `base` names a built-in
+theme with the same light/dark classification; it defaults to Midnight for
+dark themes and Daylight for light themes. Every color is optional and
+inherits from that base. Use `#RRGGBB` or `#RRGGBBAA` (alpha last). Supported
+keys in `[colors]` are `bg`, `panel`, `raised`, `border`, `border_active`,
+`disabled`, `text`, `muted`, `faint`, `accent`, `selection`,
+`selection_inactive`, `selected_text`, `hover`, `folder`, `folder_edge`,
+`file_icon`, `error`, `added`, `removed`, and `changed`. Set
+`folder_edge = "none"` to remove that outline.
+
+Invalid properties, colors, or classifications produce an error without
+replacing the active appearance. Files are limited to 64 KiB. Custom colors
+are not automatically contrast-corrected. The paths are saved as
+`dark_theme_file` and `light_theme_file` in `[app]`. If a selected file cannot
+be loaded at startup, xcmd reports the error and uses the last built-in choice
+for that mode without discarding the saved path. Confirming a built-in theme
+clears the corresponding custom-file preference.
 
 In Settings → **Updates**, **Automatically restart after downloading an update**
 installs and restarts xcmd as soon as a download has been verified. It is off
@@ -945,7 +1006,7 @@ than the monitor.
     Regular expression), as do the encoding menu's items. The search and
     Go to fields have the focus while you type in them, and their messages
     ("Not found", "On from the start") are read out.
-* **Contrast:** both themes meet WCAG 2.2 AA. Text is at least 4.5:1,
+* **Contrast:** the built-in themes meet WCAG 2.2 AA. Text is at least 4.5:1,
   including on the selected row and in the tab strip. The focus outline,
   the active-panel border, the current-tab outline (in both panels) and
   icons are at least 3:1. The light-theme folder gets a thin darker edge

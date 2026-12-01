@@ -12,10 +12,10 @@ use eframe::egui::{
 
 use crate::dialog::{focus_ring, DialogWindow, WindowEnv};
 use crate::palette::{CommandId, COMMANDS};
-use crate::theme::{Theme, ThemeMode};
+use crate::theme::{Theme, ThemeChoice, ThemeId, ThemeMode, ThemeSource};
 
 /// Size the window opens at, and the smallest it can be made.
-pub const SIZE: Vec2 = Vec2::new(780.0, 540.0);
+pub const SIZE: Vec2 = Vec2::new(780.0, 680.0);
 pub const MIN_SIZE: Vec2 = Vec2::new(560.0, 380.0);
 const SIDEBAR_W: f32 = 200.0;
 const SECTION_H: f32 = 30.0;
@@ -124,6 +124,15 @@ pub enum ColumnsAction {
 /// What the window shows, from the app.
 pub struct SettingsView<'a> {
     pub theme_mode: ThemeMode,
+    pub dark_theme: &'a ThemeChoice,
+    pub light_theme: &'a ThemeChoice,
+    pub custom_themes: &'a [ThemeChoice],
+    pub theme_preview: Option<&'a ThemeChoice>,
+    pub theme_error: Option<&'a str>,
+    pub font_families: &'a [String],
+    pub file_font_family: &'a str,
+    pub file_font_size: f32,
+    pub font_error: Option<&'a str>,
     pub show_hidden: bool,
     pub show_terminal: bool,
     pub auto_restart_updates: bool,
@@ -150,6 +159,11 @@ pub enum BookmarkAction {
 
 pub enum SettingsAction {
     Run(CommandId),
+    PreviewTheme(ThemeChoice),
+    SelectTheme(ThemeChoice),
+    LoadThemeFile(String),
+    CancelTheme,
+    SetFileFont(String, f32),
     Columns(ColumnsAction),
     /// The Editor setting was changed to this.
     SetEditor(String),
@@ -165,6 +179,7 @@ enum Item {
     SettingsFile,
     Editor,
     Theme,
+    FileFont,
     Zoom,
     Hidden,
     Terminal,
@@ -204,7 +219,13 @@ fn entries() -> Vec<Entry> {
             item: Item::Theme,
             section: Section::Appearance,
             title: "Theme",
-            words: "dark light system colour color mode",
+            words: "dark light system colour color mode preview custom file toml midnight graphite forest norton commander daylight sand mint",
+        },
+        Entry {
+            item: Item::FileFont,
+            section: Section::Appearance,
+            title: "File-list font",
+            words: "font family size files filename panel list text",
         },
         Entry {
             item: Item::Zoom,
@@ -273,6 +294,7 @@ pub struct SettingsWindow {
 struct State {
     section: Section,
     query: String,
+    theme_picker: ThemePicker,
     /// Put the keyboard in the search box on the next frame.
     focus_search: bool,
     /// A field of the window has the keyboard (matters when it is drawn
@@ -284,7 +306,7 @@ struct State {
 
 impl SettingsWindow {
     pub fn new(win: DialogWindow, section: Section) -> Self {
-        let state = State { section, query: String::new(), focus_search: true, has_focus: false, icon: None };
+        let state = State { section, query: String::new(), theme_picker: ThemePicker::default(), focus_search: true, has_focus: false, icon: None };
         SettingsWindow { win, state }
     }
 
@@ -339,6 +361,18 @@ impl State {
         let query = self.query.trim().to_owned();
         let found: Vec<&Entry> =
             if query.is_empty() { Vec::new() } else { entries.iter().filter(|e| matches(e, &query)).collect() };
+        let showing_themes = if query.is_empty() {
+            self.section == Section::Appearance
+        } else {
+            found.iter().any(|e| e.item == Item::Theme)
+        };
+        if !showing_themes {
+            self.theme_picker.cursor = None;
+            if v.theme_preview.is_some() {
+                actions.push(SettingsAction::CancelTheme);
+            }
+        }
+        self.theme_picker.has_focus = false;
 
         // Sidebar.
         // Narrower when the window is small in points (zoomed in: the window
@@ -434,7 +468,7 @@ impl State {
                                 ui.add_space(12.0);
                             }
                             let items: Vec<&Entry> = entries.iter().filter(|e| e.section == s).collect();
-                            draw_items(ui, theme, v, &items, self.icon.as_ref(), actions);
+                            draw_items(ui, theme, v, &items, self.icon.as_ref(), &mut self.theme_picker, actions);
                         } else if found.is_empty() {
                             ui.label(RichText::new(format!("Nothing matches “{query}”")).size(15.0).color(theme.text));
                             ui.add_space(4.0);
@@ -453,7 +487,7 @@ impl State {
                                     RichText::new(s.label().to_uppercase()).size(11.0).strong().color(theme.muted),
                                 );
                                 ui.add_space(4.0);
-                                draw_items(ui, theme, v, &items, self.icon.as_ref(), actions);
+                                draw_items(ui, theme, v, &items, self.icon.as_ref(), &mut self.theme_picker, actions);
                                 ui.add_space(8.0);
                             }
                         }
@@ -463,8 +497,10 @@ impl State {
         });
         // Something in this window has the keyboard (not, say, the panel's
         // cursor row when the window is drawn inside the main window).
-        let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id));
-        self.has_focus = search_focused || focused.is_some_and(|r| full.contains(r.rect.center()));
+        // Re-reading the list response on a row's mouse release can surrender its focus.
+        self.has_focus = search_focused || self.theme_picker.has_focus
+            || ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id))
+                .is_some_and(|r| full.contains(r.rect.center()));
     }
 }
 
@@ -497,12 +533,144 @@ fn section_row(ui: &mut Ui, theme: &Theme, label: &str, selected: bool, dim: boo
     resp
 }
 
+#[derive(Default)]
+struct ThemePicker {
+    file: String,
+    cursor: Option<ThemeSource>,
+    preview: Option<ThemeSource>,
+    has_focus: bool,
+}
+
+fn theme_list(
+    ui: &mut Ui,
+    theme: &Theme,
+    v: &SettingsView<'_>,
+    picker: &mut ThemePicker,
+    actions: &mut Vec<SettingsAction>,
+) {
+    let mut choices: Vec<_> = ThemeId::ALL.into_iter().map(ThemeChoice::builtin)
+        .chain(v.custom_themes.iter().cloned()).collect();
+    choices.sort_by_key(|choice| choice.palette.dark);
+    let preview_source = v.theme_preview.map(|choice| &choice.source);
+    let follow = preview_source.is_some() && preview_source != picker.preview.as_ref();
+    if follow {
+        picker.cursor = preview_source.cloned();
+    }
+    picker.preview = preview_source.cloned();
+    let active = if theme.dark { v.dark_theme } else { v.light_theme };
+    let source = picker.cursor.as_ref().unwrap_or(&active.source);
+    let mut index = choices.iter().position(|choice| &choice.source == source).unwrap_or(0);
+    let list_id = ui.make_persistent_id("xcmd-theme-list");
+    let focused = ui.memory(|m| m.has_focus(list_id));
+    let (up, down, home, end, enter) = if focused {
+        ui.input_mut(|input| (
+            input.count_and_consume_key(Modifiers::NONE, Key::ArrowUp),
+            input.count_and_consume_key(Modifiers::NONE, Key::ArrowDown),
+            input.consume_key(Modifiers::NONE, Key::Home),
+            input.consume_key(Modifiers::NONE, Key::End),
+            input.consume_key(Modifiers::NONE, Key::Enter),
+        ))
+    } else {
+        (0, 0, false, false, false)
+    };
+    let navigating = up + down > 0 || home || end;
+    if home { index = 0; }
+    else if end { index = choices.len() - 1; }
+    else { index = (index + down).saturating_sub(up).min(choices.len() - 1); }
+    if navigating { picker.cursor = Some(choices[index].source.clone()); }
+    let mut preview = None;
+    let mut select = None;
+    let mut focus_list = follow;
+    ui.ctx().accesskit_node_builder(list_id, |b| {
+        b.set_role(accesskit::Role::ListBox);
+        b.set_label("Themes");
+    });
+    let list = egui::ScrollArea::vertical().id_salt(list_id).max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+        ui.scope_builder(UiBuilder::new().accessibility_parent(list_id), |ui| {
+            let displayed = index;
+            let mut group = None;
+            for (i, choice) in choices.iter().enumerate() {
+                if group != Some(choice.palette.dark) {
+                    if group.is_some() { ui.add_space(6.0); }
+                    ui.label(RichText::new(format!("{} themes", choice.kind())).color(theme.muted).strong());
+                    group = Some(choice.palette.dark);
+                }
+                let saved = if choice.palette.dark { v.dark_theme } else { v.light_theme };
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), SECTION_H), Sense::hover());
+                let status = Rect::from_min_max(
+                    pos2(rect.right() - 84.0, rect.top() + 3.0),
+                    pos2(rect.right() - 8.0, rect.bottom() - 3.0),
+                );
+                let name_rect = Rect::from_min_max(rect.min, pos2(status.left() - 6.0, rect.bottom()));
+                let r = ui.interact(name_rect, ui.make_persistent_id(("theme", i)), Sense::CLICK);
+                if displayed == i {
+                    ui.painter().rect_filled(rect, 6.0, theme.selection);
+                    let bar = Rect::from_min_size(pos2(rect.left(), rect.top() + 7.0), vec2(3.0, rect.height() - 14.0));
+                    ui.painter().rect_filled(bar, 1.5, theme.accent);
+                } else if r.hovered() {
+                    ui.painter().rect_filled(rect, 6.0, theme.hover);
+                }
+                ui.painter().with_clip_rect(name_rect).text(
+                    pos2(rect.left() + 12.0, rect.center().y), Align2::LEFT_CENTER,
+                    &choice.name, FontId::proportional(13.5), theme.text,
+                );
+                if preview_source == Some(&choice.source) {
+                    if ui.put(status, egui::Button::new("Select")).clicked() {
+                        select = Some(i);
+                        focus_list = true;
+                    }
+                } else if saved.source == choice.source {
+                    ui.painter().text(status.right_center(), Align2::RIGHT_CENTER, "Selected",
+                        FontId::proportional(12.0), theme.muted);
+                }
+                let r = if let ThemeSource::File(path) = &choice.source {
+                    r.on_hover_text(path.display().to_string())
+                } else { r };
+                if r.clicked() {
+                    focus_list = true;
+                    picker.cursor = Some(choice.source.clone());
+                    preview = Some(i);
+                }
+                if (navigating || follow) && index == i {
+                    r.scroll_to_me(Some(Align::Center));
+                }
+                ui.ctx().accesskit_node_builder(r.id, |b| {
+                    b.set_role(accesskit::Role::ListBoxOption);
+                    b.set_label(&choice.name);
+                    b.set_selected(displayed == i);
+                    b.set_position_in_set(i + 1);
+                    b.set_size_of_set(choices.len());
+                    b.add_action(accesskit::Action::Click);
+                });
+            }
+        });
+    });
+    let response = ui.interact(list.inner_rect, list_id, Sense::FOCUSABLE);
+    if focus_list { response.request_focus(); }
+    picker.has_focus = response.has_focus() || focus_list;
+    if response.has_focus() || focus_list {
+        ui.memory_mut(|m| m.set_focus_lock_filter(list_id, egui::EventFilter {
+            tab: false, horizontal_arrows: false, vertical_arrows: true, escape: false,
+        }));
+        focus_ring(ui, &response, theme);
+    }
+    if enter { preview = Some(index); }
+    if let Some(i) = select {
+        actions.push(SettingsAction::SelectTheme(choices[i].clone()));
+    } else if let Some(i) = preview {
+        if v.theme_preview.is_none_or(|choice| choice.source != choices[i].source) {
+            actions.push(SettingsAction::PreviewTheme(choices[i].clone()));
+        }
+    }
+}
+
 fn draw_items(
     ui: &mut Ui,
     theme: &Theme,
     v: &SettingsView<'_>,
     items: &[&Entry],
     icon: Option<&egui::TextureHandle>,
+    theme_picker: &mut ThemePicker,
     actions: &mut Vec<SettingsAction>,
 ) {
     let mut first = true;
@@ -510,7 +678,7 @@ fn draw_items(
         if let Item::Shortcut(k) = e.item {
             shortcut_row(ui, theme, &COMMANDS[k], first);
         } else {
-            item(ui, theme, v, e, first, icon, actions);
+            item(ui, theme, v, e, first, icon, theme_picker, actions);
         }
         first = false;
     }
@@ -560,6 +728,7 @@ fn item(
     e: &Entry,
     first: bool,
     icon: Option<&egui::TextureHandle>,
+    theme_picker: &mut ThemePicker,
     actions: &mut Vec<SettingsAction>,
 ) {
     match e.item {
@@ -599,25 +768,74 @@ fn item(
             }
             ui.add_space(12.0);
         }
-        Item::Theme => row(
-            ui,
-            theme,
-            first,
-            e.title,
-            "Follow the system, or always light or dark.",
-            3.0 * 66.0 + 2.0 * 4.0,
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for (mode, name) in
-                    [(ThemeMode::System, "System"), (ThemeMode::Light, "Light"), (ThemeMode::Dark, "Dark")]
-                {
-                    let resp = segment(ui, theme, name, v.theme_mode == mode);
-                    if resp.clicked() && v.theme_mode != mode {
-                        actions.push(SettingsAction::Run(CommandId::SetTheme(mode)));
+        Item::Theme => {
+            row(
+                ui,
+                theme,
+                first,
+                e.title,
+                "Follow the system, or always light or dark.",
+                3.0 * 66.0 + 2.0 * 4.0,
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (mode, name) in
+                        [(ThemeMode::System, "System"), (ThemeMode::Light, "Light"), (ThemeMode::Dark, "Dark")]
+                    {
+                        let resp = segment(ui, theme, name, v.theme_mode == mode);
+                        if resp.clicked() && (v.theme_mode != mode || v.theme_preview.is_some()) {
+                            theme_picker.cursor = None;
+                            actions.push(SettingsAction::Run(CommandId::SetTheme(mode)));
+                        }
                     }
+                },
+            );
+            theme_list(ui, theme, v, theme_picker, actions);
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(
+                RichText::new("Click a theme or press Enter to preview it, then use Select to save. Selecting the opposite kind switches Light/Dark mode.")
+                    .size(12.0).color(theme.muted),
+            ).wrap());
+            ui.add_space(8.0);
+            ui.label(RichText::new("Custom theme file (.toml)").color(theme.text));
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 112.0).max(80.0);
+                let field = ui.add(egui::TextEdit::singleline(&mut theme_picker.file)
+                    .hint_text("Absolute path to a theme file").desired_width(width));
+                ctx_name(ui, &field, "Custom theme file");
+                if ui.add_enabled(!theme_picker.file.trim().is_empty(), egui::Button::new("Load file")).clicked() {
+                    actions.push(SettingsAction::LoadThemeFile(theme_picker.file.clone()));
                 }
-            },
-        ),
+            });
+            if let Some(error) = v.theme_error {
+                ui.add(egui::Label::new(RichText::new(error).color(theme.error)).wrap());
+            }
+        }
+        Item::FileFont => {
+            row(ui, theme, first, e.title, "Applied and saved immediately; only affects the file lists.", 0.0, |_| {});
+            let mut family = v.file_font_family.to_owned();
+            let mut size = v.file_font_size;
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt("file-font-family")
+                    .width(210.0)
+                    .selected_text(if family.is_empty() { "System default" } else { &family })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut family, String::new(), "System default");
+                        for name in v.font_families {
+                            ui.selectable_value(&mut family, name.clone(), name);
+                        }
+                    });
+                ui.label("Size");
+                let response = ui.add(egui::DragValue::new(&mut size).speed(0.5).min_decimals(1).max_decimals(1)
+                    .range(crate::fonts::MIN_FILE_SIZE..=crate::fonts::MAX_FILE_SIZE).suffix(" pt"));
+                ctx_name(ui, &response, "File-list font size");
+            });
+            if family != v.file_font_family || size != v.file_font_size {
+                actions.push(SettingsAction::SetFileFont(family, size));
+            }
+            if let Some(error) = v.font_error {
+                ui.add(egui::Label::new(RichText::new(error).color(theme.error)).wrap());
+            }
+        }
         Item::Zoom => row(
             ui,
             theme,

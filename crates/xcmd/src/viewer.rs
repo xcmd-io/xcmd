@@ -3774,6 +3774,7 @@ impl ViewerWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::ThemeId;
 
     #[test]
     fn svg_raster_size_respects_zoom_and_texture_limit() {
@@ -3790,7 +3791,7 @@ mod tests {
         command.env("XCMD_TEST_PLUGIN", "remote");
         let host = Arc::new(PluginHost::spawn(command, Arc::new(|| {})).unwrap());
         let ctx = egui::Context::default();
-        let theme = Theme::current(&ctx);
+        let theme = Theme::current(&ctx, &ThemeId::Midnight.palette(), &ThemeId::Daylight.palette());
         let mut viewer = Viewer::new(&ctx);
         viewer.follow(Target::RemoteFile { path: "/bucket/picture.png".into(), name: "picture.png".into(), host: RemoteHost(host) });
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -3820,7 +3821,7 @@ mod tests {
         command.env("XCMD_TEST_PLUGIN", "remote");
         let host = Arc::new(PluginHost::spawn(command, Arc::new(|| {})).unwrap());
         let ctx = egui::Context::default();
-        let theme = Theme::current(&ctx);
+        let theme = Theme::current(&ctx, &ThemeId::Midnight.palette(), &ThemeId::Daylight.palette());
         let mut viewer = Viewer::new(&ctx);
         viewer.follow(Target::RemoteFile { path: "/bucket/picture.svg".into(), name: "picture.svg".into(), host: RemoteHost(host) });
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -3877,7 +3878,7 @@ mod tests {
         let path = dir.path().join("main.rs");
         std::fs::write(&path, "fn main() {\n    let s = \"hi\";\n}\n").unwrap();
         let ctx = egui::Context::default();
-        let theme = Theme::current(&ctx);
+        let theme = Theme::current(&ctx, &ThemeId::Midnight.palette(), &ThemeId::Daylight.palette());
         let mut viewer = Viewer::new(&ctx);
         viewer.follow(Target::File { path: path.to_string_lossy().into_owned(), name: "main.rs".into() });
         let deadline = Instant::now() + Duration::from_secs(10);

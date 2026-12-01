@@ -35,7 +35,7 @@ use crate::remote_edit::{Edits, Kind as EditKind, Opening, Outcome as EditOutcom
 use crate::settings_dlg::{BookmarkAction, ColumnsAction, ColumnsView, PluginView, Section, SettingsAction, SettingsView, SettingsWindow};
 use crate::settings::{default_bookmark_name, Bookmark, SavedTab, Settings, DEFAULT_SPLIT, MAX_SPLIT, MAX_ZOOM, MIN_SPLIT, MIN_ZOOM};
 use crate::status::{Popup, StatusAction, StatusBar, StatusView, TaskId, TaskInfo};
-use crate::theme::{Theme, ThemeMode};
+use crate::theme::{Theme, ThemeChoice, ThemeMode, ThemeSource};
 use crate::viewer::{self, Look, Viewer, ViewerWindow};
 
 mod compare_mode;
@@ -634,6 +634,14 @@ pub struct XcmdApp {
     show_hidden: bool,
     /// Palette for the theme in effect (follows the OS in System mode).
     theme: Theme,
+    dark_theme: ThemeChoice,
+    light_theme: ThemeChoice,
+    custom_themes: Vec<ThemeChoice>,
+    theme_preview: Option<ThemeChoice>,
+    theme_error: Option<String>,
+    fonts: crate::fonts::SystemFonts,
+    file_font: egui::FontId,
+    font_error: Option<String>,
     settings: Settings,
     updater: crate::updater::Updater,
     update_result: Option<String>,
@@ -762,10 +770,30 @@ impl XcmdApp {
         let mut plugin_errors: Vec<_> = plugin_errors.into_iter().collect();
         hosts.resize_with(4, || None);
         plugin_errors.resize_with(4, || None);
-        crate::fonts::install(ctx);
-        Theme::install(ctx, settings.theme);
+        let mut fonts = crate::fonts::install(ctx);
+        let mut font_error = None;
+        let file_font = fonts.file_list_font(ctx, &settings.file_font_family, settings.file_font_size)
+            .unwrap_or_else(|error| {
+                eprintln!("xcmd: {error}; using the default file-list font");
+                font_error = Some(error);
+                egui::FontId::proportional(crate::fonts::DEFAULT_FILE_SIZE)
+            });
+        let mut theme_errors = Vec::new();
+        let [dark_theme, light_theme] = [
+            (settings.dark_theme, settings.dark_theme_file.as_deref()),
+            (settings.light_theme, settings.light_theme_file.as_deref()),
+        ].map(|(id, path)| ThemeChoice::configured(id, path).unwrap_or_else(|error| {
+            eprintln!("xcmd: cannot load theme: {error}");
+            theme_errors.push(error);
+            ThemeChoice::builtin(id)
+        }));
+        let theme_error = (!theme_errors.is_empty()).then(|| format!("Cannot load theme: {}", theme_errors.join("; ")));
+        let custom_themes = [&dark_theme, &light_theme].into_iter()
+            .filter(|choice| matches!(choice.source, ThemeSource::File(_))).cloned().collect();
+        Theme::install(ctx, settings.theme, &dark_theme.palette, &light_theme.palette);
+        crate::fonts::apply_file_list(ctx, &file_font);
         ctx.set_zoom_factor(settings.zoom);
-        let theme = Theme::current(ctx);
+        let theme = Theme::current(ctx, &dark_theme.palette, &light_theme.palette);
         let home = hosts[LOCAL].as_ref().map(|h| h.info.home.clone()).unwrap_or_default();
         let plugin_keys = ["local", "s3", "unknown", "sftp"];
         let columns: Vec<Arc<Columns>> = (0..plugin_keys.len()).map(|i| {
@@ -874,6 +902,14 @@ impl XcmdApp {
             status: StatusBar::new(),
             show_hidden: settings.show_hidden,
             theme,
+            dark_theme,
+            light_theme,
+            custom_themes,
+            theme_preview: None,
+            theme_error,
+            fonts,
+            file_font,
+            font_error,
             settings,
             updater: crate::updater::Updater::disabled(),
             update_result: None,
@@ -908,6 +944,12 @@ impl XcmdApp {
         };
         for (side, path) in start {
             app.navigate(side, path, None);
+        }
+        if let Some(error) = app.theme_error.clone() {
+            app.toast(error);
+        }
+        if let Some(error) = app.font_error.clone() {
+            app.toast(error);
         }
         app
     }
@@ -5525,11 +5567,100 @@ impl XcmdApp {
     }
 
     fn set_theme(&mut self, ctx: &egui::Context, mode: ThemeMode) {
-        Theme::install(ctx, mode);
-        self.theme = Theme::current(ctx);
+        self.theme_preview = None;
         self.settings.theme = mode;
+        self.apply_theme(ctx);
         self.settings.save();
         self.toast(mode.label());
+    }
+
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        let (mode, dark, light) = match &self.theme_preview {
+            Some(choice) if choice.palette.dark => (ThemeMode::Dark, &choice.palette, &self.light_theme.palette),
+            Some(choice) => (ThemeMode::Light, &self.dark_theme.palette, &choice.palette),
+            None => (self.settings.theme, &self.dark_theme.palette, &self.light_theme.palette),
+        };
+        Theme::install(ctx, mode, dark, light);
+        crate::fonts::apply_file_list(ctx, &self.file_font);
+        self.theme = Theme::current(ctx, dark, light);
+        ctx.request_repaint();
+    }
+
+    fn preview_theme(&mut self, ctx: &egui::Context, choice: ThemeChoice) {
+        self.theme_preview = Some(choice);
+        self.apply_theme(ctx);
+    }
+
+    fn set_file_font(&mut self, ctx: &egui::Context, family: String, size: f32) {
+        match self.fonts.file_list_font(ctx, &family, size) {
+            Ok(font) => {
+                self.file_font = font;
+                self.settings.file_font_family = family;
+                self.settings.file_font_size = size;
+                self.font_error = None;
+                crate::fonts::apply_file_list(ctx, &self.file_font);
+                self.settings.save();
+            }
+            Err(error) => {
+                eprintln!("xcmd: {error}");
+                self.font_error = Some(error.clone());
+                self.toast(error);
+            }
+        }
+    }
+
+    fn load_theme_file(&mut self, ctx: &egui::Context, path: &str) {
+        match ThemeChoice::load(std::path::Path::new(path.trim())) {
+            Ok(choice) => {
+                self.theme_error = None;
+                if let Some(old) = self.custom_themes.iter_mut().find(|old| old.source == choice.source) {
+                    *old = choice.clone();
+                } else {
+                    self.custom_themes.push(choice.clone());
+                }
+                self.theme_preview = Some(choice);
+                self.apply_theme(ctx);
+            }
+            Err(error) => {
+                let message = format!("Cannot load theme: {error}");
+                self.theme_error = Some(message.clone());
+                self.toast(message);
+            }
+        }
+    }
+
+    fn confirm_theme(&mut self, ctx: &egui::Context) {
+        if let Some(choice) = self.theme_preview.take() {
+            let current_dark = match self.settings.theme {
+                ThemeMode::Dark => true,
+                ThemeMode::Light => false,
+                ThemeMode::System => ctx.system_theme().unwrap_or_else(|| ctx.options(|o| o.fallback_theme)) == egui::Theme::Dark,
+            };
+            if choice.palette.dark != current_dark {
+                self.settings.theme = if choice.palette.dark { ThemeMode::Dark } else { ThemeMode::Light };
+            }
+            let message = format!("{} saved as your {} theme", choice.name, choice.kind().to_ascii_lowercase());
+            let (id, file, saved) = if choice.palette.dark {
+                (&mut self.settings.dark_theme, &mut self.settings.dark_theme_file, &mut self.dark_theme)
+            } else {
+                (&mut self.settings.light_theme, &mut self.settings.light_theme_file, &mut self.light_theme)
+            };
+            match &choice.source {
+                ThemeSource::BuiltIn(builtin) => { *id = *builtin; *file = None; }
+                ThemeSource::File(path) => *file = Some(path.clone()),
+            };
+            *saved = choice;
+            self.theme_error = None;
+            self.settings.save();
+            self.apply_theme(ctx);
+            self.toast(message);
+        }
+    }
+
+    fn cancel_theme_preview(&mut self, ctx: &egui::Context) {
+        if self.theme_preview.take().is_some() {
+            self.apply_theme(ctx);
+        }
     }
 
     /// The palette, a status bar popup or a dialog drawn inside the main
@@ -6108,6 +6239,15 @@ impl XcmdApp {
         };
         let view = SettingsView {
             theme_mode: self.settings.theme,
+            dark_theme: &self.dark_theme,
+            light_theme: &self.light_theme,
+            custom_themes: &self.custom_themes,
+            theme_preview: self.theme_preview.as_ref(),
+            theme_error: self.theme_error.as_deref(),
+            font_families: &self.fonts.families,
+            file_font_family: &self.settings.file_font_family,
+            file_font_size: self.settings.file_font_size,
+            font_error: self.font_error.as_deref(),
             show_hidden: self.show_hidden,
             show_terminal: self.settings.show_terminal,
             auto_restart_updates: self.settings.auto_restart_updates,
@@ -6122,12 +6262,17 @@ impl XcmdApp {
         let Some(w) = &mut self.settings_win else { return };
         let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
         let (actions, close) = w.show(ctx, &env, &view);
-        if close {
-            self.settings_win = None;
-        }
         for a in actions {
             match a {
                 SettingsAction::Run(cmd) => self.run(ctx, cmd),
+                SettingsAction::PreviewTheme(choice) => self.preview_theme(ctx, choice),
+                SettingsAction::SelectTheme(choice) => {
+                    self.preview_theme(ctx, choice);
+                    self.confirm_theme(ctx);
+                }
+                SettingsAction::LoadThemeFile(path) => self.load_theme_file(ctx, &path),
+                SettingsAction::CancelTheme => self.cancel_theme_preview(ctx),
+                SettingsAction::SetFileFont(family, size) => self.set_file_font(ctx, family, size),
                 SettingsAction::Columns(action) => self.settings_columns_action(ctx, action),
                 SettingsAction::SetEditor(editor) => {
                     self.settings.editor = editor;
@@ -6144,6 +6289,10 @@ impl XcmdApp {
                 SettingsAction::UpdateCheck => self.updater.start_check(ctx),
                 SettingsAction::UpdateReplaceUnknown(replace) => self.updater.replace_unknown = replace,
             }
+        }
+        if close {
+            self.settings_win = None;
+            self.cancel_theme_preview(ctx);
         }
     }
 
@@ -6434,7 +6583,10 @@ impl eframe::App for XcmdApp {
             self.main_window = owner::native_handle(frame);
         }
         // In System mode the OS can switch between light and dark at any time.
-        self.theme = Theme::current(ctx);
+        self.theme = self.theme_preview.as_ref().map_or_else(
+            || Theme::current(ctx, &self.dark_theme.palette, &self.light_theme.palette),
+            |choice| choice.palette.clone(),
+        );
         self.process_events();
         // Back from another program: items cut here may have been pasted
         // (moved) there, so their folder is read again.
@@ -7352,6 +7504,7 @@ fn transfer_check(
 #[cfg(test)]
 mod key_tests {
     use super::*;
+    use crate::theme::ThemeId;
 
     #[test]
     fn rar_archives_are_searchable_case_insensitively() {
@@ -7632,6 +7785,290 @@ mod key_tests {
         assert!(!app.terminal_expanded, "the expanded terminal's top edge resizes it");
         assert!(app.settings.show_terminal, "made smaller, it stays as the line below the panels");
         assert!(app.settings.terminal_lines > 1);
+    }
+
+    #[test]
+    fn theme_previews_require_confirmation_and_restore_on_close() {
+        const CHILD: &str = "XCMD_TEST_THEME_PREVIEW_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let config = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "app::key_tests::theme_previews_require_confirmation_and_restore_on_close", "--nocapture"])
+                .env(CHILD, "1")
+                .env("APPDATA", config.path())
+                .env("XDG_CONFIG_HOME", config.path())
+                .env("HOME", config.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        fn frame(app: &mut XcmdApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+            let theme = app.theme.clone();
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0))),
+                system_theme: ctx.system_theme(),
+                events,
+                ..Default::default()
+            }, |_| app.show_settings(ctx, &theme))
+        }
+        fn point(app: &mut XcmdApp, ctx: &egui::Context, label: &str) -> egui::Pos2 {
+            frame(app, ctx, vec![]).drop_without_applying_deltas();
+            let mut last_target = None;
+            for _ in 0..20 {
+                let output = frame(app, ctx, vec![]);
+                let body_clip = output.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Theme" => Some(s.clip_rect),
+                    _ => None,
+                });
+                let target = output.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some((t.pos + t.galley.size() / 2.0, s.clip_rect))
+                    }
+                    _ => None,
+                });
+                output.drop_without_applying_deltas();
+                if let Some((pos, clip)) = target {
+                    last_target = Some((pos, clip));
+                    if clip.contains(pos) { return pos; }
+                    let scroll_clip = if clip.is_positive() { clip } else { body_clip.unwrap_or(clip) };
+                    let wheel = egui::pos2(scroll_clip.center().x, scroll_clip.bottom() - 32.0);
+                    frame(app, ctx, vec![
+                        egui::Event::PointerMoved(wheel),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0.0, if pos.y < clip.top() { 160.0 } else { -160.0 }),
+                            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]).drop_without_applying_deltas();
+                } else if let Some(clip) = body_clip {
+                    let wheel = egui::pos2(clip.center().x, clip.bottom() - 32.0);
+                    frame(app, ctx, vec![
+                        egui::Event::PointerMoved(wheel),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -160.0),
+                            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]).drop_without_applying_deltas();
+                } else {
+                    panic!("Settings control not rendered: {label}");
+                }
+            }
+            panic!("Settings control not reachable: {label}: {last_target:?}");
+        }
+        fn hover(app: &mut XcmdApp, ctx: &egui::Context, label: &str) {
+            let pos = point(app, ctx, label);
+            frame(app, ctx, vec![egui::Event::PointerMoved(pos)]).drop_without_applying_deltas();
+        }
+        fn click(app: &mut XcmdApp, ctx: &egui::Context, label: &str) {
+            let pos = point(app, ctx, label);
+            frame(app, ctx, vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE,
+                },
+            ]).drop_without_applying_deltas();
+            frame(app, ctx, vec![
+                egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE,
+                },
+            ]).drop_without_applying_deltas();
+        }
+        fn key(app: &mut XcmdApp, ctx: &egui::Context, key: Key) {
+            frame(app, ctx, vec![
+                egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+                egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+            ]).drop_without_applying_deltas();
+        }
+        let ctx = egui::Context::default();
+        let settings = Settings { theme: ThemeMode::Dark, ..Settings::default() };
+        settings.save();
+        let mut app = XcmdApp::with_hosts(
+            &ctx, settings.clone(), Restorer::new(None, false),
+            [None, None, None], [None, None, None],
+        );
+        app.open_settings(&ctx, Some(Section::Appearance));
+        hover(&mut app, &ctx, "Sand");
+        assert!(app.theme.dark);
+        assert!(app.theme_preview.is_none(), "hover must not preview a theme");
+        click(&mut app, &ctx, "Sand");
+        assert!(!app.theme.dark);
+        assert_eq!(app.theme.bg, ThemeId::Sand.palette().bg);
+        assert_eq!(app.settings, settings);
+        app.settings.save();
+        assert_eq!(Settings::load(), settings, "unrelated saves must not persist a preview");
+        let sand = point(&mut app, &ctx, "Sand");
+        let select = point(&mut app, &ctx, "Select");
+        assert!((sand.y - select.y).abs() < 2.0 && select.x > sand.x + 100.0,
+            "Select must be on the right of the previewed row");
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.text() == "Cancel preview" || t.galley.text().contains("(Light)") || t.galley.text().contains("(Dark)"))));
+        output.drop_without_applying_deltas();
+        key(&mut app, &ctx, Key::Escape);
+        assert_eq!(app.theme.bg, ThemeId::Midnight.palette().bg);
+        assert!(app.theme.dark);
+        app.open_settings(&ctx, Some(Section::Appearance));
+
+        for id in [ThemeId::Forest, ThemeId::Mint] {
+            let saved = Settings::load();
+            click(&mut app, &ctx, id.label());
+            assert!(app.theme_preview.is_some());
+            assert_eq!(Settings::load(), saved);
+            click(&mut app, &ctx, "Select");
+            assert!(app.theme_preview.is_none());
+            assert_eq!(app.settings.theme, if id.is_dark() { ThemeMode::Dark } else { ThemeMode::Light });
+        }
+        let saved = Settings::load();
+        assert_eq!(saved.dark_theme, ThemeId::Forest);
+        assert_eq!(saved.light_theme, ThemeId::Mint);
+        assert_eq!(app.theme.bg, ThemeId::Mint.palette().bg);
+        app.run(&ctx, CommandId::ToggleTheme);
+        assert_eq!(app.theme.bg, ThemeId::Forest.palette().bg);
+
+        click(&mut app, &ctx, "Forest");
+        key(&mut app, &ctx, Key::ArrowDown);
+        frame(&mut app, &ctx, vec![]).drop_without_applying_deltas();
+        assert_eq!(app.theme.bg, ThemeId::Forest.palette().bg, "keyboard navigation must not preview");
+        assert_eq!(Settings::load().dark_theme, ThemeId::Forest);
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.theme.bg, ThemeId::NortonCommander.palette().bg);
+        assert_eq!(Settings::load().dark_theme, ThemeId::Forest, "Enter previews without saving");
+        frame(&mut app, &ctx, vec![]).drop_without_applying_deltas();
+        frame(&mut app, &ctx, vec![
+            egui::Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::SHIFT },
+            egui::Event::Key { key: Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::SHIFT },
+        ]).drop_without_applying_deltas();
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(Settings::load().dark_theme, ThemeId::NortonCommander);
+        assert!(app.theme_preview.is_none());
+        key(&mut app, &ctx, Key::Home);
+        assert_eq!(app.theme.bg, ThemeId::NortonCommander.palette().bg);
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.theme.bg, ThemeId::Daylight.palette().bg);
+        assert_eq!(Settings::load().theme, ThemeMode::Dark, "keyboard previews must not change the saved mode");
+        key(&mut app, &ctx, Key::End);
+        assert_eq!(app.theme.bg, ThemeId::Daylight.palette().bg);
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.theme.bg, ThemeId::NortonCommander.palette().bg);
+        key(&mut app, &ctx, Key::ArrowUp);
+        assert_eq!(app.theme.bg, ThemeId::NortonCommander.palette().bg);
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.theme.bg, ThemeId::Forest.palette().bg);
+        key(&mut app, &ctx, Key::Escape);
+        assert_eq!(app.theme.bg, ThemeId::NortonCommander.palette().bg);
+        app.open_settings(&ctx, Some(Section::Appearance));
+
+        for (system, id, expected) in [
+            (egui::Theme::Light, ThemeId::NortonCommander, ThemeMode::Dark),
+            (egui::Theme::Dark, ThemeId::Sand, ThemeMode::Light),
+            (egui::Theme::Dark, ThemeId::Forest, ThemeMode::System),
+            (egui::Theme::Light, ThemeId::Mint, ThemeMode::System),
+        ] {
+            ctx.run_ui(egui::RawInput { system_theme: Some(system), ..Default::default() }, |_| {})
+                .drop_without_applying_deltas();
+            app.run(&ctx, CommandId::SetTheme(ThemeMode::System));
+            click(&mut app, &ctx, id.label());
+            click(&mut app, &ctx, "Select");
+            assert_eq!(app.settings.theme, expected);
+            assert_eq!(Settings::load().theme, expected);
+            assert_eq!(app.theme.bg, id.palette().bg);
+        }
+        click(&mut app, &ctx, "Forest");
+        click(&mut app, &ctx, "Select");
+        let saved = Settings::load();
+        let themes = tempfile::tempdir().unwrap();
+        let path = themes.path().join("ocean.toml");
+        std::fs::write(&path, "name = 'Ocean'\ndark = true\n[colors]\nbg = '#071119'\n").unwrap();
+        click(&mut app, &ctx, "Absolute path to a theme file");
+        frame(&mut app, &ctx, vec![egui::Event::Text(path.to_string_lossy().into_owned())]).drop_without_applying_deltas();
+        click(&mut app, &ctx, "Load file");
+        assert_eq!(app.theme.bg, egui::Color32::from_rgb(7, 17, 25));
+        assert_eq!(Settings::load(), saved, "previewing a file must not save its path");
+        key(&mut app, &ctx, Key::Escape);
+        assert_eq!(app.theme.bg, ThemeId::Forest.palette().bg);
+        app.open_settings(&ctx, Some(Section::Appearance));
+        click(&mut app, &ctx, "Ocean");
+        click(&mut app, &ctx, "Select");
+        assert_eq!(Settings::load().dark_theme_file.as_deref(), Some(path.as_path()));
+        let reloaded = XcmdApp::with_hosts(
+            &ctx, Settings::load(), Restorer::new(None, false),
+            [None, None, None], [None, None, None],
+        );
+        assert_eq!(reloaded.theme.bg, egui::Color32::from_rgb(7, 17, 25));
+        drop(reloaded);
+        std::fs::write(&path, "name = 'Broken'\n").unwrap();
+        app.load_theme_file(&ctx, &path.to_string_lossy());
+        assert!(app.theme_error.as_ref().unwrap().contains("dark = true or false"));
+        assert_eq!(app.theme.bg, egui::Color32::from_rgb(7, 17, 25), "bad files must not replace the active palette");
+        let failed = XcmdApp::with_hosts(
+            &ctx, Settings::load(), Restorer::new(None, false),
+            [None, None, None], [None, None, None],
+        );
+        assert!(failed.theme_error.is_some());
+        assert!(failed.toast.as_ref().unwrap().0.contains("Cannot load theme"));
+        assert_eq!(failed.theme.bg, ThemeId::Forest.palette().bg);
+        assert_eq!(Settings::load().dark_theme_file.as_deref(), Some(path.as_path()));
+        drop(failed);
+        app.apply_theme(&ctx);
+        click(&mut app, &ctx, "Forest");
+        click(&mut app, &ctx, "Select");
+        assert!(Settings::load().dark_theme_file.is_none());
+
+        click(&mut app, &ctx, "Graphite");
+        app.open_settings(&ctx, Some(Section::General));
+        frame(&mut app, &ctx, vec![]).drop_without_applying_deltas();
+        assert!(app.theme_preview.is_none());
+        assert_eq!(app.theme.bg, ThemeId::Forest.palette().bg);
+
+        app.open_settings(&ctx, Some(Section::Appearance));
+        click(&mut app, &ctx, "Norton Commander");
+        key(&mut app, &ctx, Key::Escape);
+        assert!(app.settings_win.is_none());
+        assert!(app.theme_preview.is_none());
+        assert_eq!(app.theme.bg, ThemeId::Forest.palette().bg);
+        assert_eq!(Settings::load(), saved);
+
+        app.open_settings(&ctx, Some(Section::Appearance));
+        let body_font = ctx.global_style().text_styles[&egui::TextStyle::Body].clone();
+        let family = app.fonts.families.first().expect("installed system font").clone();
+        click(&mut app, &ctx, "System default");
+        click(&mut app, &ctx, &family);
+        assert_eq!(Settings::load().file_font_family, family, "family selections save immediately");
+        click(&mut app, &ctx, "13.5");
+        frame(&mut app, &ctx, vec![
+            egui::Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND },
+            egui::Event::Key { key: Key::A, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::COMMAND },
+            egui::Event::Text("24".into()),
+            egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+            egui::Event::Key { key: Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+        ]).drop_without_applying_deltas();
+        assert_eq!(Settings::load().file_font_size, 24.0, "size changes save without a Save button");
+        let font = app.file_font.clone();
+        click(&mut app, &ctx, "Graphite");
+        assert_eq!(ctx.global_style().text_styles[&crate::fonts::file_list_style()], font);
+        assert_eq!(ctx.global_style().text_styles[&egui::TextStyle::Body], body_font);
+        key(&mut app, &ctx, Key::Escape);
+        assert_eq!(app.settings.file_font_size, 24.0, "closing cancels only the theme preview");
+        let saved = Settings::load();
+        let reloaded = XcmdApp::with_hosts(
+            &ctx, saved.clone(), Restorer::new(None, false), [None, None, None], [None, None, None],
+        );
+        assert_eq!(reloaded.file_font, font);
+        drop(reloaded);
+        app.set_file_font(&ctx, "Missing Font For Test".into(), 24.0);
+        assert!(app.font_error.is_some());
+        assert_eq!(app.file_font, font);
+        assert_eq!(Settings::load(), saved, "failed font changes must preserve saved preferences");
+        let missing = Settings { file_font_family: "Missing Font For Test".into(), ..saved };
+        let fallback = XcmdApp::with_hosts(
+            &ctx, missing, Restorer::new(None, false), [None, None, None], [None, None, None],
+        );
+        assert!(fallback.font_error.is_some());
+        assert!(fallback.toast.as_ref().unwrap().0.contains("Cannot load font"));
+        assert_eq!(fallback.file_font, egui::FontId::proportional(crate::fonts::DEFAULT_FILE_SIZE));
     }
 
     #[test]

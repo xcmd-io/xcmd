@@ -273,6 +273,8 @@ pub struct Panel {
     scroll_to_cursor: bool,
     scroll_offset: f32,
     viewport_h: f32,
+    file_font: FontId,
+    row_height: f32,
     last_refresh: Instant,
     /// Folders (and searches) shown before / after this one (Alt+← /
     /// Alt+→), with the item the cursor was on; the nearest last.
@@ -361,6 +363,8 @@ impl Panel {
             scroll_to_cursor: false,
             scroll_offset: 0.0,
             viewport_h: 0.0,
+            file_font: FontId::proportional(crate::fonts::DEFAULT_FILE_SIZE),
+            row_height: ROW_H,
             last_refresh: Instant::now(),
             back: Vec::new(),
             forward: Vec::new(),
@@ -986,7 +990,7 @@ impl Panel {
         if n == 0 {
             return;
         }
-        let page = ((self.viewport_h / ROW_H) as usize).saturating_sub(1).max(1);
+        let page = ((self.viewport_h / self.row_height) as usize).saturating_sub(1).max(1);
         self.cursor = match m {
             Move::Up => self.cursor.saturating_sub(1),
             Move::Down => self.cursor + 1,
@@ -1094,6 +1098,13 @@ impl Panel {
         opening: bool,
         theme: &Theme,
     ) -> Vec<PanelAction> {
+        let font = ui.style().text_styles.get(&crate::fonts::file_list_style()).cloned()
+            .unwrap_or_else(|| FontId::proportional(crate::fonts::DEFAULT_FILE_SIZE));
+        if self.file_font != font {
+            self.scroll_to_cursor = true;
+            self.file_font = font;
+        }
+        self.row_height = ROW_H.max(ui.fonts_mut(|fonts| fonts.row_height(&self.file_font)).ceil() + 2.0);
         let mut actions = Vec::new();
         let outer = ui.available_rect_before_wrap();
         self.last_rect = outer;
@@ -1265,7 +1276,7 @@ impl Panel {
                 LoadState::Cancelled => "Reading was cancelled (F5 to read again)",
                 LoadState::Failed(_) => "Could not read this folder",
             };
-            let y = list_rect.top() + ROW_H * (self.up_offset() as f32 + 2.5);
+            let y = list_rect.top() + self.row_height * (self.up_offset() as f32 + 2.5);
             painter.text(pos2(list_rect.center().x, y), Align2::CENTER_CENTER, msg, FontId::proportional(13.0), theme.faint);
             if self.results.as_ref().is_some_and(|r| r.expired) {
                 search_again = Some(Rect::from_center_size(pos2(list_rect.center().x, y + 32.0), vec2(170.0, 28.0)));
@@ -1278,22 +1289,22 @@ impl Panel {
         if autoscroll_speed != 0.0 {
             let dt = ui.input(|i| i.stable_dt).min(0.1);
             let vh = if self.viewport_h > 0.0 { self.viewport_h } else { list_rect.height() };
-            let max = (n as f32 * ROW_H - vh).max(0.0);
+            let max = (n as f32 * self.row_height - vh).max(0.0);
             scroll = scroll.vertical_scroll_offset((self.scroll_offset + autoscroll_speed * dt).clamp(0.0, max));
         } else if let Some(off) = self.force_scroll.take() {
             // Compare mode: where the other list is.
             let vh = if self.viewport_h > 0.0 { self.viewport_h } else { list_rect.height() };
-            let max = (n as f32 * ROW_H - vh).max(0.0);
+            let max = (n as f32 * self.row_height - vh).max(0.0);
             scroll = scroll.vertical_scroll_offset(off.clamp(0.0, max));
             self.scroll_to_cursor = false;
         } else if self.scroll_to_cursor {
             let vh = if self.viewport_h > 0.0 { self.viewport_h } else { list_rect.height() };
-            let y = self.cursor as f32 * ROW_H;
+            let y = self.cursor as f32 * self.row_height;
             let mut off = self.scroll_offset;
             if y < off {
                 off = y;
-            } else if y + ROW_H > off + vh {
-                off = y + ROW_H - vh;
+            } else if y + self.row_height > off + vh {
+                off = y + self.row_height - vh;
             }
             scroll = scroll.vertical_scroll_offset(off.max(0.0));
             self.scroll_to_cursor = false;
@@ -1328,7 +1339,7 @@ impl Panel {
             // the scroll bar already tells there is more.
             ui.spacing_mut().scroll.fade.strength = 0.0;
             self.drop_row = None;
-            let out = scroll.show_rows(ui, ROW_H, n, |ui, range| {
+            let out = scroll.show_rows(ui, self.row_height, n, |ui, range| {
                 self.visible = range.clone();
                 for i in range {
                     self.row_ui(ui, idx, i, n, active, hover, &layout, floating, &columns, theme, stale_dim, &mut actions);
@@ -1922,7 +1933,7 @@ impl Panel {
         };
 
         // Stable id per item, so focus stays on it while rows re-sort.
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), self.row_height), Sense::hover());
         let resp = ui.interact(rect, Id::unique(("xcmd-row", panel_idx, self.uid, &name)), ROW);
         let painter = ui.painter_at(rect);
         let is_cursor = i == self.cursor;
@@ -2028,7 +2039,8 @@ impl Panel {
         // Selected: accent text, inside the outlined block drawn above.
         let text_color = if marked { theme.selected_text } else if dim { theme.muted } else { theme.text };
         let meta_color = if marked { theme.selected_text } else { theme.muted };
-        let meta_font = FontId::proportional(12.5);
+        let mut meta_font = self.file_font.clone();
+        meta_font.size -= 1.0;
         // Compare mode: the cells that differ are highlighted, and the newer
         // time is drawn in the text colour (the other in the usual muted one).
         let (size_col, time_col) = (compare::size_column(columns), compare::time_column(columns));
@@ -2069,7 +2081,7 @@ impl Panel {
                 item_icon(painter, pos2(x0 + 7.0, cy), theme, &name, is_dir);
                 let text = cells.get(c).map_or(name.as_str(), String::as_str);
                 let name_x = x0 + 22.0;
-                let (galley, cut) = elide_name(ui, text, FontId::proportional(13.5), text_color, hidden, (x1 - name_x).max(10.0), &sep);
+                let (galley, cut) = elide_name(ui, text, self.file_font.clone(), text_color, hidden, (x1 - name_x).max(10.0), &sep);
                 if cut {
                     name_cut.set(Some(Rect::from_min_max(pos2(name_x, rect.top()), pos2(x1, rect.bottom()))));
                 }
@@ -2175,7 +2187,7 @@ impl Panel {
         theme: &Theme,
         actions: &mut Vec<PanelAction>,
     ) {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), self.row_height), Sense::hover());
         let resp = ui.interact(rect, Id::unique(("xcmd-blank-row", panel_idx, self.uid, &pair.name, pair.is_dir)), ROW);
         let painter = ui.painter_at(rect);
         let row_rect = rect.shrink2(vec2(4.0, 1.0));
@@ -3088,6 +3100,44 @@ mod tests {
         let other = Listing::new("/y".to_owned(), None, Sort::default(), false, p.listing.columns().clone());
         p.reset(other, None);
         assert!(p.filter.is_none() && p.listing.filter().is_none());
+    }
+
+    #[test]
+    fn larger_file_fonts_resize_rows_paging_and_scroll_targets() {
+        let names: Vec<_> = (0..40).map(|i| format!("file{i:02}")).collect();
+        let mut panel = panel_with(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let ctx = egui::Context::default();
+        let font = FontId::monospace(32.0);
+        crate::fonts::apply_file_list(&ctx, &font);
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 400.0))),
+            ..Default::default()
+        };
+        let mut row_height = 0.0;
+        let output = ctx.run_ui(input(), |ui| {
+            panel.show(ui, 0, None, None, true, true, false, &Theme::light());
+            let first = ctx.read_response(Id::unique(("xcmd-row", 0_usize, 1_u64, "file00"))).unwrap().rect;
+            let second = ctx.read_response(Id::unique(("xcmd-row", 0_usize, 1_u64, "file01"))).unwrap().rect;
+            assert_eq!(first.bottom(), second.top());
+            row_height = first.height();
+        });
+        assert!(row_height > ROW_H);
+        let name = output.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == "file00" => Some(t),
+            _ => None,
+        }).unwrap();
+        assert_eq!(name.galley.job.sections[0].format.font_id, font);
+        assert!(name.galley.size().y <= row_height - 2.0, "text must fit without clipping");
+        output.drop_without_applying_deltas();
+        panel.move_cursor(Move::PageDown);
+        assert_eq!(panel.cursor, ((panel.viewport_h / row_height) as usize).saturating_sub(1).max(1));
+        panel.move_cursor(Move::End);
+        ctx.run_ui(input(), |ui| {
+            panel.show(ui, 0, None, None, true, true, false, &Theme::light());
+            let last = ctx.read_response(Id::unique(("xcmd-row", 0_usize, 1_u64, "file39"))).unwrap().rect;
+            assert!(last.bottom() <= panel.last_rect.bottom() - FOOTER_H);
+        }).drop_without_applying_deltas();
+        assert!(panel.visible.contains(&40));
     }
 
     #[test]

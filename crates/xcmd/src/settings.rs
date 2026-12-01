@@ -9,11 +9,17 @@ use xcmd_core::columns::{ColumnPrefs, ColumnSets};
 use xcmd_core::listing::Sort;
 
 use crate::placement::WindowGeometry;
-use crate::theme::ThemeMode;
+use crate::theme::{ThemeId, ThemeMode};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub theme: ThemeMode,
+    pub dark_theme: ThemeId,
+    pub light_theme: ThemeId,
+    pub dark_theme_file: Option<PathBuf>,
+    pub light_theme_file: Option<PathBuf>,
+    pub file_font_family: String,
+    pub file_font_size: f32,
     pub show_hidden: bool,
     pub show_terminal: bool,
     pub auto_restart_updates: bool,
@@ -140,6 +146,12 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             theme: ThemeMode::System,
+            dark_theme: ThemeId::Midnight,
+            light_theme: ThemeId::Daylight,
+            dark_theme_file: None,
+            light_theme_file: None,
+            file_font_family: String::new(),
+            file_font_size: crate::fonts::DEFAULT_FILE_SIZE,
             show_hidden: false,
             show_terminal: true,
             auto_restart_updates: false,
@@ -274,6 +286,11 @@ impl Settings {
         let mut s = Settings::default();
         let string = |key: &str| app.get(key).and_then(toml::Value::as_str);
         if let Some(theme) = string("theme").and_then(ThemeMode::parse) { s.theme = theme; }
+        if let Some(id) = string("dark_theme").and_then(ThemeId::parse).filter(|id| id.is_dark()) { s.dark_theme = id; }
+        if let Some(id) = string("light_theme").and_then(ThemeId::parse).filter(|id| !id.is_dark()) { s.light_theme = id; }
+        s.dark_theme_file = string("dark_theme_file").filter(|s| !s.is_empty()).map(PathBuf::from);
+        s.light_theme_file = string("light_theme_file").filter(|s| !s.is_empty()).map(PathBuf::from);
+        if let Some(v) = string("file_font_family") { s.file_font_family = v.to_owned(); }
         if let Some(v) = app.get("show_hidden").and_then(toml::Value::as_bool) { s.show_hidden = v; }
         if let Some(v) = app.get("show_terminal").and_then(toml::Value::as_bool) { s.show_terminal = v; }
         if let Some(v) = app.get("auto_restart_updates").and_then(toml::Value::as_bool) { s.auto_restart_updates = v; }
@@ -291,6 +308,9 @@ impl Settings {
         }
         s.window = string("window").and_then(WindowGeometry::parse);
         let number = |key: &str| app.get(key).and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)));
+        if let Some(v) = number("file_font_size").filter(|v| v.is_finite()) {
+            s.file_font_size = v.clamp(crate::fonts::MIN_FILE_SIZE as f64, crate::fonts::MAX_FILE_SIZE as f64) as f32;
+        }
         if let Some(v) = number("zoom").filter(|v| v.is_finite()) { s.zoom = v.clamp(MIN_ZOOM as f64, MAX_ZOOM as f64) as f32; }
         if let Some(v) = number("split").filter(|v| v.is_finite()) { s.split = v.clamp(MIN_SPLIT as f64, MAX_SPLIT as f64) as f32; }
         s.active_panel = usize::from(string("active_panel") == Some("right"));
@@ -316,6 +336,12 @@ impl Settings {
     fn to_table(&self) -> toml::Table {
         let mut app = toml::Table::new();
         app.insert("theme".into(), self.theme.as_str().into());
+        app.insert("dark_theme".into(), self.dark_theme.as_str().into());
+        app.insert("light_theme".into(), self.light_theme.as_str().into());
+        if let Some(path) = &self.dark_theme_file { app.insert("dark_theme_file".into(), path.to_string_lossy().into_owned().into()); }
+        if let Some(path) = &self.light_theme_file { app.insert("light_theme_file".into(), path.to_string_lossy().into_owned().into()); }
+        app.insert("file_font_family".into(), self.file_font_family.clone().into());
+        app.insert("file_font_size".into(), (self.file_font_size as f64).into());
         app.insert("show_hidden".into(), self.show_hidden.into());
         app.insert("show_terminal".into(), self.show_terminal.into());
         app.insert("auto_restart_updates".into(), self.auto_restart_updates.into());
@@ -518,6 +544,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_list_font_preferences_persist_and_tolerate_old_or_invalid_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let settings = Settings { file_font_family: "Example Font".into(), file_font_size: 22.5, ..Settings::default() };
+        settings.save_at(&path).unwrap();
+        assert_eq!(Settings::load_at(&path).unwrap(), settings);
+        for (value, expected) in [
+            ("24", 24.0), ("17.5", 17.5), ("-1", crate::fonts::MIN_FILE_SIZE),
+            ("999", crate::fonts::MAX_FILE_SIZE), ("nan", crate::fonts::DEFAULT_FILE_SIZE),
+            ("inf", crate::fonts::DEFAULT_FILE_SIZE), ("'invalid'", crate::fonts::DEFAULT_FILE_SIZE),
+        ] {
+            let table = toml::from_str(&format!("[app]\nfile_font_size = {value}")).unwrap();
+            let loaded = Settings::from_config(&table).unwrap();
+            assert_eq!(loaded.file_font_size, expected);
+            assert!(loaded.file_font_family.is_empty());
+        }
+        assert_eq!(Settings::from_config(&toml::Table::new()).unwrap(), Settings::default());
+    }
+
+    #[test]
+    fn theme_preferences_persist_and_validate_light_dark_classification() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let settings = Settings {
+            theme: ThemeMode::System,
+            dark_theme: ThemeId::Forest,
+            light_theme: ThemeId::Sand,
+            dark_theme_file: Some(dir.path().join("ocean.toml")),
+            light_theme_file: Some(dir.path().join("paper.toml")),
+            ..Settings::default()
+        };
+        settings.save_at(&path).unwrap();
+        assert_eq!(Settings::load_at(&path).unwrap(), settings);
+        for invalid in [
+            "dark_theme = 'mint'\nlight_theme = 'graphite'",
+            "dark_theme = 'missing'\nlight_theme = 'missing'",
+            "",
+        ] {
+            let table: toml::Table = toml::from_str(&format!("[app]\ntheme = 'dark'\n{invalid}")).unwrap();
+            let loaded = Settings::from_config(&table).unwrap();
+            assert_eq!(loaded.theme, ThemeMode::Dark);
+            assert_eq!(loaded.dark_theme, ThemeId::Midnight);
+            assert_eq!(loaded.light_theme, ThemeId::Daylight);
+        }
+    }
+
+    #[test]
     fn automatic_update_restart_is_opt_in_and_persisted() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.toml");
@@ -537,6 +610,12 @@ mod tests {
         assert!(window.is_some());
         let s = Settings {
             theme: ThemeMode::Light,
+            dark_theme: ThemeId::Midnight,
+            light_theme: ThemeId::Daylight,
+            dark_theme_file: None,
+            light_theme_file: None,
+            file_font_family: String::new(),
+            file_font_size: crate::fonts::DEFAULT_FILE_SIZE,
             show_hidden: true,
             show_terminal: false,
             auto_restart_updates: false,
