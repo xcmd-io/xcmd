@@ -69,13 +69,15 @@ const MIN_PANEL_W: f32 = 160.0;
 /// The panels keep at least this height above the terminal; dragging the
 /// terminal's splitter higher gives the terminal the whole window.
 const MIN_PANELS_H: f32 = 160.0;
-/// The terminal's buttons (pop out / put back, close), at its top right.
+/// The terminal's capture, pop-out and close buttons, at its top right.
 const TERMINAL_BUTTON: f32 = 26.0;
-const TERMINAL_BUTTONS_W: f32 = 2.0 * TERMINAL_BUTTON + 4.0 + 8.0;
+const TERMINAL_BUTTONS_W: f32 = 4.0 * TERMINAL_BUTTON + 3.0 * 4.0 + 8.0;
 
 /// What a terminal button asks for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TerminalAction {
+    CaptureMouse,
+    CaptureKeyboard,
     PopOut,
     Close,
 }
@@ -123,9 +125,8 @@ fn splitter_input(ui: &egui::Ui, rect: Rect, key: &'static str, blocked: bool) -
 }
 
 /// The terminal's buttons, at the top right of its frame `rect`, right to
-/// left: close and pop out. They look like the quick view's (same icons,
-/// size and spacing).
-fn terminal_buttons(ui: &mut egui::Ui, rect: Rect, buttons: &[TerminalAction], theme: &Theme) -> Option<TerminalAction> {
+/// left. They use the quick view's button size and spacing.
+fn terminal_buttons(ui: &mut egui::Ui, rect: Rect, buttons: &[TerminalAction], capture: (bool, bool), theme: &Theme) -> Option<TerminalAction> {
     // Centred on the top row (the only one of the one-line terminal).
     let cy = rect.top() + crate::terminal::line_height(ui) / 2.0;
     let mut x = rect.right() - 4.0;
@@ -134,20 +135,51 @@ fn terminal_buttons(ui: &mut egui::Ui, rect: Rect, buttons: &[TerminalAction], t
         let r = Rect::from_min_size(pos2(x - TERMINAL_BUTTON, cy - 12.0), vec2(TERMINAL_BUTTON, 24.0));
         x -= TERMINAL_BUTTON + 4.0;
         let label = match act {
+            TerminalAction::CaptureMouse => "Capture mouse",
+            TerminalAction::CaptureKeyboard => "Capture keyboard (hold Ctrl+` to toggle)",
             TerminalAction::Close => "Close the terminal (Ctrl+`)",
             TerminalAction::PopOut => "Open in a window",
         };
-        let resp = ui.interact(r, egui::Id::unique(("xcmd-terminal-button", label)), Sense::click());
-        if resp.hovered() {
+        let resp = ui.interact(r, ui.scope_id().with(("xcmd-terminal-button", label)), Sense::click());
+        let selected = match act {
+            TerminalAction::CaptureMouse => capture.0,
+            TerminalAction::CaptureKeyboard => capture.1,
+            _ => false,
+        };
+        if selected {
+            ui.painter().rect_filled(r, 5.0, theme.selection);
+            ui.painter().rect_stroke(r, 5.0, Stroke::new(1.0, theme.border_active), egui::StrokeKind::Inside);
+        } else if resp.hovered() {
             ui.painter().rect_filled(r, 5.0, theme.hover);
         }
+        let color = if selected { theme.text } else { theme.muted };
+        let c = r.center();
+        let stroke = Stroke::new(1.3, color);
         match act {
+            TerminalAction::CaptureMouse => {
+                let body = Rect::from_center_size(c, vec2(9.0, 14.0));
+                ui.painter().rect_stroke(body, 4.0, stroke, egui::StrokeKind::Inside);
+                ui.painter().line_segment([c - vec2(0.0, 6.5), c - vec2(0.0, 1.0)], stroke);
+                ui.painter().line_segment([c - vec2(4.0, 1.0), c + vec2(4.0, -1.0)], stroke);
+            }
+            TerminalAction::CaptureKeyboard => {
+                ui.painter().rect_stroke(Rect::from_center_size(c, vec2(16.0, 11.0)), 2.0, stroke, egui::StrokeKind::Inside);
+                for y in [-2.5, 0.0] {
+                    for x in [-5.0, -2.0, 1.0, 4.0] {
+                        ui.painter().line_segment([c + vec2(x, y), c + vec2(x + 1.0, y)], stroke);
+                    }
+                }
+                ui.painter().line_segment([c + vec2(-3.0, 3.0), c + vec2(3.0, 3.0)], stroke);
+            }
             TerminalAction::Close => crate::viewer::cross(ui.painter(), r.center(), theme.muted),
             TerminalAction::PopOut => crate::viewer::pop_out_icon(ui.painter(), r.center(), theme.muted),
         }
         ui.ctx().accesskit_node_builder(resp.id, |b| {
             b.set_role(egui::accesskit::Role::Button);
             b.set_label(label);
+            if matches!(act, TerminalAction::CaptureMouse | TerminalAction::CaptureKeyboard) {
+                b.set_toggled(if selected { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False });
+            }
             b.add_action(egui::accesskit::Action::Click);
         });
         if resp.clicked() {
@@ -2397,7 +2429,7 @@ impl XcmdApp {
     /// (the shell's size stays as `lines` makes it).
     fn show_terminal(&mut self, ui: &mut egui::Ui, lines: Option<u16>, grow: u16, theme: &Theme, attached: Option<(f32, f32)>) -> Option<TerminalAction> {
         let enabled = self.terminal_enabled();
-        let focused = self.terminal_focus;
+        let focused = self.terminal_focus || self.active_terminal().is_some_and(|t| t.capture.keyboard);
         let mut frame = None;
         if enabled {
             if let Some(terminal) = self.active_terminal() {
@@ -2430,14 +2462,28 @@ impl XcmdApp {
         };
         // Pop out only a shell (not a message).
         let buttons: &[TerminalAction] =
-            if enabled && self.active_terminal().is_some() { &[TerminalAction::Close, TerminalAction::PopOut] } else { &[TerminalAction::Close] };
-        terminal_buttons(ui, frame, buttons, theme)
+            if enabled && self.active_terminal().is_some() {
+                &[TerminalAction::Close, TerminalAction::PopOut, TerminalAction::CaptureKeyboard, TerminalAction::CaptureMouse]
+            } else { &[TerminalAction::Close] };
+        let capture = self.active_terminal().map_or((false, false), |t| (t.capture.mouse, t.capture.keyboard));
+        terminal_buttons(ui, frame, buttons, capture, theme)
     }
 
     /// Pops the terminal out into a window of its own, or closes it (hides
     /// it; the shell goes on).
     fn terminal_action(&mut self, ctx: &egui::Context, action: TerminalAction) {
         match action {
+            TerminalAction::CaptureMouse => {
+                if let Some(terminal) = self.active_terminal() {
+                    terminal.capture.mouse = !terminal.capture.mouse;
+                }
+            }
+            TerminalAction::CaptureKeyboard => {
+                if let Some(terminal) = self.active_terminal() {
+                    terminal.capture.keyboard = !terminal.capture.keyboard;
+                    self.terminal_focus = terminal.capture.keyboard;
+                }
+            }
             TerminalAction::PopOut => {
                 // Its shell goes with it, and stops following the panels.
                 let taken = if self.local_terminal_enabled() {
@@ -2494,28 +2540,24 @@ impl XcmdApp {
             let shown = w.win.show(ctx, &env, |ui, _| {
                 egui::Frame::NONE.fill(theme.bg).inner_margin(Margin::same(4)).show(ui, |ui| {
                     let focused = ui.ctx().input(|i| i.viewport().focused).unwrap_or(false);
+                    shell.capture.shortcut(ui.ctx());
                     if focused {
-                        let events = ui.ctx().input_mut(|input| {
-                            let mut events = Vec::new();
-                            input.events.retain(|event| {
-                                let take = matches!(event, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy
-                                    | egui::Event::Cut | egui::Event::Key { .. });
-                                if take {
-                                    events.push(event.clone());
-                                }
-                                !take
-                            });
-                            events
-                        });
+                        let events = crate::terminal::take_keyboard(ui.ctx());
                         if !events.is_empty() {
                             if let Err(error) = shell.input(&events) {
                                 errors.push(error);
                             }
                         }
                     }
-                    // No buttons: the window has its own close button (as
-                    // the quick view's window does).
-                    let _ = shell.show_lines(ui, None, 1, focused, theme, 0.0, None);
+                    let response = shell.show_lines(ui, None, 1, focused, theme, 2.0 * TERMINAL_BUTTON + 12.0, None);
+                    match terminal_buttons(ui, response.rect,
+                        &[TerminalAction::CaptureKeyboard, TerminalAction::CaptureMouse],
+                        (shell.capture.mouse, shell.capture.keyboard), theme)
+                    {
+                        Some(TerminalAction::CaptureMouse) => shell.capture.mouse = !shell.capture.mouse,
+                        Some(TerminalAction::CaptureKeyboard) => shell.capture.keyboard = !shell.capture.keyboard,
+                        _ => {}
+                    }
                 });
             });
             !shown.close_requested
@@ -5481,6 +5523,33 @@ impl XcmdApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        if self.settings.show_terminal && self.terminal_enabled() {
+            let mut captured = false;
+            let mut released = false;
+            let mut error = None;
+            if let Some(terminal) = self.active_terminal() {
+                let was_captured = terminal.capture.keyboard;
+                terminal.capture.shortcut(ctx);
+                captured = terminal.capture.keyboard;
+                released = was_captured && !captured;
+                if captured {
+                    let events = crate::terminal::take_keyboard(ctx);
+                    if !events.is_empty() {
+                        error = terminal.input(&events).err();
+                    }
+                }
+            }
+            if released {
+                self.terminal_focus = false;
+            }
+            if let Some(error) = error {
+                self.toast(error);
+            }
+            if captured {
+                self.terminal_focus = true;
+                return;
+            }
+        }
         // Asked every frame, so it knows when the keys go down again.
         let paste_keys = crate::os_drag::paste_pressed() && ctx.input(|i| i.focused);
         if self.overlay_open() {
@@ -6377,7 +6446,6 @@ impl eframe::App for XcmdApp {
         if ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_pressed()) {
             self.mouse_mode = true;
         }
-        self.wheel_zoom(ctx);
         self.handle_keys(ctx);
         self.sync_compare();
         self.cancel_moved_mounts();
@@ -6806,6 +6874,7 @@ impl eframe::App for XcmdApp {
             ctx.request_repaint();
         }
         self.keep_focus_on_cursor(ctx);
+        self.wheel_zoom(ctx);
         self.save_zoom_if_changed(ctx);
         self.track_window(ctx);
         self.request_details();
@@ -7609,6 +7678,92 @@ mod key_tests {
         press(&mut app, Modifiers::CTRL);
         assert!(!app.terminal_expanded && !app.settings.show_terminal);
         assert!(!Settings::load().show_terminal);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn terminal_capture_buttons_and_keyboard_escape() {
+        let ctx = egui::Context::default();
+        let mut app = XcmdApp::with_hosts(
+            &ctx, Settings::default(), Restorer::new(None, false),
+            [Some(fixture_host("local")), None, None], [None, None, None],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        app.panel_mut(0).listing.path = dir.path().to_str().unwrap().to_owned();
+        app.settings.show_terminal = true;
+        app.terminal = Some(crate::terminal::LocalTerminal::spawn_shell(
+            dir.path().to_str().unwrap(), ctx.clone(), "powershell.exe".into(),
+        ).unwrap());
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 120.0));
+        let draw = |app: &mut XcmdApp, events| {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() }, |ui| {
+                if let Some(action) = app.show_terminal(ui, Some(1), 1, &Theme::dark(), None) {
+                    app.terminal_action(&ctx, action);
+                }
+            })
+        };
+        draw(&mut app, vec![]).drop_without_applying_deltas();
+        for (x, keyboard) in [(107.0, false), (77.0, true)] {
+            let pos = pos2(rect.right() - x, 12.0);
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            draw(&mut app, vec![egui::Event::PointerMoved(pos), button(true)]).drop_without_applying_deltas();
+            let output = draw(&mut app, vec![button(false)]);
+            output.drop_without_applying_deltas();
+            assert!(app.terminal.as_ref().unwrap().capture.mouse);
+            assert_eq!(app.terminal.as_ref().unwrap().capture.keyboard, keyboard);
+        }
+        let output = draw(&mut app, vec![]);
+        let selected = output.shapes.iter().filter(|shape| matches!(&shape.shape,
+            egui::Shape::Rect(r) if r.fill == Theme::dark().selection)).count();
+        assert_eq!(selected, 2, "both capture buttons must be highlighted");
+        output.drop_without_applying_deltas();
+        app.terminal_focus = false;
+        let key = |key, pressed, modifiers| egui::Event::Key {
+            key, physical_key: None, pressed, repeat: false, modifiers,
+        };
+        let frame = |app: &mut XcmdApp, time, mut events: Vec<egui::Event>| {
+            events.insert(0, egui::Event::ModifiersChanged(Modifiers::CTRL));
+            ctx.run_ui(egui::RawInput {
+                time: Some(time), events, ..Default::default()
+            }, |_| {
+                app.handle_keys(&ctx);
+                assert!(ctx.input(|input| !input.events.iter().any(crate::terminal::keyboard_event)), "captured keys must not reach app widgets");
+            }).drop_without_applying_deltas();
+        };
+        frame(&mut app, 1.0, vec![
+            key(Key::O, true, Modifiers::CTRL),
+            key(Key::F3, true, Modifiers::NONE),
+            key(Key::Escape, true, Modifiers::NONE),
+            egui::Event::Text("x".into()),
+        ]);
+        assert!(app.terminal_focus);
+        assert!(!app.terminal_expanded);
+        assert!(app.viewers.is_empty());
+        frame(&mut app, 2.0, vec![key(Key::Backtick, true, Modifiers::CTRL)]);
+        frame(&mut app, 2.1, vec![key(Key::Backtick, false, Modifiers::CTRL)]);
+        assert!(app.settings.show_terminal && app.terminal.as_ref().unwrap().capture.keyboard);
+        frame(&mut app, 3.0, vec![key(Key::Backtick, true, Modifiers::CTRL)]);
+        frame(&mut app, 3.61, vec![]);
+        assert!(!app.terminal.as_ref().unwrap().capture.keyboard);
+        assert!(!app.terminal_focus && app.settings.show_terminal);
+        frame(&mut app, 3.7, vec![key(Key::Backtick, false, Modifiers::CTRL)]);
+        frame(&mut app, 4.0, vec![key(Key::Backtick, true, Modifiers::CTRL)]);
+        frame(&mut app, 4.61, vec![]);
+        assert!(app.terminal.as_ref().unwrap().capture.keyboard);
+        assert!(app.terminal_focus && app.settings.show_terminal);
+        draw(&mut app, vec![]).drop_without_applying_deltas();
+        for x in [77.0, 107.0] {
+            let pos = pos2(rect.right() - x, 12.0);
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            draw(&mut app, vec![egui::Event::PointerMoved(pos), button(true)]).drop_without_applying_deltas();
+            draw(&mut app, vec![button(false)]).drop_without_applying_deltas();
+        }
+        assert!(!app.terminal.as_ref().unwrap().capture.keyboard);
+        assert!(!app.terminal.as_ref().unwrap().capture.mouse);
     }
 
     #[cfg(windows)]

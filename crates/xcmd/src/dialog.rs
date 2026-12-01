@@ -200,16 +200,15 @@ impl DialogWindow {
             if class == egui::ViewportClass::EmbeddedWindow {
                 return (Shown { inner: Some(contents(ui, false)), close_requested: false }, true, 0.0);
             }
-            // The app's zoom works here too: Ctrl+wheel (Ctrl+Plus / Minus /
-            // 0 egui already handles at the end of every window's frame).
-            crate::app::wheel_zoom(ui.ctx(), &mut zoom_wheel);
             let close_requested = ui.ctx().input(|i| i.viewport().close_requested());
             if resizable {
                 let frame = egui::Frame::NONE.fill(theme.raised);
                 let r = egui::CentralPanel::default().frame(frame).show(ui, |ui| contents(ui, true)).inner;
+                crate::app::wheel_zoom(ui.ctx(), &mut zoom_wheel);
                 return (Shown { inner: Some(r), close_requested }, false, 0.0);
             }
             let (r, height) = fill_window(ui, theme, |ui| contents(ui, true));
+            crate::app::wheel_zoom(ui.ctx(), &mut zoom_wheel);
             (Shown { inner: Some(r), close_requested }, false, height)
         });
         self.embedded = embedded;

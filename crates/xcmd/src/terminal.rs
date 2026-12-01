@@ -10,7 +10,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use eframe::egui;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use wezterm_term::{
-    Alert, AlertHandler, KeyCode, KeyModifiers, Terminal, TerminalConfiguration, TerminalSize,
+    Alert, AlertHandler, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind, Terminal,
+    TerminalConfiguration, TerminalSize,
 };
 use xcmd_core::host::{PluginHost, Replies};
 use xcmd_protocol::{Request, Response};
@@ -232,7 +233,98 @@ fn shell_program() -> PathBuf {
     }
 }
 
+#[derive(Default)]
+pub struct Capture {
+    pub mouse: bool,
+    pub keyboard: bool,
+    shortcut: Option<(f64, egui::Event, bool)>,
+}
+
+impl Capture {
+    /// Delay a short Ctrl+` until release so holding it never reaches the shell.
+    pub fn shortcut(&mut self, ctx: &egui::Context) {
+        let mut repaint_after = None;
+        ctx.input_mut(|input| {
+            if !input.focused {
+                self.shortcut = None;
+                return;
+            }
+            let now = input.time;
+            let ctrl_held = input.modifiers.ctrl;
+            let update = |capture: &mut Self| {
+                if let Some((start, _, toggled)) = &mut capture.shortcut {
+                    if ctrl_held && !*toggled && now - *start >= 0.6 {
+                        capture.keyboard = !capture.keyboard;
+                        *toggled = true;
+                    }
+                }
+            };
+            let mut events = Vec::with_capacity(input.events.len());
+            for event in std::mem::take(&mut input.events) {
+                update(self);
+                match &event {
+                    egui::Event::Key { key: egui::Key::Backtick, pressed, modifiers, .. } => {
+                        if *pressed && modifiers.ctrl && !modifiers.alt && !modifiers.shift {
+                            self.shortcut.get_or_insert((now, event.clone(), false));
+                        } else if !pressed && self.shortcut.is_some() {
+                            if let Some((_, event, false)) = self.shortcut.take() {
+                                events.push(event);
+                            }
+                        } else {
+                            events.push(event);
+                        }
+                    }
+                    _ => events.push(event),
+                }
+            }
+            update(self);
+            if !ctrl_held {
+                if let Some((_, event, handled)) = &mut self.shortcut {
+                    if !*handled {
+                        events.push(event.clone());
+                        *handled = true;
+                    }
+                }
+            }
+            if !input.key_down(egui::Key::Backtick) {
+                self.shortcut = None;
+            }
+            if let Some((start, _, false)) = self.shortcut {
+                repaint_after = Some(Duration::from_secs_f64((0.6 - (now - start)).max(0.0)));
+            }
+            input.events = events;
+        });
+        if let Some(delay) = repaint_after {
+            ctx.request_repaint_after(delay);
+        }
+    }
+}
+
+pub fn keyboard_event(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy
+        | egui::Event::Cut | egui::Event::Key { .. })
+}
+
+pub fn take_keyboard(ctx: &egui::Context) -> Vec<egui::Event> {
+    ctx.input_mut(|input| {
+        let mut events = Vec::new();
+        input.events.retain(|event| {
+            if keyboard_event(event) {
+                events.push(event.clone());
+                false
+            } else {
+                true
+            }
+        });
+        events
+    })
+}
+
 pub struct LocalTerminal {
+    pub capture: Capture,
+    mouse_buttons: Vec<MouseButton>,
+    mouse_position: Option<egui::Pos2>,
+    mouse_wheel: egui::Vec2,
     master: Option<Box<dyn MasterPty + Send>>,
     child: Option<Box<dyn Child + Send + Sync>>,
     plugin: Option<PluginPty>,
@@ -372,6 +464,10 @@ impl LocalTerminal {
             desired: Some(path.into()),
             sent: None,
             error: None,
+            capture: Capture::default(),
+            mouse_buttons: Vec::new(),
+            mouse_position: None,
+            mouse_wheel: egui::Vec2::ZERO,
             scroll: 0,
             selection: None,
             selection_anchor: None,
@@ -517,6 +613,10 @@ impl LocalTerminal {
             desired: None,
             sent: None,
             error: None,
+            capture: Capture::default(),
+            mouse_buttons: Vec::new(),
+            mouse_position: None,
+            mouse_wheel: egui::Vec2::ZERO,
             scroll: 0,
             selection: None,
             selection_anchor: None,
@@ -929,6 +1029,126 @@ impl LocalTerminal {
         }
     }
 
+    fn send_mouse(
+        &mut self,
+        kind: MouseEventKind,
+        button: MouseButton,
+        modifiers: egui::Modifiers,
+        rect: egui::Rect,
+        cell: egui::Vec2,
+        first_row: i64,
+    ) -> Result<(), String> {
+        let pos = self.mouse_position.unwrap_or(rect.min) - rect.min;
+        let col = (pos.x / cell.x).floor().clamp(0.0, self.cols.saturating_sub(1) as f32);
+        let row = (pos.y / cell.y).floor() as i64 + first_row;
+        self.terminal.mouse_event(MouseEvent {
+            kind,
+            button,
+            x: col as usize,
+            y: row.clamp(0, self.rows.saturating_sub(1) as i64),
+            x_pixel_offset: pos.x.rem_euclid(cell.x) as isize,
+            y_pixel_offset: pos.y.rem_euclid(cell.y) as isize,
+            modifiers: key_modifiers(modifiers),
+        }).map_err(|error| format!("Terminal mouse input failed: {error:#}"))
+    }
+
+    fn mouse_input(
+        &mut self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        cell: egui::Vec2,
+        first_row: i64,
+    ) -> Result<(), String> {
+        let (events, focused, modifiers, pointer) = ui.input(|input| {
+            (input.events.clone(), input.focused, input.modifiers, input.pointer.latest_pos())
+        });
+        if !self.capture.mouse || !focused {
+            for button in std::mem::take(&mut self.mouse_buttons) {
+                self.send_mouse(MouseEventKind::Release, button, modifiers, rect, cell, first_row)?;
+            }
+            self.mouse_wheel = egui::Vec2::ZERO;
+            return Ok(());
+        }
+        self.selection = None;
+        self.selection_anchor = None;
+        self.scroll = 0;
+        if self.mouse_position.is_none() {
+            self.mouse_position = pointer;
+        }
+        let over = |pos| rect.contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id());
+        let mut wheel_consumed = false;
+        for event in events {
+            let (kind, button, modifiers) = match event {
+                egui::Event::PointerMoved(pos) => {
+                    self.mouse_position = Some(pos);
+                    if !over(pos) && self.mouse_buttons.is_empty() {
+                        continue;
+                    }
+                    (MouseEventKind::Move, MouseButton::None, modifiers)
+                }
+                egui::Event::PointerButton { pos, button, pressed, modifiers } => {
+                    self.mouse_position = Some(pos);
+                    let button = match button {
+                        egui::PointerButton::Primary => MouseButton::Left,
+                        egui::PointerButton::Middle => MouseButton::Middle,
+                        egui::PointerButton::Secondary => MouseButton::Right,
+                        _ => continue,
+                    };
+                    if pressed {
+                        if !over(pos) {
+                            continue;
+                        }
+                        if !self.mouse_buttons.contains(&button) {
+                            self.mouse_buttons.push(button);
+                        }
+                    } else if self.mouse_buttons.contains(&button) {
+                        self.mouse_buttons.retain(|held| *held != button);
+                    } else {
+                        continue;
+                    }
+                    (if pressed { MouseEventKind::Press } else { MouseEventKind::Release }, button, modifiers)
+                }
+                egui::Event::MouseWheel { unit, delta, modifiers, .. }
+                    if self.mouse_position.is_some_and(over) => {
+                    wheel_consumed = true;
+                    let scale = match unit {
+                        egui::MouseWheelUnit::Point => cell,
+                        egui::MouseWheelUnit::Line => egui::Vec2::splat(1.0),
+                        egui::MouseWheelUnit::Page => egui::vec2(1.0 / self.cols.max(1) as f32, 1.0 / self.rows.max(1) as f32),
+                    };
+                    self.mouse_wheel += delta / scale;
+                    for (horizontal, amount) in [(true, self.mouse_wheel.x), (false, self.mouse_wheel.y)] {
+                        let button = match (horizontal, amount > 0.0) {
+                            (true, true) => MouseButton::WheelLeft(1),
+                            (true, false) => MouseButton::WheelRight(1),
+                            (false, true) => MouseButton::WheelUp(1),
+                            (false, false) => MouseButton::WheelDown(1),
+                        };
+                        for _ in 0..amount.abs().floor() as usize {
+                            self.send_mouse(MouseEventKind::Press, button, modifiers, rect, cell, first_row)?;
+                        }
+                    }
+                    self.mouse_wheel.x = self.mouse_wheel.x.fract();
+                    self.mouse_wheel.y = self.mouse_wheel.y.fract();
+                    continue;
+                }
+                egui::Event::PointerGone => {
+                    for button in std::mem::take(&mut self.mouse_buttons) {
+                        self.send_mouse(MouseEventKind::Release, button, modifiers, rect, cell, first_row)?;
+                    }
+                    self.mouse_position = None;
+                    continue;
+                }
+                _ => continue,
+            };
+            self.send_mouse(kind, button, modifiers, rect, cell, first_row)?;
+        }
+        if wheel_consumed {
+            ui.input_mut(|input| input.events.retain(|event| !matches!(event, egui::Event::MouseWheel { .. })));
+        }
+        Ok(())
+    }
+
     pub fn input(&mut self, events: &[egui::Event]) -> Result<(), String> {
         let mut remaining = Vec::with_capacity(events.len());
         for event in events {
@@ -936,7 +1156,7 @@ impl LocalTerminal {
                 || matches!(event, egui::Event::Key {
                     key: egui::Key::C, pressed: true, modifiers, ..
                 } if modifiers.ctrl && modifiers.shift && !modifiers.alt && !modifiers.mac_cmd);
-            if copy {
+            if copy && !self.capture.keyboard {
                 if let Some(text) = self
                     .selection
                     .and_then(|selection| {
@@ -1030,21 +1250,8 @@ impl LocalTerminal {
                         {
                             events.next();
                         }
-                        let mut mods = KeyModifiers::NONE;
-                        if modifiers.ctrl {
-                            mods |= KeyModifiers::CTRL;
-                        }
-                        if modifiers.alt {
-                            mods |= KeyModifiers::ALT;
-                        }
-                        if modifiers.shift {
-                            mods |= KeyModifiers::SHIFT;
-                        }
-                        if modifiers.mac_cmd {
-                            mods |= KeyModifiers::SUPER;
-                        }
                         self.terminal
-                            .key_down(code, mods)
+                            .key_down(code, key_modifiers(*modifiers))
                             .map_err(|e| format!("Terminal input failed: {e:#}"))?;
                         if *key == egui::Key::Enter {
                             self.ready = false;
@@ -1089,8 +1296,9 @@ impl LocalTerminal {
     /// below the panels; more show that many rows, which is then also the
     /// shell's size. `grow`: show at least this many rows (a command that
     /// doesn't fit, see [`Self::command_rows`]) without changing the shell's
-    /// size. `reserve_right`: room kept free at the right edge (for
-    /// buttons), not used for text.
+    /// size. `reserve_right`: room for inline buttons at the right edge.
+    /// When filling the space, buttons get a top toolbar instead, leaving
+    /// the terminal's full width available below it.
     pub fn show_lines(
         &mut self,
         ui: &mut egui::Ui,
@@ -1117,11 +1325,19 @@ impl LocalTerminal {
             egui::vec2(available.x, height),
             egui::Sense::click_and_drag(),
         );
-        let cols = ((rect.width() - 2.0 * SIDE_PADDING - reserve_right) / cell_w)
+        let toolbar_height = if lines.is_none() && reserve_right > 0.0 {
+            line_height(ui).min(rect.height())
+        } else {
+            0.0
+        };
+        let reserve_right = if toolbar_height > 0.0 { 0.0 } else { reserve_right };
+        let mut client = rect;
+        client.min.y += toolbar_height;
+        let cols = ((client.width() - 2.0 * SIDE_PADDING - reserve_right) / cell_w)
             .floor()
             .clamp(1.0, u16::MAX as f32) as u16;
         let rows = match lines {
-            None => ((height - 2.0 * LINE_PADDING) / cell_h)
+            None => ((client.height() - 2.0 * LINE_PADDING) / cell_h)
                 .floor()
                 .clamp(1.0, u16::MAX as f32) as u16,
             Some(1) => self.rows,
@@ -1145,10 +1361,18 @@ impl LocalTerminal {
                 },
             ),
         );
+        if toolbar_height > 0.0 {
+            painter.hline(client.x_range(), client.top(), egui::Stroke::new(1.0, theme.border));
+        }
+        if self.capture.mouse {
+            self.scroll = 0;
+        }
         let screen = self.terminal.screen();
         let cursor = self.terminal.cursor_pos();
         let alternate = self.terminal.is_alt_screen_active();
-        if expanded && !alternate && response.hovered() {
+        if !self.capture.mouse && expanded && !alternate && response.hovered()
+            && ui.input(|input| input.pointer.hover_pos().is_some_and(|pos| client.contains(pos)))
+        {
             let delta = ui.input(|i| i.smooth_scroll_delta.y);
             let bottom = content_bottom(screen, cursor.y);
             let below_bottom = screen.scrollback_rows().saturating_sub(bottom + 1);
@@ -1167,8 +1391,19 @@ impl LocalTerminal {
         };
         let (start, end, padding) =
             displayed_rows(screen, cursor.y, expanded, alternate, count, self.scroll);
-        let lines = screen.lines_in_phys_range(start..end);
         let top = rect.bottom() - LINE_PADDING - count as f32 * cell_h;
+        if self.capture.mouse || !self.mouse_buttons.is_empty() {
+            let content = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + SIDE_PADDING, top + padding as f32 * cell_h),
+                egui::pos2(rect.right() - SIDE_PADDING - reserve_right, rect.bottom() - LINE_PADDING),
+            );
+            let first_row = start as i64 - screen.phys_row(0) as i64;
+            if let Err(error) = self.mouse_input(ui, content, egui::vec2(cell_w, cell_h), first_row) {
+                self.error = Some(error);
+            }
+        }
+        let screen = self.terminal.screen();
+        let lines = screen.lines_in_phys_range(start..end);
         if self.selection.is_some_and(|selection| {
             let (first, last) = selection.bounds();
             selection.alternate != alternate
@@ -1189,12 +1424,12 @@ impl LocalTerminal {
                 col: col.min(cols as usize - 1),
             }
         };
-        if end > start {
+        if !self.capture.mouse && end > start {
             if response.is_pointer_button_down_on()
                 && ui.input(|input| input.pointer.primary_pressed())
             {
                 if let Some(pos) = pointer.filter(|pos| {
-                    pos.x >= text_left && pos.x < rect.right() - SIDE_PADDING - reserve_right
+                    client.contains(*pos) && pos.x >= text_left && pos.x < rect.right() - SIDE_PADDING - reserve_right
                 }) {
                     self.selection = None;
                     self.selection_anchor = Some((point(pos), alternate));
@@ -1577,6 +1812,21 @@ fn long_windows_path(path: &str) -> Option<String> {
     String::from_utf16(&buffer[..written as usize]).ok()
 }
 
+fn key_modifiers(modifiers: egui::Modifiers) -> KeyModifiers {
+    let mut result = KeyModifiers::NONE;
+    for (enabled, flag) in [
+        (modifiers.ctrl, KeyModifiers::CTRL),
+        (modifiers.alt, KeyModifiers::ALT),
+        (modifiers.shift, KeyModifiers::SHIFT),
+        (modifiers.mac_cmd, KeyModifiers::SUPER),
+    ] {
+        if enabled {
+            result |= flag;
+        }
+    }
+    result
+}
+
 fn terminal_key(key: egui::Key, modifiers: egui::Modifiers) -> Option<KeyCode> {
     use egui::Key;
     Some(match key {
@@ -1606,8 +1856,35 @@ fn terminal_key(key: egui::Key, modifiers: egui::Modifiers) -> Option<KeyCode> {
         Key::F10 => KeyCode::Function(10),
         Key::F11 => KeyCode::Function(11),
         Key::F12 => KeyCode::Function(12),
+        Key::F13 => KeyCode::Function(13),
+        Key::F14 => KeyCode::Function(14),
+        Key::F15 => KeyCode::Function(15),
+        Key::F16 => KeyCode::Function(16),
+        Key::F17 => KeyCode::Function(17),
+        Key::F18 => KeyCode::Function(18),
+        Key::F19 => KeyCode::Function(19),
+        Key::F20 => KeyCode::Function(20),
+        Key::F21 => KeyCode::Function(21),
+        Key::F22 => KeyCode::Function(22),
+        Key::F23 => KeyCode::Function(23),
+        Key::F24 => KeyCode::Function(24),
+        Key::F25 => KeyCode::Function(25),
+        Key::F26 => KeyCode::Function(26),
+        Key::F27 => KeyCode::Function(27),
+        Key::F28 => KeyCode::Function(28),
+        Key::F29 => KeyCode::Function(29),
+        Key::F30 => KeyCode::Function(30),
+        Key::F31 => KeyCode::Function(31),
+        Key::F32 => KeyCode::Function(32),
+        Key::F33 => KeyCode::Function(33),
+        Key::F34 => KeyCode::Function(34),
+        Key::F35 => KeyCode::Function(35),
         _ if modifiers.ctrl || modifiers.alt || modifiers.mac_cmd => {
-            let name = key.name();
+            let name = match key {
+                Key::Space => " ",
+                Key::Minus => "-",
+                _ => key.symbol_or_name(),
+            };
             let mut chars = name.chars();
             let ch = chars.next()?;
             if chars.next().is_some() {
@@ -1702,6 +1979,196 @@ fn configure_shell(
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn capture_shortcut_distinguishes_taps_holds_and_focus_loss() {
+        let ctx = egui::Context::default();
+        let mut capture = Capture::default();
+        let key = |pressed, repeat| egui::Event::Key {
+            key: egui::Key::Backtick, physical_key: None, pressed, repeat,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        let frame = |capture: &mut Capture, time, mut events: Vec<egui::Event>, focused| {
+            let mut short = Vec::new();
+            events.insert(0, egui::Event::ModifiersChanged(egui::Modifiers::CTRL));
+            ctx.run_ui(egui::RawInput {
+                time: Some(time), events, focused,
+                ..Default::default()
+            }, |_| {
+                capture.shortcut(&ctx);
+                short = take_keyboard(&ctx);
+                assert!(ctx.input(|input| !input.events.iter().any(keyboard_event)));
+            }).drop_without_applying_deltas();
+            short
+        };
+        assert!(frame(&mut capture, 0.0, vec![key(true, false)], true).is_empty());
+        assert!(frame(&mut capture, 0.59, vec![key(true, true)], true).is_empty());
+        assert!(!capture.keyboard);
+        assert!(frame(&mut capture, 0.61, vec![], true).is_empty());
+        assert!(capture.keyboard);
+        frame(&mut capture, 1.4, vec![key(true, true), key(false, false)], true);
+        assert!(capture.keyboard, "a held key toggles only once");
+        frame(&mut capture, 2.0, vec![key(true, false)], true);
+        assert_eq!(frame(&mut capture, 2.1, vec![key(false, false)], true).len(), 1);
+        assert!(capture.keyboard, "a tap is forwarded without toggling capture");
+        frame(&mut capture, 3.0, vec![key(true, false)], true);
+        frame(&mut capture, 3.61, vec![], true);
+        assert!(!capture.keyboard);
+        frame(&mut capture, 3.7, vec![key(false, false)], true);
+        frame(&mut capture, 4.0, vec![key(true, false)], true);
+        frame(&mut capture, 4.1, vec![], false);
+        frame(&mut capture, 5.0, vec![], true);
+        assert!(!capture.keyboard, "losing focus cancels an unfinished hold");
+        assert_eq!(frame(&mut capture, 6.0, vec![key(true, false), key(false, false)], true).len(), 1);
+        let text = egui::Event::Text("x".into());
+        assert_eq!(frame(&mut capture, 7.0, vec![
+            key(true, false), key(false, false), text.clone(), key(true, false), key(false, false),
+        ], true), vec![key(true, false), text, key(true, false)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn expanded_controls_leave_the_full_terminal_width_below_the_toolbar() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut term = LocalTerminal::spawn_shell(
+            dir.path().to_str().unwrap(), ctx.clone(), "powershell.exe".into(),
+        ).unwrap();
+        let draw = |term: &mut LocalTerminal, events| {
+            let mut geometry = (egui::Rect::NOTHING, egui::Vec2::ZERO, 0.0);
+            let output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))),
+                events, ..Default::default()
+            }, |ui| {
+                geometry.0 = term.show_lines(ui, None, 1, true, &crate::theme::Theme::dark(), 124.0, None).rect;
+                geometry.1 = egui::vec2(ui.fonts_mut(|f| f.glyph_width(&font(), 'M')), cell_height(ui));
+                geometry.2 = line_height(ui);
+            });
+            (geometry, output)
+        };
+        let ((rect, cell, toolbar), output) = draw(&mut term, vec![]);
+        output.drop_without_applying_deltas();
+        assert_eq!(term.cols, ((rect.width() - 2.0 * SIDE_PADDING) / cell.x).floor() as u16);
+        assert_eq!(term.rows, ((rect.height() - toolbar - 2.0 * LINE_PADDING) / cell.y).floor() as u16);
+        term.terminal.advance_bytes(format!("\x1b[?1049h\x1b[1;{}HX", term.cols).as_bytes());
+        let (_, output) = draw(&mut term, vec![]);
+        let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "X" => Some(text.pos),
+            _ => None,
+        }).unwrap();
+        assert!(text.x >= rect.right() - SIDE_PADDING - 2.0 * cell.x, "the last column must extend below the buttons");
+        assert!(text.y >= rect.top() + toolbar, "terminal text must be below the toolbar");
+        output.drop_without_applying_deltas();
+        term.capture.mouse = true;
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let header = egui::pos2(rect.right() - 15.0, rect.top() + toolbar / 2.0);
+        let (_, output) = draw(&mut term, vec![egui::Event::PointerMoved(header), click(header, true)]);
+        output.drop_without_applying_deltas();
+        assert!(term.mouse_buttons.is_empty(), "toolbar clicks must not reach the shell");
+        let (_, output) = draw(&mut term, vec![click(header, false)]);
+        output.drop_without_applying_deltas();
+        let client = egui::pos2(header.x, rect.top() + toolbar + LINE_PADDING + cell.y / 2.0);
+        let (_, output) = draw(&mut term, vec![egui::Event::PointerMoved(client), click(client, true)]);
+        output.drop_without_applying_deltas();
+        assert_eq!(term.mouse_buttons, [MouseButton::Left], "the client below the buttons must accept terminal input");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mouse_capture_reports_cells_wheel_and_releases_but_not_toolbar_clicks() {
+        struct Writer(mpsc::Sender<Vec<u8>>);
+        impl Write for Writer {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.send(data.to_vec()).unwrap();
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut term = LocalTerminal::spawn_shell(
+            dir.path().to_str().unwrap(), ctx.clone(), "powershell.exe".into(),
+        ).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        term.terminal = Terminal::new(
+            TerminalSize::default(), Arc::new(Config), "xcmd", "test", Box::new(Writer(sender)),
+        );
+        term.terminal.advance_bytes(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
+        term.capture.mouse = true;
+        let reserve = 124.0;
+        let mut rect = egui::Rect::NOTHING;
+        let mut cell = egui::Vec2::ZERO;
+        let draw = |term: &mut LocalTerminal, events| {
+            let mut geometry = (egui::Rect::NOTHING, egui::Vec2::ZERO);
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))),
+                events, ..Default::default()
+            }, |ui| {
+                geometry.0 = term.show_lines(ui, Some(4), 4, true, &crate::theme::Theme::dark(), reserve, None).rect;
+                geometry.1 = egui::vec2(ui.fonts_mut(|f| f.glyph_width(&font(), 'M')), cell_height(ui));
+                crate::app::wheel_zoom(ui.ctx(), &mut 0.0);
+            }).drop_without_applying_deltas();
+            geometry
+        };
+        for _ in 0..2 {
+            (rect, cell) = draw(&mut term, vec![]);
+        }
+        let point = rect.min + egui::vec2(SIDE_PADDING + 2.25 * cell.x, LINE_PADDING + 1.25 * cell.y);
+        let button = |pos, button, pressed| egui::Event::PointerButton {
+            pos, button, pressed, modifiers: egui::Modifiers::CTRL,
+        };
+        let bytes = || {
+            let mut output = Vec::new();
+            while let Ok(bytes) = receiver.recv_timeout(Duration::from_millis(100)) {
+                output.extend(bytes);
+            }
+            output
+        };
+        bytes();
+        draw(&mut term, vec![egui::Event::PointerMoved(point), button(point, egui::PointerButton::Primary, true)]);
+        let output = String::from_utf8(bytes()).unwrap();
+        assert!(output.contains("\x1b[<16;3;2M"), "{output:?} rect={rect:?} point={point:?} buttons={:?} grabbed={} position={:?} focused={}",
+            term.mouse_buttons, term.terminal.is_mouse_grabbed(), term.mouse_position, ctx.input(|i| i.focused));
+        let outside = egui::pos2(rect.right() + 10.0, point.y);
+        draw(&mut term, vec![egui::Event::PointerMoved(outside), button(outside, egui::PointerButton::Primary, false)]);
+        let output = String::from_utf8(bytes()).unwrap();
+        assert!(output.contains("\x1b[<16;"), "{output:?} held={:?}", term.mouse_buttons);
+        assert!(term.mouse_buttons.is_empty());
+        assert!(term.selection.is_none());
+        let toolbar = egui::pos2(rect.right() - 15.0, rect.top() + 10.0);
+        draw(&mut term, vec![egui::Event::PointerMoved(toolbar), button(toolbar, egui::PointerButton::Primary, true)]);
+        draw(&mut term, vec![button(toolbar, egui::PointerButton::Primary, false)]);
+        assert!(bytes().is_empty(), "the capture controls must never become terminal clicks");
+        draw(&mut term, vec![
+            egui::Event::PointerMoved(point),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0.0, 1.0),
+                phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::CTRL,
+            },
+        ]);
+        assert!(String::from_utf8(bytes()).unwrap().contains("\x1b[<80;3;2M"));
+        draw(&mut term, vec![button(point, egui::PointerButton::Secondary, true)]);
+        assert_eq!(ctx.zoom_factor(), 1.0, "captured Ctrl+wheel must not zoom xcmd");
+        bytes();
+        term.capture.mouse = false;
+        draw(&mut term, vec![]);
+        assert!(String::from_utf8(bytes()).unwrap().contains("\x1b[<2;3;2m"));
+        assert!(term.mouse_buttons.is_empty());
+        term.capture.keyboard = true;
+        term.input(&[egui::Event::Key {
+            key: egui::Key::Backtick, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        }]).unwrap();
+        assert_eq!(bytes(), b"\0", "a short Ctrl+` must reach the captured terminal");
+        term.input(&[egui::Event::Key {
+            key: egui::Key::F13, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]).unwrap();
+        assert!(!bytes().is_empty(), "extended function keys must reach the terminal");
+    }
 
     #[test]
     fn cmd_prompt_accepts_split_sequences_and_literal_percent() {

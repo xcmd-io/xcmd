@@ -61,6 +61,21 @@ below the panels is closed then; `` Ctrl+` `` opens a new one, which follows the
 panels again. Several terminals can be popped out this way. Closing a
 terminal's window ends its shell.
 
+Two monochrome buttons beside pop-out and close toggle **Capture mouse** and
+**Capture keyboard**, in that order. Active buttons are highlighted; all four
+buttons have the same size. In the expanded
+terminal and popped-out windows, the buttons sit in a top toolbar, leaving the
+full width below it for terminal contents. Mouse
+capture sends clicks, drags, movement and the wheel over the terminal to the
+running program (using the mouse reporting mode it requests), instead of
+selecting text or scrolling xcmd's terminal buffer. The buttons remain clickable.
+Keyboard capture sends keys, including app shortcuts and `Esc`, to the terminal
+even after clicking a panel. Hold `` Ctrl+` `` for 600 ms to toggle keyboard
+capture on or off; the held chord is not sent to the shell. A short press
+is sent to the terminal while captured; otherwise it keeps its usual show,
+focus or hide action, on release. Capture is independent for each shell and
+also available in popped-out terminals. Both modes start off.
+
 After exiting the shell, use **Restart terminal shell** in the command
 palette to start another one.
 
