@@ -386,6 +386,25 @@ without a byte order mark) or Windows-1252, and anything else as hex. A
 mode you pick stays for the files of the same kind that follow. `W` wraps
 long lines.
 
+Next to **Wrap**, **Format** (`F`) pretty-prints JSON, XML, HTML, CSS,
+JavaScript/JSX and TypeScript/TSX in Text mode.
+It adds display-only line breaks and two-space indentation, keeping existing
+line breaks and carrying indentation across them. Formatting and wrapping
+can be toggled independently; turning Format off restores the original view.
+The file is never rewritten, and selections, search and copying still refer
+to the original bytes (copied text does not include the added formatting).
+Quoted strings and attributes, XML comments/CDATA, and HTML `script`, `style`,
+`pre` and `textarea` contents are preserved. CSS strings, comments and
+parenthesized/bracketed content (such as data URLs and selectors) are protected
+from inserted line breaks. Script formatting indents blocks and separates
+statements while preserving strings, comments, template literals and regular
+expressions. JSX elements are indented while text and embedded expressions
+are kept intact. Formatting is incremental and
+bounded, not a whole-file conversion: a jump ahead may show **Formatting…**
+while preceding blocks establish the indentation state. Very deep content
+has bounded display indentation. Format is disabled for other file types
+and for Hex/Image mode.
+
 Text mode colours code with the TextMate grammars VS Code uses (run by
 [irosashi](https://github.com/frostybee/irosashi), with the Dark+ and Light+
 colours made readable on the viewer's background). The language is found
@@ -424,7 +443,7 @@ and moved away from where it was pressed, it scrolls that way, faster the
 further the mouse goes, until it is let go; clicked without moving, it keeps
 scrolling until the next click or key (`Esc` only stops it).
 
-**Search** (`Ctrl+F` or `F7`, in Text and Hex) opens a bar at the bottom of
+**Search** (`Ctrl+F`, `F7` or `/`, in Text and Hex) opens a bar at the bottom of
 the viewer, filled with the selection if there is a short one. It searches
 as you type, from where the cursor was; `Enter`, `F3` or `↓` finds the next
 match, `Shift+Enter`, `Shift+F3` or `↑` the one before, going round the end

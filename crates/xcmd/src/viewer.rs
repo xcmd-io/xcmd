@@ -23,12 +23,13 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Key, M
 use xcmd_core::edit::LineEdit;
 use xcmd_core::host::PluginHost;
 use xcmd_core::view::detect::{Detected, Kind};
-use xcmd_core::view::doc::{Doc, Missing, BLOCK};
+use xcmd_core::view::doc::{Doc, BLOCK};
 use xcmd_core::view::encoding::{self, Encoding};
+use xcmd_core::view::format::FormatKind;
 use xcmd_core::view::loader::{Change, FileState, FileView, Loader, MAX_READ};
 use xcmd_core::view::goto;
 use xcmd_core::view::search::{self as find, Direction, Needle, Outcome, Pattern, Running, Searcher, Task};
-use xcmd_core::view::text::{self, RowLayout, TextPos};
+use xcmd_core::view::text::{self, RowLayout, TextError, TextPos};
 
 use crate::dialog::{DialogWindow, WindowEnv};
 use crate::fmt;
@@ -221,7 +222,7 @@ enum Picture {
     Failed(String),
 }
 
-/// The search bar (Ctrl+F, F7).
+/// The search bar (Ctrl+F, F7, /).
 struct Find {
     edit: LineEdit,
     match_case: bool,
@@ -280,6 +281,8 @@ struct TextLine {
     /// Its cells, and the cell at the view's left edge.
     start: usize,
     end: usize,
+    full_start: usize,
+    full_end: usize,
     left: usize,
     /// The row goes on on the next line (wrapped).
     wraps_on: bool,
@@ -307,6 +310,10 @@ pub struct Viewer {
     /// The shown file's mode has been decided.
     mode_set: bool,
     wrap: bool,
+    format: bool,
+    format_kind: Option<FormatKind>,
+    format_source: Option<(usize, u64, Encoding, String)>,
+    format_waiting: bool,
     /// Text: the top of the view. Hex: its top row.
     top: TextPos,
     hex_top: u64,
@@ -425,6 +432,10 @@ impl Viewer {
             chosen: None,
             mode_set: false,
             wrap: false,
+            format: false,
+            format_kind: None,
+            format_source: None,
+            format_waiting: false,
             top: TextPos::default(),
             hex_top: 0,
             hscroll: 0,
@@ -680,6 +691,10 @@ impl Viewer {
                 }
                 self.key(*key, *m, in_window)
             }
+            egui::Event::Text(t) if !typing && t == "/" => {
+                self.open_find();
+                Some(None)
+            }
             egui::Event::Text(t) | egui::Event::Paste(t) if typing => {
                 let line: String = t.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
                 if let (egui::Event::Text(_), Some(f)) = (e, &self.find) {
@@ -719,7 +734,7 @@ impl Viewer {
         }
     }
 
-    /// Ctrl+F, F7: opens the search bar, or puts the keyboard back in it.
+    /// Ctrl+F, F7, /: opens the search bar, or puts the keyboard back in it.
     fn open_find(&mut self) {
         if self.mode == Mode::Image {
             return self.say("Search works in Text and Hex (1, 2)");
@@ -1357,6 +1372,10 @@ impl Viewer {
                     self.toggle_wrap();
                     None
                 }
+                Key::F => {
+                    self.toggle_format();
+                    None
+                }
                 Key::E => {
                     self.open_encoding_menu();
                     None
@@ -1419,6 +1438,21 @@ impl Viewer {
         self.hscroll = 0;
     }
 
+    fn toggle_format(&mut self) {
+        if self.mode == Mode::Text && self.format_kind.is_some() {
+            self.format = !self.format;
+            self.top.sub = 0;
+            self.hscroll = 0;
+        }
+    }
+
+    fn wait_for_text(&mut self, error: TextError, want: &mut Vec<u64>) {
+        match error {
+            TextError::Read(m) => want.push(m.0),
+            TextError::Pending => self.format_waiting = true,
+        }
+    }
+
     /// Draws the viewer in all of `ui`'s available space.
     pub fn show(&mut self, ui: &mut Ui, look: Look<'_>) -> Vec<Action> {
         let theme = look.theme;
@@ -1479,7 +1513,7 @@ impl Viewer {
         let is_image = detected.is_some_and(|d| d.image.is_some());
         // The encoding chosen by hand, or (back to) the one detected.
         let shown_encoding = file.as_ref().and_then(|v| match &mut *v.state() {
-            FileState::Open { doc, detected, .. } => {
+            FileState::Open { doc, detected, version, change, .. } => {
                 let wanted = self.encoding.unwrap_or(detected.encoding);
                 if self.mode == Mode::Text && doc.encoding() != wanted {
                     let relines = !(doc.encoding().ascii_newlines() && wanted.ascii_newlines());
@@ -1490,6 +1524,29 @@ impl Viewer {
                         self.caret -= self.caret % wanted.unit() as u64;
                         self.anchor = self.caret;
                         self.asked.clear();
+                    }
+                }
+                let source = (Arc::as_ptr(v) as usize, *version, doc.encoding(), self.shown_name());
+                if self.format_source.as_ref() != Some(&source) {
+                    let same_prefix = *change == Change::Grew && self.format_source.as_ref()
+                        .is_some_and(|old| (old.0, old.2, &old.3) == (source.0, source.2, &source.3));
+                    if same_prefix {
+                        self.format_source = Some(source);
+                        return Some(doc.encoding());
+                    }
+                    self.format_kind = highlight::language_of_name(&source.3).as_deref().and_then(FormatKind::language);
+                    self.format_source = None;
+                    if self.format_kind.is_some() {
+                        self.format_source = Some(source);
+                    } else if let Ok(bytes) = doc.bytes(0, doc.len().min(512)) {
+                        let head = doc.encoding().decode(&bytes);
+                        let head = head.trim_start_matches('\u{FEFF}').trim_start();
+                        if head.starts_with("<?xml") { self.format_kind = Some(FormatKind::Xml); }
+                        else if head.get(..14).is_some_and(|s| s.eq_ignore_ascii_case("<!doctype html"))
+                            || head.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("<html"))
+                        { self.format_kind = Some(FormatKind::Html); }
+                        else if head.starts_with(['{', '[']) { self.format_kind = Some(FormatKind::Json); }
+                        self.format_source = Some(source);
                     }
                 }
                 Some(doc.encoding())
@@ -1718,7 +1775,7 @@ impl Viewer {
         }
     }
 
-    /// The file's name, and the buttons: Text / Hex, Wrap, ⧉ (pane), ✕.
+    /// The file's name, and the buttons: Text / Hex, Format, Wrap, ⧉ (pane), ✕.
     #[allow(clippy::too_many_arguments)]
     fn header(
         &mut self,
@@ -1760,6 +1817,12 @@ impl Viewer {
         if wrap {
             self.toggle_wrap();
         }
+        let can_format = can_wrap && self.format_kind.is_some();
+        let (r, format) = header_button(ui, theme, id.with("format"), &mut x, y, 58.0,
+            self.format && can_format, can_format, "Format JSON, XML, HTML, CSS, JS/JSX or TS/TSX (display only) (F)",
+            Ak::Toggle(self.format && can_format));
+        label(r, "Format", can_format);
+        if format { self.toggle_format(); }
         x -= 6.0;
         let kind = self.shown_kind();
         let image_mode = self.mode == Mode::Image;
@@ -1907,6 +1970,8 @@ impl Viewer {
             bg: theme.panel,
         });
         self.syntax.set_source(source);
+        self.format_waiting = false;
+        doc.begin_format_frame((self.mode == Mode::Text && self.format).then_some(self.format_kind).flatten());
         if self.mode == Mode::Image {
             let (len, modified) = (doc.len(), *modified);
             drop(state);
@@ -1923,7 +1988,7 @@ impl Viewer {
         let visible = ((content.height() / LINE_H).floor() as usize).max(1);
         self.visible = visible;
         let p = painter.with_clip_rect(body.intersect(painter.clip_rect()));
-        let mut want = Vec::new();
+        let mut want = if self.format_source.is_none() && !doc.is_empty() { vec![0] } else { Vec::new() };
         if self.ops.contains(&Op::Copy) {
             self.ops.retain(|o| *o != Op::Copy);
             self.start_copy(view, doc, &detected);
@@ -1988,6 +2053,7 @@ impl Viewer {
         }
         drop(state);
         // Repeated requests only when something new is wanted.
+        if self.format_waiting { ui.ctx().request_repaint(); }
         if want != self.asked {
             self.loader.want(view, want.clone());
             self.asked = want;
@@ -2353,7 +2419,7 @@ impl Viewer {
                     self.top = pos;
                     self.to_end = false;
                 }
-                Err(m) => want.push(m.0),
+                Err(m) => self.wait_for_text(m, want),
             }
         }
         if self.pending != 0 && self.jump.is_none() && !self.to_end {
@@ -2362,7 +2428,7 @@ impl Viewer {
             self.top = s.pos;
             self.pending = s.left;
             if let Some(m) = s.missing {
-                want.push(m.0);
+                self.wait_for_text(m, want);
             }
             // Not past the last page, where the end has been read.
             if down && doc.missing(doc.len().saturating_sub(2 * BLOCK as u64), doc.len()).is_empty() {
@@ -2417,7 +2483,7 @@ impl Viewer {
         // Drawn this frame, blinking (see `caret`).
         let blink_on = self.shows_caret() && crate::caret::visible(ui.ctx(), (self.uid, self.caret, self.anchor, self.mode));
         let max_chars = view_cols + 1;
-        let mut lays: Vec<RowLayout> = Vec::new();
+        let mut lays: Vec<Arc<RowLayout>> = Vec::new();
         let mut lines: Vec<TextLine> = Vec::new();
         let mut pos = self.top;
         let mut y = content.top();
@@ -2427,9 +2493,10 @@ impl Viewer {
             let lay = match text::row_layout(doc, pos.row) {
                 Ok(l) => l,
                 Err(m) => {
-                    want.push(m.0);
+                    self.wait_for_text(m, want);
                     if lines.is_empty() {
-                        p.text(pos2(content.left(), content.top() + LINE_H / 2.0), Align2::LEFT_CENTER, "Reading…", font.clone(), theme.faint);
+                        let message = if doc.is_formatted() { "Formatting…" } else { "Reading…" };
+                        p.text(pos2(content.left(), content.top() + LINE_H / 2.0), Align2::LEFT_CENTER, message, font.clone(), theme.faint);
                     }
                     break;
                 }
@@ -2446,9 +2513,11 @@ impl Viewer {
             let caret = (blink_on && self.caret >= row && (self.caret < row + u64::from(lay.len) || last_row)).then(|| index(self.caret));
             let spans = self.syntax.row(row);
             for k in pos.sub..count {
+                let range = lay.line_range(k, cols);
                 let (start, stop, left) = match cols {
-                    Some(c) => ((k * c).min(n), ((k + 1) * c).min(n), k * c),
-                    None => (self.hscroll.min(n), (self.hscroll + max_chars).min(n), self.hscroll),
+                    Some(_) => (range.start, range.end, range.start),
+                    None => ((range.start + self.hscroll).min(range.end),
+                        (range.start + self.hscroll + max_chars).min(range.end), range.start + self.hscroll),
                 };
                 let x_of = |idx: usize| content.left() + (idx as f32 - left as f32) * char_w;
                 for &(ma, mb) in &marks {
@@ -2492,7 +2561,8 @@ impl Viewer {
                         p.rect_filled(Rect::from_min_size(pos2(x - 0.75, y + 1.0), vec2(1.5, LINE_H - 2.0)), 0.0, theme.text);
                     }
                 }
-                lines.push(TextLine { y, row, lay: lays.len(), start, end: stop, left, wraps_on: k + 1 < count });
+                lines.push(TextLine { y, row, lay: lays.len(), start, end: stop,
+                    full_start: range.start, full_end: range.end, left, wraps_on: k + 1 < count });
                 y += LINE_H;
                 if lines.len() > visible {
                     lays.push(lay);
@@ -2518,7 +2588,7 @@ impl Viewer {
         }
         // Sideways: as far as the widest line on screen goes (the rest of the
         // file isn't known without reading it all).
-        let widest = lays.iter().map(|l| l.cells.len()).max().unwrap_or(0);
+        let widest = lays.iter().flat_map(|l| (0..l.lines(None)).map(|i| l.line_range(i, None).len())).max().unwrap_or(0);
         self.hbar = !self.wrap && (widest > view_cols || self.hscroll > 0);
         if let Some(htrack) = htrack.filter(|_| self.hbar) {
             let total = widest.max(self.hscroll + view_cols);
@@ -2562,7 +2632,7 @@ impl Viewer {
         };
         let column = match text::place(doc, self.caret, None) {
             Ok(pl) => format!(", column {}", pl.col + 1),
-            Err(_) => String::new(),
+            Err(e) => { self.wait_for_text(e, want); String::new() },
         };
         format!("{line}{column}  ·  {percent}%")
     }
@@ -2577,14 +2647,14 @@ impl Viewer {
                     self.ops.remove(0);
                 }
                 Err(m) => {
-                    want.push(m.0);
+                    self.wait_for_text(m, want);
                     break;
                 }
             }
         }
     }
 
-    fn text_op(&mut self, doc: &mut Doc, op: Op, cols: Option<usize>, page: i64) -> Result<(), Missing> {
+    fn text_op(&mut self, doc: &mut Doc, op: Op, cols: Option<usize>, page: i64) -> Result<(), TextError> {
         let (motion, ext) = match op {
             Op::Move(m, ext) => (m, ext),
             Op::Lines(n) => {
@@ -2679,19 +2749,19 @@ impl Viewer {
         }
         let at = match text::place(doc, self.caret, cols) {
             Ok(p) => p,
-            Err(m) => return want.push(m.0),
+            Err(m) => return self.wait_for_text(m, want),
         };
         if (at.pos.row, at.pos.sub) < (self.top.row, self.top.sub) {
             self.top = at.pos;
         } else {
             let bottom = text::scroll(doc, self.top, visible as i64 - 1, cols);
             if let Some(m) = bottom.missing {
-                return want.push(m.0);
+                return self.wait_for_text(m, want);
             }
             if (at.pos.row, at.pos.sub) > (bottom.pos.row, bottom.pos.sub) {
                 let s = text::scroll(doc, at.pos, 1 - visible as i64, cols);
                 if let Some(m) = s.missing {
-                    return want.push(m.0);
+                    return self.wait_for_text(m, want);
                 }
                 self.top = s.pos;
             }
@@ -2708,7 +2778,7 @@ impl Viewer {
 
     /// Clicking places the cursor (Shift+click: selects to it), dragging
     /// selects, a double-click selects a word, a triple-click the line.
-    fn text_mouse(&mut self, ui: &mut Ui, content: Rect, char_w: f32, lines: &[TextLine], lays: &[RowLayout]) {
+    fn text_mouse(&mut self, ui: &mut Ui, content: Rect, char_w: f32, lines: &[TextLine], lays: &[Arc<RowLayout>]) {
         let resp = ui.interact(content, egui::Id::unique(("xcmd-viewer-text", self.uid)), Sense::click_and_drag());
         if self.autoscroll.is_some() || self.swallow {
             return;
@@ -2723,7 +2793,7 @@ impl Viewer {
             let line = lines.iter().rev().find(|l| l.y <= p.y).or(lines.first())?;
             let lay = &lays[line.lay];
             let col = ((p.x - content.left()) / char_w).round().max(0.0) as usize;
-            let last = if line.wraps_on { line.end.saturating_sub(1) } else { lay.cells.len() };
+            let last = if line.wraps_on { line.end.saturating_sub(1) } else { line.end };
             let idx = (line.left + col).clamp(line.start.min(last), last);
             Some((line.row + u64::from(lay.rel_at(idx)), line.lay, idx))
         };
@@ -2880,14 +2950,14 @@ impl Viewer {
 
     /// For screen readers: the lines on screen as a read-only document, one
     /// text run each, with the cursor and the selection in it.
-    fn a11y_text(&mut self, ui: &mut Ui, content: Rect, char_w: f32, lines: &[TextLine], lays: &[RowLayout]) {
+    fn a11y_text(&mut self, ui: &mut Ui, content: Rect, char_w: f32, lines: &[TextLine], lays: &[Arc<RowLayout>]) {
         if !a11y_on(ui.ctx()) {
             self.body_node = Some(egui::Id::unique(("xcmd-viewer-text", self.uid)));
             return;
         }
         // A line's cells: a part of its row when wrapped, else all of it
         // (scrolled sideways or not, a line is read whole).
-        let span = |l: &TextLine| if self.wrap { (l.start, l.end) } else { (0, lays[l.lay].cells.len()) };
+        let span = |l: &TextLine| if self.wrap { (l.start, l.end) } else { (l.full_start, l.full_end) };
         let mut runs: Vec<(Rect, u64, String)> = Vec::new();
         for l in lines {
             let lay = &lays[l.lay];
@@ -3870,6 +3940,126 @@ mod tests {
         }
         viewer.set_mode(Mode::Text, viewer.shown_kind());
         assert_eq!(viewer.mode, Mode::Text);
+    }
+
+    #[test]
+    fn format_and_search_shortcuts_do_not_interfere_with_search_text() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx);
+        viewer.mode = Mode::Text;
+        viewer.format_kind = Some(FormatKind::Html);
+        let key = |key, modifiers| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers,
+        };
+        assert_eq!(viewer.input(&key(Key::F, Modifiers::NONE), true), Some(None));
+        assert!(viewer.format);
+        viewer.input(&egui::Event::Text("f".into()), true);
+        assert!(viewer.format);
+        viewer.input(&key(Key::F, Modifiers::NONE), true);
+        assert!(!viewer.format);
+        viewer.input(&key(Key::Slash, Modifiers::NONE), true);
+        viewer.input(&egui::Event::Text("/".into()), true);
+        assert!(viewer.find.as_ref().is_some_and(|f| f.typing && f.edit.text().is_empty()));
+        viewer.input(&key(Key::F, Modifiers::NONE), true);
+        viewer.input(&egui::Event::Text("f".into()), true);
+        viewer.input(&key(Key::Slash, Modifiers::NONE), true);
+        viewer.input(&egui::Event::Text("/".into()), true);
+        assert_eq!(viewer.find.as_ref().unwrap().edit.text(), "f/");
+        assert!(!viewer.format);
+        viewer.close_find();
+        viewer.mode = Mode::Hex;
+        viewer.input(&key(Key::F, Modifiers::NONE), true);
+        assert!(!viewer.format);
+        viewer.input(&key(Key::F, Modifiers { ctrl: true, command: true, ..Modifiers::NONE }), true);
+        assert!(viewer.find.as_ref().is_some_and(|f| f.typing));
+    }
+
+    #[test]
+    fn format_button_prettifies_only_the_view_and_combines_with_wrap() {
+        fn frame(viewer: &mut Viewer, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0))),
+                events, ..Default::default()
+            }, |ui| { viewer.show(ui, Look { theme: &Theme::light(), focused: true, in_window: true, attached: None }); })
+        }
+        fn click(viewer: &mut Viewer, ctx: &egui::Context, button: &str) {
+            frame(viewer, ctx, vec![]).drop_without_applying_deltas();
+            let id = egui::Id::unique(("xcmd-viewer-header", viewer.uid)).with(button);
+            let pos = ctx.read_response(id).expect("header button").rect.center();
+            for pressed in [true, false] {
+                frame(viewer, ctx, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                }]).drop_without_applying_deltas();
+            }
+        }
+        fn body_text(output: &egui::FullOutput) -> Vec<String> {
+            output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.pos.y > HEADER_H && t.pos.y < 500.0 - FOOTER_H => Some(t.galley.text().to_owned()),
+                _ => None,
+            }).collect()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for (name, source, expected, kind) in [
+            ("data.json", "{\"a\":[1,2],\"b\":{}}\n", "  \"a\": [", Some(FormatKind::Json)),
+            ("data.xml", "<root><child a=\"x > y\">value</child></root>\n", "  <child a=\"x > y\">value</child>", Some(FormatKind::Xml)),
+            ("data.html", "<html><body><div>value</div></body></html>\n", "    <div>value</div>", Some(FormatKind::Html)),
+            ("data.css", "a:hover{color:red;margin:0}\n", "  color:red;", Some(FormatKind::Css)),
+            ("data.js", "function f(){return 1;}\n", "  return 1;", Some(FormatKind::Script)),
+            ("data.ts", "function f():number{return 1;}\n", "  return 1;", Some(FormatKind::Script)),
+            ("data.jsx", "function F(){return <b>Hi</b>;}\n", "  return <b>Hi</b>;", Some(FormatKind::Jsx)),
+            ("data.tsx", "function F():Element{return <b>Hi</b>;}\n", "  return <b>Hi</b>;", Some(FormatKind::Jsx)),
+            ("no-extension", "<?xml version=\"1.0\"?>\n<root><child/></root>\n", "  <child/>", Some(FormatKind::Xml)),
+            ("json-no-extension", "[1,2]\n", "  1,", Some(FormatKind::Json)),
+            ("plain.txt", "some plain text\n", "", None),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, source).unwrap();
+            let ctx = egui::Context::default();
+            let mut viewer = Viewer::new(&ctx);
+            viewer.follow(Target::File { path: path.to_string_lossy().into_owned(), name: name.into() });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let output = frame(&mut viewer, &ctx, vec![]);
+                let ready = body_text(&output).iter().any(|s| s.contains(source.lines().last().unwrap()));
+                output.drop_without_applying_deltas();
+                if ready && viewer.format_source.is_some() { break; }
+                assert!(Instant::now() < deadline, "file did not open: {name}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(viewer.format_kind, kind, "{name}");
+            click(&mut viewer, &ctx, "format");
+            if kind.is_none() { assert!(!viewer.format); continue; }
+            assert!(viewer.format && !viewer.wrap);
+            let output = frame(&mut viewer, &ctx, vec![]);
+            assert!(body_text(&output).contains(&expected.to_owned()), "{name}: {:?}", body_text(&output));
+            output.drop_without_applying_deltas();
+            click(&mut viewer, &ctx, "wrap");
+            assert!(viewer.wrap && viewer.format);
+            let output = frame(&mut viewer, &ctx, vec![]);
+            assert!(body_text(&output).contains(&expected.to_owned()));
+            output.drop_without_applying_deltas();
+            viewer.ops.push(Op::SelectAll);
+            frame(&mut viewer, &ctx, vec![]).drop_without_applying_deltas();
+            viewer.ops.push(Op::Copy);
+            loop {
+                let output = frame(&mut viewer, &ctx, vec![]);
+                let copied = output.platform_output.commands.iter().any(|command| {
+                    matches!(command, egui::OutputCommand::CopyText(text) if text == source)
+                });
+                output.drop_without_applying_deltas();
+                if copied { break; }
+                assert!(Instant::now() < deadline, "copy did not return the original bytes");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let caret = viewer.caret;
+            click(&mut viewer, &ctx, "format");
+            assert!(!viewer.format && viewer.wrap);
+            assert_eq!(viewer.caret, caret, "formatting must not change source offsets");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+            viewer.set_mode(Mode::Hex, viewer.shown_kind());
+            click(&mut viewer, &ctx, "format");
+            assert!(!viewer.format, "Hex mode must not enable formatting");
+        }
     }
 
     #[test]

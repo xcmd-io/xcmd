@@ -28,6 +28,8 @@ use std::sync::Arc;
 
 use super::encoding::Encoding;
 use super::fenwick::Fenwick;
+use super::format::{FormatKind, Formatter};
+use super::text::{RowLayout, TextError};
 
 /// Size of the blocks a file is read in.
 pub const BLOCK: usize = 64 * 1024;
@@ -59,6 +61,7 @@ pub struct Doc {
     total_known_rows: u64,
     /// The last block was read and ends with a newline.
     ends_with_newline: bool,
+    formatter: Option<Formatter>,
 }
 
 impl Doc {
@@ -76,11 +79,32 @@ impl Doc {
             total_known_bytes: 0,
             total_known_rows: 0,
             ends_with_newline: false,
+            formatter: None,
         }
     }
 
     pub fn len(&self) -> u64 {
         self.len
+    }
+
+    pub fn begin_format_frame(&mut self, kind: Option<FormatKind>) {
+        if self.formatter.as_ref().map(|f| f.kind) != kind {
+            self.formatter = kind.map(Formatter::new);
+        }
+        if let Some(f) = &mut self.formatter { f.begin_frame(); }
+    }
+
+    pub fn is_formatted(&self) -> bool { self.formatter.is_some() }
+
+    pub(super) fn format_layout(&mut self, row: u64, raw: RowLayout) -> Result<Arc<RowLayout>, TextError> {
+        let Some(mut formatter) = self.formatter.take() else { return Ok(Arc::new(raw)); };
+        let result = formatter.layout(self, row, raw);
+        self.formatter = Some(formatter);
+        result
+    }
+
+    fn reset_format(&mut self) {
+        self.formatter = self.formatter.as_ref().map(|f| Formatter::new(f.kind));
     }
 
     /// Reads the file in another encoding. Between encodings whose lines end
@@ -91,11 +115,13 @@ impl Doc {
         if enc == self.enc {
             return;
         }
+        self.reset_format();
         if enc.ascii_newlines() && self.enc.ascii_newlines() {
             self.enc = enc;
             return;
         }
         let mut d = Doc::new(self.len, enc);
+        d.formatter = self.formatter.take();
         for (&b, (data, _)) in &self.cache {
             d.insert(b, data.clone());
         }
@@ -111,6 +137,10 @@ impl Doc {
         }
         let mut grown = Doc::new(len, self.enc);
         let whole = Self::block_of(self.len) as usize; // blocks entirely within the old length
+        grown.formatter = self.formatter.take().map(|mut f| {
+            f.grow(whole as u64 * BLOCK as u64);
+            f
+        });
         for b in 0..whole.min(self.newlines.len()) {
             let nl = self.newlines[b];
             if nl == UNKNOWN {
@@ -183,6 +213,9 @@ impl Doc {
     pub fn insert(&mut self, b: u64, data: Arc<[u8]>) {
         if b >= self.n_blocks() || data.len() != self.block_len(b) {
             return; // the file changed size: not this document's block
+        }
+        if self.cache.get(&b).is_some_and(|(old, _)| old.as_ref() != data.as_ref()) {
+            self.reset_format();
         }
         self.count(b, &data);
         self.tick += 1;

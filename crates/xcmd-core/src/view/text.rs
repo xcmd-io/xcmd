@@ -6,6 +6,19 @@
 //! and a tab moves to the next multiple of [`TAB`] columns.
 
 use super::doc::{Doc, Missing};
+use std::ops::Range;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextError {
+    Read(Missing),
+    /// Formatting resumes on the next frame, without blocking the UI.
+    Pending,
+}
+
+impl From<Missing> for TextError {
+    fn from(value: Missing) -> Self { Self::Read(value) }
+}
 
 /// Columns between tab stops.
 pub const TAB: usize = 4;
@@ -17,6 +30,7 @@ pub const TAB: usize = 4;
 pub struct Cell {
     pub ch: char,
     pub at: u32,
+    pub synthetic: bool,
 }
 
 /// A row as shown: its cells, and where its line end starts.
@@ -31,12 +45,16 @@ pub struct RowLayout {
     pub content: u32,
     /// The row's length in bytes, its line end included.
     pub len: u32,
+    /// Display-only line starts within this source row.
+    pub breaks: Vec<usize>,
 }
 
 impl RowLayout {
     /// The first cell at or after `rel`, or `cells.len()` (the end).
     pub fn index_of(&self, rel: u32) -> usize {
-        self.cells.partition_point(|c| c.at < rel)
+        let mut i = self.cells.partition_point(|c| c.at < rel);
+        while self.cells.get(i).is_some_and(|c| c.synthetic) { i += 1; }
+        i
     }
 
     /// Where the cursor is when it is before cell `idx`.
@@ -46,8 +64,8 @@ impl RowLayout {
 
     /// The cursor position before `rel` in this row.
     pub fn prev(&self, rel: u32) -> Option<u32> {
-        let i = self.index_of(rel);
-        self.cells[..i].last().map(|c| c.at)
+        let i = self.cells.partition_point(|c| c.at < rel);
+        self.cells[..i].iter().rev().find(|c| !c.synthetic).map(|c| c.at)
     }
 
     /// The cursor position after `rel` in this row.
@@ -61,16 +79,54 @@ impl RowLayout {
 
     /// The screen lines it takes (`cols`: the wrapping width).
     pub fn lines(&self, cols: Option<usize>) -> usize {
-        screen_lines(self.cells.len(), cols)
+        if cols.is_none() { return self.breaks.len() + 1; }
+        let mut start = 0;
+        self.breaks.iter().copied().chain(std::iter::once(self.cells.len())).map(|end| {
+            let n = screen_lines(end - start, cols);
+            start = end;
+            n
+        }).sum()
     }
 
     /// The screen line the cursor before cell `idx` is on. At the end of a
     /// row that fills its last line, that is the last line, not one more.
     pub fn line_of(&self, idx: usize, cols: Option<usize>) -> usize {
-        match cols {
-            Some(c) if c > 0 => (idx / c).min(self.lines(cols) - 1),
-            _ => 0,
+        if cols.is_none() { return self.breaks.partition_point(|&start| start <= idx); }
+        let mut start = 0;
+        let mut line = 0;
+        for end in self.breaks.iter().copied().chain(std::iter::once(self.cells.len())) {
+            let n = screen_lines(end - start, cols);
+            if idx < end || end == self.cells.len() {
+                return line + match cols {
+                    Some(c) if c > 0 => ((idx.saturating_sub(start)) / c).min(n - 1),
+                    _ => 0,
+                };
+            }
+            line += n;
+            start = end;
         }
+        line.saturating_sub(1)
+    }
+
+    pub fn line_range(&self, mut line: usize, cols: Option<usize>) -> Range<usize> {
+        if cols.is_none() {
+            if line > self.breaks.len() { return self.cells.len()..self.cells.len(); }
+            let start = if line == 0 { 0 } else { self.breaks[line - 1] };
+            return start..self.breaks.get(line).copied().unwrap_or(self.cells.len());
+        }
+        let mut start = 0;
+        for end in self.breaks.iter().copied().chain(std::iter::once(self.cells.len())) {
+            let n = screen_lines(end - start, cols);
+            if line < n {
+                return match cols {
+                    Some(c) if c > 0 => (start + line * c).min(end)..(start + (line + 1) * c).min(end),
+                    _ => start..end,
+                };
+            }
+            line -= n;
+            start = end;
+        }
+        self.cells.len()..self.cells.len()
     }
 }
 
@@ -97,14 +153,14 @@ pub fn layout(doc: &Doc, bytes: &[u8]) -> RowLayout {
         match c {
             '\t' => {
                 let n = TAB - cells.len() % TAB;
-                cells.extend(std::iter::repeat_n(Cell { ch: ' ', at }, n));
+                cells.extend(std::iter::repeat_n(Cell { ch: ' ', at, synthetic: false }, n));
             }
             '\u{FEFF}' if cells.is_empty() => {} // a byte order mark
-            c if c.is_control() => cells.push(Cell { ch: '·', at }),
-            ch => cells.push(Cell { ch, at }),
+            c if c.is_control() => cells.push(Cell { ch: '·', at, synthetic: false }),
+            ch => cells.push(Cell { ch, at, synthetic: false }),
         }
     });
-    RowLayout { cells, content: content as u32, len: bytes.len() as u32 }
+    RowLayout { cells, content: content as u32, len: bytes.len() as u32, breaks: Vec::new() }
 }
 
 /// A row's text as shown (see [`layout`]).
@@ -141,16 +197,17 @@ pub fn row_text(doc: &mut Doc, row: u64) -> Result<Vec<char>, Missing> {
 }
 
 /// The layout of the row starting at `row`.
-pub fn row_layout(doc: &mut Doc, row: u64) -> Result<RowLayout, Missing> {
+pub fn row_layout(doc: &mut Doc, row: u64) -> Result<Arc<RowLayout>, TextError> {
     let bytes = row_bytes(doc, row)?;
-    Ok(layout(doc, &bytes))
+    let raw = layout(doc, &bytes);
+    doc.format_layout(row, raw)
 }
 
-fn row_lines(doc: &mut Doc, row: u64, cols: Option<usize>) -> Result<usize, Missing> {
-    if cols.is_none() {
+fn row_lines(doc: &mut Doc, row: u64, cols: Option<usize>) -> Result<usize, TextError> {
+    if cols.is_none() && !doc.is_formatted() {
         return Ok(1);
     }
-    Ok(screen_lines(row_text(doc, row)?.len(), cols))
+    Ok(row_layout(doc, row)?.lines(cols))
 }
 
 /// Where scrolling got to.
@@ -159,7 +216,7 @@ pub struct Scrolled {
     pub pos: TextPos,
     /// Lines not scrolled yet, because `missing` has to be read first.
     pub left: i64,
-    pub missing: Option<Missing>,
+    pub missing: Option<TextError>,
 }
 
 /// Moves `pos` by `delta` screen lines (down if positive), stopping at the
@@ -169,7 +226,7 @@ pub fn scroll(doc: &mut Doc, mut pos: TextPos, mut delta: i64, cols: Option<usiz
     while delta > 0 {
         let lines = match row_lines(doc, pos.row, cols) {
             Ok(n) => n,
-            Err(m) => return stop(pos, delta, m),
+            Err(m) => return stop(pos, delta, m.into()),
         };
         if pos.sub + 1 < lines {
             pos.sub += 1;
@@ -177,7 +234,7 @@ pub fn scroll(doc: &mut Doc, mut pos: TextPos, mut delta: i64, cols: Option<usiz
             match doc.next_row(pos.row) {
                 Ok(Some(next)) => pos = TextPos { row: next, sub: 0 },
                 Ok(None) => break, // the last line
-                Err(m) => return stop(pos, delta, m),
+                Err(m) => return stop(pos, delta, m.into()),
             }
         }
         delta -= 1;
@@ -189,10 +246,10 @@ pub fn scroll(doc: &mut Doc, mut pos: TextPos, mut delta: i64, cols: Option<usiz
             match doc.prev_row(pos.row) {
                 Ok(Some(prev)) => match row_lines(doc, prev, cols) {
                     Ok(n) => pos = TextPos { row: prev, sub: n - 1 },
-                    Err(m) => return stop(pos, delta, m),
+                    Err(m) => return stop(pos, delta, m.into()),
                 },
                 Ok(None) => break, // the first line
-                Err(m) => return stop(pos, delta, m),
+                Err(m) => return stop(pos, delta, m.into()),
             }
         }
         delta += 1;
@@ -201,7 +258,7 @@ pub fn scroll(doc: &mut Doc, mut pos: TextPos, mut delta: i64, cols: Option<usiz
 }
 
 /// The top that shows the end of the file at the bottom of `visible` lines.
-pub fn last_page(doc: &mut Doc, visible: usize, cols: Option<usize>) -> Result<TextPos, Missing> {
+pub fn last_page(doc: &mut Doc, visible: usize, cols: Option<usize>) -> Result<TextPos, TextError> {
     if doc.is_empty() {
         return Ok(TextPos::default());
     }
@@ -237,7 +294,7 @@ pub struct Place {
 }
 
 /// The row `x` is in, its layout, and `x` within it (at most its text's end).
-fn locate(doc: &mut Doc, x: u64) -> Result<(u64, RowLayout, u32), Missing> {
+fn locate(doc: &mut Doc, x: u64) -> Result<(u64, Arc<RowLayout>, u32), TextError> {
     let row = doc.row_start(x)?;
     let lay = row_layout(doc, row)?;
     let rel = ((x.saturating_sub(row)) as u32).min(lay.content);
@@ -245,34 +302,26 @@ fn locate(doc: &mut Doc, x: u64) -> Result<(u64, RowLayout, u32), Missing> {
 }
 
 /// Where the cursor at offset `x` is shown.
-pub fn place(doc: &mut Doc, x: u64, cols: Option<usize>) -> Result<Place, Missing> {
+pub fn place(doc: &mut Doc, x: u64, cols: Option<usize>) -> Result<Place, TextError> {
     let (row, lay, rel) = locate(doc, x)?;
     let idx = lay.index_of(rel);
     let line = lay.line_of(idx, cols);
-    let col = idx - line * cols.unwrap_or(0);
+    let col = idx - lay.line_range(line, cols).start;
     Ok(Place { pos: TextPos { row, sub: line }, col })
 }
 
 /// The cursor offset at column `col` of screen line `pos` (the nearest
 /// position on that line).
-pub fn offset_in(doc: &mut Doc, pos: TextPos, col: usize, cols: Option<usize>) -> Result<u64, Missing> {
+pub fn offset_in(doc: &mut Doc, pos: TextPos, col: usize, cols: Option<usize>) -> Result<u64, TextError> {
     let lay = row_layout(doc, pos.row)?;
-    let n = lay.cells.len();
-    let idx = match cols {
-        Some(c) if c > 0 => {
-            let start = (pos.sub * c).min(n);
-            let end = ((pos.sub + 1) * c).min(n);
-            // On a line that wraps on, its end is the next line's start.
-            let last = if end < n { end - 1 } else { end };
-            (start + col).min(last)
-        }
-        _ => col.min(n),
-    };
+    let range = lay.line_range(pos.sub, cols);
+    let last = if range.end < lay.cells.len() { range.end.saturating_sub(1) } else { range.end };
+    let idx = (range.start + col).min(last);
     Ok(pos.row + u64::from(lay.rel_at(idx)))
 }
 
 /// The cursor offset before `x` (on the line before, at the start of a line).
-pub fn left(doc: &mut Doc, x: u64) -> Result<u64, Missing> {
+pub fn left(doc: &mut Doc, x: u64) -> Result<u64, TextError> {
     let (row, lay, rel) = locate(doc, x)?;
     if let Some(r) = lay.prev(rel) {
         return Ok(row + u64::from(r));
@@ -285,7 +334,7 @@ pub fn left(doc: &mut Doc, x: u64) -> Result<u64, Missing> {
 }
 
 /// The cursor offset after `x` (on the next line, at the end of a line).
-pub fn right(doc: &mut Doc, x: u64) -> Result<u64, Missing> {
+pub fn right(doc: &mut Doc, x: u64) -> Result<u64, TextError> {
     let (row, lay, rel) = locate(doc, x)?;
     if let Some(r) = lay.next(rel) {
         return Ok(row + u64::from(r));
@@ -311,7 +360,7 @@ fn class(c: char) -> u8 {
 
 /// Ctrl+→: the start of the next word after `x` (past the word and the
 /// spaces after it); at a line's end, the next line's start.
-pub fn word_right(doc: &mut Doc, x: u64) -> Result<u64, Missing> {
+pub fn word_right(doc: &mut Doc, x: u64) -> Result<u64, TextError> {
     let (row, lay, rel) = locate(doc, x)?;
     let (cells, mut i) = (&lay.cells, lay.index_of(rel));
     if i >= cells.len() {
@@ -331,7 +380,7 @@ pub fn word_right(doc: &mut Doc, x: u64) -> Result<u64, Missing> {
 
 /// Ctrl+←: the start of the word before `x` (back over spaces, then the
 /// word); at a line's start, the previous line's end.
-pub fn word_left(doc: &mut Doc, x: u64) -> Result<u64, Missing> {
+pub fn word_left(doc: &mut Doc, x: u64) -> Result<u64, TextError> {
     let (row, lay, rel) = locate(doc, x)?;
     let (cells, mut i) = (&lay.cells, lay.index_of(rel));
     if i == 0 {
@@ -346,18 +395,19 @@ pub fn word_left(doc: &mut Doc, x: u64) -> Result<u64, Missing> {
             i -= 1;
         }
     }
-    Ok(row + u64::from(lay.rel_at(i)))
+    let result = row + u64::from(lay.rel_at(i));
+    if result == x { left(doc, x) } else { Ok(result) }
 }
 
 /// The start and the end of the text of the line `x` is in.
-pub fn line_bounds(doc: &mut Doc, x: u64) -> Result<(u64, u64), Missing> {
+pub fn line_bounds(doc: &mut Doc, x: u64) -> Result<(u64, u64), TextError> {
     let (row, lay, _) = locate(doc, x)?;
     Ok((row + u64::from(lay.rel_at(0)), row + u64::from(lay.content)))
 }
 
 /// The cursor offset `lines` screen lines below (above, if negative) `x`, at
 /// column `goal` where the line is long enough.
-pub fn vertical(doc: &mut Doc, x: u64, lines: i64, goal: usize, cols: Option<usize>) -> Result<u64, Missing> {
+pub fn vertical(doc: &mut Doc, x: u64, lines: i64, goal: usize, cols: Option<usize>) -> Result<u64, TextError> {
     let at = place(doc, x, cols)?;
     let s = scroll(doc, at.pos, lines, cols);
     if let Some(m) = s.missing {
@@ -372,7 +422,7 @@ pub fn vertical(doc: &mut Doc, x: u64, lines: i64, goal: usize, cols: Option<usi
 }
 
 /// The end of the text of the file's last line.
-pub fn end_of_text(doc: &mut Doc) -> Result<u64, Missing> {
+pub fn end_of_text(doc: &mut Doc) -> Result<u64, TextError> {
     if doc.is_empty() {
         return Ok(0);
     }
@@ -529,12 +579,12 @@ mod tests {
         let mut d = Doc::new(data.len() as u64, Encoding::Utf8);
         d.insert(0, data[..BLOCK].into());
         let s = scroll(&mut d, TextPos::default(), 1000, None);
-        assert_eq!(s.missing, Some(Missing(1)));
+        assert_eq!(s.missing, Some(TextError::Read(Missing(1))));
         assert_eq!(s.pos.row, 655 * 100, "got as far as block 0 allows");
         assert_eq!(s.left, 1000 - 655);
         d.insert(1, data[BLOCK..2 * BLOCK].into());
         let s = scroll(&mut d, s.pos, s.left, None);
         assert_eq!((s.pos.row, s.missing), (1000 * 100, None), "and on from there");
-        assert_eq!(last_page(&mut d, 10, None), Err(Missing(3)));
+        assert_eq!(last_page(&mut d, 10, None), Err(TextError::Read(Missing(3))));
     }
 }

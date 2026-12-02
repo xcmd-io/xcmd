@@ -596,7 +596,7 @@ mod tests {
 
     #[test]
     fn cells_take_their_spans_colours() {
-        let cells: Vec<Cell> = "ab\u{0}cd".chars().enumerate().map(|(i, ch)| Cell { ch, at: i as u32 }).collect();
+        let cells: Vec<Cell> = "ab\u{0}cd".chars().enumerate().map(|(i, ch)| Cell { ch, at: i as u32, synthetic: false }).collect();
         let red = Some(Color32::RED);
         let spans = [Span { at: 0, color: None, italic: false }, Span { at: 2, color: red, italic: false }];
         let job = layout(&cells, &spans, &FontId::monospace(13.0), Color32::WHITE);

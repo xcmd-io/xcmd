@@ -22,6 +22,7 @@ pub mod detect;
 pub mod doc;
 pub mod encoding;
 pub mod fenwick;
+pub mod format;
 pub mod goto;
 pub mod loader;
 pub mod search;
