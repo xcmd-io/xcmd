@@ -3293,6 +3293,22 @@ impl XcmdApp {
     /// F3: the file under the cursor in a viewer window. With the quick
     /// view open, its file goes to a window instead (and the quick view closes).
     fn view_command(&mut self, ctx: &egui::Context) {
+        if self.pane.is_none() && self.compared(self.panel(self.active).uid) {
+            let pair = self.panel(self.active).pair_at(self.panel(self.active).cursor);
+            if pair.is_some_and(|p| !p.is_dir) {
+                let targets = [self.cursor_target(0), self.cursor_target(1)];
+                if let Some(text) = targets.iter().find_map(|t| match t {
+                    viewer::Target::Note { text, .. } => Some(text.clone()),
+                    _ => None,
+                }) { return self.toast(text); }
+                self.next_prompt += 1;
+                self.palette.close();
+                self.status.close();
+                self.viewers.push(ViewerWindow::comparing(ctx, self.next_prompt, targets));
+                self.announce("Comparing files: left before, right after");
+                return;
+            }
+        }
         let target = match self.pane.as_ref() {
             Some(p) => p.viewer.target().clone(),
             None => self.cursor_target(self.active),
@@ -10471,6 +10487,44 @@ mod key_tests {
         assert!(transfer_check(Op::Move, &rules, "/", "", &names, &folders, "", Some("papers"), true).is_ok());
         assert!(transfer_check(Op::Move, &rules, "/", "", &names, &folders, "/docs/sub", Some("docs"), true).is_err());
         assert!(transfer_check(Op::Move, &rules, "/", "/a", &names, &folders, "", Some("docs"), true).is_ok());
+    }
+
+    #[test]
+    fn compare_f3_opens_the_pair_from_either_side_including_blank_rows() {
+        let before = tempfile::tempdir().unwrap();
+        let after = tempfile::tempdir().unwrap();
+        std::fs::write(before.path().join("both.txt"), "old\n").unwrap();
+        std::fs::write(after.path().join("both.txt"), "new\n").unwrap();
+        std::fs::write(after.path().join("only-right.txt"), "added\n").unwrap();
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local-files")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.navigate(0, before.path().to_str().unwrap().into(), None);
+        app.navigate(1, after.path().to_str().unwrap().into(), None);
+        finish_requests(&mut app);
+        app.toggle_compare();
+        for (name, active) in [("both.txt", 1), ("only-right.txt", 0)] {
+            app.active = active;
+            let row = app.panel(active).compare.as_ref().unwrap().pairs.find(name, false).unwrap() + 1;
+            app.panel_mut(active).set_cursor_row(row);
+            app.sync_compare();
+            let windows = app.viewers.len();
+            app.view_command(&ctx);
+            assert_eq!(app.viewers.len(), windows + 1);
+            let target = app.viewers.last().unwrap().viewer.target();
+            if active == 1 {
+                assert!(matches!(target, viewer::Target::File { path, .. } if path == before.path().join(name).to_str().unwrap()),
+                    "the left file is before even when F3 is pressed in the right panel");
+            } else {
+                assert_eq!(target, &viewer::Target::Nothing, "the missing left side is empty, not an unreadable file");
+            }
+        }
+        app.end_compare();
+        app.active = 1;
+        assert!(app.panel_mut(1).select_name("both.txt"));
+        app.view_command(&ctx);
+        assert!(matches!(app.viewers.last().unwrap().viewer.target(), viewer::Target::File { path, .. }
+            if path == after.path().join("both.txt").to_str().unwrap()), "ordinary F3 still opens only the active file");
     }
 
     #[test]

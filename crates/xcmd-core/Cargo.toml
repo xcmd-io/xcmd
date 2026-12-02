@@ -22,6 +22,7 @@ fs2 = "0.4"
 toml = "0.9"
 # Compare mode pairs names in composed form (macOS may keep them decomposed).
 unicode-normalization = "0.1.26"
+similar = { version = "2", default-features = false }
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", target_os = "redox"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }

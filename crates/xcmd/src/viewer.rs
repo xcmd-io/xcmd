@@ -37,6 +37,8 @@ use crate::highlight::{self, Highlight};
 use crate::picture::{self, Decoder};
 use crate::theme::Theme;
 
+mod compare;
+
 const HEADER_H: f32 = 38.0;
 /// The search bar's height: a footer's, like the list's search box.
 const FIND_H: f32 = 26.0;
@@ -1373,7 +1375,7 @@ impl Viewer {
                     None
                 }
                 Key::F => {
-                    self.toggle_format();
+                    self.toggle_format(self.format_kind.is_some());
                     None
                 }
                 Key::E => {
@@ -1438,8 +1440,8 @@ impl Viewer {
         self.hscroll = 0;
     }
 
-    fn toggle_format(&mut self) {
-        if self.mode == Mode::Text && self.format_kind.is_some() {
+    fn toggle_format(&mut self, supported: bool) {
+        if self.mode == Mode::Text && supported {
             self.format = !self.format;
             self.top.sub = 0;
             self.hscroll = 0;
@@ -1450,6 +1452,28 @@ impl Viewer {
         match error {
             TextError::Read(m) => want.push(m.0),
             TextError::Pending => self.format_waiting = true,
+        }
+    }
+
+    fn detect_format(&mut self, view: &Arc<FileView>, doc: &mut Doc, version: u64, change: Change) {
+        let source = (Arc::as_ptr(view) as usize, version, doc.encoding(), self.shown_name());
+        if self.format_source.as_ref() == Some(&source) { return; }
+        let same_prefix = change == Change::Grew && self.format_source.as_ref()
+            .is_some_and(|old| (old.0, old.2, &old.3) == (source.0, source.2, &source.3));
+        if same_prefix { self.format_source = Some(source); return; }
+        self.format_kind = highlight::language_of_name(&source.3).as_deref().and_then(FormatKind::language);
+        self.format_source = None;
+        if self.format_kind.is_some() {
+            self.format_source = Some(source);
+        } else if let Ok(bytes) = doc.bytes(0, doc.len().min(512)) {
+            let head = doc.encoding().decode(&bytes);
+            let head = head.trim_start_matches('\u{FEFF}').trim_start();
+            if head.starts_with("<?xml") { self.format_kind = Some(FormatKind::Xml); }
+            else if head.get(..14).is_some_and(|s| s.eq_ignore_ascii_case("<!doctype html"))
+                || head.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("<html"))
+            { self.format_kind = Some(FormatKind::Html); }
+            else if head.starts_with(['{', '[']) { self.format_kind = Some(FormatKind::Json); }
+            self.format_source = Some(source);
         }
     }
 
@@ -1526,29 +1550,7 @@ impl Viewer {
                         self.asked.clear();
                     }
                 }
-                let source = (Arc::as_ptr(v) as usize, *version, doc.encoding(), self.shown_name());
-                if self.format_source.as_ref() != Some(&source) {
-                    let same_prefix = *change == Change::Grew && self.format_source.as_ref()
-                        .is_some_and(|old| (old.0, old.2, &old.3) == (source.0, source.2, &source.3));
-                    if same_prefix {
-                        self.format_source = Some(source);
-                        return Some(doc.encoding());
-                    }
-                    self.format_kind = highlight::language_of_name(&source.3).as_deref().and_then(FormatKind::language);
-                    self.format_source = None;
-                    if self.format_kind.is_some() {
-                        self.format_source = Some(source);
-                    } else if let Ok(bytes) = doc.bytes(0, doc.len().min(512)) {
-                        let head = doc.encoding().decode(&bytes);
-                        let head = head.trim_start_matches('\u{FEFF}').trim_start();
-                        if head.starts_with("<?xml") { self.format_kind = Some(FormatKind::Xml); }
-                        else if head.get(..14).is_some_and(|s| s.eq_ignore_ascii_case("<!doctype html"))
-                            || head.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("<html"))
-                        { self.format_kind = Some(FormatKind::Html); }
-                        else if head.starts_with(['{', '[']) { self.format_kind = Some(FormatKind::Json); }
-                        self.format_source = Some(source);
-                    }
-                }
+                self.detect_format(v, doc, *version, *change);
                 Some(doc.encoding())
             }
             _ => None,
@@ -1587,6 +1589,27 @@ impl Viewer {
             let about = [left.as_str(), right.as_str()].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(", ");
             ui.ctx().accesskit_node_builder(node, |b| b.set_description(about));
         }
+        self.footer(ui, footer, theme, shown_encoding, detected, left, right);
+        self.a11y_focus(ui.ctx());
+        // The text of a key comes in the same frame as the key (before or
+        // after it): neither of these lasts into the next.
+        self.just_typed = None;
+        self.after_alt = false;
+        actions
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn footer(
+        &mut self,
+        ui: &mut Ui,
+        footer: Rect,
+        theme: &Theme,
+        shown_encoding: Option<Encoding>,
+        detected: Option<Detected>,
+        left: String,
+        right: String,
+    ) {
+        let painter = ui.painter().clone();
         let left = match &self.notice {
             Some((text, at)) if at.elapsed() < NOTICE => {
                 ui.ctx().request_repaint_after(NOTICE.saturating_sub(at.elapsed()));
@@ -1641,12 +1664,6 @@ impl Viewer {
             Some(d) if text_file => self.encoding_menu(ui.ctx(), theme, d.encoding),
             _ => self.enc_menu = None,
         }
-        self.a11y_focus(ui.ctx());
-        // The text of a key comes in the same frame as the key (before or
-        // after it): neither of these lasts into the next.
-        self.just_typed = None;
-        self.after_alt = false;
-        actions
     }
 
     /// The search bar: the field, Match case, ↑ ↓ (the match before /
@@ -1786,6 +1803,21 @@ impl Viewer {
         is_image: bool,
         actions: &mut Vec<Action>,
     ) {
+        let x = self.header_controls(ui, header, look, has_file, is_image, self.format_kind.is_some(), actions);
+        self.header_name(ui, header, look, x);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn header_controls(
+        &mut self,
+        ui: &mut Ui,
+        header: Rect,
+        look: &Look<'_>,
+        has_file: bool,
+        is_image: bool,
+        format_supported: bool,
+        actions: &mut Vec<Action>,
+    ) -> f32 {
         let theme = look.theme;
         let painter = ui.painter().clone();
         let mut x = header.right() - 8.0;
@@ -1817,12 +1849,12 @@ impl Viewer {
         if wrap {
             self.toggle_wrap();
         }
-        let can_format = can_wrap && self.format_kind.is_some();
+        let can_format = can_wrap && format_supported;
         let (r, format) = header_button(ui, theme, id.with("format"), &mut x, y, 58.0,
             self.format && can_format, can_format, "Format JSON, XML, HTML, CSS, JS/JSX or TS/TSX (display only) (F)",
             Ak::Toggle(self.format && can_format));
         label(r, "Format", can_format);
-        if format { self.toggle_format(); }
+        if format { self.toggle_format(format_supported); }
         x -= 6.0;
         let kind = self.shown_kind();
         let image_mode = self.mode == Mode::Image;
@@ -1845,13 +1877,21 @@ impl Viewer {
         if image {
             self.set_mode(Mode::Image, kind);
         }
+        x
+    }
+
+    fn header_name(&self, ui: &mut Ui, header: Rect, look: &Look<'_>, right: f32) {
+        let theme = look.theme;
+        let painter = ui.painter().clone();
+        let y = header.center().y;
+        let id = egui::Id::unique(("xcmd-viewer-header", self.uid)).with("path");
         let name = match &self.target {
             Target::File { name, .. } | Target::RemoteFile { name, .. } => name.as_str(),
             Target::Note { title, .. } => title.as_str(),
             Target::Nothing => "",
         };
         let color = if look.focused || look.in_window { theme.text } else { theme.muted };
-        let max_w = (x - header.left() - 20.0).max(30.0);
+        let max_w = (right - header.left() - 20.0).max(30.0);
         // (A name from search results has a path in it: shortened from the
         // start, as paths are.)
         let sep = match &self.target {
@@ -1869,7 +1909,7 @@ impl Viewer {
             Target::File { path, .. } | Target::RemoteFile { path, .. } => path.as_str(),
             _ => {
                 if cut {
-                    ui.interact(name_rect, id.with("path"), Sense::hover()).on_hover_text(name);
+                    ui.interact(name_rect, id, Sense::hover()).on_hover_text(name);
                 }
                 return;
             }
@@ -1885,7 +1925,7 @@ impl Viewer {
                 painter.galley(at, galley, theme.muted);
             }
         }
-        ui.interact(hover, id.with("path"), Sense::hover()).on_hover_text(path);
+        ui.interact(hover, id, Sense::hover()).on_hover_text(path);
     }
 
     /// The mouse wheel over the viewer: 3 lines a notch; sideways scrolls
@@ -1989,13 +2029,45 @@ impl Viewer {
         self.visible = visible;
         let p = painter.with_clip_rect(body.intersect(painter.clip_rect()));
         let mut want = if self.format_source.is_none() && !doc.is_empty() { vec![0] } else { Vec::new() };
-        if self.ops.contains(&Op::Copy) {
-            self.ops.retain(|o| *o != Op::Copy);
-            self.start_copy(view, doc, &detected);
-        }
         let len = doc.len();
         self.caret = self.caret.min(len);
         self.anchor = self.anchor.min(len);
+        self.file_ops(ui.ctx(), view, doc, &detected);
+        let position = match self.mode {
+            Mode::Text => self.text_body(ui, &p, doc, content, track, htrack, char_w, &font, theme, &mut want),
+            Mode::Hex => self.hex_body(ui, &p, doc, content, track, char_w, &font, theme, &mut want),
+            Mode::Image => String::new(), // see `image_body`
+        };
+        let mut left = match self.mode {
+            // "Text · <encoding button>" come first (see `show`).
+            Mode::Text => {
+                let mut l = fmt::size(doc.len());
+                if let Some(e) = error.as_deref() {
+                    l.push_str(&format!("  ·  {e}"));
+                }
+                l
+            }
+            _ => describe(&detected, doc.encoding(), self.mode, doc.len(), error.as_deref()),
+        };
+        let (s, e) = self.selection();
+        if s < e {
+            left.push_str(&format!("  ·  {} selected", fmt::size(e - s)));
+        }
+        drop(state);
+        // Repeated requests only when something new is wanted.
+        if self.format_waiting { ui.ctx().request_repaint(); }
+        if want != self.asked {
+            self.loader.want(view, want.clone());
+            self.asked = want;
+        }
+        (left, position)
+    }
+
+    fn file_ops(&mut self, ctx: &egui::Context, view: &Arc<FileView>, doc: &mut Doc, detected: &Detected) {
+        if self.ops.contains(&Op::Copy) {
+            self.ops.retain(|o| *o != Op::Copy);
+            self.start_copy(view, doc, detected);
+        }
         // Search: the selection into the field when it opens; searches
         // asked for; one that ended.
         let (s, e) = self.selection();
@@ -2025,40 +2097,12 @@ impl Viewer {
                 self.start_find(view, doc, dir, from_origin);
             }
         }
-        self.poll_find(ui.ctx());
+        self.poll_find(ctx);
         if self.ops.contains(&Op::Go) {
             self.ops.retain(|o| *o != Op::Go);
             self.start_goto(view, doc);
         }
-        self.poll_goto(ui.ctx());
-        let position = match self.mode {
-            Mode::Text => self.text_body(ui, &p, doc, content, track, htrack, char_w, &font, theme, &mut want),
-            Mode::Hex => self.hex_body(ui, &p, doc, content, track, char_w, &font, theme, &mut want),
-            Mode::Image => String::new(), // see `image_body`
-        };
-        let mut left = match self.mode {
-            // "Text · <encoding button>" come first (see `show`).
-            Mode::Text => {
-                let mut l = fmt::size(doc.len());
-                if let Some(e) = error.as_deref() {
-                    l.push_str(&format!("  ·  {e}"));
-                }
-                l
-            }
-            _ => describe(&detected, doc.encoding(), self.mode, doc.len(), error.as_deref()),
-        };
-        let (s, e) = self.selection();
-        if s < e {
-            left.push_str(&format!("  ·  {} selected", fmt::size(e - s)));
-        }
-        drop(state);
-        // Repeated requests only when something new is wanted.
-        if self.format_waiting { ui.ctx().request_repaint(); }
-        if want != self.asked {
-            self.loader.want(view, want.clone());
-            self.asked = want;
-        }
-        (left, position)
+        self.poll_goto(ctx);
     }
 
     /// Image mode: the image, fitted to the view or zoomed; the wheel zooms
@@ -3798,6 +3842,7 @@ pub(crate) fn pop_out_icon(p: &egui::Painter, c: egui::Pos2, color: Color32) {
 pub struct ViewerWindow {
     pub win: DialogWindow,
     pub viewer: Viewer,
+    comparison: Option<compare::Comparison>,
 }
 
 impl ViewerWindow {
@@ -3809,12 +3854,22 @@ impl ViewerWindow {
         let win = DialogWindow::new(ctx, n, title).resizable(vec2(920.0, 660.0), vec2(420.0, 240.0)).standalone();
         let mut viewer = Viewer::new(ctx);
         viewer.follow(target);
-        ViewerWindow { win, viewer }
+        ViewerWindow { win, viewer, comparison: None }
+    }
+
+    pub fn comparing(ctx: &egui::Context, n: u64, targets: [Target; 2]) -> Self {
+        let [left, right] = targets;
+        let win = DialogWindow::new(ctx, n, "Compare files — Cross Commander".to_owned())
+            .resizable(vec2(1200.0, 720.0), vec2(640.0, 300.0)).standalone();
+        let mut viewer = Viewer::new(ctx);
+        viewer.follow(left);
+        Self { win, viewer, comparison: Some(compare::Comparison::new(ctx, right)) }
     }
 
     /// Shows the window for this frame; false when it is to close.
     pub fn show(&mut self, ctx: &egui::Context, env: &WindowEnv<'_>) -> bool {
         let viewer = &mut self.viewer;
+        let comparison = &mut self.comparison;
         let theme = env.theme;
         let shown = self.win.show(ctx, env, |ui, own_window| {
             let mut close = false;
@@ -3823,7 +3878,10 @@ impl ViewerWindow {
             if own_window {
                 let mut actions = Vec::new();
                 ui.input_mut(|i| {
-                    i.events.retain(|e| match viewer.input(e, true) {
+                    i.events.retain(|e| match match comparison {
+                        Some(compare) => compare.input(viewer, e),
+                        None => viewer.input(e, true),
+                    } {
                         Some(a) => {
                             actions.extend(a);
                             false
@@ -3833,8 +3891,10 @@ impl ViewerWindow {
                 });
                 close |= actions.contains(&Action::Close);
             }
-            let look = Look { theme, focused: true, in_window: true, attached: None };
-            close |= viewer.show(ui, look).contains(&Action::Close);
+            close |= match comparison {
+                Some(compare) => compare.show(viewer, ui, theme),
+                None => viewer.show(ui, Look { theme, focused: true, in_window: true, attached: None }).contains(&Action::Close),
+            };
             close
         });
         !(shown.close_requested || shown.inner.unwrap_or(false))

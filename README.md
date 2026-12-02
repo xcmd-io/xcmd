@@ -503,6 +503,37 @@ The viewer also supports S3 and other plugins that advertise `read`. Remote
 reads use a version token so changes are reported rather than mixing bytes
 from different versions. Image mode reads the whole image up to its size limit.
 
+### Comparing files
+
+In directory compare mode (`Shift+F2`), **F3** opens the selected pair in a
+comparison viewer: the left file is *before*, the right file *after*. A file
+present on only one side is compared with an empty side, including when F3
+is pressed on the blank panel row.
+
+**Text** and **Hex** offer **Side by side** and **Inline** layouts. Matching
+lines stay aligned; removed lines are marked `−`, added lines `+`. Inline
+shows the removed lines before the added lines in each changed group. Hex
+compares 16-byte rows. Scrolling and the Text/Hex/Image, Wrap and Format
+controls are shared. **Image** always shows both images side by side, with
+the usual per-image zoom and pan.
+
+The single toolbar shows the active file's name and path, then **Side by side**
+and **Inline**, followed by the ordinary viewer's controls. Click a side or
+press `Tab` to switch the active file.
+
+**Format** (`F`) also changes what is compared: the formatted display lines
+are compared, so differences removed by formatting no longer appear as
+changes. Turning it off compares the original display lines again. Neither
+file is rewritten. Click a side or press `Tab` to choose where selection,
+copy, search (`/`, `Ctrl+F`, `F7`), Go to and encoding changes apply; copying
+still returns that side's original bytes.
+
+Unlike the ordinary lazy single-file viewer, building a text/hex diff reads
+both files in the background and retains their display lines and alignment
+in memory. Switching modes or formatting rebuilds the comparison; changes
+to local files also trigger a rebuild. Opening and comparison errors are
+shown rather than treating an unreadable file as an empty one.
+
 ## Selecting
 
 Commands that work on items (Delete for now) act on the selected items, or,
@@ -590,6 +621,9 @@ being *before* and the right one *after*. `Shift+F2` again ends it.
   not on the other side creates it first (the dialog says so). *Compare: select differences* selects, on
   each side, what is only there or newer there (items that differ only in
   size are left out).
+* `F3` compares the selected files in the [comparison viewer](#comparing-files),
+  including a file present on only one side. Ordinary F3 outside compare
+  mode and `Shift+F3` quick view keep their usual behavior.
 * The bar below the panels shows both folders, where you are below them, how
   many items are new, deleted, changed and the same, *Only differences* (hides
   the items that are the same) and *Ignore 1 h*, and × to end compare mode.
