@@ -39,6 +39,36 @@ pub const CACHE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_ROW_BYTES: f64 = 80.0;
 const UNKNOWN: u32 = u32::MAX;
 
+/// How the lines read so far end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineEnds {
+    Lf,
+    Crlf,
+    /// Some with `CRLF`, some with `LF`.
+    Mixed,
+}
+
+impl LineEnds {
+    /// From how many lines end with `CRLF` and with `LF`; `None` if neither.
+    pub fn of(crlf: u64, lf: u64) -> Option<Self> {
+        match (crlf > 0, lf > 0) {
+            (true, true) => Some(LineEnds::Mixed),
+            (true, false) => Some(LineEnds::Crlf),
+            (false, true) => Some(LineEnds::Lf),
+            (false, false) => None,
+        }
+    }
+
+    /// As status bars show it.
+    pub fn label(self) -> &'static str {
+        match self {
+            LineEnds::Lf => "LF",
+            LineEnds::Crlf => "CRLF",
+            LineEnds::Mixed => "Mixed",
+        }
+    }
+}
+
 /// The block that has to be read before the answer is known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Missing(pub u64);
@@ -57,6 +87,10 @@ pub struct Doc {
     rows: Fenwick,
     /// Per block: newlines, if read.
     lines: Fenwick,
+    /// Per block read: lines ending with `CRLF` and with `LF` alone; and
+    /// their sums.
+    ends: Vec<(u32, u32)>,
+    total_ends: (u64, u64),
     total_known_bytes: u64,
     total_known_rows: u64,
     /// The last block was read and ends with a newline.
@@ -76,6 +110,8 @@ impl Doc {
             known_bytes: Fenwick::new(n),
             rows: Fenwick::new(n),
             lines: Fenwick::new(n),
+            ends: vec![(0, 0); n],
+            total_ends: (0, 0),
             total_known_bytes: 0,
             total_known_rows: 0,
             ends_with_newline: false,
@@ -152,6 +188,10 @@ impl Doc {
             grown.known_bytes.add(b, BLOCK as u64);
             grown.rows.add(b, weight);
             grown.lines.add(b, u64::from(nl));
+            let ends = self.ends[b];
+            grown.ends[b] = ends;
+            grown.total_ends.0 += u64::from(ends.0);
+            grown.total_ends.1 += u64::from(ends.1);
             grown.total_known_bytes += BLOCK as u64;
             grown.total_known_rows += weight;
         }
@@ -242,6 +282,10 @@ impl Doc {
         self.known_bytes.add(b as usize, data.len() as u64);
         self.rows.add(b as usize, weight);
         self.lines.add(b as usize, u64::from(nl));
+        let ends = self.enc.count_line_ends(data);
+        self.ends[b as usize] = ends;
+        self.total_ends.0 += u64::from(ends.0);
+        self.total_ends.1 += u64::from(ends.1);
         self.total_known_bytes += data.len() as u64;
         self.total_known_rows += weight;
     }
@@ -442,6 +486,12 @@ impl Doc {
         (Self::block_start(lo), self.lines.prefix(lo as usize) + 1)
     }
 
+    /// How the lines end, in what has been read of the file (`None`: no
+    /// line end there).
+    pub fn line_ends(&self) -> Option<LineEnds> {
+        LineEnds::of(self.total_ends.0, self.total_ends.1)
+    }
+
     /// Lines in the file, if all of it has been read (a newline at the very
     /// end doesn't start another line).
     pub fn line_count(&self) -> Option<u64> {
@@ -517,6 +567,24 @@ impl Doc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_ends_of_what_was_read() {
+        let mut data = vec![b'x'; BLOCK + 10];
+        data[5] = b'\n';
+        data[3] = b'\r';
+        data[4] = b'\r';
+        let mut doc = Doc::new(data.len() as u64, Encoding::Utf8);
+        assert_eq!(doc.line_ends(), None);
+        doc.insert(0, data[..BLOCK].into());
+        assert_eq!(doc.line_ends(), Some(LineEnds::Crlf));
+        data[BLOCK + 3] = b'\n';
+        doc.insert(1, data[BLOCK..].into());
+        assert_eq!(doc.line_ends(), Some(LineEnds::Mixed));
+        // Grown: the whole blocks read are kept, and so are their line ends.
+        doc.grow(data.len() as u64 + 1);
+        assert_eq!(doc.line_ends(), Some(LineEnds::Crlf));
+    }
 
     /// The row starts, by the definition in the module documentation.
     fn naive_starts(data: &[u8], enc: Encoding) -> Vec<u64> {

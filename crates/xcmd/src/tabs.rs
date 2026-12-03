@@ -188,6 +188,9 @@ pub struct TabInfo {
     /// The tab's list is filtered: shown with a funnel for an icon, so a
     /// half-empty folder is not taken for the real thing.
     pub filtered: bool,
+    /// Compared in compare mode (said to screen readers; it shows in the
+    /// panels drawn joined).
+    pub compared: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -731,7 +734,8 @@ fn tab(
     ctx.accesskit_node_builder(resp.id, |b| {
         b.set_role(accesskit::Role::Tab);
         let filtered = if t.filtered { ", filtered" } else { "" };
-        b.set_label(format!("{}, {}{filtered}", t.label, t.path));
+        let compared = if t.compared { ", compared" } else { "" };
+        b.set_label(format!("{}, {}{filtered}{compared}", t.label, t.path));
         b.set_selected(selected);
         b.set_position_in_set(i + 1);
         b.set_size_of_set(count);
@@ -864,6 +868,7 @@ mod tests {
             drop_ok: false,
             drop_target: false,
             filtered: false,
+            compared: false,
         }];
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 400.0))),

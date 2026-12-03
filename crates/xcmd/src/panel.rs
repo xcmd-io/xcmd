@@ -298,6 +298,9 @@ pub struct Panel {
     pub last_rect: Rect,
     /// Where its current tab joins it (see `outline`).
     attached: Option<(f32, f32)>,
+    /// Its surface and border are drawn by the app, joined to the quick
+    /// view's beside it (see `joined_outline`).
+    pub(crate) joined: bool,
     /// Files from another program are dragged over the panel: drawn as a
     /// drop target.
     pub external_drop: bool,
@@ -377,6 +380,7 @@ impl Panel {
             drop_row: None,
             last_rect: Rect::NOTHING,
             attached: None,
+            joined: false,
             external_drop: false,
             drop_target: false,
             tab_target: false,
@@ -1126,7 +1130,9 @@ impl Panel {
         // Stroke drawn inside `outer` (egui centres strokes on the edge), so
         // no part of the border can be clipped by the surrounding area.
         let border = if active { theme.border_active } else { theme.border };
-        outline(&painter, outer, attached, theme.panel, Stroke::new(1.0_f32, border));
+        if !self.joined {
+            outline(&painter, outer, attached, theme.panel, Stroke::new(1.0_f32, border));
+        }
 
         // Header: path + status.
         let header = Rect::from_min_size(outer.min, vec2(outer.width(), HEADER_H));
@@ -2773,24 +2779,84 @@ pub fn arc(center: Pos2, radius: f32, from: f32, to: f32) -> Vec<Pos2> {
 /// right edge, where the border stays open so the tab joins the panel; a
 /// tab at the panel's left edge squares that corner.
 pub(crate) fn outline(painter: &egui::Painter, outer: Rect, attached: Option<(f32, f32)>, fill: Color32, stroke: Stroke) {
+    painter.extend(outline_shapes(outer, attached, fill, stroke));
+}
+
+/// The shapes `outline` draws.
+fn outline_shapes(outer: Rect, attached: Option<(f32, f32)>, fill: Color32, stroke: Stroke) -> Vec<egui::Shape> {
     let r = PANEL_ROUND;
     let square = attached.is_some_and(|(x0, _)| x0 <= outer.left() + 0.5);
     let nw = if square { 0.0 } else { r };
-    painter.rect_filled(outer, egui::epaint::CornerRadiusF32 { nw, ne: r, sw: r, se: r }, fill);
+    let corners = egui::epaint::CornerRadiusF32 { nw, ne: r, sw: r, se: r };
     // The stroke is drawn inside `outer` (egui centres strokes on the line),
     // so no part of it can be clipped by the surrounding area.
-    border(painter, outer, attached, stroke);
+    vec![egui::Shape::Rect(egui::epaint::RectShape::filled(outer, corners, fill)), border_shape(outer, attached, stroke)]
+}
+
+/// Both sides as one panel (a list and the quick view beside it, or the
+/// two lists of compare mode): a surface and a border round both, open
+/// under the current tab of each list (`attached`, left to right), and a
+/// line between them in the gap `gap` (where the splitter is), with the line
+/// above their footers carried across it. `strip`: the height of a bar
+/// across both at the bottom (compare mode's), below a line of its own.
+pub(crate) fn joined_outline(outer: Rect, attached: &[(f32, f32)], gap: std::ops::RangeInclusive<f32>, strip: f32, theme: &Theme) -> egui::Shape {
+    let mut shapes = open_outline(outer, attached, theme);
+    let line = Stroke::new(1.0_f32, theme.border);
+    let x = (gap.start() + gap.end()) / 2.0;
+    let panels_bottom = outer.bottom() - strip;
+    shapes.push(egui::Shape::vline(x, outer.top() + 1.0..=panels_bottom - 1.0, line));
+    shapes.push(egui::Shape::hline(gap.start() - 1.0..=gap.end() + 1.0, panels_bottom - FOOTER_H, line));
+    if strip > 0.0 {
+        shapes.push(egui::Shape::hline(outer.left() + 1.0..=outer.right() - 1.0, panels_bottom, line));
+    }
+    egui::Shape::Vec(shapes)
+}
+
+/// One panel across both sides whose content draws its own lines (files
+/// compared in the panels): the surface and the border, open under the
+/// tabs `attached` (left to right).
+pub(crate) fn joined_surface(outer: Rect, attached: &[(f32, f32)], theme: &Theme) -> egui::Shape {
+    egui::Shape::Vec(open_outline(outer, attached, theme))
+}
+
+/// A surface and an active border open under each of the tabs `attached`.
+fn open_outline(outer: Rect, attached: &[(f32, f32)], theme: &Theme) -> Vec<egui::Shape> {
+    let stroke = Stroke::new(1.0_f32, theme.border_active);
+    let r = PANEL_ROUND;
+    let square = attached.first().is_some_and(|(x0, _)| *x0 <= outer.left() + 0.5);
+    let nw = if square { 0.0 } else { r };
+    let corners = egui::epaint::CornerRadiusF32 { nw, ne: r, sw: r, se: r };
+    let mut shapes = vec![egui::Shape::Rect(egui::epaint::RectShape::filled(outer, corners, theme.panel))];
+    match attached {
+        [] => shapes.push(border_shape(outer, None, stroke)),
+        [.., last] => {
+            // Round from the last tab to the first (as `border`), then the
+            // top border between the tabs.
+            let first = attached[0];
+            shapes.push(border_shape(outer, Some((first.0, last.1)), stroke));
+            let y = outer.top() + stroke.width / 2.0;
+            for w in attached.windows(2) {
+                if w[1].0 > w[0].1 {
+                    shapes.push(egui::Shape::hline(w[0].1 - 0.5..=w[1].0 + 0.5, y, stroke));
+                }
+            }
+        }
+    }
+    shapes
 }
 
 /// The border of `outer` (stroked half its width inside), open under the
 /// current tab (see `outline`).
 fn border(painter: &egui::Painter, outer: Rect, attached: Option<(f32, f32)>, stroke: Stroke) {
+    painter.add(border_shape(outer, attached, stroke));
+}
+
+fn border_shape(outer: Rect, attached: Option<(f32, f32)>, stroke: Stroke) -> egui::Shape {
     let r = PANEL_ROUND;
     let square = attached.is_some_and(|(x0, _)| x0 <= outer.left() + 0.5);
     let b = outer.shrink(stroke.width / 2.0);
     let Some((x0, x1)) = attached else {
-        painter.rect_stroke(b, r, stroke, egui::StrokeKind::Middle);
-        return;
+        return egui::Shape::Rect(egui::epaint::RectShape::stroke(b, r, stroke, egui::StrokeKind::Middle));
     };
     // Clockwise from the tab's right edge round to its left edge.
     let mut points = vec![pos2((x1 - 0.5).min(b.right() - r), b.top())];
@@ -2803,7 +2869,7 @@ fn border(painter: &egui::Painter, outer: Rect, attached: Option<(f32, f32)>, st
         points.extend(arc(pos2(b.left() + r, b.top() + r), r, 180.0, 270.0));
         points.push(pos2((x0 + 0.5).max(b.left() + r), b.top()));
     }
-    painter.add(egui::Shape::line(points, stroke));
+    egui::Shape::line(points, stroke)
 }
 
 #[cfg(test)]
@@ -2819,6 +2885,33 @@ mod tests {
         listing.finish(Some("/".to_owned()));
         listing.refresh_view();
         Panel::new(1, listing, "/".to_owned())
+    }
+
+    #[test]
+    fn the_list_and_the_quick_view_are_drawn_as_one_panel() {
+        let theme = Theme::light();
+        let outer = Rect::from_min_max(pos2(0.0, 30.0), pos2(800.0, 600.0));
+        let egui::Shape::Vec(shapes) = joined_outline(outer, &[(10.0, 120.0)], 398.0..=402.0, 0.0, &theme) else { panic!() };
+        // One surface round both, with a line between them where the
+        // splitter is, from top to bottom.
+        assert!(matches!(&shapes[0], egui::Shape::Rect(r) if r.rect == outer && r.fill == theme.panel));
+        let between = shapes.iter().any(|s| match s {
+            egui::Shape::LineSegment { points, .. } => points[0].x == 400.0 && points[1].x == 400.0 && points[0].y <= 31.0 && points[1].y >= 599.0,
+            _ => false,
+        });
+        assert!(between, "{shapes:?}");
+        // Compare mode: open under both lists' tabs, the top border between them.
+        let egui::Shape::Vec(shapes) = joined_outline(outer, &[(10.0, 120.0), (410.0, 500.0)], 398.0..=402.0, 28.0, &theme) else { panic!() };
+        let between = shapes.iter().any(|s| match s {
+            egui::Shape::LineSegment { points, .. } => points[0].x == 119.5 && points[1].x == 410.5 && points[0].y == outer.top() + 0.5,
+            _ => false,
+        });
+        assert!(between, "{shapes:?}");
+        // With compare mode's bar at the bottom: a line above it, and the
+        // line between the panels ends there.
+        let above_bar = |s: &egui::Shape| matches!(s, egui::Shape::LineSegment { points, .. } if points[0].y == 572.0 && points[1].y == 572.0 && points[0].x == 1.0);
+        assert!(shapes.iter().any(above_bar), "{shapes:?}");
+        assert!(shapes.iter().any(|s| matches!(s, egui::Shape::LineSegment { points, .. } if points[0].x == 400.0 && points[1].y == 571.0)));
     }
 
     #[test]

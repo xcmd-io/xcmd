@@ -21,6 +21,35 @@ pub struct Line {
     pub from: u64,
     pub to: u64,
     pub terminated: bool,
+    /// Characters in its line end (1: `\n`, 2: `\r\n`; 0: none, or a line
+    /// broken at a block's end).
+    pub ending: u8,
+}
+
+/// What doesn't count as a difference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Options {
+    /// `CRLF` and `LF` are the same.
+    pub ignore_line_ends: bool,
+    /// Spaces and tabs don't count (anywhere in a line).
+    pub ignore_whitespace: bool,
+    pub ignore_case: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { ignore_line_ends: true, ignore_whitespace: false, ignore_case: false }
+    }
+}
+
+/// How many rows are the same, changed, only on the left (deleted) and only
+/// on the right (new).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub same: usize,
+    pub changed: usize,
+    pub deleted: usize,
+    pub new: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,21 +58,41 @@ pub struct Pair {
     pub equal: bool,
 }
 
+/// How long finding the fewest differences may take. Past it (huge files
+/// that are mostly different), the rest is paired up roughly: still a
+/// correct diff, just not the smallest, and it is marked `coarse`.
+pub const DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub struct Diff {
     pub lines: [Vec<Line>; 2],
     pub pairs: Vec<Pair>,
+    /// The deadline passed: the differences shown may not be the fewest.
+    pub coarse: bool,
 }
 
 impl Diff {
     pub fn new(lines: [Vec<Line>; 2]) -> Self {
-        let keys = lines.each_ref().map(|side| side.iter().map(|l| (l.text.as_str(), l.terminated)).collect::<Vec<_>>());
+        Self::with_options(lines, Options::default())
+    }
+
+    /// Compares the lines as `opts` says.
+    pub fn with_options(lines: [Vec<Line>; 2], opts: Options) -> Self {
+        fn key<'a>(l: &'a Line, opts: &Options) -> (std::borrow::Cow<'a, str>, bool, u8) {
+            let mut text = std::borrow::Cow::Borrowed(l.text.as_str());
+            if opts.ignore_whitespace && text.contains(char::is_whitespace) {
+                text = std::borrow::Cow::Owned(text.chars().filter(|c| !c.is_whitespace()).collect());
+            }
+            if opts.ignore_case && text.chars().any(char::is_uppercase) {
+                text = std::borrow::Cow::Owned(text.to_lowercase());
+            }
+            (text, l.terminated, if opts.ignore_line_ends { 0 } else { l.ending })
+        }
+        let keys = lines.each_ref().map(|side| side.iter().map(|l| key(l, &opts)).collect::<Vec<_>>());
         let mut pairs = Vec::new();
-        for op in capture_diff_slices_deadline(
-            Algorithm::Patience,
-            &keys[0],
-            &keys[1],
-            Some(std::time::Instant::now() + std::time::Duration::from_secs(3)),
-        ) {
+        let deadline = std::time::Instant::now() + DEADLINE;
+        let ops = capture_diff_slices_deadline(Algorithm::Patience, &keys[0], &keys[1], Some(deadline));
+        let coarse = std::time::Instant::now() >= deadline;
+        for op in ops {
             let a = op.old_range();
             let b = op.new_range();
             let equal = op.tag() == DiffTag::Equal;
@@ -51,7 +100,20 @@ impl Diff {
                 pairs.push(Pair { sides: [a.clone().nth(i), b.clone().nth(i)], equal });
             }
         }
-        Self { lines, pairs }
+        Self { lines, pairs, coarse }
+    }
+
+    pub fn counts(&self) -> Counts {
+        let mut n = Counts::default();
+        for p in &self.pairs {
+            match (p.equal, p.sides) {
+                (true, _) => n.same += 1,
+                (false, [Some(_), Some(_)]) => n.changed += 1,
+                (false, [Some(_), None]) => n.deleted += 1,
+                (false, _) => n.new += 1,
+            }
+        }
+        n
     }
 
     pub fn rows(&self, inline: bool) -> Vec<Pair> {
@@ -132,7 +194,7 @@ pub fn snapshot(
             text.push_str(&" ".repeat((16 - bytes.len()) * 3));
             text.push(' ');
             text.extend(bytes.iter().map(|&b| if (32..127).contains(&b) { b as char } else { '·' }));
-            lines.push(Line { chars: text.chars().count(), text, pos: TextPos { row, sub: 0 }, from: row, to: end, terminated: false });
+            lines.push(Line { chars: text.chars().count(), text, pos: TextPos { row, sub: 0 }, from: row, to: end, terminated: false, ending: 0 });
             row = end;
             continue;
         }
@@ -146,6 +208,9 @@ pub fn snapshot(
                 }
             }
         };
+        let last = layout.lines(None).saturating_sub(1);
+        // (Its line end in characters: the same in UTF-8 and UTF-16.)
+        let ending = ((layout.len - layout.content) as usize / encoding.unit().max(1)).min(2) as u8;
         for sub in 0..layout.lines(None) {
             let range = layout.line_range(sub, None);
             let from = row + u64::from(layout.rel_at(range.start));
@@ -157,6 +222,7 @@ pub fn snapshot(
                 from,
                 to,
                 terminated: sub + 1 < layout.lines(None) || layout.content < layout.len,
+                ending: if sub == last { ending } else { 0 },
             });
         }
         let next = loop {
@@ -230,6 +296,22 @@ mod tests {
         assert_eq!(last.text, "\u{20ac}");
         assert_eq!(last.from, bytes.len() as u64 - 4);
         assert_eq!(last.to, bytes.len() as u64 - 2);
+    }
+
+    #[test]
+    fn options_and_counts() {
+        let a = "Hello  World\r\nsame\r\ngone\r\n";
+        let b = "hello world\nsame\n";
+        let diff = Diff::new([lines(a, None, false), lines(b, None, false)]);
+        assert_eq!(diff.counts(), Counts { same: 1, changed: 1, deleted: 1, new: 0 });
+        let all = Options { ignore_line_ends: true, ignore_whitespace: true, ignore_case: true };
+        let diff = Diff::with_options([lines(a, None, false), lines(b, None, false)], all);
+        assert_eq!(diff.counts(), Counts { same: 2, changed: 0, deleted: 1, new: 0 });
+        // Line ends counted: CRLF and LF lines differ.
+        let ends = Options { ignore_line_ends: false, ..all };
+        let diff = Diff::with_options([lines(a, None, false), lines(b, None, false)], ends);
+        assert_eq!(diff.counts().same, 0);
+        assert_eq!(lines("x\r\ny\nz", None, false).iter().map(|l| l.ending).collect::<Vec<_>>(), [2, 1, 0]);
     }
 
     #[test]

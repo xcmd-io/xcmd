@@ -113,9 +113,13 @@ fn splitter_input(ui: &egui::Ui, rect: Rect, key: &'static str, blocked: bool) -
             i.pointer.button_double_clicked(egui::PointerButton::Primary),
         )
     });
-    let over = !blocked && pointer.is_some_and(|p| rect.contains(p)) && ui.rect_contains_pointer(rect);
     let id = egui::Id::unique(key);
-    let mut dragging = down && ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let was_dragging = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    // With the button held since a press elsewhere (a scrollbar, a selection
+    // being dragged…), it isn't pointed at: no hover, no grab.
+    let busy = down && !pressed && !was_dragging;
+    let over = !blocked && !busy && pointer.is_some_and(|p| rect.contains(p)) && ui.rect_contains_pointer(rect);
+    let mut dragging = down && was_dragging;
     let pressed = pressed && over;
     if pressed {
         dragging = true;
@@ -685,6 +689,12 @@ pub struct XcmdApp {
     viewer_focus: bool,
     /// Viewer windows (F3), each showing one file.
     viewers: Vec<ViewerWindow>,
+    /// Two files compared in the panels (Shift+F3 in compare mode): each
+    /// where its panel's list was, until it closes.
+    diff: Option<viewer::PanelComparison>,
+    /// The panels its files come from: their current tabs are joined to it
+    /// (both, unless both files are from one panel).
+    diff_tabs: [bool; 2],
     terminal: Option<crate::terminal::LocalTerminal>,
     plugin_terminals: HashMap<(usize, String), crate::terminal::LocalTerminal>,
     terminal_contexts: HashMap<u64, (String, Option<String>)>,
@@ -928,6 +938,8 @@ impl XcmdApp {
             pane: None,
             viewer_focus: false,
             viewers: Vec::new(),
+            diff: None,
+            diff_tabs: [true, true],
             terminal: None,
             plugin_terminals: HashMap::new(),
             terminal_contexts: HashMap::new(),
@@ -3290,6 +3302,227 @@ impl XcmdApp {
         }
     }
 
+    /// Ctrl+F3 (in a window) and Ctrl+Shift+F3 (`in_panels`): two files
+    /// compared, the left one before and the right one after: two selected
+    /// in the active panel (in the list's order), or else the file under the
+    /// cursor in each panel; in compare mode, the pair under the cursor.
+    fn compare_files_command(&mut self, ctx: &egui::Context, in_panels: bool) {
+        let a = self.active;
+        if self.pane.is_none() && self.compared(self.panel(a).uid) {
+            if self.panel(a).pair_at(self.panel(a).cursor).is_some_and(|p| !p.is_dir) {
+                let targets = [self.cursor_target(0), self.cursor_target(1)];
+                return self.open_comparison(ctx, targets, in_panels, [true, true]);
+            }
+            return self.toast("Put the cursor on a file to compare it with the other side");
+        }
+        // Which files, the first way that fits:
+        // 1. two files selected in the active panel (the higher one before);
+        // 2. a file selected in each panel;
+        // 3. a file selected in the active panel and the file of that name
+        //    in the other;
+        // 4. the file under the cursor in the active panel and the file of
+        //    that name in the other;
+        // 5. the file under the cursor in each panel.
+        // From both panels, the left one's is before.
+        let o = 1 - a;
+        let picked: Result<([viewer::Target; 2], [bool; 2]), String> = {
+            let me: &XcmdApp = &*self;
+            let rows = move |s: usize| {
+                let p = me.panel(s);
+                (0..p.listing.len()).filter_map(move |i| p.listing.get(i))
+            };
+            let selected = move |s: usize| rows(s).filter(|r| me.panel(s).selected.contains(&r.entry.name)).collect::<Vec<&Row>>();
+            let (mine, theirs) = (selected(a), selected(o));
+            let both = |mine: viewer::Target, theirs: viewer::Target| {
+                let mut targets = [mine, theirs];
+                if a == 1 {
+                    targets.swap(0, 1);
+                }
+                (targets, [true, true])
+            };
+            if mine.iter().any(|r| r.entry.is_dir()) {
+                Err("Folders can't be compared as files (Shift+F2 compares folders)".to_owned())
+            } else {
+                match mine.as_slice() {
+                    // Both from the active panel: only its tab goes with them.
+                    [x, y] => Ok(([self.row_target(a, x), self.row_target(a, y)], [a == 0, a == 1])),
+                    [x] => {
+                        let other = match theirs.as_slice() {
+                            [y] if !y.entry.is_dir() => Some(*y),
+                            _ => same_name(theirs.iter().copied(), &x.entry.name).or_else(|| same_name(rows(o), &x.entry.name)),
+                        };
+                        Ok(both(self.row_target(a, x), other.map_or_else(|| self.cursor_target(o), |y| self.row_target(o, y))))
+                    }
+                    [] => {
+                        let p = self.panel(a);
+                        let other = match p.item(p.cursor) {
+                            Some(Item::Row(x)) if !x.entry.is_dir() => same_name(rows(o), &x.entry.name),
+                            _ => None,
+                        };
+                        Ok(both(self.cursor_target(a), other.map_or_else(|| self.cursor_target(o), |y| self.row_target(o, y))))
+                    }
+                    many => Err(format!("{} files are selected: select two to compare them", many.len())),
+                }
+            }
+        };
+        let (targets, tabs) = match picked {
+            Ok(picked) => picked,
+            Err(e) => return self.toast(e),
+        };
+        for t in &targets {
+            match t {
+                viewer::Target::File { .. } | viewer::Target::RemoteFile { .. } => {}
+                viewer::Target::Note { text, .. } if text.starts_with("Folder") => {
+                    return self.toast("Put the cursor on a file in each panel, or select two files, to compare them");
+                }
+                viewer::Target::Note { text, .. } => return self.toast(text.clone()),
+                viewer::Target::Nothing => {
+                    return self.toast("Put the cursor on a file in each panel, or select two files, to compare them");
+                }
+            }
+        }
+        self.close_quick_view();
+        self.open_comparison(ctx, targets, in_panels, tabs);
+    }
+
+    /// Opens a comparison of `targets` (left, right): in the panels (with
+    /// the current tabs of the panels `tabs` joined to it), or in a window.
+    fn open_comparison(&mut self, ctx: &egui::Context, targets: [viewer::Target; 2], in_panels: bool, tabs: [bool; 2]) {
+        if in_panels {
+            return self.diff_in_panels(ctx, targets, tabs);
+        }
+        if let Some(text) = targets.iter().find_map(|t| match t {
+            viewer::Target::Note { text, .. } => Some(text.clone()),
+            _ => None,
+        }) {
+            return self.toast(text);
+        }
+        self.next_prompt += 1;
+        self.palette.close();
+        self.status.close();
+        self.viewers.push(ViewerWindow::comparing(ctx, self.next_prompt, targets, self.settings.diff_options));
+        self.announce("Comparing files: left before, right after");
+    }
+
+    /// Compare mode, with the cursor on a pair of files (on both sides).
+    fn compared_file_pair(&self) -> bool {
+        let p = self.panel(self.active);
+        self.compared(p.uid) && p.pair_at(p.cursor).is_some_and(|pair| !pair.is_dir && pair.left.is_some() && pair.right.is_some())
+    }
+
+    /// Shift+F3 in compare mode, on a pair of files: they are compared in
+    /// the panels, each where its list was (compare mode goes on below).
+    fn diff_in_panels(&mut self, ctx: &egui::Context, targets: [viewer::Target; 2], tabs: [bool; 2]) {
+        if let Some(text) = targets.iter().find_map(|t| match t {
+            viewer::Target::Note { text, .. } => Some(text.clone()),
+            _ => None,
+        }) {
+            return self.toast(text);
+        }
+        self.palette.close();
+        self.status.close();
+        self.viewer_focus = false;
+        self.terminal_focus = false;
+        self.diff = Some(viewer::PanelComparison::new(ctx, targets, self.settings.diff_options));
+        self.diff_tabs = tabs;
+        self.announce("Comparing files in the panels: left before, right after");
+    }
+
+    /// The comparison in the panels closes: the lists are back as they were.
+    fn close_diff(&mut self) {
+        if self.diff.take().is_some() {
+            let place = self.panel(self.active).display_path();
+            self.announce(place);
+        }
+    }
+
+    /// What the comparison in the panels asked for.
+    fn diff_action(&mut self, ctx: &egui::Context, a: viewer::Action) {
+        match a {
+            viewer::Action::Close => self.close_diff(),
+            // F3 or its button: into a window of its own.
+            viewer::Action::PopOut => {
+                if let Some(d) = self.diff.take() {
+                    self.next_prompt += 1;
+                    self.viewers.push(ViewerWindow::from_panels(ctx, self.next_prompt, d));
+                }
+            }
+            viewer::Action::Focus | viewer::Action::ToList => self.terminal_focus = false,
+        }
+    }
+
+    /// The keys while files are compared in the panels: the comparison's
+    /// own, and those of commands that don't need a list.
+    fn diff_keys(&mut self, ctx: &egui::Context) {
+        let Some(d) = &mut self.diff else { return };
+        let mut actions = Vec::new();
+        let mut commands = Vec::new();
+        ctx.input_mut(|i| {
+            i.events.retain(|e| {
+                // Ctrl+Shift+F3 closes it, Ctrl+F3 moves it into a window
+                // (before the viewer takes F3 for itself).
+                if let egui::Event::Key { key: Key::F3, pressed: true, modifiers, .. } = e {
+                    if modifiers.command && !modifiers.alt {
+                        commands.push(if modifiers.shift { CommandId::CompareFilesInPanels } else { CommandId::CompareFiles });
+                        return false;
+                    }
+                }
+                // Ctrl+U swaps the panels, and the files with them.
+                if let egui::Event::Key { key: Key::U, pressed: true, modifiers, .. } = e {
+                    if modifiers.command && !modifiers.shift && !modifiers.alt {
+                        commands.push(CommandId::SwapPanels);
+                        return false;
+                    }
+                }
+                if let Some(a) = d.input(e) {
+                    actions.extend(a);
+                    return false;
+                }
+                match e {
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => match key_action(*key, *modifiers) {
+                        Some(KeyAction::Run(cmd)) if keeps_diff(cmd) || cmd == CommandId::QuickView => {
+                            commands.push(cmd);
+                            false
+                        }
+                        _ => true,
+                    },
+                    // Typing doesn't start a search in a list under it.
+                    egui::Event::Text(_) | egui::Event::Paste(_) => false,
+                    _ => true,
+                }
+            })
+        });
+        if !actions.is_empty() || !commands.is_empty() {
+            self.mouse_mode = false;
+        }
+        for a in actions {
+            self.diff_action(ctx, a);
+        }
+        for cmd in commands {
+            self.run(ctx, cmd);
+        }
+    }
+
+    /// What viewing row `r` of side `side`'s list shows (a file, or a note
+    /// on why it can't be viewed).
+    fn row_target(&self, side: usize, r: &Row) -> viewer::Target {
+        let p = self.panel(side);
+        if self.found_in_archive(side, &r.entry.name) {
+            return viewer::Target::Note {
+                title: r.entry.name.clone(),
+                text: "Items found inside archives can't be viewed from search results; press Enter to open the archive".to_owned(),
+            };
+        }
+        let path = path::join(&p.listing.path, &r.entry.name, &p.sep);
+        match &self.hosts[p.plugin] {
+            Some(host) if host.info.local => viewer::Target::File { path, name: r.entry.name.clone() },
+            Some(host) if host.info.ops.iter().any(|op| op == xcmd_protocol::op::READ) => {
+                viewer::Target::RemoteFile { path, name: r.entry.name.clone(), host: viewer::RemoteHost(host.clone()) }
+            }
+            _ => viewer::Target::Note { title: r.entry.name.clone(), text: "Files from here can't be viewed yet".to_owned() },
+        }
+    }
+
     /// F3: the file under the cursor in a viewer window. With the quick
     /// view open, its file goes to a window instead (and the quick view closes).
     fn view_command(&mut self, ctx: &egui::Context) {
@@ -3304,7 +3537,7 @@ impl XcmdApp {
                 self.next_prompt += 1;
                 self.palette.close();
                 self.status.close();
-                self.viewers.push(ViewerWindow::comparing(ctx, self.next_prompt, targets));
+                self.viewers.push(ViewerWindow::comparing(ctx, self.next_prompt, targets, self.settings.diff_options));
                 self.announce("Comparing files: left before, right after");
                 return;
             }
@@ -3388,6 +3621,15 @@ impl XcmdApp {
         let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
         let before = self.viewers.len();
         self.viewers.retain_mut(|w| w.show(ctx, &env));
+        // Options changed in a comparison's bar are remembered for the next.
+        let mut latest = self.diff.as_mut().and_then(|d| d.take_options());
+        for w in &mut self.viewers {
+            latest = w.take_compare_options().or(latest);
+        }
+        if let Some(o) = latest {
+            self.settings.diff_options = o;
+            self.mark_settings_dirty();
+        }
         if self.viewers.len() < before {
             // Back to the file list.
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
@@ -5298,6 +5540,20 @@ impl XcmdApp {
     // -------------------------------------------------------- commands --
 
     fn run(&mut self, ctx: &egui::Context, cmd: CommandId) {
+        // Files compared in the panels cover both lists: a command that
+        // needs one closes the comparison first (Shift+F3 just closes it).
+        if self.diff.is_some() {
+            if matches!(cmd, CommandId::QuickView | CommandId::CompareFilesInPanels) {
+                return self.close_diff();
+            }
+            // Ctrl+F3: the same comparison, in a window.
+            if cmd == CommandId::CompareFiles {
+                return self.diff_action(ctx, viewer::Action::PopOut);
+            }
+            if !keeps_diff(cmd) {
+                self.close_diff();
+            }
+        }
         let a = self.active;
         // Commands that change the side the quick view covers close it, so
         // that side's list is seen again.
@@ -5382,8 +5638,14 @@ impl XcmdApp {
             CommandId::SwitchPanel if self.pane.is_some() => self.viewer_focus = !self.viewer_focus,
             CommandId::SwitchPanel => self.active = 1 - a,
             CommandId::View => self.view_command(ctx),
+            CommandId::CompareFiles => self.compare_files_command(ctx, false),
+            CommandId::CompareFilesInPanels => self.compare_files_command(ctx, true),
             CommandId::Edit => self.edit_command(),
             CommandId::EditNew => self.start_edit_new(ctx),
+            CommandId::QuickView if self.pane.is_none() && self.compared_file_pair() => {
+                let targets = [self.cursor_target(0), self.cursor_target(1)];
+                self.diff_in_panels(ctx, targets, [true, true]);
+            }
             CommandId::QuickView => self.toggle_quick_view(ctx),
             CommandId::DrivesLeft => self.toggle_drives(0, true, false),
             CommandId::DrivesRight => self.toggle_drives(1, true, false),
@@ -5393,6 +5655,11 @@ impl XcmdApp {
             CommandId::SwapPanels => {
                 // Requests are routed by tab uid, so nothing else to fix up.
                 self.sides.swap(0, 1);
+                // Files compared in the panels go with them.
+                if let Some(d) = &mut self.diff {
+                    d.swap();
+                    self.diff_tabs.swap(0, 1);
+                }
                 self.mark_settings_dirty();
             }
             CommandId::Back => self.go_history(a, true),
@@ -5842,6 +6109,11 @@ impl XcmdApp {
         // The quick view has the keyboard: its keys are its own, and typing
         // doesn't start a search in the list. Other keys (Ctrl+P…) go on
         // as usual.
+        // Files compared in the panels: the keys are the comparison's, and
+        // those of commands that need no list; the lists get none.
+        if self.diff.is_some() {
+            return self.diff_keys(ctx);
+        }
         if self.viewer_focus && self.pane.is_none() {
             self.viewer_focus = false;
         }
@@ -6782,6 +7054,7 @@ impl eframe::App for XcmdApp {
         let mut tab_actions: Vec<(usize, TabAction)> = Vec::new();
         let mut pane_actions: Vec<viewer::Action> = Vec::new();
         let viewer_focus = self.viewer_focus;
+        let diff_tabs = self.diff_tabs;
         if self.terminal_expanded {
             for side in 0..2 {
                 self.panel_mut(side).external_drop = false;
@@ -6796,7 +7069,8 @@ impl eframe::App for XcmdApp {
         let drives_side = self.drives.side();
         let mut drive_buttons = self.drive_buttons;
         let compared = self.compare.as_ref().map(|_| [self.panel(0).uid, self.panel(1).uid]);
-        let compare_bar = if self.terminal_expanded { None } else { self.compare_bar_view() };
+        let compare_bar = if self.terminal_expanded || self.diff.is_some() { None } else { self.compare_bar_view() };
+        let mut diff_actions = Vec::new();
         let mut bar_actions = Vec::new();
         {
             let terminal_expanded = self.terminal_expanded;
@@ -6812,10 +7086,15 @@ impl eframe::App for XcmdApp {
                     let sides = &mut self.sides;
                     let mounting = &self.mounting;
                     let pane = &mut self.pane;
+                    let diff = &mut self.diff;
                     // Two panels with a splitter in the gap between them: drag it
                     // to resize, double-click it to make them equal again.
                     let mut full = ui.available_rect_before_wrap();
-                    // Compare mode's bar, below the panels.
+                    // Where the joined panels' surface goes (see below): under
+                    // everything in them.
+                    let frame = ui.painter().add(egui::Shape::Noop);
+                    let bottom = full.bottom();
+                    // Compare mode's bar, at the bottom of the joined panels.
                     if let Some(view) = &compare_bar {
                         let bar = Rect::from_min_max(pos2(full.left(), full.bottom() - compare_mode::BAR_H), full.max);
                         full.max.y = bar.top();
@@ -6845,12 +7124,18 @@ impl eframe::App for XcmdApp {
                         )
                     });
                     // Not while items or a tab are dragged across it.
-                    let over = !terminal_expanded && pointer.is_some_and(|p| grip_rect.contains(p))
+                    // Files compared inline in the panels: one column, no splitter.
+                    let no_splitter = terminal_expanded || diff.as_ref().is_some_and(|d| d.is_inline());
+                    let drag_id = splitter_drag_id();
+                    let was_dragging = ui.ctx().data(|d| d.get_temp::<bool>(drag_id)).unwrap_or(false);
+                    // Nor while the button is held since a press elsewhere
+                    // (a scrollbar, a selection…): no hover, no grab.
+                    let busy = down && !pressed && !was_dragging;
+                    let over = !no_splitter && !busy && pointer.is_some_and(|p| grip_rect.contains(p))
                         && ui.rect_contains_pointer(grip_rect)
                         && dragged.is_none()
                         && !crate::tabs::dragging(ui.ctx());
-                    let drag_id = splitter_drag_id();
-                    let mut dragging = !terminal_expanded && down && ui.ctx().data(|d| d.get_temp::<bool>(drag_id)).unwrap_or(false);
+                    let mut dragging = !no_splitter && down && was_dragging;
                     if pressed && over {
                         dragging = true;
                         splitter_pressed = true;
@@ -6869,6 +7154,13 @@ impl eframe::App for XcmdApp {
                     if over || dragging {
                         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                     }
+                    // With the quick view, it and the list beside it are one
+                    // panel, and so are the two lists in compare mode: their
+                    // surface and border are drawn round both (here, under
+                    // them, once the lists' tabs are known).
+                    let joined = !terminal_expanded && (pane.is_some() || compared.is_some());
+                    let mut list_tabs: Vec<(f32, f32)> = Vec::new();
+                    let mut panels_top = full.top();
                     if splitter_lit(ui.ctx(), "xcmd-splitter-hover", over, dragging) {
                         let x = split_rect.center().x;
                         ui.painter().vline(x, full.top() + 4.0..=full.bottom() - 4.0, Stroke::new(SPLITTER_LINE, theme.border_active));
@@ -6883,41 +7175,78 @@ impl eframe::App for XcmdApp {
                             .iter()
                             .map(|t| TabInfo {
                                 icon: t.root_icon().map(|name| crate::tabs::RootIcon::from_name(Some(name))),
-                                label: if compared.is_some_and(|c| c.contains(&t.uid)) { format!("⇄ {}", t.tab_label()) } else { t.tab_label() },
+                                label: t.tab_label(),
                                 path: t.display_path(),
                                 loading: (t.listing.is_loading() && !t.needs_load) || mounting.contains_key(&t.uid),
                                 drop_ok: dragged.as_ref().is_some_and(|d| t.can_accept_drop(d)),
                                 drop_target: t.drop_target && (dragged.is_some() || t.external_drop),
                                 filtered: t.listing.filter().is_some() || t.in_search(),
+                                compared: compared.is_some_and(|c| c.contains(&t.uid)),
                             })
                             .collect();
                         // Under the quick view no tab is the current one: none is
                         // drawn joined to the viewer.
-                        let covered = if terminal_expanded { i != active } else { pane.as_ref().is_some_and(|p| p.side == i) };
+                        // (Files compared in the panels: a panel neither file
+                        // comes from has no tab joined to them.)
+                        let covered = if terminal_expanded {
+                            i != active
+                        } else {
+                            pane.as_ref().is_some_and(|p| p.side == i) || (diff.is_some() && !diff_tabs[i])
+                        };
                         let current = if covered { usize::MAX } else { side.current };
                         // The list with the keyboard is drawn active: not while
                         // the quick view has it.
                         let list_active = i == active && (!viewer_focus || terminal_expanded);
-                        let bar = tab_bar(col, i, &infos, current, list_active, hover, drives_side == Some(i), &theme);
+                        // Compare mode: both lists are one panel, so both
+                        // current tabs are drawn active.
+                        // Files compared in the panels: both current tabs are
+                        // joined to the comparison, both drawn active.
+                        let tabs_active = if diff.is_some() && !terminal_expanded {
+                            diff_tabs[i]
+                        } else {
+                            list_active || (compared.is_some() && !terminal_expanded)
+                        };
+                        let bar = tab_bar(col, i, &infos, current, tabs_active, hover, drives_side == Some(i), &theme);
                         tab_actions.extend(bar.actions.into_iter().map(|a| (i, a)));
                         drive_buttons[i] = bar.drives_button;
                         let attached = bar.attached;
                         side.cur_mut().tab_target = bar.current_target;
+                        panels_top = col.available_rect_before_wrap().top();
                         if terminal_expanded {
                             if i == active { terminal_tab = attached; }
                             continue;
                         }
+                        // Files compared: drawn across both, below.
+                        if diff.is_some() {
+                            list_tabs.extend(attached);
+                            continue;
+                        }
                         // The quick view covers this side's list.
                         if let Some(pane) = pane.as_mut().filter(|p| p.side == i) {
-                            let look = Look { theme: &theme, focused: viewer_focus, in_window: false, attached: None };
+                            let look = Look { theme: &theme, focused: viewer_focus, in_window: false, attached: None, joined: true };
                             pane_actions.extend(pane.viewer.show(col, look));
                             continue;
                         }
                         let pos = (n > 1).then_some((side.current + 1, n));
                         let opening = mounting.contains_key(&side.cur().uid);
+                        side.cur_mut().joined = joined;
+                        if joined {
+                            list_tabs.extend(attached);
+                        }
                         for a in side.cur_mut().show(col, i, pos, attached, list_active, hover, opening, &theme) {
                             actions.push((i, a));
                         }
+                    }
+                    if let Some(d) = diff.as_mut().filter(|_| !terminal_expanded) {
+                        // One panel across both, split where the splitter is.
+                        let outer = Rect::from_min_max(pos2(full.left(), panels_top), pos2(full.right(), bottom));
+                        ui.painter().set(frame, crate::panel::joined_surface(outer, &list_tabs, &theme));
+                        let mut inner = ui.new_child(UiBuilder::new().max_rect(outer.shrink(1.0)).layout(egui::Layout::top_down(egui::Align::Min)));
+                        diff_actions = d.show(&mut inner, &theme, (split_rect.left(), split_rect.right()));
+                    } else if joined {
+                        let outer = Rect::from_min_max(pos2(full.left(), panels_top), pos2(full.right(), bottom));
+                        let strip = bottom - full.bottom();
+                        ui.painter().set(frame, crate::panel::joined_outline(outer, &list_tabs, split_rect.left()..=split_rect.right(), strip, &theme));
                     }
                     // Claim presses on the splitter, last so it is on top of the
                     // panels' edges: they don't go to a row next to it (which
@@ -6928,7 +7257,7 @@ impl eframe::App for XcmdApp {
                         let rect = Rect::from_min_max(pos2(full.left(), top), full.max);
                         let mut terminal_ui = ui.new_child(UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
                         terminal_action = terminal_action.or(self.show_terminal(&mut terminal_ui, None, 1, &theme, terminal_tab));
-                    } else {
+                    } else if !no_splitter {
                         let _ = ui.interact(grip_rect, ui.scope_id().with("xcmd-splitter"), Sense::click_and_drag());
                     }
                 });
@@ -6947,6 +7276,9 @@ impl eframe::App for XcmdApp {
         for a in bar_actions {
             self.compare_bar_action(a);
         }
+        for a in diff_actions {
+            self.diff_action(ctx, a);
+        }
         if self.cancel_moved_mounts() {
             ctx.request_repaint();
         }
@@ -6957,6 +7289,8 @@ impl eframe::App for XcmdApp {
         }
 
         for (i, a) in tab_actions {
+            // A tab needs its list: files compared in the panels close.
+            self.close_diff();
             self.active = i;
             self.viewer_focus = false;
             self.terminal_focus = false;
@@ -7298,6 +7632,45 @@ fn event_action(e: &egui::Event, held: Modifiers) -> Option<KeyAction> {
     }
 }
 
+/// The file (not a folder) named `name` among `rows`: of exactly that
+/// name, or else the only one whose name differs just in case.
+fn same_name<'r>(rows: impl Iterator<Item = &'r Row>, name: &str) -> Option<&'r Row> {
+    let files: Vec<&Row> = rows.filter(|r| !r.entry.is_dir()).collect();
+    if let Some(r) = files.iter().find(|r| r.entry.name == name) {
+        return Some(*r);
+    }
+    let lower = name.to_lowercase();
+    let mut alike = files.into_iter().filter(|r| r.entry.name.to_lowercase() == lower);
+    match (alike.next(), alike.next()) {
+        (Some(r), None) => Some(r),
+        _ => None,
+    }
+}
+
+/// Commands that leave files compared in the panels open: they don't need
+/// a panel's list. Any other closes the comparison first.
+fn keeps_diff(cmd: CommandId) -> bool {
+    matches!(
+        cmd,
+        CommandId::ShowPalette
+            | CommandId::SwapPanels
+            | CommandId::ToggleHidden
+            | CommandId::ToggleTerminal
+            | CommandId::ExpandTerminal
+            | CommandId::RestartTerminal
+            | CommandId::ToggleTheme
+            | CommandId::SetTheme(_)
+            | CommandId::ZoomIn
+            | CommandId::ZoomOut
+            | CommandId::ZoomReset
+            | CommandId::OpenSettings
+            | CommandId::ShowShortcuts
+            | CommandId::ShowTasks
+            | CommandId::CancelAllTasks
+            | CommandId::Quit
+    )
+}
+
 /// The keyboard map. `command` is Ctrl on Windows/Linux and Cmd on macOS.
 fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
     use CommandId as C;
@@ -7359,6 +7732,8 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
             Key::PageDown if m.shift => R(C::MoveTabRight),
             Key::PageUp => R(C::GoUp),
             Key::PageDown => R(C::OpenContainer),
+            Key::F3 if m.shift => R(C::CompareFilesInPanels),
+            Key::F3 => R(C::CompareFiles),
             Key::Home => M(Move::Home),
             Key::End => M(Move::End),
             _ => return None,
@@ -10386,6 +10761,11 @@ mod key_tests {
         assert!(matches!(key_action(Key::F4, none), Some(KeyAction::Run(CommandId::Edit))));
         assert!(matches!(key_action(Key::F4, Modifiers::SHIFT), Some(KeyAction::Run(CommandId::EditNew))));
         assert!(matches!(key_action(Key::F3, Modifiers::SHIFT), Some(KeyAction::Run(CommandId::QuickView))));
+        assert!(matches!(key_action(Key::F3, Modifiers::COMMAND), Some(KeyAction::Run(CommandId::CompareFiles))));
+        assert!(matches!(
+            key_action(Key::F3, Modifiers::COMMAND | Modifiers::SHIFT),
+            Some(KeyAction::Run(CommandId::CompareFilesInPanels))
+        ));
         assert!(matches!(key_action(Key::F6, shift), Some(KeyAction::Run(CommandId::MoveHere))));
         assert!(matches!(key_action(Key::F5, shift), Some(KeyAction::Run(CommandId::CopyHere))));
         assert!(matches!(key_action(Key::F2, none), Some(KeyAction::Run(CommandId::Rename))));
@@ -10525,6 +10905,161 @@ mod key_tests {
         app.view_command(&ctx);
         assert!(matches!(app.viewers.last().unwrap().viewer.target(), viewer::Target::File { path, .. }
             if path == after.path().join("both.txt").to_str().unwrap()), "ordinary F3 still opens only the active file");
+    }
+
+    #[test]
+    fn ctrl_f3_compares_two_files_outside_compare_mode() {
+        let (left, right) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(left.path().join("a.txt"), "one\n").unwrap();
+        std::fs::write(left.path().join("b.txt"), "two\n").unwrap();
+        std::fs::write(right.path().join("c.txt"), "three\n").unwrap();
+        std::fs::write(left.path().join("same.txt"), "four\n").unwrap();
+        std::fs::write(right.path().join("Same.txt"), "five\n").unwrap();
+        std::fs::create_dir(right.path().join("dir")).unwrap();
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local-files")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.navigate(0, left.path().to_str().unwrap().into(), None);
+        app.navigate(1, right.path().to_str().unwrap().into(), None);
+        finish_requests(&mut app);
+        app.active = 0;
+        let path = |t: &viewer::Target| match t {
+            viewer::Target::File { path, .. } => path.clone(),
+            other => panic!("{other:?}"),
+        };
+        let in_panels = |app: &XcmdApp| {
+            let [a, b] = app.diff.as_ref().expect("compared in the panels").targets();
+            (path(a), path(b))
+        };
+        let in_window = |app: &XcmdApp| {
+            let w = app.viewers.last().expect("a window");
+            (path(w.viewer.target()), path(w.compared_target().expect("comparing")))
+        };
+        let file = |d: &tempfile::TempDir, n: &str| d.path().join(n).to_str().unwrap().to_owned();
+        // Ctrl+F3: the file under the cursor in each panel, in a window.
+        assert!(app.panel_mut(0).select_name("b.txt"));
+        assert!(app.panel_mut(1).select_name("c.txt"));
+        app.run(&ctx, CommandId::CompareFiles);
+        assert_eq!(app.viewers.len(), 1);
+        assert_eq!(in_window(&app), (file(&left, "b.txt"), file(&right, "c.txt")));
+        assert!(app.diff.is_none());
+        // Ctrl+Shift+F3: in the panels; again: closed.
+        app.run(&ctx, CommandId::CompareFilesInPanels);
+        assert_eq!(in_panels(&app), (file(&left, "b.txt"), file(&right, "c.txt")));
+        assert_eq!(app.diff_tabs, [true, true], "both panels' tabs are joined to it");
+        app.run(&ctx, CommandId::CompareFilesInPanels);
+        assert!(app.diff.is_none());
+        // Two selected in the active panel: in the list's order.
+        app.panel_mut(0).selected.extend(["b.txt".to_owned(), "a.txt".to_owned()]);
+        app.run(&ctx, CommandId::CompareFilesInPanels);
+        assert_eq!(in_panels(&app), (file(&left, "a.txt"), file(&left, "b.txt")));
+        assert_eq!(app.diff_tabs, [true, false], "only the left panel's tab: the right one has neither file");
+        // Ctrl+F3 there: the same comparison moves into a window.
+        app.run(&ctx, CommandId::CompareFiles);
+        assert!(app.diff.is_none());
+        assert_eq!(app.viewers.len(), 2);
+        assert_eq!(in_window(&app), (file(&left, "a.txt"), file(&left, "b.txt")));
+        // A file selected in each panel: the left one before, also from the right panel.
+        let close = |app: &mut XcmdApp| {
+            app.run(&ctx, CommandId::CompareFilesInPanels);
+            assert!(app.diff.is_none());
+        };
+        app.panel_mut(0).selected = ["a.txt".to_owned()].into();
+        app.panel_mut(1).selected = ["c.txt".to_owned()].into();
+        app.active = 1;
+        app.run(&ctx, CommandId::CompareFilesInPanels);
+        assert_eq!(in_panels(&app), (file(&left, "a.txt"), file(&right, "c.txt")));
+        assert_eq!(app.diff_tabs, [true, true]);
+        close(&mut app);
+        app.active = 0;
+        app.panel_mut(1).selected.clear();
+        // One selected, and the file of that name in the other panel (in any case).
+        app.panel_mut(0).selected = ["same.txt".to_owned()].into();
+        app.run(&ctx, CommandId::CompareFilesInPanels);
+        assert_eq!(in_panels(&app), (file(&left, "same.txt"), file(&right, "Same.txt")));
+        close(&mut app);
+        // One selected with no file of its name there: the one under the other's cursor.
+        app.panel_mut(0).selected = ["a.txt".to_owned()].into();
+        app.run(&ctx, CommandId::CompareFilesInPanels);
+        assert_eq!(in_panels(&app), (file(&left, "a.txt"), file(&right, "c.txt")));
+        close(&mut app);
+        // Nothing selected: the file under the cursor, and the file of that name.
+        app.panel_mut(0).selected.clear();
+        assert!(app.panel_mut(0).select_name("same.txt"));
+        app.run(&ctx, CommandId::CompareFilesInPanels);
+        assert_eq!(in_panels(&app), (file(&left, "same.txt"), file(&right, "Same.txt")));
+        close(&mut app);
+        // Three selected, or a folder under the cursor: nothing opens.
+        app.panel_mut(0).selected = ["a.txt".to_owned(), "b.txt".to_owned(), "same.txt".to_owned()].into();
+        app.run(&ctx, CommandId::CompareFiles);
+        app.run(&ctx, CommandId::CompareFilesInPanels);
+        app.panel_mut(0).selected.clear();
+        assert!(app.panel_mut(0).select_name("b.txt"));
+        assert!(app.panel_mut(1).select_name("dir"));
+        app.run(&ctx, CommandId::CompareFiles);
+        app.run(&ctx, CommandId::CompareFilesInPanels);
+        assert!(app.diff.is_none());
+        assert_eq!(app.viewers.len(), 2);
+    }
+
+    #[test]
+    fn shift_f3_compares_a_pair_of_files_in_the_panels() {
+        let before = tempfile::tempdir().unwrap();
+        let after = tempfile::tempdir().unwrap();
+        std::fs::write(before.path().join("both.txt"), "old\n").unwrap();
+        std::fs::write(after.path().join("both.txt"), "new\n").unwrap();
+        std::fs::write(after.path().join("only-right.txt"), "added\n").unwrap();
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local-files")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.navigate(0, before.path().to_str().unwrap().into(), None);
+        app.navigate(1, after.path().to_str().unwrap().into(), None);
+        finish_requests(&mut app);
+        app.toggle_compare();
+        let to = |app: &mut XcmdApp, name: &str| {
+            let row = app.panel(0).compare.as_ref().unwrap().pairs.find(name, false).unwrap() + 1;
+            app.panel_mut(0).set_cursor_row(row);
+            app.sync_compare();
+        };
+        to(&mut app, "both.txt");
+        app.run(&ctx, CommandId::QuickView);
+        let file = |d: &tempfile::TempDir| d.path().join("both.txt").to_str().unwrap().to_owned();
+        let targets = |app: &XcmdApp| {
+            app.diff.as_ref().map(|d| d.targets().map(|t| match t {
+                viewer::Target::File { path, .. } => path.clone(),
+                other => panic!("{other:?}"),
+            }))
+        };
+        assert_eq!(targets(&app), Some([file(&before), file(&after)]));
+        assert!(app.pane.is_none() && app.compare.is_some(), "compare mode goes on below it");
+        // Ctrl+U swaps the panels, and the files with them.
+        app.run(&ctx, CommandId::SwapPanels);
+        assert_eq!(targets(&app), Some([file(&after), file(&before)]));
+        app.run(&ctx, CommandId::SwapPanels);
+        assert_eq!(targets(&app), Some([file(&before), file(&after)]));
+        // Shift+F3 again closes it; a command that needs a list does too.
+        app.run(&ctx, CommandId::QuickView);
+        assert!(app.diff.is_none());
+        app.run(&ctx, CommandId::QuickView);
+        app.run(&ctx, CommandId::ShowPalette);
+        assert!(app.diff.is_some(), "the palette doesn't need a list");
+        app.palette.close();
+        app.run(&ctx, CommandId::Refresh);
+        assert!(app.diff.is_none());
+        // (Refreshing lists both folders again: back to the pair once they are.)
+        finish_requests(&mut app);
+        app.sync_compare();
+        to(&mut app, "both.txt");
+        // F3 (or its button): into a window.
+        app.run(&ctx, CommandId::QuickView);
+        assert!(app.diff.is_some());
+        app.diff_action(&ctx, viewer::Action::PopOut);
+        assert!(app.diff.is_none());
+        assert!(app.viewers.last().unwrap().compared_target().is_some());
+        // On a file on one side only, Shift+F3 is the quick view as before.
+        to(&mut app, "only-right.txt");
+        app.run(&ctx, CommandId::QuickView);
+        assert!(app.diff.is_none());
     }
 
     #[test]

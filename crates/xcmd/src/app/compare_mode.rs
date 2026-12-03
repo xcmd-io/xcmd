@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use eframe::egui::{self, pos2, vec2, FontId, Rect, Stroke, Ui, UiBuilder};
+use eframe::egui::{self, pos2, FontId, Rect, Ui};
 use xcmd_core::compare::{self, Content, Options, Pairs, Side as CompareSide};
 use xcmd_core::compare_content::{self, Comparer, Job, PluginReader, Reader, Verdict};
 use xcmd_core::listing::FolderSize;
@@ -114,8 +114,6 @@ pub(super) struct Creating {
 
 /// What the compare bar shows (made before the panels are drawn).
 pub(super) struct BarView {
-    roots: [String; 2],
-    rel: String,
     counts: compare::Counts,
     only_differences: bool,
     ignore_hour: bool,
@@ -955,15 +953,7 @@ impl XcmdApp {
     /// What the compare bar shows, if compare mode is on.
     pub(super) fn compare_bar_view(&self) -> Option<BarView> {
         let c = self.compare.as_ref()?;
-        let rel = if c.rel.is_empty() {
-            String::new()
-        } else {
-            let sep = &self.panel(0).sep;
-            c.rel.iter().map(|n| format!("{sep}{}", n[0])).collect()
-        };
         Some(BarView {
-            roots: c.root_names.clone(),
-            rel,
             counts: c.pairs.counts,
             only_differences: c.opts.only_differences,
             ignore_hour: c.opts.ignore_hour,
@@ -1010,42 +1000,62 @@ fn summary(n: &compare::Counts) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
-/// The bar below the panels in compare mode: the compared folders, where
-/// both tabs are below them, the counts, and its switches.
+/// The bar at the bottom of the two panels in compare mode (inside their
+/// joined border, below a line): how many items are new, deleted, changed
+/// and the same, and its switches. Where the panels are, their headers say.
 pub(super) fn compare_bar(ui: &mut Ui, rect: Rect, view: &BarView, theme: &Theme) -> Vec<BarAction> {
+    use crate::viewer::{cross, header_button, Ak};
     let mut actions = Vec::new();
     let painter = ui.painter_at(rect);
-    let inner = rect.shrink2(vec2(0.0, 2.0));
-    painter.rect(inner, 6.0, theme.panel, Stroke::new(1.0_f32, theme.border), egui::StrokeKind::Inside);
-    let mut child = ui.new_child(UiBuilder::new().max_rect(inner.shrink2(vec2(10.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
-    let ui = &mut child;
-    ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
-    if ui.add(egui::Button::new("×").frame(false)).on_hover_text("End compare mode (Shift+F2)").clicked() {
+    let id = egui::Id::unique("xcmd-compare-bar");
+    let y = rect.center().y;
+    let font = FontId::proportional(12.5);
+    // From the right: close, then the switches.
+    let mut x = rect.right() - 6.0;
+    let (r, close) = header_button(ui, theme, id.with("close"), &mut x, y, 26.0, false, true, "End compare mode (Shift+F2)", Ak::Button);
+    cross(&painter, r.center(), theme.muted);
+    if close {
         actions.push(BarAction::Close);
     }
-    let mut only = view.only_differences;
-    if ui.checkbox(&mut only, "Only differences").changed() {
-        actions.push(BarAction::OnlyDifferences);
+    x -= 6.0;
+    let switches = [
+        ("Ignore 1 h", "Ignore 1 h: times exactly an hour apart are the same (FAT drives, daylight saving time)", view.ignore_hour, BarAction::IgnoreHour),
+        ("Only differences", "Only differences: hide the items that are the same", view.only_differences, BarAction::OnlyDifferences),
+    ];
+    for (label, tip, on, action) in switches {
+        let w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font.clone(), theme.text)).size().x + 16.0;
+        let (r, clicked) = header_button(ui, theme, id.with(label), &mut x, y, w, on, true, tip, Ak::Toggle(on));
+        painter.text(r.center(), egui::Align2::CENTER_CENTER, label, font.clone(), theme.text);
+        if clicked {
+            actions.push(action);
+        }
     }
-    let mut hour = view.ignore_hour;
-    if ui.checkbox(&mut hour, "Ignore 1 h").on_hover_text("Times exactly an hour apart count as the same (FAT drives, daylight saving time)").changed() {
-        actions.push(BarAction::IgnoreHour);
-    }
+    // From the left: the counts, each in the colour of its rows' marks (as
+    // many as there is room for).
     let n = &view.counts;
     let counts = [
-        (format!("+ {}", n.new), theme.added, "new"),
-        (format!("− {}", n.deleted), theme.removed, "deleted"),
-        (format!("~ {}", n.changed + n.collisions), theme.changed, "changed"),
-        (format!("= {}", n.same), theme.muted, "same"),
+        ("+", n.new, "new", theme.added),
+        ("−", n.deleted, "deleted", theme.removed),
+        ("~", n.changed + n.collisions, "changed", theme.changed),
+        ("=", n.same, "same", theme.muted),
     ];
-    for (text, color, what) in counts.into_iter().rev() {
-        ui.label(egui::RichText::new(text).color(color)).on_hover_text(what);
+    let end = x - 8.0;
+    let mut at = rect.left() + 12.0;
+    let mut said = Vec::new();
+    for (mark, count, what, color) in counts {
+        let galley = ui.fonts_mut(|f| f.layout_no_wrap(format!("{mark} {count} {what}"), FontId::proportional(13.0), color));
+        let w = galley.size().x;
+        if at + w > end {
+            break;
+        }
+        painter.galley(pos2(at, y - galley.size().y / 2.0), galley, color);
+        at += w + 18.0;
+        said.push(format!("{count} {what}"));
     }
-    // What is left: the folders, shortened at the start if need be.
-    let left = ui.available_rect_before_wrap();
-    let text = format!("⇄  {}   →   {}   {}", view.roots[0], view.roots[1], view.rel);
-    let galley = crate::panel::elide_start(ui, &text, FontId::proportional(13.0), theme.text, left.width().max(40.0));
-    let at = pos2(left.left(), left.center().y - galley.size().y / 2.0);
-    ui.painter().galley(at, galley, theme.text);
+    ui.ctx().accesskit_node_builder(id.with("counts"), |b| {
+        b.set_role(egui::accesskit::Role::Label);
+        b.set_label(format!("Compared: {}", said.join(", ")));
+        b.set_bounds(crate::viewer::ak(Rect::from_min_max(pos2(rect.left() + 12.0, rect.top()), pos2(at.max(rect.left() + 13.0), rect.bottom()))));
+    });
     actions
 }

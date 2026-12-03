@@ -49,6 +49,8 @@ pub struct Settings {
     pub bookmarks: Vec<Bookmark>,
     /// Names searched for in Find files (Alt+F7), the latest first.
     pub find_names: Vec<String>,
+    /// What comparing files ignores (the comparison's bar).
+    pub diff_options: xcmd_core::view::diff::Options,
 }
 
 /// A name for a location: a plugin (by id) and a path in it, as the
@@ -167,6 +169,7 @@ impl Default for Settings {
             editor: String::new(),
             bookmarks: Vec::new(),
             find_names: Vec::new(),
+            diff_options: Default::default(),
         }
     }
 }
@@ -292,6 +295,10 @@ impl Settings {
         s.light_theme_file = string("light_theme_file").filter(|s| !s.is_empty()).map(PathBuf::from);
         if let Some(v) = string("file_font_family") { s.file_font_family = v.to_owned(); }
         if let Some(v) = app.get("show_hidden").and_then(toml::Value::as_bool) { s.show_hidden = v; }
+        let flag = |key: &str| app.get(key).and_then(toml::Value::as_bool);
+        if let Some(v) = flag("diff_ignore_line_ends") { s.diff_options.ignore_line_ends = v; }
+        if let Some(v) = flag("diff_ignore_whitespace") { s.diff_options.ignore_whitespace = v; }
+        if let Some(v) = flag("diff_ignore_case") { s.diff_options.ignore_case = v; }
         if let Some(v) = app.get("show_terminal").and_then(toml::Value::as_bool) { s.show_terminal = v; }
         if let Some(v) = app.get("auto_restart_updates").and_then(toml::Value::as_bool) { s.auto_restart_updates = v; }
         if let Some(v) = app.get("terminal_lines").and_then(toml::Value::as_integer) {
@@ -343,6 +350,9 @@ impl Settings {
         app.insert("file_font_family".into(), self.file_font_family.clone().into());
         app.insert("file_font_size".into(), (self.file_font_size as f64).into());
         app.insert("show_hidden".into(), self.show_hidden.into());
+        app.insert("diff_ignore_line_ends".into(), self.diff_options.ignore_line_ends.into());
+        app.insert("diff_ignore_whitespace".into(), self.diff_options.ignore_whitespace.into());
+        app.insert("diff_ignore_case".into(), self.diff_options.ignore_case.into());
         app.insert("show_terminal".into(), self.show_terminal.into());
         app.insert("auto_restart_updates".into(), self.auto_restart_updates.into());
         app.insert("terminal_lines".into(), i64::from(self.terminal_lines).into());
@@ -522,6 +532,15 @@ mod tests {
     }
 
     #[test]
+    fn diff_options_round_trip() {
+        let mut s = Settings::default();
+        s.diff_options = xcmd_core::view::diff::Options { ignore_line_ends: false, ignore_whitespace: true, ignore_case: true };
+        let mut table = toml::Table::new();
+        table.insert("app".into(), s.to_table().into());
+        assert_eq!(Settings::from_config(&table).unwrap().diff_options, s.diff_options);
+    }
+
+    #[test]
     fn find_names_round_trip() {
         let s = Settings { find_names: vec!["*.rs | target/".into(), "report".into()], ..Settings::default() };
         let mut table = toml::Table::new();
@@ -642,6 +661,7 @@ mod tests {
             // The old settings.ini had none; their TOML is tested below.
             bookmarks: Vec::new(),
             find_names: Vec::new(),
+            diff_options: Default::default(),
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
         let mut table = toml::Table::new();

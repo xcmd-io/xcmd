@@ -59,6 +59,13 @@ pub enum CommandId {
     /// Opens or closes the quick view: the viewer in the other panel, which
     /// follows the cursor (Shift+F3).
     QuickView,
+    /// Compares two files in a window (Ctrl+F3): two selected in the active
+    /// panel, or else the file under the cursor in each panel (in compare
+    /// mode: the pair under the cursor).
+    CompareFiles,
+    /// Compares the same files in the panels (Ctrl+Shift+F3); again:
+    /// closes it.
+    CompareFilesInPanels,
     /// Opens the file under the cursor in the editor chosen in Settings
     /// (F4); files of plugins are edited in a copy that is written back.
     Edit,
@@ -208,6 +215,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::Paste, title: "Paste files from clipboard", keys: "Ctrl+V" },
     Command { id: CommandId::View, title: "View file", keys: "F3" },
     Command { id: CommandId::QuickView, title: "Quick view in the other panel", keys: "Shift+F3" },
+    Command { id: CommandId::CompareFiles, title: "Compare files in a window", keys: "Ctrl+F3" },
+    Command { id: CommandId::CompareFilesInPanels, title: "Compare files in the panels", keys: "Ctrl+Shift+F3" },
     Command { id: CommandId::Edit, title: "Edit file", keys: "F4" },
     Command { id: CommandId::EditNew, title: "Edit new file…", keys: "Shift+F4" },
     Command { id: CommandId::NewFolder, title: "New folder…", keys: "F7" },

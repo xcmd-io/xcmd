@@ -23,7 +23,7 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Key, M
 use xcmd_core::edit::LineEdit;
 use xcmd_core::host::PluginHost;
 use xcmd_core::view::detect::{Detected, Kind};
-use xcmd_core::view::doc::{Doc, BLOCK};
+use xcmd_core::view::doc::{Doc, LineEnds, BLOCK};
 use xcmd_core::view::encoding::{self, Encoding};
 use xcmd_core::view::format::FormatKind;
 use xcmd_core::view::loader::{Change, FileState, FileView, Loader, MAX_READ};
@@ -118,6 +118,9 @@ pub struct Look<'a> {
     pub in_window: bool,
     /// Where the side's current tab joins the pane (see `panel::outline`).
     pub attached: Option<(f32, f32)>,
+    /// Its surface and border are drawn by the app, joined to the list's
+    /// beside it (see `panel::joined_outline`).
+    pub joined: bool,
 }
 
 /// Where a key moves the cursor.
@@ -344,6 +347,10 @@ pub struct Viewer {
     /// scrollbar down the side, and of the one along the bottom).
     grab: Option<f32>,
     hgrab: Option<f32>,
+    /// The thumbs let what is under them show through (in a comparison:
+    /// the right side's marks of where the changes are; all its scrollbars
+    /// look alike).
+    pub(super) see_through: bool,
     /// Text without wrapping: a line on screen is wider than the view, so
     /// there is a scrollbar along the bottom (from the frame before).
     hbar: bool,
@@ -453,6 +460,7 @@ impl Viewer {
             bpr: 16,
             grab: None,
             hgrab: None,
+            see_through: false,
             hbar: false,
             caret: 0,
             anchor: 0,
@@ -1496,7 +1504,7 @@ impl Viewer {
         let painter = ui.painter().clone();
         if look.in_window {
             painter.rect_filled(outer, 0.0, theme.panel);
-        } else {
+        } else if !look.joined {
             let border = if look.focused { theme.border_active } else { theme.border };
             crate::panel::outline(&painter, outer, look.attached, theme.panel, Stroke::new(1.0_f32, border));
         }
@@ -1551,7 +1559,7 @@ impl Viewer {
                     }
                 }
                 self.detect_format(v, doc, *version, *change);
-                Some(doc.encoding())
+                Some((doc.encoding(), doc.line_ends()))
             }
             _ => None,
         });
@@ -1604,7 +1612,7 @@ impl Viewer {
         ui: &mut Ui,
         footer: Rect,
         theme: &Theme,
-        shown_encoding: Option<Encoding>,
+        shown_encoding: Option<(Encoding, Option<LineEnds>)>,
         detected: Option<Detected>,
         left: String,
         right: String,
@@ -1626,7 +1634,7 @@ impl Viewer {
         // (as editors have it in their status bar).
         self.enc_button = Rect::NOTHING;
         let text_file = self.mode == Mode::Text && matches!(self.target, Target::File { .. } | Target::RemoteFile { .. });
-        if let (Some(e), true) = (shown_encoding, text_file) {
+        if let (Some((e, ends)), true) = (shown_encoding, text_file) {
             x += painter.text(pos2(x, y), Align2::LEFT_CENTER, "Text  ·", font.clone(), theme.muted).width() + 4.0;
             let label = format!("{}{}", e.label(), if self.encoding.is_some() { " •" } else { "" });
             let w = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), theme.text)).size().x;
@@ -1653,6 +1661,17 @@ impl Viewer {
             }
             self.enc_button = r;
             x = r.right() + 4.0;
+            // How its lines end (in what has been read of it).
+            if let Some(ends) = ends {
+                x += painter.text(pos2(x, y), Align2::LEFT_CENTER, "·  ", font.clone(), theme.muted).width();
+                let r = painter.text(pos2(x, y), Align2::LEFT_CENTER, ends.label(), font.clone(), theme.text);
+                ui.ctx().accesskit_node_builder(egui::Id::unique(("xcmd-viewer-line-ends", self.uid)), |b| {
+                    b.set_role(egui::accesskit::Role::Label);
+                    b.set_label(format!("Line ends: {}", ends.label()));
+                    b.set_bounds(ak(r));
+                });
+                x = r.right() + 4.0 + 7.0;
+            }
             if !left.is_empty() {
                 x += painter.text(pos2(x, y), Align2::LEFT_CENTER, "·  ", font.clone(), theme.muted).width();
             }
@@ -3501,6 +3520,7 @@ impl Viewer {
         } else {
             thumb_color(theme)
         };
+        let color = if self.see_through { color.gamma_multiply(0.5) } else { color };
         ui.painter().rect_filled(thumb_rect(drawn), 4.0, color);
         if grab.is_some() || (shown - fraction as f32).abs() > 1e-4 {
             ui.ctx().request_repaint();
@@ -3518,7 +3538,7 @@ impl Viewer {
 /// to the left of it), centred on `y`. Returns where it is and whether it
 /// was clicked.
 #[allow(clippy::too_many_arguments)]
-fn header_button(ui: &mut Ui, theme: &Theme, id: egui::Id, x: &mut f32, y: f32, w: f32, on: bool, enabled: bool, tip: &str, kind: Ak) -> (Rect, bool) {
+pub(crate) fn header_button(ui: &mut Ui, theme: &Theme, id: egui::Id, x: &mut f32, y: f32, w: f32, on: bool, enabled: bool, tip: &str, kind: Ak) -> (Rect, bool) {
     let r = Rect::from_min_size(pos2(*x - w, y - 12.0), vec2(w, 24.0));
     *x -= w + 4.0;
     let resp = ui.interact(r, id, if enabled { Sense::click() } else { Sense::hover() });
@@ -3678,7 +3698,7 @@ fn a11y_on(ctx: &egui::Context) -> bool {
 }
 
 /// An egui rect for AccessKit.
-fn ak(r: Rect) -> egui::accesskit::Rect {
+pub(crate) fn ak(r: Rect) -> egui::accesskit::Rect {
     egui::accesskit::Rect { x0: r.min.x.into(), y0: r.min.y.into(), x1: r.max.x.into(), y1: r.max.y.into() }
 }
 
@@ -3689,7 +3709,7 @@ fn a11y_inside(ui: &mut Ui, parent: egui::Id, f: impl FnOnce(&mut Ui)) {
 
 /// What a button is to a screen reader.
 #[derive(Clone, Copy)]
-enum Ak {
+pub(crate) enum Ak {
     Button,
     /// On or off (Wrap, Match case).
     Toggle(bool),
@@ -3845,6 +3865,72 @@ pub struct ViewerWindow {
     comparison: Option<compare::Comparison>,
 }
 
+/// A comparison window's title: the file's name, or both if they differ.
+fn compare_title(left: &Target, right: &Target) -> String {
+    let name = |t: &Target| match t {
+        Target::File { name, .. } | Target::RemoteFile { name, .. } => name.clone(),
+        _ => String::new(),
+    };
+    let (a, b) = (name(left), name(right));
+    match (a.is_empty(), b.is_empty()) {
+        (false, false) if a != b => format!("{a} ↔ {b} — Cross Commander"),
+        (false, _) => format!("{a} (compared) — Cross Commander"),
+        (true, false) => format!("{b} (compared) — Cross Commander"),
+        (true, true) => "Compare files — Cross Commander".to_owned(),
+    }
+}
+
+/// Two files compared in the panels (Shift+F3 in compare mode): the left
+/// one where the left list was, the right one where the right list was.
+pub struct PanelComparison {
+    viewer: Viewer,
+    comparison: compare::Comparison,
+}
+
+impl PanelComparison {
+    pub fn new(ctx: &egui::Context, targets: [Target; 2], opts: xcmd_core::view::diff::Options) -> Self {
+        let [left, right] = targets;
+        let mut viewer = Viewer::new(ctx);
+        viewer.follow(left);
+        let mut comparison = compare::Comparison::new(ctx, right);
+        comparison.set_in_window(false);
+        comparison.set_options(opts);
+        PanelComparison { viewer, comparison }
+    }
+
+    /// What the comparison ignores, if changed in its bar since last asked.
+    pub fn take_options(&mut self) -> Option<xcmd_core::view::diff::Options> {
+        self.comparison.take_changed_options()
+    }
+
+    /// A key or event for it (see `Viewer::input`).
+    pub fn input(&mut self, e: &egui::Event) -> Option<Option<Action>> {
+        self.comparison.input(&mut self.viewer, e)
+    }
+
+    /// Draws it across `ui`'s available space, split at `gap` (the panels'
+    /// splitter: its left and right edge).
+    pub fn show(&mut self, ui: &mut Ui, theme: &Theme, gap: (f32, f32)) -> Vec<Action> {
+        self.comparison.show_in_panels(&mut self.viewer, ui, theme, gap)
+    }
+
+    /// Both files in one column: there is no splitter between sides.
+    pub fn is_inline(&self) -> bool {
+        self.comparison.is_inline()
+    }
+
+    /// Swaps the sides (with the panels, see `SwapPanels`).
+    pub fn swap(&mut self) {
+        self.comparison.swap(&mut self.viewer);
+    }
+
+    /// The files compared: left, right.
+    #[cfg(test)]
+    pub fn targets(&self) -> [&Target; 2] {
+        [self.viewer.target(), self.comparison.right.target()]
+    }
+}
+
 impl ViewerWindow {
     pub fn new(ctx: &egui::Context, n: u64, target: Target) -> Self {
         let title = match &target {
@@ -3857,13 +3943,36 @@ impl ViewerWindow {
         ViewerWindow { win, viewer, comparison: None }
     }
 
-    pub fn comparing(ctx: &egui::Context, n: u64, targets: [Target; 2]) -> Self {
+    pub fn comparing(ctx: &egui::Context, n: u64, targets: [Target; 2], opts: xcmd_core::view::diff::Options) -> Self {
         let [left, right] = targets;
-        let win = DialogWindow::new(ctx, n, "Compare files — Cross Commander".to_owned())
+        let win = DialogWindow::new(ctx, n, compare_title(&left, &right))
             .resizable(vec2(1200.0, 720.0), vec2(640.0, 300.0)).standalone();
         let mut viewer = Viewer::new(ctx);
         viewer.follow(left);
-        Self { win, viewer, comparison: Some(compare::Comparison::new(ctx, right)) }
+        let mut comparison = compare::Comparison::new(ctx, right);
+        comparison.set_options(opts);
+        Self { win, viewer, comparison: Some(comparison) }
+    }
+
+    /// Comparing files: what the comparison ignores, if changed in its bar
+    /// since last asked.
+    pub fn take_compare_options(&mut self) -> Option<xcmd_core::view::diff::Options> {
+        self.comparison.as_mut().and_then(|c| c.take_changed_options())
+    }
+
+    /// The comparison that was in the panels, in a window of its own now.
+    pub fn from_panels(ctx: &egui::Context, n: u64, compared: PanelComparison) -> Self {
+        let win = DialogWindow::new(ctx, n, compare_title(compared.viewer.target(), compared.comparison.right.target()))
+            .resizable(vec2(1200.0, 720.0), vec2(640.0, 300.0)).standalone();
+        let PanelComparison { viewer, mut comparison } = compared;
+        comparison.set_in_window(true);
+        Self { win, viewer, comparison: Some(comparison) }
+    }
+
+    /// Comparing files: what is compared on the right (the left is `viewer`).
+    #[cfg(test)]
+    pub fn compared_target(&self) -> Option<&Target> {
+        self.comparison.as_ref().map(|c| c.right.target())
     }
 
     /// Shows the window for this frame; false when it is to close.
@@ -3893,10 +4002,17 @@ impl ViewerWindow {
             }
             close |= match comparison {
                 Some(compare) => compare.show(viewer, ui, theme),
-                None => viewer.show(ui, Look { theme, focused: true, in_window: true, attached: None }).contains(&Action::Close),
+                None => viewer.show(ui, Look { theme, focused: true, in_window: true, attached: None, joined: false }).contains(&Action::Close),
             };
             close
         });
+        // Its sides may have been swapped (Ctrl+U): the title follows.
+        if let Some(compare) = &self.comparison {
+            let title = compare_title(self.viewer.target(), compare.right.target());
+            if self.win.title != title {
+                self.win.title = title;
+            }
+        }
         !(shown.close_requested || shown.inner.unwrap_or(false))
     }
 }
@@ -3927,7 +4043,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                viewer.show(ui, Look { theme: &theme, focused: true, in_window: true, attached: None });
+                viewer.show(ui, Look { theme: &theme, focused: true, in_window: true, attached: None, joined: false });
             });
             output.drop_without_applying_deltas();
             match &viewer.picture {
@@ -3957,7 +4073,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                viewer.show(ui, Look { theme: &theme, focused: true, in_window: true, attached: None });
+                viewer.show(ui, Look { theme: &theme, focused: true, in_window: true, attached: None, joined: false });
             });
             output.drop_without_applying_deltas();
             match &viewer.picture {
@@ -3975,7 +4091,7 @@ mod tests {
         viewer.zoom = Some(4.0);
         loop {
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                viewer.show(ui, Look { theme: &theme, focused: true, in_window: true, attached: None });
+                viewer.show(ui, Look { theme: &theme, focused: true, in_window: true, attached: None, joined: false });
             });
             output.drop_without_applying_deltas();
             match &viewer.picture {
@@ -3989,7 +4105,7 @@ mod tests {
         viewer.zoom = Some(2.0);
         loop {
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                viewer.show(ui, Look { theme: &theme, focused: true, in_window: true, attached: None });
+                viewer.show(ui, Look { theme: &theme, focused: true, in_window: true, attached: None, joined: false });
             });
             output.drop_without_applying_deltas();
             if matches!(&viewer.picture, Some(Picture::Ready(p)) if p.raster_side == 4) {
@@ -4040,7 +4156,7 @@ mod tests {
             ctx.run_ui(egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0))),
                 events, ..Default::default()
-            }, |ui| { viewer.show(ui, Look { theme: &Theme::light(), focused: true, in_window: true, attached: None }); })
+            }, |ui| { viewer.show(ui, Look { theme: &Theme::light(), focused: true, in_window: true, attached: None, joined: false }); })
         }
         fn click(viewer: &mut Viewer, ctx: &egui::Context, button: &str) {
             frame(viewer, ctx, vec![]).drop_without_applying_deltas();
@@ -4134,7 +4250,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                viewer.show(ui, Look { theme: &theme, focused: true, in_window: true, attached: None });
+                viewer.show(ui, Look { theme: &theme, focused: true, in_window: true, attached: None, joined: false });
             });
             let colours: Vec<Color32> = output
                 .shapes

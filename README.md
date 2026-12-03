@@ -370,7 +370,8 @@ xcmd then prints where they are.
 **`F3`** shows the file under the cursor in a viewer window of its own,
 which keeps showing that file. **`Shift+F3`** opens the *quick view*
 instead: the viewer takes the place of the other panel's list and shows
-whatever is under the cursor as you move it. `Shift+F3` again, `Esc` or
+whatever is under the cursor as you move it. The list and the viewer are
+drawn as one panel, with the splitter between them. `Shift+F3` again, `Esc` or
 the ✕ closes it, and the panel's list is back as it was. With the quick
 view open, `F3` (or its ⧉ button) moves its file into a window.
 
@@ -481,6 +482,10 @@ KOI8-R (Cyrillic), or DOS 437. A choice stays for the files that follow
 (the footer shows it with a dot) until **Automatic** is chosen again.
 Search looks for text in the encoding chosen.
 
+After the encoding, the footer shows how the lines end: **CRLF**, **LF**, or
+**Mixed** when both are there. A large file is read only as far as it is
+viewed, so till then this is of the part read.
+
 Text and hex views read 64 KB blocks where you look
 (and one more on each side), on a thread of its own, so a 20 GB log opens
 as fast as a small file, and `End` shows its last lines at once. The
@@ -510,11 +515,47 @@ comparison viewer: the left file is *before*, the right file *after*. A file
 present on only one side is compared with an empty side, including when F3
 is pressed on the blank panel row.
 
+**`Shift+F3`** on a pair of files in compare mode compares them in the
+panels instead: the left file where the left list was and the right one
+where the right list was, as one panel split at the splitter (which still
+resizes them). `Esc`, `Shift+F3` again or its ✕ closes it and the lists are
+back, still compared; `F3` or its ⧉ moves it into a window. While it is
+open, commands that need a list (and a click on a tab) close it first.
+
+**`Ctrl+F3`** compares two files in a window, and **`Ctrl+Shift+F3`** in the
+panels (as `F3` and `Shift+F3` do in compare mode; both are also in the
+command palette). Which files, the first way that fits:
+
+1. two files selected in the active panel (the one higher in the list is
+   *before*);
+2. a file selected in each panel;
+3. a file selected in the active panel and the file of the same name in the
+   other panel;
+4. the file under the cursor in the active panel and the file of the same
+   name in the other panel (in compare mode, the pair under the cursor);
+5. the file under the cursor in each panel.
+
+From both panels, the left panel's file is *before*. A name matches exactly,
+or else the one file whose name differs only in case. `Ctrl+Shift+F3` again closes the comparison in the panels, and
+`Ctrl+F3` there moves it into a window. **`Ctrl+U`** swaps the sides (the
+left file becomes *after*); in the panels it swaps the panels too, so each
+file stays below its own panel's tab.
+
 **Text** and **Hex** offer **Side by side** and **Inline** layouts. Matching
 lines stay aligned; removed lines are marked `−`, added lines `+`. Inline
 shows the removed lines before the added lines in each changed group. Hex
 compares 16-byte rows. Scrolling and the Text/Hex/Image, Wrap and Format
-controls are shared. **Image** always shows both images side by side, with
+controls are shared. Each side has its own status bar, as the viewer has
+(its encoding, a button there, its line ends, of the whole file once it is
+compared, and its size), and below both a bar says how
+many rows are new, deleted, changed and the same. In Text, that bar has
+*Ignore:* *Line ends* (on: `CRLF` and `LF` are the same), *Whitespace*
+(spaces and tabs anywhere in a line) and *Case*; they are remembered for the
+next comparisons. Each side has its own scrollbars, kept in step with the
+other side's; the right side's vertical one also marks where the changes are
+(red removed, green added), and a click on a mark goes there. Side by side,
+each side shows as much of its lines as fits, also when wrapped (a row is
+then as tall as its longer side). Inline in the panels there is no splitter. **Image** always shows both images side by side, with
 the usual per-image zoom and pan.
 
 The single toolbar shows the active file's name and path, then **Side by side**
@@ -532,7 +573,11 @@ Unlike the ordinary lazy single-file viewer, building a text/hex diff reads
 both files in the background and retains their display lines and alignment
 in memory. Switching modes or formatting rebuilds the comparison; changes
 to local files also trigger a rebuild. Opening and comparison errors are
-shown rather than treating an unreadable file as an empty one.
+shown rather than treating an unreadable file as an empty one. Files larger
+than 64 MB (16 MB in Hex) aren't compared. Finding the fewest differences
+may take at most 3 seconds; for huge files that are mostly different, the
+rest is then paired up roughly (still correct, just not the smallest), and
+the bar says *Roughly*.
 
 ## Selecting
 
@@ -564,7 +609,8 @@ Going to another folder clears the selection; refreshing keeps it.
 
 `Shift+F2` (or *Compare folders* in the command palette) compares the folders
 of the two panels: they are listed side by side as a diff, the left folder
-being *before* and the right one *after*. `Shift+F2` again ends it.
+being *before* and the right one *after*. `Shift+F2` again ends it. The two
+panels are drawn joined, as one, with both their tabs active.
 
 * Both panels list the same rows. An item that is only on one side has a
   hatched blank row on the other: marked `−` (deleted) and tinted red when it
@@ -622,11 +668,12 @@ being *before* and the right one *after*. `Shift+F2` again ends it.
   each side, what is only there or newer there (items that differ only in
   size are left out).
 * `F3` compares the selected files in the [comparison viewer](#comparing-files),
-  including a file present on only one side. Ordinary F3 outside compare
+  including a file present on only one side; `Shift+F3` on a pair of files
+  compares them in the panels. Ordinary F3 outside compare
   mode and `Shift+F3` quick view keep their usual behavior.
-* The bar below the panels shows both folders, where you are below them, how
-  many items are new, deleted, changed and the same, *Only differences* (hides
-  the items that are the same) and *Ignore 1 h*, and × to end compare mode.
+* The bar at the bottom of the joined panels shows how many items are new,
+  deleted, changed and the same, *Only differences* (hides the items that are
+  the same) and *Ignore 1 h*, and × to end compare mode.
 * Compare mode also ends when either panel goes anywhere else (the path bar,
   bookmarks, the drive menu, the history out of the compared folders, the
   terminal), shows another tab,
@@ -1467,6 +1514,7 @@ commit errors may require inspecting the source.
 | `Shift+F6`                  | Rename / move from the item's folder |
 | `F3`                        | View the file in a window (with the quick view open: its file) |
 | `Shift+F3`                  | Quick view in the other panel, following the cursor (again: close) |
+| `Ctrl+F3` / `Ctrl+Shift+F3` | Compare two files (selected, or the one under the cursor with the file of its name in the other panel) in a window / in the panels |
 | `F4`                        | Edit the file (files of plugins: in a copy, written back when saved) |
 | `Shift+F4`                  | Edit a file by name, created empty if there is none |
 | `F7`                        | New folder                     |

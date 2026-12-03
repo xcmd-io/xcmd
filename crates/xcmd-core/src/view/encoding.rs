@@ -154,6 +154,30 @@ impl Encoding {
         None
     }
 
+    /// Of the newlines in `data`: how many end a line with `CRLF`, and how
+    /// many with `LF` alone. One whose `CR` would be before `data` (a block's
+    /// first character) isn't counted.
+    pub fn count_line_ends(self, data: &[u8]) -> (u32, u32) {
+        let (mut crlf, mut lf) = (0, 0);
+        for i in memchr_iter(b'\n', data) {
+            if self.newline_at(data, i).is_none() {
+                continue;
+            }
+            // Is the code unit before the newline's a CR?
+            let cr = match self {
+                Encoding::Utf16Le => i.checked_sub(2).map(|j| data[j] == b'\r' && data[j + 1] == 0),
+                Encoding::Utf16Be => i.checked_sub(3).map(|j| data[j] == 0 && data[j + 1] == b'\r'),
+                _ => i.checked_sub(1).map(|j| data[j] == b'\r'),
+            };
+            match cr {
+                Some(true) => crlf += 1,
+                Some(false) => lf += 1,
+                None => {}
+            }
+        }
+        (crlf, lf)
+    }
+
     /// How many newlines `data` holds.
     pub fn count_newlines(self, data: &[u8]) -> u32 {
         if self.unit() == 1 {
@@ -397,6 +421,17 @@ mod tests {
 
     fn utf16(s: &str, le: bool) -> Vec<u8> {
         s.encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() }).collect()
+    }
+
+    #[test]
+    fn line_ends_are_counted_in_each_encoding() {
+        let text = "a\r\nb\nc\r\n\n";
+        assert_eq!(Encoding::Utf8.count_line_ends(text.as_bytes()), (2, 2));
+        assert_eq!(Encoding::Utf16Le.count_line_ends(&utf16(text, true)), (2, 2));
+        assert_eq!(Encoding::Utf16Be.count_line_ends(&utf16(text, false)), (2, 2));
+        // A newline first in the data: its CR (if any) is in the block before.
+        assert_eq!(Encoding::Utf8.count_line_ends(b"\nx\r\n"), (1, 0));
+        assert_eq!(Encoding::Utf16Le.count_line_ends(&utf16("\nx\n", true)), (0, 1));
     }
 
     #[test]

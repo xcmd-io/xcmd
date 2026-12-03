@@ -1,7 +1,10 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
-use xcmd_core::view::diff::{self, Diff, Pair};
+use xcmd_core::view::diff::{self, Diff, Options, Pair};
+
+/// The comparison's bar below both sides' status bars.
+const COMPARE_BAR_H: f32 = 30.0;
 
 #[derive(Clone, PartialEq, Eq)]
 struct SourceKey {
@@ -11,6 +14,11 @@ struct SourceKey {
     format: Option<FormatKind>,
     len: u64,
 }
+
+/// The largest file compared as text: its lines are all kept in memory.
+const MAX_TEXT_BYTES: u64 = 64 << 20;
+/// The largest file compared in Hex (a row for every 16 bytes).
+const MAX_HEX_BYTES: u64 = 16 << 20;
 
 struct Job {
     cancel: Arc<AtomicBool>,
@@ -28,13 +36,13 @@ pub(super) struct Comparison {
     active: usize,
     initialized: bool,
     inline: bool,
-    key: Option<(Mode, [Option<SourceKey>; 2])>,
+    key: Option<(Mode, [Option<SourceKey>; 2], diff::Options)>,
     job: Option<Job>,
     result: Option<Diff>,
     error: Option<String>,
     rows: Vec<Pair>,
     starts: Vec<u64>,
-    projection: Option<(bool, bool, usize)>,
+    projection: Option<(bool, bool, [usize; 2])>,
     top: u64,
     hscroll: usize,
     hit: Option<(usize, usize, usize, bool)>,
@@ -42,6 +50,20 @@ pub(super) struct Comparison {
     wheel: f32,
     changed: usize,
     dragging: Option<usize>,
+    /// In a window of its own (else in the panels: F3 moves it to one).
+    in_window: bool,
+    /// Where the changes are, in visual rows (from, to) and which side has
+    /// them (0: removed, 1: added, 2: both), for the overview in the right
+    /// side's scrollbar.
+    marks: Vec<(u64, u64, u8)>,
+    /// In a window: the left side's share of the width (its splitter).
+    split: f32,
+    /// What doesn't count as a difference (Text only), and how many rows
+    /// are the same, changed, deleted and new.
+    opts: diff::Options,
+    counts: diff::Counts,
+    /// The options were changed in the bar (for the app to remember).
+    opts_changed: bool,
 }
 
 impl Comparison {
@@ -67,11 +89,49 @@ impl Comparison {
             wheel: 0.0,
             changed: 0,
             dragging: None,
+            in_window: true,
+            marks: Vec::new(),
+            split: 0.5,
+            opts: diff::Options::default(),
+            counts: diff::Counts::default(),
+            opts_changed: false,
         }
+    }
+
+    /// Starts with these options (the ones remembered in the settings).
+    pub fn set_options(&mut self, opts: diff::Options) {
+        self.opts = opts;
+    }
+
+    /// The options, if changed in the bar since last asked.
+    pub fn take_changed_options(&mut self) -> Option<diff::Options> {
+        std::mem::take(&mut self.opts_changed).then_some(self.opts)
+    }
+
+    /// Both files in one column (else side by side).
+    pub fn is_inline(&self) -> bool {
+        self.inline
+    }
+
+    pub fn set_in_window(&mut self, in_window: bool) {
+        self.in_window = in_window;
+    }
+
+    /// Swaps the sides (Ctrl+U): the left file goes to the right and is
+    /// *after*. The active file stays active, and it is compared again.
+    pub fn swap(&mut self, left: &mut Viewer) {
+        std::mem::swap(left, &mut self.right);
+        self.active = 1 - self.active;
     }
 
     pub fn input(&mut self, left: &mut Viewer, event: &egui::Event) -> Option<Option<Action>> {
         let typing = self.active_viewer(left).find.as_ref().is_some_and(|f| f.typing);
+        if matches!(event, egui::Event::Key { key: Key::U, pressed: true, modifiers, .. }
+            if modifiers.command && !modifiers.shift && !modifiers.alt)
+        {
+            self.swap(left);
+            return Some(None);
+        }
         if matches!(event, egui::Event::Key { key: Key::F, pressed: true, modifiers, .. } if modifiers.is_none())
             && !typing
             && self.active_viewer(left).goto.is_none()
@@ -94,7 +154,7 @@ impl Comparison {
             return Some(None);
         }
         let before = (viewer.mode, viewer.wrap, viewer.format);
-        let action = viewer.input(event, true);
+        let action = viewer.input(event, self.in_window);
         self.sync_controls(left, before);
         action
     }
@@ -253,7 +313,7 @@ mod tests {
                 left.header(
                     ui,
                     header,
-                    &Look { theme: &Theme::light(), focused: true, in_window: true, attached: None },
+                    &Look { theme: &Theme::light(), focused: true, in_window: true, attached: None, joined: false },
                     true,
                     false,
                     &mut Vec::new(),
@@ -287,10 +347,19 @@ mod tests {
         for absent in ["Image", "Search (/)", "Close"] {
             assert!(!text.contains(&absent), "{absent} must not appear in a text comparison window");
         }
+        // Both names, the active one standing out (folders, shortened to
+        // fit, follow them in a window).
+        let name_color = |output: &egui::FullOutput, name: &str| {
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == name => Some(t.galley.job.sections[0].format.color),
+                _ => None,
+            })
+        };
         assert_eq!(text.iter().filter(|&&s| s == "before.json").count(), 1);
-        assert!(!text.contains(&"after.json"));
-        assert!(text.contains(&parent_of(a.to_str().unwrap())), "paths use the normal viewer's folder labels");
-        assert!(!text.contains(&parent_of(b.to_str().unwrap())));
+        assert_eq!(text.iter().filter(|&&s| s == "after.json").count(), 1);
+        assert!(text.contains(&"↔"));
+        assert_eq!(name_color(&diff, "before.json"), Some(Theme::light().text));
+        assert_eq!(name_color(&diff, "after.json"), Some(Theme::light().muted));
         let header_id = egui::Id::unique(("xcmd-viewer-header", left.uid));
         assert!(ctx.read_response(header_id.with("close")).is_none());
         assert!(ctx.read_response(header_id.with("pop")).is_none());
@@ -298,7 +367,7 @@ mod tests {
         let side_by_side = ctx.read_response(layout_id.with("side-by-side")).unwrap().rect;
         let inline = ctx.read_response(layout_id.with("inline")).unwrap().rect;
         let text_button = ctx.read_response(header_id.with("text")).unwrap().rect;
-        let path = ctx.read_response(header_id.with("path")).unwrap().rect;
+        let path = ctx.read_response(egui::Id::unique(("xcmd-diff-names", left.uid))).unwrap().rect;
         assert!(path.right() < side_by_side.left() && side_by_side.right() < inline.left() && inline.right() < text_button.left());
         let row_id = egui::Id::unique(("diff-line", left.uid, 0_usize, 0_usize, 0_usize));
         let row = ctx.read_response(row_id).unwrap().rect;
@@ -310,21 +379,34 @@ mod tests {
         diff.drop_without_applying_deltas();
         normal.drop_without_applying_deltas();
         let switched = frame(&mut compare, &mut left, &ctx, vec![key(Key::Tab, Modifiers::NONE)]);
-        let text: Vec<_> = switched
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::Text(t) => Some(t.galley.text()),
-                _ => None,
-            })
-            .collect();
-        assert!(text.contains(&"after.json") && text.contains(&parent_of(b.to_str().unwrap())));
-        assert!(!text.contains(&"before.json") && !text.contains(&parent_of(a.to_str().unwrap())));
+        let colors = [name_color(&switched, "before.json"), name_color(&switched, "after.json")];
         switched.drop_without_applying_deltas();
+        assert_eq!(colors, [Some(Theme::light().muted), Some(Theme::light().text)], "now the right file stands out");
         assert_eq!(compare.active, 1);
         assert!(compare.right.enc_button.is_positive(), "encoding uses the active side's ordinary footer button");
         frame(&mut compare, &mut left, &ctx, vec![key(Key::E, Modifiers::NONE)]).drop_without_applying_deltas();
         assert!(compare.right.enc_menu.is_some() && left.enc_menu.is_none());
+    }
+
+    #[test]
+    fn ctrl_u_swaps_the_sides() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        std::fs::write(&a, "same\nold\n").unwrap();
+        std::fs::write(&b, "same\nnew\nmore\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut left = Viewer::new(&ctx);
+        left.follow(target(&a));
+        let mut compare = Comparison::new(&ctx, target(&b));
+        ready(&mut compare, &mut left, &ctx);
+        assert_eq!(compare.result.as_ref().unwrap().lines.each_ref().map(|l| l.len()), [2, 3]);
+        assert_eq!(compare.active, 0);
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::U, Modifiers::COMMAND)]).drop_without_applying_deltas();
+        assert_eq!(left.target(), &target(&b));
+        assert_eq!(compare.right.target(), &target(&a));
+        assert_eq!(compare.active, 1, "the active file stays active");
+        ready(&mut compare, &mut left, &ctx);
+        assert_eq!(compare.result.as_ref().unwrap().lines.each_ref().map(|l| l.len()), [3, 2], "compared again, the other way round");
     }
 
     #[test]
@@ -527,7 +609,7 @@ mod tests {
 }
 impl Comparison {
     fn start(&mut self, left: &Viewer, keys: [Option<SourceKey>; 2], ctx: &egui::Context) {
-        let key = (left.mode, keys.clone());
+        let key = (left.mode, keys.clone(), self.opts);
         if self.key.as_ref() == Some(&key) {
             return;
         }
@@ -547,6 +629,17 @@ impl Comparison {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         let hex = left.mode == Mode::Hex;
+        // A diff keeps every display line of both files in memory, so huge
+        // files are refused rather than filling it (hex rows take more per byte).
+        let limit: u64 = if hex { MAX_HEX_BYTES } else { MAX_TEXT_BYTES };
+        if let Some(side) = (0..2).find(|&s| keys[s].as_ref().is_some_and(|k| k.len > limit)) {
+            let which = ["left", "right"][side];
+            let what = if hex { "in Hex" } else { "as text" };
+            self.error = Some(format!("the {which} file is larger than {} MB, too large to compare {what}", limit >> 20));
+            return;
+        }
+        // (Whitespace, case and line ends are text's: hex rows are compared as they are.)
+        let opts = if hex { diff::Options::default() } else { self.opts };
         let spawned = std::thread::Builder::new().name("xcmd-diff".into()).spawn(move || {
             let result = (|| {
                 let mut lines = [Vec::new(), Vec::new()];
@@ -563,7 +656,7 @@ impl Comparison {
                 if stop.load(Ordering::Relaxed) {
                     return Err("Comparison cancelled".to_owned());
                 }
-                Ok(Diff::new(lines))
+                Ok(Diff::with_options(lines, opts))
             })();
             let _ = tx.send(result);
             ctx.request_repaint();
@@ -580,6 +673,7 @@ impl Comparison {
             Ok(Ok(diff)) => {
                 self.widest = diff.lines.iter().flatten().map(|l| l.chars).max().unwrap_or(0);
                 self.changed = diff.pairs.iter().filter(|p| !p.equal).count();
+                self.counts = diff.counts();
                 self.result = Some(diff);
                 self.job = None;
             }
@@ -595,7 +689,20 @@ impl Comparison {
         }
     }
 
+    /// In a window: true when it is to close.
     pub fn show(&mut self, left: &mut Viewer, ui: &mut Ui, theme: &Theme) -> bool {
+        self.draw(left, ui, theme, None).contains(&Action::Close)
+    }
+
+    /// In the panels (Shift+F3 in compare mode): across both, each file
+    /// where its panel's list was, split at the panels' splitter (`gap`, its
+    /// left and right edge). The app draws the surface and border round
+    /// it; the header has close and pop-out buttons, as the quick view's.
+    pub fn show_in_panels(&mut self, left: &mut Viewer, ui: &mut Ui, theme: &Theme, gap: (f32, f32)) -> Vec<Action> {
+        self.draw(left, ui, theme, Some(gap))
+    }
+
+    fn draw(&mut self, left: &mut Viewer, ui: &mut Ui, theme: &Theme, gap: Option<(f32, f32)>) -> Vec<Action> {
         match self.sources(left, ui.ctx()) {
             Ok(Some(keys)) => self.start(left, keys, ui.ctx()),
             Ok(None) => {}
@@ -609,14 +716,19 @@ impl Comparison {
         let outer = ui.available_rect_before_wrap();
         ui.allocate_rect(outer, Sense::hover());
         let painter = ui.painter().clone();
-        painter.rect_filled(outer, 0.0, theme.panel);
+        if gap.is_none() {
+            painter.rect_filled(outer, 0.0, theme.panel);
+        }
         let header = Rect::from_min_size(outer.min, vec2(outer.width(), HEADER_H));
-        let footer = Rect::from_min_max(pos2(outer.left(), outer.bottom() - FOOTER_H), outer.max);
-        for y in [header.bottom(), footer.top()] {
+        // At the bottom: the comparison's bar across both sides, and above
+        // it each side's own status bar, as in the viewer.
+        let compare_bar = Rect::from_min_max(pos2(outer.left(), outer.bottom() - COMPARE_BAR_H), outer.max);
+        let footer = Rect::from_min_max(pos2(outer.left(), compare_bar.top() - FOOTER_H), pos2(outer.right(), compare_bar.top()));
+        for y in [header.bottom(), footer.top(), compare_bar.top()] {
             painter.hline(outer.left() + 1.0..=outer.right() - 1.0, y, Stroke::new(1.0, theme.border));
         }
-        let look = Look { theme, focused: true, in_window: true, attached: None };
-        let close = self.header(left, ui, header, &look);
+        let look = Look { theme, focused: true, in_window: gap.is_none(), attached: None, joined: gap.is_some() };
+        let actions = self.header(left, ui, header, &look);
         // Header changes are applied to the comparison before any old rows can be drawn.
         match self.sources(left, ui.ctx()) {
             Ok(Some(keys)) => self.start(left, keys, ui.ctx()),
@@ -627,15 +739,58 @@ impl Comparison {
                 self.error = Some(e);
             }
         }
-        let differences = self.result.as_ref().map(|_| self.changed);
         let viewer = self.active_viewer(left);
         let has_bar = viewer.find.is_some() || viewer.goto.is_some();
         let body = Rect::from_min_max(
             pos2(outer.left() + 1.0, header.bottom() + 1.0),
             pos2(outer.right() - 1.0, footer.top() - 1.0 - if has_bar { FIND_H + 1.0 } else { 0.0 }),
         );
+        // In a window, a splitter of its own between the sides (in the
+        // panels, theirs is): drag it to resize them, double-click it to
+        // make them equal again. Inline, there are no sides.
+        let mut hot = false;
+        let gap = match gap {
+            Some(g) => Some(g),
+            None if !self.inline => {
+                let w = outer.width().max(1.0);
+                let least = 120.0_f32.min(w / 2.0);
+                let mid = (outer.left() + self.split * w).clamp(outer.left() + least, outer.right() - least);
+                let g = (mid - 2.0, mid + 2.0);
+                let grip = Rect::from_x_y_ranges(g.0 - 2.0..=g.1 + 2.0, header.bottom()..=footer.top());
+                let resp = ui.interact(grip, egui::Id::unique(("xcmd-diff-split", left.uid)), Sense::click_and_drag());
+                if let (true, Some(p)) = (resp.dragged(), resp.interact_pointer_pos()) {
+                    self.split = ((p.x - outer.left()) / w).clamp(0.1, 0.9);
+                }
+                if resp.double_clicked() {
+                    self.split = 0.5;
+                }
+                // (Not while something else is dragged across it.)
+                let elsewhere = ui.ctx().dragged_id().is_some_and(|d| d != resp.id) || (ui.input(|i| i.pointer.primary_down()) && !resp.dragged() && !resp.is_pointer_button_down_on());
+                hot = (resp.hovered() && !elsewhere) || resp.dragged();
+                if hot {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                }
+                Some(g)
+            }
+            None => None,
+        };
+        // A line between the sides, where the splitter is (lit while it is
+        // pointed at or dragged).
+        if let Some((g0, g1)) = gap.filter(|_| !self.inline) {
+            let line = if hot { Stroke::new(4.0, theme.border_active) } else { Stroke::new(1.0, theme.border) };
+            painter.vline((g0 + g1) / 2.0, header.bottom() + 1.0..=compare_bar.top() - 1.0, line);
+        }
+        // Where the status bars meet: at the splitter, or (inline) halfway.
+        let (foot_end, foot_start) = match gap.filter(|_| !self.inline) {
+            Some(g) => g,
+            None => {
+                let mid = footer.center().x;
+                painter.vline(mid, footer.top() + 1.0..=footer.bottom() - 1.0, Stroke::new(1.0, theme.border));
+                (mid, mid)
+            }
+        };
         if left.mode == Mode::Image {
-            self.images(left, ui, body, theme);
+            self.images(left, ui, body, theme, gap);
         } else if let Some(e) = &self.error {
             ui.painter().text(
                 body.left_top() + vec2(PAD, PAD),
@@ -647,7 +802,7 @@ impl Comparison {
         } else if self.result.is_none() {
             ui.painter().text(body.center(), Align2::CENTER_CENTER, "Comparing…", FontId::proportional(14.0), theme.muted);
         } else {
-            self.body(left, ui, body, theme);
+            self.body(left, ui, body, theme, gap);
         }
         let viewer = self.active_viewer(left);
         if has_bar {
@@ -659,36 +814,139 @@ impl Comparison {
                 viewer.find_bar(ui, bar, &look);
             }
         }
-        let file = viewer.shown.as_ref().and_then(|view| match &*view.state() {
-            FileState::Open { doc, detected, .. } => Some((doc.encoding(), *detected, doc.len())),
-            _ => None,
+        // Each side's status bar: its encoding (a button, as in the viewer),
+        // its line ends, its size or kind. The line ends are of the whole
+        // file once it is compared (as text, not formatted); till then, of
+        // what the side has read, as in the viewer.
+        let compared_ends = self.result.as_ref().filter(|_| left.mode == Mode::Text && !left.format).map(|d| {
+            d.lines.each_ref().map(|lines| {
+                let crlf = lines.iter().filter(|l| l.ending == 2).count() as u64;
+                let lf = lines.iter().filter(|l| l.ending == 1).count() as u64;
+                LineEnds::of(crlf, lf)
+            })
         });
-        let status = file.map_or_else(String::new, |(encoding, detected, len)| {
-            if viewer.mode == Mode::Text {
-                fmt::size(len)
+        for (side, viewer) in [&mut *left, &mut self.right].into_iter().enumerate() {
+            let rect = if side == 0 {
+                Rect::from_min_max(footer.min, pos2(foot_end, footer.bottom()))
             } else {
-                describe(&detected, encoding, viewer.mode, len, None)
-            }
-        });
-        let changes =
-            differences.map_or_else(
-                String::new,
-                |count| {
-                    if count == 0 {
-                        "No differences".to_owned()
+                Rect::from_min_max(pos2(foot_start, footer.top()), footer.max)
+            };
+            let file = viewer.shown.as_ref().and_then(|view| match &*view.state() {
+                FileState::Open { doc, detected, .. } => {
+                    let ends = compared_ends.map_or_else(|| doc.line_ends(), |e| e[side]);
+                    Some((doc.encoding(), *detected, doc.len(), ends))
+                }
+                _ => None,
+            });
+            let status = file.map_or_else(
+                || if matches!(viewer.target, Target::Nothing) { "Not on this side".to_owned() } else { String::new() },
+                |(encoding, detected, len, _)| {
+                    if viewer.mode == Mode::Text {
+                        fmt::size(len)
                     } else {
-                        format!("{count} changed rows")
+                        describe(&detected, encoding, viewer.mode, len, None)
                     }
                 },
             );
-        viewer.footer(ui, footer, theme, file.map(|f| f.0), file.map(|f| f.1), status, changes);
+            viewer.footer(ui, rect, theme, file.map(|f| (f.0, f.3)), file.map(|f| f.1), status, String::new());
+        }
+        self.compare_bar(left.mode, ui, compare_bar, theme);
+        let viewer = self.active_viewer(left);
         viewer.a11y_focus(ui.ctx());
         viewer.just_typed = None;
         viewer.after_alt = false;
-        close
+        actions
     }
 
-    fn header(&mut self, left: &mut Viewer, ui: &mut Ui, header: Rect, look: &Look<'_>) -> bool {
+    /// The bar below both sides: how many rows are new, deleted, changed and
+    /// the same (each in the colour of its rows' marks), and (in Text) what
+    /// doesn't count as a difference.
+    fn compare_bar(&mut self, mode: Mode, ui: &mut Ui, rect: Rect, theme: &Theme) {
+        let painter = ui.painter().with_clip_rect(rect);
+        let y = rect.center().y;
+        let id = egui::Id::unique(("xcmd-diff-bar", self.right.uid));
+        // From the right: the options.
+        let mut x = rect.right() - 8.0;
+        if mode == Mode::Text {
+            let font = FontId::proportional(12.5);
+            let o = self.opts;
+            let switches = [
+                ("Case", "Ignore case", o.ignore_case, Options { ignore_case: !o.ignore_case, ..o }),
+                ("Whitespace", "Ignore whitespace (spaces and tabs anywhere in a line)", o.ignore_whitespace, Options {
+                    ignore_whitespace: !o.ignore_whitespace,
+                    ..o
+                }),
+                ("Line ends", "Ignore line ends (CRLF and LF are the same)", o.ignore_line_ends, Options {
+                    ignore_line_ends: !o.ignore_line_ends,
+                    ..o
+                }),
+            ];
+            for (label, tip, on, toggled) in switches {
+                let w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font.clone(), theme.text)).size().x + 16.0;
+                let (r, clicked) = header_button(ui, theme, id.with(label), &mut x, y, w, on, true, tip, Ak::Toggle(on));
+                painter.text(r.center(), Align2::CENTER_CENTER, label, font.clone(), theme.text);
+                if clicked {
+                    self.opts = toggled;
+                    self.opts_changed = true;
+                    ui.ctx().request_repaint();
+                }
+            }
+            x -= painter.text(pos2(x, y), Align2::RIGHT_CENTER, "Ignore:", font.clone(), theme.muted).width() + 8.0;
+        }
+        // From the left: what was found.
+        let end = x - 8.0;
+        let mut at = rect.left() + 12.0;
+        let font = FontId::proportional(13.0);
+        let mut said = Vec::new();
+        if let Some(e) = &self.error {
+            let text = format!("Can't compare: {e}");
+            painter.text(pos2(at, y), Align2::LEFT_CENTER, &text, font, theme.error);
+            said.push(text);
+        } else if self.result.is_none() {
+            if mode != Mode::Image {
+                painter.text(pos2(at, y), Align2::LEFT_CENTER, "Comparing…", font, theme.muted);
+                said.push("Comparing".to_owned());
+            }
+        } else {
+            let n = self.counts;
+            if n.new + n.deleted + n.changed == 0 {
+                painter.text(pos2(at, y), Align2::LEFT_CENTER, "No differences", font.clone(), theme.muted);
+                said.push("No differences".to_owned());
+            }
+            let counts = [
+                ("+", n.new, "new", theme.added),
+                ("−", n.deleted, "deleted", theme.removed),
+                ("~", n.changed, "changed", theme.changed),
+                ("=", n.same, "same", theme.muted),
+            ];
+            for (mark, count, what, color) in counts.into_iter().filter(|_| n.new + n.deleted + n.changed > 0) {
+                let galley = ui.fonts_mut(|f| f.layout_no_wrap(format!("{mark} {count} {what}"), font.clone(), color));
+                let w = galley.size().x;
+                if at + w > end {
+                    break;
+                }
+                painter.galley(pos2(at, y - galley.size().y / 2.0), galley, color);
+                at += w + 18.0;
+                said.push(format!("{count} {what}"));
+            }
+            // Past the time limit the rest was paired up roughly: say so.
+            if self.result.as_ref().is_some_and(|d| d.coarse) {
+                let note = "Roughly: too many differences to find the fewest";
+                let galley = ui.fonts_mut(|f| f.layout_no_wrap(note.to_owned(), font.clone(), theme.muted));
+                if at + galley.size().x <= end {
+                    painter.galley(pos2(at, y - galley.size().y / 2.0), galley, theme.muted);
+                }
+                said.push(note.to_owned());
+            }
+        }
+        ui.ctx().accesskit_node_builder(id.with("counts"), |b| {
+            b.set_role(egui::accesskit::Role::Label);
+            b.set_label(format!("Compared: {}", said.join(", ")));
+            b.set_bounds(ak(Rect::from_min_max(pos2(rect.left() + 12.0, rect.top()), pos2(end.max(rect.left() + 13.0), rect.bottom()))));
+        });
+    }
+
+    fn header(&mut self, left: &mut Viewer, ui: &mut Ui, header: Rect, look: &Look<'_>) -> Vec<Action> {
         let theme = look.theme;
         let id = egui::Id::unique(("xcmd-diff-header", left.uid));
         let format = left.format_kind.is_some() || self.right.format_kind.is_some();
@@ -716,8 +974,101 @@ impl Comparison {
                 self.inline = key == "inline";
             }
         }
-        self.active_viewer(left).header_name(ui, header, look, x);
-        actions.contains(&Action::Close)
+        let names = [left.shown_name(), self.right.shown_name()];
+        let both = !names[0].is_empty() && !names[1].is_empty();
+        // Both files: of different names, or (in a window, where nothing
+        // else says where they are) in different folders.
+        if both && (names[0] != names[1] || look.in_window) {
+            self.header_files(left, ui, header, look, x, &names);
+        } else {
+            self.active_viewer(left).header_name(ui, header, look, x);
+        }
+        actions
+    }
+
+    /// Both files in the header, "before ↔ after" (as VS Code names a diff):
+    /// their names, the one with the cursor in the text colour (one name if
+    /// they are the same), and in a window their folders after them (one
+    /// folder for both once, at the end). What
+    /// doesn't fit is shortened, the folders first (from their start); the
+    /// whole paths show when hovered.
+    fn header_files(&self, left: &Viewer, ui: &mut Ui, header: Rect, look: &Look<'_>, right: f32, names: &[String; 2]) {
+        let theme = look.theme;
+        let y = header.center().y;
+        let (name_font, folder_font) = (FontId::proportional(15.0), FontId::proportional(12.5));
+        let targets = [left.target(), self.right.target()];
+        let path = |t: &Target| match t {
+            Target::File { path, .. } | Target::RemoteFile { path, .. } => path.clone(),
+            _ => String::new(),
+        };
+        let paths = [path(targets[0]), path(targets[1])];
+        let sep = |t: &Target| if matches!(t, Target::RemoteFile { .. }) { "/" } else { std::path::MAIN_SEPARATOR_STR };
+        // What is drawn, in order: (text, font, colour, is a folder, side).
+        let name_color = |side: usize| if side == self.active { theme.text } else { theme.muted };
+        let mut pieces: Vec<(String, FontId, Color32, bool, usize)> = Vec::new();
+        let same = names[0] == names[1];
+        let folders = [parent_of(&paths[0]).to_owned(), parent_of(&paths[1]).to_owned()];
+        // One folder for both: said once, at the end.
+        let one_folder = folders[0] == folders[1];
+        let folder = |side: usize, pieces: &mut Vec<(String, FontId, Color32, bool, usize)>| {
+            if look.in_window && !folders[side].is_empty() {
+                pieces.push((folders[side].clone(), folder_font.clone(), theme.muted, true, side));
+            }
+        };
+        for side in 0..2 {
+            if side == 1 && !(same && one_folder) {
+                pieces.push(("↔".to_owned(), name_font.clone(), theme.muted, false, 2));
+            }
+            if !(same && side == 1) {
+                let color = if same { theme.text } else { name_color(side) };
+                pieces.push((names[side].clone(), name_font.clone(), color, false, side));
+            }
+            if !one_folder || side == 1 {
+                folder(side, &mut pieces);
+            }
+        }
+        const GAP: f32 = 10.0;
+        let natural: Vec<f32> =
+            pieces.iter().map(|(t, f, c, ..)| ui.fonts_mut(|fonts| fonts.layout_no_wrap(t.clone(), f.clone(), *c)).size().x).collect();
+        let room = (right - header.left() - 20.0).max(60.0);
+        let mut widths = natural;
+        let mut over = widths.iter().sum::<f32>() + GAP * (pieces.len().saturating_sub(1)) as f32 - room;
+        // Shrinks the pieces `which` picks, each down to `least`, in
+        // proportion to what each can give.
+        let shrink = |widths: &mut Vec<f32>, over: &mut f32, which: &dyn Fn(usize) -> bool, least: f32| {
+            let can: f32 = (0..widths.len()).filter(|&k| which(k)).map(|k| (widths[k] - least).max(0.0)).sum();
+            if *over <= 0.0 || can <= 0.0 {
+                return;
+            }
+            let take = over.min(can);
+            for k in (0..widths.len()).filter(|&k| which(k)) {
+                let give = (widths[k] - least).max(0.0);
+                widths[k] -= take * give / can;
+            }
+            *over -= take;
+        };
+        shrink(&mut widths, &mut over, &|k| pieces[k].3, 40.0);
+        shrink(&mut widths, &mut over, &|k| !pieces[k].3 && pieces[k].4 < 2, 30.0);
+        let mut x = header.left() + 12.0;
+        let mut hover = Rect::NOTHING;
+        for (k, (text, font, color, folder, side)) in pieces.iter().enumerate() {
+            let galley = if *folder {
+                crate::panel::elide_start(ui, text, font.clone(), *color, widths[k])
+            } else if *side < 2 {
+                crate::panel::elide_name(ui, text, font.clone(), *color, false, widths[k], sep(targets[*side])).0
+            } else {
+                ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), font.clone(), *color))
+            };
+            let r = Rect::from_min_size(pos2(x, y - galley.size().y / 2.0), galley.size());
+            ui.painter().galley(r.min, galley, *color);
+            hover = hover.union(r);
+            x = r.right() + GAP;
+        }
+        let id = egui::Id::unique(("xcmd-diff-names", left.uid));
+        let resp = ui.interact(hover, id, Sense::hover());
+        let said = if same { format!("{} compared", names[0]) } else { format!("{} compared with {}", names[0], names[1]) };
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &said));
+        resp.on_hover_text(format!("Before: {}\nAfter: {}", paths[0], paths[1]));
     }
 
     fn active_viewer<'a>(&'a mut self, left: &'a mut Viewer) -> &'a mut Viewer {
@@ -728,13 +1079,13 @@ impl Comparison {
         }
     }
 
-    fn images(&mut self, left: &mut Viewer, ui: &mut Ui, body: Rect, theme: &Theme) {
-        let middle = body.center().x;
+    fn images(&mut self, left: &mut Viewer, ui: &mut Ui, body: Rect, theme: &Theme, gap: Option<(f32, f32)>) {
+        let (end, start) = gap.unwrap_or((body.center().x, body.center().x));
         for (side, viewer) in [left, &mut self.right].into_iter().enumerate() {
             viewer.focused = side == self.active && ui.input(|i| i.focused);
             let rect = Rect::from_min_max(
-                pos2(if side == 0 { body.left() } else { middle }, body.top()),
-                pos2(if side == 0 { middle } else { body.right() }, body.bottom()),
+                pos2(if side == 0 { body.left() } else { start }, body.top()),
+                pos2(if side == 0 { end } else { body.right() }, body.bottom()),
             );
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                 if viewer.shown.is_some() {
@@ -751,7 +1102,10 @@ impl Comparison {
         }
     }
 
-    fn project(&mut self, wrap: bool, columns: usize) {
+    /// The rows, and where each starts in screen lines: wrapped, a row is
+    /// as many lines as its longer side takes at that side's width
+    /// (`columns`, of each side).
+    fn project(&mut self, wrap: bool, columns: [usize; 2]) {
         let key = (self.inline, wrap, columns);
         if self.projection == Some(key) {
             return;
@@ -765,22 +1119,51 @@ impl Comparison {
                 .sides
                 .iter()
                 .enumerate()
-                .filter_map(|(s, i)| i.map(|i| if wrap { diff.lines[s][i].chars.div_ceil(columns).max(1) as u64 } else { 1 }))
+                .filter_map(|(s, i)| i.map(|i| if wrap { diff.lines[s][i].chars.div_ceil(columns[s].max(1)).max(1) as u64 } else { 1 }))
                 .max()
                 .unwrap_or(1);
             self.starts.push(self.starts.last().copied().unwrap_or(0) + height);
         }
+        self.marks.clear();
+        for (row, pair) in self.rows.iter().enumerate().filter(|(_, p)| !p.equal) {
+            let kind = match pair.sides {
+                [Some(_), None] => 0,
+                [None, Some(_)] => 1,
+                _ => 2,
+            };
+            let (from, to) = (self.starts[row], self.starts[row + 1]);
+            match self.marks.last_mut() {
+                Some(m) if m.1 == from && m.2 == kind => m.1 = to,
+                _ => self.marks.push((from, to, kind)),
+            }
+        }
         self.projection = Some(key);
     }
 
-    fn body(&mut self, left: &mut Viewer, ui: &mut Ui, body: Rect, theme: &Theme) {
+    fn body(&mut self, left: &mut Viewer, ui: &mut Ui, body: Rect, theme: &Theme, gap: Option<(f32, f32)>) {
         let font = FontId::monospace(FONT_SIZE);
         let char_w = ui.fonts_mut(|f| f.layout_no_wrap("0".into(), font.clone(), theme.text)).size().x;
         let gutter = if left.mode == Mode::Hex { 12.0 } else { 3.0 } * char_w;
-        let width = (body.width() - BAR_W) / if self.inline { 1.0 } else { 2.0 };
-        let columns = ((width - gutter - PAD * 2.0) / char_w).floor().max(1.0) as usize;
+        // Where each side is, and how wide (its scrollbars included):
+        // halves, or (in the panels) split at the splitter. Each side has a
+        // scrollbar down its right edge and one along its bottom, kept in step
+        // with the other side's (as VS Code does).
+        let sides: [(f32, f32); 2] = match gap {
+            _ if self.inline => [(body.left(), body.width()); 2],
+            Some((g0, g1)) => [(body.left(), g0 - body.left()), (g1, body.right() - g1)],
+            None => {
+                let half = body.width() / 2.0;
+                [(body.left(), half), (body.left() + half, half)]
+            }
+        };
+        let text_w = |s: usize| (sides[s].1 - BAR_W).max(1.0);
+        let cols_of = |s: usize| ((text_w(s) - gutter - PAD * 2.0) / char_w).floor().max(1.0) as usize;
+        let side_cols = [cols_of(0), cols_of(1)];
+        // Each side shows as much as fits in it; wrapped, a row is as tall as
+        // its longer side (so the rows stay aligned).
+        let columns = side_cols[0].min(side_cols[1]);
         let wrap = left.mode == Mode::Text && left.wrap;
-        self.project(wrap, columns);
+        self.project(wrap, side_cols);
         let visible = ((body.height() - BAR_W) / LINE_H).floor().max(1.0) as u64;
         let max_top = self.starts.last().copied().unwrap_or(0).saturating_sub(visible);
         for (side, viewer) in [(&mut *left), &mut self.right].into_iter().enumerate() {
@@ -804,7 +1187,7 @@ impl Comparison {
                     let caret = viewer.caret;
                     let go = viewer.ops.iter().any(|op| matches!(op, Op::GoTo(..)));
                     if viewer.mode == Mode::Text {
-                        viewer.text_ops(doc, wrap.then_some(columns), visible as usize, &mut want);
+                        viewer.text_ops(doc, wrap.then_some(side_cols[side]), visible as usize, &mut want);
                     } else {
                         viewer.hex_ops(doc.len(), 16, visible as usize);
                     }
@@ -861,6 +1244,7 @@ impl Comparison {
                     }
                     column
                 };
+                let columns = side_cols[self.active];
                 if let Some(column) = column {
                     if wrap {
                         at += (column / columns).min(chars.saturating_sub(1) / columns) as u64;
@@ -888,34 +1272,71 @@ impl Comparison {
                 self.hscroll = self.hscroll.saturating_add_signed((-delta.x / char_w).round() as isize);
             }
         }
-        let track = Rect::from_min_max(pos2(body.right() - BAR_W, body.top()), pos2(body.right(), body.bottom() - BAR_W));
-        match left.scrollbar(
-            ui,
-            track,
-            if max_top == 0 { 0.0 } else { self.top as f64 / max_top as f64 },
-            visible as f64 / self.starts.last().copied().unwrap_or(1).max(1) as f64,
-            theme,
-        ) {
-            Some(ScrollTo::Fraction(f)) => self.top = (f * max_top as f64).round() as u64,
-            Some(ScrollTo::Page(n)) => self.top = self.top.saturating_add_signed(n * visible as i64).min(max_top),
-            None => {}
+        let shown_sides: &[usize] = if self.inline { &[1] } else { &[0, 1] };
+        // All its scrollbars' thumbs are see-through, as the right one's
+        // must be over the marks.
+        left.see_through = true;
+        self.right.see_through = true;
+        let total = self.starts.last().copied().unwrap_or(1).max(1);
+        // The changes, in the right side's scrollbar (a click there goes to
+        // one), muted, and under its thumb, which lets them show through.
+        let right_track = Rect::from_min_max(
+            pos2(sides[1].0 + sides[1].1 - BAR_W, body.top()),
+            pos2(sides[1].0 + sides[1].1, body.bottom() - BAR_W),
+        );
+        let mut mark_hit = None;
+        {
+            let painter = ui.painter().with_clip_rect(right_track);
+            let h = right_track.height();
+            let click = ui.input(|i| if i.pointer.primary_clicked() { i.pointer.interact_pos() } else { None });
+            for &(from, to, kind) in &self.marks {
+                let y0 = right_track.top() + from as f32 / total as f32 * h;
+                let y1 = (right_track.top() + to as f32 / total as f32 * h).max(y0 + 2.0);
+                let color = match kind {
+                    0 => theme.removed,
+                    1 => theme.added,
+                    _ => theme.changed,
+                };
+                let r = Rect::from_min_max(pos2(right_track.left() + 2.0, y0), pos2(right_track.right() - 2.0, y1));
+                painter.rect_filled(r, 1.0, color.gamma_multiply(0.45));
+                if click.is_some_and(|p| right_track.contains(p) && p.y >= y0 - 2.0 && p.y <= y1 + 2.0) {
+                    mark_hit = Some(from);
+                }
+            }
         }
+        // Down each side: in step (the rows are aligned).
+        let fraction = if max_top == 0 { 0.0 } else { self.top as f64 / max_top as f64 };
+        for &side in shown_sides {
+            let (x, w) = sides[side];
+            let track = Rect::from_min_max(pos2(x + w - BAR_W, body.top()), pos2(x + w, body.bottom() - BAR_W));
+            let viewer = if side == 0 { &mut *left } else { &mut self.right };
+            match viewer.scrollbar(ui, track, fraction, visible as f64 / total as f64, theme) {
+                Some(ScrollTo::Fraction(f)) => self.top = (f * max_top as f64).round() as u64,
+                Some(ScrollTo::Page(n)) => self.top = self.top.saturating_add_signed(n * visible as i64).min(max_top),
+                None => {}
+            }
+        }
+        if let Some(from) = mark_hit {
+            self.top = from.saturating_sub(visible / 3).min(max_top);
+        }
+        // Along each side: in step, from the same column; each as long as
+        // that side shows.
         if !wrap {
             let widest = self.widest;
             let max = widest.saturating_sub(columns);
             self.hscroll = self.hscroll.min(max);
-            let track = Rect::from_min_max(pos2(body.left(), body.bottom() - BAR_W), pos2(body.right() - BAR_W, body.bottom()));
-            match left.bar(
-                ui,
-                track,
-                if max == 0 { 0.0 } else { self.hscroll as f64 / max as f64 },
-                columns as f64 / widest.max(1) as f64,
-                theme,
-                true,
-            ) {
-                Some(ScrollTo::Fraction(f)) => self.hscroll = (f * max as f64).round() as usize,
-                Some(ScrollTo::Page(n)) => self.hscroll = self.hscroll.saturating_add_signed(n as isize * columns as isize).min(max),
-                None => {}
+            for &side in shown_sides {
+                let (x, w) = sides[side];
+                let cols = side_cols[side];
+                let own_max = widest.saturating_sub(cols);
+                let track = Rect::from_min_max(pos2(x, body.bottom() - BAR_W), pos2(x + w - BAR_W, body.bottom()));
+                let viewer = if side == 0 { &mut *left } else { &mut self.right };
+                let at = if own_max == 0 { 0.0 } else { (self.hscroll.min(own_max) as f64 / own_max as f64).min(1.0) };
+                match viewer.bar(ui, track, at, cols as f64 / widest.max(1) as f64, theme, true) {
+                    Some(ScrollTo::Fraction(f)) => self.hscroll = ((f * own_max as f64).round() as usize).min(max),
+                    Some(ScrollTo::Page(n)) => self.hscroll = self.hscroll.saturating_add_signed(n as isize * cols as isize).min(max),
+                    None => {}
+                }
             }
         }
         let uid = left.uid;
@@ -932,8 +1353,8 @@ impl Comparison {
                         continue;
                     }
                 }
-                let rect =
-                    Rect::from_min_size(pos2(body.left() + if self.inline { 0.0 } else { side as f32 * width }, y), vec2(width, LINE_H));
+                let rect = Rect::from_min_size(pos2(sides[side].0, y), vec2(text_w(side), LINE_H));
+                let columns = side_cols[side];
                 let viewer = if side == 0 { &mut *left } else { &mut self.right };
                 let Some(index) = pair.sides[side] else { continue };
                 let line = &self.result.as_ref().expect("diff").lines[side][index];
