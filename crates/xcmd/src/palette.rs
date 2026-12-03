@@ -48,6 +48,10 @@ pub enum CommandId {
     CompareIgnoreHour,
     /// Compare mode: selects what is newer or only on each side.
     SelectDifferences,
+    /// Compare mode: the cursor to the next / previous pair of files that
+    /// differ (Alt+↓ / Alt+↑; outside compare mode Alt+↑ goes up).
+    NextChangedFile,
+    PrevChangedFile,
     /// The selected items to the clipboard, to paste in Explorer (or back here).
     CopyToClipboard,
     CutToClipboard,
@@ -210,6 +214,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::CompareOnlyDifferences, title: "Compare: show only differences (or all items)", keys: "" },
     Command { id: CommandId::CompareIgnoreHour, title: "Compare: ignore time differences of exactly one hour (or not)", keys: "" },
     Command { id: CommandId::SelectDifferences, title: "Compare: select differences", keys: "" },
+    Command { id: CommandId::NextChangedFile, title: "Compare: next changed file", keys: "Alt+↓" },
+    Command { id: CommandId::PrevChangedFile, title: "Compare: previous changed file", keys: "Alt+↑" },
     Command { id: CommandId::CopyToClipboard, title: "Copy to clipboard", keys: "Ctrl+C" },
     Command { id: CommandId::CutToClipboard, title: "Cut to clipboard", keys: "Ctrl+X" },
     Command { id: CommandId::Paste, title: "Paste files from clipboard", keys: "Ctrl+V" },

@@ -375,6 +375,35 @@ impl XcmdApp {
     }
 
     /// The commands about compare mode other than Shift+F2.
+    /// Alt+↓ / Alt+↑ in compare mode: the cursor to the next / previous
+    /// pair of files that differ (new, deleted or changed; not those whose
+    /// contents were found the same), in both panels.
+    pub(super) fn go_to_changed_file(&mut self, next: bool) {
+        let a = self.active;
+        if !self.compared(self.panel(a).uid) {
+            return self.toast("Not in compare mode (Shift+F2 compares the panels' folders)");
+        }
+        let p = self.panel(a);
+        let Some(view) = &p.compare else { return };
+        let pairs = &view.pairs;
+        let changed = |i: usize| pairs.get(i).is_some_and(|p| !p.is_dir && p.differs() && !matches!(p.content, Content::Same));
+        // UI rows: ".." first, then the pairs.
+        let here = p.cursor.checked_sub(1);
+        let found = if next {
+            let from = here.map_or(0, |i| i + 1);
+            (from..pairs.len()).find(|&i| changed(i))
+        } else {
+            (0..here.unwrap_or(0)).rev().find(|&i| changed(i))
+        };
+        match found {
+            Some(i) => {
+                self.panel_mut(a).set_cursor_row(i + 1);
+                self.sync_compare();
+            }
+            None => self.toast(if next { "No later changed file" } else { "No earlier changed file" }),
+        }
+    }
+
     pub(super) fn compare_command(&mut self, cmd: crate::palette::CommandId) {
         use crate::palette::CommandId as C;
         let Some(c) = &mut self.compare else {

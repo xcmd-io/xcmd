@@ -3404,10 +3404,12 @@ impl XcmdApp {
         self.announce("Comparing files: left before, right after");
     }
 
-    /// Compare mode, with the cursor on a pair of files (on both sides).
-    fn compared_file_pair(&self) -> bool {
+    /// Compare mode, with the cursor on a file (on both sides, or on one:
+    /// Shift+F3 shows it in the panels, the other side empty, without
+    /// leaving compare mode).
+    fn compared_file(&self) -> bool {
         let p = self.panel(self.active);
-        self.compared(p.uid) && p.pair_at(p.cursor).is_some_and(|pair| !pair.is_dir && pair.left.is_some() && pair.right.is_some())
+        self.compared(p.uid) && p.pair_at(p.cursor).is_some_and(|pair| !pair.is_dir && (pair.left.is_some() || pair.right.is_some()))
     }
 
     /// Shift+F3 in compare mode, on a pair of files: they are compared in
@@ -3527,8 +3529,20 @@ impl XcmdApp {
     /// view open, its file goes to a window instead (and the quick view closes).
     fn view_command(&mut self, ctx: &egui::Context) {
         if self.pane.is_none() && self.compared(self.panel(self.active).uid) {
-            let pair = self.panel(self.active).pair_at(self.panel(self.active).cursor);
-            if pair.is_some_and(|p| !p.is_dir) {
+            let p = self.panel(self.active);
+            let sides = p.pair_at(p.cursor).filter(|pair| !pair.is_dir).map(|pair| [pair.left.is_some(), pair.right.is_some()]);
+            // A file on one side only: viewed as any file is (also from
+            // the blank row on the other side).
+            if let Some([left, _]) = sides.filter(|s| s[0] != s[1]) {
+                match self.cursor_target(if left { 0 } else { 1 }) {
+                    target @ (viewer::Target::File { .. } | viewer::Target::RemoteFile { .. }) => {
+                        return self.open_viewer_window(ctx, target);
+                    }
+                    viewer::Target::Note { text, .. } => return self.toast(text),
+                    _ => {}
+                }
+            }
+            if sides == Some([true, true]) {
                 let targets = [self.cursor_target(0), self.cursor_target(1)];
                 if let Some(text) = targets.iter().find_map(|t| match t {
                     viewer::Target::Note { text, .. } => Some(text.clone()),
@@ -5607,6 +5621,8 @@ impl XcmdApp {
             CommandId::CompareOnlyDifferences | CommandId::CompareIgnoreHour | CommandId::SelectDifferences => {
                 self.compare_command(cmd)
             }
+            CommandId::NextChangedFile => self.go_to_changed_file(true),
+            CommandId::PrevChangedFile => self.go_to_changed_file(false),
             CommandId::CopyToClipboard => self.copy_to_clipboard(false),
             CommandId::CutToClipboard => self.copy_to_clipboard(true),
             CommandId::Paste => self.paste(ctx, true),
@@ -5642,7 +5658,7 @@ impl XcmdApp {
             CommandId::CompareFilesInPanels => self.compare_files_command(ctx, true),
             CommandId::Edit => self.edit_command(),
             CommandId::EditNew => self.start_edit_new(ctx),
-            CommandId::QuickView if self.pane.is_none() && self.compared_file_pair() => {
+            CommandId::QuickView if self.pane.is_none() && self.compared_file() => {
                 let targets = [self.cursor_target(0), self.cursor_target(1)];
                 self.diff_in_panels(ctx, targets, [true, true]);
             }
@@ -6339,6 +6355,8 @@ impl XcmdApp {
                         self.end_compare();
                     }
                 }
+                // Alt+↑ outside compare mode: up, as in Explorer.
+                KeyAction::Run(CommandId::PrevChangedFile) if self.compare.is_none() => self.run(ctx, CommandId::GoUp),
                 KeyAction::Run(c) => self.run(ctx, c),
             }
         }
@@ -7677,7 +7695,10 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
     use KeyAction::{Move as M, Run as R};
     if m.alt {
         return match key {
-            Key::ArrowUp if !m.command => Some(R(C::GoUp)),
+            // In compare mode: the previous / next changed file (else Alt+↑
+            // goes up, as in Explorer).
+            Key::ArrowUp if !m.command => Some(R(C::PrevChangedFile)),
+            Key::ArrowDown if !m.command => Some(R(C::NextChangedFile)),
             Key::ArrowLeft if !m.command => Some(R(C::Back)),
             Key::ArrowRight if !m.command => Some(R(C::Forward)),
             // The drive menus, as in Total Commander.
@@ -9958,6 +9979,18 @@ mod key_tests {
         finish_mount(&mut app);
         assert!(start.elapsed() < Duration::from_secs(2));
         assert_eq!(app.panel(0).plugin, S3);
+
+        // The cancelled mount's range worker still holds the remote host while
+        // its slow read unwinds. Wait for it to let go so dropping the last
+        // handle kills the fixture process before the test exits; otherwise
+        // the child outlives the test holding its stderr (nextest: LEAK).
+        let remote = app.hosts[S3].clone().unwrap();
+        drop(app);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&remote) > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(remote);
     }
 
     #[test]
@@ -10756,6 +10789,8 @@ mod key_tests {
         let shift = Modifiers { shift: true, ..Default::default() };
         assert!(matches!(key_action(Key::F7, none), Some(KeyAction::Run(CommandId::NewFolder))));
         assert!(matches!(key_action(Key::F7, Modifiers::ALT), Some(KeyAction::Run(CommandId::FindFiles))));
+        assert!(matches!(key_action(Key::ArrowDown, Modifiers::ALT), Some(KeyAction::Run(CommandId::NextChangedFile))));
+        assert!(matches!(key_action(Key::ArrowUp, Modifiers::ALT), Some(KeyAction::Run(CommandId::PrevChangedFile))));
         assert!(matches!(key_action(Key::Enter, Modifiers::SHIFT), Some(KeyAction::Run(CommandId::RevealItem))));
         assert!(matches!(key_action(Key::F3, none), Some(KeyAction::Run(CommandId::View))));
         assert!(matches!(key_action(Key::F4, none), Some(KeyAction::Run(CommandId::Edit))));
@@ -10896,7 +10931,9 @@ mod key_tests {
                 assert!(matches!(target, viewer::Target::File { path, .. } if path == before.path().join(name).to_str().unwrap()),
                     "the left file is before even when F3 is pressed in the right panel");
             } else {
-                assert_eq!(target, &viewer::Target::Nothing, "the missing left side is empty, not an unreadable file");
+                assert!(matches!(target, viewer::Target::File { path, .. } if path == after.path().join(name).to_str().unwrap()),
+                    "a file on one side only is viewed as any file, also from the blank row");
+                assert!(app.viewers.last().unwrap().compared_target().is_none(), "not compared with an empty side");
             }
         }
         app.end_compare();
@@ -11056,10 +11093,16 @@ mod key_tests {
         app.diff_action(&ctx, viewer::Action::PopOut);
         assert!(app.diff.is_none());
         assert!(app.viewers.last().unwrap().compared_target().is_some());
-        // On a file on one side only, Shift+F3 is the quick view as before.
+        // On a file on one side only: shown in the panels too, the other
+        // side empty, and compare mode goes on below it.
         to(&mut app, "only-right.txt");
         app.run(&ctx, CommandId::QuickView);
-        assert!(app.diff.is_none());
+        let sides = app.diff.as_ref().map(|d| d.targets().map(|t| t.clone()));
+        let only = after.path().join("only-right.txt").to_str().unwrap().to_owned();
+        assert!(matches!(&sides, Some([viewer::Target::Nothing, viewer::Target::File { path, .. }]) if *path == only), "{sides:?}");
+        assert!(app.pane.is_none() && app.compare.is_some());
+        app.run(&ctx, CommandId::QuickView);
+        assert!(app.diff.is_none() && app.compare.is_some(), "Shift+F3 again: back to compare mode");
     }
 
     #[test]
@@ -11091,6 +11134,20 @@ mod key_tests {
             pairs.items.iter().map(|p| format!("{}{}", p.state.marker(), p.name)).collect()
         };
         assert_eq!(shown(&app), ["+docs", "src", "−gone.txt", "~grew.txt", "+new.txt", "same.txt"]);
+        // Alt+↓ / Alt+↑: from one changed file to the next (folders and
+        // the same files passed by), not past the ends.
+        let at = |app: &XcmdApp| app.panel(app.active).pair_at(app.panel(app.active).cursor).map(|p| p.name.clone());
+        for name in ["gone.txt", "grew.txt", "new.txt", "new.txt"] {
+            app.run(&ctx, CommandId::NextChangedFile);
+            app.sync_compare();
+            assert_eq!(at(&app).as_deref(), Some(name));
+        }
+        app.run(&ctx, CommandId::PrevChangedFile);
+        app.sync_compare();
+        assert_eq!(at(&app).as_deref(), Some("grew.txt"));
+        assert_eq!(app.panel(1).cursor, app.panel(0).cursor, "both panels' cursors go there");
+        app.panel_mut(0).set_cursor_row(0);
+        app.sync_compare();
         // Row for row: blank where a side has no item.
         assert_eq!(app.panel(0).ui_len(), app.panel(1).ui_len());
         let row = |app: &XcmdApp, name: &str, dir: bool| app.panel(0).compare.as_ref().unwrap().pairs.find(name, dir).unwrap() + 1;

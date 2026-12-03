@@ -35,6 +35,8 @@ pub(super) struct Comparison {
     pub right: Viewer,
     active: usize,
     initialized: bool,
+    /// Where to be once both files read again (`Ctrl+R`) are compared.
+    keep_top: Option<u64>,
     inline: bool,
     key: Option<(Mode, [Option<SourceKey>; 2], diff::Options)>,
     job: Option<Job>,
@@ -56,12 +58,28 @@ pub(super) struct Comparison {
     /// them (0: removed, 1: added, 2: both), for the overview in the right
     /// side's scrollbar.
     marks: Vec<(u64, u64, u8)>,
+    /// The changes: runs of rows that aren't the same (of `rows`).
+    changes: Vec<std::ops::Range<usize>>,
+    /// Per side: the row each of its lines is in.
+    line_rows: [Vec<usize>; 2],
+    /// The row the active side's cursor is in.
+    cursor_row: Option<usize>,
+    /// Go to the next (`true`) or the previous change, when next drawn.
+    go: Option<bool>,
+    /// The change last gone to (change, side, caret), while the active
+    /// side's cursor is still where going there put it.
+    current: Option<(usize, usize, u64)>,
+    /// Said in the bar for a moment ("No later change").
+    note: Option<(&'static str, Instant)>,
     /// In a window: the left side's share of the width (its splitter).
     split: f32,
     /// What doesn't count as a difference (Text only), and how many rows
     /// are the same, changed, deleted and new.
     opts: diff::Options,
     counts: diff::Counts,
+    /// In Hex: the first byte at which the files differ (`None`: the same
+    /// bytes).
+    first_difference: Option<u64>,
     /// The options were changed in the bar (for the app to remember).
     opts_changed: bool,
 }
@@ -74,6 +92,7 @@ impl Comparison {
             right,
             active: 0,
             initialized: false,
+            keep_top: None,
             inline: false,
             key: None,
             job: None,
@@ -91,9 +110,16 @@ impl Comparison {
             dragging: None,
             in_window: true,
             marks: Vec::new(),
+            changes: Vec::new(),
+            line_rows: [Vec::new(), Vec::new()],
+            cursor_row: None,
+            go: None,
+            current: None,
+            note: None,
             split: 0.5,
             opts: diff::Options::default(),
             counts: diff::Counts::default(),
+            first_difference: None,
             opts_changed: false,
         }
     }
@@ -124,13 +150,41 @@ impl Comparison {
         self.active = 1 - self.active;
     }
 
+    /// Reads both files again and compares them (`Ctrl+R`), keeping the
+    /// place: also files of plugins, whose changes aren't noticed.
+    pub fn reread(&mut self, left: &mut Viewer) {
+        left.reopen();
+        self.right.reopen();
+        self.keep_top = Some(self.top);
+    }
+
     pub fn input(&mut self, left: &mut Viewer, event: &egui::Event) -> Option<Option<Action>> {
         let typing = self.active_viewer(left).find.as_ref().is_some_and(|f| f.typing);
+        if matches!(event, egui::Event::Key { key: Key::R, pressed: true, modifiers, .. }
+            if modifiers.command && !modifiers.shift && !modifiers.alt)
+        {
+            self.reread(left);
+            return Some(None);
+        }
         if matches!(event, egui::Event::Key { key: Key::U, pressed: true, modifiers, .. }
             if modifiers.command && !modifiers.shift && !modifiers.alt)
         {
             self.swap(left);
             return Some(None);
+        }
+        // The next / previous change: Alt+↓ / Alt+↑, or N / Shift+N.
+        if let egui::Event::Key { key, pressed: true, modifiers: m, .. } = event {
+            let quiet = !typing && self.active_viewer(left).goto.is_none() && self.active_viewer(left).enc_menu.is_none();
+            let go = match key {
+                Key::ArrowDown if m.alt && !m.command && !m.shift => Some(true),
+                Key::ArrowUp if m.alt && !m.command && !m.shift => Some(false),
+                Key::N if quiet && !m.alt && !m.command => Some(!m.shift),
+                _ => None,
+            };
+            if let Some(next) = go {
+                self.go = Some(next);
+                return Some(None);
+            }
         }
         if matches!(event, egui::Event::Key { key: Key::F, pressed: true, modifiers, .. } if modifiers.is_none())
             && !typing
@@ -389,6 +443,148 @@ mod tests {
     }
 
     #[test]
+    fn hex_says_from_which_byte_the_files_differ() {
+        let row = |from: u64, bytes: &[u8]| {
+            let mut text = bytes.iter().map(|b| format!("{b:02X} ")).collect::<String>();
+            text.push_str(&" ".repeat((16 - bytes.len()) * 3));
+            text.push_str(" ....");
+            diff::Line { chars: text.chars().count(), text, pos: Default::default(), from, to: from + bytes.len() as u64, terminated: false, ending: 0 }
+        };
+        let same = [0u8; 16];
+        let mut other = [0u8; 16];
+        other[5] = 7;
+        let diff = Diff::new([vec![row(0, &same), row(16, &same)], vec![row(0, &same), row(16, &other)]]);
+        assert_eq!(first_difference(&diff), Some(21));
+        // One a prefix of the other: from where the shorter one ends.
+        let diff = Diff::new([vec![row(0, &same), row(16, &same[..4])], vec![row(0, &same), row(16, &same)]]);
+        assert_eq!(first_difference(&diff), Some(20));
+        let diff = Diff::new([vec![row(0, &same)], vec![row(0, &same)]]);
+        assert_eq!(first_difference(&diff), None);
+    }
+
+    #[test]
+    fn a_change_at_the_very_start_is_already_in_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        let ctx = egui::Context::default();
+        for (left_text, right_text, expect) in [("x\n1\ny\n", "X\n1\nY\n", Some(1)), ("x\n1\n", "X\n1\n", None)] {
+            std::fs::write(&a, left_text).unwrap();
+            std::fs::write(&b, right_text).unwrap();
+            let mut left = Viewer::new(&ctx);
+            left.follow(target(&a));
+            let mut compare = Comparison::new(&ctx, target(&b));
+            ready(&mut compare, &mut left, &ctx);
+            assert_eq!(compare.changes[0].start, 0);
+            frame(&mut compare, &mut left, &ctx, vec![key(Key::ArrowDown, Modifiers::ALT)]).drop_without_applying_deltas();
+            // The second change, or (with only one) none later.
+            assert_eq!(compare.current.map(|c| c.0), expect);
+            if expect.is_none() {
+                assert_eq!(compare.note.map(|n| n.0), Some("No later change"));
+            }
+        }
+    }
+
+    #[test]
+    fn no_changes_to_go_to_in_the_same_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        std::fs::write(&a, "same\n").unwrap();
+        std::fs::write(&b, "same\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut left = Viewer::new(&ctx);
+        left.follow(target(&a));
+        let mut compare = Comparison::new(&ctx, target(&b));
+        ready(&mut compare, &mut left, &ctx);
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::ArrowDown, Modifiers::ALT)]).drop_without_applying_deltas();
+        assert!(compare.changes.is_empty());
+        assert!(compare.note.is_none(), "the bar already says there are no differences");
+    }
+
+    #[test]
+    fn next_and_previous_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        std::fs::write(&a, "1\n2\nx\n4\n5\ny\n7\n").unwrap();
+        std::fs::write(&b, "1\n2\nX\n4\n5\nY\n7\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut left = Viewer::new(&ctx);
+        left.follow(target(&a));
+        let mut compare = Comparison::new(&ctx, target(&b));
+        ready(&mut compare, &mut left, &ctx);
+        let press = |compare: &mut Comparison, left: &mut Viewer, k: Key, m: Modifiers| {
+            frame(compare, left, &ctx, vec![key(k, m)]).drop_without_applying_deltas();
+        };
+        assert_eq!(compare.changes, [2..3, 5..6]);
+        // From the cursor at the top: nothing before it (↑ greyed out).
+        assert_eq!(compare.cursor_row, Some(0));
+        assert!(compare.change_from_here(false).is_none() && compare.change_from_here(true) == Some(0));
+        press(&mut compare, &mut left, Key::ArrowUp, Modifiers::ALT);
+        assert_eq!((compare.current, compare.note.map(|n| n.0)), (None, Some("No earlier change")));
+        // A plain ↑ is the cursor's.
+        compare.note = None;
+        press(&mut compare, &mut left, Key::ArrowUp, Modifiers::NONE);
+        assert!(compare.note.is_none());
+        // Alt+↓: the first change, the cursor on its line (after "1\n2\n").
+        press(&mut compare, &mut left, Key::ArrowDown, Modifiers::ALT);
+        assert_eq!(compare.current.map(|c| c.0), Some(0));
+        assert_eq!(left.caret, 4);
+        // N: the next one; again: there is none.
+        press(&mut compare, &mut left, Key::N, Modifiers::NONE);
+        assert_eq!(compare.current.map(|c| c.0), Some(1));
+        assert_eq!(left.caret, 10);
+        press(&mut compare, &mut left, Key::N, Modifiers::NONE);
+        assert_eq!(compare.current.map(|c| c.0), Some(1));
+        assert_eq!(compare.note.map(|n| n.0), Some("No later change"));
+        // Shift+N and Alt+↑: back.
+        press(&mut compare, &mut left, Key::N, Modifiers::SHIFT);
+        assert_eq!(compare.current.map(|c| c.0), Some(0));
+        press(&mut compare, &mut left, Key::ArrowUp, Modifiers::ALT);
+        assert_eq!(compare.current.map(|c| c.0), Some(0), "no change before the first");
+        assert_eq!(compare.note.map(|n| n.0), Some("No earlier change"));
+        // The cursor moved: from where it is, both ways (after "1\n2\nx\n",
+        // on the line "4" between the changes).
+        left.caret = 6;
+        press(&mut compare, &mut left, Key::ArrowDown, Modifiers::ALT);
+        assert_eq!(compare.current.map(|c| c.0), Some(1));
+        left.caret = 6;
+        press(&mut compare, &mut left, Key::ArrowUp, Modifiers::ALT);
+        assert_eq!(compare.current.map(|c| c.0), Some(0));
+        left.caret = 0;
+        press(&mut compare, &mut left, Key::ArrowDown, Modifiers::ALT);
+        assert_eq!(compare.current.map(|c| c.0), Some(0));
+        // Inline: a removed line and the added one are one change.
+        compare.inline = true;
+        press(&mut compare, &mut left, Key::ArrowDown, Modifiers::ALT);
+        assert_eq!(compare.changes, [2..4, 6..8]);
+        assert_eq!(compare.current.map(|c| c.0), Some(1));
+    }
+
+    #[test]
+    fn ctrl_r_reads_both_files_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        std::fs::write(&a, "same\nold\n").unwrap();
+        std::fs::write(&b, "same\nnew\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut left = Viewer::new(&ctx);
+        left.follow(target(&a));
+        let mut compare = Comparison::new(&ctx, target(&b));
+        ready(&mut compare, &mut left, &ctx);
+        let before = left.shown.clone().unwrap();
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::R, Modifiers::COMMAND)]).drop_without_applying_deltas();
+        assert!(left.next.is_some() && compare.right.next.is_some(), "both files are opened again");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while left.next.is_some() || compare.right.next.is_some() {
+            frame(&mut compare, &mut left, &ctx, vec![]).drop_without_applying_deltas();
+            assert!(Instant::now() < deadline, "the files were not read again");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert!(!Arc::ptr_eq(&before, left.shown.as_ref().unwrap()), "the left file was read again");
+        ready(&mut compare, &mut left, &ctx);
+        assert_eq!(compare.result.as_ref().unwrap().pairs.len(), 2, "and compared again");
+    }
+
+    #[test]
     fn ctrl_u_swaps_the_sides() {
         let dir = tempfile::tempdir().unwrap();
         let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
@@ -619,7 +815,8 @@ impl Comparison {
         self.error = None;
         self.projection = None;
         self.hit = None;
-        self.top = 0;
+        self.current = None;
+        self.top = self.keep_top.take().unwrap_or(0);
         if left.mode == Mode::Image {
             return;
         }
@@ -674,6 +871,7 @@ impl Comparison {
                 self.widest = diff.lines.iter().flatten().map(|l| l.chars).max().unwrap_or(0);
                 self.changed = diff.pairs.iter().filter(|p| !p.equal).count();
                 self.counts = diff.counts();
+                self.first_difference = first_difference(&diff);
                 self.result = Some(diff);
                 self.job = None;
             }
@@ -910,8 +1108,20 @@ impl Comparison {
         } else {
             let n = self.counts;
             if n.new + n.deleted + n.changed == 0 {
-                painter.text(pos2(at, y), Align2::LEFT_CENTER, "No differences", font.clone(), theme.muted);
-                said.push("No differences".to_owned());
+                // In Hex, byte for byte: identical.
+                let same = if mode == Mode::Hex { "Identical" } else { "No differences" };
+                at += painter.text(pos2(at, y), Align2::LEFT_CENTER, same, font.clone(), theme.muted).width() + 18.0;
+                said.push(same.to_owned());
+            } else if let Some(byte) = self.first_difference.filter(|_| mode == Mode::Hex) {
+                // In Hex: from which byte the files differ, before the rows.
+                let text = format!("First difference at byte {} (0x{byte:X})", grouped(byte));
+                let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), font.clone(), theme.text));
+                if at + galley.size().x <= end {
+                    let w = galley.size().x;
+                    painter.galley(pos2(at, y - galley.size().y / 2.0), galley, theme.text);
+                    at += w + 18.0;
+                }
+                said.push(text);
             }
             let counts = [
                 ("+", n.new, "new", theme.added),
@@ -934,9 +1144,50 @@ impl Comparison {
                 let note = "Roughly: too many differences to find the fewest";
                 let galley = ui.fonts_mut(|f| f.layout_no_wrap(note.to_owned(), font.clone(), theme.muted));
                 if at + galley.size().x <= end {
+                    let w = galley.size().x;
                     painter.galley(pos2(at, y - galley.size().y / 2.0), galley, theme.muted);
+                    at += w + 18.0;
                 }
                 said.push(note.to_owned());
+            }
+            // Then going to the next and the previous change, and which
+            // change that is (after the buttons, so they stay put).
+            if mode != Mode::Image && !self.changes.is_empty() && at + 56.0 <= end {
+                let can = [self.change_from_here(true).is_some(), self.change_from_here(false).is_some()];
+                let arrows = [("↓", "Next change (Alt+↓, N)", true), ("↑", "Previous change (Alt+↑, Shift+N)", false)];
+                let mut bx = at - 6.0;
+                for ((arrow, tip, next), enabled) in arrows.into_iter().zip(can) {
+                    // (Buttons are laid out leftwards from their right edge.)
+                    bx += 26.0;
+                    let mut right = bx;
+                    let (r, clicked) = header_button(ui, theme, id.with(arrow), &mut right, y, 26.0, false, enabled, tip, Ak::Button);
+                    let color = if enabled { theme.text } else { theme.faint };
+                    painter.text(r.center(), Align2::CENTER_CENTER, arrow, FontId::proportional(14.0), color);
+                    if clicked {
+                        self.go = Some(next);
+                        ui.ctx().request_repaint();
+                    }
+                    bx += 4.0;
+                }
+                at = bx + 8.0;
+            }
+            // The change gone to, or for a moment that there are no more.
+            let note = self.note.filter(|(_, since)| since.elapsed() < Duration::from_secs(2));
+            if let Some((_, since)) = note {
+                ui.ctx().request_repaint_after(Duration::from_secs(2).saturating_sub(since.elapsed()));
+            }
+            let at_change = self.current.map(|c| c.0).or_else(|| self.change_at_cursor());
+            let place = match (note, at_change) {
+                (Some((text, _)), _) => Some(text.to_owned()),
+                (None, Some(k)) => Some(format!("Change {} of {}", k + 1, self.changes.len())),
+                _ => None,
+            };
+            if let Some(place) = place {
+                let galley = ui.fonts_mut(|f| f.layout_no_wrap(place.clone(), font.clone(), theme.text));
+                if at + galley.size().x <= end {
+                    painter.galley(pos2(at, y - galley.size().y / 2.0), galley, theme.text);
+                }
+                said.push(place);
             }
         }
         ui.ctx().accesskit_node_builder(id.with("counts"), |b| {
@@ -1124,8 +1375,24 @@ impl Comparison {
                 .unwrap_or(1);
             self.starts.push(self.starts.last().copied().unwrap_or(0) + height);
         }
+        for (side, rows) in self.line_rows.iter_mut().enumerate() {
+            rows.clear();
+            rows.resize(diff.lines[side].len(), 0);
+        }
+        for (row, pair) in self.rows.iter().enumerate() {
+            for side in 0..2 {
+                if let Some(line) = pair.sides[side] {
+                    self.line_rows[side][line] = row;
+                }
+            }
+        }
         self.marks.clear();
+        self.changes.clear();
         for (row, pair) in self.rows.iter().enumerate().filter(|(_, p)| !p.equal) {
+            match self.changes.last_mut() {
+                Some(c) if c.end == row => c.end = row + 1,
+                _ => self.changes.push(row..row + 1),
+            }
             let kind = match pair.sides {
                 [Some(_), None] => 0,
                 [None, Some(_)] => 1,
@@ -1200,6 +1467,25 @@ impl Comparison {
                 }
             }
         }
+        // The middle button scrolls both sides, as in the viewer (its disc
+        // drawn over the rows).
+        // (It moves the viewer's own column: lent the comparison's for it,
+        // so that it can go back to the left too.)
+        self.hscroll = {
+            let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(("xcmd-diff-autoscroll", left.uid)));
+            let painter = ui.ctx().layer_painter(layer).with_clip_rect(body);
+            let shared = self.hscroll;
+            let viewer = self.active_viewer(left);
+            let own = std::mem::replace(&mut viewer.hscroll, shared);
+            viewer.autoscroll(ui, &painter, body, !wrap, theme);
+            std::mem::replace(&mut viewer.hscroll, own)
+        };
+        // (While it scrolls, or for the click that ends it, the mouse
+        // doesn't select.)
+        let scrolling = {
+            let viewer = self.active_viewer(left);
+            viewer.autoscroll.is_some() || viewer.swallow
+        };
         let viewer = self.active_viewer(left);
         let pending = std::mem::take(&mut viewer.pending);
         let jump = viewer.jump.take();
@@ -1319,6 +1605,19 @@ impl Comparison {
         if let Some(from) = mark_hit {
             self.top = from.saturating_sub(visible / 3).min(max_top);
         }
+        // The cursor moved (or the rows changed) since going to a change:
+        // no longer at it.
+        let caret = self.active_viewer(left).caret;
+        if self.current.is_some_and(|(k, side, at)| side != self.active || at != caret || k >= self.changes.len()) {
+            self.current = None;
+        }
+        self.cursor_row = self.result.as_ref().and_then(|d| {
+            let line = d.lines[self.active].partition_point(|l| l.from <= caret).checked_sub(1)?;
+            self.line_rows[self.active].get(line).copied()
+        });
+        if let Some(next) = self.go.take() {
+            self.go_to_change(left, next, visible, max_top);
+        }
         // Along each side: in step, from the same column; each as long as
         // that side shows.
         if !wrap {
@@ -1356,8 +1655,15 @@ impl Comparison {
                 let rect = Rect::from_min_size(pos2(sides[side].0, y), vec2(text_w(side), LINE_H));
                 let columns = side_cols[side];
                 let viewer = if side == 0 { &mut *left } else { &mut self.right };
-                let Some(index) = pair.sides[side] else { continue };
-                let line = &self.result.as_ref().expect("diff").lines[side][index];
+                let Some(index) = pair.sides[side] else {
+                    // Side by side, a hatched blank where this side has no line.
+                    if !self.inline {
+                        hatch(&ui.painter().with_clip_rect(rect.intersect(body).intersect(ui.clip_rect())), rect, theme.border);
+                    }
+                    continue;
+                };
+                let result = self.result.as_ref().expect("diff");
+                let line = &result.lines[side][index];
                 let start = if wrap { sub * columns } else { self.hscroll };
                 if wrap && sub > 0 && start >= line.chars {
                     continue;
@@ -1368,6 +1674,15 @@ impl Comparison {
                 if !pair.equal {
                     let color = if side == 0 { theme.removed } else { theme.added };
                     painter.rect_filled(rect, 0.0, color.gamma_multiply(if theme.dark { 0.18 } else { 0.12 }));
+                    // The words that changed in a paired line, stronger.
+                    for r in result.changed_words(&pair, side) {
+                        let (a, b) = (r.start.max(start), r.end.min(start + columns));
+                        if a < b {
+                            let x = |c: usize| offset.x + (c - start) as f32 * char_w;
+                            let word = Rect::from_min_max(pos2(x(a), y + 1.0), pos2(x(b), y + LINE_H - 1.0));
+                            painter.rect_filled(word, 2.0, color.gamma_multiply(if theme.dark { 0.42 } else { 0.32 }));
+                        }
+                    }
                 }
                 let sign = if pair.equal {
                     " "
@@ -1377,7 +1692,7 @@ impl Comparison {
                     "+"
                 };
                 let label = if viewer.mode == Mode::Hex { format!("{sign}{:08X}", line.from) } else { sign.to_owned() };
-                painter.text(pos2(rect.left() + PAD, y + LINE_H / 2.0), Align2::LEFT_CENTER, label, font.clone(), theme.muted);
+                painter.text(pos2(rect.left() + PAD, y + TEXT_MID), Align2::LEFT_CENTER, label, font.clone(), theme.muted);
                 let piece: String = line.text.chars().skip(start).take(columns).collect();
                 Self::draw_text(viewer, ui, &painter, line, start, columns, offset, char_w, &font, theme);
                 let resp = ui.interact(rect, egui::Id::unique(("diff-line", uid, side, row, sub)), Sense::click_and_drag());
@@ -1385,7 +1700,7 @@ impl Comparison {
                 let pointer = ui.input(|i| i.pointer.interact_pos());
                 let pressed = ui.input(|i| i.pointer.primary_pressed());
                 let down = ui.input(|i| i.pointer.primary_down());
-                if let Some(pos) = pointer.filter(|p| rect.contains(*p)) {
+                if let Some(pos) = pointer.filter(|p| rect.contains(*p) && !scrolling) {
                     if pressed || down && self.dragging == Some(side) {
                         self.active = side;
                         if pressed {
@@ -1415,6 +1730,59 @@ impl Comparison {
                 viewer.loader.want(view, viewer.asked.clone());
             }
         }
+    }
+
+    /// The next (or previous) change: after (before) the one gone to last,
+    /// while the cursor is still where that put it; else from the cursor:
+    /// the first change starting below its row (the one it is in, if any,
+    /// is passed), or the last starting above it (from inside a change,
+    /// that change's start).
+    fn change_from_here(&self, next: bool) -> Option<usize> {
+        match self.current.map(|c| c.0) {
+            Some(k) if next => (k + 1 < self.changes.len()).then_some(k + 1),
+            Some(k) => k.checked_sub(1),
+            None => {
+                let row = self.cursor_row.unwrap_or(0);
+                if next {
+                    Some(self.changes.partition_point(|c| c.start <= row)).filter(|&k| k < self.changes.len())
+                } else {
+                    self.changes.partition_point(|c| c.start < row).checked_sub(1)
+                }
+            }
+        }
+    }
+
+    /// The change the cursor is in, if any.
+    fn change_at_cursor(&self) -> Option<usize> {
+        let row = self.cursor_row?;
+        let k = self.changes.partition_point(|c| c.start <= row).checked_sub(1)?;
+        self.changes[k].contains(&row).then_some(k)
+    }
+
+    /// Goes to the next or the previous change (see `change_from_here`).
+    /// Its first row goes a third of the way down, and the active side's
+    /// cursor to its first line there.
+    fn go_to_change(&mut self, left: &mut Viewer, next: bool, visible: u64, max_top: u64) {
+        let Some(k) = self.change_from_here(next) else {
+            // (With no changes at all, the bar already says so.)
+            if !self.changes.is_empty() {
+                self.note = Some((if next { "No later change" } else { "No earlier change" }, Instant::now()));
+            }
+            return;
+        };
+        let rows = self.changes[k].clone();
+        self.top = self.starts[rows.start].saturating_sub(visible / 3).min(max_top);
+        let active = self.active;
+        let line = self.rows[rows].iter().find_map(|p| p.sides[active]);
+        let at = line.and_then(|i| self.result.as_ref().map(|d| d.lines[active][i].from));
+        let viewer = self.active_viewer(left);
+        if let Some(at) = at {
+            viewer.caret = at;
+            viewer.anchor = at;
+            viewer.goal = None;
+        }
+        self.current = Some((k, active, self.active_viewer(left).caret));
+        self.note = None;
     }
 
     fn resolve_hit(&mut self, left: &mut Viewer, ctx: &egui::Context) {
@@ -1457,6 +1825,41 @@ impl Comparison {
     }
 }
 
+/// In Hex, the first byte at which the files differ: in the first rows
+/// that aren't the same (the rows before are, so they start at the same
+/// byte on both sides), after the bytes they begin with in common.
+fn first_difference(diff: &Diff) -> Option<u64> {
+    let pair = diff.pairs.iter().find(|p| !p.equal)?;
+    // A row's bytes, from its hex part ("61 62 63 …", 3 characters a byte).
+    let bytes = |line: &diff::Line| {
+        let n = (line.to - line.from) as usize;
+        line.text.get(..(n * 3).min(line.text.len())).unwrap_or("").split_whitespace().map(str::to_owned).collect::<Vec<_>>()
+    };
+    Some(match pair.sides {
+        [Some(a), Some(b)] => {
+            let (a, b) = (&diff.lines[0][a], &diff.lines[1][b]);
+            a.from + bytes(a).iter().zip(bytes(b).iter()).take_while(|(x, y)| x == y).count() as u64
+        }
+        [Some(a), None] => diff.lines[0][a].from,
+        [None, Some(b)] => diff.lines[1][b].from,
+        [None, None] => return None,
+    })
+}
+
+/// Diagonal lines across `r`, lined up with those of the rows above and
+/// below (a side's blank rows make one hatched area).
+fn hatch(painter: &egui::Painter, r: Rect, color: Color32) {
+    const STEP: f32 = 8.0;
+    let stroke = Stroke::new(1.0_f32, color);
+    let h = r.height();
+    // Lines where x + y is a multiple of STEP, whatever the row.
+    let mut x = ((r.left() - h + r.bottom()) / STEP).floor() * STEP - r.bottom();
+    while x < r.right() {
+        painter.line_segment([pos2(x, r.bottom()), pos2(x + h, r.top())], stroke);
+        x += STEP;
+    }
+}
+
 impl Comparison {
     #[allow(clippy::too_many_arguments)]
     fn draw_text(
@@ -1486,7 +1889,7 @@ impl Comparison {
                 }
             }
             let piece: String = line.text.chars().skip(start).take(columns).collect();
-            painter.text(at + vec2(0.0, LINE_H / 2.0), Align2::LEFT_CENTER, piece, font.clone(), theme.text);
+            painter.text(at + vec2(0.0, TEXT_MID), Align2::LEFT_CENTER, piece, font.clone(), theme.text);
             if blink && viewer.caret >= line.from && viewer.caret < line.to {
                 let col = (viewer.caret - line.from) as usize * 3;
                 if col >= start && col <= start + columns {
@@ -1521,10 +1924,10 @@ impl Comparison {
                         let spans = viewer.syntax.row(line.pos.row);
                         if let Some(spans) = spans {
                             let galley = painter.layout_job(highlight::layout(&layout.cells[begin..end], &spans, font, theme.text));
-                            painter.galley(at + vec2(0.0, (LINE_H - galley.size().y) / 2.0), galley, theme.text);
+                            painter.galley(at + vec2(0.0, (LINE_H - galley.size().y) / 2.0 + TEXT_DY), galley, theme.text);
                         } else {
                             let piece: String = layout.cells[begin..end].iter().map(|c| c.ch).collect();
-                            painter.text(at + vec2(0.0, LINE_H / 2.0), Align2::LEFT_CENTER, piece, font.clone(), theme.text);
+                            painter.text(at + vec2(0.0, TEXT_MID), Align2::LEFT_CENTER, piece, font.clone(), theme.text);
                         }
                         if blink && viewer.caret >= line.pos.row && viewer.caret <= line.pos.row + u64::from(layout.content) {
                             let caret = index(viewer.caret);
@@ -1544,6 +1947,6 @@ impl Comparison {
             }
         }
         let piece: String = line.text.chars().skip(start).take(columns).collect();
-        painter.text(at + vec2(0.0, LINE_H / 2.0), Align2::LEFT_CENTER, piece, font.clone(), theme.text);
+        painter.text(at + vec2(0.0, TEXT_MID), Align2::LEFT_CENTER, piece, font.clone(), theme.text);
     }
 }

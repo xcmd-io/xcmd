@@ -442,7 +442,8 @@ scrollbar and `Ctrl+↑ ↓` scroll without moving the cursor; `Shift`+wheel
 scrolls lines that aren't wrapped sideways. So does the middle button: held
 and moved away from where it was pressed, it scrolls that way, faster the
 further the mouse goes, until it is let go; clicked without moving, it keeps
-scrolling until the next click or key (`Esc` only stops it).
+scrolling until the next click or key (`Esc` only stops it). It does the
+same when comparing files, both sides together.
 
 **Search** (`Ctrl+F`, `F7` or `/`, in Text and Hex) opens a bar at the bottom of
 the viewer, filled with the selection if there is a short one. It searches
@@ -512,15 +513,18 @@ from different versions. Image mode reads the whole image up to its size limit.
 
 In directory compare mode (`Shift+F2`), **F3** opens the selected pair in a
 comparison viewer: the left file is *before*, the right file *after*. A file
-present on only one side is compared with an empty side, including when F3
-is pressed on the blank panel row.
+present on only one side is opened in the ordinary viewer instead, also when
+F3 is pressed on the blank row on the other side.
 
 **`Shift+F3`** on a pair of files in compare mode compares them in the
 panels instead: the left file where the left list was and the right one
 where the right list was, as one panel split at the splitter (which still
 resizes them). `Esc`, `Shift+F3` again or its ✕ closes it and the lists are
 back, still compared; `F3` or its ⧉ moves it into a window. While it is
-open, commands that need a list (and a click on a tab) close it first.
+open, commands that need a list (and a click on a tab) close it first. On a
+file on one side only, `Shift+F3` shows it the same way, its lines all new
+(or all deleted), the other side empty ("Not on this side"), and compare mode
+goes on below it.
 
 **`Ctrl+F3`** compares two files in a window, and **`Ctrl+Shift+F3`** in the
 panels (as `F3` and `Shift+F3` do in compare mode; both are also in the
@@ -539,12 +543,31 @@ From both panels, the left panel's file is *before*. A name matches exactly,
 or else the one file whose name differs only in case. `Ctrl+Shift+F3` again closes the comparison in the panels, and
 `Ctrl+F3` there moves it into a window. **`Ctrl+U`** swaps the sides (the
 left file becomes *after*); in the panels it swaps the panels too, so each
-file stays below its own panel's tab.
+file stays below its own panel's tab. **`Ctrl+R`** reads both files again
+and compares them, keeping the place (in the panels, instead of refreshing
+the lists). Local files are compared again by themselves when they change;
+files of plugins only this way.
+
+**`Alt+↓`** / **`Alt+↑`** (or `N` / `Shift+N`, or ↓ ↑ in the bar, after the counts) go to the
+next / previous change: a run of rows that aren't the same. Its first row
+comes a third of the way down, the active side's cursor goes to its first
+line there, and the bar says which it is ("Change 2 of 5"); past the last
+(or before the first) it says "No later change" ("No earlier change"), and
+the button that has nowhere to go is greyed out. They go from the cursor
+(of the active side): the next change is the first one starting below its
+line, the previous one the last starting above it (so with the cursor in a
+change, `Alt+↓` goes past it and `Alt+↑` to its start). The bar also says
+"Change 2 of 5" while the cursor is in a change.
 
 **Text** and **Hex** offer **Side by side** and **Inline** layouts. Matching
-lines stay aligned; removed lines are marked `−`, added lines `+`. Inline
+lines stay aligned; removed lines are marked `−`, added lines `+`. Side by
+side, a line on one side only has a hatched blank row on the other. Changed
+lines alike enough are paired, and the words that changed in them are
+highlighted more strongly (also inline, and following the *Ignore* options).
+Inline
 shows the removed lines before the added lines in each changed group. Hex
-compares 16-byte rows. Scrolling and the Text/Hex/Image, Wrap and Format
+compares 16-byte rows; its bar says *Identical*, or from which byte the
+files differ ("First difference at byte 1 234 (0x4D2)"). Scrolling and the Text/Hex/Image, Wrap and Format
 controls are shared. Each side has its own status bar, as the viewer has
 (its encoding, a button there, its line ends, of the whole file once it is
 compared, and its size), and below both a bar says how
@@ -558,9 +581,11 @@ each side shows as much of its lines as fits, also when wrapped (a row is
 then as tall as its longer side). Inline in the panels there is no splitter. **Image** always shows both images side by side, with
 the usual per-image zoom and pan.
 
-The single toolbar shows the active file's name and path, then **Side by side**
-and **Inline**, followed by the ordinary viewer's controls. Click a side or
-press `Tab` to switch the active file.
+The single toolbar shows both names (`a.txt ↔ b.txt`, or one name if they
+are the same; in a window also their folders, a shared one once), the active
+file's in the text colour; hovering shows both paths. Then come **Side by
+side** and **Inline**, followed by the ordinary viewer's controls. Click a
+side or press `Tab` to switch the active file.
 
 **Format** (`F`) also changes what is compared: the formatted display lines
 are compared, so differences removed by formatting no longer appear as
@@ -623,6 +648,10 @@ panels are drawn joined, as one, with both their tabs active.
   on both sides counts as the same until its contents are compared, or
   until sizes added up show it differs (a remembered size, shown dimmed, is
   only compared with another remembered one).
+* `Alt+↓` / `Alt+↑` move the cursor to the next / previous file that
+  differs (new, deleted or changed), passing folders and files that are the
+  same; past the last (first) one a note says there is none. Outside compare
+  mode `Alt+↑` goes to the parent folder, as before.
 * `Space` on an item that is on both sides compares its contents (and
   selects it, as usual); `Alt+Shift+Enter` compares the pairs with a selected
   item on either side, or else all of them (not those already compared).
@@ -1501,7 +1530,7 @@ commit errors may require inspecting the source.
 | `Ctrl+Home`, `Ctrl+End`     | First / last item              |
 | `Enter`, double-click | Open folder, or file with its default app |
 | `Ctrl+PgDn` | Open folder, or browse a file with a matching container plugin |
-| `Backspace`, `Ctrl+PgUp`, `Alt+↑`  | Parent folder           |
+| `Backspace`, `Ctrl+PgUp`, `Alt+↑`  | Parent folder (`Alt+↑` not in compare mode) |
 | `Alt+←` / `Alt+→`, mouse back / forward buttons | Back / forward in the tab's history |
 | `Tab`                       | Switch panel                   |
 | `Ctrl+L`, double-click address | Go to path (also `~/…` and paths relative to the current folder) |
@@ -1515,6 +1544,7 @@ commit errors may require inspecting the source.
 | `F3`                        | View the file in a window (with the quick view open: its file) |
 | `Shift+F3`                  | Quick view in the other panel, following the cursor (again: close) |
 | `Ctrl+F3` / `Ctrl+Shift+F3` | Compare two files (selected, or the one under the cursor with the file of its name in the other panel) in a window / in the panels |
+| `Alt+↓` / `Alt+↑`, `N` / `Shift+N` | Comparing files: next / previous change |
 | `F4`                        | Edit the file (files of plugins: in a copy, written back when saved) |
 | `Shift+F4`                  | Edit a file by name, created empty if there is none |
 | `F7`                        | New folder                     |
@@ -1524,6 +1554,7 @@ commit errors may require inspecting the source.
 | `Insert`, `Space`           | Select / deselect (Insert also moves down; Space on a folder calculates its size) |
 | `Alt+Shift+Enter`           | Calculate folder sizes (selected, or all) |
 | `Shift+F2`                  | Compare the panels' folders (again: stop comparing) |
+| `Alt+↓` / `Alt+↑` (compare mode) | Next / previous changed file |
 | `Shift`+arrows, `Shift+click`, `Ctrl+click` | Select a range / one item |
 | `Ctrl+A`, `Ctrl+Shift+A`, `Esc` | Select all / nothing (`Esc` with nothing selected: clear the filter) |
 | Letters, digits…, `Ctrl+S`  | Search (see above)             |

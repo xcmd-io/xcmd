@@ -44,6 +44,12 @@ const HEADER_H: f32 = 38.0;
 const FIND_H: f32 = 26.0;
 const FOOTER_H: f32 = 26.0;
 const LINE_H: f32 = 18.0;
+/// How far text sits below the middle of its line: a font's box leaves
+/// room for descenders below the text, so centring the box puts the
+/// letters themselves too high (against the selection and the caret).
+const TEXT_DY: f32 = 1.5;
+/// Where the middle of a line's text is, from the line's top.
+const TEXT_MID: f32 = LINE_H / 2.0 + TEXT_DY;
 const FONT_SIZE: f32 = 13.0;
 const PAD: f32 = 10.0;
 const BAR_W: f32 = 12.0;
@@ -526,6 +532,16 @@ impl Viewer {
             }
         }
         self.target = target;
+    }
+
+    /// Reads the file shown again (`Ctrl+R` in a comparison), changed or
+    /// not; it takes the place of the one shown once it has opened.
+    pub(super) fn reopen(&mut self) {
+        match self.target.clone() {
+            Target::File { path, .. } => self.next = Some((self.loader.open(PathBuf::from(path)), Instant::now())),
+            Target::RemoteFile { path, host, .. } => self.next = Some((self.loader.open_remote(path, host.0), Instant::now())),
+            _ => {}
+        }
     }
 
     /// The file being opened takes the place of the one shown, once it has
@@ -2559,7 +2575,7 @@ impl Viewer {
                     self.wait_for_text(m, want);
                     if lines.is_empty() {
                         let message = if doc.is_formatted() { "Formatting…" } else { "Reading…" };
-                        p.text(pos2(content.left(), content.top() + LINE_H / 2.0), Align2::LEFT_CENTER, message, font.clone(), theme.faint);
+                        p.text(pos2(content.left(), content.top() + TEXT_MID), Align2::LEFT_CENTER, message, font.clone(), theme.faint);
                     }
                     break;
                 }
@@ -2611,11 +2627,11 @@ impl Viewer {
                 match &spans {
                     Some(spans) => {
                         let galley = p.layout_job(highlight::layout(cells, spans, font, theme.text));
-                        p.galley(pos2(content.left(), y + (LINE_H - galley.size().y) / 2.0), galley, theme.text);
+                        p.galley(pos2(content.left(), y + (LINE_H - galley.size().y) / 2.0 + TEXT_DY), galley, theme.text);
                     }
                     None => {
                         let piece: String = cells.iter().map(|c| c.ch).collect();
-                        p.text(pos2(content.left(), y + LINE_H / 2.0), Align2::LEFT_CENTER, piece, font.clone(), theme.text);
+                        p.text(pos2(content.left(), y + TEXT_MID), Align2::LEFT_CENTER, piece, font.clone(), theme.text);
                     }
                 }
                 if let Some(c) = caret {
@@ -3237,7 +3253,7 @@ impl Viewer {
                 p.rect_stroke(hex.expand2(vec2(1.0, 0.0)), 2.0, match_stroke(theme), egui::StrokeKind::Inside);
                 p.rect_stroke(chars, 2.0, match_stroke(theme), egui::StrokeKind::Inside);
             }
-            p.text(pos2(content.left(), y + LINE_H / 2.0), Align2::LEFT_CENTER, format!("{off:0digits$X}"), font.clone(), theme.muted);
+            p.text(pos2(content.left(), y + TEXT_MID), Align2::LEFT_CENTER, format!("{off:0digits$X}"), font.clone(), theme.muted);
             match doc.bytes(off, off + n as u64) {
                 Ok(bytes) => {
                     let mut hex = String::with_capacity(bpr * 3 + bpr / 8);
@@ -3252,14 +3268,14 @@ impl Viewer {
                         let line = format!("{off:0digits$X}  {hex:hex_w$}{chars}\n");
                         ak_rows.push((Rect::from_min_size(pos2(content.left(), y), vec2(content.width(), LINE_H)), off, line));
                     }
-                    p.text(pos2(hex_x, y + LINE_H / 2.0), Align2::LEFT_CENTER, hex, font.clone(), theme.text);
-                    p.text(pos2(chars_x, y + LINE_H / 2.0), Align2::LEFT_CENTER, chars, font.clone(), theme.muted);
+                    p.text(pos2(hex_x, y + TEXT_MID), Align2::LEFT_CENTER, hex, font.clone(), theme.text);
+                    p.text(pos2(chars_x, y + TEXT_MID), Align2::LEFT_CENTER, chars, font.clone(), theme.muted);
                 }
                 Err(m) => {
                     if !want.contains(&m.0) {
                         want.push(m.0);
                     }
-                    p.text(pos2(hex_x, y + LINE_H / 2.0), Align2::LEFT_CENTER, "…", font.clone(), theme.faint);
+                    p.text(pos2(hex_x, y + TEXT_MID), Align2::LEFT_CENTER, "…", font.clone(), theme.faint);
                 }
             }
             // The cursor: a box round its byte, bolder in the column it is in.
