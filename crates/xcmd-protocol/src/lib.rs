@@ -54,6 +54,8 @@ pub mod op {
     pub const MKDIR: &str = "mkdir";
     /// Rename an item within its folder (`rename`).
     pub const RENAME: &str = "rename";
+    /// Rename many items of a folder, one after another (`renames`).
+    pub const RENAMES: &str = "renames";
     /// Delete items permanently (`delete`).
     pub const DELETE: &str = "delete";
     /// Move items to the trash / Recycle Bin (`delete` with `"trash":true`).
@@ -858,6 +860,11 @@ pub enum Request {
     /// `{"id":5,"op":"rename","path":"/home/me","name":"a.txt","to":"b.txt"}`
     /// — renames an item within its folder. Never replaces an existing item.
     Rename { id: u64, path: String, name: String, to: String },
+    /// `{"id":40,"op":"renames","path":"/p","steps":[{"name":"a","to":"b"}]}`
+    /// — renames items of folder `path`, in the order of `steps` (name, new
+    /// name), each as `rename` does (never replacing). A long operation:
+    /// an `item` for each step done (`to`: the new name).
+    Renames { id: u64, path: String, steps: Vec<(String, String)> },
     /// `{"id":6,"op":"delete","path":"/home/me","names":["a.txt","dir"],"trash":true}`
     /// — deletes items of folder `path` (folders with everything in them),
     /// or moves them to the trash. A long operation: see [`Response::Progress`],
@@ -931,6 +938,7 @@ impl Request {
             | Request::Cancel { id, .. }
             | Request::Mkdir { id, .. }
             | Request::Rename { id, .. }
+            | Request::Renames { id, .. }
             | Request::Delete { id, .. }
             | Request::Copy { id, .. }
             | Request::Answer { id, .. }
@@ -1003,6 +1011,23 @@ impl Request {
                 o.str("path", path);
                 o.str("name", name);
                 o.str("to", to);
+            }
+            Request::Renames { path, steps, .. } => {
+                o.str("op", "renames");
+                o.str("path", path);
+                let out = o.key("steps");
+                out.push('[');
+                for (i, (name, to)) in steps.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str("{\"name\":");
+                    write_string(out, name);
+                    out.push_str(",\"to\":");
+                    write_string(out, to);
+                    out.push('}');
+                }
+                out.push(']');
             }
             Request::Delete { path, names, trash, .. } => {
                 o.str("op", "delete");
@@ -1175,6 +1200,21 @@ impl Request {
                 path: s("path").ok_or("missing \"path\"")?,
                 name: s("name").ok_or("missing \"name\"")?,
                 to: s("to").ok_or("missing \"to\"")?,
+            },
+            "renames" => Request::Renames {
+                id,
+                path: s("path").ok_or("missing \"path\"")?,
+                steps: v
+                    .get("steps")
+                    .and_then(Json::as_array)
+                    .ok_or("missing \"steps\"")?
+                    .iter()
+                    .map(|st| {
+                        let f = |k: &str| st.get(k).and_then(Json::as_str).map(str::to_owned);
+                        Some((f("name")?, f("to")?))
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("a step needs \"name\" and \"to\"")?,
             },
             "delete" => Request::Delete {
                 id,
@@ -1999,6 +2039,8 @@ mod tests {
             Request::Cancel { id: 3, target: 1 },
             Request::Mkdir { id: 4, path: "/home/me".into(), name: "src/util".into() },
             Request::Rename { id: 5, path: "C:\\x".into(), name: "a \"b\".txt".into(), to: "c.txt".into() },
+            Request::Renames { id: 5, path: "C:\\x".into(), steps: vec![("a \"b\".txt".into(), "c.txt".into()), ("c".into(), "d".into())] },
+            Request::Renames { id: 5, path: "/".into(), steps: vec![] },
             Request::Delete { id: 6, path: "/x".into(), names: vec!["a".into(), "b c".into()], trash: true },
             Request::Delete { id: 6, path: "/x".into(), names: vec![], trash: false },
             Request::Answer { id: 7, target: 6, q: 1, choice: "skip".into(), all: true },

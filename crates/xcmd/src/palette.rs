@@ -116,6 +116,14 @@ pub enum CommandId {
     /// Shows bookmark number n in the active panel (commands generated from
     /// the bookmarks).
     GoToBookmark(usize),
+    /// New names for the selected items (or all) from a pattern (Ctrl+M).
+    MultiRename,
+    /// Undoes the last multi-rename, after showing what it renames back
+    /// (Ctrl+Shift+M).
+    UndoMultiRename,
+    /// Undoes batch n of the rename log, newest first (commands generated
+    /// from the log).
+    UndoMultiRenameBatch(usize),
     SwapPanels,
     MirrorPanel,
     NewTab,
@@ -229,6 +237,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::FindFiles, title: "Find files…", keys: "Alt+F7" },
     Command { id: CommandId::RevealItem, title: "Go to the folder of the item found", keys: "Shift+Enter" },
     Command { id: CommandId::Rename, title: "Rename…", keys: "F2" },
+    Command { id: CommandId::MultiRename, title: "Multi-rename…", keys: "Ctrl+M" },
+    Command { id: CommandId::UndoMultiRename, title: "Undo last multi-rename…", keys: "Ctrl+Shift+M" },
     Command { id: CommandId::Delete, title: "Delete (to the Recycle Bin / Trash)…", keys: "F8, Del" },
     Command { id: CommandId::DeletePermanently, title: "Delete permanently…", keys: "Shift+F8, Shift+Del" },
     Command { id: CommandId::SelectAll, title: "Select all", keys: "Ctrl+A" },

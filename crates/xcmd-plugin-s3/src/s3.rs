@@ -2276,7 +2276,7 @@ pub async fn handle(
             )
             .await
         }
-        Request::Details { .. } | Request::Size { .. } | Request::FormAnswer { .. }
+        Request::Details { .. } | Request::Size { .. } | Request::FormAnswer { .. } | Request::Renames { .. }
         | Request::ContainerBegin { .. } | Request::ContainerCommit { .. }
         | Request::ContainerRead { .. } | Request::ContainerAbort { .. }
         | Request::ShellOpen { .. } | Request::ShellInput { .. } | Request::ShellResize { .. } | Request::ShellCd { .. }

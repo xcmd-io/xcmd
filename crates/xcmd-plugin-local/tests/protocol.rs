@@ -305,6 +305,52 @@ fn renames_without_replacing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn renames_many_in_planned_order() {
+    let dir = scratch("renames");
+    let path = dir.to_string_lossy().into_owned();
+    for (name, body) in [("a.txt", "A"), ("b.txt", "B"), ("c.txt", "C"), ("keep.txt", "K")] {
+        std::fs::write(dir.join(name), body).unwrap();
+    }
+    let host = start();
+    assert!(host.info.supports(code_op::RENAMES));
+    // a and b swap, c moves on: the plan goes through a temporary name.
+    let rules = host.info.names.clone();
+    let renames: Vec<(String, String)> =
+        [("a.txt", "b.txt"), ("b.txt", "a.txt"), ("c.txt", "d.txt")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    let steps = xcmd_core::rename::plan(&renames, &["keep.txt".into()], &rules).unwrap();
+    assert_eq!(steps.len(), 4);
+    let steps: Vec<(String, String)> = steps.into_iter().map(|s| (s.from, s.to)).collect();
+    let resps = run_answering(&host, |id| Request::Renames { id, path: path.clone(), steps: steps.clone() }, no_questions);
+    assert!(matches!(resps.last(), Some(Response::Done { .. })), "{resps:?}");
+    assert_eq!(items_to(&resps).len(), 4);
+    assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"B");
+    assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"A");
+    assert_eq!(std::fs::read(dir.join("d.txt")).unwrap(), b"C");
+    assert_eq!(last_progress(&resps), (4, Some(4), 0));
+
+    // A step that can't be done is a question; skipping it skips, without
+    // asking, the steps that needed it (here: the one waiting for its name).
+    let steps = vec![
+        ("a.txt".to_owned(), "keep.txt".to_owned()), // taken: asks
+        ("b.txt".to_owned(), "a.txt".to_owned()),    // needs a.txt to leave: skipped with it
+        ("d.txt".to_owned(), "e.txt".to_owned()),
+    ];
+    let mut asked = 0;
+    let resps = run_answering(&host, |id| Request::Renames { id, path: path.clone(), steps }, |r| {
+        asked += 1;
+        assert!(matches!(r, Response::Ask { kind, message, .. } if kind == code_ask::ERROR && message.contains("already exists")), "{r:?}");
+        Some(("skip", false))
+    });
+    assert_eq!(asked, 1);
+    assert_eq!(items_to(&resps), vec![("d.txt".to_owned(), Some("e.txt".to_owned()))]);
+    assert_eq!(last_progress(&resps), (3, Some(3), 2));
+    assert_eq!(std::fs::read(dir.join("keep.txt")).unwrap(), b"K");
+    assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"B");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Like `ask`, but answers questions on the way: `answer` gets each `ask`
 /// and returns (choice, for all), or None to cancel the request.
 fn run_answering(

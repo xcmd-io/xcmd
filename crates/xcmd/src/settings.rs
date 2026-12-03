@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use xcmd_core::columns::{ColumnPrefs, ColumnSets};
 use xcmd_core::listing::Sort;
+use xcmd_core::rename::{Case, CaseOf, Options as RenameOptions};
 
 use crate::placement::WindowGeometry;
 use crate::theme::{ThemeId, ThemeMode};
@@ -51,6 +52,9 @@ pub struct Settings {
     pub find_names: Vec<String>,
     /// What comparing files ignores (the comparison's bar).
     pub diff_options: xcmd_core::view::diff::Options,
+    /// Multi-rename (Ctrl+M): the fields as last used, and presets by name.
+    pub multi_rename: Option<RenameOptions>,
+    pub multi_rename_presets: Vec<(String, RenameOptions)>,
 }
 
 /// A name for a location: a plugin (by id) and a path in it, as the
@@ -86,6 +90,51 @@ impl Bookmark {
 /// A bookmark's name when none is given: the path's last part (`dev` for
 /// `C:\Home\dev`, `My server` for `/My server`), else the path itself
 /// (`C:\`, `/`).
+/// Multi-rename's fields as a settings table (with `name`, for a preset).
+fn rename_options_to_table(o: &RenameOptions, name: Option<&str>) -> toml::Table {
+    let mut t = toml::Table::new();
+    if let Some(n) = name {
+        t.insert("name".into(), n.into());
+    }
+    t.insert("name_template".into(), o.name.clone().into());
+    t.insert("ext_template".into(), o.ext.clone().into());
+    t.insert("find".into(), o.find.clone().into());
+    t.insert("replace".into(), o.replace.clone().into());
+    t.insert("regex".into(), o.regex.into());
+    t.insert("match_case".into(), o.match_case.into());
+    t.insert("ext_too".into(), o.ext_too.into());
+    t.insert("case".into(), o.case.key().into());
+    t.insert("case_of".into(), o.case_of.key().into());
+    t.insert("counter_start".into(), o.counter.start.into());
+    t.insert("counter_step".into(), o.counter.step.into());
+    t.insert("counter_digits".into(), (o.counter.digits as i64).into());
+    t
+}
+
+/// Multi-rename's fields from a settings table; missing ones as by default.
+fn rename_options_from_table(t: &toml::Table) -> RenameOptions {
+    let d = RenameOptions::default();
+    let s = |k: &str, d: &str| t.get(k).and_then(toml::Value::as_str).unwrap_or(d).to_owned();
+    let b = |k: &str, d: bool| t.get(k).and_then(toml::Value::as_bool).unwrap_or(d);
+    let i = |k: &str, d: i64| t.get(k).and_then(toml::Value::as_integer).unwrap_or(d);
+    RenameOptions {
+        name: s("name_template", &d.name),
+        ext: s("ext_template", &d.ext),
+        find: s("find", ""),
+        replace: s("replace", ""),
+        regex: b("regex", false),
+        match_case: b("match_case", false),
+        ext_too: b("ext_too", false),
+        case: Case::from_key(&s("case", "")),
+        case_of: CaseOf::from_key(&s("case_of", "")),
+        counter: xcmd_core::rename::Counter {
+            start: i("counter_start", d.counter.start),
+            step: i("counter_step", d.counter.step),
+            digits: i("counter_digits", d.counter.digits as i64).clamp(1, 20) as usize,
+        },
+    }
+}
+
 pub fn default_bookmark_name(path: &str) -> String {
     let last = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
     if last.is_empty() || last.ends_with(':') {
@@ -170,6 +219,8 @@ impl Default for Settings {
             bookmarks: Vec::new(),
             find_names: Vec::new(),
             diff_options: Default::default(),
+            multi_rename: None,
+            multi_rename_presets: Vec::new(),
         }
     }
 }
@@ -313,6 +364,14 @@ impl Settings {
             s.find_names = values.iter().filter_map(toml::Value::as_str).filter(|n| !n.is_empty()).map(str::to_owned).collect();
             s.find_names.truncate(crate::find_dlg::HISTORY);
         }
+        s.multi_rename = app.get("multi_rename").and_then(toml::Value::as_table).map(rename_options_from_table);
+        if let Some(values) = app.get("multi_rename_presets").and_then(toml::Value::as_array) {
+            s.multi_rename_presets = values
+                .iter()
+                .filter_map(toml::Value::as_table)
+                .filter_map(|t| Some((t.get("name")?.as_str().filter(|n| !n.is_empty())?.to_owned(), rename_options_from_table(t))))
+                .collect();
+        }
         s.window = string("window").and_then(WindowGeometry::parse);
         let number = |key: &str| app.get(key).and_then(|v| v.as_float().or_else(|| v.as_integer().map(|n| n as f64)));
         if let Some(v) = number("file_font_size").filter(|v| v.is_finite()) {
@@ -367,6 +426,13 @@ impl Settings {
         if !self.find_names.is_empty() {
             let names = self.find_names.iter().map(|n| toml::Value::from(n.as_str())).collect();
             app.insert("find_names".into(), toml::Value::Array(names));
+        }
+        if let Some(o) = &self.multi_rename {
+            app.insert("multi_rename".into(), toml::Value::Table(rename_options_to_table(o, None)));
+        }
+        if !self.multi_rename_presets.is_empty() {
+            let presets = self.multi_rename_presets.iter().map(|(n, o)| toml::Value::Table(rename_options_to_table(o, Some(n)))).collect();
+            app.insert("multi_rename_presets".into(), toml::Value::Array(presets));
         }
         app.insert("active_panel".into(), (if self.active_panel == 1 { "right" } else { "left" }).into());
         app.insert("split".into(), (self.split as f64).into());
@@ -550,6 +616,25 @@ mod tests {
     }
 
     #[test]
+    fn multi_rename_round_trip() {
+        let o = RenameOptions {
+            name: "[N]_[C:3]".into(),
+            find: "IMG_".into(),
+            regex: true,
+            case: Case::Title,
+            case_of: CaseOf::Both,
+            counter: xcmd_core::rename::Counter { start: 10, step: -1, digits: 4 },
+            ..RenameOptions::default()
+        };
+        let s = Settings { multi_rename: Some(o.clone()), multi_rename_presets: vec![("Photos".into(), o), ("Plain".into(), RenameOptions::default())], ..Settings::default() };
+        let mut table = toml::Table::new();
+        table.insert("app".into(), s.to_table().into());
+        let back = Settings::from_config(&table).unwrap();
+        assert_eq!((back.multi_rename, back.multi_rename_presets), (s.multi_rename, s.multi_rename_presets));
+        assert!(!Settings::default().to_table().contains_key("multi_rename"));
+    }
+
+    #[test]
     fn default_bookmark_names() {
         use super::default_bookmark_name as name;
         assert_eq!(name(r"C:\Home\dev"), "dev");
@@ -662,6 +747,8 @@ mod tests {
             bookmarks: Vec::new(),
             find_names: Vec::new(),
             diff_options: Default::default(),
+            multi_rename: None,
+            multi_rename_presets: Vec::new(),
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
         let mut table = toml::Table::new();

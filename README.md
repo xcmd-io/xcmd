@@ -729,6 +729,44 @@ panels are drawn joined, as one, with both their tabs active.
   extension selected. Press `F2` in it to select the whole
   name, then just the extension. Enter renames; Escape cancels. An existing
   item is never replaced.
+* **Multi-rename (`Ctrl+M`):** new names for the selected items (or, with
+  nothing selected, all the panel shows) from a pattern, in a window that
+  shows every item's new name as you type, and what is wrong with it.
+
+  * **New name** and **Extension** are templates: `[N]` the name without
+    its extension, `[E]` the extension, `[N2-5]`, `[N3]`, `[N-4,2]`
+    (2 characters from the 4th from the end) and `[N3-]` parts of the name
+    (also `[E…]`), `[P]` the folder's name, `[C]` a counter (`[C:3]` with
+    3 digits, `[C10+5:3]` from 10 in steps of 5), `[U]`, `[L]`, `[F]` what
+    follows in upper, lower or title case and `[n]` unchanged again, and
+    `[=key]` the value of any column the plugin has: `[=modified]` (as
+    `2026-12-03`, or `[=modified:YYYYMMDD_hhmmss]`), `[=size]` (`[=size:h]`
+    for `1.2 MB`), `[=version]`… `[[` is a `[`.
+  * **Find** and **Replace with** change the result (with *Regular
+    expression*, `$1` in Replace is the first group), in the name only or
+    *in the extension too*; **Case** last of all.
+  * The counter counts the items in the panel's order; drag rows (or
+    `Alt+↑` / `Alt+↓`) to change it. Double-click a row (or `F2`) to type its
+    new name by hand (`Delete` goes back to the pattern's); `Space` ticks or
+    unticks it.
+  * Rename stays disabled while any new name is a problem: one the plugin
+    doesn't accept, two items with the same new name, or a name an item not
+    renamed already has. *Untick N problem rows* leaves those out. Swapping
+    names (`a`→`b`, `b`→`a`) is fine: such items go through a temporary
+    name. An existing item is never replaced.
+  * Save the fields as a **preset**; the last fields used come back next
+    time.
+
+  The renames run in the same window, with Stop. Where a rename can't be
+  done, it asks: Try again or Skip (and the renames that needed it are
+  skipped too). Inside an archive, all are renamed at once, or none.
+
+  Every batch is written to `multi-rename.log` (next to the settings) as it
+  runs. **`Ctrl+Shift+M`** undoes the last one, and the command palette
+  lists the last ten (*Undo multi-rename of …*): the window opens with each
+  item's name before as its new name, checked like any other, so whatever
+  changed since shows up first. A batch interrupted by a crash can be undone
+  too, temporary names included.
 
 * **Delete (`F8` or `Del`):** moves the selected items (or else the item
   under the cursor) to the Recycle
@@ -1551,6 +1589,8 @@ commit errors may require inspecting the source.
 | `Alt+F7`                    | Find files (see above)         |
 | `Shift+Enter`               | In search results: go to the item's folder |
 | `F2`                        | Rename                         |
+| `Ctrl+M`                    | Multi-rename the selected items (or all) |
+| `Ctrl+Shift+M`              | Undo the last multi-rename     |
 | `Insert`, `Space`           | Select / deselect (Insert also moves down; Space on a folder calculates its size) |
 | `Alt+Shift+Enter`           | Calculate folder sizes (selected, or all) |
 | `Shift+F2`                  | Compare the panels' folders (again: stop comparing) |

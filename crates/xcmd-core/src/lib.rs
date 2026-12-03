@@ -16,6 +16,8 @@
 //! * [`search`] — quick search and the panel filter: matching names as typed.
 //! * [`edit`] — the one-line text of the search box, with a caret and a selection.
 //! * [`find`] — Find files (Alt+F7): what to look for, and the search below folders.
+//! * [`rename`] — Multi-rename (Ctrl+M): new names from a pattern, checked,
+//!   in an order that works, and a log to undo them.
 //! * [`view`] — the file viewer's model: reading parts of files, the line map.
 
 pub mod cache;
@@ -35,6 +37,7 @@ pub mod local_move;
 pub mod mount;
 mod range;
 pub mod path;
+pub mod rename;
 pub mod search;
 pub mod select;
 pub mod transfer;

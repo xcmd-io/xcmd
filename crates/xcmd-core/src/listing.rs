@@ -314,6 +314,11 @@ impl Listing {
         self.view.iter().position(|&v| v == r)
     }
 
+    /// All rows, also those hidden or filtered out, in no particular order.
+    pub fn all_rows(&self) -> impl Iterator<Item = &Row> {
+        self.rows.iter()
+    }
+
     pub fn row_by_name(&self, name: &str) -> Option<&Row> {
         self.index.get(name).map(|&i| &self.rows[i])
     }

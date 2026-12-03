@@ -1196,9 +1196,9 @@ impl FindResults {
 /// Text size of the fields, as in the other dialogs.
 const FONT: f32 = 14.0;
 /// Height of the fields, dropdowns and checkboxes' rows.
-const FIELD_H: f32 = 28.0;
+pub(crate) const FIELD_H: f32 = 28.0;
 /// Room between a field's border and its text.
-const FIELD_PAD: f32 = 9.0;
+pub(crate) const FIELD_PAD: f32 = 9.0;
 /// Width of the labels before Size and Modified.
 const LABEL_W: f32 = 72.0;
 /// Levels below's field; a toggle in Containing's field.
@@ -1238,7 +1238,7 @@ fn words(ui: &mut Ui, theme: &Theme, s: &str, key: Option<char>) {
 
 /// A field's box: filled as the dialogs' fields, with a border that is
 /// the accent's while it has the keyboard.
-fn field_frame(ui: &Ui, rect: Rect, theme: &Theme, focused: bool) {
+pub(crate) fn field_frame(ui: &Ui, rect: Rect, theme: &Theme, focused: bool) {
     let stroke = if focused { Stroke::new(1.5_f32, theme.accent) } else { Stroke::new(1.0_f32, theme.border) };
     ui.painter().rect(rect, 6.0, theme.panel, stroke, egui::StrokeKind::Inside);
 }
@@ -1253,7 +1253,7 @@ fn field(ui: &mut Ui, theme: &Theme, id: Id, text: &mut String, width: f32, hint
 /// The text of a field whose box is at `field` (drawn already), from
 /// `left` to `right`, in `color`, with the search box's caret.
 #[allow(clippy::too_many_arguments)]
-fn text_in(ui: &mut Ui, theme: &Theme, id: Id, field: Rect, text: &mut String, left: f32, right: f32, hint: &str, color: egui::Color32, enabled: bool) -> egui::Response {
+pub(crate) fn text_in(ui: &mut Ui, theme: &Theme, id: Id, field: Rect, text: &mut String, left: f32, right: f32, hint: &str, color: egui::Color32, enabled: bool) -> egui::Response {
     text_aligned(ui, theme, id, field, text, left, right, hint, color, enabled, false)
 }
 
@@ -1357,7 +1357,7 @@ fn number_with_unit<T: Copy + PartialEq>(
 
 /// A dropdown `width` wide, looking like the fields, with the columns'
 /// sort triangle (see [`dropdown_at`]).
-fn dropdown<T: Copy + PartialEq>(ui: &mut Ui, theme: &Theme, id: Id, value: &mut T, options: &[(T, &str)], width: f32) -> egui::Response {
+pub(crate) fn dropdown<T: Copy + PartialEq>(ui: &mut Ui, theme: &Theme, id: Id, value: &mut T, options: &[(T, &str)], width: f32) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::hover());
     dropdown_at(ui, theme, id, rect, value, options, true)
 }
@@ -1481,7 +1481,7 @@ fn remember_popup(ui: &Ui, id: Id, rect: Rect) {
 /// on it, checks or unchecks it (and Alt with `key`, which shows over the
 /// box while Alt is held). `hint`: what it means, on hover.
 #[allow(clippy::too_many_arguments)]
-fn checkbox(ui: &mut Ui, theme: &Theme, id: Id, value: &mut bool, label: &str, key: Option<char>, enabled: bool, hint: Option<&str>) -> egui::Response {
+pub(crate) fn checkbox(ui: &mut Ui, theme: &Theme, id: Id, value: &mut bool, label: &str, key: Option<char>, enabled: bool, hint: Option<&str>) -> egui::Response {
     let color = if enabled { theme.text } else { theme.disabled };
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), FontId::proportional(13.5), color));
     let (rect, _) = ui.allocate_exact_size(vec2(15.0 + 8.0 + galley.size().x, 24.0), Sense::hover());
@@ -1591,7 +1591,7 @@ fn disclosure(ui: &mut Ui, theme: &Theme, id: Id, open: bool, label: &str, key: 
 }
 
 /// A plain button like the footer's (Cancel), for beside it.
-fn plain_button(ui: &mut Ui, theme: &Theme, label: &str) -> egui::Response {
+pub(crate) fn plain_button(ui: &mut Ui, theme: &Theme, label: &str) -> egui::Response {
     let state = dialog::pointer_state(ui, ui.next_auto_id());
     let button = egui::Button::new(RichText::new(label).color(theme.text))
         .fill(dialog::plain_fill(theme, state))

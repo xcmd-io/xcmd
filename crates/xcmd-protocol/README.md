@@ -85,7 +85,7 @@ The plugin may send `progress` while initializing before its response:
 | root_name | Optional label for the empty root's tab and panel title; defaults to `Drives` for local plugins and the plugin's name otherwise. Use the same name as the `roots` group. |
 | root_icon | Optional icon for the empty root's tab and places heading: `drive`, `bucket`, or `terminal`. Unknown or omitted icons use `drive`. |
 | columns  | The columns, in display order (see below)                      |
-| ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for revision-conditional writes, `write_compare` for byte-conditional writes, `container_rewrite` for rewriting a mounted container, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots`, `shell`, `size`, `size_subfolders` if `size` can also report subfolders' totals, and `mtime` for setting modification times |
+| ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for revision-conditional writes, `write_compare` for byte-conditional writes, `container_rewrite` for rewriting a mounted container, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `renames` for renaming many items in one request, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots`, `shell`, `size`, `size_subfolders` if `size` can also report subfolders' totals, and `mtime` for setting modification times |
 | names    | Which names it accepts for new and renamed items (see below)    |
 | local    | `true`: its paths are paths in this computer's file system (default `false`). xcmd then opens and edits files in place, with the system's default app or the editor, and lets items be dragged into other programs. Files of other plugins are opened and edited in temporary copies (see [How xcmd uses the protocol](#how-xcmd-uses-the-protocol)) |
 | container | Optional container-provider identification rules (see below). Absent for ordinary filesystem plugins. |
@@ -598,6 +598,39 @@ case only must work on a case-insensitive file system too. Responses as for
 `"name":"README.txt"`. Renaming to the same name succeeds without doing
 anything.
 
+### `renames` — rename many items of a folder
+
+```json
+{"id":40,"op":"renames","path":"C:\\Photos","steps":[
+  {"name":"IMG_0001.jpg","to":"0001.jpg"},
+  {"name":"b.txt","to":".b.txt.xcmd-mr-7f3a19c2"},
+  {"name":"a.txt","to":"b.txt"},
+  {"name":".b.txt.xcmd-mr-7f3a19c2","to":"a.txt"}]}
+```
+
+Only if the plugin announced `renames`. Renames items of folder `path`, one
+step after another, **in the order given**: xcmd has already ordered them
+so that no step needs to replace an item, and sends cycles (`a`→`b`,
+`b`→`a`) through a temporary name. Each step works as `rename` does: it
+never replaces an item, and a change of letter case only works on a
+case-insensitive file system.
+
+A **long operation** (see below): `progress` with steps as items, an `item`
+for each step done, with `"to"` (`{"type":"item","name":"a.txt","to":"b.txt"}`),
+`ask` for a step that can't be done (kind `error`, choices `retry` and
+`skip`; a taken name is such an error too), and finally `done` (or `error`,
+`cancelled`). The `item`s received are exactly what was done.
+
+A skipped step skips, without asking, the later steps that needed it: those
+whose `to` is the skipped step's `name` (it is still taken), and those whose
+`name` is its `to` (that item never arrived). A plugin that can do all the
+steps at once (rewriting an archive, say) may: then it asks nothing, sends
+the `item`s at the end, and on failure ends with `error` having changed
+nothing.
+
+The local plugin runs `renames` in its queue for the drive, like `delete`,
+`copy` and `move`. Without `renames`, xcmd sends a `rename` for each step.
+
 ### `delete` — delete items, or move them to the trash
 
 ```json
@@ -792,6 +825,12 @@ optional and lets xcmd react to the kind of failure:
   cursor on it. If that folder is still being read, it is read again, since
   the read may have started before the change. After renaming a folder, its
   cached listing and those of its subfolders are dropped.
+* Multi-rename (Ctrl+M) works out every new name first and shows it; only
+  when nothing is wrong does it send `renames` (or, without it, one `rename`
+  after another; in an archive, one rewrite). Each `item` renames the row in
+  every tab showing the folder. The steps are written to `multi-rename.log`
+  next to the settings as they are done, so the batch can be undone, also
+  after a crash.
 * `delete` runs in its own window, which first asks for confirmation, then
   shows `progress` and any `ask`, and closes when done. Each `item` removes
   that row from every tab showing the folder, and drops what is cached in and

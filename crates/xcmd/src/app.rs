@@ -40,6 +40,9 @@ use crate::viewer::{self, Look, Viewer, ViewerWindow};
 
 mod compare_mode;
 mod folder_sizes;
+mod multi_rename;
+
+use multi_rename::OpenMultiRename;
 
 /// Listing cache limits: number of folders and estimated memory of their
 /// rows (roughly 150–250 bytes per item, so ~600k items).
@@ -210,6 +213,15 @@ enum Pending {
     Roots(usize),
     /// `size` of folders `names` of folder `dir`, for tab `uid`.
     Size { uid: u64, dir: String, names: Vec<String> },
+    /// Multi-rename window `mr`: a `rename` for step `step` (one at a
+    /// time), and the item it sent.
+    MrStep { mr: u64, step: usize, items: Vec<Entry> },
+    /// Multi-rename window `mr`: its `renames` request, or its archive rewrite.
+    MrBatch { mr: u64 },
+    /// Multi-rename window `mr`: lazy values of `names` (columns `keys`).
+    MrDetails { mr: u64, names: Vec<String>, keys: Vec<String> },
+    /// Multi-rename window `mr`, undoing: the folder's items, as read so far.
+    MrList { mr: u64, items: Vec<Entry> },
 }
 
 /// What the open prompt dialog asks for.
@@ -610,6 +622,12 @@ pub struct XcmdApp {
     prompts: Vec<OpenPrompt>,
     /// Find files dialogs, at most one per tab.
     finds: Vec<OpenFind>,
+    /// Multi-rename windows (Ctrl+M), and the number of the last one.
+    multi_renames: Vec<OpenMultiRename>,
+    next_multi_rename: u64,
+    /// The batches of the rename log, newest first, once read (None:
+    /// read again when needed).
+    multi_rename_log: Option<Vec<xcmd_core::rename::log::LoggedBatch>>,
     /// What is kept of searches put away (in tabs' histories) besides
     /// their items, which the cache keeps (see `search_key`), by id.
     kept_searches: HashMap<u64, (usize, KeptSearch)>,
@@ -898,6 +916,9 @@ impl XcmdApp {
             palette: Palette::new(),
             prompts: Vec::new(),
             finds: Vec::new(),
+            multi_renames: Vec::new(),
+            next_multi_rename: 0,
+            multi_rename_log: None,
             kept_searches: HashMap::new(),
             next_search: 0,
             ops: Vec::new(),
@@ -1732,6 +1753,8 @@ impl XcmdApp {
             Pending::Size { .. } => true,
             // Still applied to other tabs showing the folder.
             Pending::Mkdir { .. } | Pending::Rename { .. } | Pending::Op { .. } | Pending::Roots(_) => true,
+            // The windows' own.
+            Pending::MrStep { .. } | Pending::MrBatch { .. } | Pending::MrDetails { .. } | Pending::MrList { .. } => true,
         });
         let path = closed.listing.path.clone();
         if !closed.in_search() && (closed.listing.row_count() > 0 || closed.listing.state == LoadState::Complete) {
@@ -2813,6 +2836,7 @@ impl XcmdApp {
 
     fn handle_response(&mut self, resp: Response) {
         let Some(&plugin) = self.request_plugins.get(&resp.id()) else { return };
+        let Some(resp) = self.multi_rename_response(plugin, resp) else { return };
         match resp {
             Response::ShellContext { id, path, key } => {
                 if let Some(&Pending::List(uid)) = self.pending.get(&id) {
@@ -5630,6 +5654,9 @@ impl XcmdApp {
             CommandId::FindFiles => self.start_find(ctx),
             CommandId::RevealItem => self.reveal_item(a),
             CommandId::Rename => self.start_rename(ctx),
+            CommandId::MultiRename => self.start_multi_rename(ctx),
+            CommandId::UndoMultiRename => self.undo_multi_rename(ctx, 0),
+            CommandId::UndoMultiRenameBatch(n) => self.undo_multi_rename(ctx, n),
             CommandId::Delete => self.start_delete(ctx, false),
             CommandId::SelectAll => {
                 self.panel_mut(a).select_all(true);
@@ -5970,6 +5997,7 @@ impl XcmdApp {
             // A dialog drawn inside the main window while its field has the keyboard.
             || self.prompts.iter().any(|o| o.win.embedded && o.prompt.has_focus)
             || self.finds.iter().any(|o| o.win.embedded && o.form.has_focus())
+            || self.multi_rename_has_keyboard()
             || self.ops.iter().any(|o| o.win.embedded && o.dlg.has_focus)
             || self.settings_win.as_ref().is_some_and(|w| w.win.embedded && w.has_focus())
             || self.drives.is_open()
@@ -6959,6 +6987,12 @@ impl eframe::App for XcmdApp {
             id: CommandId::GoToBookmark(i),
             title: format!("Go to bookmark: {}", b.name),
         }));
+        // "Undo multi-rename of …" for each batch in the log (read once the
+        // palette is open).
+        if self.palette.is_open() {
+            let undo = self.undo_commands();
+            sort_commands.extend(undo.into_iter().map(|(n, title)| DynCommand { id: CommandId::UndoMultiRenameBatch(n), title }));
+        }
         if let Some(outcome) = self.palette.show(ctx, &theme, &sort_commands) {
             match outcome {
                 Outcome::Run(cmd) => self.run(ctx, cmd),
@@ -6968,6 +7002,7 @@ impl eframe::App for XcmdApp {
 
         self.show_prompts(ctx, &theme);
         self.show_finds(ctx, &theme);
+        self.show_multi_renames(ctx, &theme);
         self.show_ops(ctx, &theme);
         let form_env = WindowEnv { theme: &theme, icon: &self.icon, main_window: self.main_window };
         self.plugin_forms.retain_mut(|form| form.show(ctx, &form_env));
@@ -7742,6 +7777,9 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
             Key::Num8 => R(C::GoToTab(8)),
             Key::Num9 => R(C::GoToTab(9)),
             Key::Q => R(C::Quit),
+            // As in Total Commander; with Shift: undo the last one.
+            Key::M if m.shift => R(C::UndoMultiRename),
+            Key::M => R(C::MultiRename),
             Key::Comma => R(C::OpenSettings),
             Key::F if !m.shift => R(C::Filter),
             // Total Commander's directory hotlist key.
@@ -10804,6 +10842,8 @@ mod key_tests {
         assert!(matches!(key_action(Key::F6, shift), Some(KeyAction::Run(CommandId::MoveHere))));
         assert!(matches!(key_action(Key::F5, shift), Some(KeyAction::Run(CommandId::CopyHere))));
         assert!(matches!(key_action(Key::F2, none), Some(KeyAction::Run(CommandId::Rename))));
+        assert!(matches!(key_action(Key::M, Modifiers::COMMAND), Some(KeyAction::Run(CommandId::MultiRename))));
+        assert!(matches!(key_action(Key::M, Modifiers::COMMAND | Modifiers::SHIFT), Some(KeyAction::Run(CommandId::UndoMultiRename))));
         assert!(matches!(key_action(Key::F2, Modifiers::SHIFT), Some(KeyAction::Run(CommandId::Compare))));
         assert!(matches!(key_action(Key::F6, none), Some(KeyAction::Run(CommandId::Move))));
         assert!(matches!(key_action(Key::F5, none), Some(KeyAction::Run(CommandId::Copy))));

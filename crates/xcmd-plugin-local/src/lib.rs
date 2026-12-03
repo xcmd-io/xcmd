@@ -10,6 +10,7 @@ mod conditional_write;
 mod job;
 mod paths;
 mod queue;
+mod renames;
 mod roots;
 mod size;
 mod pe;
@@ -91,6 +92,15 @@ pub fn run() {
             }
             Request::Mkdir { id, path, name } => spawn_job(&jobs, id, move |_| mkdir(id, &path, &name)),
             Request::Rename { id, path, name, to } => spawn_job(&jobs, id, move |_| rename(id, &path, &name, &to)),
+            Request::Renames { id, path, steps } => {
+                let (tx, rx) = mpsc::channel();
+                answers.lock().unwrap().insert(id, tx);
+                let answers = answers.clone();
+                spawn_job(&jobs, id, move |cancel| {
+                    renames::run(id, &path, &steps, cancel, rx);
+                    answers.lock().unwrap().remove(&id);
+                })
+            }
             Request::Delete { id, path, names, trash } => {
                 let (tx, rx) = mpsc::channel();
                 answers.lock().unwrap().insert(id, tx);
@@ -225,7 +235,7 @@ pub fn info() -> PluginInfo {
         root_name: Some("Drives".into()),
         root_icon: Some(xcmd_protocol::root_icon::DRIVE.into()),
         columns: columns(),
-        ops: [op::MKDIR, op::RENAME, op::DELETE, op::TRASH, op::COPY, op::MOVE, op::ROOTS, op::SIZE, op::SIZE_SUBFOLDERS, op::WRITE_COMPARE].map(String::from).to_vec(),
+        ops: [op::MKDIR, op::RENAME, op::RENAMES, op::DELETE, op::TRASH, op::COPY, op::MOVE, op::ROOTS, op::SIZE, op::SIZE_SUBFOLDERS, op::WRITE_COMPARE].map(String::from).to_vec(),
         names: name_rules(),
         local: true,
         container: None,
@@ -545,27 +555,34 @@ fn mkdir(id: u64, dir: &str, name: &str) {
 /// of letter case only (`readme` → `README`) works on case-insensitive file
 /// systems too.
 fn rename(id: u64, dir: &str, name: &str, to: &str) {
-    let rules = name_rules();
-    if let Err(m) = rules.check(to) {
-        return send(&Response::error(id, code::INVALID_NAME, m));
-    }
     let base = Path::new(dir);
-    let (src, dst) = (base.join(name), base.join(to));
-    if let Err(e) = fs::symlink_metadata(&src) {
-        return send(&op_error(id, &e, name));
+    match rename_in(base, name, to, &name_rules()) {
+        Ok(()) => send_created(id, base, to),
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => send(&Response::error(id, code::INVALID_NAME, e.to_string())),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            send(&Response::error(id, code::EXISTS, format!("“{to}” already exists")))
+        }
+        Err(e) => send(&op_error(id, &e, name)),
     }
+}
+
+/// Renames `name` to `to` in folder `base`, never replacing an item: an
+/// `AlreadyExists` error if `to` is taken (by another item: a change of
+/// letter case only works on a case-insensitive file system), and an
+/// `InvalidInput` error (the rule broken) for a name the rules refuse.
+pub(crate) fn rename_in(base: &Path, name: &str, to: &str, rules: &NameRules) -> io::Result<()> {
+    rules.check(to).map_err(|m| io::Error::new(io::ErrorKind::InvalidInput, m))?;
+    let (src, dst) = (base.join(name), base.join(to));
+    fs::symlink_metadata(&src)?;
     if name == to {
-        return send_created(id, base, to);
+        return Ok(());
     }
     // `fs::rename` replaces an existing file, so look first. (Another
     // program could still create `to` in between; the window is tiny.)
     if fs::symlink_metadata(&dst).is_ok() && !(rules.same_name(name, to) && same_file(&src, &dst)) {
-        return send(&Response::error(id, code::EXISTS, format!("“{to}” already exists")));
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("“{to}” already exists")));
     }
-    if let Err(e) = fs::rename(&src, &dst) {
-        return send(&op_error(id, &e, name));
-    }
-    send_created(id, base, to);
+    fs::rename(&src, &dst)
 }
 
 /// Are two paths the same item (a case-insensitive file system finding
