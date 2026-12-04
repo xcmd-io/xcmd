@@ -571,8 +571,10 @@ mod tests {
         let mut compare = Comparison::new(&ctx, target(&b));
         ready(&mut compare, &mut left, &ctx);
         let before = left.shown.clone().unwrap();
+        let before_right = compare.right.shown.clone().unwrap();
+        // (Small files may already be read, and shown, in this same frame:
+        // what is checked is what is shown in the end.)
         frame(&mut compare, &mut left, &ctx, vec![key(Key::R, Modifiers::COMMAND)]).drop_without_applying_deltas();
-        assert!(left.next.is_some() && compare.right.next.is_some(), "both files are opened again");
         let deadline = Instant::now() + Duration::from_secs(10);
         while left.next.is_some() || compare.right.next.is_some() {
             frame(&mut compare, &mut left, &ctx, vec![]).drop_without_applying_deltas();
@@ -580,6 +582,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(3));
         }
         assert!(!Arc::ptr_eq(&before, left.shown.as_ref().unwrap()), "the left file was read again");
+        assert!(!Arc::ptr_eq(&before_right, compare.right.shown.as_ref().unwrap()), "the right file was read again");
         ready(&mut compare, &mut left, &ctx);
         assert_eq!(compare.result.as_ref().unwrap().pairs.len(), 2, "and compared again");
     }

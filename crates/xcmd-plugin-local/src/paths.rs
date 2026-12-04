@@ -118,7 +118,8 @@ pub fn normalize(path: &str, base: Option<&str>, home: &str, style: Style) -> Re
 }
 
 /// The server's name if `path` (normalized) is a server, `\\server`,
-/// rather than a share or a folder in one.
+/// rather than a share or a folder in one. (Listing servers is Windows'.)
+#[cfg(any(windows, test))]
 pub fn unc_server(path: &str) -> Option<&str> {
     let s = path.strip_prefix(r"\\")?;
     (!s.is_empty() && !s.contains('\\')).then_some(s)
