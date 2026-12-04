@@ -1536,6 +1536,7 @@ impl XcmdApp {
         let was_results = old_results.is_some();
         let worth_keeping = !was_results && (old.row_count() > 0 || old.state == LoadState::Complete);
         let refresh = !was_results && to_search.is_none() && old_plugin == plugin && old.path == path;
+        let other_folder = old_plugin != plugin || old.path != path;
         let cached = if refresh {
             // Refresh: start from our own rows.
             worth_keeping.then(|| old.into_cached())
@@ -1563,7 +1564,10 @@ impl XcmdApp {
             }
             cached
         };
-        if old_plugin != plugin {
+        // Another folder: the selection (by name), search and filter were
+        // this folder's. (`reset` can't tell: the placeholder listing above
+        // already has the new path.)
+        if other_folder {
             panel.selected.clear();
             panel.search = None;
             panel.filter = None;
@@ -9653,6 +9657,25 @@ mod key_tests {
         finish_requests(&mut app);
         assert!(app.plugin_errors[plugin].is_some());
         assert!(app.plugin_errors[LOCAL].is_none());
+    }
+
+    #[test]
+    fn selection_does_not_follow_names_into_another_folder() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        finish_requests(&mut app);
+        let here = app.panel(0).listing.path.clone();
+        app.panel_mut(0).selected.insert("notes.txt".into());
+        // The same folder read again keeps it.
+        app.navigate(0, here, None);
+        finish_requests(&mut app);
+        assert!(app.panel(0).selected.contains("notes.txt"));
+        // Another folder with an item of the same name doesn't.
+        app.navigate(0, "/sub".into(), None);
+        finish_requests(&mut app);
+        assert!(app.panel(0).listing.row_by_name("notes.txt").is_some());
+        assert!(app.panel(0).selected.is_empty());
     }
 
     #[test]
