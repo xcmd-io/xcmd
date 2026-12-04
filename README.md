@@ -1146,6 +1146,11 @@ restart**, and **Toggle automatic restart after update downloads**. Downloading
 or installing from the palette opens Settings → **Updates** to show progress
 or explain why the action is unavailable.
 
+While an update downloads, Settings → **Updates** and the background tasks in
+the status bar show its progress, and either can cancel it. Cancelling deletes
+what was downloaded so far; **Download update** starts again from the
+beginning.
+
 If the saved window position can't be used, because its monitor was
 unplugged or the resolution dropped, Windows centres the window on the
 primary monitor and shrinks it to fit. On other systems the window manager
@@ -1623,8 +1628,10 @@ commit errors may require inspecting the source.
 
 Click a column header to sort; click it again to reverse.
 
-The status bar shows the running background tasks (folder reads, Version
-lookups); click **Tasks** to see them and cancel any of them. A folder whose
+The status bar shows the running background tasks: folder reads, Version
+lookups, opening archives, copies for editing, file operations, folder sizes,
+Find files, compare runs and update downloads. Click **Tasks** to see them and
+cancel any of them. A folder whose
 read was cancelled keeps what was read so far; `Ctrl+R` reads it again.
 
 Hold the mouse wheel button over a list and move the mouse up or down to
