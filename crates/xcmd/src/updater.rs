@@ -5,8 +5,10 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use sha2::{Digest, Sha256};
@@ -306,8 +308,41 @@ fn config_write(exe: &Path, values: &toml::Table, expected: Option<Channel>) -> 
 
 enum Event {
     Checked(Channel, Result<String, String>),
-    Downloaded(Result<Prepared, String>),
+    /// A download finished, failed or stopped; by its [`Download::id`].
+    Downloaded(u64, Result<Prepared, String>),
 }
+
+/// Shared between the UI and the thread that downloads and verifies.
+#[derive(Default)]
+struct Progress {
+    cancel: AtomicBool,
+    received: AtomicU64,
+    /// From `Content-Length`; 0 when the server does not say.
+    total: AtomicU64,
+    /// Downloaded; now unpacking and checking the files.
+    verifying: AtomicBool,
+}
+
+/// The download in progress.
+struct Download {
+    /// Tells its `Downloaded` event from that of a download cancelled earlier.
+    id: u64,
+    name: String,
+    started: Instant,
+    progress: Arc<Progress>,
+}
+
+/// A running download, as the background tasks list shows it.
+pub struct DownloadTask {
+    /// The release's file name.
+    pub name: String,
+    pub received: u64,
+    pub total: Option<u64>,
+    pub verifying: bool,
+    pub started: Instant,
+}
+
+const CANCELLED: &str = "Cancelled";
 
 pub struct Updater {
     exe: PathBuf,
@@ -324,6 +359,8 @@ pub struct Updater {
     rx: Receiver<Event>,
     enabled: bool,
     helper_stdin: Option<std::process::ChildStdin>,
+    download: Option<Download>,
+    downloads: u64,
 }
 
 impl Updater {
@@ -344,6 +381,8 @@ impl Updater {
             rx,
             enabled: false,
             helper_stdin: None,
+            download: None,
+            downloads: 0,
         }
     }
 
@@ -497,17 +536,53 @@ impl Updater {
         let Some(release) = self.release.clone() else {
             return;
         };
-        self.busy = true;
-        self.status = "Downloading and verifying the update…".into();
+        let (id, progress) = self.begin_download(release.name.clone());
         let exe = self.exe.clone();
         let exe_hash = self.exe_hash.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = prepare(&exe, &exe_hash, release);
-            let _ = tx.send(Event::Downloaded(result));
+            let result = prepare(&exe, &exe_hash, release, &progress);
+            let _ = tx.send(Event::Downloaded(id, result));
             ctx.request_repaint();
         });
+    }
+
+    fn begin_download(&mut self, name: String) -> (u64, Arc<Progress>) {
+        self.downloads += 1;
+        let progress = Arc::new(Progress::default());
+        self.download =
+            Some(Download { id: self.downloads, name, started: Instant::now(), progress: progress.clone() });
+        self.busy = true;
+        self.status = "Downloading and verifying the update…".into();
+        (self.downloads, progress)
+    }
+
+    /// The download in progress, if any.
+    pub fn download_task(&self) -> Option<DownloadTask> {
+        let d = self.download.as_ref()?;
+        let total = d.progress.total.load(Ordering::Relaxed);
+        Some(DownloadTask {
+            name: d.name.clone(),
+            received: d.progress.received.load(Ordering::Relaxed),
+            total: (total > 0).then_some(total),
+            verifying: d.progress.verifying.load(Ordering::Relaxed),
+            started: d.started,
+        })
+    }
+
+    /// Stops the download in progress. The UI is free at once; the thread
+    /// stops at its next read (at most the read timeout on a stalled
+    /// connection), deletes what it staged, and its result is ignored.
+    pub fn cancel_download(&mut self) -> bool {
+        let Some(d) = self.download.take() else { return false };
+        d.progress.cancel.store(true, Ordering::Release);
+        self.busy = false;
+        self.status = match &self.release {
+            Some(release) => format!("Update download cancelled. Update available: {}", release.name),
+            None => "Update download cancelled".into(),
+        };
+        true
     }
 
     pub fn poll(&mut self, ctx: &egui::Context, auto_restart: bool) {
@@ -516,6 +591,13 @@ impl Updater {
         }
         let mut downloaded = false;
         while let Ok(event) = self.rx.try_recv() {
+            if let Event::Downloaded(id, _) = &event {
+                // A download cancelled earlier: the UI already moved on.
+                if self.download.as_ref().map(|d| d.id) != Some(*id) {
+                    continue;
+                }
+                self.download = None;
+            }
             self.busy = false;
             match event {
                 Event::Checked(channel, result) if channel == self.channel => {
@@ -535,13 +617,13 @@ impl Updater {
                     }
                 }
                 Event::Checked(_, _) => {}
-                Event::Downloaded(Ok(prepared)) => {
+                Event::Downloaded(_, Ok(prepared)) => {
                     self.conflicts = prepared.conflicts.clone();
                     self.status = "Update downloaded and verified. Restart when ready.".into();
                     self.prepared = Some(prepared);
                     downloaded = true;
                 }
-                Event::Downloaded(Err(error)) => {
+                Event::Downloaded(_, Err(error)) => {
                     self.status = format!("Update download failed: {error}")
                 }
             }
@@ -739,18 +821,29 @@ fn snapshot(exe: &Path, exe_hash: &str) -> Result<(Vec<String>, BTreeMap<String,
     Ok((conflicts, before))
 }
 
-fn prepare(exe: &Path, exe_hash: &str, release: Release) -> Result<Prepared, String> {
+/// Downloads, unpacks and checks the release in a staging folder next to
+/// xcmd. Returns `Err(CANCELLED)` soon after `progress.cancel` is set; the
+/// staging folder is deleted on every error.
+fn prepare(exe: &Path, exe_hash: &str, release: Release, progress: &Progress) -> Result<Prepared, String> {
+    let cancelled = || progress.cancel.load(Ordering::Acquire);
     let parent = exe.parent().ok_or("Invalid executable path")?;
     let dir = tempfile::Builder::new()
         .prefix(".xcmd-update-")
         .tempdir_in(parent)
         .map_err(|e| format!("Cannot stage update in {}: {e}", parent.display()))?;
-    let mut response = request(&release.url)?.into_reader();
+    let response = request(&release.url)?;
+    if let Some(len) = response.header("Content-Length").and_then(|v| v.trim().parse::<u64>().ok()) {
+        progress.total.store(len, Ordering::Relaxed);
+    }
+    let mut response = response.into_reader();
     let mut package = File::create(dir.path().join("package")).map_err(|e| e.to_string())?;
     let mut digest = Sha256::new();
     let mut total = 0u64;
     let mut buffer = [0u8; 64 * 1024];
     loop {
+        if cancelled() {
+            return Err(CANCELLED.into());
+        }
         let n = response
             .read(&mut buffer)
             .map_err(|e| format!("Download failed: {e}"))?;
@@ -758,6 +851,7 @@ fn prepare(exe: &Path, exe_hash: &str, release: Release) -> Result<Prepared, Str
             break;
         }
         total += n as u64;
+        progress.received.store(total, Ordering::Relaxed);
         if total > MAX_PACKAGE {
             return Err("Update package is too large".into());
         }
@@ -770,7 +864,14 @@ fn prepare(exe: &Path, exe_hash: &str, release: Release) -> Result<Prepared, Str
         return Err("Update package checksum does not match".into());
     }
     drop(package);
+    progress.verifying.store(true, Ordering::Relaxed);
+    if cancelled() {
+        return Err(CANCELLED.into());
+    }
     extract(dir.path(), &release.name)?;
+    if cancelled() {
+        return Err(CANCELLED.into());
+    }
     let (conflicts, before) = snapshot(exe, exe_hash)?;
     let mut after = BTreeMap::new();
     for source in std::iter::once("xcmd".to_owned()).chain(PLUGINS.into_iter().map(binary)) {
@@ -1239,8 +1340,8 @@ mod tests {
             updater.enabled = true;
             updater.exe = exe.clone();
             updater.config.insert("checked".into(), (now() as i64).into());
-            updater.busy = true;
-            updater.tx.send(Event::Downloaded(Ok(Prepared {
+            let (id, _) = updater.begin_download("xcmd-1.2.0.zip".into());
+            updater.tx.send(Event::Downloaded(id, Ok(Prepared {
                 dir: tempfile::tempdir().unwrap(),
                 release: parse_release(&metadata(Channel::Release, "1.2.0"), Channel::Release).unwrap(),
                 conflicts: Vec::new(),
@@ -1270,15 +1371,43 @@ mod tests {
     fn automatic_restart_is_not_attempted_after_download_failure() {
         let mut updater = Updater::disabled();
         updater.enabled = true;
-        updater.busy = true;
         updater.config.insert("checked".into(), (now() as i64).into());
-        updater.tx.send(Event::Downloaded(Err("digest mismatch".into()))).unwrap();
+        let (id, _) = updater.begin_download("xcmd-1.2.0.zip".into());
+        updater.tx.send(Event::Downloaded(id, Err("digest mismatch".into()))).unwrap();
         let ctx = egui::Context::default();
         let output = ctx.run_ui(egui::RawInput::default(), |_| updater.poll(&ctx, true));
         assert!(!output.viewport_output.values().any(|viewport| viewport.commands.contains(&egui::ViewportCommand::Close)));
         output.drop_without_applying_deltas();
         assert!(!updater.downloaded());
         assert_eq!(updater.status, "Update download failed: digest mismatch");
+    }
+
+    #[test]
+    fn cancelled_download_frees_the_ui_and_its_late_result_is_ignored() {
+        let mut updater = Updater::disabled();
+        updater.enabled = true;
+        updater.config.insert("checked".into(), (now() as i64).into());
+        assert!(!updater.cancel_download(), "nothing to cancel");
+        let (first, progress) = updater.begin_download("xcmd-1.2.0.zip".into());
+        progress.received.store(1024, Ordering::Relaxed);
+        let task = updater.download_task().unwrap();
+        assert_eq!((task.received, task.total, task.verifying), (1024, None, false));
+        assert!(updater.cancel_download());
+        assert!(progress.cancel.load(Ordering::Acquire), "the thread is told to stop");
+        assert!(!updater.busy);
+        assert!(updater.download_task().is_none());
+        assert_eq!(updater.status, "Update download cancelled");
+
+        // A new download starts before the first thread notices.
+        let (second, _) = updater.begin_download("xcmd-1.2.0.zip".into());
+        assert_ne!(first, second);
+        updater.tx.send(Event::Downloaded(first, Err(CANCELLED.into()))).unwrap();
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(egui::RawInput::default(), |_| updater.poll(&ctx, false));
+        output.drop_without_applying_deltas();
+        assert!(updater.busy, "the late result does not end the new download");
+        assert!(updater.download_task().is_some());
+        assert_eq!(updater.status, "Downloading and verifying the update…");
     }
 
     #[test]

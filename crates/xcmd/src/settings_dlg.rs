@@ -170,6 +170,8 @@ pub enum SettingsAction {
     Bookmark(BookmarkAction),
     UpdateChannel(crate::updater::Channel),
     UpdateCheck,
+    /// Stop the update download in progress.
+    UpdateCancel,
     UpdateReplaceUnknown(bool),
 }
 
@@ -934,6 +936,20 @@ fn item(
             });
             ui.add_space(8.0);
             ui.label(RichText::new(&v.update.status).color(theme.text));
+            if let Some(d) = v.update.download_task() {
+                ui.horizontal(|ui| {
+                    let done = match (d.verifying, d.total) {
+                        (true, _) => "Verifying".to_owned(),
+                        (false, Some(total)) => format!("{} of {}", crate::fmt::size(d.received), crate::fmt::size(total)),
+                        (false, None) => crate::fmt::size(d.received),
+                    };
+                    ui.label(RichText::new(done).color(theme.muted));
+                    if ui.button("Cancel download").clicked() {
+                        actions.push(SettingsAction::UpdateCancel);
+                    }
+                });
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            }
             if v.update.available() && !v.update.downloaded() {
                 if ui.add_enabled(!v.update.busy, egui::Button::new("Download update")).clicked() {
                     actions.push(SettingsAction::Run(CommandId::DownloadUpdate));

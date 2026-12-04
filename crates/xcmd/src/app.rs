@@ -6621,6 +6621,7 @@ impl XcmdApp {
                 }
                 SettingsAction::UpdateChannel(channel) => self.updater.select(channel, ctx),
                 SettingsAction::UpdateCheck => self.updater.start_check(ctx),
+                SettingsAction::UpdateCancel => self.cancel_task(TaskId::Update),
                 SettingsAction::UpdateReplaceUnknown(replace) => self.updater.replace_unknown = replace,
             }
         }
@@ -6814,6 +6815,21 @@ impl XcmdApp {
             });
         }
         out.extend(self.compare_tasks());
+        if let Some(d) = self.updater.download_task() {
+            let progress = match (d.verifying, d.total) {
+                (true, _) => "Verifying".to_owned(),
+                (false, Some(total)) => format!("{} of {}", fmt::size(d.received), fmt::size(total)),
+                (false, None) => fmt::size(d.received),
+            };
+            out.push(TaskInfo {
+                id: TaskId::Update,
+                title: "Downloading update".to_owned(),
+                path: d.name,
+                place: "Updates".to_owned(),
+                progress,
+                started: d.started,
+            });
+        }
         out.sort_by_key(|t| t.started);
         out
     }
@@ -6849,6 +6865,11 @@ impl XcmdApp {
                 }
             }
             TaskId::Compare(id) => self.stop_compare_run(id),
+            TaskId::Update => {
+                if self.updater.cancel_download() {
+                    self.toast("Update download cancelled");
+                }
+            }
             TaskId::Find(uid) => {
                 if let Some(r) = self.tab_by_uid(uid).and_then(|p| p.results.as_ref()) {
                     r.stop();
