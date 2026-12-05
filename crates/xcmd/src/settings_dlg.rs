@@ -26,7 +26,6 @@ pub enum Section {
     General,
     Appearance,
     Panels,
-    Bookmarks,
     Keyboard,
     Plugins,
     Updates,
@@ -34,11 +33,10 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 8] = [
+    pub const ALL: [Section; 7] = [
         Section::General,
         Section::Appearance,
         Section::Panels,
-        Section::Bookmarks,
         Section::Keyboard,
         Section::Plugins,
         Section::Updates,
@@ -50,7 +48,6 @@ impl Section {
             Section::General => "General",
             Section::Appearance => "Appearance",
             Section::Panels => "Panels",
-            Section::Bookmarks => "Bookmarks",
             Section::Keyboard => "Keyboard",
             Section::Plugins => "Plugins",
             Section::Updates => "Updates",
@@ -63,7 +60,6 @@ impl Section {
             Section::General => "Where your settings are kept, and the editor files open in.",
             Section::Appearance => "Colours and the size of everything.",
             Section::Panels => "What the file panels show.",
-            Section::Bookmarks => "Folders to go to from the drive menu (Ctrl+D), in its order.",
             Section::Keyboard => {
                 "The shortcut of every command. All commands are also in the command palette (Ctrl+Shift+P)."
             }
@@ -142,19 +138,7 @@ pub struct SettingsView<'a> {
     pub editor: &'a str,
     pub plugins: Vec<PluginView<'a>>,
     pub columns: ColumnsView,
-    /// The bookmarks: name, where it is, and why it can't be opened (its
-    /// plugin isn't available).
-    pub bookmarks: Vec<(String, String, Option<String>)>,
     pub update: &'a crate::updater::Updater,
-}
-
-/// A change to bookmark number `n`.
-pub enum BookmarkAction {
-    /// Ask for a new name.
-    Rename(usize),
-    /// Move it this many places.
-    Move(usize, isize),
-    Remove(usize),
 }
 
 pub enum SettingsAction {
@@ -167,7 +151,6 @@ pub enum SettingsAction {
     Columns(ColumnsAction),
     /// The Editor setting was changed to this.
     SetEditor(String),
-    Bookmark(BookmarkAction),
     UpdateChannel(crate::updater::Channel),
     UpdateCheck,
     /// Stop the update download in progress.
@@ -186,7 +169,6 @@ enum Item {
     Hidden,
     Terminal,
     Columns,
-    Bookmarks,
     /// Index into `COMMANDS`.
     Shortcut(usize),
     Plugin,
@@ -242,12 +224,6 @@ fn entries() -> Vec<Entry> {
             section: Section::Panels,
             title: "Columns",
             words: "column show hide order move width resize reset set view name ext extension size modified date version",
-        },
-        Entry {
-            item: Item::Bookmarks,
-            section: Section::Bookmarks,
-            title: "Bookmarks",
-            words: "favorites favourites hotlist places folders ctrl+d",
         },
     ];
     for (k, c) in COMMANDS.iter().enumerate() {
@@ -901,7 +877,6 @@ fn item(
             },
         ),
         Item::Columns => columns_setting(ui, theme, v, e, first, actions),
-        Item::Bookmarks => bookmarks_setting(ui, theme, v, e, first, actions),
         Item::Shortcut(_) => {}
         Item::Plugin => {
             for plugin in &v.plugins {
@@ -1120,65 +1095,6 @@ fn columns_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, 
                 if up.clicked() {
                     act(actions, ColumnsAction::Move(key.clone(), -1));
                 }
-            });
-        });
-    }
-    ui.add_space(12.0);
-}
-
-/// The bookmarks: each with its place, and buttons to move, rename and
-/// remove it.
-fn bookmarks_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, first: bool, actions: &mut Vec<SettingsAction>) {
-    let about = "Add one with Ctrl+Shift+D in a folder, or with Bookmark this folder in the drive menu (Ctrl+D). \
-        In that menu, F2 renames the lit bookmark, Delete removes it, and Alt+↑ / Alt+↓ move it.";
-    row(ui, theme, first, e.title, about, 0.0, |_| {});
-    if v.bookmarks.is_empty() {
-        ui.label(RichText::new("No bookmarks yet.").size(12.5).color(theme.faint));
-        ui.add_space(12.0);
-        return;
-    }
-    let act = |actions: &mut Vec<SettingsAction>, a: BookmarkAction| actions.push(SettingsAction::Bookmark(a));
-    let n = v.bookmarks.len();
-    for (i, (name, label, unavailable)) in v.bookmarks.iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.set_min_height(32.0);
-            ui.spacing_mut().item_spacing.x = 4.0;
-            // The buttons at the right; the name and place in what is left.
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let remove = ui.add(egui::Button::new("Remove").min_size(vec2(0.0, 26.0)));
-                ctx_name(ui, &remove, &format!("Remove bookmark {name}"));
-                focus_ring(ui, &remove, theme);
-                if remove.clicked() {
-                    act(actions, BookmarkAction::Remove(i));
-                }
-                let rename = ui.add(egui::Button::new("Rename…").min_size(vec2(0.0, 26.0)));
-                ctx_name(ui, &rename, &format!("Rename bookmark {name}"));
-                focus_ring(ui, &rename, theme);
-                if rename.clicked() {
-                    act(actions, BookmarkAction::Rename(i));
-                }
-                let down = ui.add_enabled(i + 1 < n, egui::Button::new("↓").min_size(vec2(30.0, 26.0)));
-                ctx_name(ui, &down, &format!("Move {name} later"));
-                focus_ring(ui, &down, theme);
-                if down.clicked() {
-                    act(actions, BookmarkAction::Move(i, 1));
-                }
-                let up = ui.add_enabled(i > 0, egui::Button::new("↑").min_size(vec2(30.0, 26.0)));
-                ctx_name(ui, &up, &format!("Move {name} earlier"));
-                focus_ring(ui, &up, theme);
-                if up.clicked() {
-                    act(actions, BookmarkAction::Move(i, -1));
-                }
-                ui.add_space(8.0);
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let color = if unavailable.is_some() { theme.muted } else { theme.text };
-                    ui.add(egui::Label::new(RichText::new(name).size(13.0).color(color)).truncate());
-                    ui.add_space(8.0);
-                    let place = ui.add(egui::Label::new(RichText::new(label).size(12.0).color(theme.muted)).truncate());
-                    if let Some(why) = unavailable {
-                        place.on_hover_text(why.as_str());
-                    }
-                });
             });
         });
     }

@@ -18,11 +18,11 @@
 //! what is selected: the name without the extension, all, the extension.
 
 use eframe::egui::{
-    self, pos2, text::CCursor, text::CCursorRange, vec2, Align2, FontId, Id, Key, Margin, Modifiers, Sense, Stroke, Ui,
+    self, pos2, text::CCursor, text::CCursorRange, vec2, Align2, FontId, Id, Key, Modifiers, Sense, Ui,
 };
 use xcmd_core::listing::split_ext;
 
-use crate::dialog::{alt_key, caption, context_box, context_text_box, footer, keyed_caption, pick_keys, Button};
+use crate::dialog::{alt_key, caption, context_box, context_text_box, field_box, footer, heading, keyed_caption, pick_keys, Button};
 use crate::theme::Theme;
 
 pub enum PromptOutcome {
@@ -65,6 +65,17 @@ pub struct Prompt {
     button_focus: bool,
     /// Give the field the focus next frame (on open, and after a refused attempt).
     focus: bool,
+    /// No text field: it only asks to confirm (see `confirm`).
+    confirm: Option<Confirm>,
+}
+
+/// What a confirmation shows, as the Delete dialog does: the question, what
+/// it acts on (the context, and for several items their names under it),
+/// a note, and the action as a red button.
+struct Confirm {
+    question: String,
+    names: Option<String>,
+    note: String,
 }
 
 pub struct PromptText<'a> {
@@ -119,7 +130,26 @@ impl Prompt {
             has_focus: false,
             button_focus: false,
             focus: true,
+            confirm: None,
         }
+    }
+
+    /// The context box, with its icon.
+    fn context_box(&self, ui: &mut Ui, theme: &Theme) {
+        match self.context_icon {
+            Some(is_dir) => context_box(ui, theme, &self.context, is_dir),
+            None => context_text_box(ui, theme, &self.context),
+        }
+    }
+
+    /// No text field: it asks `question` about what the context shows (for
+    /// several items, `names` under it), with `note` below, looking like
+    /// the Delete dialog. The action button has the focus: Enter is yes,
+    /// Escape or Cancel no.
+    pub fn confirm(mut self, question: String, names: Option<String>, note: String) -> Self {
+        self.confirm = Some(Confirm { question, names, note });
+        self.select = None;
+        self
     }
 
     /// The context is no file or folder (a plugin, say): it gets no icon.
@@ -178,7 +208,8 @@ impl Prompt {
         if esc {
             return Some(PromptOutcome::Cancel);
         }
-        let enter_is_ours = self.has_focus || (own_window && !self.button_focus);
+        // A confirmation's Enter is its focused button's.
+        let enter_is_ours = self.confirm.is_none() && (self.has_focus || (own_window && !self.button_focus));
         let enter = enter_is_ours && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         if enter && !self.busy && check(&self.text).is_ok() {
             return Some(PromptOutcome::Submit(self.text.clone()));
@@ -193,15 +224,39 @@ impl Prompt {
         let valid = check(&self.text);
         let can_submit = valid.is_ok() && !self.busy;
         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+        if let Some(c) = &self.confirm {
+            heading(ui, theme, &c.question);
+            if c.names.is_some() {
+                caption(ui, theme, &self.context_label);
+            }
+            self.context_box(ui, theme);
+            if let Some(names) = &c.names {
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(egui::RichText::new(names).size(12.5).color(theme.muted)).wrap());
+            }
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new(&c.note).size(12.5).color(theme.muted));
+            ui.add_space(16.0);
+            let b = footer(ui, theme, own_window, &[Button::plain("Cancel"), Button::danger(&self.action).enabled(can_submit)]);
+            if self.focus {
+                b[1].request_focus();
+                self.focus = false;
+            }
+            self.button_focus = b.iter().any(|r| r.has_focus());
+            self.has_focus = false;
+            return if b[0].clicked() {
+                Some(PromptOutcome::Cancel)
+            } else if b[1].clicked() {
+                Some(PromptOutcome::Submit(self.text.clone()))
+            } else {
+                None
+            };
+        }
 
         // What it acts on, in full: wrapped, selectable so it can be copied.
         caption(ui, theme, &self.context_label);
-        match self.context_icon {
-            Some(is_dir) => context_box(ui, theme, &self.context, is_dir),
-            None => context_text_box(ui, theme, &self.context),
-        }
+        self.context_box(ui, theme);
         ui.add_space(14.0);
-
         // The field, in a frame of our own: the accent border shows the
         // focus. Its caption's letter with Alt gives it the keyboard.
         let key = pick_keys(&[self.label.as_str()], &[])[0];
@@ -212,14 +267,8 @@ impl Prompt {
             Some(k) => keyed_caption(ui, theme, &self.label, k),
             None => caption(ui, theme, &self.label),
         }
-        let (border, width) = if self.has_focus { (theme.accent, 1.5_f32) } else { (theme.border, 1.0_f32) };
         let mut field = None;
-        egui::Frame::NONE
-            .fill(theme.panel)
-            .stroke(Stroke::new(width, border))
-            .corner_radius(6)
-            .inner_margin(Margin::symmetric(9, 7))
-            .show(ui, |ui| {
+        field_box(ui, theme, self.has_focus, |ui| {
                 let out = egui::TextEdit::singleline(&mut self.text)
                     .id(Id::unique("xcmd-prompt-field").with(&self.title))
                     .font(FontId::proportional(15.0))
@@ -236,7 +285,7 @@ impl Prompt {
                 }
                 field = Some(out.response);
             });
-        let field = field.expect("frame contents always run");
+        let field = field.expect("box contents always run");
         if self.focus && !self.busy {
             field.request_focus();
             self.focus = false;

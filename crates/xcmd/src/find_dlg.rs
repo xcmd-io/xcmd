@@ -937,14 +937,21 @@ impl FindDialog {
                 .show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_width(field_rect.width() - 12.0);
-                        egui::ScrollArea::vertical().max_height((room - 16.0).max(60.0)).show(ui, |ui| {
-                            for (i, h) in self.history.iter().enumerate() {
-                                let current = self.history_pos == Some(i) || *h == self.names;
-                                if ui.selectable_label(current, RichText::new(h).color(theme.text)).clicked() {
-                                    picked = Some(h.clone());
+                        // As wide as the list (not its longest name), so the
+                        // rows span it and the scroll bar is at its edge.
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, true])
+                            .max_height((room - 16.0).max(60.0))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                let width = ui.available_width();
+                                for (i, h) in self.history.iter().enumerate() {
+                                    let current = self.history_pos == Some(i) || *h == self.names;
+                                    if list_row(ui, theme, h, current, None, width).clicked() {
+                                        picked = Some(h.clone());
+                                    }
                                 }
-                            }
-                        });
+                            });
                     });
                 });
             remember_popup(ui, id, area.response.rect);
@@ -1197,6 +1204,36 @@ impl FindResults {
 const FONT: f32 = 14.0;
 /// Height of the fields, dropdowns and checkboxes' rows.
 pub(crate) const FIELD_H: f32 = 28.0;
+/// A row of a dropdown's open list.
+const LIST_ROW_H: f32 = 26.0;
+/// Where a list row's text starts, without an icon and after one.
+const LIST_TEXT_X: f32 = 10.0;
+const LIST_ICON_TEXT_X: f32 = 34.0;
+
+/// A row of a dropdown's (or the Names field's) open list, `width` wide:
+/// lit when `chosen`, or hovered; `icon` before the text if any, the text
+/// ending in … if it doesn't fit (then in full on hover). Clicked: picked.
+fn list_row(ui: &mut Ui, theme: &Theme, text: &str, chosen: bool, icon: Option<crate::tabs::RootIcon>, width: f32) -> egui::Response {
+    let (row, resp) = ui.allocate_exact_size(vec2(width, LIST_ROW_H), Sense::click());
+    let text_x = if icon.is_some() { LIST_ICON_TEXT_X } else { LIST_TEXT_X };
+    let p = ui.painter();
+    if chosen || resp.hovered() {
+        p.rect_filled(row, 4.0, if chosen { theme.selection } else { theme.hover });
+    }
+    if let Some(icon) = icon {
+        crate::tabs::root_icon(p, pos2(row.left() + 18.0, row.center().y), theme.file_icon, icon);
+    }
+    let galley = crate::panel::elide_end(ui, text, FontId::proportional(FONT), theme.text, (width - text_x - 8.0).max(0.0));
+    let elided = galley.elided;
+    ui.painter().galley(pos2(row.left() + text_x, row.center().y - galley.size().y / 2.0), galley, theme.text);
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(egui::accesskit::Role::ListBoxOption);
+        b.set_label(text);
+        b.set_selected(chosen);
+        b.add_action(egui::accesskit::Action::Click);
+    });
+    if elided { resp.on_hover_text(text) } else { resp }
+}
 /// Room between a field's border and its text.
 pub(crate) const FIELD_PAD: f32 = 9.0;
 /// Width of the labels before Size and Modified.
@@ -1351,7 +1388,7 @@ fn number_with_unit<T: Copy + PartialEq>(
     field_frame(ui, rect, theme, focused);
     let split = rect.right() - unit_w;
     let r = text_aligned(ui, theme, id, rect, text, rect.left() + FIELD_PAD, split - 6.0, hint, theme.text, true, true);
-    let u = dropdown_at(ui, theme, unit_id, Rect::from_min_max(pos2(split, rect.top()), rect.max), unit, options, false);
+    let u = dropdown_at(ui, theme, unit_id, Rect::from_min_max(pos2(split, rect.top()), rect.max), unit, options, false, None);
     (r, u)
 }
 
@@ -1359,14 +1396,42 @@ fn number_with_unit<T: Copy + PartialEq>(
 /// sort triangle (see [`dropdown_at`]).
 pub(crate) fn dropdown<T: Copy + PartialEq>(ui: &mut Ui, theme: &Theme, id: Id, value: &mut T, options: &[(T, &str)], width: f32) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::hover());
-    dropdown_at(ui, theme, id, rect, value, options, true)
+    dropdown_at(ui, theme, id, rect, value, options, true, None)
+}
+
+/// The same with the chosen option's root icon (`icon`) inside the box
+/// before its text, as a context box has an item's icon (a plugin, say),
+/// `height` tall (as the fields beside it).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn icon_dropdown<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    theme: &Theme,
+    id: Id,
+    value: &mut T,
+    options: &[(T, &str)],
+    icon: &dyn Fn(T) -> crate::tabs::RootIcon,
+    width: f32,
+    height: f32,
+) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    dropdown_at(ui, theme, id, rect, value, options, true, Some(icon))
 }
 
 /// A dropdown at `rect`: a click, Enter or Space opens the list of
 /// `options` under it; ↑ / ↓ go to the one before or after. `framed`:
 /// with a field's box; otherwise it is the end of a field (a unit), set
 /// off by a line.
-fn dropdown_at<T: Copy + PartialEq>(ui: &mut Ui, theme: &Theme, id: Id, rect: Rect, value: &mut T, options: &[(T, &str)], framed: bool) -> egui::Response {
+#[allow(clippy::too_many_arguments)]
+fn dropdown_at<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    theme: &Theme,
+    id: Id,
+    rect: Rect,
+    value: &mut T,
+    options: &[(T, &str)],
+    framed: bool,
+    icon: Option<&dyn Fn(T) -> crate::tabs::RootIcon>,
+) -> egui::Response {
     let r = ui.interact(rect, id.with("button"), Sense::CLICK.union(Sense::FOCUSABLE));
     let mut open = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     let focused = r.has_focus();
@@ -1410,7 +1475,12 @@ fn dropdown_at<T: Copy + PartialEq>(ui: &mut Ui, theme: &Theme, id: Id, rect: Re
     // The text, ending in … if it doesn't fit (then in full on hover).
     let font = FontId::proportional(if framed { FONT } else { 13.0 });
     let color = if framed { theme.text } else { theme.muted };
-    let pad = if framed { FIELD_PAD } else { 8.0 };
+    let mut pad = if framed { FIELD_PAD } else { 8.0 };
+    // The chosen option's icon, then the text after it.
+    if let Some(icon) = icon {
+        crate::tabs::root_icon(p, pos2(rect.left() + pad + 8.0, rect.center().y), theme.file_icon, icon(*value));
+        pad += 24.0;
+    }
     let room = (rect.width() - pad - 20.0).max(0.0);
     let full = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font.clone(), color).size().x);
     let mut job = egui::text::LayoutJob::single_section(label.to_owned(), egui::TextFormat::simple(font, color));
@@ -1431,9 +1501,18 @@ fn dropdown_at<T: Copy + PartialEq>(ui: &mut Ui, theme: &Theme, id: Id, rect: Re
             .fixed_pos(at)
             .show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_min_width((rect.width() - 12.0).max(60.0));
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    // Every row as wide as the list: the dropdown's width,
+                    // or the widest text's.
+                    let font = FontId::proportional(FONT);
+                    let text_x = if icon.is_some() { LIST_ICON_TEXT_X } else { LIST_TEXT_X };
+                    let widest = options
+                        .iter()
+                        .map(|(_, l)| ui.fonts_mut(|f| f.layout_no_wrap((*l).to_owned(), font.clone(), theme.text).size().x))
+                        .fold(0.0_f32, f32::max);
+                    let width = (rect.width() - 12.0).max(widest + text_x + 12.0).max(60.0);
                     for (v, l) in options {
-                        if ui.selectable_label(v == value, RichText::new(*l).size(FONT).color(theme.text)).clicked() {
+                        if list_row(ui, theme, l, v == value, icon.map(|icon| icon(*v)), width).clicked() {
                             picked = Some(*v);
                         }
                     }

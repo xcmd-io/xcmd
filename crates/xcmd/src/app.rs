@@ -32,8 +32,8 @@ use crate::find_dlg::{DialogAction, FindDialog, FindResults, KeptSearch, SearchS
 use crate::owner;
 use crate::prompt::{folder_preview, Prompt, PromptOutcome, PromptText};
 use crate::remote_edit::{Edits, Kind as EditKind, Opening, Outcome as EditOutcome};
-use crate::settings_dlg::{BookmarkAction, ColumnsAction, ColumnsView, PluginView, Section, SettingsAction, SettingsView, SettingsWindow};
-use crate::settings::{default_bookmark_name, Bookmark, SavedTab, Settings, DEFAULT_SPLIT, MAX_SPLIT, MAX_ZOOM, MIN_SPLIT, MIN_ZOOM};
+use crate::settings_dlg::{ColumnsAction, ColumnsView, PluginView, Section, SettingsAction, SettingsView, SettingsWindow};
+use crate::settings::{Bookmark, SavedTab, Settings, DEFAULT_SPLIT, MAX_SPLIT, MAX_ZOOM, MIN_SPLIT, MIN_ZOOM};
 use crate::status::{Popup, StatusAction, StatusBar, StatusView, TaskId, TaskInfo};
 use crate::theme::{Theme, ThemeChoice, ThemeMode, ThemeSource};
 use crate::viewer::{self, Look, Viewer, ViewerWindow};
@@ -52,6 +52,9 @@ const CACHE_BYTES: usize = 128 * 1024 * 1024;
 const LOCAL: usize = 0;
 const S3: usize = 1;
 const SFTP: usize = 3;
+/// The Bookmarks location: a place the app lists itself, with no plugin
+/// behind it (the bookmarks, each going to its folder in its plugin).
+const BOOKMARKS: usize = 4;
 const UNKNOWN: usize = 2;
 
 /// Cache key: (plugin index, path in that plugin's path space).
@@ -64,6 +67,61 @@ const SORT_DETAILS_IN_FLIGHT: usize = 2;
 
 /// How many folders each tab's history (Alt+← / Alt+→) goes back.
 const HISTORY: usize = 100;
+
+/// What the Bookmarks location is, as a plugin would say in `hello`: a
+/// root named Bookmarks with the bookmark icon, a folder per bookmark, and
+/// where it is.
+fn bookmarks_info() -> xcmd_protocol::PluginInfo {
+    xcmd_protocol::PluginInfo {
+        name: "Bookmarks".into(),
+        version: None,
+        protocol: 1,
+        sep: "/".into(),
+        home: String::new(),
+        root_name: Some("Bookmarks".into()),
+        root_icon: Some(crate::tabs::BOOKMARK_ICON.into()),
+        columns: vec![
+            ColumnDef::new("name", "Name", xcmd_protocol::ColumnType::Name),
+            ColumnDef::new("where", "Where", xcmd_protocol::ColumnType::Text),
+        ],
+        ops: Vec::new(),
+        names: NameRules::basic("/"),
+        local: false,
+        container: None,
+    }
+}
+
+/// The Bookmarks location in the bookmarks' order: as listed, sorted by no
+/// column. So it is shown on arrival, and again when a bookmark is moved
+/// (Alt+↑ / Alt+↓); a click on a header sorts it by that column.
+fn bookmark_order() -> Sort {
+    Sort::as_listed()
+}
+
+/// A click on column `key`'s header (or Sort by …): the tab's next sort.
+/// The same column again flips its direction; in the Bookmarks location
+/// (`bookmarks`) the name column goes A to Z, Z to A, then back to the
+/// bookmarks' own order.
+fn next_sort(sort: &Sort, key: &str, bookmarks: bool) -> Sort {
+    if bookmarks && key == "name" && sort.column == "name" && sort.descending {
+        return bookmark_order();
+    }
+    sort.toggled(key)
+}
+
+/// The names the Bookmarks location shows: each bookmark's, made unique
+/// (a second "src" is "src (2)"), since a name is a row's identity.
+fn bookmark_names(bookmarks: &[Bookmark]) -> Vec<String> {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    bookmarks
+        .iter()
+        .map(|b| {
+            let n = seen.entry(b.name.clone()).or_insert(0);
+            *n += 1;
+            if *n == 1 { b.name.clone() } else { format!("{} ({n})", b.name) }
+        })
+        .collect()
+}
 
 /// How many closed tabs "Reopen closed tab" remembers.
 const CLOSED_TABS: usize = 20;
@@ -240,8 +298,8 @@ enum PromptFor {
     /// or a new name for its set `rename`. For tab `tab`, which then shows a
     /// new set; with no tab, for the Columns setting.
     ColumnSet { tab: Option<u64>, key: String, rename: Option<String>, from: Option<String> },
-    /// A new name for the bookmark of `path` of plugin `plugin` (by id).
-    BookmarkName { plugin: String, path: String },
+    /// Yes to removing the bookmarks of these rows of the Bookmarks location.
+    RemoveBookmarks { names: Vec<String> },
 }
 
 impl PromptFor {
@@ -251,7 +309,7 @@ impl PromptFor {
             PromptFor::NewFolder { uid, .. } | PromptFor::Rename { uid, .. } | PromptFor::Select { uid, .. }
             | PromptFor::NewFile { uid, .. } => Some(*uid),
             PromptFor::ColumnSet { tab, .. } => *tab,
-            PromptFor::BookmarkName { .. } => None,
+            PromptFor::RemoveBookmarks { .. } => None,
         }
     }
 }
@@ -270,6 +328,12 @@ struct NewFile {
 /// A dialog asking for a name (New folder, Rename), shown in a window of
 /// its own. Dialogs are not modal: the panels keep working, and several can
 /// be open at once.
+/// A bookmark form, in a window of its own.
+struct OpenBookmarkForm {
+    form: crate::bookmark_dlg::BookmarkForm,
+    win: DialogWindow,
+}
+
 struct OpenPrompt {
     what: PromptFor,
     plugin: usize,
@@ -621,6 +685,8 @@ pub struct XcmdApp {
     palette: Palette,
     /// Open dialogs (New folder…), each in its own window.
     prompts: Vec<OpenPrompt>,
+    /// The bookmark forms open (Add bookmark…, Edit bookmark).
+    bookmark_forms: Vec<OpenBookmarkForm>,
     /// Find files dialogs, at most one per tab.
     finds: Vec<OpenFind>,
     /// Multi-rename windows (Ctrl+M), and the number of the last one.
@@ -704,7 +770,8 @@ pub struct XcmdApp {
     cut_from: Option<(usize, String)>,
     /// The window had the focus last frame.
     was_focused: bool,
-    /// The drive menu (▾ after a tab strip's "+", Alt+F1 / Alt+F2).
+    /// The drive menu: the icon at the left of a panel's path (or Alt+F1 /
+    /// Alt+F2) for its current tab, ▾ after a tab strip's "+" for a new tab.
     drives: crate::drives::DriveMenu,
     /// Where each side's ▾ was drawn last: the menu opens under it.
     drive_buttons: [Rect; 2],
@@ -806,8 +873,8 @@ impl XcmdApp {
     ) -> Self {
         let mut hosts: Vec<_> = hosts.into_iter().collect();
         let mut plugin_errors: Vec<_> = plugin_errors.into_iter().collect();
-        hosts.resize_with(4, || None);
-        plugin_errors.resize_with(4, || None);
+        hosts.resize_with(5, || None);
+        plugin_errors.resize_with(5, || None);
         let mut fonts = crate::fonts::install(ctx);
         let mut font_error = None;
         let file_font = fonts.file_list_font(ctx, &settings.file_font_family, settings.file_font_size)
@@ -833,9 +900,11 @@ impl XcmdApp {
         ctx.set_zoom_factor(settings.zoom);
         let theme = Theme::current(ctx, &dark_theme.palette, &light_theme.palette);
         let home = hosts[LOCAL].as_ref().map(|h| h.info.home.clone()).unwrap_or_default();
-        let plugin_keys = ["local", "s3", "unknown", "sftp"];
+        let plugin_keys = ["local", "s3", "unknown", "sftp", "bookmarks"];
+        // The plugin's own description; the Bookmarks location's is the app's.
+        let info_of = |i: usize| hosts[i].as_ref().map(|h| h.info.clone()).or_else(|| (i == BOOKMARKS).then(bookmarks_info));
         let columns: Vec<Arc<Columns>> = (0..plugin_keys.len()).map(|i| {
-            let declared = hosts[i].as_ref().map(|h| h.info.columns.clone()).unwrap_or_default();
+            let declared = info_of(i).map(|info| info.columns).unwrap_or_default();
             Arc::new(plugin_columns(&settings, plugin_keys[i], declared, None))
         }).collect();
 
@@ -850,24 +919,25 @@ impl XcmdApp {
                 .into_iter()
                 .map(|SavedTab { path, sort, plugin, column_set }| {
                     let plugin_index = plugin_keys.iter().position(|key| *key == plugin).unwrap_or(UNKNOWN);
+                    let info = info_of(plugin_index);
                     let error = plugin_errors[plugin_index].clone().or_else(|| {
-                        hosts[plugin_index].is_none().then(|| format!("{plugin} plugin is not available"))
+                        info.is_none().then(|| format!("{plugin} plugin is not available"))
                     });
                     let listing = match &error {
                         Some(m) => Listing::failed(path, m.clone()),
                         None => {
-                            let declared = hosts[plugin_index].as_ref().map(|h| h.info.columns.clone()).unwrap_or_default();
+                            let declared = info.as_ref().map(|i| i.columns.clone()).unwrap_or_default();
                             let columns = plugin_columns(&settings, &plugin, declared, column_set.as_deref());
                             Listing::new(path, None, sort.clone(), settings.show_hidden, Arc::new(columns))
                         }
                     };
                     next_uid += 1;
-                    let sep = hosts[plugin_index].as_ref().map(|h| h.info.sep.clone())
+                    let sep = info.as_ref().map(|i| i.sep.clone())
                         .unwrap_or_else(|| if plugin_index != LOCAL && plugin_index != UNKNOWN { "/".into() } else { std::path::MAIN_SEPARATOR.to_string() });
                     let mut p = Panel::new(next_uid, listing, sep.clone());
                     p.plugin = plugin_index;
                     p.plugin_key = plugin;
-                    if let Some(host) = &hosts[plugin_index] { p.set_plugin_info(&host.info); }
+                    if let Some(info) = &info { p.set_plugin_info(info); }
                     p.sort = sort;
                     p.column_set = column_set;
                     p.needs_load = error.is_none();
@@ -898,7 +968,7 @@ impl XcmdApp {
             plugin_errors: plugin_errors.into(),
             columns: columns.into(),
             plugin_keys: plugin_keys.map(String::from).into(),
-            mount_parents: vec![None; 4],
+            mount_parents: vec![None; 5],
             mount_tx,
             mount_rx,
             transfer_tx,
@@ -925,6 +995,7 @@ impl XcmdApp {
             started: HashMap::new(),
             palette: Palette::new(),
             prompts: Vec::new(),
+            bookmark_forms: Vec::new(),
             finds: Vec::new(),
             multi_renames: Vec::new(),
             next_multi_rename: 0,
@@ -1075,6 +1146,7 @@ impl XcmdApp {
         match running {
             Some(host) => Some(host.info.columns.clone()),
             None if key == "zip" => Some(xcmd_plugin_zip::plugin_info().columns),
+            None if key == "bookmarks" => Some(bookmarks_info().columns),
             None => None,
         }
     }
@@ -1089,6 +1161,7 @@ impl XcmdApp {
             (None, "s3") => "Amazon S3".into(),
             (None, "sftp") => "SFTP".into(),
             (None, "zip") => xcmd_plugin_zip::plugin_info().name,
+            (None, "bookmarks") => "Bookmarks".into(),
             (None, other) => other.to_owned(),
         }
     }
@@ -1198,20 +1271,22 @@ impl XcmdApp {
     /// Shows the column settings as they are now in every tab of a plugin
     /// with id `key`, each with its own column set.
     fn refresh_columns(&mut self, key: &str) {
+        // As the plugin declares them (the Bookmarks location: as the app does).
+        let Some(declared) = self.declared_columns(key) else { return };
         for j in 0..self.hosts.len() {
             if self.plugin_keys[j] != key {
                 continue;
             }
-            if let Some(h) = &self.hosts[j] {
-                self.columns[j] = Arc::new(plugin_columns(&self.settings, key, h.info.columns.clone(), None));
+            if self.hosts[j].is_some() || j == BOOKMARKS {
+                self.columns[j] = Arc::new(plugin_columns(&self.settings, key, declared.clone(), None));
             }
         }
         for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
             if self.plugin_keys.get(p.plugin).map(String::as_str) != Some(key) {
                 continue;
             }
-            if let Some(Some(h)) = self.hosts.get(p.plugin) {
-                let columns = plugin_columns(&self.settings, key, h.info.columns.clone(), p.column_set.as_deref());
+            if matches!(self.hosts.get(p.plugin), Some(Some(_))) || p.plugin == BOOKMARKS {
+                let columns = plugin_columns(&self.settings, key, declared.clone(), p.column_set.as_deref());
                 p.listing.set_columns(Arc::new(columns));
             }
         }
@@ -1483,12 +1558,16 @@ impl XcmdApp {
                 self.end_compare();
             }
         }
-        let Some(host) = &self.hosts[plugin] else {
+        let host = self.hosts[plugin].clone();
+        let Some(info) = self.plugin_info(plugin) else {
             self.sides[idx].tabs[tab].history_nav = false;
             self.sides[idx].tabs[tab].next_search = None;
             self.toast(format!("{} plugin is not available", self.plugin_keys[plugin]));
             return;
         };
+        // The Bookmarks location is one place, whose rows the app makes.
+        let path = if plugin == BOOKMARKS { String::new() } else { path };
+        let bookmark_items = (plugin == BOOKMARKS).then(|| self.bookmark_entries());
         let [s0, s1] = &mut self.sides;
         let (side, other_side) = if idx == 0 { (s0, s1) } else { (s1, s0) };
         let other = other_side.cur();
@@ -1503,6 +1582,13 @@ impl XcmdApp {
         // (Leaving a search for its folder, or showing a search, is going
         // somewhere else too.)
         let changed = old_plugin != plugin || panel.listing.path != path || panel.results.is_some() || to_search.is_some();
+        // The Bookmarks location opens in the bookmarks' order; leaving it,
+        // as listed means nothing much (by name, as a new tab).
+        if plugin == BOOKMARKS && old_plugin != BOOKMARKS {
+            panel.sort = bookmark_order();
+        } else if old_plugin == BOOKMARKS && plugin != BOOKMARKS && panel.sort.column == xcmd_core::listing::AS_LISTED {
+            panel.sort = Sort::default();
+        }
 
         // History: leaving a folder (or a search) for another one (not a
         // refresh, and not a step back or forward, which moves the entries
@@ -1540,7 +1626,7 @@ impl XcmdApp {
         // default set (the name stays, for when the tab is back in a
         // plugin that has it).
         let columns =
-            Arc::new(plugin_columns(&self.settings, &self.plugin_keys[plugin], host.info.columns.clone(), panel.column_set.as_deref()));
+            Arc::new(plugin_columns(&self.settings, &self.plugin_keys[plugin], info.columns.clone(), panel.column_set.as_deref()));
         // Rows move between panel and cache instead of being copied.
         let placeholder = Listing::new(path.clone(), None, panel.sort.clone(), self.show_hidden, columns.clone());
         let old = std::mem::replace(&mut panel.listing, placeholder);
@@ -1574,7 +1660,7 @@ impl XcmdApp {
                     keep_search(&mut self.cache, &mut self.kept_searches, &spec, old, kept);
                 }
                 Some(_) => {} // nothing was kept of it
-                None if worth_keeping => self.cache.put((old_plugin, old.path.clone()), old.into_cached()),
+                None if worth_keeping && old_plugin != BOOKMARKS => self.cache.put((old_plugin, old.path.clone()), old.into_cached()),
                 None => {}
             }
             cached
@@ -1589,8 +1675,8 @@ impl XcmdApp {
         }
         panel.plugin = plugin;
         panel.plugin_key = self.plugin_keys[plugin].clone();
-        panel.set_plugin_info(&host.info);
-        panel.sep = host.info.sep.clone();
+        panel.set_plugin_info(&info);
+        panel.sep = info.sep.clone();
         panel.mounted = self.mount_parents[plugin].is_some();
         panel.mount_name = self.mount_parents[plugin].as_ref().map(|parent| parent.name.clone());
         panel.mount_path = self.mount_parents[plugin].as_ref().map(|parent| parent.display.clone());
@@ -1614,9 +1700,20 @@ impl XcmdApp {
             self.mark_settings_dirty();
             return;
         }
-        let listing = Listing::new(path.clone(), cached, panel.sort.clone(), self.show_hidden, columns);
+        let mut listing = Listing::new(path.clone(), cached, panel.sort.clone(), self.show_hidden, columns);
+        // The Bookmarks location: its rows, at once, before the panel shows
+        // it (rows dropped later would leave its view pointing past them).
+        if let Some(items) = bookmark_items {
+            listing.apply_items(items);
+            listing.finish(None);
+        }
         panel.reset(listing, select);
 
+        let Some(host) = host else {
+            // The Bookmarks location: nothing to read (its rows are in).
+            self.mark_settings_dirty();
+            return;
+        };
         let id = host.next_id();
         match host.send(&Request::List { id, path, base }) {
             Ok(()) => {
@@ -1663,21 +1760,29 @@ impl XcmdApp {
         switch_to: bool,
         at_end: bool,
     ) {
-        let s = &mut self.sides[side];
-        let Some(host) = &self.hosts[plugin] else {
+        let Some(info) = self.plugin_info(plugin) else {
             self.toast(format!("{} plugin is not available", self.plugin_keys[plugin]));
             return;
         };
-        let sep = host.info.sep.clone();
-        let sort = sort.unwrap_or_else(|| if s.cur().plugin == plugin { s.cur().sort.clone() } else { Sort::default() });
+        let s = &mut self.sides[side];
+        let sep = info.sep.clone();
+        let sort = sort.unwrap_or_else(|| {
+            if s.cur().plugin == plugin {
+                s.cur().sort.clone()
+            } else if plugin == BOOKMARKS {
+                bookmark_order()
+            } else {
+                Sort::default()
+            }
+        });
         self.next_uid += 1;
-        let columns = plugin_columns(&self.settings, &self.plugin_keys[plugin], host.info.columns.clone(), set.as_deref());
+        let columns = plugin_columns(&self.settings, &self.plugin_keys[plugin], info.columns.clone(), set.as_deref());
         let listing = Listing::new(path.clone(), None, sort.clone(), self.show_hidden, Arc::new(columns));
         let mut tab = Panel::new(self.next_uid, listing, sep);
         tab.column_set = set;
         tab.plugin = plugin;
         tab.plugin_key = self.plugin_keys[plugin].clone();
-        tab.set_plugin_info(&host.info);
+        tab.set_plugin_info(&info);
         tab.mounted = self.mount_parents[plugin].is_some();
         tab.mount_name = self.mount_parents[plugin].as_ref().map(|parent| parent.name.clone());
         tab.mount_path = self.mount_parents[plugin].as_ref().map(|parent| parent.display.clone());
@@ -1699,6 +1804,11 @@ impl XcmdApp {
             self.new_tab_for_plugin(side, plugin, path, None, true, false);
         } else if current.plugin == plugin {
             self.navigate(side, path, None);
+        } else if plugin == BOOKMARKS || current.plugin == BOOKMARKS {
+            // To or from the Bookmarks location (which reads nothing): the
+            // tab goes there, its history with it.
+            let tab = self.sides[side].current;
+            self.navigate_plugin(side, tab, plugin, path, None, None);
         } else {
             let uid = current.uid;
             let busy = self.ops.iter().any(|o| o.uid == uid)
@@ -1737,7 +1847,15 @@ impl XcmdApp {
             replacement.mounted = self.mount_parents[plugin].is_some();
             replacement.mount_name = self.mount_parents[plugin].as_ref().map(|parent| parent.name.clone());
             replacement.mount_path = self.mount_parents[plugin].as_ref().map(|parent| parent.display.clone());
-            let old = std::mem::replace(self.panel_mut(side), replacement);
+            let mut old = std::mem::replace(self.panel_mut(side), replacement);
+            // The tab's history goes on: what it had, and the place it
+            // leaves (Alt+← goes back there, in the old plugin).
+            let mut back = std::mem::take(&mut old.back);
+            back.push(old.visit());
+            if back.len() > HISTORY {
+                back.remove(0);
+            }
+            self.panel_mut(side).back = back;
             if !old.in_search() && (old.listing.row_count() > 0 || old.listing.state == LoadState::Complete) {
                 self.cache.put((old.plugin, old.listing.path.clone()), old.listing.into_cached());
             }
@@ -1904,6 +2022,9 @@ impl XcmdApp {
 
     /// Ctrl+Up / middle-click: the folder under the cursor in a new tab.
     fn open_in_new_tab(&mut self, side: usize, switch_to: bool) {
+        if self.panel(side).plugin == BOOKMARKS {
+            return self.open_bookmark_row(side, true);
+        }
         let p = self.panel(side);
         if matches!(p.item(p.cursor), Some(Item::Up)) && p.listing.path == p.sep {
             if let Some(parent) = self.mount_parents[p.plugin].clone() {
@@ -1923,6 +2044,9 @@ impl XcmdApp {
     }
 
     fn open_at_cursor(&mut self, idx: usize) {
+        if self.panel(idx).plugin == BOOKMARKS {
+            return self.open_bookmark_row(idx, false);
+        }
         if self.compare_open(idx) {
             return;
         }
@@ -3054,13 +3178,13 @@ impl XcmdApp {
         }
     }
 
-    /// ▾ or Alt+F1 / Alt+F2: opens (or closes) the drive menu of `side`
-    /// and asks the plugins for their places; what they said last time is
-    /// shown meanwhile.
-    /// Opens (or closes) the drive menu of `side`; `on_bookmarks`: with its
-    /// first bookmark lit (Ctrl+D).
-    fn toggle_drives(&mut self, side: usize, keyboard: bool, on_bookmarks: bool) {
-        if self.drives.side() == Some(side) {
+    /// Opens (or closes) the drive menu of `side` and asks the plugins for
+    /// their places; what they said last time is shown meanwhile.
+    /// `new_tab`: from ▾ after "+", a place chosen opens in a new tab; else
+    /// (the path's icon, Alt+F1 / Alt+F2) in the current one.
+    /// `on_bookmarks`: with its first bookmark lit (Ctrl+D).
+    fn toggle_drives(&mut self, side: usize, new_tab: bool, keyboard: bool, on_bookmarks: bool) {
+        if self.drives.opened() == Some((side, new_tab)) {
             self.drives.close();
             return;
         }
@@ -3068,9 +3192,16 @@ impl XcmdApp {
         self.status.close();
         let p = self.panel(side);
         let current = (p.plugin, p.listing.path.clone());
-        let (rows, can, of) = (self.bookmark_rows(), self.bookmark_target(side).is_some(), self.bookmark_of(side));
-        self.drives.set_bookmarks(rows, can, of);
-        self.drives.open(side, self.drive_buttons[side], current, keyboard, on_bookmarks);
+        let (rows, of) = (self.bookmark_rows(), self.bookmark_of(side));
+        self.drives.set_bookmarks(rows, of);
+        // Hangs from the button that opened it; with the path's icon not
+        // drawn yet, from ▾.
+        let icon = self.panel(side).drives_button;
+        let anchor = if new_tab || !icon.is_positive() { self.drive_buttons[side] } else { icon };
+        self.drives.open(side, anchor, current, new_tab, keyboard, on_bookmarks);
+        if self.panel(side).plugin == BOOKMARKS && !on_bookmarks {
+            self.drives.in_bookmarks();
+        }
         for plugin in [LOCAL, S3, SFTP] {
             if let Some(host) = &self.hosts[plugin] {
                 if !host.info.supports(op::ROOTS) {
@@ -3143,40 +3274,59 @@ impl XcmdApp {
         }).collect()
     }
 
-    /// The bookmarks changed: saved soon, and shown in the open drive menu.
+    /// What plugin `plugin` is, as it said in `hello`, or the Bookmarks
+    /// location's description; None for a plugin that isn't running.
+    fn plugin_info(&self, plugin: usize) -> Option<xcmd_protocol::PluginInfo> {
+        match self.hosts.get(plugin)? {
+            Some(host) => Some(host.info.clone()),
+            None => (plugin == BOOKMARKS).then(bookmarks_info),
+        }
+    }
+
+    /// The Bookmarks location's rows: a folder per bookmark, with where it is.
+    fn bookmark_entries(&self) -> Vec<Entry> {
+        bookmark_names(&self.settings.bookmarks)
+            .into_iter()
+            .zip(self.bookmark_rows())
+            .map(|(name, row)| Entry {
+                name,
+                kind: xcmd_protocol::Kind::Dir,
+                hidden: false,
+                link: false,
+                values: vec![Value::Text(row.label)],
+            })
+            .collect()
+    }
+
+    /// The bookmark the row named `name` of the Bookmarks location shows.
+    fn bookmark_by_row(&self, name: &str) -> Option<usize> {
+        bookmark_names(&self.settings.bookmarks).iter().position(|n| n == name)
+    }
+
+    /// The bookmarks changed: saved soon, shown in the open drive menu and
+    /// in the Bookmarks location wherever a tab shows it.
     fn bookmarks_changed(&mut self) {
         self.mark_settings_dirty();
+        for side in 0..2 {
+            for t in 0..self.sides[side].tabs.len() {
+                if self.sides[side].tabs[t].plugin != BOOKMARKS {
+                    continue;
+                }
+                if t == self.sides[side].current {
+                    let name = self.sides[side].tabs[t].cursor_name();
+                    self.navigate_tab(side, t, String::new(), name);
+                } else {
+                    self.sides[side].tabs[t].needs_load = true;
+                }
+            }
+        }
         if let Some(side) = self.drives.side() {
-            let (rows, can, of) = (self.bookmark_rows(), self.bookmark_target(side).is_some(), self.bookmark_of(side));
-            self.drives.set_bookmarks(rows, can, of);
+            let (rows, of) = (self.bookmark_rows(), self.bookmark_of(side));
+            self.drives.set_bookmarks(rows, of);
         }
     }
 
-    /// Ctrl+Shift+D: bookmarks the folder `side` shows, named after it, or
-    /// removes its bookmark.
-    fn toggle_bookmark(&mut self, side: usize) {
-        if let Some(i) = self.bookmark_of(side) {
-            return self.remove_bookmark(i);
-        }
-        let Some((plugin, path)) = self.bookmark_target(side) else {
-            return self.toast("Folders inside archives can't be bookmarked");
-        };
-        let name = default_bookmark_name(&path);
-        self.settings.bookmarks.push(Bookmark { name: name.clone(), plugin, path });
-        self.bookmarks_changed();
-        self.toast(format!("Bookmarked {name}"));
-    }
-
-    fn remove_bookmark(&mut self, i: usize) {
-        if i >= self.settings.bookmarks.len() {
-            return;
-        }
-        let b = self.settings.bookmarks.remove(i);
-        self.bookmarks_changed();
-        self.toast(format!("Removed bookmark {}", b.name));
-    }
-
-    /// Alt+↑ / Alt+↓ in the drive menu, ↑ / ↓ in Settings.
+    /// Moves bookmark `from` to place `to` (Alt+↑ / Alt+↓ in Bookmarks).
     fn move_bookmark(&mut self, from: usize, to: usize) {
         let n = self.settings.bookmarks.len();
         if from >= n || to >= n || from == to {
@@ -3191,36 +3341,236 @@ impl XcmdApp {
 
     /// Shows bookmark `i` in the current tab of `side`.
     fn open_bookmark(&mut self, side: usize, i: usize) {
+        self.open_bookmark_in(side, i, false);
+    }
+
+    /// Shows bookmark `i` in the current tab of `side`, or in a new one.
+    fn open_bookmark_in(&mut self, side: usize, i: usize, new_tab: bool) {
         let Some(row) = self.bookmark_rows().into_iter().nth(i) else { return };
         match (row.plugin, row.unavailable) {
             (_, Some(why)) => self.toast(why),
             (Some(plugin), None) => {
                 self.active = side;
-                self.select_plugin_place(side, plugin, row.path, false);
+                self.select_plugin_place(side, plugin, row.path, new_tab);
             }
             (None, None) => {}
         }
     }
 
-    /// F2 on a bookmark: asks for its new name, in a dialog.
-    fn ask_bookmark_name(&mut self, ctx: &egui::Context, i: usize) {
-        let Some(b) = self.settings.bookmarks.get(i).cloned() else { return };
-        if self.focus_prompt(ctx, |w| matches!(w, PromptFor::BookmarkName { .. })) {
+    /// The bookmark at the cursor of the Bookmarks location on `side`.
+    fn bookmark_at_cursor(&self, side: usize) -> Option<usize> {
+        self.bookmark_by_row(&self.panel(side).cursor_name()?)
+    }
+
+    /// Enter (or a middle-click) in the Bookmarks location: goes to the
+    /// bookmark at the cursor, in this tab (or a new one).
+    fn open_bookmark_row(&mut self, side: usize, new_tab: bool) {
+        if let Some(i) = self.bookmark_at_cursor(side) {
+            self.open_bookmark_in(side, i, new_tab);
+        }
+    }
+
+    /// Alt+↑ / Alt+↓ in the Bookmarks location: moves the bookmark at the
+    /// cursor `by` places in the list, the cursor with it. Sorted by a
+    /// column, the list goes back to the bookmarks' order so the move is
+    /// seen.
+    fn move_bookmark_row(&mut self, side: usize, by: isize) {
+        let Some(from) = self.bookmark_at_cursor(side) else { return };
+        let Some(to) = from.checked_add_signed(by).filter(|&to| to < self.settings.bookmarks.len()) else { return };
+        if self.panel(side).sort != bookmark_order() {
+            self.panel_mut(side).set_sort(bookmark_order());
+            self.mark_settings_dirty();
+        }
+        self.move_bookmark(from, to);
+        // Its row's name may have changed ("src (2)" is the second "src").
+        let name = bookmark_names(&self.settings.bookmarks).swap_remove(to);
+        self.navigate(side, String::new(), Some(name));
+    }
+
+    /// F8 / Delete in the Bookmarks location: asks before removing the
+    /// selected bookmarks, or the one at the cursor.
+    fn ask_remove_bookmarks(&mut self, ctx: &egui::Context, side: usize) {
+        let names: Vec<String> = self.panel(side).targets().into_iter().map(|(name, _)| name).collect();
+        if names.is_empty() {
+            return self.toast("Select a bookmark to remove it");
+        }
+        if self.focus_prompt(ctx, |w| matches!(w, PromptFor::RemoveBookmarks { names: n } if *n == names)) {
             return;
         }
+        // As the Delete dialog asks: one item in full, several by their
+        // first names.
+        let (title, question, context, list) = match names.as_slice() {
+            [one] => (format!("Remove bookmark {one}"), "Remove this bookmark?".to_owned(), one.clone(), None),
+            many => {
+                let items: Vec<(String, bool)> = many.iter().map(|n| (n.clone(), true)).collect();
+                let n = many.len();
+                (format!("Remove {n} bookmarks"), format!("Remove these {n} bookmarks?"), "Bookmarks".to_owned(), Some(Several::new(&items).names))
+            }
+        };
         let prompt = Prompt::new(
             PromptText {
-                title: format!("Rename bookmark {}", b.name),
-                context_label: "Bookmark of",
-                context: b.path.clone(),
+                title,
+                context_label: "In",
+                context,
                 context_is_dir: true,
-                label: "Name",
-                action: "Rename",
-                busy_action: "Renaming…",
+                label: "",
+                action: "Remove",
+                busy_action: "Removing…",
             },
-            b.name.clone(),
-        );
-        self.open_prompt_for(ctx, PromptFor::BookmarkName { plugin: b.plugin, path: b.path }, UNKNOWN, "/".into(), prompt);
+            String::new(),
+        )
+        .confirm(question, list, "Only the bookmarks go: their folders stay as they are.".to_owned());
+        self.open_prompt_for(ctx, PromptFor::RemoveBookmarks { names }, UNKNOWN, "/".into(), prompt);
+    }
+
+    /// Removes the bookmarks of rows `names` of the Bookmarks location.
+    /// Only bookmarks: no folder is touched.
+    fn remove_bookmarks(&mut self, names: &[String]) {
+        let mut doomed: Vec<usize> = names.iter().filter_map(|n| self.bookmark_by_row(n)).collect();
+        if doomed.is_empty() {
+            return;
+        }
+        doomed.sort_unstable();
+        doomed.dedup();
+        let removed: Vec<Bookmark> = doomed.iter().rev().map(|&i| self.settings.bookmarks.remove(i)).collect();
+        for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()).filter(|p| p.plugin == BOOKMARKS) {
+            p.selected.retain(|n| !names.contains(n));
+        }
+        self.bookmarks_changed();
+        match removed.as_slice() {
+            [one] => self.toast(format!("Removed bookmark {}", one.name)),
+            many => self.toast(format!("Removed {} bookmarks", many.len())),
+        }
+    }
+
+    /// A command in the Bookmarks location: the ones that mean something
+    /// for bookmarks act on them; those for files are refused. False: as
+    /// anywhere else (moving, selecting, tabs…).
+    fn run_in_bookmarks(&mut self, ctx: &egui::Context, side: usize, cmd: CommandId) -> bool {
+        match cmd {
+            CommandId::Open => self.open_bookmark_row(side, false),
+            CommandId::OpenInNewTab => self.open_bookmark_row(side, true),
+            CommandId::Rename => {
+                if let Some(i) = self.bookmark_at_cursor(side) {
+                    self.ask_edit_bookmark(ctx, i);
+                }
+            }
+            CommandId::Delete | CommandId::DeletePermanently => self.ask_remove_bookmarks(ctx, side),
+            // Alt+↑ / Alt+↓.
+            CommandId::PrevChangedFile => self.move_bookmark_row(side, -1),
+            CommandId::NextChangedFile => self.move_bookmark_row(side, 1),
+            CommandId::NewFolder | CommandId::ToggleBookmark => self.ask_new_bookmark(ctx, side),
+            CommandId::GoHome => {
+                if let Some(home) = self.hosts[LOCAL].as_ref().map(|h| h.info.home.clone()) {
+                    self.select_plugin_place(side, LOCAL, home, false);
+                }
+            }
+            CommandId::Copy | CommandId::Move | CommandId::CopyHere | CommandId::MoveHere | CommandId::Pack
+            | CommandId::CalcSizes | CommandId::CopyToClipboard | CommandId::CutToClipboard | CommandId::Paste
+            | CommandId::View | CommandId::QuickView | CommandId::CompareFiles | CommandId::CompareFilesInPanels
+            | CommandId::Edit | CommandId::EditNew | CommandId::FindFiles | CommandId::RevealItem
+            | CommandId::MultiRename | CommandId::OpenContainer | CommandId::Compare
+            | CommandId::CompareOnlyDifferences | CommandId::CompareIgnoreHour | CommandId::SelectDifferences => {
+                self.toast("In Bookmarks: Enter goes to one, F2 renames, F8 removes, F7 adds");
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The plugins a bookmark can be in, as the bookmark form offers them:
+    /// named as the drive menu names them.
+    fn plugin_choices(&self) -> Vec<crate::bookmark_dlg::PluginChoice> {
+        [LOCAL, S3, SFTP]
+            .into_iter()
+            .map(|plugin| {
+                let key = self.plugin_keys[plugin].clone();
+                let info = self.plugin_info(plugin);
+                let label = info.as_ref().map_or_else(
+                    || self.plugin_name(&key),
+                    |i| i.root_name.clone().unwrap_or_else(|| if i.local { "Drives".into() } else { i.name.clone() }),
+                );
+                let icon = crate::tabs::RootIcon::from_name(info.as_ref().and_then(|i| i.root_icon.as_deref()));
+                crate::bookmark_dlg::PluginChoice { plugin, label, key, icon }
+            })
+            .collect()
+    }
+
+    /// Add bookmark… (Ctrl+Shift+D, F7 in Bookmarks, the drive menu): the
+    /// bookmark form, filled in with the folder `side` shows (from the
+    /// Bookmarks location, the other panel's) and its plugin.
+    fn ask_new_bookmark(&mut self, ctx: &egui::Context, side: usize) {
+        if let Some(o) = self.bookmark_forms.iter_mut().find(|o| o.form.editing.is_none()) {
+            o.form.focus_field();
+            return o.win.focus(ctx);
+        }
+        let from = if self.panel(side).plugin == BOOKMARKS { 1 - side } else { side };
+        // Inside an archive: no folder to offer, in the local plugin.
+        let (key, path) = self.bookmark_target(from).unwrap_or_else(|| (self.plugin_keys[LOCAL].clone(), String::new()));
+        let plugin = self.plugin_by_key(&key).unwrap_or(LOCAL);
+        let form = crate::bookmark_dlg::BookmarkForm::add(self.plugin_choices(), plugin, path);
+        let win = self.new_window(ctx, form.title().to_owned());
+        self.bookmark_forms.push(OpenBookmarkForm { form, win });
+    }
+
+    /// F2 in Bookmarks: bookmark `i` in the bookmark form, to change its
+    /// name, plugin or folder.
+    fn ask_edit_bookmark(&mut self, ctx: &egui::Context, i: usize) {
+        if let Some(o) = self.bookmark_forms.iter_mut().find(|o| o.form.editing == Some(i)) {
+            o.form.focus_field();
+            return o.win.focus(ctx);
+        }
+        let Some(b) = self.settings.bookmarks.get(i).cloned() else { return };
+        let plugin = self.plugin_by_key(&b.plugin).unwrap_or(LOCAL);
+        let form = crate::bookmark_dlg::BookmarkForm::edit(self.plugin_choices(), i, b.name, plugin, b.path);
+        let win = self.new_window(ctx, format!("Edit bookmark {}", self.settings.bookmarks[i].name));
+        self.bookmark_forms.push(OpenBookmarkForm { form, win });
+    }
+
+    /// Draws the open bookmark forms and acts on what was done in them.
+    fn show_bookmark_forms(&mut self, ctx: &egui::Context, theme: &Theme) {
+        let mut done = Vec::new();
+        for (k, o) in self.bookmark_forms.iter_mut().enumerate() {
+            let bookmarks = &self.settings.bookmarks;
+            let editing = o.form.editing;
+            let check = |name: &str, plugin: &str, path: &str| -> Result<(), String> {
+                if path.is_empty() {
+                    return Err("Type the folder".into());
+                }
+                if name.is_empty() {
+                    return Err("Type a name".into());
+                }
+                let taken = bookmarks.iter().enumerate().any(|(j, b)| Some(j) != editing && b.plugin == plugin && b.path == path);
+                if taken { Err("This folder is bookmarked already".into()) } else { Ok(()) }
+            };
+            let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
+            let form = &mut o.form;
+            let shown = o.win.show(ctx, &env, |ui, own_window| form.ui(ui, theme, own_window, check));
+            let outcome = if shown.close_requested { Some(crate::bookmark_dlg::FormOutcome::Cancel) } else { shown.inner.flatten() };
+            if let Some(outcome) = outcome {
+                done.push((k, outcome));
+            }
+        }
+        for (k, outcome) in done.into_iter().rev() {
+            let o = self.bookmark_forms.remove(k);
+            let crate::bookmark_dlg::FormOutcome::Submit(f) = outcome else {
+                self.announce("Cancelled");
+                continue;
+            };
+            match o.form.editing {
+                Some(i) if i < self.settings.bookmarks.len() => {
+                    self.settings.bookmarks[i] = Bookmark { name: f.name.clone(), plugin: f.plugin, path: f.path };
+                    self.bookmarks_changed();
+                    self.toast(format!("Bookmark {} saved", f.name));
+                }
+                Some(_) => self.toast("That bookmark was removed meanwhile"),
+                None => {
+                    self.settings.bookmarks.push(Bookmark { name: f.name.clone(), plugin: f.plugin, path: f.path });
+                    self.bookmarks_changed();
+                    self.toast(format!("Bookmarked {}", f.name));
+                }
+            }
+        }
     }
 
     /// Asks the plugin for the lazy columns (e.g. Version) of the rows on
@@ -4350,9 +4700,7 @@ impl XcmdApp {
                 PromptFor::ColumnSet { rename: Some(old), .. } => sets
                     .check_name(t, Some(old.as_str()))
                     .map(|_| Some("Every tab showing it keeps showing it".to_owned())),
-                PromptFor::BookmarkName { .. } => {
-                    if t.trim().is_empty() { Err("Type a name".to_owned()) } else { Ok(None) }
-                }
+                PromptFor::RemoveBookmarks { .. } => Ok(None),
                 PromptFor::NewFolder { .. } => rules.components(t, sep).map(|parts| folder_preview(&parts)),
                 PromptFor::NewFile { dir, .. } => {
                     rules.check(t)?;
@@ -4414,16 +4762,10 @@ impl XcmdApp {
     }
 
     fn submit_prompt(&mut self, k: usize, text: String) {
-        if let Some(OpenPrompt { what: PromptFor::BookmarkName { plugin, path }, .. }) = self.prompts.get(k) {
-            let (plugin, path) = (plugin.clone(), path.clone());
+        if let Some(OpenPrompt { what: PromptFor::RemoveBookmarks { names }, .. }) = self.prompts.get(k) {
+            let names = names.clone();
             self.prompts.remove(k);
-            if let Some(b) = self.settings.bookmarks.iter_mut().find(|b| b.plugin == plugin && b.path == path) {
-                b.name = text.trim().to_owned();
-                let name = b.name.clone();
-                self.bookmarks_changed();
-                self.announce(format!("Bookmark renamed {name}"));
-            }
-            return;
+            return self.remove_bookmarks(&names);
         }
         if let Some(OpenPrompt { what: PromptFor::ColumnSet { tab, key, rename, from }, .. }) = self.prompts.get(k) {
             let (tab, key, rename, from) = (*tab, key.clone(), rename.clone(), from.clone());
@@ -4461,7 +4803,7 @@ impl XcmdApp {
                     text.clone(),
                     Pending::Rename { uid: *uid, dir: dir.clone(), old: old.clone() },
                 )),
-                PromptFor::Select { .. } | PromptFor::NewFile { .. } | PromptFor::ColumnSet { .. } | PromptFor::BookmarkName { .. } => None,
+                PromptFor::Select { .. } | PromptFor::NewFile { .. } | PromptFor::ColumnSet { .. } | PromptFor::RemoveBookmarks { .. } => None,
             }
         });
         if let Some((plugin, edit, name, pending)) = archive {
@@ -4484,7 +4826,7 @@ impl XcmdApp {
         };
         match &open.what {
             // Handled above (without the plugin).
-            PromptFor::Select { .. } | PromptFor::NewFile { .. } | PromptFor::ColumnSet { .. } | PromptFor::BookmarkName { .. } => {}
+            PromptFor::Select { .. } | PromptFor::NewFile { .. } | PromptFor::ColumnSet { .. } | PromptFor::RemoveBookmarks { .. } => {}
             PromptFor::Rename { uid, dir, old, .. } => {
                 let id = host.next_id();
                 match host.send(&Request::Rename { id, path: dir.clone(), name: old.clone(), to: text }) {
@@ -5639,6 +5981,9 @@ impl XcmdApp {
                 self.close_quick_view();
             }
         }
+        if self.panel(a).plugin == BOOKMARKS && self.run_in_bookmarks(ctx, a, cmd) {
+            return;
+        }
         match cmd {
             CommandId::ShowPalette => {
                 self.status.close();
@@ -5723,10 +6068,10 @@ impl XcmdApp {
                 self.diff_in_panels(ctx, targets, [true, true]);
             }
             CommandId::QuickView => self.toggle_quick_view(ctx),
-            CommandId::DrivesLeft => self.toggle_drives(0, true, false),
-            CommandId::DrivesRight => self.toggle_drives(1, true, false),
-            CommandId::Bookmarks => self.toggle_drives(a, true, true),
-            CommandId::ToggleBookmark => self.toggle_bookmark(a),
+            CommandId::DrivesLeft => self.toggle_drives(0, false, true, false),
+            CommandId::DrivesRight => self.toggle_drives(1, false, true, false),
+            CommandId::Bookmarks => self.toggle_drives(a, false, true, true),
+            CommandId::ToggleBookmark => self.ask_new_bookmark(ctx, a),
             CommandId::GoToBookmark(i) => self.open_bookmark(a, i),
             CommandId::SwapPanels => {
                 // Requests are routed by tab uid, so nothing else to fix up.
@@ -5884,7 +6229,7 @@ impl XcmdApp {
             CommandId::SortBy(c) => {
                 if let Some(key) = self.panel(a).listing.columns().defs.get(c).map(|d| d.key.clone()) {
                     let p = self.panel_mut(a);
-                    let sort = p.sort.toggled(&key);
+                    let sort = next_sort(&p.sort, &key, p.plugin == BOOKMARKS);
                     p.set_sort(sort);
                 }
             }
@@ -6029,6 +6374,7 @@ impl XcmdApp {
             || self.status.is_open()
             // A dialog drawn inside the main window while its field has the keyboard.
             || self.prompts.iter().any(|o| o.win.embedded && o.prompt.has_focus)
+            || self.bookmark_forms.iter().any(|o| o.win.embedded && o.form.has_focus)
             || self.finds.iter().any(|o| o.win.embedded && o.form.has_focus())
             || self.multi_rename_has_keyboard()
             || self.ops.iter().any(|o| o.win.embedded && o.dlg.has_focus)
@@ -6036,6 +6382,41 @@ impl XcmdApp {
             || self.drives.is_open()
             // A viewer window drawn inside the main window takes its keys.
             || self.viewers.iter().any(|w| w.win.embedded)
+    }
+
+    /// The drive menu, while it is open: drawn, and given the keys before
+    /// anything else this frame. It is modal for the keyboard: what it
+    /// doesn't use is dropped, so no shortcut, terminal, quick view or
+    /// panel behind it sees a key while it is open.
+    fn drive_menu(&mut self, ctx: &egui::Context) {
+        if !self.drives.is_open() {
+            return;
+        }
+        let theme = self.theme.clone();
+        let actions = self.drives.show(ctx, &theme);
+        ctx.input_mut(|i| {
+            i.events.retain(|e| {
+                !matches!(
+                    e,
+                    egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Ime(_)
+                )
+            })
+        });
+        for a in actions {
+            match a {
+                crate::drives::DriveAction::Go { side, plugin, path, new_tab } => {
+                    self.active = side;
+                    self.select_plugin_place(side, plugin, path, new_tab);
+                }
+                crate::drives::DriveAction::Announce(msg) => self.announce(msg),
+                crate::drives::DriveAction::Unavailable(why) => self.toast(why),
+                crate::drives::DriveAction::AddBookmark { side } => self.ask_new_bookmark(ctx, side),
+                crate::drives::DriveAction::OpenBookmarks { side, new_tab } => {
+                    self.active = side;
+                    self.select_plugin_place(side, BOOKMARKS, String::new(), new_tab);
+                }
+            }
+        }
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
@@ -6417,7 +6798,10 @@ impl XcmdApp {
                     }
                 }
                 // Alt+↑ outside compare mode: up, as in Explorer.
-                KeyAction::Run(CommandId::PrevChangedFile) if self.compare.is_none() => self.run(ctx, CommandId::GoUp),
+                // (In the Bookmarks location it moves the bookmark: see `run_in_bookmarks`.)
+                KeyAction::Run(CommandId::PrevChangedFile) if self.compare.is_none() && self.panel(self.active).plugin != BOOKMARKS => {
+                    self.run(ctx, CommandId::GoUp)
+                }
                 KeyAction::Run(c) => self.run(ctx, c),
             }
         }
@@ -6623,7 +7007,6 @@ impl XcmdApp {
             editor: &self.settings.editor,
             plugins,
             columns,
-            bookmarks: self.bookmark_rows().into_iter().map(|b| (b.name, b.label, b.unavailable)).collect(),
             update: &self.updater,
         };
         let Some(w) = &mut self.settings_win else { return };
@@ -6644,13 +7027,6 @@ impl XcmdApp {
                 SettingsAction::SetEditor(editor) => {
                     self.settings.editor = editor;
                     self.mark_settings_dirty();
-                }
-                SettingsAction::Bookmark(BookmarkAction::Rename(i)) => self.ask_bookmark_name(ctx, i),
-                SettingsAction::Bookmark(BookmarkAction::Remove(i)) => self.remove_bookmark(i),
-                SettingsAction::Bookmark(BookmarkAction::Move(i, by)) => {
-                    if let Some(to) = i.checked_add_signed(by) {
-                        self.move_bookmark(i, to);
-                    }
                 }
                 SettingsAction::UpdateChannel(channel) => self.updater.select(channel, ctx),
                 SettingsAction::UpdateCheck => self.updater.start_check(ctx),
@@ -6695,21 +7071,6 @@ impl XcmdApp {
                 StatusAction::Announce(msg) => self.announce(msg),
             }
         }
-        for a in self.drives.show(ctx, &theme) {
-            match a {
-                crate::drives::DriveAction::Go { side, plugin, path, new_tab } => {
-                    self.active = side;
-                    self.select_plugin_place(side, plugin, path, new_tab);
-                }
-                crate::drives::DriveAction::Announce(msg) => self.announce(msg),
-                crate::drives::DriveAction::Unavailable(why) => self.toast(why),
-                crate::drives::DriveAction::ToggleBookmark { side } => self.toggle_bookmark(side),
-                crate::drives::DriveAction::RemoveBookmark(i) => self.remove_bookmark(i),
-                crate::drives::DriveAction::RenameBookmark(i) => self.ask_bookmark_name(ctx, i),
-                crate::drives::DriveAction::MoveBookmark { from, to } => self.move_bookmark(from, to),
-            }
-        }
-
         let text = self.plugin_errors[self.panel(self.active).plugin].clone().unwrap_or_else(|| self.announcement.clone());
         if !text.is_empty() {
             ctx.accesskit_node_builder(egui::Id::unique("xcmd-announce"), |b| {
@@ -7007,6 +7368,8 @@ impl eframe::App for XcmdApp {
         if ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_pressed()) {
             self.mouse_mode = true;
         }
+        // First: an open drive menu has the keyboard to itself.
+        self.drive_menu(ctx);
         self.handle_keys(ctx);
         self.sync_compare();
         self.cancel_moved_mounts();
@@ -7055,6 +7418,7 @@ impl eframe::App for XcmdApp {
         }
 
         self.show_prompts(ctx, &theme);
+        self.show_bookmark_forms(ctx, &theme);
         self.show_finds(ctx, &theme);
         self.show_multi_renames(ctx, &theme);
         self.show_ops(ctx, &theme);
@@ -7173,7 +7537,7 @@ impl eframe::App for XcmdApp {
         let dragged = crate::panel::dragged(ctx);
         let mut dropped = dragged.clone();
         let mut split = self.settings.split;
-        let drives_side = self.drives.side();
+        let drives_open = self.drives.opened();
         let mut drive_buttons = self.drive_buttons;
         let compared = self.compare.as_ref().map(|_| [self.panel(0).uid, self.panel(1).uid]);
         let compare_bar = if self.terminal_expanded || self.diff.is_some() { None } else { self.compare_bar_view() };
@@ -7313,7 +7677,7 @@ impl eframe::App for XcmdApp {
                         } else {
                             list_active || (compared.is_some() && !terminal_expanded)
                         };
-                        let bar = tab_bar(col, i, &infos, current, tabs_active, hover, drives_side == Some(i), &theme);
+                        let bar = tab_bar(col, i, &infos, current, tabs_active, hover, drives_open == Some((i, true)), &theme);
                         tab_actions.extend(bar.actions.into_iter().map(|a| (i, a)));
                         drive_buttons[i] = bar.drives_button;
                         let attached = bar.attached;
@@ -7337,6 +7701,7 @@ impl eframe::App for XcmdApp {
                         let pos = (n > 1).then_some((side.current + 1, n));
                         let opening = mounting.contains_key(&side.cur().uid);
                         side.cur_mut().joined = joined;
+                        side.cur_mut().drives_open = drives_open == Some((i, false));
                         if joined {
                             list_tabs.extend(attached);
                         }
@@ -7410,7 +7775,7 @@ impl eframe::App for XcmdApp {
                     let path = self.panel(i).listing.path.clone();
                     self.new_tab_at(i, path, None, true, true);
                 }
-                TabAction::Drives => self.toggle_drives(i, false, false),
+                TabAction::Drives => self.toggle_drives(i, true, false, false),
                 TabAction::Drop(t) => {
                     if let Some(items) = dropped.take() {
                         let dst = self.sides[i].tabs[t].listing.path.clone();
@@ -7443,6 +7808,10 @@ impl eframe::App for XcmdApp {
                     self.active = i;
                     self.run(ctx, CommandId::GoTo);
                 }
+                PanelAction::Drives => {
+                    self.active = i;
+                    self.toggle_drives(i, false, false, false);
+                }
                 PanelAction::Activate => {
                     self.active = i;
                     self.open_at_cursor(i);
@@ -7454,7 +7823,7 @@ impl eframe::App for XcmdApp {
                 PanelAction::Drop { dst, items } => self.drop_items(ctx, i, dst, items),
                 PanelAction::Sort(key) => {
                     let p = self.panel_mut(i);
-                    let sort = p.sort.toggled(&key);
+                    let sort = next_sort(&p.sort, &key, p.plugin == BOOKMARKS);
                     p.set_sort(sort);
                 }
                 PanelAction::ResizeColumn { key, width } => {
@@ -9558,8 +9927,9 @@ mod key_tests {
         assert_eq!(app.settings_columns_target(), ("local".to_owned(), None));
         let plugins = app.column_plugins();
         let ids: Vec<&str> = plugins.iter().map(|(id, ..)| id.as_str()).collect();
-        // S3 and SFTP aren't installed here: not offered.
-        assert_eq!(ids, ["local", "zip"]);
+        // S3 and SFTP aren't installed here: not offered. The Bookmarks
+        // location's columns are the app's: always.
+        assert_eq!(ids, ["local", "zip", "bookmarks"]);
         assert_eq!(plugins[1].2, None, "ZIP's columns are known without an archive");
 
         // ZIP, with no archive open.
@@ -9814,7 +10184,7 @@ mod key_tests {
         assert_eq!(app.panel(0).cursor_name(), original_cursor);
         assert!(flag.load(Ordering::Acquire));
         assert_eq!(app.panel(0).plugin, LOCAL);
-        assert_eq!(app.hosts.len(), 4);
+        assert_eq!(app.hosts.len(), 5);
 
     }
 
@@ -9847,7 +10217,7 @@ mod key_tests {
         }).drop_without_applying_deltas();
         assert!(flag.load(Ordering::Acquire));
         assert_eq!(app.panel(0).plugin, LOCAL);
-        assert_eq!(app.hosts.len(), 4);
+        assert_eq!(app.hosts.len(), 5);
 
         let next = Arc::new(AtomicBool::new(false));
         app.mounting.insert(uid, Mounting {
@@ -10706,7 +11076,71 @@ mod key_tests {
         app.process_events();
         finish_requests(&mut app);
         assert_eq!(app.panel(0).plugin, LOCAL);
-        assert_eq!(app.hosts.len(), 4);
+        assert_eq!(app.hosts.len(), 5);
+    }
+
+    #[test]
+    fn the_name_header_cycles_back_to_the_bookmarks_order_only_in_bookmarks() {
+        let name = |descending| Sort { column: "name".into(), descending };
+        let mut sort = bookmark_order();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            sort = next_sort(&sort, "name", true);
+            seen.push(sort.clone());
+        }
+        assert_eq!(seen, [name(false), name(true), bookmark_order(), name(false)]);
+        let where_ = |descending| Sort { column: "where".into(), descending };
+        assert_eq!(next_sort(&where_(false), "where", true), where_(true), "other columns: two ways");
+        assert_eq!(next_sort(&where_(true), "where", true), where_(false));
+        assert_eq!(next_sort(&name(true), "name", false), name(false), "elsewhere: two ways");
+    }
+
+    #[test]
+    fn bookmarks_location_lists_opens_and_removes_bookmarks() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
+        let mut settings = Settings::default();
+        settings.bookmarks = vec![
+            Bookmark { name: "src".into(), plugin: "s3".into(), path: "/".into() },
+            Bookmark { name: "src".into(), plugin: "local".into(), path: "/".into() },
+        ];
+        let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None]);
+        finish_requests(&mut app);
+        app.select_plugin_place(0, BOOKMARKS, String::new(), false);
+        assert_eq!(app.panel(0).plugin, BOOKMARKS);
+        assert_eq!(app.panel(0).display_path(), "Bookmarks");
+        assert!(app.panel(0).listing.row_by_name("src").is_some());
+        assert!(app.panel(0).listing.row_by_name("src (2)").is_some(), "names made unique");
+        assert_eq!(app.panel(0).sort, bookmark_order(), "in the bookmarks' order");
+        // Alt+↑ on the second, sorted by name: back to #, and it goes first.
+        app.panel_mut(0).set_sort(Sort::default());
+        assert!(app.panel_mut(0).select_name("src (2)"));
+        app.run(&ctx, CommandId::PrevChangedFile);
+        assert_eq!(app.panel(0).sort, bookmark_order(), "in the bookmarks' order again, so the move is seen");
+        assert_eq!(app.settings.bookmarks[0].plugin, "local", "moved up");
+        assert_eq!(app.panel(0).cursor_name().as_deref(), Some("src"), "the cursor with it (now the first src)");
+        app.run(&ctx, CommandId::NextChangedFile);
+        assert_eq!(app.settings.bookmarks[0].plugin, "s3", "and back down");
+        // A bookmark: its place, in this tab; Alt+← comes back.
+        app.open_bookmark_in(0, app.bookmark_by_row("src").unwrap(), false);
+        finish_requests(&mut app);
+        assert_eq!(app.panel(0).plugin, S3);
+        app.go_history(0, true);
+        assert_eq!(app.panel(0).plugin, BOOKMARKS);
+        // Removing one: only the bookmark, and the list shows it.
+        app.panel_mut(0).selected.insert("src (2)".into());
+        app.ask_remove_bookmarks(&ctx, 0);
+        assert_eq!(app.settings.bookmarks.len(), 2, "asks first");
+        let k = app.prompts.iter().position(|p| matches!(&p.what, PromptFor::RemoveBookmarks { names } if names == &["src (2)"])).unwrap();
+        app.submit_prompt(k, String::new());
+        assert_eq!(app.settings.bookmarks.len(), 1);
+        assert!(app.panel(0).listing.row_by_name("src (2)").is_none());
+        assert!(app.panel(0).listing.row_by_name("src").is_some());
+        assert_eq!(app.panel(0).listing.len(), 1, "and the view, which is drawn");
+        // Its columns can be resized, as a plugin's can.
+        assert!(app.edit_columns(0, |p, d| p.set_width(d, "where", Some(200.0))));
+        let width = app.panel(0).listing.columns().defs.iter().find(|c| c.key == "where").and_then(|c| c.width);
+        assert_eq!(width, Some(200.0));
     }
 
     #[test]
@@ -10715,7 +11149,7 @@ mod key_tests {
         let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
         let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
         finish_requests(&mut app);
-        app.toggle_drives(0, true, false);
+        app.toggle_drives(0, false, true, false);
         assert_eq!(app.pending.values().filter(|p| matches!(p, Pending::Roots(_))).count(), 2);
         finish_requests(&mut app);
 
@@ -10725,6 +11159,7 @@ mod key_tests {
         assert!(app.panel(1).listing.row_by_name("remote-item").is_some());
         assert!(app.panel(1).listing.row_by_name("local-item").is_none());
         assert!(!app.hosts[app.panel(1).plugin].as_ref().unwrap().info.local);
+        assert_eq!(app.panel(1).back.last().map(|v| v.plugin), Some(LOCAL), "switching plugin keeps the tab's history");
         app.active = 0;
         app.start_transfer(&ctx, Op::Move, false);
         assert!(app.ops.is_empty());

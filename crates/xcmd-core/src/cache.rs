@@ -142,6 +142,7 @@ mod tests {
                     details: None,
                     fresh: true,
                     folder_size: None,
+                    listed: i,
                 }
             })
             .collect();

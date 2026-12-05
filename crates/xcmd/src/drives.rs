@@ -1,7 +1,12 @@
-//! The drive menu: ▾ right after a tab strip's "+" (or Alt+F1 / Alt+F2)
-//! lists the places to start from, grouped by plugin under a heading each
-//! plugin chooses: local drives, buckets, or other places. Choosing one shows it in the panel's current
-//! tab; Ctrl+Enter, Ctrl+click or a middle-click opens it in a new tab.
+//! The drive menu lists the places to start from as a tree: a node per
+//! plugin, under the name it chooses (local drives, buckets, or other
+//! places), and Bookmarks last. Only the node the panel is in starts
+//! expanded; a chevron (or → / ←) expands and collapses a node.
+//! It opens two ways: from the icon at the left of a panel's path (or
+//! Alt+F1 / Alt+F2), where choosing a place shows it in the panel's current
+//! tab; and from ▾ right after a tab strip's "+", where it opens it in a new
+//! tab. Ctrl+Enter or Ctrl+click does the other; a middle-click always opens
+//! a new tab.
 //!
 //! The places of each plugin are remembered, so the menu shows them at once
 //! when it opens again, while the plugins are asked again (a USB stick may
@@ -14,9 +19,10 @@ use xcmd_protocol::Root;
 
 use crate::theme::Theme;
 
-const WIDTH: f32 = 300.0;
+const WIDTH: f32 = 320.0;
 const ROW_H: f32 = 30.0;
-const HEADING_H: f32 = 24.0;
+/// A place is indented this far under its node.
+const INDENT: f32 = 26.0;
 /// The tab strip's font size: a place reads as it will on its tab.
 const FONT: f32 = 13.0;
 
@@ -38,13 +44,24 @@ enum State {
     Failed(String),
 }
 
+/// A top-level node of the tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Node {
+    /// The places of a plugin, by its number.
+    Plugin(usize),
+    Bookmarks,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
+    /// A plugin's node, by group.
     Heading(usize),
+    /// The Bookmarks node.
+    BookmarksHeading,
     Place(usize, usize),
     /// A bookmark, by index.
     Bookmark(usize),
-    /// "Bookmark this folder" (or "Remove bookmark"), after the bookmarks.
+    /// "Add bookmark…", after the bookmarks.
     Toggle,
 }
 
@@ -61,8 +78,12 @@ pub struct BookmarkRow {
 
 struct Open {
     side: usize,
-    /// The ▾ button the menu hangs from.
+    /// The button the menu hangs from: ▾, or the path's icon.
     anchor: Rect,
+    /// Opened from ▾: a place chosen opens in a new tab (else in the
+    /// current one). The menu hangs right-aligned under ▾, left-aligned
+    /// under the path's icon.
+    new_tab: bool,
     /// The heading or place lit for the keyboard.
     lit: Option<Row>,
     /// Where the panel is now, to mark its place (and light it first).
@@ -73,6 +94,11 @@ struct Open {
     scroll: bool,
     /// Just opened: the click that opened it is not a click outside.
     fresh: bool,
+    /// The nodes expanded: at first only the one the panel is in.
+    expanded: Vec<Node>,
+    /// The light was moved (keys, mouse, Ctrl+D): it stays where it is.
+    /// Until then it follows the panel's place as the places arrive.
+    moved: bool,
 }
 
 pub enum DriveAction {
@@ -81,14 +107,12 @@ pub enum DriveAction {
     Announce(String),
     /// A bookmark whose plugin isn't available was chosen: why.
     Unavailable(String),
-    /// Bookmark the folder `side` shows, or remove its bookmark.
-    ToggleBookmark { side: usize },
-    /// Remove bookmark number `n` (Delete).
-    RemoveBookmark(usize),
-    /// Ask for a new name for bookmark number `n` (F2).
-    RenameBookmark(usize),
-    /// Move a bookmark to another place in the list (Alt+↑ / Alt+↓).
-    MoveBookmark { from: usize, to: usize },
+    /// Add bookmark…: ask for a folder to bookmark, at first the one `side`
+    /// shows.
+    AddBookmark { side: usize },
+    /// Show the Bookmarks location (where they are renamed and removed) in
+    /// the side's current tab, or a new one.
+    OpenBookmarks { side: usize, new_tab: bool },
 }
 
 #[derive(Default)]
@@ -96,9 +120,6 @@ pub struct DriveMenu {
     open: Option<Open>,
     groups: Vec<Group>,
     bookmarks: Vec<BookmarkRow>,
-    /// The folder the panel shows can be bookmarked (not, say, one inside
-    /// an archive).
-    can_bookmark: bool,
     /// The bookmark of the folder the panel shows, if it has one.
     bookmarked: Option<usize>,
 }
@@ -113,32 +134,49 @@ impl DriveMenu {
         self.open.as_ref().map(|o| o.side)
     }
 
+    /// The side whose menu is open, and whether it opens new tabs (▾).
+    pub fn opened(&self) -> Option<(usize, bool)> {
+        self.open.as_ref().map(|o| (o.side, o.new_tab))
+    }
+
     /// Opens the menu of `side` under `anchor`. `current`: the plugin and
-    /// path the side shows. `on_bookmarks`: the first bookmark lit (Ctrl+D).
-    pub fn open(&mut self, side: usize, anchor: Rect, current: (usize, String), keyboard: bool, on_bookmarks: bool) {
-        self.open = Some(Open { side, anchor, lit: None, current, keyboard, scroll: true, fresh: true });
+    /// path the side shows. `new_tab`: from ▾, a place chosen opens in a
+    /// new tab. `on_bookmarks`: the first bookmark lit (Ctrl+D).
+    pub fn open(&mut self, side: usize, anchor: Rect, current: (usize, String), new_tab: bool, keyboard: bool, on_bookmarks: bool) {
+        let expanded = vec![if on_bookmarks { Node::Bookmarks } else { Node::Plugin(current.0) }];
+        self.open = Some(Open { side, anchor, new_tab, lit: None, current, keyboard, scroll: true, fresh: true, expanded, moved: false });
         self.light_current();
         if on_bookmarks {
-            let first = if self.bookmarks.is_empty() { self.has_toggle().then_some(Row::Toggle) } else { Some(Row::Bookmark(0)) };
+            let first = if self.bookmarks.is_empty() { Some(Row::Toggle) } else { Some(Row::Bookmark(0)) };
             if let (Some(at), Some(o)) = (first, self.open.as_mut()) {
                 o.lit = Some(at);
+                o.moved = true;
             }
         }
     }
 
-    /// The bookmarks to show, whether the panel's folder can be bookmarked,
-    /// and which bookmark is that folder's (each change replaces the last).
-    pub fn set_bookmarks(&mut self, rows: Vec<BookmarkRow>, can_bookmark: bool, bookmarked: Option<usize>) {
+    /// The panel shows the Bookmarks location: that node is the one
+    /// expanded, and lit as the place the panel is in (until the light is
+    /// moved, places arriving don't take it). Called after `open`.
+    pub fn in_bookmarks(&mut self) {
+        if let Some(o) = self.open.as_mut() {
+            o.expanded = vec![Node::Bookmarks];
+            o.lit = Some(Row::BookmarksHeading);
+            o.moved = true;
+            o.scroll = true;
+        }
+    }
+
+    /// The bookmarks to show, and which bookmark is the panel's folder's
+    /// (each change replaces the last).
+    pub fn set_bookmarks(&mut self, rows: Vec<BookmarkRow>, bookmarked: Option<usize>) {
         self.bookmarks = rows;
-        self.can_bookmark = can_bookmark;
         self.bookmarked = bookmarked;
         let n = self.bookmarks.len();
-        let toggle = self.has_toggle();
         if let Some(o) = self.open.as_mut() {
             // A removed bookmark's place: the one now there, or the last.
             o.lit = match o.lit {
-                Some(Row::Bookmark(i)) if i >= n => if n > 0 { Some(Row::Bookmark(n - 1)) } else if toggle { Some(Row::Toggle) } else { None },
-                Some(Row::Toggle) if !toggle => None,
+                Some(Row::Bookmark(i)) if i >= n => Some(if n > 0 { Row::Bookmark(n - 1) } else { Row::Toggle }),
                 lit => lit,
             };
         }
@@ -147,14 +185,14 @@ impl DriveMenu {
         }
     }
 
-    /// "Bookmark this folder" or "Remove bookmark" is shown.
+    /// "Add bookmark…" is shown (always, at the end of Bookmarks).
     fn has_toggle(&self) -> bool {
-        self.can_bookmark || self.bookmarked.is_some()
+        true
     }
 
-    /// The Bookmarks group is shown.
+    /// The Bookmarks node is shown (always: it has "Add bookmark…").
     fn has_bookmarks(&self) -> bool {
-        !self.bookmarks.is_empty() || self.has_toggle()
+        true
     }
 
     pub fn close(&mut self) {
@@ -181,12 +219,12 @@ impl DriveMenu {
     /// Its places (each answer replaces the last).
     pub fn set(&mut self, plugin: usize, heading: String, path: Option<String>, places: Vec<Root>) {
         // A bookmark (or the toggle row) lit stays lit: plugins' places don't move it.
-        let keep = matches!(self.open.as_ref().and_then(|o| o.lit), Some(Row::Bookmark(_) | Row::Toggle));
+        let keep = matches!(self.open.as_ref().and_then(|o| o.lit), Some(Row::BookmarksHeading | Row::Bookmark(_) | Row::Toggle));
         let lit_place = self.open.as_ref().and_then(|o| o.lit)
             .and_then(|row| match row {
                 Row::Heading(g) => Some((self.groups.get(g)?.plugin, None)),
                 Row::Place(g, p) => Some((self.groups.get(g)?.plugin, Some(self.groups.get(g)?.places.get(p)?.path.clone()))),
-                Row::Bookmark(_) | Row::Toggle => None,
+                Row::BookmarksHeading | Row::Bookmark(_) | Row::Toggle => None,
             });
         if let Some(g) = self.groups.iter_mut().find(|g| g.plugin == plugin) {
             if !heading.is_empty() {
@@ -194,6 +232,11 @@ impl DriveMenu {
             }
             g.path = path;
             g.places = places;
+        }
+        // Not moved yet: the panel's place, now that it may be listed.
+        if self.open.as_ref().is_some_and(|o| !o.moved) {
+            self.light_current();
+            return;
         }
         if keep {
             return;
@@ -203,11 +246,11 @@ impl DriveMenu {
             self.groups.iter().enumerate().find_map(|(gi, group)| {
                 if group.plugin != plugin { return None; }
                 match &path {
-                    None => group.path.as_ref().map(|_| Row::Heading(gi)),
+                    None => Some(Row::Heading(gi)),
                     Some(path) => group.places.iter().position(|r| r.path == *path).map(|pi| Row::Place(gi, pi)),
                 }
             })
-        });
+        }).filter(|&at| self.shown(at));
         match (found, self.open.is_some()) {
             (Some(at), true) => {
                 if let Some(o) = self.open.as_mut() {
@@ -254,23 +297,143 @@ impl DriveMenu {
     fn light_current(&mut self) {
         let at = self.current_place().map(|(g, p)| Row::Place(g, p)).or_else(|| {
             let plugin = self.open.as_ref()?.current.0;
-            self.groups.iter().position(|g| g.plugin == plugin && g.path.is_some()).map(Row::Heading)
-        }).or_else(|| self.all().next());
+            self.groups.iter().position(|g| g.plugin == plugin).map(Row::Heading)
+        }).filter(|&at| self.shown(at)).or_else(|| self.all().next());
         if let Some(o) = self.open.as_mut() {
             o.scroll |= o.lit != at;
             o.lit = at;
         }
     }
 
-    /// Every selectable row, in menu order: each plugin's heading and
-    /// places, then the bookmarks and the toggle row.
-    fn all(&self) -> impl Iterator<Item = Row> + '_ {
+    /// Every row, shown or in a collapsed node, in menu order: each
+    /// plugin's node and places, then the Bookmarks node, the bookmarks and
+    /// the toggle row.
+    fn every(&self) -> impl Iterator<Item = Row> + '_ {
         self.groups.iter().enumerate().flat_map(|(gi, g)| {
-            g.path.as_ref().map(|_| Row::Heading(gi)).into_iter()
-                .chain((0..g.places.len()).map(move |pi| Row::Place(gi, pi)))
+            std::iter::once(Row::Heading(gi)).chain((0..g.places.len()).map(move |pi| Row::Place(gi, pi)))
         })
+        .chain(self.has_bookmarks().then_some(Row::BookmarksHeading))
         .chain((0..self.bookmarks.len()).map(Row::Bookmark))
         .chain(self.has_toggle().then_some(Row::Toggle))
+    }
+
+    /// The rows shown, in menu order: the nodes, and the rows of those
+    /// expanded.
+    fn all(&self) -> impl Iterator<Item = Row> + '_ {
+        self.every().filter(|&row| self.shown(row))
+    }
+
+    /// The node `row` is (or is in).
+    fn node_of(&self, row: Row) -> Option<Node> {
+        match row {
+            Row::Heading(g) | Row::Place(g, _) => Some(Node::Plugin(self.groups.get(g)?.plugin)),
+            Row::BookmarksHeading | Row::Bookmark(_) | Row::Toggle => Some(Node::Bookmarks),
+        }
+    }
+
+    /// The row of node `node`.
+    fn heading_of(&self, node: Node) -> Option<Row> {
+        match node {
+            Node::Plugin(p) => self.groups.iter().position(|g| g.plugin == p).map(Row::Heading),
+            Node::Bookmarks => self.has_bookmarks().then_some(Row::BookmarksHeading),
+        }
+    }
+
+    fn is_heading(row: Row) -> bool {
+        matches!(row, Row::Heading(_) | Row::BookmarksHeading)
+    }
+
+    fn is_expanded(&self, node: Node) -> bool {
+        self.open.as_ref().is_some_and(|o| o.expanded.contains(&node))
+    }
+
+    /// Node `node` has rows to show when expanded.
+    fn has_children(&self, node: Node) -> bool {
+        match node {
+            Node::Plugin(p) => self.groups.iter().any(|g| g.plugin == p && !g.places.is_empty()),
+            Node::Bookmarks => self.has_bookmarks(),
+        }
+    }
+
+    /// `row` is shown: a node, or in an expanded one.
+    fn shown(&self, row: Row) -> bool {
+        Self::is_heading(row) || self.node_of(row).is_some_and(|n| self.is_expanded(n))
+    }
+
+    /// Expands or collapses `node`; collapsing it moves the light from a
+    /// row in it to the node.
+    fn set_expanded(&mut self, node: Node, on: bool) {
+        let heading = self.heading_of(node);
+        let lit_inside = self.open.as_ref().and_then(|o| o.lit).is_some_and(|l| !Self::is_heading(l) && self.node_of(l) == Some(node));
+        let Some(o) = self.open.as_mut() else { return };
+        o.expanded.retain(|&n| n != node);
+        if on {
+            o.expanded.push(node);
+        } else if lit_inside {
+            o.lit = heading;
+            o.moved = true;
+            o.scroll = true;
+        }
+    }
+
+    fn toggle(&mut self, node: Node) {
+        let on = !self.is_expanded(node);
+        self.set_expanded(node, on);
+    }
+
+    /// → : expands the lit node, or goes to its first row when it is.
+    fn right(&mut self) {
+        let Some(at) = self.open.as_ref().and_then(|o| o.lit) else { return };
+        let Some(node) = self.node_of(at).filter(|_| Self::is_heading(at)) else { return };
+        if !self.has_children(node) {
+            return;
+        }
+        if self.is_expanded(node) {
+            let first = self.all().skip_while(|&r| r != at).nth(1);
+            if let (Some(first), Some(o)) = (first, self.open.as_mut()) {
+                o.lit = Some(first);
+                o.moved = true;
+            }
+        } else {
+            self.set_expanded(node, true);
+        }
+        if let Some(o) = self.open.as_mut() {
+            o.keyboard = true;
+            o.scroll = true;
+        }
+    }
+
+    /// ← : collapses the lit node, or goes from a row to its node.
+    fn left(&mut self) {
+        let Some(at) = self.open.as_ref().and_then(|o| o.lit) else { return };
+        let Some(node) = self.node_of(at) else { return };
+        if Self::is_heading(at) {
+            self.set_expanded(node, false);
+        } else if let (Some(h), Some(o)) = (self.heading_of(node), self.open.as_mut()) {
+            o.lit = Some(h);
+            o.moved = true;
+        }
+        if let Some(o) = self.open.as_mut() {
+            o.keyboard = true;
+            o.scroll = true;
+        }
+    }
+
+    /// Enter on `at`: a node with no place of its own (a plugin without a
+    /// root) expands or collapses; anything else is chosen (Bookmarks: the
+    /// Bookmarks location).
+    fn enter(&mut self, at: Row, other: bool) -> Option<DriveAction> {
+        let rootless = match at {
+            Row::Heading(g) => self.groups.get(g).is_some_and(|g| g.path.is_none()),
+            _ => false,
+        };
+        if rootless {
+            if let Some(node) = self.node_of(at) {
+                self.toggle(node);
+            }
+            return None;
+        }
+        self.go(at, other)
     }
 
     /// ↑ / ↓ / Home / End: `step` places on, wrapping round (`isize::MIN`:
@@ -290,6 +453,7 @@ impl DriveMenu {
             (s, None) => if s > 0 { 0 } else { n - 1 },
         };
         o.lit = Some(all[next as usize]);
+        o.moved = true;
         o.keyboard = true;
         o.scroll = true;
     }
@@ -299,10 +463,12 @@ impl DriveMenu {
     /// next of them is lit.
     fn letter(&mut self, c: char) -> Option<Row> {
         let c = c.to_lowercase().next()?;
+        // Collapsed nodes' places too: `c` chooses C: wherever it is.
         let hits: Vec<Row> = self
-            .all()
+            .every()
             .filter(|row| match *row {
-                Row::Heading(g) => self.groups[g].name.to_lowercase().starts_with(c),
+                Row::Heading(g) => self.groups[g].path.is_some() && self.groups[g].name.to_lowercase().starts_with(c),
+                Row::BookmarksHeading => "bookmarks".starts_with(c),
                 Row::Place(g, p) => self.groups[g].places[p].name.to_lowercase().starts_with(c),
                 Row::Bookmark(b) => self.bookmarks[b].name.to_lowercase().starts_with(c),
                 Row::Toggle => false,
@@ -315,8 +481,14 @@ impl DriveMenu {
             1 => Some(hits[0]),
             _ => {
                 let after = o.lit.and_then(|l| hits.iter().position(|&h| h == l)).map_or(0, |i| (i + 1) % hits.len());
-                o.lit = Some(hits[after]);
+                let at = hits[after];
+                o.lit = Some(at);
+                o.moved = true;
                 o.scroll = true;
+                // Its node opens to show it.
+                if let Some(node) = self.node_of(at).filter(|_| !Self::is_heading(at)) {
+                    self.set_expanded(node, true);
+                }
                 None
             }
         }
@@ -330,12 +502,15 @@ impl DriveMenu {
                 let b = self.bookmarks.get(b)?;
                 return Some((b.plugin?, b.path.as_str()));
             }
-            Row::Toggle => return None,
+            Row::Toggle | Row::BookmarksHeading => return None,
         };
         Some((g.plugin, path))
     }
 
-    fn go(&mut self, at: Row, new_tab: bool) -> Option<DriveAction> {
+    /// Chooses row `at`; `other`: Ctrl held, so the current tab where the
+    /// menu opens new tabs and the other way round.
+    fn go(&mut self, at: Row, other: bool) -> Option<DriveAction> {
+        let new_tab = self.open.as_ref()?.new_tab != other;
         self.go_to(at, new_tab, false)
     }
 
@@ -345,7 +520,12 @@ impl DriveMenu {
         let side = self.open.as_ref()?.side;
         if at == Row::Toggle {
             self.close();
-            return Some(DriveAction::ToggleBookmark { side });
+            return Some(DriveAction::AddBookmark { side });
+        }
+        if at == Row::BookmarksHeading {
+            self.close();
+            let side = if other_panel { 1 - side } else { side };
+            return Some(DriveAction::OpenBookmarks { side, new_tab });
         }
         if let Row::Bookmark(b) = at {
             if let Some(why) = self.bookmarks.get(b)?.unavailable.clone() {
@@ -359,32 +539,15 @@ impl DriveMenu {
         Some(action)
     }
 
-    /// Delete, F2, Alt+↑ / Alt+↓ on a lit bookmark.
-    fn bookmark_key(&mut self, delete: bool, rename: bool, by: isize) -> Option<DriveAction> {
-        let Some(Row::Bookmark(i)) = self.open.as_ref()?.lit else { return None };
-        if delete {
-            return Some(DriveAction::RemoveBookmark(i));
-        }
-        if rename {
-            self.close();
-            return Some(DriveAction::RenameBookmark(i));
-        }
-        let to = i.checked_add_signed(by).filter(|&to| to < self.bookmarks.len() && by != 0)?;
-        if let Some(o) = self.open.as_mut() {
-            o.lit = Some(Row::Bookmark(to));
-            o.scroll = true;
-        }
-        Some(DriveAction::MoveBookmark { from: i, to })
-    }
-
     /// Draws the open menu and handles its keys and clicks.
     pub fn show(&mut self, ctx: &Context, theme: &Theme) -> Vec<DriveAction> {
         let mut actions = Vec::new();
         let Some(o) = self.open.as_ref() else { return actions };
         if o.fresh {
             actions.push(DriveAction::Announce(format!(
-                "{} panel: drives and places",
-                if o.side == 0 { "Left" } else { "Right" }
+                "{} panel: {}",
+                if o.side == 0 { "Left" } else { "Right" },
+                if o.new_tab { "open a drive or place in a new tab" } else { "drives and places" },
             )));
             // Leave the panel's cursor row, which holds the focus.
             ctx.memory_mut(|m| {
@@ -396,24 +559,8 @@ impl DriveMenu {
 
         // Keys with a modifier first: a key asked for without one also
         // takes it with Alt or Shift held.
-        let (alt_up, alt_down, shift_enter, delete, rename) = ctx.input_mut(|i| {
-            (
-                i.consume_key(Modifiers::ALT, Key::ArrowUp),
-                i.consume_key(Modifiers::ALT, Key::ArrowDown),
-                i.consume_key(Modifiers::SHIFT, Key::Enter),
-                i.consume_key(Modifiers::NONE, Key::Delete),
-                i.consume_key(Modifiers::NONE, Key::F2),
-            )
-        });
-        let by = isize::from(alt_down) - isize::from(alt_up);
-        if delete || rename || by != 0 {
-            if let Some(a) = self.bookmark_key(delete, rename, by) {
-                actions.push(a);
-                if !self.is_open() {
-                    return actions;
-                }
-            }
-        }
+        // (The app drops whatever keys the menu leaves: see `drive_menu`.)
+        let shift_enter = ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Enter));
         if shift_enter {
             if let Some(at) = self.open.as_ref().and_then(|o| o.lit) {
                 actions.extend(self.go_to(at, false, true));
@@ -422,6 +569,15 @@ impl DriveMenu {
         }
 
         // Keys.
+        let (left, right) = ctx.input_mut(|i| {
+            (i.count_and_consume_key(Modifiers::NONE, Key::ArrowLeft), i.count_and_consume_key(Modifiers::NONE, Key::ArrowRight))
+        });
+        for _ in 0..left {
+            self.left();
+        }
+        for _ in 0..right {
+            self.right();
+        }
         let (up, down, home, end, enter, ctrl_enter, escape, tab, letters) = ctx.input_mut(|i| {
             let mut letters = Vec::new();
             i.events.retain(|e| match e {
@@ -464,8 +620,10 @@ impl DriveMenu {
         let lit = self.open.as_ref().and_then(|o| o.lit);
         if enter || ctrl_enter {
             if let Some(at) = lit {
-                actions.extend(self.go(at, ctrl_enter));
-                return actions;
+                actions.extend(self.enter(at, ctrl_enter));
+                if !self.is_open() {
+                    return actions;
+                }
             }
         }
         if escape || tab {
@@ -477,13 +635,17 @@ impl DriveMenu {
         let Some(o) = self.open.as_mut() else { return actions };
         let fresh = std::mem::replace(&mut o.fresh, false);
         let scroll = std::mem::replace(&mut o.scroll, false);
-        let (anchor, keyboard, side) = (o.anchor, o.keyboard, o.side);
+        let (anchor, keyboard, side, default_new_tab) = (o.anchor, o.keyboard, o.side, o.new_tab);
+        let expanded = o.expanded.clone();
         let screen = ctx.viewport_rect();
         let max_height = (screen.bottom() - anchor.bottom() - 24.0).max(100.0);
-        // Hangs from ▾ with its right edge under ▾'s, as in Windows Terminal.
-        let x = (anchor.right() - WIDTH).min(screen.right() - WIDTH - 8.0).max(screen.left() + 8.0);
+        // Hangs from ▾ with its right edge under ▾'s, as in Windows Terminal;
+        // from the path's icon with its left edge under the icon's.
+        let x = if default_new_tab { anchor.right() - WIDTH } else { anchor.left() };
+        let x = x.min(screen.right() - WIDTH - 8.0).max(screen.left() + 8.0);
         let current = self.current_place();
         let mut chosen: Option<(Row, bool)> = None;
+        let mut toggled: Option<Node> = None;
         let mut hovered: Option<Row> = None;
         let menu_id = Id::unique(("xcmd-drive-menu", side));
         let area = egui::Area::new(Id::unique("xcmd-drive-menu-area"))
@@ -497,34 +659,51 @@ impl DriveMenu {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ctx.accesskit_node_builder(menu_id, |b| {
                         b.set_role(accesskit::Role::Menu);
-                        b.set_label(if side == 0 { "Left panel: drives and places" } else { "Right panel: drives and places" });
+                        let panel = if side == 0 { "Left panel" } else { "Right panel" };
+                        b.set_label(if default_new_tab { format!("{panel}: open a drive or place in a new tab") } else { format!("{panel}: drives and places") });
                     });
                     ui.scope_builder(egui::UiBuilder::new().accessibility_parent(menu_id), |ui| {
                       egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
-                        let bookmarks_shown = self.has_bookmarks();
-                        if self.groups.is_empty() && !bookmarks_shown {
-                            note(ui, theme, "No places to show");
-                        }
+                        let click = |resp: &egui::Response, ui: &egui::Ui| {
+                            if resp.middle_clicked() { Some(true) } else { resp.clicked().then(|| default_new_tab != ui.input(|i| i.modifiers.command)) }
+                        };
                         for (gi, g) in self.groups.iter().enumerate() {
-                            if gi > 0 {
-                                ui.add_space(4.0);
-                            }
                             let at = Row::Heading(gi);
+                            let node = Node::Plugin(g.plugin);
+                            let open = expanded.contains(&node);
+                            let children = !g.places.is_empty();
                             let selected = lit == Some(at);
-                            let resp = heading(ui, theme, &g.name, g.icon, g.state == State::Loading, selected, selected && keyboard, g.path.is_some());
-                            if g.path.is_some() {
-                                if resp.hovered() { hovered = Some(at); }
-                                if selected && keyboard {
-                                    resp.request_focus();
-                                }
-                                if selected && scroll { resp.scroll_to_me(None); }
-                                let new_tab = resp.middle_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.command));
-                                if resp.clicked() || resp.middle_clicked() { chosen = Some((at, new_tab)); }
+                            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+                            let chev = ui.interact(chevron_rect(rect), resp.id.with("chevron"), if children { Sense::click() } else { Sense::hover() });
+                            let hover = resp.hovered() || chev.hovered();
+                            if hover { hovered = Some(at); }
+                            let error = match &g.state { State::Failed(msg) => Some(format!("Error: {msg}")), _ => None };
+                            // Collapsed with the panel's place inside: said, for screen readers.
+                            let has_current = !open && current.is_some_and(|(cg, _)| cg == gi);
+                            let elided = node_row(ui, theme, rect, &g.name, error.as_deref(), g.icon, g.state == State::Loading,
+                                children.then_some(open), selected || hover, selected && keyboard);
+                            if selected && keyboard { resp.request_focus(); }
+                            if selected && scroll { resp.scroll_to_me(None); }
+                            let mut spoken = g.name.clone();
+                            if let Some(e) = &error { spoken.push_str(&format!(", {e}")); }
+                            if has_current { spoken.push_str(", current"); }
+                            ctx.accesskit_node_builder(resp.id, |b| {
+                                b.set_role(accesskit::Role::MenuItem);
+                                b.set_label(spoken.clone());
+                                if children { b.set_expanded(open); }
+                                b.add_action(accesskit::Action::Click);
+                            });
+                            if elided { resp.clone().on_hover_text(spoken); }
+                            if chev.clicked() {
+                                toggled = Some(node);
+                            } else if g.path.is_none() {
+                                // No root to go to: a click anywhere expands or collapses.
+                                if resp.clicked() && children { toggled = Some(node); }
+                            } else if let Some(new_tab) = click(&resp, &*ui) {
+                                chosen = Some((at, new_tab));
                             }
-                            match &g.state {
-                                State::Failed(msg) => note(ui, theme, &format!("Error: {msg}")),
-                                State::Done if g.places.is_empty() => note(ui, theme, "Nothing here"),
-                                _ => {}
+                            if !open {
+                                continue;
                             }
                             for (pi, r) in g.places.iter().enumerate() {
                                 let at = Row::Place(gi, pi);
@@ -533,7 +712,7 @@ impl DriveMenu {
                                 if resp.hovered() {
                                     hovered = Some(at);
                                 }
-                                let elided = place_row(ui, theme, rect, r, lit || resp.hovered(), lit && keyboard, current == Some((gi, pi)), false);
+                                let elided = place_row(ui, theme, indented(rect), r, lit || resp.hovered(), lit && keyboard, false);
                                 if lit && keyboard {
                                     resp.request_focus();
                                 }
@@ -551,18 +730,40 @@ impl DriveMenu {
                                 if elided {
                                     resp.clone().on_hover_text(spoken);
                                 }
-                                let new_tab = resp.middle_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.command));
-                                if resp.clicked() || resp.middle_clicked() {
+                                if let Some(new_tab) = click(&resp, &*ui) {
                                     chosen = Some((at, new_tab));
                                 }
                             }
                         }
                         // The bookmarks, last.
-                        if bookmarks_shown {
-                            if !self.groups.is_empty() {
-                                ui.add_space(4.0);
+                        if self.has_bookmarks() {
+                            let at = Row::BookmarksHeading;
+                            let open = expanded.contains(&Node::Bookmarks);
+                            let selected = lit == Some(at);
+                            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+                            let chev = ui.interact(chevron_rect(rect), resp.id.with("chevron"), Sense::click());
+                            let hover = resp.hovered() || chev.hovered();
+                            if hover { hovered = Some(at); }
+                            let has_current = !open && self.bookmarked.is_some();
+                            node_row(ui, theme, rect, "Bookmarks", None, crate::tabs::RootIcon::Bookmark, false,
+                                Some(open), selected || hover, selected && keyboard);
+                            if selected && keyboard { resp.request_focus(); }
+                            if selected && scroll { resp.scroll_to_me(None); }
+                            ctx.accesskit_node_builder(resp.id, |b| {
+                                b.set_role(accesskit::Role::MenuItem);
+                                b.set_label(if has_current { "Bookmarks, current" } else { "Bookmarks" });
+                                b.set_expanded(open);
+                                b.add_action(accesskit::Action::Click);
+                            });
+                            // The chevron expands it; its name opens the
+                            // Bookmarks location, as a plugin's opens its root.
+                            if chev.clicked() {
+                                toggled = Some(Node::Bookmarks);
+                            } else if let Some(new_tab) = click(&resp, &*ui) {
+                                chosen = Some((at, new_tab));
                             }
-                            heading(ui, theme, "Bookmarks", crate::tabs::RootIcon::Bookmark, false, false, false, false);
+                        }
+                        if self.has_bookmarks() && expanded.contains(&Node::Bookmarks) {
                             for (bi, b) in self.bookmarks.iter().enumerate() {
                                 let at = Row::Bookmark(bi);
                                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
@@ -573,7 +774,7 @@ impl DriveMenu {
                                 let r = Root { path: b.path.clone(), name: b.name.clone(), label: Some(b.label.clone()), kind: None };
                                 let is_current = self.bookmarked == Some(bi);
                                 let dim = b.unavailable.is_some();
-                                let elided = place_row(ui, theme, rect, &r, lit || resp.hovered(), lit && keyboard, is_current, dim);
+                                let elided = place_row(ui, theme, indented(rect), &r, lit || resp.hovered(), lit && keyboard, dim);
                                 if lit && keyboard {
                                     resp.request_focus();
                                 }
@@ -595,8 +796,7 @@ impl DriveMenu {
                                     None if elided => { resp.clone().on_hover_text(spoken); }
                                     None => {}
                                 }
-                                let new_tab = resp.middle_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.command));
-                                if resp.clicked() || resp.middle_clicked() {
+                                if let Some(new_tab) = click(&resp, &*ui) {
                                     chosen = Some((at, new_tab));
                                 }
                             }
@@ -607,9 +807,8 @@ impl DriveMenu {
                                 if resp.hovered() {
                                     hovered = Some(at);
                                 }
-                                let remove = self.bookmarked.is_some();
-                                let text = if remove { "Remove bookmark" } else { "Bookmark this folder" };
-                                action_row(ui, theme, rect, text, remove, lit || resp.hovered(), lit && keyboard);
+                                let text = "Add bookmark…";
+                                action_row(ui, theme, indented(rect), text, false, lit || resp.hovered(), lit && keyboard);
                                 if lit && keyboard {
                                     resp.request_focus();
                                 }
@@ -632,15 +831,20 @@ impl DriveMenu {
             if let Some(o) = self.open.as_mut() {
                 if ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
                     o.lit = Some(at);
+                    o.moved = true;
                     o.keyboard = false;
                 }
             }
         }
+        if let Some(node) = toggled {
+            self.toggle(node);
+        }
         if let Some((at, new_tab)) = chosen {
-            actions.extend(self.go(at, new_tab));
+            actions.extend(self.go_to(at, new_tab, false));
             return actions;
         }
-        // A click outside closes it (not the one that opened it, on ▾).
+        // A click outside closes it (not the one that opened it, on ▾ or
+        // the path's icon).
         let outside = ctx.input(|i| {
             i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p) && !anchor.contains(p))
         });
@@ -651,44 +855,69 @@ impl DriveMenu {
     }
 }
 
-/// A group's heading: its root icon and the plugin's name for the group,
-/// lined up with the icons and names of its places.
-fn heading(ui: &mut egui::Ui, theme: &Theme, text: &str, icon: crate::tabs::RootIcon, loading: bool, lit: bool, focused: bool, selectable: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), HEADING_H), if selectable { Sense::click() } else { Sense::hover() });
+/// Where a node's chevron is, in its row `rect`: a click there expands or
+/// collapses it.
+fn chevron_rect(rect: Rect) -> Rect {
+    Rect::from_min_size(rect.min, vec2(22.0, rect.height()))
+}
+
+/// A row in a node: `rect` moved right by [`INDENT`].
+fn indented(rect: Rect) -> Rect {
+    Rect::from_min_max(pos2(rect.left() + INDENT, rect.top()), rect.max)
+}
+
+/// A node: its chevron (`expanded`: None when it has no rows to show), its
+/// root icon, its name and a dim `label` after it (an error), a spinner
+/// while `loading`. Returns whether the text was shortened to fit.
+#[allow(clippy::too_many_arguments)]
+fn node_row(ui: &egui::Ui, theme: &Theme, rect: Rect, text: &str, label: Option<&str>, icon: crate::tabs::RootIcon, loading: bool,
+    expanded: Option<bool>, lit: bool, focused: bool) -> bool {
     let p = ui.painter();
-    if lit || (selectable && resp.hovered()) { p.rect_filled(rect, 6.0, theme.selection); }
+    if lit {
+        p.rect_filled(rect, 6.0, theme.selection);
+    }
     if focused {
         p.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
     }
-    crate::tabs::root_icon(p, pos2(rect.left() + 18.0, rect.center().y), theme.file_icon, icon);
-    let x = rect.left() + 34.0;
-    let right = rect.right() - if loading { 25.0 } else { 10.0 };
-    let g = crate::panel::elide_end(ui, text, FontId::proportional(FONT), theme.muted, (right - x).max(0.0));
-    let end = x + g.size().x;
-    if g.elided {
-        resp.clone().on_hover_text(text);
+    let cy = rect.center().y;
+    if let Some(open) = expanded {
+        let c = pos2(rect.left() + 11.0, cy);
+        let stroke = Stroke::new(1.4_f32, theme.muted);
+        let points = if open {
+            [c + vec2(-3.5, -1.75), c + vec2(0.0, 1.75), c + vec2(3.5, -1.75)]
+        } else {
+            [c + vec2(-1.75, -3.5), c + vec2(1.75, 0.0), c + vec2(-1.75, 3.5)]
+        };
+        p.line_segment([points[0], points[1]], stroke);
+        p.line_segment([points[1], points[2]], stroke);
     }
-    let clip = Rect::from_min_max(pos2(x, rect.top()), pos2(right.max(x), rect.bottom()));
-    p.with_clip_rect(clip).galley(pos2(x, rect.center().y - g.size().y / 2.0), g, theme.muted);
+    crate::tabs::root_icon(p, pos2(rect.left() + 18.0 + INDENT - 16.0, cy), theme.file_icon, icon);
+    let x = rect.left() + 34.0 + INDENT - 16.0;
+    let mut right = rect.right() - 10.0;
     if loading {
-        crate::panel::spinner(p, pos2(end.min(right) + 12.0, rect.center().y), 4.5, theme.accent, ui.input(|i| i.time));
+        crate::panel::spinner(p, pos2(right - 6.0, cy), 4.5, theme.accent, ui.input(|i| i.time));
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        right -= 18.0;
     }
-    ui.ctx().accesskit_node_builder(resp.id, |b| {
-        b.set_role(if selectable { accesskit::Role::MenuItem } else { accesskit::Role::Label });
-        b.set_label(text);
-        if selectable { b.add_action(accesskit::Action::Click); }
-    });
-    resp
+    let name = crate::panel::elide_end(ui, text, FontId::proportional(FONT), theme.text, (right - x).max(0.0));
+    let mut elided = name.elided;
+    let label_x = x + name.size().x + 10.0;
+    let clip = Rect::from_min_max(pos2(x, rect.top()), pos2(right.max(x), rect.bottom()));
+    p.with_clip_rect(clip).galley(pos2(x, cy - name.size().y / 2.0), name, theme.text);
+    if let Some(label) = label {
+        if label_x < right {
+            let g = crate::panel::elide_end(ui, label, FontId::proportional(FONT), theme.error, right - label_x);
+            elided |= g.elided;
+            let clip = Rect::from_min_max(pos2(label_x, rect.top()), pos2(right, rect.bottom()));
+            p.with_clip_rect(clip).galley(pos2(label_x, cy - g.size().y / 2.0), g, theme.error);
+        } else {
+            elided = true;
+        }
+    }
+    elided
 }
 
-fn note(ui: &mut egui::Ui, theme: &Theme, text: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
-    let g = crate::panel::elide_end(ui, text, FontId::proportional(FONT), theme.faint, rect.width() - 20.0);
-    ui.painter().galley(pos2(rect.left() + 10.0, rect.center().y - g.size().y / 2.0), g, theme.faint);
-}
-
-/// "Bookmark this folder" or ("remove") "Remove bookmark": a + or − where
+/// "Add bookmark…" (or, `remove`, a removal): a + or − where
 /// places have their folder icon.
 fn action_row(ui: &egui::Ui, theme: &Theme, rect: Rect, text: &str, remove: bool, lit: bool, focused: bool) {
     let p = ui.painter();
@@ -713,7 +942,7 @@ fn action_row(ui: &egui::Ui, theme: &Theme, rect: Rect, text: &str, remove: bool
 /// bookmark whose plugin isn't available. Returns whether the text was
 /// shortened to fit.
 #[allow(clippy::too_many_arguments)]
-fn place_row(ui: &egui::Ui, theme: &Theme, rect: Rect, r: &Root, lit: bool, focused: bool, current: bool, dim: bool) -> bool {
+fn place_row(ui: &egui::Ui, theme: &Theme, rect: Rect, r: &Root, lit: bool, focused: bool, dim: bool) -> bool {
     let p = ui.painter();
     if lit {
         p.rect_filled(rect, 6.0, theme.selection);
@@ -725,13 +954,7 @@ fn place_row(ui: &egui::Ui, theme: &Theme, rect: Rect, r: &Root, lit: bool, focu
     // Each place is a folder to go into; the group's heading has the drive.
     crate::panel::folder_icon(p, c, theme.folder, theme.folder_edge);
     let name_x = rect.left() + 34.0;
-    let right = if current {
-        // The place the panel is in: a dot at the right.
-        p.circle_filled(pos2(rect.right() - 12.0, rect.center().y), 3.0, theme.accent);
-        rect.right() - 24.0
-    } else {
-        rect.right() - 10.0
-    };
+    let right = rect.right() - 10.0;
     let label_room = if r.label.as_ref().is_some_and(|label| !label.is_empty()) {
         let ellipsis = ui.fonts_mut(|f| f.layout_no_wrap("…".to_owned(), FontId::proportional(FONT), theme.muted));
         10.0 + ellipsis.size().x
@@ -767,17 +990,17 @@ mod tests {
     fn location_text_fits_and_reports_truncation() {
         let ctx = Context::default();
         let theme = Theme::light();
-        for (name, label, current, expected_name, expected_label) in [
-            ("C:", "System", true, false, false),
-            ("C:", "A very long volume label that will not fit in the available space at all", false, false, true),
-            ("a-very-long-bucket-name-that-continues-past-the-edge-of-the-menu-and-keeps-going", "Region", true, true, true),
+        for (name, label, expected_name, expected_label) in [
+            ("C:", "System", false, false),
+            ("C:", "A very long volume label that will not fit in the available space at all", false, true),
+            ("a-very-long-bucket-name-that-continues-past-the-edge-of-the-menu-and-keeps-going", "Region", true, true),
         ] {
             let mut r = Root::new("/", name, root::DRIVE);
             r.label = Some(label.into());
             let mut truncated = false;
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(WIDTH - 12.0, ROW_H));
-                truncated = place_row(ui, &theme, rect, &r, false, false, current, false);
+                truncated = place_row(ui, &theme, rect, &r, false, false, false);
             });
             let text: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) => Some((text, shape.clip_rect)),
@@ -808,7 +1031,7 @@ mod tests {
         menu.loading(1, "S3");
         menu.set(1, "Buckets".into(), None, vec![place]);
         menu.finished(1);
-        menu.open(0, Rect::from_min_size(pos2(300.0, 10.0), vec2(20.0, 20.0)), (1, "/bucket".into()), false, false);
+        menu.open(0, Rect::from_min_size(pos2(300.0, 10.0), vec2(20.0, 20.0)), (1, "/bucket".into()), false, false, false);
         let input = |time, events| egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
             time: Some(time),
@@ -844,7 +1067,7 @@ mod tests {
         let mut m = DriveMenu::default();
         m.loading(0, "Local files");
         m.set(0, "Drives".into(), None, places.iter().map(|(p, n)| Root::new(*p, *n, root::DRIVE)).collect());
-        m.open(0, Rect::NOTHING, (0, current.into()), true, false);
+        m.open(0, Rect::NOTHING, (0, current.into()), false, true, false);
         m
     }
 
@@ -861,7 +1084,7 @@ mod tests {
         let m = menu(&[("/", "/"), ("/home/me", "Home")], "/home/me2");
         assert_eq!(lit_path(&m).as_deref(), Some("/"), "/home/me2 is not inside /home/me");
         let m = menu(&[("C:\\", "C:")], "");
-        assert_eq!(lit_path(&m).as_deref(), Some("C:\\"), "else the first");
+        assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::Heading(0)), "else its node");
     }
 
     #[test]
@@ -869,10 +1092,11 @@ mod tests {
         let mut m = menu(&[("C:\\", "C:"), ("D:\\", "D:"), ("E:\\", "E:")], "C:\\");
         m.step(1);
         assert_eq!(lit_path(&m).as_deref(), Some("D:\\"));
-        m.step(-2);
-        assert_eq!(lit_path(&m).as_deref(), Some("E:\\"), "wraps round");
+        // [Drives, C:, D:, E:, Bookmarks]: from D:, 4 up wraps round to E:.
+        m.step(-4);
+        assert_eq!(lit_path(&m).as_deref(), Some("E:\\"), "wraps round, past the node and Bookmarks");
         m.step(isize::MIN);
-        assert_eq!(lit_path(&m).as_deref(), Some("C:\\"));
+        assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::Heading(0)), "the first row is the node");
         let at = m.letter('e').unwrap();
         match m.go(at, false) {
             Some(DriveAction::Go { side: 0, plugin: 0, path, new_tab: false }) => assert_eq!(path, "E:\\"),
@@ -895,11 +1119,14 @@ mod tests {
         m.set(1, String::new(), None, vec![Root::new("ftp://example.org/", "example.org", root::NETWORK)]);
         assert_eq!(m.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Drives", "FTP"], "no heading given: the plugin's name");
         m.step(1);
-        assert_eq!(lit_path(&m).as_deref(), Some("ftp://example.org/"), "↓ goes on into the next group");
+        assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::Heading(1)), "↓ goes on to the next node, collapsed");
+        m.right();
+        m.step(1);
+        assert_eq!(lit_path(&m).as_deref(), Some("ftp://example.org/"), "→ expands it, ↓ goes into it");
         m.failed(1, "offline".into());
         m.close();
         m.loading(0, "Local files");
-        m.open(1, Rect::NOTHING, (0, "C:\\".into()), false, false);
+        m.open(1, Rect::NOTHING, (0, "C:\\".into()), false, false, false);
         assert_eq!(lit_path(&m).as_deref(), Some("C:\\"), "shown at once, before the plugin answers again");
         assert_eq!(m.side(), Some(1));
     }
@@ -909,7 +1136,8 @@ mod tests {
         let mut m = menu(&[("/", "Local")], "/");
         m.loading(1, "S3");
         m.set(1, "Buckets".into(), None, vec![Root::new("/", "S3 root", root::NETWORK)]);
-        m.step(1);
+        m.toggle(Node::Plugin(1));
+        m.step(2);
         m.set(0, "Drives".into(), None, vec![Root::new("/", "Local", root::DRIVE)]);
         assert!(matches!(m.go(m.open.as_ref().unwrap().lit.unwrap(), false),
             Some(DriveAction::Go { plugin: 1, path, .. }) if path == "/"));
@@ -921,7 +1149,7 @@ mod tests {
         m.loading(3, "SFTP");
         m.set(3, "SFTP".into(), Some("/".into()), vec![]);
         m.finished(3);
-        m.open(1, Rect::NOTHING, (3, "/".into()), true, false);
+        m.open(1, Rect::NOTHING, (3, "/".into()), false, true, false);
         assert_eq!(lit_path(&m).as_deref(), Some("/"));
         let at = m.letter('s').unwrap();
         m.set(3, "SFTP".into(), Some("/".into()), vec![Root::new("/saved", "Saved", root::NETWORK)]);
@@ -955,7 +1183,7 @@ mod tests {
         m.loading(3, "SFTP");
         m.set(3, "SFTP".into(), Some("/".into()), vec![]);
         m.finished(3);
-        m.open(0, Rect::from_min_size(pos2(300.0, 20.0), vec2(30.0, 30.0)), (0, String::new()), false, false);
+        m.open(0, Rect::from_min_size(pos2(300.0, 20.0), vec2(30.0, 30.0)), (0, String::new()), false, false, false);
         let mut pointer = pos2(0.0, 0.0);
         let mut actions = Vec::new();
         for frame in 0..5 {
@@ -990,7 +1218,7 @@ mod tests {
         m.set(0, "Drives".into(), Some(String::new()), vec![Root::new("/drive0", "Drive 0", root::DRIVE)]);
         m.loading(3, "SFTP");
         m.set(3, "SFTP".into(), Some("/".into()), vec![]);
-        m.open(0, Rect::from_min_size(pos2(300.0, 20.0), vec2(30.0, 30.0)), (0, "/drive0".into()), true, false);
+        m.open(0, Rect::from_min_size(pos2(300.0, 20.0), vec2(30.0, 30.0)), (0, "/drive0".into()), false, true, false);
         for (stage, height) in [800.0, 800.0, 400.0, 800.0].into_iter().enumerate() {
             if stage == 1 {
                 m.set(0, "Drives".into(), Some(String::new()),
@@ -1031,7 +1259,7 @@ mod tests {
             (0..30).map(|i| Root::new(format!("/drive{i}"), format!("Drive {i}"), root::DRIVE)).collect());
         m.loading(3, "SFTP");
         m.set(3, "SFTP".into(), Some("/".into()), vec![]);
-        m.open(0, Rect::from_min_size(pos2(300.0, 20.0), vec2(30.0, 30.0)), (0, "/drive0".into()), true, false);
+        m.open(0, Rect::from_min_size(pos2(300.0, 20.0), vec2(30.0, 30.0)), (0, "/drive0".into()), false, true, false);
         let mut visible = false;
         for frame in 0..6 {
             let events = if frame == 2 {
@@ -1043,18 +1271,19 @@ mod tests {
                 events, ..Default::default()
             }, |ui| { m.show(ui.ctx(), &theme); });
             visible = output.shapes.iter().any(|shape| match &shape.shape {
-                egui::Shape::Text(text) => text.galley.text() == "SFTP"
+                egui::Shape::Text(text) => text.galley.text() == "Bookmarks"
                     && shape.clip_rect.contains(text.pos + text.galley.size() / 2.0)
                     && text.pos.y < 400.0,
                 _ => false,
             });
             output.drop_without_applying_deltas();
         }
-        assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::Heading(1)));
+        // The last row: the Bookmarks node (always there, after SFTP).
+        assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::BookmarksHeading));
         assert!(visible, "Keyboard navigation must reveal the selected heading");
     }
 
-    fn with_bookmarks(m: &mut DriveMenu, rows: &[(&str, Option<&str>)], can_bookmark: bool, bookmarked: Option<usize>) {
+    fn with_bookmarks(m: &mut DriveMenu, rows: &[(&str, Option<&str>)], _can_bookmark: bool, bookmarked: Option<usize>) {
         let rows = rows
             .iter()
             .map(|(name, why)| BookmarkRow {
@@ -1065,7 +1294,7 @@ mod tests {
                 unavailable: why.map(String::from),
             })
             .collect();
-        m.set_bookmarks(rows, can_bookmark, bookmarked);
+        m.set_bookmarks(rows, bookmarked);
     }
 
     #[test]
@@ -1074,14 +1303,15 @@ mod tests {
         m.loading(0, "Local files");
         m.set(0, "Drives".into(), None, vec![Root::new("C:\\", "C:", root::DRIVE)]);
         with_bookmarks(&mut m, &[("Projects", None), ("Web", None)], true, None);
-        m.open(0, Rect::NOTHING, (0, "C:\\".into()), true, true);
+        m.open(0, Rect::NOTHING, (0, "C:\\".into()), false, true, true);
         assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::Bookmark(0)));
-        assert_eq!(m.all().collect::<Vec<_>>(), [Row::Place(0, 0), Row::Bookmark(0), Row::Bookmark(1), Row::Toggle], "bookmarks last");
+        assert_eq!(m.all().collect::<Vec<_>>(), [Row::Heading(0), Row::BookmarksHeading, Row::Bookmark(0), Row::Bookmark(1), Row::Toggle],
+            "bookmarks last; Ctrl+D: only Bookmarks expanded");
         // Places arriving don't move the light off a bookmark.
         m.set(0, "Drives".into(), None, vec![Root::new("C:\\", "C:", root::DRIVE), Root::new("D:\\", "D:", root::DRIVE)]);
         assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::Bookmark(0)));
         // Opened without Ctrl+D: the panel's place, as before.
-        m.open(0, Rect::NOTHING, (0, "C:\\".into()), true, false);
+        m.open(0, Rect::NOTHING, (0, "C:\\".into()), false, true, false);
         assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::Place(0, 0)));
     }
 
@@ -1089,40 +1319,175 @@ mod tests {
     fn choosing_bookmarks_and_the_toggle_row() {
         let mut m = DriveMenu::default();
         with_bookmarks(&mut m, &[("Projects", None), ("Gone", Some("The ftp plugin isn't installed"))], true, None);
-        m.open(1, Rect::NOTHING, (0, "/x".into()), true, true);
+        m.open(1, Rect::NOTHING, (0, "/x".into()), false, true, true);
         match m.letter('p').and_then(|at| m.go(at, false)) {
             Some(DriveAction::Go { side: 1, plugin: 0, path, new_tab: false }) => assert_eq!(path, "/Projects"),
             _ => panic!("the bookmark opens"),
         }
-        m.open(1, Rect::NOTHING, (0, "/x".into()), true, true);
+        m.open(1, Rect::NOTHING, (0, "/x".into()), false, true, true);
         assert!(matches!(m.go(Row::Bookmark(1), false), Some(DriveAction::Unavailable(why)) if why.contains("ftp")));
         assert!(m.is_open(), "it stays open on an unavailable one");
         assert!(matches!(m.go_to(Row::Bookmark(0), false, true), Some(DriveAction::Go { side: 0, .. })), "Shift+Enter: the other panel");
-        m.open(1, Rect::NOTHING, (0, "/x".into()), true, true);
-        assert!(matches!(m.go(Row::Toggle, false), Some(DriveAction::ToggleBookmark { side: 1 })));
+        m.open(1, Rect::NOTHING, (0, "/x".into()), false, true, true);
+        assert!(matches!(m.go(Row::Toggle, false), Some(DriveAction::AddBookmark { side: 1 })));
         assert!(!m.is_open());
+        m.open(1, Rect::NOTHING, (0, "/x".into()), false, true, true);
+        assert!(matches!(m.go(Row::BookmarksHeading, false), Some(DriveAction::OpenBookmarks { side: 1, new_tab: false })),
+            "the Bookmarks node opens the Bookmarks location");
+        m.open(1, Rect::NOTHING, (0, "/x".into()), true, true, true);
+        assert!(matches!(m.enter(Row::BookmarksHeading, false), Some(DriveAction::OpenBookmarks { side: 1, new_tab: true })),
+            "from ▾: in a new tab");
     }
 
     #[test]
-    fn bookmark_keys_move_remove_and_rename() {
+    fn removed_bookmarks_keep_the_light_and_add_bookmark_is_always_there() {
         let mut m = DriveMenu::default();
         with_bookmarks(&mut m, &[("A", None), ("B", None), ("C", None)], false, Some(1));
-        m.open(0, Rect::NOTHING, (0, "/B".into()), true, true);
-        assert!(m.bookmark_key(false, false, -1).is_none(), "the first can't move up");
-        assert!(matches!(m.bookmark_key(false, false, 1), Some(DriveAction::MoveBookmark { from: 0, to: 1 })));
-        assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::Bookmark(1)), "the light moves with it");
-        assert!(matches!(m.bookmark_key(true, false, 0), Some(DriveAction::RemoveBookmark(1))));
-        // The app removes it: the light stays at that place, or the last.
+        m.open(0, Rect::NOTHING, (0, "/B".into()), false, true, true);
+        m.step(1);
+        assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::Bookmark(1)));
+        // Removed (in the Bookmarks location): the light stays at that place, or the last.
         with_bookmarks(&mut m, &[("A", None), ("C", None)], false, None);
         assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::Bookmark(1)));
         with_bookmarks(&mut m, &[("A", None)], false, None);
         assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::Bookmark(0)));
-        assert!(matches!(m.bookmark_key(false, true, 0), Some(DriveAction::RenameBookmark(0))));
-        assert!(!m.is_open(), "renaming asks in a dialog");
-        // The folder shown has a bookmark: the toggle row is there, to remove it.
-        with_bookmarks(&mut m, &[("A", None)], false, Some(0));
-        assert!(m.has_toggle());
-        with_bookmarks(&mut m, &[("A", None)], false, None);
-        assert!(!m.has_toggle(), "nothing to add or remove");
+        with_bookmarks(&mut m, &[], false, None);
+        assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::Toggle), "none left: Add bookmark…");
+        assert_eq!(m.all().collect::<Vec<_>>(), [Row::BookmarksHeading, Row::Toggle]);
+    }
+
+    #[test]
+    fn from_the_tab_strip_a_place_opens_in_a_new_tab() {
+        let mut m = menu(&[("C:\\", "C:"), ("E:\\", "E:")], "C:\\");
+        assert_eq!(m.opened(), Some((0, false)), "Alt+F1 and the path's icon: the current tab");
+        m.close();
+        m.open(0, Rect::NOTHING, (0, "C:\\".into()), true, true, false);
+        assert_eq!(m.opened(), Some((0, true)), "▾: new tabs");
+        let at = m.letter('e').unwrap();
+        assert!(matches!(m.go(at, false), Some(DriveAction::Go { new_tab: true, .. })), "a letter too");
+        m.open(0, Rect::NOTHING, (0, "C:\\".into()), true, true, false);
+        let at = m.open.as_ref().unwrap().lit.unwrap();
+        assert!(matches!(m.go(at, true), Some(DriveAction::Go { new_tab: false, .. })), "Ctrl: the current tab");
+        m.open(0, Rect::NOTHING, (0, "C:\\".into()), false, true, false);
+        let at = m.open.as_ref().unwrap().lit.unwrap();
+        assert!(matches!(m.go(at, true), Some(DriveAction::Go { new_tab: true, .. })), "Ctrl from the icon: a new tab");
+    }
+
+    /// Drives (current), S3 with two places, SFTP with none, and bookmarks.
+    fn tree() -> DriveMenu {
+        let mut m = DriveMenu::default();
+        m.loading(0, "Local files");
+        m.set(0, "Drives".into(), Some(String::new()), vec![Root::new("C:\\", "C:", root::DRIVE), Root::new("D:\\", "D:", root::DRIVE)]);
+        m.loading(1, "S3");
+        m.set(1, "AWS S3".into(), Some("/".into()), vec![Root::new("/work", "Work", root::NETWORK), Root::new("/home", "Home", root::NETWORK)]);
+        m.loading(3, "SFTP");
+        m.set(3, "SFTP".into(), Some("/".into()), vec![]);
+        with_bookmarks(&mut m, &[("Projects", None)], false, None);
+        m.open(0, Rect::NOTHING, (0, "D:\\Photos".into()), false, true, false);
+        m
+    }
+
+    #[test]
+    fn only_the_current_node_starts_expanded() {
+        let m = tree();
+        assert_eq!(
+            m.all().collect::<Vec<_>>(),
+            [Row::Heading(0), Row::Place(0, 0), Row::Place(0, 1), Row::Heading(1), Row::Heading(2), Row::BookmarksHeading]
+        );
+        assert_eq!(lit_path(&m).as_deref(), Some("D:\\"));
+        assert!(!m.has_children(Node::Plugin(3)), "an empty plugin has nothing to expand, and no \"Nothing here\"");
+    }
+
+    #[test]
+    fn arrows_expand_collapse_and_move_between_nodes_and_rows() {
+        let mut m = tree();
+        m.left();
+        assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::Heading(0)), "← from a place: its node");
+        m.left();
+        assert_eq!(m.all().collect::<Vec<_>>(), [Row::Heading(0), Row::Heading(1), Row::Heading(2), Row::BookmarksHeading], "← on a node: collapsed");
+        m.step(1);
+        m.right();
+        assert!(m.is_expanded(Node::Plugin(1)), "→ on a node: expanded");
+        m.right();
+        assert_eq!(lit_path(&m).as_deref(), Some("/work"), "→ again: its first row");
+        m.toggle(Node::Plugin(1));
+        assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::Heading(1)), "collapsing moves the light to the node");
+        m.step(isize::MAX);
+        assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::BookmarksHeading));
+        m.right();
+        assert!(m.is_open() && m.is_expanded(Node::Bookmarks), "→ on Bookmarks expands it");
+        assert!(matches!(m.enter(Row::Heading(2), false), Some(DriveAction::Go { plugin: 3, .. })), "Enter on a plugin with a root opens it");
+    }
+
+    #[test]
+    fn a_letter_finds_places_in_collapsed_nodes() {
+        let mut m = tree();
+        assert!(matches!(m.letter('w').and_then(|at| m.go(at, false)), Some(DriveAction::Go { plugin: 1, path, .. }) if path == "/work"));
+        let mut m = tree();
+        m.toggle(Node::Plugin(0));
+        assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::Heading(0)));
+        assert!(m.letter('d').is_none(), "Drives and D: start with d: the next is lit");
+        assert_eq!(lit_path(&m).as_deref(), Some("D:\\"));
+        assert!(m.is_expanded(Node::Plugin(0)), "its node opens to show it");
+    }
+
+    #[test]
+    fn clicking_a_chevron_expands_without_choosing() {
+        let ctx = Context::default();
+        let theme = Theme::light();
+        let mut m = tree();
+        let mut chevron = None;
+        let mut actions = Vec::new();
+        for frame in 0..6 {
+            let events = match (frame, chevron) {
+                (3, Some(p)) => vec![egui::Event::PointerMoved(p)],
+                (4 | 5, Some(p)) => vec![egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: frame == 4, modifiers: Default::default() }],
+                _ => vec![],
+            };
+            let output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                events, ..Default::default()
+            }, |ui| { actions.extend(m.show(ui.ctx(), &theme)); });
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    if text.galley.text() == "AWS S3" && chevron.is_none() {
+                        chevron = Some(pos2(text.pos.x - 33.0, text.pos.y + text.galley.size().y / 2.0));
+                    }
+                    assert_ne!(text.galley.text(), "Nothing here");
+                }
+            }
+            output.drop_without_applying_deltas();
+        }
+        assert!(!actions.iter().any(|a| matches!(a, DriveAction::Go { .. })), "the chevron doesn't open the root");
+        assert!(m.is_open() && m.is_expanded(Node::Plugin(1)));
+    }
+
+    #[test]
+    fn the_current_place_is_lit_when_it_arrives_after_opening() {
+        let mut m = DriveMenu::default();
+        with_bookmarks(&mut m, &[("Projects", None)], true, None);
+        // The first opening: nothing listed yet.
+        m.open(0, Rect::NOTHING, (3, "/server/home/me".into()), false, false, false);
+        m.loading(0, "Local files");
+        m.loading(3, "SFTP");
+        m.set(0, "Drives".into(), Some(String::new()), vec![Root::new("C:\\", "C:", root::DRIVE)]);
+        assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::Heading(1)), "SFTP not listed yet: its node");
+        m.set(3, "SFTP".into(), Some(String::new()), vec![Root::new("/alpha", "alpha", root::NETWORK), Root::new("/server", "server", root::NETWORK)]);
+        assert_eq!(lit_path(&m).as_deref(), Some("/server"), "then its place, not the node or the first");
+        m.step(-1);
+        m.set(3, "SFTP".into(), Some(String::new()), vec![Root::new("/alpha", "alpha", root::NETWORK), Root::new("/server", "server", root::NETWORK)]);
+        assert_eq!(lit_path(&m).as_deref(), Some("/alpha"), "moved by the keys: it stays");
+    }
+
+    #[test]
+    fn in_the_bookmarks_location_its_node_is_expanded_and_lit() {
+        let mut m = tree();
+        m.open(0, Rect::NOTHING, (4, String::new()), false, true, false);
+        m.in_bookmarks();
+        assert!(m.is_expanded(Node::Bookmarks) && !m.is_expanded(Node::Plugin(0)));
+        assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::BookmarksHeading));
+        m.set(1, "AWS S3".into(), Some("/".into()), vec![Root::new("/work", "Work", root::NETWORK)]);
+        assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::BookmarksHeading), "places arriving keep it lit");
     }
 }
+

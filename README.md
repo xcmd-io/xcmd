@@ -1004,25 +1004,39 @@ current tab left / right, and the palette has *Move tab to other panel*.
 
 ## Drives
 
-Right after a tab strip's **+** is **▾**, as in Windows Terminal: it opens
-a menu of the places to start from, grouped under a heading per plugin.
+The icon at the left of a panel's path is a button: it opens a menu of the
+places to start from, and the place you choose is shown in the panel's
+current tab. Right after a tab strip's **+**
+is **▾**, as in Windows Terminal: it opens the same menu, but the place you
+choose opens in a new tab.
+
+The menu is a tree: a node per plugin, and **Bookmarks** last (see
+[Bookmarks](#bookmarks)). Only the node
+the panel is in starts expanded; click a node's chevron (or press `→` / `←`)
+to expand or collapse it. A plugin with no places has no chevron, and one
+that failed to answer shows its error beside its name.
 The local plugin offers the drives on Windows (`C:\` *Windows*,
 `D:\` *USB Drive*, `Z:\` *\\nas\share*…); on Linux and macOS `/`, the home
 folder and mounted volumes. The S3 plugin offers AWS profiles, and SFTP
-offers saved connections. Select the **Drives**, **AWS S3**, or **SFTP**
-heading to open that plugin's root, even when its list is empty. `Alt+F1` and
-`Alt+F2` open the menu of the left and right panel, as in Total Commander.
+offers saved connections. Click the name of the **Drives**, **AWS S3**, or
+**SFTP** node (or press `Enter` on it) to open that plugin's root, even when
+its list is empty. `Alt+F1` and
+`Alt+F2` open the menu of the left and right panel under the path's icon, as
+in Total Commander.
 These roots use the empty path; their tabs show the same names and icons as
 their menu headings (drive, bucket, and terminal, respectively).
 The menu grows to fit its entries, up to the available window height below
 the pane header; longer lists scroll.
 Hover over a shortened name or label to see its full text.
 
-The place the panel is in has a dot and is lit when the menu opens. `↑`
-`↓` `Home` `End` move, `Enter` (or a click) shows the place in the
-panel's current tab; `Ctrl+Enter`, `Ctrl+click` or a middle-click opens it
-in a new tab. Typing the first letter of a name chooses it at once (`d`
-for `D:\`); if several start with it, each press lights the next. `Esc`,
+The place the panel is in is lit when the menu opens. `↑` `↓` `Home` `End` move through the rows
+shown, `→` on an expanded node goes to its first row and `←` on a row goes
+back to its node; `Enter` (or a click) chooses the place: in the
+current tab when the menu came from the path's icon, in a new tab when it
+came from ▾. `Ctrl+Enter` or `Ctrl+click` does the other; a middle-click
+always opens a new tab. Typing the first letter of a name chooses it at once (`d`
+for `D:\`), even in a collapsed node; if several start with it, each press
+lights the next, expanding its node. `Esc`,
 `Tab` or a click elsewhere closes the menu. The places are asked for again
 each time it opens (a stick may have been plugged in), and what was there
 before is shown meanwhile. `Shift+Enter` shows the lit place in the other
@@ -1036,14 +1050,25 @@ under **Bookmarks**, each with where it is. `Ctrl+D` opens the menu with the fir
 bookmark lit, as Total Commander's directory hotlist does; choose one as you
 would a drive, by letter, with the arrows, or with a click.
 
-To bookmark the folder a panel shows, press `Ctrl+Shift+D` or choose
-**Bookmark this folder** at the end of the menu's bookmarks; it is named after
-the folder. For a folder that already has a bookmark, the same key and row
-remove it. In the menu, `F2` renames the lit bookmark, `Delete` removes it,
-and `Alt+↑` / `Alt+↓` move it. Settings → **Bookmarks** lists them all, to
-rename, reorder or remove them, and the command palette has *Go to bookmark: …*
-for each. A bookmark whose plugin isn't available is shown dimmed and says
-why. Folders inside archives can't be bookmarked.
+To add one, press `Ctrl+Shift+D` or choose **Add bookmark…** at the end of
+the menu's bookmarks: a form asks for its **Name**, its **Plugin** (with
+that plugin's icon) and its **Folder**, filled in with the folder the panel
+shows and its plugin. The name follows the folder (its last part) until you
+type one.
+
+Choose the name of the **Bookmarks** node (or press `Enter` on it) to open
+the **Bookmarks** location in the tab: a folder per bookmark, with where it
+is, in the bookmarks' own order (no column is sorted). A click on a header
+sorts by that column, as anywhere; on **Name** a third click goes back to
+the bookmarks' own order (A to Z, Z to A, your order). `Alt+↑` / `Alt+↓` move the bookmark at
+the cursor up or down the list (sorted by a column, the list goes back to
+the bookmarks' order so you see the move). There `Enter` goes to a bookmark (in the same tab; `Alt+←` comes back),
+`F2` opens it in the same form, to change its name, plugin or folder,
+`F8` or `Delete` removes it (only the bookmark, no folder),
+and `F7` adds one, filled in with the other panel's folder. Commands for
+files (copy, view, edit…) don't apply there. The command palette has *Go to bookmark:
+…* for each. A bookmark whose plugin isn't available is shown dimmed and
+says why. Folders inside archives can't be bookmarked.
 
 Bookmarks are kept in the settings file, in order, as `[[app.bookmarks]]`
 tables with a `name`, a `plugin` (`local`, `s3`, `sftp`) and a `path`.
@@ -1611,8 +1636,9 @@ commit errors may require inspecting the source.
 | `Alt+←` / `Alt+→`, mouse back / forward buttons | Back / forward in the tab's history |
 | `Tab`                       | Switch panel                   |
 | `Ctrl+L`, double-click address | Go to path (also `~/…` and paths relative to the current folder) |
-| `Alt+F1` / `Alt+F2`, ▾ after + | Drives and places of the left / right panel |
-| `Ctrl+D` / `Ctrl+Shift+D`    | Bookmarks / bookmark this folder (or remove its bookmark) |
+| `Alt+F1` / `Alt+F2`, path's icon | Drives and places of the left / right panel (current tab) |
+| ▾ after +                   | Drives and places, in a new tab |
+| `Ctrl+D` / `Ctrl+Shift+D`    | Bookmarks / add bookmark… |
 | `Ctrl+R`                    | Refresh                        |
 | `F5`                        | Copy to the other panel        |
 | `F6`                        | Move to the other panel        |

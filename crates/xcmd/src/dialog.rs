@@ -407,13 +407,7 @@ pub fn text_field(
 ) -> Response {
     let ctx = ui.ctx().clone();
     let focused = ctx.memory(|m| m.has_focus(id));
-    let (border, width) = if focused { (theme.accent, 1.5_f32) } else { (theme.border, 1.0_f32) };
-    egui::Frame::NONE
-        .fill(theme.panel)
-        .stroke(Stroke::new(width, border))
-        .corner_radius(6)
-        .inner_margin(Margin::symmetric(9, 7))
-        .show(ui, |ui| {
+    field_box(ui, theme, focused, |ui| {
             let out = egui::TextEdit::singleline(text)
                 .id(id)
                 .font(FontId::proportional(14.0))
@@ -430,7 +424,22 @@ pub fn text_field(
             }
             out.response.response
         })
-        .inner
+}
+
+/// A text field's box, as the dialogs draw it: filled, with a border that
+/// is the accent's (and thicker) while it has the keyboard. The border is
+/// painted over the box, not counted in its size, so the keyboard going
+/// from field to field never moves anything.
+pub fn field_box<R>(ui: &mut Ui, theme: &Theme, focused: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let shown = egui::Frame::NONE
+        .fill(theme.panel)
+        .corner_radius(6)
+        // The margin inside, and room for a 1-point border (as the box had).
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, add);
+    let stroke = if focused { Stroke::new(1.5_f32, theme.accent) } else { Stroke::new(1.0_f32, theme.border) };
+    ui.painter().rect_stroke(shown.response.rect, 6.0, stroke, egui::StrokeKind::Inside);
+    shown.inner
 }
 
 /// The file or folder a dialog acts on, in full: an inset box with its

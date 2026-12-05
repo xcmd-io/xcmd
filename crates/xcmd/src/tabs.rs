@@ -51,7 +51,7 @@ const PAD_L: f32 = 12.0;
 /// Icon width plus the gap before the label.
 const ICON: f32 = 14.0 + 7.0;
 const CLOSE: f32 = 16.0;
-/// Width of ▾ (the drive menu), right after "+" and as wide, as in
+/// Width of ▾ (the drive menu, for a new tab), right after "+" and as wide, as in
 /// Windows Terminal.
 const DROP_W: f32 = BAR_H;
 const PAD_R: f32 = 6.0;
@@ -170,7 +170,7 @@ pub enum TabAction {
     MoveToOther { from: usize, to: usize },
     /// Dragged items were dropped onto this tab: into its folder.
     Drop(usize),
-    /// ▾ after "+": the drive menu.
+    /// ▾ after "+": the drive menu, to open a place in a new tab.
     Drives,
 }
 
@@ -569,7 +569,8 @@ pub fn tab_bar(
         plus.on_hover_text("New tab");
     }
 
-    // ▾: the drive menu.
+    // ▾: the drive menu, to open a place in a new tab (as in Windows
+    // Terminal, where ▾ lists the profiles to open a new tab with).
     let drop_rect = Rect::from_min_size(pos2(plus_rect.right(), outer.top()), vec2(DROP_W, BAR_H));
     let menu = ui.interact(drop_rect, Id::unique(("xcmd-tab-drives", side)), CLICK);
     let painter = ui.painter_at(drop_rect);
@@ -582,11 +583,9 @@ pub fn tab_bar(
     let stroke = Stroke::new(1.4_f32, color);
     painter.line_segment([c + vec2(-3.5, -1.75), c + vec2(0.0, 1.75)], stroke);
     painter.line_segment([c + vec2(0.0, 1.75), c + vec2(3.5, -1.75)], stroke);
-    let keys = if side == 0 { "Alt+F1" } else { "Alt+F2" };
     ctx.accesskit_node_builder(menu.id, |b| {
         b.set_role(accesskit::Role::Button);
-        b.set_label("Drives and places");
-        b.set_keyboard_shortcut(keys);
+        b.set_label("New tab at a drive or place");
         b.set_expanded(drives_open);
         b.set_bounds(ak_rect(drop_rect));
         b.add_action(accesskit::Action::Click);
@@ -595,7 +594,7 @@ pub fn tab_bar(
         actions.push(TabAction::Drives);
     }
     if hover && menu.hovered() && !drives_open {
-        menu.on_hover_text(format!("Drives and places ({keys})"));
+        menu.on_hover_text("New tab at a drive or place");
     }
     TabBar { actions, attached, current_target, drives_button: drop_rect }
 }
@@ -799,6 +798,10 @@ pub(crate) fn drive_icon(p: &egui::Painter, c: egui::Pos2, color: egui::Color32)
     p.hline(body.left() + 2.5..=body.left() + 6.5, body.center().y, Stroke::new(1.0_f32, color.gamma_multiply(0.7)));
 }
 
+/// The icon name of the app's own Bookmarks location (plugins use those of
+/// `xcmd_protocol::root_icon`).
+pub(crate) const BOOKMARK_ICON: &str = "bookmark";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RootIcon {
     Drive,
@@ -813,6 +816,7 @@ impl RootIcon {
         match name {
             Some(xcmd_protocol::root_icon::BUCKET) => Self::Bucket,
             Some(xcmd_protocol::root_icon::TERMINAL) => Self::Terminal,
+            Some(BOOKMARK_ICON) => Self::Bookmark,
             _ => Self::Drive,
         }
     }

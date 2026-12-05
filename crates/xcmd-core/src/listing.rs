@@ -119,6 +119,8 @@ pub struct Row {
     /// A folder's size, added up by the plugin (`size`): shown in its Size
     /// column. Kept while the folder is read again.
     pub folder_size: Option<FolderSize>,
+    /// When it arrived, in the last read (the order of [`AS_LISTED`]).
+    pub listed: usize,
 }
 
 /// What is in a folder, as the plugin added it up.
@@ -145,7 +147,7 @@ impl FolderSize {
 impl Row {
     fn new(entry: Entry, fresh: bool) -> Self {
         let key = entry.name.to_lowercase();
-        Row { entry, key, details: None, fresh, folder_size: None }
+        Row { entry, key, details: None, fresh, folder_size: None, listed: 0 }
     }
 
     pub fn detail(&self, key: &str) -> Option<&Value> {
@@ -157,6 +159,10 @@ impl Row {
         split_ext(&self.key, self.entry.is_dir()).1
     }
 }
+
+/// The sort key of "as listed": the items in the order they were read,
+/// sorted by no column (no header shows it). No column's key can be it.
+pub const AS_LISTED: &str = "-";
 
 /// Sort order: a column (by key) and a direction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +178,11 @@ impl Default for Sort {
 }
 
 impl Sort {
+    /// The items in the order they were read ([`AS_LISTED`]).
+    pub fn as_listed() -> Self {
+        Sort { column: AS_LISTED.into(), descending: false }
+    }
+
     /// Clicking the same column again flips the direction.
     pub fn toggled(&self, column: &str) -> Sort {
         if self.column == column {
@@ -227,6 +238,8 @@ pub struct Listing {
     /// Changes each time the view is rebuilt, so what was worked out from
     /// view positions (compare mode's pairs) knows when to work it out again.
     generation: u64,
+    /// The next item read gets this place (`Row::listed`).
+    arrivals: usize,
 }
 
 impl Listing {
@@ -261,7 +274,10 @@ impl Listing {
             cached: cached_flag,
             missing: false,
             generation: 0,
+            arrivals: 0,
         };
+        // Read again, the items take places after those kept from before.
+        l.arrivals = l.rows.iter().map(|r| r.listed + 1).max().unwrap_or(0);
         l.refresh_view();
         l
     }
@@ -395,6 +411,8 @@ impl Listing {
             return;
         }
         for e in items {
+            let listed = self.arrivals;
+            self.arrivals += 1;
             match self.index.get(&e.name) {
                 Some(&i) => {
                     let row = &mut self.rows[i];
@@ -408,10 +426,13 @@ impl Listing {
                     }
                     row.entry = e;
                     row.fresh = true;
+                    row.listed = listed;
                 }
                 None => {
                     self.index.insert(e.name.clone(), self.rows.len());
-                    self.rows.push(Row::new(e, true));
+                    let mut row = Row::new(e, true);
+                    row.listed = listed;
+                    self.rows.push(row);
                 }
             }
         }
@@ -647,6 +668,8 @@ fn drop_unfinished_sizes(rows: &mut [Row]) {
 enum SortBy {
     Name,
     Ext,
+    /// As read ([`AS_LISTED`]).
+    Listed,
     /// Any other column, by index; compared according to its type.
     Column(usize),
 }
@@ -659,6 +682,7 @@ impl SortBy {
                 ColumnType::Ext => SortBy::Ext,
                 _ => SortBy::Column(c),
             },
+            None if sort.column == AS_LISTED => SortBy::Listed,
             // Unknown key (e.g. another plugin's): by name.
             None if sort.column == "ext" => SortBy::Ext,
             None => SortBy::Name,
@@ -678,6 +702,7 @@ fn compare(a: &Row, b: &Row, by: &SortBy, columns: &Columns, descending: bool) -
     let primary = match *by {
         SortBy::Name => by_name(),
         SortBy::Ext => natural_cmp(a.ext(), b.ext()),
+        SortBy::Listed => a.listed.cmp(&b.listed),
         SortBy::Column(c) => compare_values(columns.value(a, c), columns.value(b, c)),
     };
     // The direction applies to the chosen column only: items equal in it
@@ -714,7 +739,8 @@ impl CrossSort {
     /// two rows compare the same way: the order is total.
     pub fn new(sort: &Sort, a: &Columns, b: &Columns) -> Self {
         let resolve = |c: &Columns| match SortBy::resolve(sort, c) {
-            SortBy::Name => CrossBy::Name,
+            // Two listings read apart have no one order: by name.
+            SortBy::Name | SortBy::Listed => CrossBy::Name,
             SortBy::Ext => CrossBy::Ext,
             SortBy::Column(_) => CrossBy::Value,
         };
@@ -889,6 +915,24 @@ mod tests {
         // Unknown column keys fall back to the name.
         assert_eq!(order(&mut l, sort("nope", false)), ["folder", "a.zip", "b.txt", "c.dll", "d.dll"]);
         assert_eq!(l.stats().bytes, 2022, "the size column is summed");
+    }
+
+    #[test]
+    fn as_listed_keeps_the_order_of_the_last_read() {
+        let mut l = Listing::new("/".into(), None, Sort::as_listed(), false, cols());
+        l.apply_items(vec![e("b", true, 0), e("c", true, 0), e("a", true, 0)]);
+        l.finish(None);
+        l.refresh_view();
+        assert_eq!(names(&l), ["b", "c", "a"]);
+        l.set_sort(Sort::default());
+        l.refresh_view();
+        assert_eq!(names(&l), ["a", "b", "c"]);
+        // Read again (from what it had) in another order: that order.
+        let mut l = Listing::new("/".into(), Some(l.into_cached()), Sort::as_listed(), false, cols());
+        l.apply_items(vec![e("a", true, 0), e("b", true, 0), e("c", true, 0)]);
+        l.finish(None);
+        l.refresh_view();
+        assert_eq!(names(&l), ["a", "b", "c"]);
     }
 
     #[test]

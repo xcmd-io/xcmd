@@ -70,6 +70,9 @@ pub enum PanelAction {
     Focus,
     /// Edit this panel's current path.
     GoTo,
+    /// The icon at the left of the path: open (or close) the drive menu,
+    /// to show another place in this tab.
+    Drives,
     /// Items dragged from a panel were dropped onto folder `dst` (this
     /// panel's folder, its parent, or a folder in it).
     Drop { dst: String, items: Arc<DragItems> },
@@ -301,6 +304,11 @@ pub struct Panel {
     /// Its surface and border are drawn by the app, joined to the quick
     /// view's beside it (see `joined_outline`).
     pub(crate) joined: bool,
+    /// Its drive menu is open from the path's icon: the icon is drawn
+    /// pressed.
+    pub(crate) drives_open: bool,
+    /// Where the path's icon is: the drive menu hangs from it.
+    pub(crate) drives_button: Rect,
     /// Files from another program are dragged over the panel: drawn as a
     /// drop target.
     pub external_drop: bool,
@@ -381,6 +389,8 @@ impl Panel {
             last_rect: Rect::NOTHING,
             attached: None,
             joined: false,
+            drives_open: false,
+            drives_button: Rect::NOTHING,
             external_drop: false,
             drop_target: false,
             tab_target: false,
@@ -1142,9 +1152,18 @@ impl Panel {
             pos2((header.right() - status_w - 12.0).max(header.left() + 1.0), header.bottom()),
         );
         let path_painter = painter.with_clip_rect(path_area);
+        // The icon is a button: the drive menu, to show another place in
+        // this tab (Alt+F1 / Alt+F2).
+        let icon_center = pos2(header.left() + 19.0, header.center().y);
+        let icon_rect = Rect::from_center_size(icon_center, vec2(28.0, 28.0));
+        self.drives_button = icon_rect;
+        let icon_hovered = hover && ui.rect_contains_pointer(icon_rect);
+        if self.drives_open || icon_hovered {
+            path_painter.rect_filled(icon_rect, 6.0, if self.drives_open { theme.selection } else { theme.hover });
+        }
         crate::tabs::root_icon(
             &path_painter,
-            pos2(header.left() + 19.0, header.center().y),
+            icon_center,
             theme.file_icon,
             crate::tabs::RootIcon::from_name(self.root_icon.as_deref()),
         );
@@ -1163,6 +1182,24 @@ impl Panel {
         }
         if cut {
             resp.on_hover_text(shown_path);
+        }
+        // After the path's area, so the icon takes its clicks.
+        let icon = ui.interact(icon_rect, Id::unique(("xcmd-path-drives", self.uid)), CLICK);
+        let keys = if idx == 0 { "Alt+F1" } else { "Alt+F2" };
+        let drives_open = self.drives_open;
+        ui.ctx().accesskit_node_builder(icon.id, |b| {
+            b.set_role(accesskit::Role::Button);
+            b.set_label("Drives and places");
+            b.set_keyboard_shortcut(keys);
+            b.set_expanded(drives_open);
+            b.set_bounds(ak_rect(icon_rect));
+            b.add_action(accesskit::Action::Click);
+        });
+        if icon.clicked() {
+            actions.push(PanelAction::Drives);
+        }
+        if hover && icon.hovered() && !drives_open {
+            icon.on_hover_text(format!("Drives and places ({keys})"));
         }
         let status_pos = pos2(header.right() - 12.0, header.center().y);
         if opening {
@@ -2948,6 +2985,7 @@ mod tests {
 
     #[test]
     fn double_clicking_address_opens_goto_but_status_does_not() {
+        // The icon is the drive menu's button: each click opens (or closes) it.
         for target in ["icon", "path", "blank", "status"] {
             let mut panel = panel_with(&[]);
             let ctx = egui::Context::default();
@@ -2983,7 +3021,9 @@ mod tests {
                     actions = panel.show(ui, 1, None, None, false, true, false, &Theme::light());
                 }).drop_without_applying_deltas();
                 let goto = actions.iter().any(|action| matches!(action, PanelAction::GoTo));
-                assert_eq!(goto, target != "status" && step == 4, "{target}, step {step}");
+                assert_eq!(goto, (target == "path" || target == "blank") && step == 4, "{target}, step {step}");
+                let drives = actions.iter().any(|action| matches!(action, PanelAction::Drives));
+                assert_eq!(drives, target == "icon" && (step == 2 || step == 4), "{target}, drives, step {step}");
             }
         }
     }
