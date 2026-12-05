@@ -535,12 +535,14 @@ impl Listing {
     pub fn finish(&mut self, parent: Option<String>) {
         let before = self.rows.len();
         self.rows.retain(|r| r.fresh);
-        if self.rows.len() != before {
-            self.rebuild_index();
-        }
         self.parent = parent;
         self.state = LoadState::Complete;
         self.dirty = true;
+        // Rows are gone: the view (positions in the rows) is made again at
+        // once, or it would point past them.
+        if self.rows.len() != before {
+            self.refresh_view();
+        }
     }
 
     /// Removes rows by name (an item renamed or deleted by an operation).
@@ -915,6 +917,20 @@ mod tests {
         // Unknown column keys fall back to the name.
         assert_eq!(order(&mut l, sort("nope", false)), ["folder", "a.zip", "b.txt", "c.dll", "d.dll"]);
         assert_eq!(l.stats().bytes, 2022, "the size column is summed");
+    }
+
+    #[test]
+    fn rows_gone_when_a_read_ends_leave_no_view_past_them() {
+        let mut l = Listing::new("/".into(), None, Sort::default(), false, cols());
+        l.apply_items(vec![e("a", false, 1), e("b", false, 1), e("c", false, 1)]);
+        l.finish(None);
+        l.refresh_view();
+        // Read again: "a" is gone.
+        let mut l = Listing::new("/".into(), Some(l.into_cached()), Sort::default(), false, cols());
+        l.apply_items(vec![e("b", false, 1), e("c", false, 1)]);
+        l.finish(None);
+        assert_eq!(l.len(), 2);
+        assert_eq!((0..3).map(|i| l.get(i).map(|r| r.entry.name.clone())).collect::<Vec<_>>(), [Some("b".into()), Some("c".into()), None]);
     }
 
     #[test]

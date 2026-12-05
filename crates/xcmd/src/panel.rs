@@ -534,6 +534,17 @@ impl Panel {
     }
 
     /// Re-sorts/filters the listing, keeping the cursor on the same item.
+    /// The read of its folder ended (`parent` as the plugin said): the
+    /// items not read again go, and the cursor stays on its item when that
+    /// is still there (else at its place).
+    pub fn finish_listing(&mut self, parent: Option<String>) {
+        let keep = if self.pending_select.is_none() && self.compare.is_none() { self.cursor_name() } else { None };
+        self.listing.finish(parent);
+        if let Some(name) = keep {
+            self.select_name(&name);
+        }
+    }
+
     pub fn refresh(&mut self) {
         // In compare mode the rows are the pairs, made again from the new
         // view by the app, which also keeps the cursor on its pair.
@@ -965,13 +976,15 @@ impl Panel {
     fn poll_find(&mut self) -> Option<Duration> {
         let r = self.results.as_mut()?;
         let (items, finished) = r.poll();
+        // Asked now: the search is the panel's, which finishing borrows.
+        let every = r.poll_every();
         if !items.is_empty() {
             self.listing.apply_items(items);
         }
         if finished {
-            self.listing.finish(None);
+            self.finish_listing(None);
         }
-        r.poll_every()
+        every
     }
 
     fn tick_listing(&mut self) -> Option<Duration> {
@@ -2922,6 +2935,32 @@ mod tests {
         listing.finish(Some("/".to_owned()));
         listing.refresh_view();
         Panel::new(1, listing, "/".to_owned())
+    }
+
+    #[test]
+    fn an_item_gone_when_the_folder_is_read_again_moves_no_cursor_past_the_list() {
+        let mut p = panel_with(&["a", "b", "c"]);
+        // Read again (Ctrl+R), with the cursor on the last item; "a" was
+        // deleted meanwhile.
+        let cached = p.listing.to_cached();
+        let columns = p.listing.columns().clone();
+        p.reset(Listing::new("/x".into(), Some(cached), Sort::default(), false, columns), None);
+        assert!(p.select_name("c"));
+        let entry = |n: &str| Entry { name: n.to_owned(), kind: Kind::File, hidden: false, link: false, values: Vec::new() };
+        p.listing.apply_items(vec![entry("b"), entry("c")]);
+        p.refresh();
+        p.finish_listing(Some("/".into()));
+        p.refresh();
+        assert_eq!(p.cursor_name().as_deref(), Some("c"), "on the same item");
+        // The item under the cursor gone: the cursor stays in the list.
+        let cached = p.listing.to_cached();
+        let columns = p.listing.columns().clone();
+        p.reset(Listing::new("/x".into(), Some(cached), Sort::default(), false, columns), None);
+        assert!(p.select_name("c"));
+        p.listing.apply_items(vec![entry("b")]);
+        p.finish_listing(Some("/".into()));
+        p.refresh();
+        assert_eq!(p.cursor_name().as_deref(), Some("b"));
     }
 
     #[test]

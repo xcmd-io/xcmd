@@ -3064,7 +3064,7 @@ impl XcmdApp {
                     if let Some(path) = path {
                         p.listing.path = path; // plugins without `location`
                     }
-                    p.listing.finish(parent);
+                    p.finish_listing(parent);
                     p.refresh();
                     // The rows stay in the panel; they go to the cache when it leaves.
                     if focused {
