@@ -5226,13 +5226,30 @@ impl XcmdApp {
         if let Some(o) = self.ops.iter().find(|o| o.plugin == plugin && o.dir == dir && o.names == names && !o.dlg.op.is_transfer()) {
             return o.win.focus(ctx);
         }
+        // A plugin's top level (SFTP's saved connections): what goes are
+        // entries of its list, named after it ("SFTP"), not folders.
+        let entries = p.is_plugin_list().then(|| p.display_path());
         let (title, dlg) = if let [(name, is_dir)] = &targets[..] {
-            let title = if trash { format!("Move {name} to the {TRASH}") } else { format!("Delete {name}") };
-            (title, OpDialog::new(Op::Delete { trash }, path::join(&dir, name, &p.sep), *is_dir, None))
+            let title = match &entries {
+                Some(_) => format!("Remove {name}"),
+                None if trash => format!("Move {name} to the {TRASH}"),
+                None => format!("Delete {name}"),
+            };
+            let shown = if entries.is_some() { name.clone() } else { path::join(&dir, name, &p.sep) };
+            (title, OpDialog::new(Op::Delete { trash }, shown, *is_dir, None))
         } else {
             let n = targets.len();
-            let title = if trash { format!("Move {n} items to the {TRASH}") } else { format!("Delete {n} items") };
-            (title, OpDialog::new(Op::Delete { trash }, dir.clone(), true, Some(Several::new(&targets))))
+            let title = match &entries {
+                Some(_) => format!("Remove {n} items"),
+                None if trash => format!("Move {n} items to the {TRASH}"),
+                None => format!("Delete {n} items"),
+            };
+            let shown = entries.clone().unwrap_or_else(|| dir.clone());
+            (title, OpDialog::new(Op::Delete { trash }, shown, true, Some(Several::new(&targets))))
+        };
+        let dlg = match entries {
+            Some(of) => dlg.removing_entries(of),
+            None => dlg,
         };
         let win = self.new_window(ctx, title);
         let folders: Vec<String> = targets.iter().filter(|(_, d)| *d).map(|(n, _)| n.clone()).collect();
@@ -6497,6 +6514,10 @@ impl XcmdApp {
                     self.active = side;
                     self.select_plugin_place(side, BOOKMARKS, String::new(), new_tab);
                 }
+                crate::drives::DriveAction::PluginAction { side, plugin, action, new_tab } => {
+                    self.active = side;
+                    self.run_root_action(side, plugin, action, new_tab, true);
+                }
             }
         }
     }
@@ -6516,10 +6537,6 @@ impl XcmdApp {
                     if !events.is_empty() {
                         error = terminal.input(&events).err();
                     }
-                }
-                crate::drives::DriveAction::PluginAction { side, plugin, action, new_tab } => {
-                    self.active = side;
-                    self.run_root_action(side, plugin, action, new_tab, true);
                 }
             }
             if released {

@@ -440,6 +440,9 @@ pub struct OpDialog {
     pub skipped: u64,
     /// Not started yet: other operations on these drives go first.
     pub waiting: Option<String>,
+    /// Delete: what goes are entries of a plugin's list (SFTP's saved
+    /// connections), named after it here; only they go, nothing they lead to.
+    pub entries_of: Option<String>,
     /// Give the default button the focus next frame.
     focus: bool,
     /// One of our buttons (or fields) had the keyboard focus last frame.
@@ -464,6 +467,7 @@ impl OpDialog {
             current: None,
             skipped: 0,
             waiting: None,
+            entries_of: None,
             focus: true,
             has_focus: false,
         }
@@ -476,6 +480,13 @@ impl OpDialog {
 
     pub fn with_pack(mut self, pack: PackForm) -> Self {
         self.pack = Some(pack);
+        self
+    }
+
+    /// Delete of entries of plugin `of`'s list (its top level): asked and
+    /// told as removing them from it, not as deleting folders.
+    pub fn removing_entries(mut self, of: String) -> Self {
+        self.entries_of = Some(of);
         self
     }
 
@@ -510,6 +521,9 @@ impl OpDialog {
                 Op::Pack => "pack".into(),
             };
             return format!("Waiting to {what}");
+        }
+        if self.entries_of.is_some() {
+            return "Removing".into();
         }
         match self.op {
             Op::Delete { trash: true } => format!("Moving to the {TRASH}"),
@@ -576,6 +590,36 @@ impl OpDialog {
         let mut action = None;
         match &mut self.stage {
             Stage::Confirm if self.dest.is_some() => action = self.transfer_form(ui, theme, own_window, &check),
+            Stage::Confirm if self.entries_of.is_some() => {
+                let of = self.entries_of.clone().unwrap_or_default();
+                let title = match &self.several {
+                    Some(s) => format!("Remove these {} from {of}?", s.dirs + s.files),
+                    None => format!("Remove this from {of}?"),
+                };
+                heading(ui, theme, &title);
+                self.target(ui, theme);
+                ui.add_space(10.0);
+                // What is lost (what the plugin saved for them) and what isn't.
+                let note = if self.several.is_some() {
+                    format!("What {of} saved for them goes and can't be restored; nothing they lead to is deleted.")
+                } else {
+                    format!("What {of} saved for it goes and can't be restored; nothing it leads to is deleted.")
+                };
+                ui.label(RichText::new(note).size(12.5).color(theme.muted));
+                ui.add_space(16.0);
+                // Red, as for what can't be undone.
+                let b = footer(ui, theme, own_window, &[Button::plain("Cancel"), Button::danger("Remove")]);
+                if self.focus {
+                    b[1].request_focus();
+                    self.focus = false;
+                }
+                self.has_focus = b.iter().any(|r| r.has_focus());
+                if b[0].clicked() {
+                    action = Some(OpAction::Close);
+                } else if b[1].clicked() {
+                    action = Some(OpAction::Start);
+                }
+            }
             Stage::Confirm => {
                 let this = match &self.several {
                     Some(s) => format!("these {}", s.what()),
