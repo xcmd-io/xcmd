@@ -2217,6 +2217,7 @@ pub async fn handle(
                 group: "AWS S3".into(),
                 path: Some(String::new()),
                 items,
+                actions: Vec::new(),
             });
             done(id, None, None, None);
             Ok(())
@@ -2280,7 +2281,7 @@ pub async fn handle(
         | Request::ContainerBegin { .. } | Request::ContainerCommit { .. }
         | Request::ContainerRead { .. } | Request::ContainerAbort { .. }
         | Request::ShellOpen { .. } | Request::ShellInput { .. } | Request::ShellResize { .. } | Request::ShellCd { .. }
-        | Request::SetMtime { .. } => Err(Failure::new(
+        | Request::SetMtime { .. } | Request::RootAction { .. } => Err(Failure::new(
             code::UNSUPPORTED,
             "Operation is not supported",
         )),

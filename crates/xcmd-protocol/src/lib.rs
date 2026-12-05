@@ -183,6 +183,36 @@ impl Root {
     }
 }
 
+/// Something a plugin offers to do from its node in the drive menu, as
+/// `roots` lists it: `{"id":"new","title":"New connection…"}`. Choosing it
+/// sends `root_action` with its `id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootAction {
+    /// What the plugin knows it by.
+    pub id: String,
+    /// What the menu shows (end it with … if it asks for more).
+    pub title: String,
+}
+
+impl RootAction {
+    pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
+        RootAction { id: id.into(), title: title.into() }
+    }
+
+    fn write_json(&self, out: &mut String) {
+        let mut o = ObjWriter::new(std::mem::take(out));
+        o.str("id", &self.id);
+        o.str("title", &self.title);
+        *out = o.finish();
+    }
+
+    fn from_json(v: &Json) -> Option<RootAction> {
+        let id = v.get("id")?.as_str()?.to_owned();
+        let title = v.get("title").and_then(Json::as_str).map_or_else(|| id.clone(), str::to_owned);
+        Some(RootAction { id, title })
+    }
+}
+
 /// Kinds of `ask` a plugin can send during a long operation. xcmd shows
 /// unknown kinds with the plugin's message and choices as they are.
 pub mod ask {
@@ -1000,6 +1030,12 @@ pub enum Request {
     /// `{"id":9,"op":"roots"}` — the places to start from (drives…), for
     /// the drive menu. Answered with `roots`, then `done`.
     Roots { id: u64 },
+    /// `{"id":11,"op":"root_action","action":"new"}` — do action `action`,
+    /// one of those `roots` listed (New connection…). The plugin may ask
+    /// with forms; answered with `done`, whose `path` (if any) is a place
+    /// to show (what it made), or `error` (`cancelled` when the user
+    /// cancelled one of its forms).
+    RootAction { id: u64, action: String },
     /// `{"id":10,"op":"size","path":"/home/me","names":["src","docs"]}` —
     /// adds up what is in the folders `names` of `path`. Answered with
     /// `size` messages, then `done`. With `"subfolders":true` (plugins
@@ -1061,6 +1097,7 @@ impl Request {
             | Request::Answer { id, .. }
             | Request::FormAnswer { id, .. }
             | Request::Roots { id }
+            | Request::RootAction { id, .. }
             | Request::Size { id, .. }
             | Request::Read { id, .. }
             | Request::WriteBegin { id, .. }
@@ -1184,6 +1221,10 @@ impl Request {
                 out.push('}');
             }
             Request::Roots { .. } => o.str("op", "roots"),
+            Request::RootAction { action, .. } => {
+                o.str("op", "root_action");
+                o.str("action", action);
+            }
             Request::Size { path, names, subfolders, .. } => {
                 o.str("op", "size");
                 o.str("path", path);
@@ -1383,6 +1424,7 @@ impl Request {
                 }
             },
             "roots" => Request::Roots { id },
+            "root_action" => Request::RootAction { id, action: s("action").ok_or("missing \"action\"")? },
             "size" => Request::Size {
                 id,
                 path: s("path").unwrap_or_default(),
@@ -1551,7 +1593,8 @@ pub enum Response {
     /// later one replaces it (the plugin may send a quick list first, then
     /// one with volume labels that take longer to read). Optional `path`
     /// makes the heading selectable, including when there are no places.
-    Roots { id: u64, group: String, path: Option<String>, items: Vec<Root> },
+    /// Optional `actions` (see [`RootAction`]) are shown after the places.
+    Roots { id: u64, group: String, path: Option<String>, items: Vec<Root>, actions: Vec<RootAction> },
     /// `{"id":10,"type":"size","name":"src","bytes":81920,"files":12,"folders":3,"complete":true}`
     /// — how much is in folder `name` of a `size` request: the total so
     /// far while it is being added up, then (`complete`) the whole.
@@ -1813,7 +1856,7 @@ impl Response {
                 }
                 out.push(']');
             }
-            Response::Roots { group, path, items, .. } => {
+            Response::Roots { group, path, items, actions, .. } => {
                 o.str("type", "roots");
                 o.str("group", group);
                 if let Some(path) = path { o.str("path", path); }
@@ -1826,6 +1869,17 @@ impl Response {
                     r.write_json(out);
                 }
                 out.push(']');
+                if !actions.is_empty() {
+                    let out = o.key("actions");
+                    out.push('[');
+                    for (i, a) in actions.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        a.write_json(out);
+                    }
+                    out.push(']');
+                }
             }
             Response::Size { name, bytes, files, folders, complete, partial, .. } => {
                 o.str("type", "size");
@@ -2070,6 +2124,7 @@ impl Response {
                 group: s("group").unwrap_or_default(),
                 path: s("path"),
                 items: v.get("items").and_then(Json::as_array).unwrap_or_default().iter().filter_map(Root::from_json).collect(),
+                actions: v.get("actions").and_then(Json::as_array).unwrap_or_default().iter().filter_map(RootAction::from_json).collect(),
             },
             "error" => Response::Error {
                 id,
@@ -2204,6 +2259,7 @@ mod tests {
             Request::Delete { id: 6, path: "/x".into(), names: vec![], trash: false },
             Request::Answer { id: 7, target: 6, q: 1, choice: "skip".into(), all: true },
             Request::Roots { id: 9 },
+            Request::RootAction { id: 11, action: "new".into() },
             Request::Size { id: 10, path: "/x".into(), names: vec!["a".into(), "b c".into()], subfolders: None },
             Request::Size { id: 10, path: "/x".into(), names: vec!["a".into()], subfolders: Some(SubSizes::default()) },
             Request::Size { id: 10, path: "/x".into(), names: vec![], subfolders: Some(SubSizes { max_depth: 0, min_bytes: 0, max_reported: 5 }) },
@@ -2320,6 +2376,18 @@ mod tests {
         assert!(Request::from_line(r#"{"id":1,"op":"write_chunk","offset":-1,"data":"AA=="}"#).is_err());
         assert!(Request::from_line(r#"{"id":1,"op":"remove_if_revision","path":"/x","revision":""}"#).is_err());
         assert!(Response::from_line(r#"{"id":1,"type":"write_ready","offset":-1}"#).is_err());
+    }
+
+    #[test]
+    fn roots_with_actions() {
+        let line = r#"{"id":9,"type":"roots","group":"SFTP","items":[],"actions":[{"id":"new","title":"New connection…"},{"id":"bare"},{"title":"no id"}]}"#;
+        let Response::Roots { actions, .. } = Response::from_line(line).unwrap() else { panic!() };
+        assert_eq!(actions, [RootAction::new("new", "New connection…"), RootAction::new("bare", "bare")], "an action without an id is left out");
+        let Response::Roots { actions, .. } = Response::from_line(r#"{"id":9,"type":"roots","group":"G","items":[]}"#).unwrap() else { panic!() };
+        assert!(actions.is_empty(), "none: as before");
+        assert!(!Response::Roots { id: 9, group: "G".into(), path: None, items: vec![], actions: vec![] }.to_line().contains("actions"));
+        assert_eq!(Request::from_line(r#"{"id":11,"op":"root_action","action":"new"}"#).unwrap(), Request::RootAction { id: 11, action: "new".into() });
+        assert!(Request::from_line(r#"{"id":11,"op":"root_action"}"#).is_err());
     }
 
     #[test]
@@ -2442,9 +2510,10 @@ mod tests {
                     Root { label: Some("Windows".into()), ..Root::new("C:\\", "C:", root::DRIVE) },
                     Root { path: "\\\\nas\\share".into(), name: "share".into(), label: None, kind: None },
                 ],
+                actions: vec![],
             },
-            Response::Roots { id: 9, group: "SFTP".into(), path: Some("/".into()), items: vec![] },
-            Response::Roots { id: 9, group: String::new(), path: None, items: vec![] },
+            Response::Roots { id: 9, group: "SFTP".into(), path: Some("/".into()), items: vec![], actions: vec![RootAction::new("new", "New connection…")] },
+            Response::Roots { id: 9, group: String::new(), path: None, items: vec![], actions: vec![] },
             Response::Size { id: 10, name: "src".into(), bytes: 81920, files: 12, folders: 3, complete: true, partial: false },
             Response::Size { id: 10, name: "a b".into(), bytes: 0, files: 0, folders: 0, complete: false, partial: false },
             Response::Size { id: 10, name: "c".into(), bytes: 1, files: 1, folders: 0, complete: true, partial: true },

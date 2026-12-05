@@ -206,45 +206,60 @@ pub async fn create(name: &str, job: &mut Job) -> Result<()> {
     if load()?.contains_key(name) {
         return Err(Failure::new(code::EXISTS, "Connection name already exists"));
     }
+    ask_new(Some(name), job).await.map(|_| ())
+}
+
+/// New connection… from the drive menu: the form asks for its name too
+/// (checked as F7's is: a name the connections root takes, not one taken).
+/// Returns the name.
+pub async fn create_from_form(job: &mut Job) -> Result<String> {
+    ask_new(None, job).await
+}
+
+/// Asks for a new connection's host, port and user (and, without `name`,
+/// its name) until they are valid or the form is cancelled, and saves it.
+async fn ask_new(name: Option<&str>, job: &mut Job) -> Result<String> {
     let mut values = BTreeMap::from([
+        ("name".into(), String::new()),
         ("host".into(), String::new()),
         ("port".into(), "22".into()),
         ("username".into(), String::new()),
     ]);
-    let mut message = format!(
-        "Connection: {name}\nThe password is requested when connecting, and saved only in the OS credential store."
-    );
+    let note = "The password is requested when connecting, and saved only in the OS credential store.";
+    let mut message = match name {
+        Some(name) => format!("Connection: {name}\n{note}"),
+        None => note.to_owned(),
+    };
     loop {
+        let mut fields = Vec::new();
+        if name.is_none() {
+            fields.push(field("name", "Name", &values["name"]));
+        }
+        fields.push(field("host", "Hostname", &values["host"]));
+        fields.push(field("port", "Port", &values["port"]));
+        fields.push(field("username", "Username", &values["username"]));
         let answer = job
-            .form(
-                "New SFTP connection",
-                message,
-                vec![
-                    field("host", "Hostname", &values["host"]),
-                    field("port", "Port", &values["port"]),
-                    field("username", "Username", &values["username"]),
-                ],
-                vec![Choice::new("save", "Save")],
-            )
+            .form("New SFTP connection", message.clone(), fields, vec![Choice::new("save", "Save")])
             .await?;
         if answer.choice != "save" {
             return Err(Failure::new(code::CANCELLED, "Cancelled"));
         }
-        values = ["host", "port", "username"]
+        values = ["name", "host", "port", "username"]
             .into_iter()
-            .map(|key| {
-                (
-                    key.to_owned(),
-                    answer
-                        .values
-                        .get(key)
-                        .cloned()
-                        .unwrap_or_default()
-                        .trim()
-                        .to_owned(),
-                )
-            })
+            .map(|key| (key.to_owned(), answer.values.get(key).cloned().unwrap_or_default().trim().to_owned()))
             .collect();
+        let chosen = name.map_or_else(|| values["name"].clone(), str::to_owned);
+        if name.is_none() {
+            // The name asked for here: refused names ask again, with why.
+            if let Err(error) = validate_name(&chosen) {
+                message = format!("{}\n{note}", error.message);
+                continue;
+            }
+            if load()?.contains_key(&chosen) {
+                message = format!("A connection named “{chosen}” exists already.\n{note}");
+                continue;
+            }
+        }
         let connection = Connection {
             host: values["host"].clone(),
             port: values["port"].parse().unwrap_or(0),
@@ -252,7 +267,10 @@ pub async fn create(name: &str, job: &mut Job) -> Result<()> {
             host_key: None,
         };
         match connection.validate() {
-            Ok(()) => return insert(name, &connection),
+            Ok(()) => {
+                insert(&chosen, &connection)?;
+                return Ok(chosen);
+            }
             Err(error) => message = error.message,
         }
     }

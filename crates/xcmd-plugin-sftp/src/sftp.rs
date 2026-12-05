@@ -17,6 +17,9 @@ use xcmd_protocol::{
 };
 
 use crate::connections::{self, Connection};
+
+/// The drive menu's New connection… (`root_action`).
+const NEW_CONNECTION: &str = "new-connection";
 use crate::{send, Failure, Job, Result};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -824,6 +827,7 @@ pub async fn handle(
                     .into_keys()
                     .map(|name| Root::new(format!("/{name}"), name, xcmd_protocol::root::NETWORK))
                     .collect(),
+                actions: vec![xcmd_protocol::RootAction::new(NEW_CONNECTION, "New connection…")],
             });
             done(id, None, None);
             return Ok(());
@@ -852,6 +856,15 @@ pub async fn handle(
             send(Response::Items { id, items: entries });
             done(id, Some(String::new()), None);
             return Ok(());
+        }
+        // New connection… from the drive menu: made, then shown.
+        Request::RootAction { action, .. } if action == NEW_CONNECTION => {
+            let name = connections::create_from_form(job).await?;
+            done(id, Some(format!("/{name}")), None);
+            return Ok(());
+        }
+        Request::RootAction { action, .. } => {
+            return Err(Failure::new(code::UNSUPPORTED, format!("Unknown action {action:?}")));
         }
         Request::Mkdir { path, name, .. } if normalize(path, None)?.is_empty() => {
             connections::create(name, job).await?;

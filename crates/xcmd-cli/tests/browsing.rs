@@ -623,6 +623,7 @@ fn plugin_fixture() {
                         Root::new("/azure", "Azure", "network"),
                         Root::new("/beta", "Beta", "network"),
                     ],
+                    actions: Vec::new(),
                 },
                 Response::Done {
                     id,

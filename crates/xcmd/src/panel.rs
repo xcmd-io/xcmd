@@ -1037,6 +1037,13 @@ impl Panel {
         self.local_paths = info.local;
     }
 
+    /// It shows a plugin's top level (SFTP's saved connections, S3's
+    /// profiles): entries of the plugin's list, not folders. (A local
+    /// plugin's is its drives; an archive's top is `/`.)
+    pub fn is_plugin_list(&self) -> bool {
+        !self.local_paths && self.listing.path.is_empty()
+    }
+
     pub fn is_drives(&self) -> bool {
         self.local_paths && self.listing.path.is_empty()
     }

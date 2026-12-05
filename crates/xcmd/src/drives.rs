@@ -15,7 +15,7 @@
 use eframe::egui::{
     self, accesskit, pos2, vec2, Context, FontId, Id, Key, Margin, Modifiers, Order, Rect, Sense, Stroke,
 };
-use xcmd_protocol::Root;
+use xcmd_protocol::{Root, RootAction};
 
 use crate::theme::Theme;
 
@@ -34,6 +34,9 @@ struct Group {
     icon: crate::tabs::RootIcon,
     path: Option<String>,
     places: Vec<Root>,
+    /// What the plugin offers to do from its node (New connection…),
+    /// shown after its places.
+    actions: Vec<RootAction>,
     state: State,
 }
 
@@ -59,6 +62,8 @@ enum Row {
     /// The Bookmarks node.
     BookmarksHeading,
     Place(usize, usize),
+    /// An action of a plugin's node (group, action).
+    Action(usize, usize),
     /// A bookmark, by index.
     Bookmark(usize),
     /// "Add bookmark…", after the bookmarks.
@@ -113,6 +118,9 @@ pub enum DriveAction {
     /// Show the Bookmarks location (where they are renamed and removed) in
     /// the side's current tab, or a new one.
     OpenBookmarks { side: usize, new_tab: bool },
+    /// Do `action` of `plugin` (New connection…); what it makes is shown
+    /// in the side's current tab, or a new one.
+    PluginAction { side: usize, plugin: usize, action: String, new_tab: bool },
 }
 
 #[derive(Default)]
@@ -204,7 +212,7 @@ impl DriveMenu {
         match self.groups.iter_mut().find(|g| g.plugin == plugin) {
             Some(g) => g.state = State::Loading,
             None => {
-                self.groups.push(Group { plugin, name: name.to_owned(), icon: crate::tabs::RootIcon::Drive, path: None, places: Vec::new(), state: State::Loading });
+                self.groups.push(Group { plugin, name: name.to_owned(), icon: crate::tabs::RootIcon::Drive, path: None, places: Vec::new(), actions: Vec::new(), state: State::Loading });
                 self.groups.sort_by_key(|g| g.plugin);
             }
         }
@@ -219,12 +227,12 @@ impl DriveMenu {
     /// Its places (each answer replaces the last).
     pub fn set(&mut self, plugin: usize, heading: String, path: Option<String>, places: Vec<Root>) {
         // A bookmark (or the toggle row) lit stays lit: plugins' places don't move it.
-        let keep = matches!(self.open.as_ref().and_then(|o| o.lit), Some(Row::BookmarksHeading | Row::Bookmark(_) | Row::Toggle));
+        let keep = matches!(self.open.as_ref().and_then(|o| o.lit), Some(Row::BookmarksHeading | Row::Bookmark(_) | Row::Toggle | Row::Action(..)));
         let lit_place = self.open.as_ref().and_then(|o| o.lit)
             .and_then(|row| match row {
                 Row::Heading(g) => Some((self.groups.get(g)?.plugin, None)),
                 Row::Place(g, p) => Some((self.groups.get(g)?.plugin, Some(self.groups.get(g)?.places.get(p)?.path.clone()))),
-                Row::BookmarksHeading | Row::Bookmark(_) | Row::Toggle => None,
+                Row::Action(..) | Row::BookmarksHeading | Row::Bookmark(_) | Row::Toggle => None,
             });
         if let Some(g) = self.groups.iter_mut().find(|g| g.plugin == plugin) {
             if !heading.is_empty() {
@@ -259,6 +267,20 @@ impl DriveMenu {
                 }
             }
             _ => self.light_current(),
+        }
+    }
+
+    /// What plugin `plugin` offers to do from its node (each answer
+    /// replaces the last; none: as before).
+    pub fn set_actions(&mut self, plugin: usize, actions: Vec<RootAction>) {
+        let Some(gi) = self.groups.iter().position(|g| g.plugin == plugin) else { return };
+        let n = actions.len();
+        self.groups[gi].actions = actions;
+        // An action lit that is no longer there: its node.
+        if let Some(o) = self.open.as_mut() {
+            if matches!(o.lit, Some(Row::Action(g, a)) if g == gi && a >= n) {
+                o.lit = Some(Row::Heading(gi));
+            }
         }
     }
 
@@ -310,7 +332,9 @@ impl DriveMenu {
     /// the toggle row.
     fn every(&self) -> impl Iterator<Item = Row> + '_ {
         self.groups.iter().enumerate().flat_map(|(gi, g)| {
-            std::iter::once(Row::Heading(gi)).chain((0..g.places.len()).map(move |pi| Row::Place(gi, pi)))
+            std::iter::once(Row::Heading(gi))
+                .chain((0..g.places.len()).map(move |pi| Row::Place(gi, pi)))
+                .chain((0..g.actions.len()).map(move |ai| Row::Action(gi, ai)))
         })
         .chain(self.has_bookmarks().then_some(Row::BookmarksHeading))
         .chain((0..self.bookmarks.len()).map(Row::Bookmark))
@@ -326,7 +350,7 @@ impl DriveMenu {
     /// The node `row` is (or is in).
     fn node_of(&self, row: Row) -> Option<Node> {
         match row {
-            Row::Heading(g) | Row::Place(g, _) => Some(Node::Plugin(self.groups.get(g)?.plugin)),
+            Row::Heading(g) | Row::Place(g, _) | Row::Action(g, _) => Some(Node::Plugin(self.groups.get(g)?.plugin)),
             Row::BookmarksHeading | Row::Bookmark(_) | Row::Toggle => Some(Node::Bookmarks),
         }
     }
@@ -350,7 +374,7 @@ impl DriveMenu {
     /// Node `node` has rows to show when expanded.
     fn has_children(&self, node: Node) -> bool {
         match node {
-            Node::Plugin(p) => self.groups.iter().any(|g| g.plugin == p && !g.places.is_empty()),
+            Node::Plugin(p) => self.groups.iter().any(|g| g.plugin == p && (!g.places.is_empty() || !g.actions.is_empty())),
             Node::Bookmarks => self.has_bookmarks(),
         }
     }
@@ -470,6 +494,7 @@ impl DriveMenu {
                 Row::Heading(g) => self.groups[g].path.is_some() && self.groups[g].name.to_lowercase().starts_with(c),
                 Row::BookmarksHeading => "bookmarks".starts_with(c),
                 Row::Place(g, p) => self.groups[g].places[p].name.to_lowercase().starts_with(c),
+                Row::Action(..) => false,
                 Row::Bookmark(b) => self.bookmarks[b].name.to_lowercase().starts_with(c),
                 Row::Toggle => false,
             })
@@ -502,7 +527,7 @@ impl DriveMenu {
                 let b = self.bookmarks.get(b)?;
                 return Some((b.plugin?, b.path.as_str()));
             }
-            Row::Toggle | Row::BookmarksHeading => return None,
+            Row::Toggle | Row::BookmarksHeading | Row::Action(..) => return None,
         };
         Some((g.plugin, path))
     }
@@ -526,6 +551,13 @@ impl DriveMenu {
             self.close();
             let side = if other_panel { 1 - side } else { side };
             return Some(DriveAction::OpenBookmarks { side, new_tab });
+        }
+        if let Row::Action(g, a) = at {
+            let group = self.groups.get(g)?;
+            let (plugin, action) = (group.plugin, group.actions.get(a)?.id.clone());
+            self.close();
+            let side = if other_panel { 1 - side } else { side };
+            return Some(DriveAction::PluginAction { side, plugin, action, new_tab });
         }
         if let Row::Bookmark(b) = at {
             if let Some(why) = self.bookmarks.get(b)?.unavailable.clone() {
@@ -671,7 +703,7 @@ impl DriveMenu {
                             let at = Row::Heading(gi);
                             let node = Node::Plugin(g.plugin);
                             let open = expanded.contains(&node);
-                            let children = !g.places.is_empty();
+                            let children = !g.places.is_empty() || !g.actions.is_empty();
                             let selected = lit == Some(at);
                             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
                             let chev = ui.interact(chevron_rect(rect), resp.id.with("chevron"), if children { Sense::click() } else { Sense::hover() });
@@ -730,6 +762,28 @@ impl DriveMenu {
                                 if elided {
                                     resp.clone().on_hover_text(spoken);
                                 }
+                                if let Some(new_tab) = click(&resp, &*ui) {
+                                    chosen = Some((at, new_tab));
+                                }
+                            }
+                            // What the plugin offers to do, after its places.
+                            for (ai, a) in g.actions.iter().enumerate() {
+                                let at = Row::Action(gi, ai);
+                                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+                                let lit = lit == Some(at);
+                                if resp.hovered() {
+                                    hovered = Some(at);
+                                }
+                                action_row(ui, theme, indented(rect), &a.title, false, lit || resp.hovered(), lit && keyboard);
+                                if lit && keyboard {
+                                    resp.request_focus();
+                                }
+                                if lit && scroll { resp.scroll_to_me(None); }
+                                ctx.accesskit_node_builder(resp.id, |b| {
+                                    b.set_role(accesskit::Role::MenuItem);
+                                    b.set_label(a.title.clone());
+                                    b.add_action(accesskit::Action::Click);
+                                });
                                 if let Some(new_tab) = click(&resp, &*ui) {
                                     chosen = Some((at, new_tab));
                                 }
@@ -1488,6 +1542,27 @@ mod tests {
         assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::BookmarksHeading));
         m.set(1, "AWS S3".into(), Some("/".into()), vec![Root::new("/work", "Work", root::NETWORK)]);
         assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::BookmarksHeading), "places arriving keep it lit");
+    }
+
+    #[test]
+    fn a_plugins_actions_come_after_its_places_and_are_chosen_with_their_tab() {
+        let mut m = DriveMenu::default();
+        m.loading(3, "SFTP");
+        m.set(3, "SFTP".into(), Some(String::new()), vec![]);
+        m.set_actions(3, vec![RootAction::new("new-connection", "New connection…")]);
+        m.open(1, Rect::NOTHING, (3, String::new()), false, true, false);
+        assert!(m.has_children(Node::Plugin(3)), "an action is something to expand to, with no places");
+        assert_eq!(m.all().collect::<Vec<_>>(), [Row::Heading(0), Row::Action(0, 0), Row::BookmarksHeading]);
+        assert!(matches!(m.go(Row::Action(0, 0), false),
+            Some(DriveAction::PluginAction { side: 1, plugin: 3, action, new_tab: false }) if action == "new-connection"));
+        assert!(!m.is_open());
+        m.open(1, Rect::NOTHING, (3, String::new()), true, true, false);
+        assert!(matches!(m.go(Row::Action(0, 0), false), Some(DriveAction::PluginAction { new_tab: true, .. })), "from ▾: a new tab");
+        // Gone in a later answer: the light goes to the node.
+        m.open(1, Rect::NOTHING, (3, String::new()), false, true, false);
+        m.step(1);
+        m.set_actions(3, vec![]);
+        assert_eq!(m.open.as_ref().unwrap().lit, Some(Row::Heading(0)));
     }
 }
 

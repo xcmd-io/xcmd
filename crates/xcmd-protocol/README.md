@@ -267,9 +267,10 @@ screen, so this can be arbitrarily expensive per item.
 {"id":9,"op":"roots"}
 ```
 
-Only if the plugin announced `roots`. xcmd's drive menu (▾ after a tab
-strip's +, Alt+F1 / Alt+F2) lists the places each plugin offers, under a
-heading per plugin: the local drives, an FTP plugin's saved sites…
+Only if the plugin announced `roots`. xcmd's drive menu (the icon left of
+a panel's path or Alt+F1 / Alt+F2 for the current tab, ▾ after a tab
+strip's + for a new one) lists the places each plugin offers, as a node
+per plugin: the local drives, an FTP plugin's saved sites…
 
 Responses: one or more `roots`, then `done`:
 
@@ -288,6 +289,7 @@ Responses: one or more `roots`, then `done`:
 | group  | The heading the menu shows over these places (the plugin's `name` if empty) |
 | path   | Optional location to `list` when the heading is selected; omit it for a nonselectable heading |
 | items  | The places, in the order to show them                           |
+| actions | Optional: what the plugin offers to do from its node, shown after the places (see [`root_action`](#root_action--an-action-from-the-drive-menu)) |
 
 | item member | meaning                                                    | default |
 |-------------|------------------------------------------------------------|---------|
@@ -306,11 +308,39 @@ places. The local plugin uses `""` on Windows and `/` elsewhere; S3 and
 SFTP use `/` to show their profiles or saved connections. SFTP's items are
 the saved connections themselves, with paths such as `/My server`.
 
+Each action is `{"id":"new-connection","title":"New connection…"}`: `id` is
+what the plugin knows it by (required), `title` what the menu shows (the
+`id` if omitted; end it with … if it asks for more). A node with actions
+but no places can still be expanded, to them. The SFTP plugin offers *New
+connection…*; the local and S3 plugins offer none.
+
 The local plugin's places: on Windows the drives (heading "Drives"), with
 their kind at once and their volume labels (for network drives the share)
 in a second answer; CD drives are not read, so a disc doesn't spin up.
 Elsewhere (heading "Places"): `/`, the home folder, and mounted volumes
 (under `/media`, `/run/media` and `/mnt` on Linux, `/Volumes` on macOS).
+
+### `root_action` — an action from the drive menu
+
+```json
+{"id":12,"op":"root_action","action":"new-connection"}
+```
+
+Does one of the actions the plugin's `roots` listed. The plugin may ask
+with [forms](#forms) (a new connection's name, host and user…). It ends
+with `done`, whose `path` is a place to show, if the action made one (xcmd
+shows it in the tab the menu was for, or a new tab from ▾), or with
+`error`: `cancelled` when the user cancelled its form (shown nowhere),
+`unsupported` for an action it doesn't know.
+
+```json
+{"id":12,"type":"form","q":1,"title":"New SFTP connection","message":"…",
+ "fields":[{"key":"name","label":"Name","required":true},
+           {"key":"host","label":"Hostname","required":true},…],
+ "choices":[{"key":"save","label":"Save"}]}
+{"id":13,"op":"form_answer","target":12,"q":1,"choice":"save","values":{"name":"web",…}}
+{"id":12,"type":"done","path":"/web","parent":""}
+```
 
 ### `size` — add up what is in folders
 
@@ -902,7 +932,9 @@ optional and lets xcmd react to the kind of failure:
 * Opening the drive menu sends `roots` to every plugin that offers it. What a
   plugin answered last time is shown at once and replaced as the new
   answers arrive. The place the panel is in (the one whose path is the
-  longest start of the panel's) is marked and lit first.
+  longest start of the panel's) is lit first, in its node, the only one
+  expanded. Choosing one of a node's actions sends `root_action`; its forms
+  show as any request's, and the place its `done` names is shown.
 * Opening a file (`Enter`, double-click) or editing it (`F4`) sends nothing
   to a `local` plugin: xcmd hands the file's path to the system, which opens
   it with its default app, or to the editor. A file of another plugin is

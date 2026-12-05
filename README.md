@@ -1346,11 +1346,13 @@ cargo build --release -p xcmd-plugin-sftp
 cargo run --release
 ```
 
-Restart xcmd, open **Alt+F1** or **Alt+F2**, and choose the **SFTP** heading
-to manage connections, or a saved connection below it to connect directly.
-The plugin's root lists saved connections as directories. Press **F7**, give
-the connection a name, then fill in the plugin-provided form: hostname,
-port (22 by default), and username. Enter a saved connection to browse the
+Restart xcmd, open **Alt+F1** or **Alt+F2**, and choose the **SFTP** node's
+name to manage connections, or a saved connection in it to connect
+directly. To add one, choose **New connection…** at the end of the SFTP
+node: a form asks for its name, hostname, port (22 by default) and
+username, and the new connection opens once it is saved. The plugin's root
+lists saved connections as directories; there **F7** shows the same form,
+and puts the cursor on the new connection once it is saved. Enter a saved connection to browse the
 server's root; paths are `/connection-name/remote/path`. **F2** renames a
 connection (or use **F6** within `/` to change its name), and **F8** removes
 the bookmark, not the server's files. Connection bookmarks cannot be copied

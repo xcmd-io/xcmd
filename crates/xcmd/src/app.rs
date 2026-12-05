@@ -270,6 +270,11 @@ enum Pending {
     Op { uid: u64, dir: String },
     /// `roots` of plugin number n, for the drive menu.
     Roots(usize),
+    /// `root_action` of `plugin` (New connection…), for `side`: from the
+    /// drive menu (`open`), what it makes is shown there (in a new tab);
+    /// from F7 in the plugin's list, the list is read again with the cursor
+    /// on it.
+    RootAction { plugin: usize, side: usize, new_tab: bool, open: bool },
     /// `size` of folders `names` of folder `dir`, for tab `uid`.
     Size { uid: u64, dir: String, names: Vec<String> },
     /// Multi-rename window `mr`: a `rename` for step `step` (one at a
@@ -687,6 +692,9 @@ pub struct XcmdApp {
     prompts: Vec<OpenPrompt>,
     /// The bookmark forms open (Add bookmark…, Edit bookmark).
     bookmark_forms: Vec<OpenBookmarkForm>,
+    /// What each plugin offers to do from its node (New connection…), as
+    /// its last `roots` said: F7 in its list does the first.
+    root_actions: HashMap<usize, Vec<xcmd_protocol::RootAction>>,
     /// Find files dialogs, at most one per tab.
     finds: Vec<OpenFind>,
     /// Multi-rename windows (Ctrl+M), and the number of the last one.
@@ -996,6 +1004,7 @@ impl XcmdApp {
             palette: Palette::new(),
             prompts: Vec::new(),
             bookmark_forms: Vec::new(),
+            root_actions: HashMap::new(),
             finds: Vec::new(),
             multi_renames: Vec::new(),
             next_multi_rename: 0,
@@ -1568,6 +1577,9 @@ impl XcmdApp {
         // The Bookmarks location is one place, whose rows the app makes.
         let path = if plugin == BOOKMARKS { String::new() } else { path };
         let bookmark_items = (plugin == BOOKMARKS).then(|| self.bookmark_entries());
+        // A plugin's list (SFTP's saved connections): its actions are
+        // learnt, for F7 there.
+        let at_list = path.is_empty() && !info.local && plugin != BOOKMARKS;
         let [s0, s1] = &mut self.sides;
         let (side, other_side) = if idx == 0 { (s0, s1) } else { (s1, s0) };
         let other = other_side.cur();
@@ -1725,6 +1737,9 @@ impl XcmdApp {
             Err(e) => panel.listing.fail(format!("Plugin is not responding: {e}")),
         }
         self.mark_settings_dirty();
+        if at_list {
+            self.learn_root_actions(plugin);
+        }
     }
 
     // ------------------------------------------------------------- tabs --
@@ -1890,6 +1905,8 @@ impl XcmdApp {
             Pending::Size { .. } => true,
             // Still applied to other tabs showing the folder.
             Pending::Mkdir { .. } | Pending::Rename { .. } | Pending::Op { .. } | Pending::Roots(_) => true,
+            // A drive menu action: the side's, not the tab's (its form may still be open).
+            Pending::RootAction { .. } => true,
             // The windows' own.
             Pending::MrStep { .. } | Pending::MrBatch { .. } | Pending::MrDetails { .. } | Pending::MrList { .. } => true,
         });
@@ -3054,6 +3071,19 @@ impl XcmdApp {
             Response::Done { id, path, parent, name } => match self.pending.remove(&id) {
                 Some(Pending::Size { uid, dir, names }) => self.sizes_stopped(uid, &dir, &names),
                 Some(Pending::Roots(plugin)) => self.drives.finished(plugin),
+                // What the action made: shown, as if chosen in the menu.
+                Some(Pending::RootAction { plugin, side, new_tab, open }) => {
+                    let Some(path) = path else { return };
+                    if open {
+                        self.active = side;
+                        self.select_plugin_place(side, plugin, path, new_tab);
+                    } else if self.panel(side).plugin == plugin && self.panel(side).is_plugin_list() {
+                        // F7 in the list: the new entry, under the cursor.
+                        let sep = self.panel(side).sep.clone();
+                        let name = path.trim_end_matches(sep.as_str()).rsplit(sep.as_str()).next().unwrap_or_default().to_owned();
+                        self.navigate(side, String::new(), Some(name));
+                    }
+                }
                 Some(Pending::Mkdir { uid, dir, .. }) => self.mkdir_done(id, uid, &dir, name),
                 Some(Pending::Rename { uid, dir, old }) => self.rename_done(id, uid, &dir, &old, name),
                 Some(Pending::Op { uid, dir }) => self.op_finished(id, uid, &dir, path, None),
@@ -3090,6 +3120,11 @@ impl XcmdApp {
                     self.sizes_stopped(uid, &dir, &names);
                 }
                 Some(Pending::Roots(plugin)) => self.drives.failed(plugin, message),
+                Some(Pending::RootAction { .. }) => {
+                    if code.as_deref() != Some(code::CANCELLED) {
+                        self.toast(message);
+                    }
+                }
                 Some(Pending::Mkdir { uid, dir, typed }) => self.mkdir_failed(id, uid, &dir, &typed, code, message),
                 Some(Pending::Rename { uid, dir, .. }) => self.rename_failed(id, uid, &dir, code, message),
                 Some(Pending::Op { uid, dir }) => self.op_finished(id, uid, &dir, None, Some((code, message))),
@@ -3168,9 +3203,11 @@ impl XcmdApp {
                     self.announce(msg);
                 }
             }
-            Response::Roots { id, group, path, items } => {
+            Response::Roots { id, group, path, items, actions } => {
                 if let Some(&Pending::Roots(plugin)) = self.pending.get(&id) {
                     self.drives.set(plugin, group, path, items);
+                    self.root_actions.insert(plugin, actions.clone());
+                    self.drives.set_actions(plugin, actions);
                 }
             }
             Response::Hello { .. } | Response::Data { .. } | Response::WriteReady { .. } | Response::Form { .. }
@@ -3228,6 +3265,43 @@ impl XcmdApp {
                 self.drives.loading(plugin, &self.plugin_keys[plugin]);
                 self.drives.failed(plugin, error.clone());
             }
+        }
+    }
+
+    /// An action a plugin offers in the drive menu (New connection…):
+    /// asked of the plugin, which may ask with its forms. When it is done,
+    /// what it made is shown on `side` (in a new tab) if `open`, else
+    /// put under the cursor in the plugin's list there (F7).
+    fn run_root_action(&mut self, side: usize, plugin: usize, action: String, new_tab: bool, open: bool) {
+        let Some(host) = self.hosts.get(plugin).cloned().flatten() else {
+            return self.toast(format!("{} plugin is not available", self.plugin_keys[plugin]));
+        };
+        let id = host.next_id();
+        match host.send(&Request::RootAction { id, action }) {
+            Ok(()) => {
+                self.pending.insert(id, Pending::RootAction { plugin, side, new_tab, open });
+                self.request_plugins.insert(id, plugin);
+            }
+            Err(e) => self.toast(format!("Plugin is not responding: {e}")),
+        }
+    }
+
+    /// Asks plugin `plugin` for its places, to learn its actions (for F7 in
+    /// its list), unless they are known or being asked for.
+    fn learn_root_actions(&mut self, plugin: usize) {
+        if self.root_actions.contains_key(&plugin)
+            || self.pending.values().any(|p| matches!(p, Pending::Roots(j) if *j == plugin))
+        {
+            return;
+        }
+        let Some(host) = self.hosts.get(plugin).cloned().flatten() else { return };
+        if !host.info.supports(op::ROOTS) {
+            return;
+        }
+        let id = host.next_id();
+        if host.send(&Request::Roots { id }).is_ok() {
+            self.pending.insert(id, Pending::Roots(plugin));
+            self.request_plugins.insert(id, plugin);
         }
     }
 
@@ -4603,6 +4677,14 @@ impl XcmdApp {
     /// F7: asks for the name of a new folder in the active panel's folder,
     /// in a dialog window of its own.
     fn start_new_folder(&mut self, ctx: &egui::Context) {
+        // A plugin's list (SFTP's saved connections): F7 adds to it as the
+        // drive menu's action does (New connection…), with its own form.
+        let (a, plugin) = (self.active, self.panel(self.active).plugin);
+        if self.panel(a).is_plugin_list() {
+            if let Some(action) = self.root_actions.get(&plugin).and_then(|v| v.first()).map(|x| x.id.clone()) {
+                return self.run_root_action(a, plugin, action, false, false);
+            }
+        }
         if !self.plugin_supports(op::MKDIR) {
             return self.toast("Folders can't be created here");
         }
@@ -6434,6 +6516,10 @@ impl XcmdApp {
                     if !events.is_empty() {
                         error = terminal.input(&events).err();
                     }
+                }
+                crate::drives::DriveAction::PluginAction { side, plugin, action, new_tab } => {
+                    self.active = side;
+                    self.run_root_action(side, plugin, action, new_tab, true);
                 }
             }
             if released {
@@ -9331,6 +9417,7 @@ mod key_tests {
                     Response::Roots {
                         id, group: name.clone(), path: Some("/".into()),
                         items: vec![xcmd_protocol::Root::new("/", &name, xcmd_protocol::root::NETWORK)],
+                        actions: vec![],
                     },
                     done(),
                 ],

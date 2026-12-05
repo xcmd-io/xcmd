@@ -188,6 +188,8 @@ pub fn run() {
                 send(&Response::error(id, code::UNSUPPORTED, "unsupported operation \"write\"")),
             Request::SetMtime { id, .. } =>
                 send(&Response::error(id, code::UNSUPPORTED, "unsupported operation \"set_mtime\"")),
+            // It lists no actions with its places.
+            Request::RootAction { id, .. } => send(&Response::error(id, code::UNSUPPORTED, "unsupported operation \"root_action\"")),
             Request::Unknown { id, op } => {
                 send(&Response::error(id, code::UNSUPPORTED, format!("unsupported operation {op:?}")))
             }
