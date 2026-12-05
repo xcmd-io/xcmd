@@ -8836,6 +8836,7 @@ name = "xcmd-plugin-zip"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "chrono",
  "flate2",
  "rawzip",
  "tempfile",

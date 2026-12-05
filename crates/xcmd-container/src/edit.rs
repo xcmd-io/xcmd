@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 
+use xcmd_protocol::{ContainerOptions, EntryMeta};
+
 fn valid_path(name: &str) -> bool {
     !name.is_empty()
         && !name
@@ -23,6 +25,9 @@ pub struct PlannedEntry {
     pub path: String,
     pub directory: bool,
     pub origin: Origin,
+    /// For new entries (`File`, `Directory`): what they keep of their
+    /// source. Existing entries keep their own.
+    pub meta: EntryMeta,
 }
 
 /// A checked set of changes; the original archive is never modified.
@@ -30,6 +35,7 @@ pub struct PlannedEntry {
 pub struct EditPlan {
     entries: BTreeMap<String, PlannedEntry>,
     identity: Arc<()>,
+    options: ContainerOptions,
 }
 
 impl EditPlan {
@@ -39,6 +45,7 @@ impl EditPlan {
     ) -> Self {
         Self {
             identity,
+            options: ContainerOptions::default(),
             entries: entries
                 .map(|(path, directory, explicit)| {
                     let origin = if !explicit {
@@ -52,6 +59,7 @@ impl EditPlan {
                             path: path.to_owned(),
                             directory,
                             origin,
+                            meta: EntryMeta::default(),
                         },
                     )
                 })
@@ -65,6 +73,15 @@ impl EditPlan {
 
     pub fn entries(&self) -> impl Iterator<Item = &PlannedEntry> {
         self.entries.values()
+    }
+
+    /// How the replacement is to be written (level, comment).
+    pub fn options(&self) -> &ContainerOptions {
+        &self.options
+    }
+
+    pub fn set_options(&mut self, options: ContainerOptions) {
+        self.options = options;
     }
 
     fn destination(&self, path: &str) -> io::Result<()> {
@@ -96,6 +113,10 @@ impl EditPlan {
     }
 
     pub fn add_file(&mut self, path: &str, source: u64) -> io::Result<()> {
+        self.add_file_with(path, source, EntryMeta::default())
+    }
+
+    pub fn add_file_with(&mut self, path: &str, source: u64, meta: EntryMeta) -> io::Result<()> {
         self.destination(path)?;
         self.entries.insert(
             path.to_owned(),
@@ -103,12 +124,17 @@ impl EditPlan {
                 path: path.to_owned(),
                 directory: false,
                 origin: Origin::File(source),
+                meta,
             },
         );
         Ok(())
     }
 
     pub fn add_directory(&mut self, path: &str) -> io::Result<()> {
+        self.add_directory_with(path, EntryMeta::default())
+    }
+
+    pub fn add_directory_with(&mut self, path: &str, meta: EntryMeta) -> io::Result<()> {
         self.destination(path)?;
         self.entries.insert(
             path.to_owned(),
@@ -116,6 +142,7 @@ impl EditPlan {
                 path: path.to_owned(),
                 directory: true,
                 origin: Origin::Directory,
+                meta,
             },
         );
         Ok(())

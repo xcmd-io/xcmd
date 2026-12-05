@@ -25,6 +25,7 @@ type Writes = Mutex<HashMap<u64, StagedWrite>>;
 pub fn info() -> PluginInfo {
     PluginInfo {
         name: "SFTP".into(),
+        version: Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into()),
         protocol: PROTOCOL_VERSION,
         sep: "/".into(),
         home: String::new(),

@@ -9,7 +9,8 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use tempfile::NamedTempFile;
 use xcmd_core::host::{PluginHost, Replies};
 use xcmd_protocol::{
-    code, op, ContainerChange, Request, Response, MAX_READ_BYTES, MAX_WRITE_BYTES,
+    code, op, ContainerChange, ContainerOptions, Request, Response, MAX_READ_BYTES,
+    MAX_WRITE_BYTES,
 };
 
 fn plugin_error(code: Option<String>, message: String) -> io::Error {
@@ -117,6 +118,7 @@ pub fn rewrite(
     host: &Arc<PluginHost>,
     changes: Vec<ContainerChange>,
     mut inputs: Vec<File>,
+    options: ContainerOptions,
     cancelled: &AtomicBool,
 ) -> io::Result<NamedTempFile> {
     if !host.info.supports(op::CONTAINER_REWRITE) {
@@ -151,6 +153,7 @@ pub fn rewrite(
         id,
         changes,
         inputs: sizes.clone(),
+        options,
     }) {
         Ok(replies) => replies,
         Err(error) => {

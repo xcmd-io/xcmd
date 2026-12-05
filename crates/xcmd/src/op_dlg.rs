@@ -1,5 +1,6 @@
 //! The dialog of an operation on items: Delete (F8 / Delete, Shift+Delete),
-//! Copy (F5) and Move (F6). It asks first (for Copy and Move: where to), then
+//! Copy (F5), Move (F6) and Pack into archive (Alt+F5). It asks first (for
+//! Copy and Move: where to; for Pack: the archive and how), then
 //! shows the operation's progress in the same window, asks the plugin's
 //! questions (a name clash, a read-only file, a file in use, a drive without
 //! a Recycle Bin) and closes when done. Like every dialog it is not modal,
@@ -16,7 +17,7 @@ use eframe::egui::{
 };
 use xcmd_protocol::{ask, Choice, ItemInfo};
 
-use crate::dialog::{alt_key, caption, context_box, footer, heading, key_badge, keyed_caption, Button};
+use crate::dialog::{alt_key, caption, context_box, focus_ring, footer, heading, key_badge, keyed_caption, plain_fill, pointer_state, Button};
 use crate::fmt;
 use crate::prompt::{name_selection, Check};
 use crate::theme::Theme;
@@ -34,6 +35,8 @@ pub enum Op {
     Delete { trash: bool },
     Copy,
     Move,
+    /// Into a new archive (Alt+F5).
+    Pack,
 }
 
 impl Op {
@@ -43,6 +46,7 @@ impl Op {
             Op::Delete { .. } => "Delete",
             Op::Copy => "Copy",
             Op::Move => "Move",
+            Op::Pack => "Pack",
         }
     }
 
@@ -53,6 +57,7 @@ impl Op {
             Op::Delete { trash: false } => "deleted".into(),
             Op::Copy => "copied".into(),
             Op::Move => "moved".into(),
+            Op::Pack => "packed".into(),
         }
     }
 
@@ -190,6 +195,231 @@ impl Destination {
     }
 }
 
+/// How strongly Pack compresses (`options.level` of the provider).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level {
+    Store,
+    Fast,
+    Normal,
+    Best,
+}
+
+impl Level {
+    pub const ALL: [Level; 4] = [Level::Store, Level::Fast, Level::Normal, Level::Best];
+
+    /// The protocol's name ([`xcmd_protocol::level`]).
+    pub fn key(self) -> &'static str {
+        use xcmd_protocol::level;
+        match self {
+            Level::Store => level::STORE,
+            Level::Fast => level::FAST,
+            Level::Normal => level::NORMAL,
+            Level::Best => level::BEST,
+        }
+    }
+
+    /// The level of a protocol name; None for one this doesn't know.
+    pub fn from_key(key: &str) -> Option<Level> {
+        Level::ALL.into_iter().find(|level| level.key() == key)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Level::Store => "Store",
+            Level::Fast => "Fast",
+            Level::Normal => "Normal",
+            Level::Best => "Best",
+        }
+    }
+}
+
+/// A kind of archive Pack can make (a plugin announces it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackFormat {
+    /// Without the dot: `zip`, `tar.gz`.
+    pub extension: String,
+    /// The levels it takes; empty: none (no compression).
+    pub levels: Vec<Level>,
+    /// It holds exactly one file (`gz`).
+    pub one_file: bool,
+}
+
+impl PackFormat {
+    /// "ZIP", "TAR.GZ".
+    pub fn label(&self) -> String {
+        self.extension.to_uppercase()
+    }
+
+    /// ZIP with every level: offered until the plugins have said what
+    /// they make.
+    pub fn zip() -> Self {
+        PackFormat { extension: "zip".into(), levels: Level::ALL.to_vec(), one_file: false }
+    }
+}
+
+/// Pack's choices besides where to: the kind of archive, how to compress,
+/// what to leave out.
+pub struct PackForm {
+    pub level: Level,
+    /// Names left out, as after `|` in the filter (`target/ .git`).
+    pub skip: String,
+    /// One folder: pack what it holds, not the folder itself.
+    pub flatten: bool,
+    /// Offered only for a single folder.
+    pub can_flatten: bool,
+    /// The kinds offered (those of one file only for a single file).
+    formats: Vec<PackFormat>,
+    format: usize,
+    /// Still asking the plugins what they make.
+    loading: bool,
+    /// One file selected: its name, which archives of one file keep whole
+    /// (`notes.txt.gz`).
+    file: Option<String>,
+    /// The name of an archive of several files, without its extension.
+    stem: String,
+    skip_select: Option<(usize, usize)>,
+    skip_focus: bool,
+}
+
+impl PackForm {
+    /// `stem`: the archive's name without extension; `file`: the name of a
+    /// single selected file. `formats`: None while the plugins are asked;
+    /// `preferred`: the extension chosen last time.
+    pub fn new(
+        level: Level,
+        skip: String,
+        can_flatten: bool,
+        file: Option<String>,
+        stem: String,
+        formats: Option<Vec<PackFormat>>,
+        preferred: &str,
+    ) -> Self {
+        let mut form = PackForm {
+            level,
+            skip,
+            flatten: false,
+            can_flatten,
+            formats: vec![PackFormat::zip()],
+            format: 0,
+            loading: true,
+            file,
+            stem,
+            skip_select: None,
+            skip_focus: false,
+        };
+        if let Some(formats) = formats {
+            form.offer(formats, preferred);
+        }
+        form
+    }
+
+    /// The archive's name in the chosen format.
+    pub fn name(&self) -> String {
+        self.name_in(self.format)
+    }
+
+    fn name_in(&self, i: usize) -> String {
+        let format = &self.formats[i];
+        match (&self.file, format.one_file) {
+            (Some(file), true) => format!("{file}.{}", format.extension),
+            _ => format!("{}.{}", self.stem, format.extension),
+        }
+    }
+
+    pub fn format(&self) -> &PackFormat {
+        &self.formats[self.format]
+    }
+
+    /// A single file was selected (archives of one file are offered).
+    pub fn single_file(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// The extensions offered, and whether each holds one file.
+    pub fn extensions(&self) -> Vec<(String, bool)> {
+        self.formats.iter().map(|f| (f.extension.clone(), f.one_file)).collect()
+    }
+
+    /// The level to ask for: the chosen one if the format takes it, else
+    /// Normal (or its first); None for a format without levels.
+    pub fn effective_level(&self) -> Option<Level> {
+        let levels = &self.format().levels;
+        if levels.contains(&self.level) {
+            Some(self.level)
+        } else if levels.contains(&Level::Normal) {
+            Some(Level::Normal)
+        } else {
+            levels.first().copied()
+        }
+    }
+
+    /// The plugins said what they make: offer it, with `preferred` chosen
+    /// if it's there. `name` (the archive's name in the form) follows,
+    /// unless it was typed meanwhile.
+    pub fn set_formats(&mut self, formats: Vec<PackFormat>, preferred: &str, name: &mut String) {
+        let untouched = *name == self.name();
+        self.offer(formats, preferred);
+        if untouched {
+            *name = self.name();
+        } else {
+            self.typed(name);
+        }
+    }
+
+    fn offer(&mut self, formats: Vec<PackFormat>, preferred: &str) {
+        let one_file = self.file.is_some();
+        let formats: Vec<PackFormat> = formats.into_iter().filter(|f| one_file || !f.one_file).collect();
+        if formats.is_empty() {
+            return;
+        }
+        self.format = formats.iter().position(|f| f.extension == preferred).unwrap_or(0);
+        self.formats = formats;
+        self.loading = false;
+    }
+
+    /// Format `i` was chosen: the name changes to it.
+    fn choose(&mut self, i: usize, name: &mut String) {
+        self.remember_stem(name);
+        self.format = i;
+        *name = self.name();
+    }
+
+    /// The name was typed: its extension picks the format.
+    fn typed(&mut self, name: &str) {
+        let found = self
+            .formats
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| strip_extension(name, &f.extension).is_some())
+            .max_by_key(|(_, f)| f.extension.len())
+            .map(|(i, _)| i);
+        if let Some(i) = found {
+            self.format = i;
+        }
+        self.remember_stem(name);
+    }
+
+    /// An archive of several files: its name without the extension is what
+    /// the other formats use.
+    fn remember_stem(&mut self, name: &str) {
+        let format = &self.formats[self.format];
+        if format.one_file {
+            return;
+        }
+        if let Some(stem) = strip_extension(name, &format.extension) {
+            self.stem = stem.to_owned();
+        }
+    }
+}
+
+/// `name` without `.extension` (compared ignoring ASCII case), if it ends
+/// with it after something.
+fn strip_extension<'a>(name: &'a str, extension: &str) -> Option<&'a str> {
+    let at = name.len().checked_sub(extension.len() + 1).filter(|at| *at > 0)?;
+    let (stem, tail) = (name.get(..at)?, name.get(at..)?);
+    (tail.starts_with('.') && tail[1..].eq_ignore_ascii_case(extension)).then_some(stem)
+}
+
 pub struct OpDialog {
     pub op: Op,
     /// One item: its full path and whether it's a folder. Several: the
@@ -197,8 +427,10 @@ pub struct OpDialog {
     pub path: String,
     pub is_dir: bool,
     pub several: Option<Several>,
-    /// Copy and Move: where to.
+    /// Copy and Move: where to. Pack: the archive's folder and name.
     pub dest: Option<Destination>,
+    /// Pack: how.
+    pub pack: Option<PackForm>,
     pub stage: Stage,
     pub done: u64,
     pub total: Option<u64>,
@@ -223,6 +455,7 @@ impl OpDialog {
             is_dir: is_dir || several.is_some(),
             several,
             dest: None,
+            pack: None,
             stage: Stage::Confirm,
             done: 0,
             total: None,
@@ -238,6 +471,11 @@ impl OpDialog {
 
     pub fn with_destination(mut self, dest: Destination) -> Self {
         self.dest = Some(dest);
+        self
+    }
+
+    pub fn with_pack(mut self, pack: PackForm) -> Self {
+        self.pack = Some(pack);
         self
     }
 
@@ -269,6 +507,7 @@ impl OpDialog {
                 Op::Delete { trash: false } => "delete".into(),
                 Op::Copy => "copy".into(),
                 Op::Move => "move".into(),
+                Op::Pack => "pack".into(),
             };
             return format!("Waiting to {what}");
         }
@@ -277,6 +516,7 @@ impl OpDialog {
             Op::Delete { trash: false } => "Deleting".into(),
             Op::Copy => "Copying".into(),
             Op::Move => "Moving".into(),
+            Op::Pack => "Packing".into(),
         }
     }
 
@@ -284,6 +524,9 @@ impl OpDialog {
     pub fn progress_text(&self) -> String {
         if let Some(w) = &self.waiting {
             return format!("Other operations on {w} go first");
+        }
+        if self.op == Op::Pack {
+            return "Reading the items and writing the archive".into();
         }
         let mut s = match self.total {
             None => format!("Counting… {}", fmt::plural(self.done as usize, "item", "items")),
@@ -473,7 +716,7 @@ impl OpDialog {
             None if self.is_dir => "this folder".to_owned(),
             None => "this file".to_owned(),
         };
-        let field_focus = self.dest.as_ref().is_some_and(|d| d.field_focus);
+        let field_focus = self.dest.as_ref().is_some_and(|d| d.field_focus) || self.pack.as_ref().is_some_and(|p| p.skip_focus);
         // Enter in a field (or with nothing focused) starts; on a button,
         // the button handles it.
         let enter_is_ours = field_focus || (own_window && !self.has_focus);
@@ -499,7 +742,8 @@ impl OpDialog {
         if enter && valid.is_ok() {
             return Some(OpAction::Start);
         }
-        heading(ui, theme, &format!("{verb} {this}"));
+        let pack_heading = if self.op == Op::Pack { " into an archive" } else { "" };
+        heading(ui, theme, &format!("{verb} {this}{pack_heading}"));
         match &self.several {
             None => context_box(ui, theme, &self.path, self.is_dir),
             Some(s) => {
@@ -517,7 +761,12 @@ impl OpDialog {
         let mut fields = vec![dir_field];
         if let Some(name) = &mut d.name {
             ui.add_space(10.0);
-            keyed_caption(ui, theme, if d.is_dir { "Folder name there" } else { "File name there" }, 'n');
+            let label = match self.op {
+                Op::Pack => "Archive name",
+                _ if d.is_dir => "Folder name there",
+                _ => "File name there",
+            };
+            keyed_caption(ui, theme, label, 'n');
             fields.push(text_field(ui, theme, Id::unique("xcmd-dest-name").with(&self.path), name, &mut d.select[1]));
         }
         if let Some(i) = d.focus.take() {
@@ -529,8 +778,27 @@ impl OpDialog {
         let what = format!("{verb} {this}: ");
         ctx.accesskit_node_builder(fields[0].id, |b| b.set_label(format!("{what}to folder")));
         if fields.len() > 1 {
-            let label = if d.is_dir { "folder name there" } else { "file name there" };
+            let label = match self.op {
+                Op::Pack => "archive name",
+                _ if d.is_dir => "folder name there",
+                _ => "file name there",
+            };
             ctx.accesskit_node_builder(fields[1].id, |b| b.set_label(format!("{what}{label}")));
+        }
+        if let Some(pack) = &mut self.pack {
+            if fields.get(1).is_some_and(|f| f.changed()) {
+                if let Some(name) = &d.name {
+                    pack.typed(name);
+                }
+            }
+            let (changed, chosen) = pack_options(ui, theme, pack, &self.path, ours);
+            if let (Some(i), Some(name)) = (chosen, &mut d.name) {
+                pack.choose(i, name);
+                d.select[1] = Some(name_selection(name, false, 0));
+            }
+            if changed || chosen.is_some() {
+                d.error = None;
+            }
         }
 
         // One line: what's wrong, or what will happen.
@@ -547,8 +815,9 @@ impl OpDialog {
 
         let b = footer(ui, theme, own_window, &[Button::plain("Cancel"), Button::primary(verb).enabled(valid.is_ok())]);
         d.field_focus = fields.iter().any(|f| f.has_focus());
+        let pack_focus = self.pack.as_ref().is_some_and(|p| p.skip_focus);
         d.name_focus = fields.get(1).is_some_and(|f| f.has_focus());
-        self.has_focus = d.field_focus || b.iter().any(|r| r.has_focus());
+        self.has_focus = d.field_focus || pack_focus || b.iter().any(|r| r.has_focus());
         if b[0].clicked() {
             Some(OpAction::Close)
         } else if b[1].clicked() {
@@ -563,13 +832,94 @@ impl OpDialog {
         match &self.several {
             None => context_box(ui, theme, &self.path, self.is_dir),
             Some(s) => {
-                caption(ui, theme, if self.op.is_transfer() { "From" } else { "In" });
+                caption(ui, theme, if self.op.is_transfer() || self.op == Op::Pack { "From" } else { "In" });
                 context_box(ui, theme, &self.path, true);
                 ui.add_space(6.0);
                 ui.add(egui::Label::new(RichText::new(&s.names).size(12.5).color(theme.muted)).wrap());
             }
         }
     }
+}
+
+/// One choice of a row of them (format, compression).
+fn segment(ui: &mut Ui, theme: &Theme, label: &str, on: bool, enabled: bool, spoken: String) -> Response {
+    let text = if on { RichText::new(label).color(theme.text).strong() } else { RichText::new(label).color(theme.text) };
+    let state = pointer_state(ui, ui.next_auto_id());
+    let fill = if on { theme.selection } else { plain_fill(theme, state) };
+    let stroke = if on { Stroke::new(1.0_f32, theme.accent) } else { Stroke::new(1.0_f32, theme.border) };
+    let button = egui::Button::new(text.size(12.5)).fill(fill).stroke(stroke).corner_radius(6).min_size(vec2(58.0, 26.0));
+    let r = ui.add_enabled(enabled, button);
+    ui.ctx().accesskit_node_builder(r.id, |b| {
+        b.set_role(egui::accesskit::Role::RadioButton);
+        b.set_label(spoken);
+        b.set_toggled(if on { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False });
+    });
+    focus_ring(ui, &r, theme);
+    r
+}
+
+/// Pack's choices: the kind of archive, compression, names to skip, and
+/// for one folder whether it goes in itself or only what it holds. Whether
+/// something changed, and the format clicked.
+fn pack_options(ui: &mut Ui, theme: &Theme, pack: &mut PackForm, key: &str, ours: bool) -> (bool, Option<usize>) {
+    let mut changed = false;
+    let mut chosen = None;
+    ui.add_space(10.0);
+    caption(ui, theme, "Format");
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for (i, format) in pack.formats.iter().enumerate() {
+            let on = i == pack.format;
+            let label = format.label();
+            let spoken = if format.one_file { format!("Format: {label}, one file") } else { format!("Format: {label}") };
+            if segment(ui, theme, &label, on, true, spoken).clicked() && !on {
+                chosen = Some(i);
+            }
+        }
+        if pack.loading {
+            ui.label(RichText::new("Asking the plugins for other formats…").size(12.0).color(theme.faint));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        }
+    });
+    ui.add_space(10.0);
+    let levels = pack.format().levels.clone();
+    caption(ui, theme, if levels.is_empty() { "Compression (none in this format)" } else { "Compression" });
+    let effective = pack.effective_level();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+        for level in Level::ALL {
+            let on = effective == Some(level);
+            let enabled = levels.contains(&level);
+            let r = segment(ui, theme, level.label(), on, enabled, format!("Compression: {}", level.label()));
+            if r.clicked() && !on {
+                pack.level = level;
+                changed = true;
+            }
+        }
+    });
+    ui.add_space(10.0);
+    // Alt+S: to the names to skip.
+    let to_skip = alt_key(ui, 's', ours);
+    keyed_caption(ui, theme, "Skip (names and folders/, as after | in the filter)", 's');
+    let field = text_field(ui, theme, Id::unique("xcmd-pack-skip").with(key), &mut pack.skip, &mut pack.skip_select);
+    if to_skip {
+        field.request_focus();
+    }
+    ui.ctx().accesskit_node_builder(field.id, |b| b.set_label("Names and folders to skip"));
+    pack.skip_focus = field.has_focus();
+    changed |= field.changed();
+    if pack.can_flatten {
+        ui.add_space(8.0);
+        // Alt+W: without the top folder.
+        if alt_key(ui, 'w', ours) {
+            pack.flatten = !pack.flatten;
+            changed = true;
+        }
+        let r = ui.checkbox(&mut pack.flatten, RichText::new("Without the top folder: only what it holds").size(12.5).color(theme.text));
+        key_badge(ui, theme, r.rect.left(), r.rect.center().y, 'w', Some(r.id));
+        changed |= r.changed();
+    }
+    (changed, chosen)
 }
 
 /// The separator a path uses (for joining a name to it).

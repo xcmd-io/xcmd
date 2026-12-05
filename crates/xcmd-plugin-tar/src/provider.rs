@@ -5,7 +5,7 @@ use xcmd_container::{
     ArchiveEntry, ContainerArchive, EditPlan, EditableArchive, Output, Staging,
 };
 use xcmd_protocol::{
-    op, ColumnDef, ColumnType, ContainerRules, ContainerSignature, NameRules, PluginInfo,
+    op, ColumnDef, ColumnType, ContainerCreate, ContainerRules, ContainerSignature, NameRules, PluginInfo,
     PROTOCOL_VERSION,
 };
 
@@ -14,6 +14,7 @@ use crate::{Archive, Entry};
 pub fn info() -> PluginInfo {
     PluginInfo {
         name: "TAR archive".into(),
+        version: Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into()),
         protocol: PROTOCOL_VERSION,
         sep: "/".into(),
         home: "/".into(),
@@ -36,6 +37,12 @@ pub fn info() -> PluginInfo {
                     bytes: bytes.into(),
                 })
                 .collect(),
+            create: Some(ContainerCreate {
+                extensions: vec!["tar".into()],
+                // Not compressed: no levels.
+                levels: Vec::new(),
+                one_file: Vec::new(),
+            }),
         }),
     }
 }

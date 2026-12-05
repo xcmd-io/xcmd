@@ -229,6 +229,7 @@ fn spawn_job(jobs: &Jobs, id: u64, f: impl FnOnce(&AtomicBool) + Send + 'static)
 pub fn info() -> PluginInfo {
     PluginInfo {
         name: "Local files".into(),
+        version: Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into()),
         protocol: PROTOCOL_VERSION,
         sep: std::path::MAIN_SEPARATOR.to_string(),
         home: home_dir(),

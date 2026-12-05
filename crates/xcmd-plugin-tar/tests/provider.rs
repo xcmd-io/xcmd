@@ -76,6 +76,7 @@ fn standalone_provider_mounts_and_rewrites_a_tar_snapshot() {
     let mut replies = host
         .request(&Request::ContainerBegin {
             id,
+            options: Default::default(),
             changes: vec![ContainerChange::Rename {
                 from: "folder/file".into(),
                 to: "folder/new".into(),

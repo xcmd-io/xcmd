@@ -10,6 +10,8 @@ rust-version.workspace = true
 [dependencies]
 rawzip = "0.5"
 flate2 = "1"
+# Local time for the MS-DOS times of new entries.
+chrono = { version = "0.4.38", default-features = false, features = ["clock", "std"] }
 base64 = "0.23"
 xcmd-protocol = { path = "../xcmd-protocol" }
 xcmd-container = { path = "../xcmd-container" }

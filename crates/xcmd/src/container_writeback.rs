@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use tempfile::NamedTempFile;
 use xcmd_core::host::PluginHost;
+use xcmd_core::search::Query;
 use xcmd_core::view::source::{ByteSource, LocalFile, PluginFile};
-use xcmd_protocol::ContainerChange;
+use xcmd_protocol::{ContainerChange, ContainerOptions, EntryMeta};
 
 pub struct Layer {
     pub host: Arc<PluginHost>,
@@ -24,6 +25,9 @@ pub enum Edit {
     Delete(Vec<String>),
     Copy { items: Vec<(String, String)>, moving: bool },
     Import { source: Arc<PluginHost>, items: Vec<(String, String, bool)>, moving: bool },
+    /// Packs items of `source` into a new archive (Alt+F5): as `Import`,
+    /// with what [`Pack`] says.
+    Pack { source: Arc<PluginHost>, items: Vec<(String, String, bool)>, pack: Pack },
     /// Replaces the bytes of the file `path` with those of the local `file`
     /// (an edited copy), only if the entry still holds the bytes of `base`
     /// (what it held when the copy was made).
@@ -31,6 +35,17 @@ pub enum Edit {
     /// Adds the file `path` with the bytes of the local `file`; fails if
     /// `path` exists.
     Create { path: String, file: PathBuf },
+}
+
+/// How items are packed into a new archive.
+pub struct Pack {
+    /// Compression level (and comment).
+    pub options: ContainerOptions,
+    /// Names left out below the selected items (folders with all they
+    /// hold), as after `|` in the filter.
+    pub skip: Option<Query>,
+    /// A single selected folder: its contents go to the archive's root.
+    pub flatten: bool,
 }
 
 pub fn normalize(path: &str, base: &str) -> io::Result<String> {
@@ -95,8 +110,13 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
     if let Edit::Replace { base, .. } = &edit {
         imports.push(xcmd_core::mount::local_snapshot(base, cancelled)?);
     }
-    if let Edit::Import { source, items, moving } = &edit {
-        if *moving {
+    let transfer = match &edit {
+        Edit::Import { source, items, moving } => Some((source, items, *moving, None)),
+        Edit::Pack { source, items, pack } => Some((source, items, false, Some(pack))),
+        _ => None,
+    };
+    if let Some((source, items, moving, pack)) = transfer {
+        if moving {
             if source.info.local {
                 removals = Some(Removals::Local(crate::local_move::LocalMove::new()));
             } else if source.info.supports(xcmd_protocol::op::REMOVE_IF_REVISION) {
@@ -109,12 +129,29 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
             let parent = xcmd_core::path::parent(path, &source.info.sep)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Source has no parent"))?;
             let name = xcmd_core::path::file_name(path, &source.info.sep);
-            let entries = crate::cross_transfer::tree(source, &parent, &name, destination, "/", &xcmd_protocol::NameRules::basic("/"), cancelled)?;
+            // Packing leaves out what Skip names, and links (a link
+            // selected itself is refused, as when copying).
+            let keep = |entry: &xcmd_protocol::Entry| {
+                pack.is_none_or(|pack| {
+                    !entry.link && !pack.skip.as_ref().is_some_and(|skip| skip.excluded(&entry.name, entry.is_dir()))
+                })
+            };
+            let mut entries = crate::cross_transfer::tree_with(source, &parent, &name, destination, "/", &xcmd_protocol::NameRules::basic("/"), &keep, cancelled)?;
             if entries[0].directory != *directory {
                 return Err(io::Error::other("Source item changed type before copying"));
             }
             if let Some(Removals::Local(local)) = &mut removals {
                 local.add_root(Path::new(&entries[0].source));
+            }
+            // Without the top folder: what it holds, at the root.
+            if *directory && pack.is_some_and(|pack| pack.flatten) {
+                let prefix = format!("{destination}/");
+                entries.remove(0);
+                for entry in &mut entries {
+                    entry.destination = entry.destination.strip_prefix(&prefix)
+                        .ok_or_else(|| io::Error::other("Unexpected archive path"))?
+                        .to_owned();
+                }
             }
             for entry in entries {
                 let id = if entry.directory {
@@ -142,7 +179,8 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
                     imports.push(snapshot);
                     Some(id)
                 };
-                import_entries.push((entry.destination, id));
+                let meta = EntryMeta { mtime: entry.modified, mode: entry.mode, hidden: entry.hidden };
+                import_entries.push((entry.destination, id, meta));
             }
         }
     }
@@ -154,7 +192,7 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
         let mut inputs = Vec::new();
         if index == 0 {
             match &edit {
-                Edit::Mkdir(path) => changes.push(ContainerChange::Mkdir { path: path.clone(), parents: true }),
+                Edit::Mkdir(path) => changes.push(ContainerChange::Mkdir { path: path.clone(), parents: true, meta: EntryMeta::default() }),
                 Edit::Rename { from, to } => changes.push(ContainerChange::Rename { from: from.clone(), to: to.clone() }),
                 Edit::Delete(paths) => {
                     for path in paths {
@@ -171,13 +209,13 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
                     }
                 }
                 Edit::Replace { path, .. } => changes.push(ContainerChange::ReplaceFile { path: path.clone(), input: 0, expected: 1 }),
-                Edit::Create { path, .. } => changes.push(ContainerChange::AddFile { path: path.clone(), input: 0 }),
-                Edit::Import { .. } => {
-                    for (to, id) in &import_entries {
+                Edit::Create { path, .. } => changes.push(ContainerChange::AddFile { path: path.clone(), input: 0, meta: EntryMeta::default() }),
+                Edit::Import { .. } | Edit::Pack { .. } => {
+                    for (to, id, meta) in &import_entries {
                         if let Some(id) = id {
-                            changes.push(ContainerChange::AddFile { path: to.clone(), input: *id });
+                            changes.push(ContainerChange::AddFile { path: to.clone(), input: *id, meta: meta.clone() });
                         } else {
-                            changes.push(ContainerChange::Mkdir { path: to.clone(), parents: false });
+                            changes.push(ContainerChange::Mkdir { path: to.clone(), parents: false, meta: meta.clone() });
                         }
                     }
                 }
@@ -190,7 +228,11 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
             inputs.push(original);
             changes.push(ContainerChange::ReplaceFile { path: inner.to_owned(), input: 0, expected: 1 });
         }
-        outputs.push(crate::container_rewrite::rewrite(&layer.host, changes, inputs, cancelled)?);
+        let options = match &edit {
+            Edit::Pack { pack, .. } if index == 0 => pack.options.clone(),
+            _ => ContainerOptions::default(),
+        };
+        outputs.push(crate::container_rewrite::rewrite(&layer.host, changes, inputs, options, cancelled)?);
         previous_snapshot = Some(snapshot);
     }
     Ok((outputs, removals))
@@ -235,26 +277,97 @@ pub fn commit(
         xcmd_core::transfer::write(&host, path, Some(revision), &mut source, &cancelled)
             .map_err(after_commit)?;
     }
-    let mut source = LocalFile::open(outer.path()).map_err(after_commit)?;
-    let mut actual = PluginFile::open(host, path.to_owned(), Arc::new(AtomicBool::new(false)))
-        .map_err(after_commit)?;
+    let revision = verify_written(host, path, outer.path()).map_err(after_commit)?;
+    Ok((outputs, revision, removals))
+}
+
+/// Reads back what was written to `path` of `host` and compares it with
+/// the local file `written`; returns the file's revision.
+fn verify_written(host: Arc<PluginHost>, path: &str, written: &Path) -> io::Result<String> {
+    let mut source = LocalFile::open(written)?;
+    let mut actual = PluginFile::open(host, path.to_owned(), Arc::new(AtomicBool::new(false)))?;
     if source.len() != actual.len() {
-        return Err(after_commit(io::Error::other("Archive changed after it was written")));
+        return Err(io::Error::other("Archive changed after it was written"));
     }
     let mut expected = vec![0; 1024 * 1024];
     let mut received = vec![0; expected.len()];
     let mut offset = 0;
     while offset < source.len() {
         let length = (source.len() - offset).min(expected.len() as u64) as usize;
-        if source.read_at(offset, &mut expected[..length]).map_err(after_commit)? != length
-            || actual.read_at(offset, &mut received[..length]).map_err(after_commit)? != length
+        if source.read_at(offset, &mut expected[..length])? != length
+            || actual.read_at(offset, &mut received[..length])? != length
             || expected[..length] != received[..length]
         {
-            return Err(after_commit(io::Error::other("Archive changed after it was written")));
+            return Err(io::Error::other("Archive changed after it was written"));
         }
         offset += length as u64;
     }
-    Ok((outputs, actual.revision().to_owned(), removals))
+    Ok(actual.revision().to_owned())
+}
+
+/// Writes a new archive (Alt+F5): `edit` (a [`Edit::Pack`]) goes to
+/// `provider`, a container provider started on an empty snapshot, and the
+/// archive it makes is created as `path` of `host`, only if there is nothing
+/// there yet. Nothing appears at `path` unless all went well. Returns the
+/// archive's size.
+pub fn create(provider: Arc<PluginHost>, edit: Edit, host: Arc<PluginHost>, path: &str, cancelled: &Arc<AtomicBool>) -> io::Result<u64> {
+    let layer = Layer { host: provider, snapshot: tempfile::tempfile()?, inner: None };
+    let (outputs, _) = prepare_with_removals(vec![layer], edit, cancelled)?;
+    let archive = outputs.into_iter().next().ok_or_else(|| io::Error::other("Missing archive"))?;
+    let size = archive.as_file().metadata()?.len();
+    check(cancelled)?;
+    if host.info.local {
+        install_new(archive.path(), Path::new(path), cancelled)?;
+    } else {
+        let mut source = LocalFile::open(archive.path())?;
+        xcmd_core::transfer::write(&host, path, None, &mut source, cancelled)?;
+        verify_written(host, path, archive.path())?;
+    }
+    Ok(size)
+}
+
+/// Copies the local file `file` to `destination` (on this computer), which
+/// must not exist: into a hidden file next to it first, which is then
+/// renamed to it without replacing anything. A failure leaves nothing.
+fn install_new(file: &Path, destination: &Path, cancelled: &AtomicBool) -> io::Result<()> {
+    use std::io::{Read, Write};
+    let (Some(folder), Some(name)) = (destination.parent(), destination.file_name()) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid archive path"));
+    };
+    if destination.symlink_metadata().is_ok() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "There is already an item with this name"));
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+    let partial = folder.join(format!(".{}.xcmd-partial-{}-{unique}", name.to_string_lossy(), std::process::id()));
+    let mut input = File::open(file)?;
+    // Ours only once created: a failure from here on removes it.
+    let mut output = File::options().write(true).create_new(true).open(&partial)?;
+    let result = (|| {
+        let mut buffer = vec![0; 1024 * 1024];
+        loop {
+            check(cancelled)?;
+            let count = input.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            output.write_all(&buffer[..count])?;
+        }
+        output.sync_all()?;
+        drop(output);
+        check(cancelled)?;
+        xcmd_core::local_move::rename_without_replace(&partial, destination).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                io::Error::new(io::ErrorKind::AlreadyExists, "There is already an item with this name")
+            } else {
+                error
+            }
+        })
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -334,7 +447,9 @@ mod tests {
     fn streams_large_import_and_output_through_provider() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("large");
-        let data: Vec<u8> = (0..1_200_000).map(|i| (i % 251) as u8).collect();
+        // Bytes that don't compress, so the archive stays over one read.
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let data: Vec<u8> = (0..1_200_000).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect();
         std::fs::write(&file, &data).unwrap();
         let source = archive("existing", b"text");
         let outputs = prepare(

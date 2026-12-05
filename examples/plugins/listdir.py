@@ -89,7 +89,7 @@ def main():
         req = json.loads(line)
         rid, op = req.get("id"), req.get("op")
         if op == "hello":
-            send({"id": rid, "type": "hello", "name": "Python listdir", "protocol": 1,
+            send({"id": rid, "type": "hello", "name": "Python listdir", "version": "1.0", "protocol": 1,
                   "sep": os.sep, "home": os.path.expanduser("~"), "local": True,
                   "columns": COLUMNS})
         elif op == "list":

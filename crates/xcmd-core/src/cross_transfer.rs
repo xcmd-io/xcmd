@@ -32,6 +32,10 @@ pub struct TreeEntry {
     pub directory: bool,
     /// The source's modification time (Unix seconds), if known.
     pub modified: Option<i64>,
+    /// Its Unix permission bits, if known (local files, elsewhere than on
+    /// Windows).
+    pub mode: Option<u32>,
+    pub hidden: bool,
 }
 
 pub enum Removal {
@@ -182,6 +186,22 @@ pub fn tree(
     rules: &xcmd_protocol::NameRules,
     cancel: &AtomicBool,
 ) -> io::Result<Vec<TreeEntry>> {
+    tree_with(host, dir, name, destination, destination_sep, rules, &|_| true, cancel)
+}
+
+/// Like [`tree`], leaving out the items below `name` that `keep` turns
+/// down (and everything in such a folder, which isn't listed then).
+#[allow(clippy::too_many_arguments)]
+pub fn tree_with(
+    host: &Arc<PluginHost>,
+    dir: &str,
+    name: &str,
+    destination: &str,
+    destination_sep: &str,
+    rules: &xcmd_protocol::NameRules,
+    keep: &dyn Fn(&Entry) -> bool,
+    cancel: &AtomicBool,
+) -> io::Result<Vec<TreeEntry>> {
     let entries = list(host, dir, cancel)?;
     let mut roots = entries.into_iter().filter(|entry| entry.name == name);
     let root = roots
@@ -214,6 +234,9 @@ pub fn tree(
             let children = list(host, &source, cancel)?;
             let mut seen = HashSet::new();
             for child in children.into_iter().rev() {
+                if !keep(&child) {
+                    continue;
+                }
                 check_component(&child.name, &host.info.sep, &host.info.names)?;
                 check_component(&child.name, destination_sep, rules)?;
                 if !seen.insert(child.name.clone()) {
@@ -229,22 +252,36 @@ pub fn tree(
                 ));
             }
         }
-        let modified = if host.info.local {
-            std::fs::symlink_metadata(&source)
-                .and_then(|metadata| metadata.modified())
-                .ok()
-                .and_then(crate::transfer::unix_seconds)
+        let (modified, mode) = if host.info.local {
+            let metadata = std::fs::symlink_metadata(&source).ok();
+            (
+                metadata.as_ref().and_then(|metadata| metadata.modified().ok()).and_then(crate::transfer::unix_seconds),
+                metadata.as_ref().and_then(unix_mode),
+            )
         } else {
-            slots.modified(&entry)
+            (slots.modified(&entry), None)
         };
         tree.push(TreeEntry {
             source,
             destination,
             directory,
             modified,
+            mode,
+            hidden: entry.hidden,
         });
     }
     Ok(tree)
+}
+
+#[cfg(unix)]
+fn unix_mode(metadata: &std::fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Some(metadata.permissions().mode() & 0o7777)
+}
+
+#[cfg(not(unix))]
+fn unix_mode(_: &std::fs::Metadata) -> Option<u32> {
+    None
 }
 
 /// Best effort: a folder keeps the copy's time if its time can't be set;

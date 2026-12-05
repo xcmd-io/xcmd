@@ -1502,6 +1502,40 @@ report an error without replacing the archive.
 After a restart, a tab inside an archive returns to the containing source
 folder rather than reopening the archive.
 
+### Packing into archives
+
+`Alt+F5` (or **Pack into archive…** in the command palette) packs the
+selected items, or the one under the cursor, into a new archive in the
+other panel's folder. Its window asks for the folder and the archive's
+name: a folder's name, a file's name without its extension, or for several
+items the name of the folder they are in. **Format** offers the kinds of
+archive the plugins can make: ZIP, TAR, TAR.GZ and TAR.XZ, and for a single
+file also GZ and XZ, which hold just that file and keep its whole name
+(`notes.txt.gz`). Choosing a format changes the name's extension, and typing
+an extension chooses the format. The first time, the window offers ZIP
+while it asks the plugins what else they make. **Compression** is Store,
+Fast, Normal (the default) or Best, as far as the format has them (TAR has
+none, GZ and XZ have no Store); in a ZIP, files that don't get smaller are
+stored as they are. **Skip** (`Alt+S`) leaves out names and folders, written
+as after `|` in the filter (`target/ .git *.tmp`); a folder left out isn't
+read at all. For a single folder, **Without the top folder** (`Alt+W`) packs
+what it holds rather than the folder itself. The window remembers the
+format, the compression and Skip for next time. Symbolic links inside
+folders are left out.
+
+Items can come from any plugin that can read files (local files, SFTP, S3,
+an open archive), and the archive can go to any folder that can be written
+(not yet into an open archive). Files keep their modification times, and
+local files on Linux and macOS their permissions. The archive is written
+in a temporary file first, so packing needs temporary space for the items
+and the archive, and nothing appears at the destination until it is
+complete: Stop (or `Esc`) leaves nothing behind, and an existing file of
+that name is never replaced. When it is done, the panels showing the
+folder are read again with the cursor on the archive.
+
+Files copied into a ZIP archive with `F5` are compressed the same way (at
+Normal), and keep their modification times too.
+
 ### 7z archives
 
 The bundled 7z provider opens `.7z` files and recognizes the 7z signature.
@@ -1584,6 +1618,7 @@ commit errors may require inspecting the source.
 | `F6`                        | Move to the other panel        |
 | `Shift+F5`                  | Copy within the folder (new name) |
 | `Shift+F6`                  | Rename / move from the item's folder |
+| `Alt+F5`                    | Pack into a new archive (ZIP, TAR, TAR.GZ, TAR.XZ…) in the other panel's folder |
 | `F3`                        | View the file in a window (with the quick view open: its file) |
 | `Shift+F3`                  | Quick view in the other panel, following the cursor (again: close) |
 | `Ctrl+F3` / `Ctrl+Shift+F3` | Compare two files (selected, or the one under the cursor with the file of its name in the other panel) in a window / in the panels |

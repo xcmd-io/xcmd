@@ -14,6 +14,7 @@ use crate::{Archive, Entry};
 pub fn info() -> PluginInfo {
     PluginInfo {
         name: "RAR archive".into(),
+        version: Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into()),
         protocol: PROTOCOL_VERSION,
         sep: "/".into(),
         home: "/".into(),
@@ -43,6 +44,7 @@ pub fn info() -> PluginInfo {
                     bytes: "526172211a070100".into(),
                 },
             ],
+            create: None,
         }),
     }
 }

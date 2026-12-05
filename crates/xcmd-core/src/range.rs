@@ -188,6 +188,7 @@ mod tests {
                     id,
                     info: Box::new(PluginInfo {
                         name: "Progress fixture".into(),
+                        version: None,
                         protocol: PROTOCOL_VERSION,
                         sep: "/".into(),
                         home: "/".into(),

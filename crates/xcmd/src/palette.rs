@@ -36,6 +36,9 @@ pub enum CommandId {
     /// Move, with the item's own folder as the destination (a rename that
     /// can also move it elsewhere).
     MoveHere,
+    /// Packs the selection (or the item under the cursor) into a new
+    /// archive in the other panel's folder, after asking its name and how.
+    Pack,
     /// Adds up the sizes of the selected folders, or of all (Alt+Shift+Enter).
     CalcSizes,
     /// Compare mode (Shift+F2): the two panels' folders side by side as a
@@ -217,6 +220,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::Move, title: "Move to other panel…", keys: "F6" },
     Command { id: CommandId::CopyHere, title: "Copy within this folder…", keys: "Shift+F5" },
     Command { id: CommandId::MoveHere, title: "Move or rename in this folder…", keys: "Shift+F6" },
+    Command { id: CommandId::Pack, title: "Pack into archive…", keys: "Alt+F5" },
     Command { id: CommandId::CalcSizes, title: "Calculate folder sizes", keys: "Alt+Shift+Enter, Space" },
     Command { id: CommandId::Compare, title: "Compare folders (compare mode on or off)", keys: "Shift+F2" },
     Command { id: CommandId::CompareOnlyDifferences, title: "Compare: show only differences (or all items)", keys: "" },

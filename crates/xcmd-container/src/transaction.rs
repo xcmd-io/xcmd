@@ -2,7 +2,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use xcmd_protocol::{ContainerChange, MAX_WRITE_BYTES};
+use xcmd_protocol::{ContainerChange, ContainerOptions, MAX_WRITE_BYTES};
 
 use crate::{ContainerArchive, ContainerStaging, EditPlan, Origin};
 
@@ -21,6 +21,7 @@ pub trait EditableArchive: ContainerArchive {
 
 pub struct Staging {
     changes: Vec<ContainerChange>,
+    options: ContainerOptions,
     inputs: Vec<(u64, u64)>,
     data: std::fs::File,
     total: u64,
@@ -39,7 +40,7 @@ fn check(cancelled: &AtomicBool) -> io::Result<()> {
 }
 
 impl Staging {
-    pub fn new(changes: Vec<ContainerChange>, sizes: Vec<u64>) -> io::Result<Self> {
+    pub fn new(changes: Vec<ContainerChange>, sizes: Vec<u64>, options: ContainerOptions) -> io::Result<Self> {
         let mut total = 0u64;
         let mut inputs = Vec::with_capacity(sizes.len());
         for size in sizes {
@@ -78,6 +79,7 @@ impl Staging {
         }
         Ok(Self {
             changes,
+            options,
             inputs,
             data: tempfile::tempfile()?,
             total,
@@ -171,16 +173,19 @@ impl Staging {
             ));
         }
         let mut plan = archive.edit();
+        plan.set_options(self.options.clone());
         for change in &self.changes {
             check(cancelled)?;
             match change {
                 ContainerChange::Mkdir {
                     path,
                     parents: false,
-                } => plan.add_directory(path)?,
+                    meta,
+                } => plan.add_directory_with(path, meta.clone())?,
                 ContainerChange::Mkdir {
                     path,
                     parents: true,
+                    meta,
                 } => {
                     let mut current = String::new();
                     for part in path.split('/') {
@@ -205,6 +210,8 @@ impl Staging {
                                     "Archive destination already exists",
                                 ));
                             }
+                        } else if current == *path {
+                            plan.add_directory_with(&current, meta.clone())?;
                         } else {
                             plan.add_directory(&current)?;
                         }
@@ -213,7 +220,9 @@ impl Staging {
                 ContainerChange::Rename { from, to } => plan.rename(from, to)?,
                 ContainerChange::Delete { path } => plan.remove(path)?,
                 ContainerChange::Copy { from, to } => plan.copy(from, to)?,
-                ContainerChange::AddFile { path, input } => plan.add_file(path, *input)?,
+                ContainerChange::AddFile { path, input, meta } => {
+                    plan.add_file_with(path, *input, meta.clone())?
+                }
                 ContainerChange::ReplaceFile {
                     path,
                     input,
@@ -299,8 +308,8 @@ impl Staging {
 }
 
 impl<A: EditableArchive> ContainerStaging<A> for Staging {
-    fn new(changes: Vec<ContainerChange>, inputs: Vec<u64>) -> io::Result<Self> {
-        Self::new(changes, inputs)
+    fn new(changes: Vec<ContainerChange>, inputs: Vec<u64>, options: ContainerOptions) -> io::Result<Self> {
+        Self::new(changes, inputs, options)
     }
 
     fn chunk(&mut self, offset: u64, encoded: &str) -> io::Result<u64> {

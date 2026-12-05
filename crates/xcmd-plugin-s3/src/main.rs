@@ -52,6 +52,7 @@ fn send(response: Response) {
 fn info() -> PluginInfo {
     PluginInfo {
         name: "Amazon S3".into(),
+        version: Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into()),
         protocol: PROTOCOL_VERSION,
         sep: "/".into(),
         home: String::new(),

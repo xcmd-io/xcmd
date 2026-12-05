@@ -13,9 +13,24 @@ struct Provider {
     executable: PathBuf,
     args: Vec<String>,
     rules: ContainerRules,
+    /// The version it reported in `hello`, if any.
+    version: Option<String>,
 }
 
 impl Provider {
+    /// What to call it in a message: the standalone plugin's file name
+    /// (`xcmd-plugin-zip`), else its key, with the version it reported.
+    fn label(&self) -> String {
+        let name = match self.executable.file_stem() {
+            Some(stem) if self.args.is_empty() => stem.to_string_lossy().into_owned(),
+            _ => self.key.clone(),
+        };
+        match &self.version {
+            Some(version) => format!("{name} {version}"),
+            None => name,
+        }
+    }
+
     fn command(&self) -> Command {
         let mut command = Command::new(&self.executable);
         command.args(&self.args);
@@ -27,8 +42,10 @@ impl Provider {
     }
 }
 
-/// Finds standalone container-capable plugins and the bundled ZIP provider.
-pub fn find(name: &str, prefix: &[u8], cancelled: &AtomicBool) -> io::Result<(String, Command)> {
+/// The bundled container providers (or their standalone overrides) and
+/// standalone container-capable plugins, with what they advertise; and
+/// why any of them couldn't be asked.
+fn providers(cancelled: &AtomicBool) -> io::Result<(Vec<Provider>, Vec<String>)> {
     let exe = std::env::current_exe()?;
     let directory = exe
         .parent()
@@ -57,7 +74,12 @@ pub fn find(name: &str, prefix: &[u8], cancelled: &AtomicBool) -> io::Result<(St
     };
     commands.extend(standalone_providers(directory)?);
     commands.sort_by(|a, b| a.0.cmp(&b.0));
-    let (providers, failures) = discover(commands, cancelled)?;
+    discover(commands, cancelled)
+}
+
+/// Finds standalone container-capable plugins and the bundled ZIP provider.
+pub fn find(name: &str, prefix: &[u8], cancelled: &AtomicBool) -> io::Result<(String, Command)> {
+    let (providers, failures) = providers(cancelled)?;
     let provider = choose(&providers, name, prefix).map_err(|error| {
         if error.kind() == io::ErrorKind::Unsupported && !failures.is_empty() {
             io::Error::new(error.kind(), format!("{error}; {}", failures.join("; ")))
@@ -68,6 +90,85 @@ pub fn find(name: &str, prefix: &[u8], cancelled: &AtomicBool) -> io::Result<(St
     let mut command = provider.command();
     command.env("XCMD_CONTAINER_NAME", name);
     Ok((provider.key.clone(), command))
+}
+
+/// Finds the provider that creates archives named `name` (by the longest
+/// extension a provider advertises in `container.create`), to be started
+/// on an empty snapshot. Also returns the levels it accepts.
+pub fn find_creator(name: &str, cancelled: &AtomicBool) -> io::Result<(String, Command, Vec<String>)> {
+    let (providers, _) = providers(cancelled)?;
+    let provider = choose_creator(&providers, name)?;
+    let mut command = provider.command();
+    command.env("XCMD_CONTAINER_NAME", name);
+    let levels = provider.rules.create.as_ref().map(|create| create.levels.clone()).unwrap_or_default();
+    Ok((provider.key.clone(), command, levels))
+}
+
+/// A kind of archive a plugin can create (`container.create`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Format {
+    /// Its extension, without the dot (`tar.gz`).
+    pub extension: String,
+    /// The compression levels it accepts; empty: none.
+    pub levels: Vec<String>,
+    /// It holds exactly one file.
+    pub one_file: bool,
+}
+
+/// The kinds of archive the plugins can create: ZIP first (the usual
+/// choice), then those of several files, then those of one, each by
+/// extension. An extension two plugins create is listed once.
+pub fn formats(cancelled: &AtomicBool) -> io::Result<Vec<Format>> {
+    let (providers, _) = providers(cancelled)?;
+    Ok(formats_of(&providers))
+}
+
+fn formats_of(providers: &[Provider]) -> Vec<Format> {
+    let mut formats: Vec<Format> = Vec::new();
+    for create in providers.iter().filter_map(|p| p.rules.create.as_ref()) {
+        for extension in &create.extensions {
+            let extension = extension.to_ascii_lowercase();
+            if extension.is_empty() || formats.iter().any(|f| f.extension == extension) {
+                continue;
+            }
+            formats.push(Format {
+                one_file: create.one_file.iter().any(|one| one.eq_ignore_ascii_case(&extension)),
+                levels: create.levels.clone(),
+                extension,
+            });
+        }
+    }
+    formats.sort_by(|a, b| {
+        (a.extension != "zip", a.one_file, &a.extension).cmp(&(b.extension != "zip", b.one_file, &b.extension))
+    });
+    formats
+}
+
+fn choose_creator<'a>(providers: &'a [Provider], name: &str) -> io::Result<&'a Provider> {
+    let candidates: Vec<(&Provider, usize)> = providers
+        .iter()
+        .filter_map(|p| Some((p, p.rules.create.as_ref()?.extension_of(name)?.len())))
+        .collect();
+    let longest = candidates.iter().map(|(_, len)| *len).max();
+    let best: Vec<_> = candidates.iter().filter(|(_, len)| Some(*len) == longest).map(|(p, _)| *p).collect();
+    match best.as_slice() {
+        [provider] => Ok(provider),
+        // A plugin opens these but can't make them: an older version.
+        [] => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            match providers.iter().find(|p| p.rules.matches_name(name)) {
+                Some(opener) => format!(
+                    "The plugin for these archives ({}) can't create them",
+                    opener.label()
+                ),
+                None => "No plugin creates archives of this kind".to_owned(),
+            },
+        )),
+        _ => Err(io::Error::other(format!(
+            "Several plugins create archives of this kind: {}",
+            best.iter().map(|p| p.key.as_str()).collect::<Vec<_>>().join(", ")
+        ))),
+    }
 }
 
 fn discover(
@@ -102,6 +203,7 @@ fn discover(
         let Some(rules) = host.info.container.clone() else {
             continue;
         };
+        let version = host.info.version.clone();
         if !rules.is_valid() {
             return Err(io::Error::other(format!(
                 "Container plugin {key} advertised invalid rules"
@@ -112,6 +214,7 @@ fn discover(
             executable,
             args,
             rules,
+            version,
         });
     }
     Ok((providers, failures))
@@ -182,11 +285,68 @@ mod tests {
             key: key.into(),
             executable: PathBuf::from(key),
             args: Vec::new(),
+            version: None,
             rules: ContainerRules {
                 extensions: vec![ext.into()],
                 signatures: vec![xcmd_protocol::ContainerSignature { offset: 0, bytes: prefix.into() }],
+                create: None,
             },
         }
+    }
+
+    #[test]
+    fn creator_is_chosen_by_longest_created_extension() {
+        let creating = |key: &str, exts: &[&str]| {
+            let mut p = provider(key, "x", "aa");
+            p.rules.create = Some(xcmd_protocol::ContainerCreate {
+                extensions: exts.iter().map(|e| (*e).to_owned()).collect(),
+                levels: vec!["normal".into()],
+                one_file: Vec::new(),
+            });
+            p
+        };
+        let providers = vec![creating("zip", &["zip"]), creating("gz", &["gz", "tar.gz"]), creating("tar", &["tar"]), provider("rar", "rar", "52")];
+        assert_eq!(choose_creator(&providers, "a.ZIP").unwrap().key, "zip");
+        assert_eq!(choose_creator(&providers, "a.tar.gz").unwrap().key, "gz");
+        assert_eq!(choose_creator(&providers, "a.tar").unwrap().key, "tar");
+        let error = choose_creator(&providers, "a.rar").err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(error.to_string(), "The plugin for these archives (rar) can't create them");
+        let mut versioned = provider("rar", "rar", "52");
+        versioned.version = Some("1.4.2".into());
+        let error = choose_creator(&[versioned], "a.rar").err().unwrap();
+        assert_eq!(error.to_string(), "The plugin for these archives (rar 1.4.2) can't create them");
+        let error = choose_creator(&providers, "a.cab").err().unwrap();
+        assert_eq!(error.to_string(), "No plugin creates archives of this kind");
+        assert!(choose_creator(&providers, ".zip").is_err());
+        let twice = vec![creating("one", &["zip"]), creating("two", &["zip"])];
+        assert!(choose_creator(&twice, "a.zip").is_err());
+    }
+
+    #[test]
+    fn lists_formats_zip_first_then_several_files_then_one() {
+        let creating = |key: &str, exts: &[&str], one: &[&str], levels: &[&str]| {
+            let mut p = provider(key, "x", "aa");
+            p.rules.create = Some(xcmd_protocol::ContainerCreate {
+                extensions: exts.iter().map(|e| (*e).to_owned()).collect(),
+                levels: levels.iter().map(|l| (*l).to_owned()).collect(),
+                one_file: one.iter().map(|e| (*e).to_owned()).collect(),
+            });
+            p
+        };
+        let providers = vec![
+            creating("gz", &["tar.gz", "gz"], &["gz"], &["fast", "normal", "best"]),
+            creating("tar", &["tar"], &[], &[]),
+            creating("xz", &["tar.xz", "xz"], &["xz"], &["fast", "normal", "best"]),
+            creating("zip", &["zip"], &[], &["store", "fast", "normal", "best"]),
+            creating("other", &["ZIP"], &[], &[]),
+            provider("rar", "rar", "52"),
+        ];
+        let formats = formats_of(&providers);
+        let names: Vec<(&str, bool)> = formats.iter().map(|f| (f.extension.as_str(), f.one_file)).collect();
+        assert_eq!(names, [("zip", false), ("tar", false), ("tar.gz", false), ("tar.xz", false), ("gz", true), ("xz", true)]);
+        assert_eq!(formats[0].levels.len(), 4, "the first plugin's ZIP");
+        assert!(formats[1].levels.is_empty());
     }
 
     #[test]
@@ -221,6 +381,7 @@ mod tests {
             key: "tar".into(),
             executable: PathBuf::from("tar"),
             args: Vec::new(),
+            version: None,
             rules: xcmd_plugin_tar::plugin_info().container.unwrap(),
         };
         let zip = provider("zip", "zip", "504b0304");
@@ -239,6 +400,7 @@ mod tests {
             key: "rar".into(),
             executable: PathBuf::from("rar"),
             args: Vec::new(),
+            version: None,
             rules: xcmd_plugin_rar::plugin_info().container.unwrap(),
         };
         let zip = provider("zip", "zip", "504b0304");

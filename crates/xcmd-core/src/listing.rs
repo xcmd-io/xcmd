@@ -31,6 +31,7 @@ impl Columns {
     pub fn new(defs: Vec<ColumnDef>) -> Self {
         let info = PluginInfo {
             name: String::new(),
+            version: None,
             protocol: 0,
             sep: String::new(),
             home: String::new(),

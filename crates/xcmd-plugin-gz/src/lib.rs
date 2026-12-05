@@ -4,7 +4,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use flate2::{Compression, GzBuilder, GzHeader};
-use xcmd_compressed::Codec;
+use xcmd_compressed::{level_setting, Codec, Settings};
 use xcmd_container::{Output, Source};
 
 struct Gzip {
@@ -16,6 +16,7 @@ impl Codec for Gzip {
     const NAME: &'static str = "Gzip stream";
     const EXTENSIONS: &'static [&'static str] = &["gz", "tgz"];
     const PREFIX: &'static str = "1f8b";
+    const SINGLE: &'static str = "gz";
 
     fn named_tar(name: &str) -> bool {
         name.ends_with(".tar.gz") || name.ends_with(".tgz")
@@ -47,11 +48,32 @@ impl Codec for Gzip {
         })
     }
 
+    fn new_stream() -> Self {
+        Self {
+            header: GzHeader::default(),
+            rewrite_safe: true,
+        }
+    }
+
     fn compress(
         &self,
         output: &mut dyn Output,
+        settings: &Settings<'_>,
         write_content: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
     ) -> io::Result<()> {
+        let level = Compression::new(level_setting(settings.level, 1, 6, 9)?);
+        // A new stream of one file: its name and time in the header, as
+        // gzip does.
+        if let Some((name, mtime)) = settings.file {
+            let mtime = mtime.and_then(|mtime| u32::try_from(mtime).ok()).unwrap_or(0);
+            let mut encoder = GzBuilder::new()
+                .filename(name.as_bytes().to_vec())
+                .mtime(mtime)
+                .write(output, level);
+            write_content(&mut encoder)?;
+            encoder.finish()?;
+            return Ok(());
+        }
         if !self.rewrite_safe {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -67,7 +89,7 @@ impl Codec for Gzip {
         if let Some(comment) = self.header.comment() {
             builder = builder.comment(comment.to_vec());
         }
-        let mut encoder = builder.write(output, Compression::default());
+        let mut encoder = builder.write(output, level);
         write_content(&mut encoder)?;
         encoder.finish()?;
         Ok(())

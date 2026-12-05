@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Seek, SeekFrom, Write};
 
 use rawzip::ReaderAt;
+use xcmd_protocol::{level, ContainerOptions, EntryMeta};
 
 use crate::{invalid, Archive, EditPlan, Origin};
 
@@ -16,6 +17,12 @@ const DESCRIPTOR: u32 = 0x08074b50;
 const UTF8: u16 = 1 << 11;
 const HAS_DESCRIPTOR: u16 = 1 << 3;
 const COMPRESSION_OPTIONS: u16 = (1 << 1) | (1 << 2);
+const STORED: u16 = 0;
+const DEFLATED: u16 = 8;
+/// Extended timestamp extra field (`UT`).
+const TIMESTAMP: u16 = 0x5455;
+/// Compressed entries are spooled in memory up to this size, then on disk.
+const SPOOL_MEMORY: usize = 4 * 1024 * 1024;
 
 fn u16_at(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
@@ -131,8 +138,9 @@ impl<R: ReaderAt> Archive<R> {
     /// Split archives, preambles, trailing data and non-contiguous
     /// records are rejected. Renaming encrypted entries or entries with extra
     /// fields is rejected because their metadata may depend on the name.
-    /// Replacing file contents also rejects extra fields and unsupported flags,
-    /// and stores the replacement without compression.
+    /// Replacing file contents also rejects extra fields and unsupported flags.
+    /// Added and replaced files are deflated at the plan's level, or stored
+    /// when that doesn't make them smaller.
     pub fn rewrite<W, F>(&self, plan: &EditPlan, out: &mut W, mut write_file: F) -> io::Result<()>
     where
         W: Write + Seek,
@@ -150,6 +158,8 @@ impl<R: ReaderAt> Archive<R> {
                 "ZIP replacement destination must be empty",
             ));
         }
+        let deflate = deflate_level(plan.options())?;
+        let now = now();
         let source = self.archive.get_ref();
         let directory = self.archive.directory_offset();
         let eocd = self.archive.eocd_offset();
@@ -369,6 +379,13 @@ impl<R: ReaderAt> Archive<R> {
             size: u64,
             compressed_size: u64,
             zip64_sizes: bool,
+            /// Compression method of a new or replaced entry.
+            method: u16,
+            /// New entries: MS-DOS time and date, modification time, what
+            /// they keep of their source.
+            time: (u16, u16),
+            mtime: i64,
+            meta: EntryMeta,
         }
         let mut written = Vec::new();
         copy_at(source, 0, prefix, out)?;
@@ -383,6 +400,9 @@ impl<R: ReaderAt> Archive<R> {
             };
             let len = name_len(&name)?;
             let offset = out.stream_position()?;
+            let mtime = entry.meta.mtime.unwrap_or(now);
+            let time = dos_time(mtime);
+            let mut method = STORED;
             let (crc, size, compressed_size, zip64_sizes) = match &entry.origin {
                 Origin::Existing(original_name)
                 | Origin::Replacement {
@@ -402,8 +422,8 @@ impl<R: ReaderAt> Archive<R> {
                     let (_, central_other) = split_zip64(&original.central[46 + central_name_len..46 + central_name_len + central_extra_len])?;
                     if renamed
                         && (original.encrypted
-                            || !local_other.is_empty()
-                            || !central_other.is_empty())
+                            || !only_timestamps(&local_other)
+                            || !only_timestamps(&central_other))
                     {
                         return Err(io::Error::new(
                             io::ErrorKind::Unsupported,
@@ -412,8 +432,8 @@ impl<R: ReaderAt> Archive<R> {
                     }
                     if replacing
                         && (original.encrypted
-                            || !local_other.is_empty()
-                            || !central_other.is_empty()
+                            || !only_timestamps(&local_other)
+                            || !only_timestamps(&central_other)
                             || u16_at(&original.local, 6)
                                 & !(UTF8 | HAS_DESCRIPTOR | COMPRESSION_OPTIONS)
                                 != 0)
@@ -446,7 +466,7 @@ impl<R: ReaderAt> Archive<R> {
                         put32(&mut header, 14, 0);
                         put32(&mut header, 18, u32::MAX);
                         put32(&mut header, 22, u32::MAX);
-                        put16(&mut header, 28, 20);
+                        put16(&mut header, 28, 20 + local_other.len() as u16);
                     }
                     out.write_all(&header)?;
                     out.write_all(name.as_bytes())?;
@@ -454,9 +474,12 @@ impl<R: ReaderAt> Archive<R> {
                         let extra_offset = out.stream_position()?;
                         let mut extra = Vec::new();
                         add_zip64(&mut extra, &[0, 0])?;
+                        // Its time stays (the only other field allowed).
+                        extra.extend_from_slice(&local_other);
                         out.write_all(&extra)?;
-                        let (crc, size) = write_payload(out, offset, Some(extra_offset + 4), Some(source), &mut write_file)?;
-                        (crc, size, size, true)
+                        let payload = write_entry_payload(out, offset, extra_offset + 4, source, &mut write_file, deflate)?;
+                        method = payload.method;
+                        (payload.crc, payload.size, payload.compressed, true)
                     } else {
                         out.write_all(&original.local[30 + old_len..])?;
                         copy_at(source, original.data_start, original.data_len, out)?;
@@ -470,28 +493,31 @@ impl<R: ReaderAt> Archive<R> {
                     put32(&mut header, 0, LOCAL);
                     put16(&mut header, 4, if zip64_sizes { 45 } else { 20 });
                     put16(&mut header, 6, UTF8);
-                    put16(&mut header, 12, 0x21);
+                    put16(&mut header, 10, time.0);
+                    put16(&mut header, 12, time.1);
                     put16(&mut header, 26, len);
+                    // ZIP64 sizes first: filled in after the data.
+                    let mut extra = Vec::new();
                     if zip64_sizes {
                         put32(&mut header, 18, u32::MAX);
                         put32(&mut header, 22, u32::MAX);
-                        put16(&mut header, 28, 20);
+                        add_zip64(&mut extra, &[0, 0])?;
                     }
+                    add_timestamp(&mut extra, mtime)?;
+                    put16(&mut header, 28, extra.len() as u16);
                     out.write_all(&header)?;
                     out.write_all(name.as_bytes())?;
-                    let extra_offset = if zip64_sizes {
-                        let position = out.stream_position()?;
-                        let mut extra = Vec::new();
-                        add_zip64(&mut extra, &[0, 0])?;
-                        out.write_all(&extra)?;
-                        Some(position + 4)
-                    } else { None };
-                    let id = match entry.origin {
-                        Origin::File(id) => Some(id),
-                        _ => None,
-                    };
-                    let (crc, size) = write_payload(out, offset, extra_offset, id, &mut write_file)?;
-                    (crc, size, size, zip64_sizes)
+                    let sizes_offset = out.stream_position()? + 4;
+                    out.write_all(&extra)?;
+                    match entry.origin {
+                        Origin::File(id) => {
+                            let payload = write_entry_payload(out, offset, sizes_offset, id, &mut write_file, deflate)?;
+                            method = payload.method;
+                            (payload.crc, payload.size, payload.compressed, true)
+                        }
+                        // A folder: no data, CRC and sizes stay zero.
+                        _ => (0, 0, 0, false),
+                    }
                 }
                 Origin::ImplicitDirectory => unreachable!(),
             };
@@ -503,6 +529,10 @@ impl<R: ReaderAt> Archive<R> {
                 size,
                 compressed_size,
                 zip64_sizes,
+                method,
+                time,
+                mtime,
+                meta: entry.meta.clone(),
             });
         }
         let central_start = out.stream_position()?;
@@ -547,7 +577,7 @@ impl<R: ReaderAt> Archive<R> {
                     if matches!(entry.origin, Origin::Replacement { .. }) {
                         let flags = u16_at(&header, 8) & !(HAS_DESCRIPTOR | COMPRESSION_OPTIONS);
                         put16(&mut header, 8, flags);
-                        put16(&mut header, 10, 0);
+                        put16(&mut header, 10, entry.method);
                         put32(&mut header, 16, entry.crc);
                         put32(&mut header, 20, u32::MAX);
                         put32(&mut header, 24, u32::MAX);
@@ -569,19 +599,22 @@ impl<R: ReaderAt> Archive<R> {
                     if large_offset { values.push(entry.offset); }
                     add_zip64(&mut extra, &values)?;
                     has_zip64 |= !values.is_empty();
+                    add_timestamp(&mut extra, entry.mtime)?;
+                    let directory = matches!(entry.origin, Origin::Directory);
+                    let (made_by, external) = attributes(&entry.meta, directory);
                     put32(&mut header, 0, CENTRAL);
-                    put16(&mut header, 4, 20);
+                    put16(&mut header, 4, made_by);
                     put16(&mut header, 6, if values.is_empty() { 20 } else { 45 });
                     put16(&mut header, 8, UTF8);
-                    put16(&mut header, 14, 0x21);
+                    put16(&mut header, 10, entry.method);
+                    put16(&mut header, 12, entry.time.0);
+                    put16(&mut header, 14, entry.time.1);
                     put32(&mut header, 16, entry.crc);
                     put32(&mut header, 20, if entry.zip64_sizes { u32::MAX } else { entry.compressed_size as u32 });
                     put32(&mut header, 24, if entry.zip64_sizes { u32::MAX } else { entry.size as u32 });
                     put16(&mut header, 28, name_len);
                     put16(&mut header, 30, extra.len() as u16);
-                    if matches!(entry.origin, Origin::Directory) {
-                        put32(&mut header, 38, 0x10);
-                    }
+                    put32(&mut header, 38, external);
                     put32(&mut header, 42, if large_offset { u32::MAX } else { entry.offset as u32 });
                     out.write_all(&header)?;
                     out.write_all(entry.name.as_bytes())?;
@@ -676,6 +709,205 @@ impl<W: Write> Write for CountingWriter<'_, W> {
     fn flush(&mut self) -> io::Result<()> {
         self.out.flush()
     }
+}
+
+/// Whether these extra fields (other than ZIP64) are only `UT` times,
+/// which stay valid whatever an entry's name and data.
+fn only_timestamps(mut extra: &[u8]) -> bool {
+    while extra.len() >= 4 {
+        let len = u16_at(extra, 2) as usize;
+        if u16_at(extra, 0) != TIMESTAMP || extra.len() < 4 + len {
+            return false;
+        }
+        extra = &extra[4 + len..];
+    }
+    extra.is_empty()
+}
+
+/// The Deflate level for a plan's options; None: store. Without a level,
+/// files are compressed as at Normal.
+fn deflate_level(options: &ContainerOptions) -> io::Result<Option<u32>> {
+    match options.level.as_deref() {
+        None | Some(level::NORMAL) => Ok(Some(6)),
+        Some(level::STORE) => Ok(None),
+        Some(level::FAST) => Ok(Some(1)),
+        Some(level::BEST) => Ok(Some(9)),
+        Some(other) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Unknown compression level \"{other}\""),
+        )),
+    }
+}
+
+/// Unix seconds now, for new entries without a time.
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| i64::try_from(time.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// MS-DOS time and date (local time, 2 s steps), clamped to the years the
+/// format has (1980 to 2107).
+fn dos_time(mtime: i64) -> (u16, u16) {
+    use chrono::{Datelike, Local, TimeZone, Timelike};
+    let Some(local) = Local.timestamp_opt(mtime, 0).earliest() else {
+        return (0, (1 << 5) | 1);
+    };
+    if local.year() < 1980 {
+        return (0, (1 << 5) | 1);
+    }
+    if local.year() > 2107 {
+        return ((23 << 11) | (59 << 5) | 29, (127 << 9) | (12 << 5) | 31);
+    }
+    let time = (local.hour() << 11) | (local.minute() << 5) | (local.second() / 2);
+    let date = ((local.year() as u32 - 1980) << 9) | (local.month() << 5) | local.day();
+    (time as u16, date as u16)
+}
+
+/// Adds the `UT` extra field with the modification time, when it fits its
+/// 32 bits (1901 to 2038); the DOS time stands alone otherwise.
+fn add_timestamp(extra: &mut Vec<u8>, mtime: i64) -> io::Result<()> {
+    let Ok(seconds) = i32::try_from(mtime) else { return Ok(()) };
+    if extra.len() + 9 > u16::MAX as usize {
+        return Err(invalid("ZIP extra fields are too long"));
+    }
+    extra.extend_from_slice(&TIMESTAMP.to_le_bytes());
+    extra.extend_from_slice(&5u16.to_le_bytes());
+    extra.push(1); // the modification time is present
+    extra.extend_from_slice(&seconds.to_le_bytes());
+    Ok(())
+}
+
+/// "Version made by" and external attributes of a new entry: Unix with
+/// its permissions when known (so they are restored), else MS-DOS. The
+/// MS-DOS attributes (folder, hidden) are set either way.
+fn attributes(meta: &EntryMeta, directory: bool) -> (u16, u32) {
+    let dos: u32 = (if directory { 0x10 } else { 0 }) | (if meta.hidden { 0x02 } else { 0 });
+    match meta.mode {
+        Some(mode) => {
+            let kind = if directory { 0o040000 } else { 0o100000 };
+            ((3 << 8) | 20, ((kind | (mode & 0o7777)) << 16) | dos)
+        }
+        None => (20, dos),
+    }
+}
+
+/// Bytes of one entry while it is compressed: in memory, then in a
+/// temporary file once they are many.
+enum Spool {
+    Memory(Vec<u8>),
+    File(std::fs::File, u64),
+}
+
+impl Spool {
+    fn len(&self) -> u64 {
+        match self {
+            Spool::Memory(bytes) => bytes.len() as u64,
+            Spool::File(_, len) => *len,
+        }
+    }
+
+    fn copy_to<W: Write>(self, out: &mut W) -> io::Result<()> {
+        match self {
+            Spool::Memory(bytes) => out.write_all(&bytes),
+            Spool::File(mut file, len) => {
+                file.seek(SeekFrom::Start(0))?;
+                let copied = io::copy(&mut io::Read::take(&mut file, len), out)?;
+                if copied != len {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Compressed ZIP entry was truncated"));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Write for Spool {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if let Spool::Memory(bytes) = self {
+            if bytes.len() + data.len() > SPOOL_MEMORY {
+                let mut file = tempfile::tempfile()?;
+                file.write_all(bytes)?;
+                *self = Spool::File(file, bytes.len() as u64);
+            }
+        }
+        match self {
+            Spool::Memory(bytes) => {
+                bytes.extend_from_slice(data);
+                Ok(data.len())
+            }
+            Spool::File(file, len) => {
+                let count = file.write(data)?;
+                *len += count as u64;
+                Ok(count)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Spool::Memory(_) => Ok(()),
+            Spool::File(file, _) => file.flush(),
+        }
+    }
+}
+
+/// What [`write_entry_payload`] wrote.
+struct Payload {
+    crc: u32,
+    size: u64,
+    compressed: u64,
+    method: u16,
+}
+
+/// Writes input `id` as the data of the entry whose local header starts
+/// at `offset`: deflated at `deflate`, or stored when that isn't smaller
+/// (the input is then read again) or when `deflate` is None. Fills in the
+/// header's method, CRC and its ZIP64 sizes at `zip64_size_offset`.
+fn write_entry_payload<W, F>(
+    out: &mut W,
+    offset: u64,
+    zip64_size_offset: u64,
+    id: u64,
+    write_file: &mut F,
+    deflate: Option<u32>,
+) -> io::Result<Payload>
+where
+    W: Write + Seek,
+    F: FnMut(u64, &mut dyn Write) -> io::Result<()>,
+{
+    if let Some(level) = deflate {
+        let mut spool = Spool::Memory(Vec::new());
+        let mut encoder = flate2::write::DeflateEncoder::new(&mut spool, flate2::Compression::new(level));
+        let mut sink = CountingWriter {
+            out: &mut encoder,
+            crc: rawzip::Crc32::new(),
+            size: 0,
+        };
+        write_file(id, &mut sink)?;
+        let (crc, size) = (sink.crc.checksum(), sink.size);
+        encoder.finish()?;
+        if spool.len() < size {
+            let compressed = spool.len();
+            spool.copy_to(out)?;
+            let end = out.stream_position()?;
+            out.seek(SeekFrom::Start(offset + 8))?;
+            out.write_all(&DEFLATED.to_le_bytes())?;
+            out.seek(SeekFrom::Start(offset + 14))?;
+            out.write_all(&crc.to_le_bytes())?;
+            out.seek(SeekFrom::Start(zip64_size_offset))?;
+            out.write_all(&size.to_le_bytes())?;
+            out.write_all(&compressed.to_le_bytes())?;
+            out.seek(SeekFrom::Start(end))?;
+            return Ok(Payload { crc, size, compressed, method: DEFLATED });
+        }
+    }
+    let (crc, size) = write_payload(out, offset, Some(zip64_size_offset), Some(id), write_file)?;
+    let end = out.stream_position()?;
+    out.seek(SeekFrom::Start(offset + 8))?;
+    out.write_all(&STORED.to_le_bytes())?;
+    out.seek(SeekFrom::Start(end))?;
+    Ok(Payload { crc, size, compressed: size, method: STORED })
 }
 
 #[cfg(test)]

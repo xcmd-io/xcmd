@@ -157,7 +157,8 @@ fn incomplete_invalid_and_cancelled_rewrites_do_not_modify_the_snapshot() {
         let id = host.next_id();
         let mut replies = host.request(&Request::ContainerBegin {
             id,
-            changes: vec![ContainerChange::AddFile { path: "new".into(), input: 0 }],
+            options: Default::default(),
+            changes: vec![ContainerChange::AddFile { path: "new".into(), input: 0, meta: Default::default() }],
             inputs: vec![3],
         }).unwrap();
         assert!(matches!(replies.recv_timeout(Duration::from_secs(10)).unwrap(), Response::WriteReady { offset: 0, .. }));
@@ -184,7 +185,8 @@ fn cancelling_a_committed_rewrite_discards_its_output() {
     let id = host.next_id();
     let mut replies = host.request(&Request::ContainerBegin {
         id,
-        changes: vec![ContainerChange::Mkdir { path: "new".into(), parents: false }],
+        options: Default::default(),
+        changes: vec![ContainerChange::Mkdir { path: "new".into(), parents: false, meta: Default::default() }],
         inputs: vec![],
     }).unwrap();
     assert!(matches!(replies.recv_timeout(Duration::from_secs(10)).unwrap(), Response::WriteReady { offset: 0, .. }));
@@ -206,12 +208,72 @@ fn cancelling_a_committed_rewrite_discards_its_output() {
 }
 
 #[test]
+fn creates_a_new_archive_from_an_empty_snapshot() {
+    let empty = NamedTempFile::new().unwrap();
+    let host = provider(&empty);
+    assert_eq!(
+        host.info.version.as_deref(),
+        Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")))
+    );
+    let create = host.info.container.as_ref().and_then(|rules| rules.create.as_ref()).unwrap();
+    assert_eq!(create.extension_of("new.zip"), Some("zip"));
+    assert!(create.levels.iter().any(|level| level == xcmd_protocol::level::BEST));
+    // An empty snapshot is an empty archive.
+    let listed = responses(&host, Request::List { id: host.next_id(), path: "/".into(), base: None });
+    assert!(listed.iter().all(|r| !matches!(r, Response::Items { items, .. } if !items.is_empty())), "{listed:?}");
+
+    // A level it didn't announce: refused before anything is staged.
+    let id = host.next_id();
+    let refused = responses(&host, Request::ContainerBegin {
+        id,
+        options: xcmd_protocol::ContainerOptions { level: Some("ultra".into()), comment: None },
+        changes: vec![],
+        inputs: vec![],
+    });
+    assert_eq!(refused.last().unwrap().error_code(), Some(code::UNSUPPORTED));
+
+    let text = "a line of text to compress\n".repeat(400);
+    let meta = xcmd_protocol::EntryMeta { mtime: Some(1_700_000_000), mode: Some(0o640), hidden: false };
+    let id = host.next_id();
+    let mut replies = host.request(&Request::ContainerBegin {
+        id,
+        options: xcmd_protocol::ContainerOptions { level: Some(xcmd_protocol::level::BEST.into()), comment: None },
+        changes: vec![
+            ContainerChange::Mkdir { path: "docs".into(), parents: false, meta: meta.clone() },
+            ContainerChange::AddFile { path: "docs/a.txt".into(), input: 0, meta },
+        ],
+        inputs: vec![text.len() as u64],
+    }).unwrap();
+    assert!(matches!(replies.recv_timeout(Duration::from_secs(10)).unwrap(), Response::WriteReady { offset: 0, .. }));
+    host.send(&Request::WriteChunk { id, offset: 0, data: STANDARD.encode(&text) }).unwrap();
+    assert!(matches!(replies.recv_timeout(Duration::from_secs(10)).unwrap(), Response::WriteReady { .. }));
+    host.send(&Request::ContainerCommit { id }).unwrap();
+    let size = match replies.recv_timeout(Duration::from_secs(10)).unwrap() {
+        Response::WriteReady { offset, .. } => offset,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert!(size < text.len() as u64 / 4, "compressed: {size}");
+    let read = responses(&host, Request::ContainerRead { id: host.next_id(), target: id, offset: 0, length: size });
+    let data = match &read[0] {
+        Response::Data { data, .. } => STANDARD.decode(data).unwrap(),
+        other => panic!("unexpected response: {other:?}"),
+    };
+    host.send(&Request::ContainerAbort { id }).unwrap();
+    let archive = xcmd_plugin_zip::open(std::io::Cursor::new(data)).unwrap();
+    let mut actual = Vec::new();
+    archive.read_file("docs/a.txt", &mut actual, u64::MAX).unwrap();
+    assert_eq!(actual, text.as_bytes());
+    assert!(archive.entries().any(|entry| entry.path == "docs" && entry.directory));
+}
+
+#[test]
 fn ordered_changes_compare_the_current_planned_entry() {
     let snapshot = snapshot();
     let host = provider(&snapshot);
     let id = host.next_id();
     let mut replies = host.request(&Request::ContainerBegin {
         id,
+        options: Default::default(),
         changes: vec![
             ContainerChange::Rename { from: "two.txt".into(), to: "renamed".into() },
             ContainerChange::ReplaceFile { path: "renamed".into(), input: 1, expected: 0 },

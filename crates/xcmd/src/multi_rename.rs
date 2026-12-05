@@ -1324,6 +1324,7 @@ mod tests {
     fn info() -> PluginInfo {
         PluginInfo {
             name: "Test".into(),
+            version: None,
             protocol: 1,
             sep: "/".into(),
             home: "/".into(),

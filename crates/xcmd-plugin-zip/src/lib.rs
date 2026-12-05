@@ -639,6 +639,11 @@ mod tests {
         }
         let archive = open(Cursor::new(zip(&[]))).unwrap();
         let mut plan = archive.edit();
+        // Stored, so that the data itself goes past 4 GiB.
+        plan.set_options(xcmd_protocol::ContainerOptions {
+            level: Some(xcmd_protocol::level::STORE.into()),
+            comment: None,
+        });
         plan.add_file("a-large", 0).unwrap();
         plan.add_file("b-small", 1).unwrap();
         let mut output = Sparse::default();

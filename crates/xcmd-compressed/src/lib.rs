@@ -8,24 +8,55 @@ use xcmd_container::{
     ArchiveEntry, ContainerArchive, EditPlan, EditableArchive, Origin, Output, Source, Staging,
 };
 use xcmd_protocol::{
-    op, ColumnDef, ColumnType, ContainerRules, ContainerSignature, NameRules, PluginInfo,
-    PROTOCOL_VERSION,
+    level, op, ColumnDef, ColumnType, ContainerCreate, ContainerRules, ContainerSignature,
+    NameRules, PluginInfo, PROTOCOL_VERSION,
 };
 
 pub trait Codec: Send + Sync + 'static {
     const NAME: &'static str;
     const EXTENSIONS: &'static [&'static str];
     const PREFIX: &'static str;
+    /// The extension of a stream of one file (`gz`); `tar.` before it is a
+    /// TAR in such a stream. Both are created (`container.create`).
+    const SINGLE: &'static str;
 
     fn named_tar(name: &str) -> bool;
     fn decompress(source: Box<dyn Source>, output: &mut std::fs::File) -> io::Result<Self>
     where
         Self: Sized;
+    /// A codec for a new stream (an empty snapshot).
+    fn new_stream() -> Self
+    where
+        Self: Sized;
     fn compress(
         &self,
         output: &mut dyn Output,
+        settings: &Settings<'_>,
         write_content: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
     ) -> io::Result<()>;
+}
+
+/// How a stream is written.
+pub struct Settings<'a> {
+    /// One of [`level`]; None: the codec's default.
+    pub level: Option<&'a str>,
+    /// A new stream of one file: its name and modification time (for
+    /// formats whose header keeps them).
+    pub file: Option<(&'a str, Option<i64>)>,
+}
+
+/// The codec's setting (`fast`, `normal`, `best`) for `level`; None is
+/// `normal`.
+pub fn level_setting(level: Option<&str>, fast: u32, normal: u32, best: u32) -> io::Result<u32> {
+    match level {
+        None | Some(level::NORMAL) => Ok(normal),
+        Some(level::FAST) => Ok(fast),
+        Some(level::BEST) => Ok(best),
+        Some(other) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Unknown compression level \"{other}\""),
+        )),
+    }
 }
 
 enum Content {
@@ -36,6 +67,8 @@ enum Content {
         size: u64,
         identity: Arc<()>,
     },
+    /// A new stream of one file, empty until that file is added.
+    NewSingle { identity: Arc<()> },
 }
 
 struct Archive<C> {
@@ -46,6 +79,7 @@ struct Archive<C> {
 fn info<C: Codec>() -> PluginInfo {
     PluginInfo {
         name: C::NAME.into(),
+        version: Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into()),
         protocol: PROTOCOL_VERSION,
         sep: "/".into(),
         home: "/".into(),
@@ -65,11 +99,26 @@ fn info<C: Codec>() -> PluginInfo {
                 .map(|value| (*value).to_owned())
                 .collect(),
             signatures: vec![ContainerSignature { offset: 0, bytes: C::PREFIX.into() }],
+            create: Some(ContainerCreate {
+                extensions: vec![format!("tar.{}", C::SINGLE), C::SINGLE.into()],
+                levels: [level::FAST, level::NORMAL, level::BEST].into_iter().map(str::to_owned).collect(),
+                one_file: vec![C::SINGLE.into()],
+            }),
         }),
     }
 }
 
-fn open<C: Codec>(name: &str, source: Box<dyn Source>) -> io::Result<Archive<C>> {
+fn open<C: Codec>(name: &str, mut source: Box<dyn Source>) -> io::Result<Archive<C>> {
+    // Empty: a new stream (`container.create`), of a TAR or of one file.
+    if source.seek(SeekFrom::End(0))? == 0 {
+        let content = if C::named_tar(&name.to_ascii_lowercase()) {
+            Content::Tar(xcmd_plugin_tar::open(tempfile::tempfile()?)?)
+        } else {
+            Content::NewSingle { identity: Arc::new(()) }
+        };
+        return Ok(Archive { content, codec: C::new_stream() });
+    }
+    source.seek(SeekFrom::Start(0))?;
     let mut data = tempfile::tempfile()?;
     let codec = C::decompress(source, &mut data)?;
     let size = data.metadata()?.len();
@@ -118,7 +167,7 @@ impl<C: Codec> ContainerArchive for Archive<C> {
                     readable: true,
                 }))
             }
-            Content::Single { .. } => Box::new(std::iter::empty()),
+            Content::Single { .. } | Content::NewSingle { .. } => Box::new(std::iter::empty()),
         }
     }
 
@@ -132,7 +181,7 @@ impl<C: Codec> ContainerArchive for Archive<C> {
                 link: false,
                 readable: true,
             }),
-            Content::Single { .. } => None,
+            Content::Single { .. } | Content::NewSingle { .. } => None,
         }
     }
 
@@ -167,6 +216,10 @@ impl<C: Codec> ContainerArchive for Archive<C> {
                 }
                 Ok(count)
             }
+            Content::NewSingle { .. } => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Compressed file not found",
+            )),
         }
     }
 }
@@ -214,7 +267,35 @@ impl<C: Codec> Archive<C> {
                     )),
                 }
             }
+            Content::NewSingle { identity } => {
+                if !plan.belongs_to(identity) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Edit plan belongs to another stream",
+                    ));
+                }
+                let (_, id) = new_file(plan)?;
+                input(id, output)
+            }
         }
+    }
+}
+
+/// The one file of a new single-file stream, and its input.
+fn new_file(plan: &EditPlan) -> io::Result<(&xcmd_container::PlannedEntry, u64)> {
+    let mut entries = plan.entries();
+    match (entries.next(), entries.next()) {
+        (Some(entry), None) => match entry.origin {
+            Origin::File(id) if !entry.directory => Ok((entry, id)),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "This kind of archive holds one file, not a folder",
+            )),
+        },
+        _ => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This kind of archive holds exactly one file",
+        )),
     }
 }
 
@@ -226,6 +307,9 @@ impl<C: Codec> EditableArchive for Archive<C> {
                 std::iter::once((name.as_str(), false, true)),
                 identity.clone(),
             ),
+            Content::NewSingle { identity } => {
+                EditPlan::from_entries(std::iter::empty(), identity.clone())
+            }
         }
     }
 
@@ -235,7 +319,15 @@ impl<C: Codec> EditableArchive for Archive<C> {
         output: &mut dyn Output,
         input: &mut dyn FnMut(u64, &mut dyn Write) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.codec.compress(output, &mut |writer| {
+        let file = match &self.content {
+            Content::NewSingle { .. } => {
+                let (entry, _) = new_file(plan)?;
+                Some((entry.path.as_str(), entry.meta.mtime))
+            }
+            _ => None,
+        };
+        let settings = Settings { level: plan.options().level.as_deref(), file };
+        self.codec.compress(output, &settings, &mut |writer| {
             self.write_content(plan, writer, input)
         })
     }

@@ -76,6 +76,7 @@ fn standalone_provider_reads_solid_entries_and_rewrites() {
     let mut replies = host
         .request(&Request::ContainerBegin {
             id,
+            options: Default::default(),
             changes: vec![ContainerChange::Rename {
                 from: "folder/second".into(),
                 to: "folder/renamed".into(),
@@ -331,6 +332,7 @@ fn stale_replacement_does_not_change_archive() {
     let mut responses = host
         .request(&Request::ContainerBegin {
             id,
+            options: Default::default(),
             changes: vec![ContainerChange::ReplaceFile {
                 path: "folder/first".into(),
                 input: 0,

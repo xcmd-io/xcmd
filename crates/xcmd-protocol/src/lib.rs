@@ -100,6 +100,18 @@ impl SubSizes {
     }
 }
 
+/// Compression levels of a new or edited container (`options.level` of
+/// `container_begin`, and `levels` of `container.create`). Each provider
+/// maps them to its own method and settings.
+pub mod level {
+    /// No compression.
+    pub const STORE: &str = "store";
+    pub const FAST: &str = "fast";
+    /// The default.
+    pub const NORMAL: &str = "normal";
+    pub const BEST: &str = "best";
+}
+
 /// Maximum bytes requested in a single `read`.
 pub const MAX_READ_BYTES: u64 = 1024 * 1024;
 /// Maximum decoded bytes in a single `write_chunk`.
@@ -682,6 +694,38 @@ pub struct ContainerRules {
     pub extensions: Vec<String>,
     /// Alternative hexadecimal byte sequences at specified offsets.
     pub signatures: Vec<ContainerSignature>,
+    /// Present when the provider can also create new containers.
+    pub create: Option<ContainerCreate>,
+}
+
+/// What a provider creates (`container.create` in `hello`): started with an
+/// empty snapshot, it treats it as an empty container of its format.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerCreate {
+    /// Extensions it creates, without the leading dot (`zip`, `tar.gz`).
+    pub extensions: Vec<String>,
+    /// The [`level`]s it accepts in `options`; empty: none (no compression).
+    pub levels: Vec<String>,
+    /// Those of `extensions` that hold exactly one file (`gz`, `xz`).
+    pub one_file: Vec<String>,
+}
+
+impl ContainerCreate {
+    /// The longest advertised extension `name` ends with (after a dot and a
+    /// nonempty stem), compared ignoring case.
+    pub fn extension_of<'a>(&'a self, name: &str) -> Option<&'a str> {
+        self.extensions
+            .iter()
+            .filter(|ext| {
+                let ext_len = ext.len() + 1;
+                name.len() > ext_len
+                    && name.is_char_boundary(name.len() - ext_len)
+                    && name[name.len() - ext_len..].strip_prefix('.')
+                        .is_some_and(|tail| tail.eq_ignore_ascii_case(ext))
+            })
+            .max_by_key(|ext| ext.len())
+            .map(String::as_str)
+    }
 }
 
 impl ContainerRules {
@@ -732,6 +776,8 @@ impl ContainerRules {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginInfo {
     pub name: String,
+    /// The plugin's own version (`"1.4.2"`), if it says.
+    pub version: Option<String>,
     pub protocol: i64,
     /// Path separator used by the plugin's paths (`/` or `\`).
     pub sep: String,
@@ -787,14 +833,73 @@ pub struct DetailItem {
 // Requests (xcmd -> plugin)
 // ---------------------------------------------------------------------------
 
+/// What a new container entry keeps of its source (`add_file`, `mkdir`).
+/// Absent values: the provider's own (the time of writing, its default
+/// permissions).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EntryMeta {
+    /// Modification time, Unix seconds (negative before 1970).
+    pub mtime: Option<i64>,
+    /// Unix permission bits (`0o644`).
+    pub mode: Option<u32>,
+    pub hidden: bool,
+}
+
+impl EntryMeta {
+    fn write_json(&self, o: &mut ObjWriter) {
+        if let Some(mtime) = self.mtime {
+            o.int("mtime", mtime);
+        }
+        if let Some(mode) = self.mode {
+            o.int("mode", i64::from(mode));
+        }
+        if self.hidden {
+            o.raw("hidden", "true");
+        }
+    }
+
+    fn from_json(v: &Json) -> Result<Self, String> {
+        Ok(EntryMeta {
+            mtime: match v.get("mtime") {
+                None => None,
+                Some(mtime) => Some(mtime.as_i64().ok_or("invalid container change mtime")?),
+            },
+            mode: match v.get("mode") {
+                None => None,
+                Some(mode) => Some(
+                    mode.as_u64()
+                        .and_then(|mode| u32::try_from(mode).ok())
+                        .ok_or("invalid container change mode")?,
+                ),
+            },
+            hidden: v.get("hidden").and_then(Json::as_bool).unwrap_or(false),
+        })
+    }
+}
+
+/// How a container is written (`options` of `container_begin`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContainerOptions {
+    /// One of [`level`]; None: the provider's default for its format.
+    pub level: Option<String>,
+    /// A comment for the whole container, where the format has one.
+    pub comment: Option<String>,
+}
+
+impl ContainerOptions {
+    pub fn is_empty(&self) -> bool {
+        self.level.is_none() && self.comment.is_none()
+    }
+}
+
 /// Format-neutral changes applied to a mounted container snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContainerChange {
-    Mkdir { path: String, parents: bool },
+    Mkdir { path: String, parents: bool, meta: EntryMeta },
     Rename { from: String, to: String },
     Delete { path: String },
     Copy { from: String, to: String },
-    AddFile { path: String, input: u64 },
+    AddFile { path: String, input: u64, meta: EntryMeta },
     ReplaceFile { path: String, input: u64, expected: u64 },
 }
 
@@ -802,11 +907,17 @@ impl ContainerChange {
     fn write_json(&self, out: &mut String) {
         let mut o = ObjWriter::new(std::mem::take(out));
         match self {
-            Self::Mkdir { path, parents } => { o.str("op", "mkdir"); o.str("path", path); o.raw("parents", if *parents { "true" } else { "false" }); }
+            Self::Mkdir { path, parents, meta } => {
+                o.str("op", "mkdir"); o.str("path", path); o.raw("parents", if *parents { "true" } else { "false" });
+                meta.write_json(&mut o);
+            }
             Self::Rename { from, to } => { o.str("op", "rename"); o.str("from", from); o.str("to", to); }
             Self::Delete { path } => { o.str("op", "delete"); o.str("path", path); }
             Self::Copy { from, to } => { o.str("op", "copy"); o.str("from", from); o.str("to", to); }
-            Self::AddFile { path, input } => { o.str("op", "add_file"); o.str("path", path); o.int("input", *input as i64); }
+            Self::AddFile { path, input, meta } => {
+                o.str("op", "add_file"); o.str("path", path); o.int("input", *input as i64);
+                meta.write_json(&mut o);
+            }
             Self::ReplaceFile { path, input, expected } => {
                 o.str("op", "replace_file"); o.str("path", path);
                 o.int("input", *input as i64); o.int("expected", *expected as i64);
@@ -821,11 +932,15 @@ impl ContainerChange {
         let n = |key| v.get(key).and_then(Json::as_u64)
             .ok_or_else(|| format!("invalid container change {key}"));
         Ok(match s("op")?.as_str() {
-            "mkdir" => Self::Mkdir { path: s("path")?, parents: v.get("parents").and_then(Json::as_bool).ok_or("invalid parents")? },
+            "mkdir" => Self::Mkdir {
+                path: s("path")?,
+                parents: v.get("parents").and_then(Json::as_bool).ok_or("invalid parents")?,
+                meta: EntryMeta::from_json(v)?,
+            },
             "rename" => Self::Rename { from: s("from")?, to: s("to")? },
             "delete" => Self::Delete { path: s("path")? },
             "copy" => Self::Copy { from: s("from")?, to: s("to")? },
-            "add_file" => Self::AddFile { path: s("path")?, input: n("input")? },
+            "add_file" => Self::AddFile { path: s("path")?, input: n("input")?, meta: EntryMeta::from_json(v)? },
             "replace_file" => Self::ReplaceFile { path: s("path")?, input: n("input")?, expected: n("expected")? },
             _ => return Err("unknown container change".into()),
         })
@@ -906,7 +1021,9 @@ pub enum Request {
     /// Discards an uncommitted staged write.
     WriteAbort { id: u64 },
     /// Begin a rewrite; input bytes are concatenated in the listed order.
-    ContainerBegin { id: u64, changes: Vec<ContainerChange>, inputs: Vec<u64> },
+    ///
+    /// `options` (level, comment) are sent only when set.
+    ContainerBegin { id: u64, changes: Vec<ContainerChange>, inputs: Vec<u64>, options: ContainerOptions },
     /// Build the rewritten container from the complete input stream.
     ContainerCommit { id: u64 },
     /// Read a range of a completed rewrite using a distinct request ID.
@@ -1115,8 +1232,18 @@ impl Request {
             Request::WriteAbort { .. } => {
                 o.str("op", "write_abort");
             }
-            Request::ContainerBegin { changes, inputs, .. } => {
+            Request::ContainerBegin { changes, inputs, options, .. } => {
                 o.str("op", "container_begin");
+                if !options.is_empty() {
+                    let mut opts = ObjWriter::new(String::new());
+                    if let Some(level) = &options.level {
+                        opts.str("level", level);
+                    }
+                    if let Some(comment) = &options.comment {
+                        opts.str("comment", comment);
+                    }
+                    o.raw("options", &opts.finish());
+                }
                 let out = o.key("changes");
                 out.push('[');
                 for (i, change) in changes.iter().enumerate() {
@@ -1314,6 +1441,18 @@ impl Request {
                 inputs: v.get("inputs").and_then(Json::as_array).ok_or("invalid \"inputs\"")?
                     .iter().map(|value| value.as_u64().ok_or("invalid input size".to_owned()))
                     .collect::<Result<_, _>>()?,
+                options: match v.get("options") {
+                    None => ContainerOptions::default(),
+                    Some(options) if options.as_object().is_some() => {
+                        let text = |key: &str| -> Result<Option<String>, String> { match options.get(key) {
+                            None => Ok(None),
+                            Some(value) => value.as_str().map(|s| Some(s.to_owned()))
+                                .ok_or_else(|| format!("invalid container option {key}")),
+                        } };
+                        ContainerOptions { level: text("level")?, comment: text("comment")? }
+                    }
+                    Some(_) => return Err("invalid \"options\"".into()),
+                },
             },
             "container_commit" => Request::ContainerCommit { id },
             "container_read" => Request::ContainerRead {
@@ -1490,6 +1629,7 @@ impl Response {
             Response::Hello { info, .. } => {
                 o.str("type", "hello");
                 o.str("name", &info.name);
+                if let Some(version) = &info.version { o.str("version", version); }
                 o.int("protocol", info.protocol);
                 o.str("sep", &info.sep);
                 o.str("home", &info.home);
@@ -1518,6 +1658,15 @@ impl Response {
                             out.push_str(&item.finish());
                         }
                         out.push(']');
+                    }
+                    if let Some(create) = &container.create {
+                        let mut item = ObjWriter::new(String::new());
+                        item.str_array("extensions", &create.extensions);
+                        item.str_array("levels", &create.levels);
+                        if !create.one_file.is_empty() {
+                            item.str_array("one_file", &create.one_file);
+                        }
+                        rules.raw("create", &item.finish());
                     }
                     o.raw("container", &rules.finish());
                 }
@@ -1727,6 +1876,7 @@ impl Response {
                 id,
                 info: Box::new(PluginInfo {
                     name: s("name").unwrap_or_else(|| "plugin".into()),
+                    version: s("version"),
                     protocol: v.get("protocol").and_then(Json::as_i64).unwrap_or(PROTOCOL_VERSION),
                     sep: s("sep").unwrap_or_else(|| "/".into()),
                     home: s("home").unwrap_or_default(),
@@ -1755,6 +1905,15 @@ impl Response {
                                         Ok(ContainerSignature { offset, bytes })
                                     })
                                     .collect::<Result<Vec<_>, &str>>()?,
+                            },
+                            create: match rules.get("create") {
+                                None => None,
+                                Some(create) if create.as_object().is_some() => Some(ContainerCreate {
+                                    extensions: str_array(create.get("extensions")),
+                                    levels: str_array(create.get("levels")),
+                                    one_file: str_array(create.get("one_file")),
+                                }),
+                                Some(_) => return Err("invalid container create".into()),
                             },
                         }),
                         _ => None,
@@ -2056,14 +2215,23 @@ mod tests {
             Request::WriteChunk { id: 12, offset: 0, data: "YWJj".into() },
             Request::WriteCommit { id: 12 },
             Request::WriteAbort { id: 13 },
-            Request::ContainerBegin { id: 20, inputs: vec![0, 7], changes: vec![
-                ContainerChange::Mkdir { path: "a".into(), parents: true },
+            Request::ContainerBegin { id: 20, inputs: vec![0, 7], options: ContainerOptions::default(), changes: vec![
+                ContainerChange::Mkdir { path: "a".into(), parents: true, meta: EntryMeta::default() },
                 ContainerChange::Rename { from: "a".into(), to: "b".into() },
                 ContainerChange::Delete { path: "b".into() },
                 ContainerChange::Copy { from: "c".into(), to: "d".into() },
-                ContainerChange::AddFile { path: "f".into(), input: 0 },
+                ContainerChange::AddFile { path: "f".into(), input: 0, meta: EntryMeta::default() },
                 ContainerChange::ReplaceFile { path: "g".into(), input: 0, expected: 1 },
             ] },
+            Request::ContainerBegin {
+                id: 22,
+                inputs: vec![3],
+                options: ContainerOptions { level: Some(level::BEST.into()), comment: Some("backup".into()) },
+                changes: vec![
+                    ContainerChange::Mkdir { path: "d".into(), parents: false, meta: EntryMeta { mtime: Some(-86_400), mode: Some(0o755), hidden: false } },
+                    ContainerChange::AddFile { path: "d/f".into(), input: 0, meta: EntryMeta { mtime: Some(1_700_000_000), mode: None, hidden: true } },
+                ],
+            },
             Request::ContainerCommit { id: 20 },
             Request::ContainerRead { id: 21, target: 20, offset: 0, length: 10 },
             Request::ContainerAbort { id: 20 },
@@ -2135,6 +2303,18 @@ mod tests {
         assert!(Request::from_line(r#"{"id":1,"op":"container_begin","changes":[{"op":"mkdir","path":"x"}],"inputs":[]}"#).is_err());
         assert!(Request::from_line(r#"{"id":1,"op":"container_begin","changes":[{"op":"unknown"}],"inputs":[]}"#).is_err());
         assert!(Request::from_line(r#"{"id":1,"op":"container_begin","changes":[],"inputs":[-1]}"#).is_err());
+        assert!(Request::from_line(r#"{"id":1,"op":"container_begin","changes":[],"inputs":[],"options":3}"#).is_err());
+        assert!(Request::from_line(r#"{"id":1,"op":"container_begin","changes":[],"inputs":[],"options":{"level":1}}"#).is_err());
+        assert!(Request::from_line(r#"{"id":1,"op":"container_begin","changes":[{"op":"add_file","path":"f","input":0,"mtime":"x"}],"inputs":[1]}"#).is_err());
+        assert!(Request::from_line(r#"{"id":1,"op":"container_begin","changes":[{"op":"mkdir","path":"d","parents":false,"mode":-1}],"inputs":[]}"#).is_err());
+        // Without options and metadata: as before.
+        let plain = Request::ContainerBegin {
+            id: 1,
+            inputs: vec![1],
+            options: ContainerOptions::default(),
+            changes: vec![ContainerChange::AddFile { path: "f".into(), input: 0, meta: EntryMeta::default() }],
+        };
+        assert_eq!(plain.to_line(), r#"{"id":1,"op":"container_begin","changes":[{"op":"add_file","path":"f","input":0}],"inputs":[1]}"#);
         assert!(Request::from_line(r#"{"id":1,"op":"container_read","target":2,"offset":0,"length":1048577}"#).is_err());
         assert!(Request::from_line(r#"{"id":1,"op":"write_begin","path":"/x","size":0,"revision":""}"#).is_err());
         assert!(Request::from_line(r#"{"id":1,"op":"write_chunk","offset":-1,"data":"AA=="}"#).is_err());
@@ -2163,6 +2343,7 @@ mod tests {
                 id: 0,
                 info: Box::new(PluginInfo {
                     name: "Local".into(),
+                    version: Some("1.4.2".into()),
                     protocol: 1,
                     sep: "\\".into(),
                     home: "C:\\Users".into(),
@@ -2290,6 +2471,26 @@ mod tests {
         let Response::Hello { info, .. } = Response::from_line(line).unwrap() else { panic!() };
         assert!(info.supports(op::MKDIR) && !info.supports(op::RENAME));
         assert_eq!(info.names, NameRules { case_sensitive: false, ..NameRules::basic("/") });
+    }
+
+    #[test]
+    fn container_create_round_trips_and_matches_longest_extension() {
+        let line = r#"{"id":0,"type":"hello","container":{"extensions":["gz","tgz"],"create":{"extensions":["gz","tar.gz","tgz"],"levels":["fast","normal","best"],"one_file":["gz"]}}}"#;
+        let response = Response::from_line(line).unwrap();
+        assert_eq!(Response::from_line(&response.to_line()).unwrap(), response);
+        let Response::Hello { info, .. } = response else { panic!() };
+        let create = info.container.unwrap().create.unwrap();
+        assert_eq!(create.levels, ["fast", "normal", "best"]);
+        assert_eq!(create.one_file, ["gz"]);
+        assert_eq!(create.extension_of("backup.TAR.GZ"), Some("tar.gz"));
+        assert_eq!(create.extension_of("notes.gz"), Some("gz"));
+        assert_eq!(create.extension_of(".gz"), None);
+        assert_eq!(create.extension_of("notes.zip"), None);
+        assert_eq!(create.extension_of("Žltý.tgz"), Some("tgz"));
+        let plain = r#"{"id":0,"type":"hello","container":{"extensions":["rar"]}}"#;
+        let Response::Hello { info, .. } = Response::from_line(plain).unwrap() else { panic!() };
+        assert_eq!(info.container.unwrap().create, None);
+        assert!(Response::from_line(r#"{"id":0,"type":"hello","container":{"extensions":["x"],"create":1}}"#).is_err());
     }
 
     #[test]
@@ -2423,6 +2624,7 @@ mod tests {
     fn value_slots_skip_derived_and_lazy_columns() {
         let info = PluginInfo {
             name: "p".into(),
+            version: None,
             protocol: 1,
             sep: "/".into(),
             home: "/".into(),

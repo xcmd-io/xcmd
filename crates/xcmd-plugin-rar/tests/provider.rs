@@ -478,6 +478,7 @@ fn standalone_provider_mounts_nested_rar_and_rewrites() {
     let mut replies = host
         .request(&Request::ContainerBegin {
             id,
+            options: Default::default(),
             changes: vec![ContainerChange::Rename {
                 from: "folder/first".into(),
                 to: "folder/renamed".into(),
@@ -520,6 +521,7 @@ fn stale_replacement_does_not_change_archive() {
     let mut replies = host
         .request(&Request::ContainerBegin {
             id,
+            options: Default::default(),
             changes: vec![ContainerChange::ReplaceFile {
                 path: "folder/first".into(),
                 input: 0,

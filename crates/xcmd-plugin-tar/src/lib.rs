@@ -37,6 +37,13 @@ pub struct Archive {
     rewrite_safe: bool,
 }
 
+/// Unix seconds now, for new entries without a time.
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs())
+}
+
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
@@ -253,7 +260,8 @@ pub fn open(source: impl Source + 'static) -> io::Result<Archive> {
             return Err(invalid("TAR has nonzero trailing data"));
         }
     }
-    if trailing_length < 1024 || length % 512 != 0 {
+    // An empty file is a new archive (`container.create`), with no entries.
+    if length != 0 && (trailing_length < 1024 || length % 512 != 0) {
         return Err(invalid("TAR has an incomplete end marker"));
     }
     Ok(Archive {
@@ -655,10 +663,12 @@ impl Archive {
                 ));
             }
             if old.is_none() {
-                header.set_mode(if entry.directory { 0o755 } else { 0o644 });
+                // A new entry: its source's permissions and time, if known.
+                let mode = entry.meta.mode.map(|mode| mode & 0o7777);
+                header.set_mode(mode.unwrap_or(if entry.directory { 0o755 } else { 0o644 }));
                 header.set_uid(0);
                 header.set_gid(0);
-                header.set_mtime(0);
+                header.set_mtime(entry.meta.mtime.map_or_else(now, |mtime| mtime.max(0) as u64));
                 header.set_entry_type(if entry.directory {
                     tar::EntryType::Directory
                 } else {

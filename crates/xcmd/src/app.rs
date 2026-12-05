@@ -41,6 +41,7 @@ use crate::viewer::{self, Look, Viewer, ViewerWindow};
 mod compare_mode;
 mod folder_sizes;
 mod multi_rename;
+mod pack;
 
 use multi_rename::OpenMultiRename;
 
@@ -635,6 +636,15 @@ pub struct XcmdApp {
     next_search: u64,
     /// Open Delete dialogs (and the deletions they run).
     ops: Vec<OpenOp>,
+    /// Pack (Alt+F5) starts with the compression and names to skip used
+    /// last.
+    pack_level: crate::op_dlg::Level,
+    pack_skip: String,
+    /// The kind of archive Pack made last (its extension).
+    pack_format: String,
+    /// The kinds the plugins make, once asked; and the answer on its way.
+    pack_formats: Option<Vec<crate::op_dlg::PackFormat>>,
+    pack_formats_rx: Option<Receiver<Vec<crate::op_dlg::PackFormat>>>,
     /// The Settings window, while open (there is at most one).
     settings_win: Option<SettingsWindow>,
     /// The plugin (id) and column set the Columns setting shows, once one
@@ -922,6 +932,11 @@ impl XcmdApp {
             kept_searches: HashMap::new(),
             next_search: 0,
             ops: Vec::new(),
+            pack_level: crate::op_dlg::Level::Normal,
+            pack_skip: String::new(),
+            pack_format: "zip".into(),
+            pack_formats: None,
+            pack_formats_rx: None,
             settings_win: None,
             settings_columns: None,
             next_prompt: 0,
@@ -5116,6 +5131,7 @@ impl XcmdApp {
 
     /// Draws the Delete dialogs and acts on what was done in them.
     fn show_ops(&mut self, ctx: &egui::Context, theme: &Theme) {
+        self.receive_pack_formats();
         if self.ops.is_empty() {
             return;
         }
@@ -5132,7 +5148,12 @@ impl XcmdApp {
             let (op, dir, names, folders) = (o.dlg.op, &o.dir, &o.names, &o.folders);
             let cross = o.destination_plugin != o.plugin;
             let archive = editable_archives[o.plugin];
+            let (pack_extensions, pack_one_file) =
+                o.dlg.pack.as_ref().map_or((Vec::new(), false), |p| (p.extensions(), p.single_file()));
             let check = |to: &str, name: Option<&str>| {
+                if op == Op::Pack {
+                    return pack::check(&rules, empty_root, to, name, &pack_extensions, pack_one_file);
+                }
                 if cross {
                     if to.trim().is_empty() && !empty_root {
                         return Err("Type the destination folder".to_owned());
@@ -5180,6 +5201,10 @@ impl XcmdApp {
     }
 
     fn op_action(&mut self, k: usize, action: OpAction) {
+        // Pack works on all its items at once, in a worker of its own.
+        if self.ops[k].dlg.op == Op::Pack && matches!(action, OpAction::Start) {
+            return self.start_pack_op(k);
+        }
         // Into a folder compare mode showed as missing: created first.
         if matches!(action, OpAction::Start) && self.compare_create_first(k) {
             return;
@@ -5411,6 +5436,9 @@ impl XcmdApp {
     ) {
         let Some(k) = self.ops.iter().position(|o| o.req == Some(req)) else { return };
         self.ops[k].req = None;
+        if self.ops[k].dlg.op == Op::Pack {
+            return self.pack_finished(k, to, error);
+        }
         // Items in several folders: on to the next one.
         if error.is_none() && self.ops[k].group + 1 < self.ops[k].groups.len() {
             self.ops[k].group += 1;
@@ -5644,6 +5672,7 @@ impl XcmdApp {
             CommandId::Move => self.start_transfer(ctx, Op::Move, false),
             CommandId::CopyHere => self.start_transfer(ctx, Op::Copy, true),
             CommandId::MoveHere => self.start_transfer(ctx, Op::Move, true),
+            CommandId::Pack => self.start_pack(ctx),
             CommandId::CalcSizes => self.calculate_sizes_command(),
             CommandId::Compare => self.toggle_compare(),
             CommandId::CompareOnlyDifferences | CommandId::CompareIgnoreHour | CommandId::SelectDifferences => {
@@ -7769,6 +7798,8 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
             // As in Total Commander.
             Key::Enter if m.shift && !m.command => Some(R(C::CalcSizes)),
             Key::F7 if !m.shift && !m.command => Some(R(C::FindFiles)),
+            // Pack into archive, as in Total Commander.
+            Key::F5 if !m.shift && !m.command => Some(R(C::Pack)),
             _ => None,
         };
     }
@@ -10871,6 +10902,7 @@ mod key_tests {
         let shift = Modifiers { shift: true, ..Default::default() };
         assert!(matches!(key_action(Key::F7, none), Some(KeyAction::Run(CommandId::NewFolder))));
         assert!(matches!(key_action(Key::F7, Modifiers::ALT), Some(KeyAction::Run(CommandId::FindFiles))));
+        assert!(matches!(key_action(Key::F5, Modifiers::ALT), Some(KeyAction::Run(CommandId::Pack))));
         assert!(matches!(key_action(Key::ArrowDown, Modifiers::ALT), Some(KeyAction::Run(CommandId::NextChangedFile))));
         assert!(matches!(key_action(Key::ArrowUp, Modifiers::ALT), Some(KeyAction::Run(CommandId::PrevChangedFile))));
         assert!(matches!(key_action(Key::Enter, Modifiers::SHIFT), Some(KeyAction::Run(CommandId::RevealItem))));

@@ -79,6 +79,7 @@ The plugin may send `progress` while initializing before its response:
 | member   | meaning                                                         |
 |----------|-----------------------------------------------------------------|
 | name     | Display name                                                    |
+| version  | Optional: the plugin's own version, shown with its name in messages about it (`"1.4.2"`) |
 | protocol | Protocol version the plugin speaks                              |
 | sep      | Path separator                                                  |
 | home     | Path to open first                                              |
@@ -116,6 +117,27 @@ Providers must support both launch modes. Writable providers advertise
 `container_rewrite` and implement the transaction below. The provider owns
 the container format; xcmd commits its resulting bytes through the parent
 plugin and remounts the same provider.
+
+A writable provider that can also make **new** containers adds `create` to
+its rules, with the extensions it creates (without the dot; the longest one
+a name ends with decides, so `tar.gz` beats `gz`), the compression levels it
+accepts (see `options` below; empty: none), and, in `one_file`, those of its
+extensions that hold exactly one file (offered only for a single file).
+xcmd offers the extensions as formats, so list the usual name of each
+format, not every alias (`tar.gz`, not also `tgz`):
+
+```json
+"container":{"extensions":["zip","jar"],"signatures":[{"bytes":"504b0304"}],
+             "create":{"extensions":["zip"],"levels":["store","fast","normal","best"]}}
+"container":{"extensions":["gz","tgz"],"signatures":[{"bytes":"1f8b"}],
+             "create":{"extensions":["tar.gz","gz"],"levels":["fast","normal","best"],"one_file":["gz"]}}
+```
+
+To create one (Pack into archive, `Alt+F5`), xcmd starts the provider with an
+**empty** snapshot, which it must treat as an empty container of its format
+(`XCMD_CONTAINER_NAME` is the new name), sends one `container_begin` with
+everything that goes in, and writes the result to the destination only if
+there is nothing there yet.
 
 Rust providers can use `xcmd_protocol::container_range::RangeSource` to read
 the private range configuration as a seekable source. The optional
@@ -445,6 +467,27 @@ Changes use these forms:
 * `{"op":"add_file","path":"a","input":0}` adds an absent file.
 * `{"op":"replace_file","path":"a","input":0,"expected":1}` replaces an
   existing file only if its complete decoded bytes match the expected input.
+
+`add_file` and `mkdir` may also say what the new entry keeps of its source:
+`mtime` (Unix seconds, negative before 1970), `mode` (Unix permission bits)
+and `"hidden":true`. A provider stores what its format can, and uses its own
+defaults (the time of writing, its usual permissions) for what is absent:
+
+```json
+{"op":"add_file","path":"docs/a.txt","input":0,"mtime":1700000000,"mode":420}
+```
+
+`container_begin` may carry `options`: `level`, one of `store`, `fast`,
+`normal` and `best`, which the provider maps to its own method and
+settings, and `comment`, for formats with an archive comment. A level the
+provider didn't announce in `create` is refused with `unsupported` before
+anything is staged. Without a level the provider uses its default (the ZIP
+provider deflates added and replaced files as at `normal`, and stores those
+that don't get smaller).
+
+```json
+{"id":40,"op":"container_begin","changes":[…],"inputs":[3],"options":{"level":"best"}}
+```
 
 Destination collisions fail; a missing target or a stale expected input
 fails the entire rewrite. `inputs` lists byte lengths in index order; the

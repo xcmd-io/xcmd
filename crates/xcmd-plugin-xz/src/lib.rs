@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use lzma_rust2::{XzOptions, XzReader, XzWriter};
-use xcmd_compressed::Codec;
+use xcmd_compressed::{level_setting, Codec, Settings};
 use xcmd_container::{Output, Source};
 
 struct Xz;
@@ -13,6 +13,7 @@ impl Codec for Xz {
     const NAME: &'static str = "XZ stream";
     const EXTENSIONS: &'static [&'static str] = &["xz", "txz"];
     const PREFIX: &'static str = "fd377a585a00";
+    const SINGLE: &'static str = "xz";
 
     fn named_tar(name: &str) -> bool {
         name.ends_with(".tar.xz") || name.ends_with(".txz")
@@ -24,12 +25,18 @@ impl Codec for Xz {
         Ok(Self)
     }
 
+    fn new_stream() -> Self {
+        Self
+    }
+
     fn compress(
         &self,
         output: &mut dyn Output,
+        settings: &Settings<'_>,
         write_content: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut encoder = XzWriter::new(output, XzOptions::with_preset(6))?;
+        let preset = level_setting(settings.level, 1, 6, 9)?;
+        let mut encoder = XzWriter::new(output, XzOptions::with_preset(preset))?;
         write_content(&mut encoder)?;
         encoder.finish()?;
         Ok(())

@@ -1,14 +1,15 @@
 use rawzip::ReaderAt;
-use std::io::{self, Write};
+use std::io::{self, Cursor, Seek, SeekFrom, Write};
 use std::path::Path;
-use xcmd_container::{ArchiveEntry, ContainerArchive, EditPlan, EditableArchive, Output, Staging};
-use xcmd_protocol::{op, ColumnDef, ColumnType, NameRules, PluginInfo, PROTOCOL_VERSION};
+use xcmd_container::{ArchiveEntry, ContainerArchive, EditPlan, EditableArchive, Output, Source, Staging};
+use xcmd_protocol::{level, op, ColumnDef, ColumnType, NameRules, PluginInfo, PROTOCOL_VERSION};
 
 use crate::Archive;
 
 pub fn info() -> PluginInfo {
     PluginInfo {
         name: "ZIP archive".into(),
+        version: Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into()),
         protocol: PROTOCOL_VERSION,
         sep: "/".into(),
         home: "/".into(),
@@ -34,6 +35,14 @@ pub fn info() -> PluginInfo {
                     bytes: bytes.into(),
                 })
                 .collect(),
+            create: Some(xcmd_protocol::ContainerCreate {
+                extensions: vec!["zip".into()],
+                levels: [level::STORE, level::FAST, level::NORMAL, level::BEST]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                one_file: Vec::new(),
+            }),
         }),
     }
 }
@@ -88,6 +97,21 @@ impl<R: ReaderAt + Send + Sync + 'static> EditableArchive for Archive<R> {
     }
 }
 
+/// The end record of a ZIP with no entries.
+pub(crate) const EMPTY_ZIP: [u8; 22] = [
+    0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// An empty source is a new archive (`container.create`): it opens as a
+/// ZIP with no entries.
+fn open_or_new(mut source: Box<dyn Source>) -> io::Result<Box<dyn Source>> {
+    if source.seek(SeekFrom::End(0))? == 0 {
+        return Ok(Box::new(Cursor::new(EMPTY_ZIP.to_vec())));
+    }
+    source.seek(SeekFrom::Start(0))?;
+    Ok(source)
+}
+
 pub fn run(snapshot: Option<&Path>) -> io::Result<()> {
-    xcmd_container::run(snapshot, info(), crate::open)
+    xcmd_container::run(snapshot, info(), |source| crate::open(open_or_new(source)?))
 }

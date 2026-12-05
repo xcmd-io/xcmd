@@ -57,6 +57,7 @@ fn concatenated_gzip_reads_but_does_not_discard_member_metadata_on_edit() {
     let mut replies = host
         .request(&Request::ContainerBegin {
             id,
+            options: Default::default(),
             changes: vec![],
             inputs: vec![],
         })
@@ -67,4 +68,15 @@ fn concatenated_gzip_reads_but_does_not_discard_member_metadata_on_edit() {
         replies.recv_timeout(Duration::from_secs(30)).unwrap(),
         Response::Error { .. }
     ));
+}
+
+#[test]
+fn a_new_one_file_stream_keeps_its_name_and_time_in_the_header() {
+    let meta = xcmd_protocol::EntryMeta { mtime: Some(1_700_000_000), ..Default::default() };
+    let change = xcmd_protocol::ContainerChange::AddFile { path: "notes.txt".into(), input: 0, meta };
+    let bytes = common::create("notes.txt.gz", vec![change], &[b"text"], None).unwrap();
+    let decoder = flate2::bufread::GzDecoder::new(&bytes[..]);
+    let header = decoder.header().unwrap();
+    assert_eq!(header.filename(), Some(b"notes.txt".as_slice()));
+    assert_eq!(header.mtime(), 1_700_000_000);
 }

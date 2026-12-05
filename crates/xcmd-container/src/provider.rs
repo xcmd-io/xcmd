@@ -12,7 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use xcmd_protocol::{
-    code, ContainerChange, Entry, Kind, PluginInfo, Request, Response, Value, MAX_READ_BYTES,
+    code, ContainerChange, ContainerOptions, Entry, Kind, PluginInfo, Request, Response, Value,
+    MAX_READ_BYTES,
 };
 
 const BATCH_SIZE: usize = 256;
@@ -72,7 +73,7 @@ pub trait ContainerArchive: Send + Sync + 'static {
 }
 
 pub trait ContainerStaging<A: ContainerArchive + ?Sized>: Send + 'static {
-    fn new(changes: Vec<ContainerChange>, inputs: Vec<u64>) -> io::Result<Self> where Self: Sized;
+    fn new(changes: Vec<ContainerChange>, inputs: Vec<u64>, options: ContainerOptions) -> io::Result<Self> where Self: Sized;
     fn chunk(&mut self, offset: u64, encoded: &str) -> io::Result<u64>;
     fn rewrite(&self, archive: &A, cancelled: &AtomicBool) -> io::Result<File>;
 }
@@ -434,6 +435,14 @@ fn read<A: ContainerArchive>(
     Ok(())
 }
 
+/// Whether the provider announced `level` in `container.create`.
+fn accepts_level(info: &PluginInfo, level: &str) -> bool {
+    info.container
+        .as_ref()
+        .and_then(|rules| rules.create.as_ref())
+        .is_some_and(|create| create.levels.iter().any(|known| known == level))
+}
+
 /// Serves a provider from a file read in place, private ranges, or discovery.
 pub fn run<A, F>(snapshot: Option<&Path>, info: PluginInfo, open: F) -> io::Result<()>
 where
@@ -568,12 +577,14 @@ where
                 }
             }
             Request::Answer { .. } => {}
-            Request::ContainerBegin { id, changes, inputs } => {
+            Request::ContainerBegin { id, changes, inputs, options } => {
                 let mut rewrites = rewrites.lock().unwrap();
                 if rewrites.contains_key(&id) || jobs.lock().unwrap().contains_key(&id) {
                     send(Response::error(id, code::INVALID_PATH, "Request ID is already in use"));
+                } else if let Some(level) = options.level.as_ref().filter(|level| !accepts_level(&info, level)) {
+                    send(Response::error(id, code::UNSUPPORTED, format!("Compression level \"{level}\" is not supported")));
                 } else {
-                    match A::Staging::new(changes, inputs) {
+                    match A::Staging::new(changes, inputs, options) {
                         Ok(staging) => {
                             rewrites.insert(id, Rewrite::Staging(staging));
                             send(Response::WriteReady { id, offset: 0 });

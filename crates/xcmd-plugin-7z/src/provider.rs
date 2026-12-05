@@ -14,6 +14,7 @@ use crate::{Archive, Entry};
 pub fn info() -> PluginInfo {
     PluginInfo {
         name: "7z archive".into(),
+        version: Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into()),
         protocol: PROTOCOL_VERSION,
         sep: "/".into(),
         home: "/".into(),
@@ -33,6 +34,7 @@ pub fn info() -> PluginInfo {
                 offset: 0,
                 bytes: "377abcaf271c".into(),
             }],
+            create: None,
         }),
     }
 }
