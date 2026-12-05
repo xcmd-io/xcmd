@@ -99,11 +99,11 @@ fn bookmark_order() -> Sort {
 }
 
 /// A click on column `key`'s header (or Sort by …): the tab's next sort.
-/// The same column again flips its direction; in the Bookmarks location
-/// (`bookmarks`) the name column goes A to Z, Z to A, then back to the
-/// bookmarks' own order.
-fn next_sort(sort: &Sort, key: &str, bookmarks: bool) -> Sort {
-    if bookmarks && key == "name" && sort.column == "name" && sort.descending {
+/// The same column again flips its direction; in a list the user orders
+/// (`orderable`: Bookmarks, SFTP's saved connections) the name column goes
+/// A to Z, Z to A, then back to the user's own order.
+fn next_sort(sort: &Sort, key: &str, orderable: bool) -> Sort {
+    if orderable && key == "name" && sort.column == "name" && sort.descending {
         return bookmark_order();
     }
     sort.toggled(key)
@@ -274,7 +274,10 @@ enum Pending {
     /// drive menu (`open`), what it makes is shown there (in a new tab);
     /// from F7 in the plugin's list, the list is read again with the cursor
     /// on it.
-    RootAction { plugin: usize, side: usize, new_tab: bool, open: bool },
+    RootAction { plugin: usize, side: usize, new_tab: bool, at_end: bool, open: bool },
+    /// `reorder` of the plugin's list on `side`, after Alt+↑ / Alt+↓ moved
+    /// entry `name`: read again then, with the cursor on it.
+    Reorder { side: usize, name: String },
     /// `size` of folders `names` of folder `dir`, for tab `uid`.
     Size { uid: u64, dir: String, names: Vec<String> },
     /// Multi-rename window `mr`: a `rename` for step `step` (one at a
@@ -1580,6 +1583,8 @@ impl XcmdApp {
         // A plugin's list (SFTP's saved connections): its actions are
         // learnt, for F7 there.
         let at_list = path.is_empty() && !info.local && plugin != BOOKMARKS;
+        // A list the user puts in order (Alt+↑ / Alt+↓).
+        let orderable = plugin == BOOKMARKS || (at_list && info.supports(op::REORDER));
         let [s0, s1] = &mut self.sides;
         let (side, other_side) = if idx == 0 { (s0, s1) } else { (s1, s0) };
         let other = other_side.cur();
@@ -1594,11 +1599,12 @@ impl XcmdApp {
         // (Leaving a search for its folder, or showing a search, is going
         // somewhere else too.)
         let changed = old_plugin != plugin || panel.listing.path != path || panel.results.is_some() || to_search.is_some();
-        // The Bookmarks location opens in the bookmarks' order; leaving it,
-        // as listed means nothing much (by name, as a new tab).
-        if plugin == BOOKMARKS && old_plugin != BOOKMARKS {
+        // A list the user orders (Bookmarks, SFTP's saved connections)
+        // opens in that order; elsewhere, as listed means nothing much (by
+        // name, as a new tab).
+        if orderable && (old_plugin != plugin || panel.listing.path != path) {
             panel.sort = bookmark_order();
-        } else if old_plugin == BOOKMARKS && plugin != BOOKMARKS && panel.sort.column == xcmd_core::listing::AS_LISTED {
+        } else if !orderable && panel.sort.column == xcmd_core::listing::AS_LISTED {
             panel.sort = Sort::default();
         }
 
@@ -1906,7 +1912,7 @@ impl XcmdApp {
             // Still applied to other tabs showing the folder.
             Pending::Mkdir { .. } | Pending::Rename { .. } | Pending::Op { .. } | Pending::Roots(_) => true,
             // A drive menu action: the side's, not the tab's (its form may still be open).
-            Pending::RootAction { .. } => true,
+            Pending::RootAction { .. } | Pending::Reorder { .. } => true,
             // The windows' own.
             Pending::MrStep { .. } | Pending::MrBatch { .. } | Pending::MrDetails { .. } | Pending::MrList { .. } => true,
         });
@@ -3072,15 +3078,19 @@ impl XcmdApp {
                 Some(Pending::Size { uid, dir, names }) => self.sizes_stopped(uid, &dir, &names),
                 Some(Pending::Roots(plugin)) => self.drives.finished(plugin),
                 // What the action made: shown, as if chosen in the menu.
-                Some(Pending::RootAction { plugin, side, new_tab, open }) => {
+                Some(Pending::RootAction { plugin, side, new_tab, at_end, open }) => {
                     let Some(path) = path else { return };
                     if open {
-                        self.active = side;
-                        self.select_plugin_place(side, plugin, path, new_tab);
+                        self.open_menu_place(side, plugin, path, new_tab, at_end);
                     } else if self.panel(side).plugin == plugin && self.panel(side).is_plugin_list() {
                         // F7 in the list: the new entry, under the cursor.
                         let sep = self.panel(side).sep.clone();
                         let name = path.trim_end_matches(sep.as_str()).rsplit(sep.as_str()).next().unwrap_or_default().to_owned();
+                        self.navigate(side, String::new(), Some(name));
+                    }
+                }
+                Some(Pending::Reorder { side, name }) => {
+                    if self.panel(side).is_plugin_list() {
                         self.navigate(side, String::new(), Some(name));
                     }
                 }
@@ -3123,6 +3133,13 @@ impl XcmdApp {
                 Some(Pending::RootAction { .. }) => {
                     if code.as_deref() != Some(code::CANCELLED) {
                         self.toast(message);
+                    }
+                }
+                // Not kept: the list as the plugin has it again.
+                Some(Pending::Reorder { side, name }) => {
+                    self.toast(message);
+                    if self.panel(side).is_plugin_list() {
+                        self.navigate(side, String::new(), Some(name));
                     }
                 }
                 Some(Pending::Mkdir { uid, dir, typed }) => self.mkdir_failed(id, uid, &dir, &typed, code, message),
@@ -3268,18 +3285,79 @@ impl XcmdApp {
         }
     }
 
+    /// A place chosen in the drive menu: shown in the side's current tab,
+    /// or in a new tab: at the end (`at_end`: from ▾, as + beside it adds
+    /// one), else next to the current one (Ctrl+click from the path's icon).
+    fn open_menu_place(&mut self, side: usize, plugin: usize, path: String, new_tab: bool, at_end: bool) {
+        self.active = side;
+        if new_tab {
+            self.new_tab_for_plugin(side, plugin, path, None, true, at_end);
+        } else {
+            self.select_plugin_place(side, plugin, path, false);
+        }
+    }
+
     /// An action a plugin offers in the drive menu (New connection…):
     /// asked of the plugin, which may ask with its forms. When it is done,
     /// what it made is shown on `side` (in a new tab) if `open`, else
     /// put under the cursor in the plugin's list there (F7).
-    fn run_root_action(&mut self, side: usize, plugin: usize, action: String, new_tab: bool, open: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn run_root_action(&mut self, side: usize, plugin: usize, action: String, new_tab: bool, at_end: bool, open: bool) {
         let Some(host) = self.hosts.get(plugin).cloned().flatten() else {
             return self.toast(format!("{} plugin is not available", self.plugin_keys[plugin]));
         };
         let id = host.next_id();
         match host.send(&Request::RootAction { id, action }) {
             Ok(()) => {
-                self.pending.insert(id, Pending::RootAction { plugin, side, new_tab, open });
+                self.pending.insert(id, Pending::RootAction { plugin, side, new_tab, at_end, open });
+                self.request_plugins.insert(id, plugin);
+            }
+            Err(e) => self.toast(format!("Plugin is not responding: {e}")),
+        }
+    }
+
+    /// The panel on `side` shows a list the user puts in order: the
+    /// Bookmarks location, or a plugin's list that keeps an order (SFTP's
+    /// saved connections; `reorder`).
+    fn orderable_list(&self, side: usize) -> bool {
+        let p = self.panel(side);
+        p.plugin == BOOKMARKS
+            || (p.is_plugin_list() && self.hosts.get(p.plugin).and_then(Option::as_ref).is_some_and(|h| h.info.supports(op::REORDER)))
+    }
+
+    /// Alt+↑ / Alt+↓ in a plugin's list the user orders: the entry at the
+    /// cursor moves `by` places in that order, at once (shown as listed, so
+    /// the move is seen), and the plugin is told the new order.
+    fn move_list_entry(&mut self, side: usize, by: isize) {
+        let p = self.panel(side);
+        let Some(name) = p.cursor_name() else { return };
+        // The list's order: as the plugin listed it (or as moved since).
+        let mut rows: Vec<(usize, Entry)> = p.listing.all_rows().map(|r| (r.listed, r.entry.clone())).collect();
+        rows.sort_by_key(|(listed, _)| *listed);
+        let mut entries: Vec<Entry> = rows.into_iter().map(|(_, e)| e).collect();
+        let Some(from) = entries.iter().position(|e| e.name == name) else { return };
+        let Some(to) = from.checked_add_signed(by).filter(|&to| to < entries.len()) else { return };
+        let plugin = p.plugin;
+        let Some(host) = self.hosts.get(plugin).cloned().flatten() else { return };
+        let moved = entries.remove(from);
+        entries.insert(to, moved);
+        let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+        let n = names.len();
+        // Shown at once: the rows take their new places (as read in this
+        // order), the cursor with the entry.
+        let p = self.panel_mut(side);
+        if p.sort != Sort::as_listed() {
+            p.set_sort(Sort::as_listed());
+        }
+        p.listing.apply_items(entries);
+        p.refresh();
+        p.select_name(&name);
+        self.mark_settings_dirty();
+        self.announce(format!("{name}, {} of {n}", to + 1));
+        let id = host.next_id();
+        match host.send(&Request::Reorder { id, path: String::new(), names }) {
+            Ok(()) => {
+                self.pending.insert(id, Pending::Reorder { side, name });
                 self.request_plugins.insert(id, plugin);
             }
             Err(e) => self.toast(format!("Plugin is not responding: {e}")),
@@ -4682,7 +4760,7 @@ impl XcmdApp {
         let (a, plugin) = (self.active, self.panel(self.active).plugin);
         if self.panel(a).is_plugin_list() {
             if let Some(action) = self.root_actions.get(&plugin).and_then(|v| v.first()).map(|x| x.id.clone()) {
-                return self.run_root_action(a, plugin, action, false, false);
+                return self.run_root_action(a, plugin, action, false, false, false);
             }
         }
         if !self.plugin_supports(op::MKDIR) {
@@ -6083,6 +6161,14 @@ impl XcmdApp {
         if self.panel(a).plugin == BOOKMARKS && self.run_in_bookmarks(ctx, a, cmd) {
             return;
         }
+        // Alt+↑ / Alt+↓ in a plugin's list the user orders: the entry moves.
+        if self.panel(a).plugin != BOOKMARKS && self.orderable_list(a) {
+            match cmd {
+                CommandId::PrevChangedFile => return self.move_list_entry(a, -1),
+                CommandId::NextChangedFile => return self.move_list_entry(a, 1),
+                _ => {}
+            }
+        }
         match cmd {
             CommandId::ShowPalette => {
                 self.status.close();
@@ -6327,8 +6413,9 @@ impl XcmdApp {
             CommandId::ColumnSettings => self.open_column_settings(ctx, a),
             CommandId::SortBy(c) => {
                 if let Some(key) = self.panel(a).listing.columns().defs.get(c).map(|d| d.key.clone()) {
+                    let orderable = self.orderable_list(a);
                     let p = self.panel_mut(a);
-                    let sort = next_sort(&p.sort, &key, p.plugin == BOOKMARKS);
+                    let sort = next_sort(&p.sort, &key, orderable);
                     p.set_sort(sort);
                 }
             }
@@ -6492,6 +6579,9 @@ impl XcmdApp {
             return;
         }
         let theme = self.theme.clone();
+        // Opened from ▾ (beside +): its new tabs go at the end; from the
+        // path's icon, next to the current tab.
+        let at_end = self.drives.opened().is_some_and(|(_, from_tabs)| from_tabs);
         let actions = self.drives.show(ctx, &theme);
         ctx.input_mut(|i| {
             i.events.retain(|e| {
@@ -6504,19 +6594,17 @@ impl XcmdApp {
         for a in actions {
             match a {
                 crate::drives::DriveAction::Go { side, plugin, path, new_tab } => {
-                    self.active = side;
-                    self.select_plugin_place(side, plugin, path, new_tab);
+                    self.open_menu_place(side, plugin, path, new_tab, at_end);
                 }
                 crate::drives::DriveAction::Announce(msg) => self.announce(msg),
                 crate::drives::DriveAction::Unavailable(why) => self.toast(why),
                 crate::drives::DriveAction::AddBookmark { side } => self.ask_new_bookmark(ctx, side),
                 crate::drives::DriveAction::OpenBookmarks { side, new_tab } => {
-                    self.active = side;
-                    self.select_plugin_place(side, BOOKMARKS, String::new(), new_tab);
+                    self.open_menu_place(side, BOOKMARKS, String::new(), new_tab, at_end);
                 }
                 crate::drives::DriveAction::PluginAction { side, plugin, action, new_tab } => {
                     self.active = side;
-                    self.run_root_action(side, plugin, action, new_tab, true);
+                    self.run_root_action(side, plugin, action, new_tab, at_end, true);
                 }
             }
         }
@@ -6902,7 +6990,7 @@ impl XcmdApp {
                 }
                 // Alt+↑ outside compare mode: up, as in Explorer.
                 // (In the Bookmarks location it moves the bookmark: see `run_in_bookmarks`.)
-                KeyAction::Run(CommandId::PrevChangedFile) if self.compare.is_none() && self.panel(self.active).plugin != BOOKMARKS => {
+                KeyAction::Run(CommandId::PrevChangedFile) if self.compare.is_none() && !self.orderable_list(self.active) => {
                     self.run(ctx, CommandId::GoUp)
                 }
                 KeyAction::Run(c) => self.run(ctx, c),
@@ -7925,8 +8013,9 @@ impl eframe::App for XcmdApp {
                 }
                 PanelAction::Drop { dst, items } => self.drop_items(ctx, i, dst, items),
                 PanelAction::Sort(key) => {
+                    let orderable = self.orderable_list(i);
                     let p = self.panel_mut(i);
-                    let sort = next_sort(&p.sort, &key, p.plugin == BOOKMARKS);
+                    let sort = next_sort(&p.sort, &key, orderable);
                     p.set_sort(sort);
                 }
                 PanelAction::ResizeColumn { key, width } => {

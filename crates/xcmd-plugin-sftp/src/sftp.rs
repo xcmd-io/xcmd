@@ -42,6 +42,7 @@ pub fn info() -> PluginInfo {
         ],
         ops: [
             op::ROOTS,
+            op::REORDER,
             op::READ,
             op::WRITE,
             op::MKDIR,
@@ -823,8 +824,8 @@ pub async fn handle(
                 id,
                 group: "SFTP".into(),
                 path: Some(String::new()),
-                items: connections::load()?
-                    .into_keys()
+                items: connections::names()?
+                    .into_iter()
                     .map(|name| Root::new(format!("/{name}"), name, xcmd_protocol::root::NETWORK))
                     .collect(),
                 actions: vec![xcmd_protocol::RootAction::new(NEW_CONNECTION, "New connection…")],
@@ -843,8 +844,8 @@ pub async fn handle(
                 path: String::new(),
                 key: None,
             });
-            let entries = connections::load()?
-                .into_keys()
+            let entries = connections::names()?
+                .into_iter()
                 .map(|name| Entry {
                     name,
                     kind: Kind::Dir,
@@ -865,6 +866,15 @@ pub async fn handle(
         }
         Request::RootAction { action, .. } => {
             return Err(Failure::new(code::UNSUPPORTED, format!("Unknown action {action:?}")));
+        }
+        // The connections in the order the user put them.
+        Request::Reorder { path, names, .. } if normalize(path, None)?.is_empty() => {
+            connections::reorder(names)?;
+            done(id, Some(String::new()), None);
+            return Ok(());
+        }
+        Request::Reorder { .. } => {
+            return Err(Failure::new(code::UNSUPPORTED, "Only the saved connections can be reordered"));
         }
         Request::Mkdir { path, name, .. } if normalize(path, None)?.is_empty() => {
             connections::create(name, job).await?;

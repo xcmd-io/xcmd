@@ -72,6 +72,59 @@ pub fn load() -> Result<BTreeMap<String, Connection>> {
     Ok(connections)
 }
 
+/// The saved connections' names in the user's order (`[plugin.sftp]
+/// order`, set with Alt+↑ / Alt+↓ in xcmd), then those it doesn't list,
+/// by name.
+pub fn names() -> Result<Vec<String>> {
+    let names = load()?.into_keys().collect();
+    Ok(ordered(names, &saved_order()?))
+}
+
+fn saved_order() -> Result<Vec<String>> {
+    let config = xcmd_core::config::load()?;
+    Ok(config
+        .get("plugin")
+        .and_then(|p| p.get("sftp"))
+        .and_then(|s| s.get("order"))
+        .and_then(toml::Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default())
+}
+
+/// `names` (by name) in `order`: those it lists first, as it lists them
+/// (once each), then the rest. Names it lists that are gone are left out.
+fn ordered(names: Vec<String>, order: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(names.len());
+    for n in order {
+        if names.contains(n) && !out.contains(n) {
+            out.push(n.clone());
+        }
+    }
+    for n in names {
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// The connections in the order `names` (all of them, each once), as
+/// the user put them.
+pub fn reorder(names: &[String]) -> Result<()> {
+    let existing = load()?;
+    let unique: std::collections::HashSet<&String> = names.iter().collect();
+    if names.len() != existing.len() || unique.len() != names.len() || names.iter().any(|n| !existing.contains_key(n)) {
+        return Err(Failure::new(code::INVALID_PATH, "The connections changed meanwhile; read the list again"));
+    }
+    xcmd_core::config::update(|config| {
+        let sftp = table(table(config, "plugin")?, "sftp")?;
+        let order = names.iter().map(|n| toml::Value::String(n.clone())).collect();
+        sftp.insert("order".into(), toml::Value::Array(order));
+        Ok(())
+    })
+    .map_err(config_error)
+}
+
 fn table<'a>(parent: &'a mut toml::Table, key: &str) -> std::io::Result<&'a mut toml::Table> {
     parent
         .entry(key.to_owned())
@@ -126,7 +179,14 @@ pub fn trust(name: &str, connection: &Connection, fingerprint: &str) -> Result<(
 pub fn rename(name: &str, to: &str) -> Result<()> {
     validate_name(to)?;
     xcmd_core::config::update(|config| {
-        let connections = table(table(table(config, "plugin")?, "sftp")?, "connections")?;
+        let sftp = table(table(config, "plugin")?, "sftp")?;
+        // Its place in the user's order goes with it.
+        if let Some(toml::Value::Array(order)) = sftp.get_mut("order") {
+            for v in order.iter_mut().filter(|v| v.as_str() == Some(name)) {
+                *v = toml::Value::String(to.to_owned());
+            }
+        }
+        let connections = table(sftp, "connections")?;
         if connections.contains_key(to) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -398,6 +458,13 @@ fn forget_password(connection: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_users_order_then_the_rest_by_name() {
+        let names = |v: &[&str]| v.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(ordered(names(&["a", "b", "c", "d"]), &names(&["c", "gone", "a", "c"])), names(&["c", "a", "b", "d"]));
+        assert_eq!(ordered(names(&["a", "b"]), &[]), names(&["a", "b"]), "no order: by name");
+    }
 
     #[test]
     fn validates_connections_and_never_serializes_passwords() {

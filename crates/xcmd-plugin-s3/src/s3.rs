@@ -2281,7 +2281,7 @@ pub async fn handle(
         | Request::ContainerBegin { .. } | Request::ContainerCommit { .. }
         | Request::ContainerRead { .. } | Request::ContainerAbort { .. }
         | Request::ShellOpen { .. } | Request::ShellInput { .. } | Request::ShellResize { .. } | Request::ShellCd { .. }
-        | Request::SetMtime { .. } | Request::RootAction { .. } => Err(Failure::new(
+        | Request::SetMtime { .. } | Request::RootAction { .. } | Request::Reorder { .. } => Err(Failure::new(
             code::UNSUPPORTED,
             "Operation is not supported",
         )),

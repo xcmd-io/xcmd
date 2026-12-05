@@ -190,6 +190,8 @@ pub fn run() {
                 send(&Response::error(id, code::UNSUPPORTED, "unsupported operation \"set_mtime\"")),
             // It lists no actions with its places.
             Request::RootAction { id, .. } => send(&Response::error(id, code::UNSUPPORTED, "unsupported operation \"root_action\"")),
+            // Drives are in the system's order.
+            Request::Reorder { id, .. } => send(&Response::error(id, code::UNSUPPORTED, "unsupported operation \"reorder\"")),
             Request::Unknown { id, op } => {
                 send(&Response::error(id, code::UNSUPPORTED, format!("unsupported operation {op:?}")))
             }

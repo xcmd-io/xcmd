@@ -86,7 +86,7 @@ The plugin may send `progress` while initializing before its response:
 | root_name | Optional label for the empty root's tab and panel title; defaults to `Drives` for local plugins and the plugin's name otherwise. Use the same name as the `roots` group. |
 | root_icon | Optional icon for the empty root's tab and places heading: `drive`, `bucket`, or `terminal`. Unknown or omitted icons use `drive`. |
 | columns  | The columns, in display order (see below)                      |
-| ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for revision-conditional writes, `write_compare` for byte-conditional writes, `container_rewrite` for rewriting a mounted container, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `renames` for renaming many items in one request, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots`, `shell`, `size`, `size_subfolders` if `size` can also report subfolders' totals, and `mtime` for setting modification times |
+| ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for revision-conditional writes, `write_compare` for byte-conditional writes, `container_rewrite` for rewriting a mounted container, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `renames` for renaming many items in one request, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots`, `reorder` if it keeps the order the user gives its top level's items, `shell`, `size`, `size_subfolders` if `size` can also report subfolders' totals, and `mtime` for setting modification times |
 | names    | Which names it accepts for new and renamed items (see below)    |
 | local    | `true`: its paths are paths in this computer's file system (default `false`). xcmd then opens and edits files in place, with the system's default app or the editor, and lets items be dragged into other programs. Files of other plugins are opened and edited in temporary copies (see [How xcmd uses the protocol](#how-xcmd-uses-the-protocol)) |
 | container | Optional container-provider identification rules (see below). Absent for ordinary filesystem plugins. |
@@ -341,6 +341,21 @@ shows it in the tab the menu was for, or a new tab from ▾), or with
 {"id":13,"op":"form_answer","target":12,"q":1,"choice":"save","values":{"name":"web",…}}
 {"id":12,"type":"done","path":"/web","parent":""}
 ```
+
+### `reorder` — the user's order of the top level
+
+```json
+{"id":13,"op":"reorder","path":"","names":["web","db","backup"]}
+```
+
+Only if the plugin announced `reorder`. `names` are all the items of its
+top level (`path` is `""`), each once, in the order the user put them in
+(`Alt+↑` / `Alt+↓` in xcmd). The plugin keeps that order and lists its top
+level in it from then on, in `list` and in `roots`; items added later go
+after them. Answered with `done`, or with an error if the items changed
+meanwhile (xcmd then reads the list again). xcmd shows such a list in that
+order at first, with no column sorted; a third click on its Name header
+goes back to it. The SFTP plugin keeps the order of its saved connections.
 
 ### `size` — add up what is in folders
 

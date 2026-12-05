@@ -66,6 +66,9 @@ pub mod op {
     pub const MOVE: &str = "move";
     /// List the places to start from, for xcmd's drive menu (`roots`).
     pub const ROOTS: &str = "roots";
+    /// Keep the order the user gives the items of its top level, which it
+    /// then lists in that order (`reorder`): saved connections, say.
+    pub const REORDER: &str = "reorder";
     /// Add up the size of folders (`size`).
     pub const SIZE: &str = "size";
     /// With `size`, also report the totals of subfolders (`subsize`) when
@@ -1036,6 +1039,12 @@ pub enum Request {
     /// to show (what it made), or `error` (`cancelled` when the user
     /// cancelled one of its forms).
     RootAction { id: u64, action: String },
+    /// `{"id":13,"op":"reorder","path":"","names":["web","db","backup"]}` —
+    /// the items of folder `path` (its top level, `""`) in the order the
+    /// user put them in: all of them, each once. Only for plugins that
+    /// announced `reorder`; answered with `done` (or `error`), and listed
+    /// (in `list` and `roots`) in that order from then on.
+    Reorder { id: u64, path: String, names: Vec<String> },
     /// `{"id":10,"op":"size","path":"/home/me","names":["src","docs"]}` —
     /// adds up what is in the folders `names` of `path`. Answered with
     /// `size` messages, then `done`. With `"subfolders":true` (plugins
@@ -1098,6 +1107,7 @@ impl Request {
             | Request::FormAnswer { id, .. }
             | Request::Roots { id }
             | Request::RootAction { id, .. }
+            | Request::Reorder { id, .. }
             | Request::Size { id, .. }
             | Request::Read { id, .. }
             | Request::WriteBegin { id, .. }
@@ -1224,6 +1234,11 @@ impl Request {
             Request::RootAction { action, .. } => {
                 o.str("op", "root_action");
                 o.str("action", action);
+            }
+            Request::Reorder { path, names, .. } => {
+                o.str("op", "reorder");
+                o.str("path", path);
+                o.str_array("names", names);
             }
             Request::Size { path, names, subfolders, .. } => {
                 o.str("op", "size");
@@ -1425,6 +1440,7 @@ impl Request {
             },
             "roots" => Request::Roots { id },
             "root_action" => Request::RootAction { id, action: s("action").ok_or("missing \"action\"")? },
+            "reorder" => Request::Reorder { id, path: s("path").unwrap_or_default(), names: str_array(v.get("names")) },
             "size" => Request::Size {
                 id,
                 path: s("path").unwrap_or_default(),
@@ -2260,6 +2276,7 @@ mod tests {
             Request::Answer { id: 7, target: 6, q: 1, choice: "skip".into(), all: true },
             Request::Roots { id: 9 },
             Request::RootAction { id: 11, action: "new".into() },
+            Request::Reorder { id: 13, path: String::new(), names: vec!["web".into(), "db".into()] },
             Request::Size { id: 10, path: "/x".into(), names: vec!["a".into(), "b c".into()], subfolders: None },
             Request::Size { id: 10, path: "/x".into(), names: vec!["a".into()], subfolders: Some(SubSizes::default()) },
             Request::Size { id: 10, path: "/x".into(), names: vec![], subfolders: Some(SubSizes { max_depth: 0, min_bytes: 0, max_reported: 5 }) },

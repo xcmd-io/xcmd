@@ -1008,7 +1008,8 @@ The icon at the left of a panel's path is a button: it opens a menu of the
 places to start from, and the place you choose is shown in the panel's
 current tab. Right after a tab strip's **+**
 is **▾**, as in Windows Terminal: it opens the same menu, but the place you
-choose opens in a new tab.
+choose opens in a new tab, added at the end as **+** adds one (a new tab
+from the path's icon, with `Ctrl`, goes next to the current one).
 
 The menu is a tree: a node per plugin, and **Bookmarks** last (see
 [Bookmarks](#bookmarks)). Only the node
@@ -1352,7 +1353,11 @@ directly. To add one, choose **New connection…** at the end of the SFTP
 node: a form asks for its name, hostname, port (22 by default) and
 username, and the new connection opens once it is saved. The plugin's root
 lists saved connections as directories; there **F7** shows the same form,
-and puts the cursor on the new connection once it is saved. Enter a saved connection to browse the
+and puts the cursor on the new connection once it is saved.
+The connections are in your own order, there and in the drive menu:
+`Alt+↑` / `Alt+↓` move the one at the cursor (sorted by a column, the list
+goes back to your order so you see the move), and a third click on the
+Name header goes back to it, as in Bookmarks. Enter a saved connection to browse the
 server's root; paths are `/connection-name/remote/path`. **F2** renames a
 connection (or use **F6** within `/` to change its name), and **F8** removes
 the bookmark, not the server's files. Connection bookmarks cannot be copied
