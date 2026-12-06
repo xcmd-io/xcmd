@@ -8458,9 +8458,10 @@ impl eframe::App for XcmdApp {
                     self.active = i;
                     self.open_at_cursor(i);
                 }
-                PanelAction::OpenInNewTab => {
+                PanelAction::OpenInNewTab { switch } => {
                     self.active = i;
-                    self.open_in_new_tab(i, false); // background, like a browser
+                    // Background, like a browser; Shift: switched to.
+                    self.open_in_new_tab(i, switch);
                 }
                 PanelAction::Drop { dst, items } => self.drop_items(ctx, i, dst, items),
                 PanelAction::Sort(key) => {

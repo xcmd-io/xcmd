@@ -1003,7 +1003,7 @@ about one tab, or hold it to keep scrolling. The mouse wheel also scrolls
 the strip, and the current tab is kept in view. Click a tab to switch to it, click × or middle-click it to
 close it, and click + (or press `Ctrl+T`) for a new tab. `Ctrl+↑` opens the folder under the cursor in
 a new tab and switches to it. Middle-clicking a folder opens it in a
-background tab, as in a browser. Closing a tab you just opened, before switching to another one,
+background tab, as in a browser; `Shift`+middle-click switches to it. Closing a tab you just opened, before switching to another one,
 takes you back to the tab you opened it from (so `Ctrl+T`, `Ctrl+W` changes nothing). Open tabs, with their sort order, are saved and restored on the
 next start; background tabs read their folder only when you first switch
 to them.
@@ -1765,7 +1765,7 @@ commit errors may require inspecting the source.
 | `Ctrl+U`                    | Swap panels                    |
 | `Ctrl+←` / `Ctrl+→`         | Open the folder under the cursor in the left / right panel (see below) |
 | `Ctrl+T`                    | New tab (same folder)          |
-| `Ctrl+↑`, middle-click folder | Open folder in new tab       |
+| `Ctrl+↑`, middle-click folder | Open folder in new tab (middle-click: in the background; `Shift`: switch to it) |
 | Middle-button drag / middle-click | Autoscroll the list      |
 | Drag / double-click the gap between panels | Resize panels / make them equal |
 | `Ctrl+W`, middle-click tab  | Close tab                      |

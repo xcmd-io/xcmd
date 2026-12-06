@@ -81,8 +81,9 @@ pub enum PanelAction {
     /// panel's folder, its parent, or a folder in it).
     Drop { dst: String, items: Arc<DragItems> },
     Activate,
-    /// Middle-click on a folder: open it in a new background tab.
-    OpenInNewTab,
+    /// Middle-click on a folder: open it in a new tab, in the background
+    /// (like a browser), or switched to with Shift held.
+    OpenInNewTab { switch: bool },
     /// Sort by the column with this key (again: reverse).
     Sort(String),
     /// Column `key` dragged to this width (`None`: back to the plugin's).
@@ -1855,7 +1856,7 @@ impl Panel {
     fn autoscroll_after_rows(&mut self, ui: &Ui, actions: &[PanelAction], theme: &Theme) {
         let Some(mut a) = self.autoscroll else { return };
         if !a.sticky && !ui.input(|i| i.pointer.button_down(PointerButton::Middle)) {
-            let opened_tab = actions.iter().any(|x| matches!(x, PanelAction::OpenInNewTab));
+            let opened_tab = actions.iter().any(|x| matches!(x, PanelAction::OpenInNewTab { .. }));
             if a.dragged || opened_tab {
                 self.autoscroll = None;
                 return;
@@ -2303,7 +2304,8 @@ impl Panel {
             self.cursor = i;
             self.pending_select = None;
             actions.push(PanelAction::Focus);
-            actions.push(PanelAction::OpenInNewTab);
+            let switch = ui.input(|i| i.modifiers.shift);
+            actions.push(PanelAction::OpenInNewTab { switch });
         }
     }
 }
