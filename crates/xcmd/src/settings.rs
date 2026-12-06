@@ -31,6 +31,8 @@ pub struct Settings {
     /// Last normal (not maximized) window geometry.
     pub window: Option<WindowGeometry>,
     pub maximized: bool,
+    /// The Settings window's size as last left, in points.
+    pub settings_size: Option<[f32; 2]>,
     /// Open tabs of the left and right panel.
     pub tabs: [Vec<SavedTab>; 2],
     /// Current tab of each panel.
@@ -210,6 +212,7 @@ impl Default for Settings {
             zoom: 1.0,
             window: None,
             maximized: false,
+            settings_size: None,
             tabs: [Vec::new(), Vec::new()],
             current_tab: [0, 0],
             active_panel: 0,
@@ -363,6 +366,12 @@ impl Settings {
             s.terminal_lines = v.clamp(1, MAX_TERMINAL_LINES as i64) as u16;
         }
         if let Some(v) = app.get("maximized").and_then(toml::Value::as_bool) { s.maximized = v; }
+        if let Some([w, h]) = app.get("settings_window").and_then(toml::Value::as_array).and_then(|a| {
+            let n: Vec<f32> = a.iter().filter_map(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64))).map(|v| v as f32).collect();
+            <[f32; 2]>::try_from(n).ok()
+        }) {
+            if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 { s.settings_size = Some([w, h]); }
+        }
         if let Some(v) = string("editor") { s.editor = v.to_owned(); }
         if let Some(values) = app.get("bookmarks").and_then(toml::Value::as_array) {
             s.bookmarks = values.iter().filter_map(toml::Value::as_table).filter_map(Bookmark::from_table).collect();
@@ -425,6 +434,9 @@ impl Settings {
         app.insert("zoom".into(), (self.zoom as f64).into());
         if let Some(window) = self.window { app.insert("window".into(), window.to_setting().into()); }
         app.insert("maximized".into(), self.maximized.into());
+        if let Some([w, h]) = self.settings_size {
+            app.insert("settings_window".into(), toml::Value::Array(vec![f64::from(w.round()).into(), f64::from(h.round()).into()]));
+        }
         app.insert("editor".into(), self.editor.clone().into());
         if !self.bookmarks.is_empty() {
             let bookmarks = self.bookmarks.iter().map(|b| toml::Value::Table(b.to_table())).collect();
@@ -734,6 +746,7 @@ mod tests {
             zoom: 1.25,
             window,
             maximized: true,
+            settings_size: None,
             tabs: [
                 vec![
                     SavedTab::new("C:\\Users\\me", Sort { column: "size".into(), descending: true }),

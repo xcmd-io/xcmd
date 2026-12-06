@@ -14,8 +14,21 @@ use crate::dialog::{focus_ring, DialogWindow, WindowEnv};
 use crate::palette::{CommandId, COMMANDS};
 use crate::theme::{Theme, ThemeChoice, ThemeId, ThemeMode, ThemeSource};
 
+/// A theme's tile in the Theme setting: its miniature, and its name below.
+const TILE_W: f32 = 100.0;
+const TILE_MINI_H: f32 = 56.0;
+const TILE_H: f32 = TILE_MINI_H + 21.0;
+const TILE_GAP: f32 = 10.0;
+/// Egui memory: theme files are being dragged over the Settings window.
+const DROPPING: &str = "xcmd-settings-dropping-themes";
+/// Egui memory: one of the Theme setting's groups has the keyboard this frame.
+const GROUP_FOCUSED: &str = "xcmd-settings-theme-group-focused";
+
+/// Room around a row's previews for their focus ring and outline.
+const STRIP_PAD: f32 = 5.0;
+
 /// Size the window opens at, and the smallest it can be made.
-pub const SIZE: Vec2 = Vec2::new(780.0, 680.0);
+pub const SIZE: Vec2 = Vec2::new(860.0, 580.0);
 pub const MIN_SIZE: Vec2 = Vec2::new(560.0, 380.0);
 const SIDEBAR_W: f32 = 200.0;
 const SECTION_H: f32 = 30.0;
@@ -25,6 +38,7 @@ const SHORTCUT_H: f32 = 30.0;
 pub enum Section {
     General,
     Appearance,
+    Text,
     Panels,
     Keyboard,
     Plugins,
@@ -33,9 +47,10 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 7] = [
+    pub const ALL: [Section; 8] = [
         Section::General,
         Section::Appearance,
+        Section::Text,
         Section::Panels,
         Section::Keyboard,
         Section::Plugins,
@@ -47,6 +62,7 @@ impl Section {
         match self {
             Section::General => "General",
             Section::Appearance => "Appearance",
+            Section::Text => "Text",
             Section::Panels => "Panels",
             Section::Keyboard => "Keyboard",
             Section::Plugins => "Plugins",
@@ -58,7 +74,7 @@ impl Section {
     fn blurb(self) -> &'static str {
         match self {
             Section::General => "Where your settings are kept, and the editor files open in.",
-            Section::Appearance => "Colours and the size of everything.",
+            Section::Appearance | Section::Text => "",
             Section::Panels => "What the file panels show.",
             Section::Keyboard => {
                 "The shortcut of every command. All commands are also in the command palette (Ctrl+Shift+P)."
@@ -130,11 +146,20 @@ pub struct SettingsView<'a> {
     pub dark_theme: &'a ThemeChoice,
     pub light_theme: &'a ThemeChoice,
     pub custom_themes: &'a [ThemeChoice],
-    pub theme_preview: Option<&'a ThemeChoice>,
     pub theme_error: Option<&'a str>,
+    /// Files in the themes folder that aren't themes, and why.
+    pub theme_file_errors: &'a [(PathBuf, String)],
+    /// The system is dark now (what System shows).
+    pub system_dark: bool,
     pub font_families: &'a [String],
+    /// The families with a fixed-width face.
+    pub monospace_fonts: &'a std::collections::BTreeSet<String>,
     pub file_font_family: &'a str,
     pub file_font_size: f32,
+    /// The file lists' font, for the preview.
+    pub file_font: &'a FontId,
+    /// The font highlighted in the font menu, loaded to preview it.
+    pub preview_font: Option<FontId>,
     pub font_error: Option<&'a str>,
     pub show_hidden: bool,
     pub show_terminal: bool,
@@ -150,11 +175,28 @@ pub struct SettingsView<'a> {
 
 pub enum SettingsAction {
     Run(CommandId),
-    PreviewTheme(ThemeChoice),
+    /// Make this the theme of its kind (the mode stays).
     SelectTheme(ThemeChoice),
-    LoadThemeFile(String),
-    CancelTheme,
+    /// Show the themes folder in the active panel (made if needed).
+    OpenThemesFolder,
+    /// A new dark (true) or light theme: a copy of the current one of that
+    /// kind in the themes folder, chosen and opened in the theme editor.
+    NewTheme(bool),
+    /// Delete this theme file (asking first): to the trash, or for good
+    /// when `true` (Shift+Delete).
+    DeleteTheme(PathBuf, bool),
+    /// Edit this theme (a file) in the theme editor.
+    EditTheme(ThemeChoice),
+    /// Show this theme file in the active panel.
+    ShowThemeFile(PathBuf),
+    /// Copy these files (dropped on the window) into the themes folder.
+    AddThemeFiles(Vec<PathBuf>),
     SetFileFont(String, f32),
+    /// Preview this font family (highlighted in the font menu) in the
+    /// file-list preview; None: the chosen one again.
+    PreviewFont(Option<String>),
+    /// Set the zoom to this factor (1.0: 100 %).
+    SetZoom(f32),
     Columns(ColumnsAction),
     /// The Editor setting was changed to this.
     SetEditor(String),
@@ -210,19 +252,19 @@ fn entries() -> Vec<Entry> {
             item: Item::Theme,
             section: Section::Appearance,
             title: "Theme",
-            words: "dark light system colour color mode preview custom file toml midnight graphite forest norton commander daylight sand mint",
-        },
-        Entry {
-            item: Item::FileFont,
-            section: Section::Appearance,
-            title: "File-list font",
-            words: "font family size files filename panel list text",
+            words: "dark light system colour color mode palette custom file toml folder editor midnight graphite forest norton commander daylight sand mint",
         },
         Entry {
             item: Item::Zoom,
-            section: Section::Appearance,
+            section: Section::Text,
             title: "Zoom",
-            words: "scale size text font larger smaller",
+            words: "scale size text font larger smaller everything",
+        },
+        Entry {
+            item: Item::FileFont,
+            section: Section::Text,
+            title: "File-list font",
+            words: "font family size files filename panel list text monospace preview",
         },
         Entry { item: Item::Hidden, section: Section::Panels, title: "Show hidden files", words: "dot files system" },
         Entry { item: Item::Terminal, section: Section::Panels, title: "Show terminal line", words: "shell console command prompt" },
@@ -279,7 +321,6 @@ pub struct SettingsWindow {
 struct State {
     section: Section,
     query: String,
-    theme_picker: ThemePicker,
     /// Put the keyboard in the search box on the next frame.
     focus_search: bool,
     /// A field of the window has the keyboard (matters when it is drawn
@@ -291,7 +332,7 @@ struct State {
 
 impl SettingsWindow {
     pub fn new(win: DialogWindow, section: Section) -> Self {
-        let state = State { section, query: String::new(), theme_picker: ThemePicker::default(), focus_search: true, has_focus: false, icon: None };
+        let state = State { section, query: String::new(), focus_search: true, has_focus: false, icon: None };
         SettingsWindow { win, state }
     }
 
@@ -325,6 +366,23 @@ impl SettingsWindow {
         let shown = self.win.show(ctx, env, |ui, own_window| {
             let size = if own_window { ui.available_size() } else { SIZE - vec2(32.0, 64.0) };
             let (full, _) = ui.allocate_exact_size(size, Sense::hover());
+            // Theme files dragged over the window's own viewport (in the main
+            // window, the panels take drops): the themes folder's tile shows
+            // it takes them.
+            let dropping = own_window && ui.input(|i| !i.raw.hovered_files.is_empty());
+            ui.data_mut(|d| d.insert_temp(Id::unique(DROPPING), dropping));
+            if dropping {
+                ui.ctx().request_repaint(); // the pointer moves without telling us
+            }
+            if own_window {
+                let dropped: Vec<PathBuf> = ui.input(|i| {
+                    i.raw.dropped_files.iter().map(|f| f.path().to_owned())
+                        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("toml"))).collect()
+                });
+                if !dropped.is_empty() {
+                    actions.push(SettingsAction::AddThemeFiles(dropped));
+                }
+            }
             state.contents(ui, theme, v, full, &mut actions, &mut close);
         });
         (actions, close || shown.close_requested)
@@ -346,18 +404,6 @@ impl State {
         let query = self.query.trim().to_owned();
         let found: Vec<&Entry> =
             if query.is_empty() { Vec::new() } else { entries.iter().filter(|e| matches(e, &query)).collect() };
-        let showing_themes = if query.is_empty() {
-            self.section == Section::Appearance
-        } else {
-            found.iter().any(|e| e.item == Item::Theme)
-        };
-        if !showing_themes {
-            self.theme_picker.cursor = None;
-            if v.theme_preview.is_some() {
-                actions.push(SettingsAction::CancelTheme);
-            }
-        }
-        self.theme_picker.has_focus = false;
 
         // Sidebar.
         // Narrower when the window is small in points (zoomed in: the window
@@ -368,11 +414,13 @@ impl State {
         ui.painter().vline(side.right(), side.y_range(), Stroke::new(1.0_f32, theme.border));
         let mut search_focused = false;
         ui.scope_builder(UiBuilder::new().max_rect(side.shrink2(vec2(10.0, 12.0))), |ui| {
-            let search = ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Search settings")
-                    .desired_width(ui.available_width())
-                    .margin(Margin::symmetric(8, 5)),
+            let search_id = ui.make_persistent_id("xcmd-settings-search");
+            let search = crate::dialog::boxed_edit(
+                ui,
+                theme,
+                search_id,
+                Margin::symmetric(8, 6),
+                egui::TextEdit::singleline(&mut self.query).hint_text("Search settings").desired_width(f32::INFINITY),
             );
             ctx.accesskit_node_builder(search.id, |b| b.set_label("Search settings"));
             if std::mem::take(&mut self.focus_search) {
@@ -388,7 +436,7 @@ impl State {
             });
             ui.spacing_mut().item_spacing.y = 2.0;
             // Scrolls when the sections don't fit (zoomed in a lot). In a
-            // frame of the sidebar's colour, which egui fades the edges to.
+            // frame of the sidebar's color, which egui fades the edges to.
             egui::Frame::NONE.fill(theme.panel).show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("xcmd-settings-sections").auto_shrink([false, false]).show(ui, |ui| {
                     ui.scope_builder(UiBuilder::new().accessibility_parent(list_id), |ui| {
@@ -426,8 +474,9 @@ impl State {
             });
         });
 
-        // Escape clears the search first, then closes the window.
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        // Escape clears the search first, then closes the window; an open
+        // popup (the font menu) takes it itself, to close.
+        if !egui::Popup::is_any_open(&ctx) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             if !self.query.is_empty() {
                 self.query.clear();
                 self.focus_search = true;
@@ -448,12 +497,14 @@ impl State {
                             let s = self.section;
                             if s != Section::About {
                                 ui.label(RichText::new(s.label()).size(20.0).strong().color(theme.text));
-                                ui.add_space(2.0);
-                                ui.add(egui::Label::new(RichText::new(s.blurb()).size(12.5).color(theme.muted)).wrap());
+                                if !s.blurb().is_empty() {
+                                    ui.add_space(2.0);
+                                    ui.add(egui::Label::new(RichText::new(s.blurb()).size(12.5).color(theme.muted)).wrap());
+                                }
                                 ui.add_space(12.0);
                             }
                             let items: Vec<&Entry> = entries.iter().filter(|e| e.section == s).collect();
-                            draw_items(ui, theme, v, &items, self.icon.as_ref(), &mut self.theme_picker, actions);
+                            draw_items(ui, theme, v, &items, self.icon.as_ref(), actions);
                         } else if found.is_empty() {
                             ui.label(RichText::new(format!("Nothing matches “{query}”")).size(15.0).color(theme.text));
                             ui.add_space(4.0);
@@ -472,7 +523,7 @@ impl State {
                                     RichText::new(s.label().to_uppercase()).size(11.0).strong().color(theme.muted),
                                 );
                                 ui.add_space(4.0);
-                                draw_items(ui, theme, v, &items, self.icon.as_ref(), &mut self.theme_picker, actions);
+                                draw_items(ui, theme, v, &items, self.icon.as_ref(), actions);
                                 ui.add_space(8.0);
                             }
                         }
@@ -482,8 +533,12 @@ impl State {
         });
         // Something in this window has the keyboard (not, say, the panel's
         // cursor row when the window is drawn inside the main window).
-        // Re-reading the list response on a row's mouse release can surrender its focus.
-        self.has_focus = search_focused || self.theme_picker.has_focus
+        // A theme group first: re-reading its response on the mouse release
+        // that gave it the keyboard would surrender it again (egui takes the
+        // release as a click elsewhere, the group itself not being hovered).
+        let group_focused = ctx.data_mut(|d| d.remove_temp::<bool>(Id::unique(GROUP_FOCUSED))).unwrap_or(false);
+        self.has_focus = search_focused
+            || group_focused
             || ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id))
                 .is_some_and(|r| full.contains(r.rect.center()));
     }
@@ -518,135 +573,541 @@ fn section_row(ui: &mut Ui, theme: &Theme, label: &str, selected: bool, dim: boo
     resp
 }
 
-#[derive(Default)]
-struct ThemePicker {
-    file: String,
-    cursor: Option<ThemeSource>,
-    preview: Option<ThemeSource>,
-    has_focus: bool,
-}
+// ------------------------------------------------------------ themes --
 
-fn theme_list(
-    ui: &mut Ui,
-    theme: &Theme,
-    v: &SettingsView<'_>,
-    picker: &mut ThemePicker,
-    actions: &mut Vec<SettingsAction>,
-) {
-    let mut choices: Vec<_> = ThemeId::ALL.into_iter().map(ThemeChoice::builtin)
-        .chain(v.custom_themes.iter().cloned()).collect();
-    choices.sort_by_key(|choice| choice.palette.dark);
-    let preview_source = v.theme_preview.map(|choice| &choice.source);
-    let follow = preview_source.is_some() && preview_source != picker.preview.as_ref();
-    if follow {
-        picker.cursor = preview_source.cloned();
+/// The Theme setting: the mode as three radio buttons, one above the other,
+/// each with its row of previews: System one split down the middle (the
+/// light theme left, the dark one right), Light and Dark their themes.
+/// Choosing a theme never changes the mode.
+fn theme_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, first: bool, actions: &mut Vec<SettingsAction>) {
+    let _ = first; // it comes first in its section: no line above
+    let lights = theme_choices(v, false);
+    let darks = theme_choices(v, true);
+    let modes = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark];
+    let ids = [
+        ui.make_persistent_id("xcmd-theme-mode"),
+        ui.make_persistent_id("xcmd-theme-light"),
+        ui.make_persistent_id("xcmd-theme-dark"),
+    ];
+    let focused = ids.map(|id| ui.memory(|m| m.has_focus(id)));
+    let current_mode = modes.iter().position(|m| *m == v.theme_mode).unwrap_or(0);
+    let current_light = lights.iter().position(|c| c.source == v.light_theme.source);
+    let current_dark = darks.iter().position(|c| c.source == v.dark_theme.source);
+    let (mode_cursor, choose_mode) = group_keys(ui, ids[0], modes.len(), current_mode, false);
+    // The Light and Dark groups end with "New theme" (the "+" after the themes).
+    let (light_cursor, choose_light) = group_keys(ui, ids[1], lights.len() + 1, current_light.unwrap_or(0), true);
+    let (dark_cursor, choose_dark) = group_keys(ui, ids[2], darks.len() + 1, current_dark.unwrap_or(0), true);
+    if choose_mode && mode_cursor != current_mode {
+        actions.push(SettingsAction::Run(CommandId::SetTheme(modes[mode_cursor])));
     }
-    picker.preview = preview_source.cloned();
-    let active = if theme.dark { v.dark_theme } else { v.light_theme };
-    let source = picker.cursor.as_ref().unwrap_or(&active.source);
-    let mut index = choices.iter().position(|choice| &choice.source == source).unwrap_or(0);
-    let list_id = ui.make_persistent_id("xcmd-theme-list");
-    let focused = ui.memory(|m| m.has_focus(list_id));
-    let (up, down, home, end, enter) = if focused {
-        ui.input_mut(|input| (
-            input.count_and_consume_key(Modifiers::NONE, Key::ArrowUp),
-            input.count_and_consume_key(Modifiers::NONE, Key::ArrowDown),
-            input.consume_key(Modifiers::NONE, Key::Home),
-            input.consume_key(Modifiers::NONE, Key::End),
-            input.consume_key(Modifiers::NONE, Key::Enter),
-        ))
-    } else {
-        (0, 0, false, false, false)
-    };
-    let navigating = up + down > 0 || home || end;
-    if home { index = 0; }
-    else if end { index = choices.len() - 1; }
-    else { index = (index + down).saturating_sub(up).min(choices.len() - 1); }
-    if navigating { picker.cursor = Some(choices[index].source.clone()); }
-    let mut preview = None;
-    let mut select = None;
-    let mut focus_list = follow;
-    ui.ctx().accesskit_node_builder(list_id, |b| {
-        b.set_role(accesskit::Role::ListBox);
-        b.set_label("Themes");
-    });
-    let list = egui::ScrollArea::vertical().id_salt(list_id).max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
-        ui.scope_builder(UiBuilder::new().accessibility_parent(list_id), |ui| {
-            let displayed = index;
-            let mut group = None;
-            for (i, choice) in choices.iter().enumerate() {
-                if group != Some(choice.palette.dark) {
-                    if group.is_some() { ui.add_space(6.0); }
-                    ui.label(RichText::new(format!("{} themes", choice.kind())).color(theme.muted).strong());
-                    group = Some(choice.palette.dark);
-                }
-                let saved = if choice.palette.dark { v.dark_theme } else { v.light_theme };
-                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), SECTION_H), Sense::hover());
-                let status = Rect::from_min_max(
-                    pos2(rect.right() - 84.0, rect.top() + 3.0),
-                    pos2(rect.right() - 8.0, rect.bottom() - 3.0),
-                );
-                let name_rect = Rect::from_min_max(rect.min, pos2(status.left() - 6.0, rect.bottom()));
-                let r = ui.interact(name_rect, ui.make_persistent_id(("theme", i)), Sense::CLICK);
-                if displayed == i {
-                    ui.painter().rect_filled(rect, 6.0, theme.selection);
-                    let bar = Rect::from_min_size(pos2(rect.left(), rect.top() + 7.0), vec2(3.0, rect.height() - 14.0));
-                    ui.painter().rect_filled(bar, 1.5, theme.accent);
-                } else if r.hovered() {
-                    ui.painter().rect_filled(rect, 6.0, theme.hover);
-                }
-                ui.painter().with_clip_rect(name_rect).text(
-                    pos2(rect.left() + 12.0, rect.center().y), Align2::LEFT_CENTER,
-                    &choice.name, FontId::proportional(13.5), theme.text,
-                );
-                if preview_source == Some(&choice.source) {
-                    if ui.put(status, egui::Button::new("Select")).clicked() {
-                        select = Some(i);
-                        focus_list = true;
-                    }
-                } else if saved.source == choice.source {
-                    ui.painter().text(status.right_center(), Align2::RIGHT_CENTER, "Selected",
-                        FontId::proportional(12.0), theme.muted);
-                }
-                let r = if let ThemeSource::File(path) = &choice.source {
-                    r.on_hover_text(path.display().to_string())
-                } else { r };
-                if r.clicked() {
-                    focus_list = true;
-                    picker.cursor = Some(choice.source.clone());
-                    preview = Some(i);
-                }
-                if (navigating || follow) && index == i {
-                    r.scroll_to_me(Some(Align::Center));
-                }
-                ui.ctx().accesskit_node_builder(r.id, |b| {
-                    b.set_role(accesskit::Role::ListBoxOption);
-                    b.set_label(&choice.name);
-                    b.set_selected(displayed == i);
-                    b.set_position_in_set(i + 1);
-                    b.set_size_of_set(choices.len());
-                    b.add_action(accesskit::Action::Click);
-                });
-            }
-        });
-    });
-    let response = ui.interact(list.inner_rect, list_id, Sense::FOCUSABLE);
-    if focus_list { response.request_focus(); }
-    picker.has_focus = response.has_focus() || focus_list;
-    if response.has_focus() || focus_list {
-        ui.memory_mut(|m| m.set_focus_lock_filter(list_id, egui::EventFilter {
-            tab: false, horizontal_arrows: false, vertical_arrows: true, escape: false,
-        }));
-        focus_ring(ui, &response, theme);
-    }
-    if enter { preview = Some(index); }
-    if let Some(i) = select {
-        actions.push(SettingsAction::SelectTheme(choices[i].clone()));
-    } else if let Some(i) = preview {
-        if v.theme_preview.is_none_or(|choice| choice.source != choices[i].source) {
-            actions.push(SettingsAction::PreviewTheme(choices[i].clone()));
+    for (choose, cursor, choices, current, dark) in
+        [(choose_light, light_cursor, &lights, current_light, false), (choose_dark, dark_cursor, &darks, current_dark, true)]
+    {
+        if !choose {
+            continue;
+        }
+        if cursor == choices.len() {
+            actions.push(SettingsAction::NewTheme(dark));
+        } else if current != Some(cursor) {
+            actions.push(SettingsAction::SelectTheme(choices[cursor].clone()));
         }
     }
+
+    // On your own theme under the keyboard's cursor: F4 edits it, Delete
+    // moves it to the trash, Shift+Delete deletes it for good.
+    for (k, cursor, choices) in [(1, light_cursor, &lights), (2, dark_cursor, &darks)] {
+        let Some(choice) = choices.get(cursor).filter(|c| focused[k] && matches!(c.source, ThemeSource::File(_))) else {
+            continue;
+        };
+        let ThemeSource::File(path) = &choice.source else { continue };
+        let (edit, delete, for_good) = ui.input_mut(|i| {
+            // On Windows, egui gets Shift+Delete as Cut (the old shortcut
+            // for it), as the panels allow for too.
+            let cut = i.modifiers.shift
+                && !i.modifiers.command
+                && i.events.iter().any(|e| matches!(e, egui::Event::Cut));
+            if cut {
+                i.events.retain(|e| !matches!(e, egui::Event::Cut));
+            }
+            (
+                i.consume_key(Modifiers::NONE, Key::F4),
+                i.consume_key(Modifiers::NONE, Key::Delete),
+                i.consume_key(Modifiers::SHIFT, Key::Delete) || cut,
+            )
+        });
+        if edit {
+            actions.push(SettingsAction::EditTheme(choice.clone()));
+        }
+        if delete || for_good {
+            actions.push(SettingsAction::DeleteTheme(path.clone(), for_good));
+        }
+    }
+
+    for (i, mode) in modes.into_iter().enumerate() {
+        let chosen = v.theme_mode == mode;
+        let fill = if chosen { theme.hover } else { Color32::TRANSPARENT };
+        egui::Frame::NONE.fill(fill).corner_radius(8).inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 5 }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical(|ui| {
+                let (label, note) = match mode {
+                    ThemeMode::System => ("System", Some(if v.system_dark { "now dark" } else { "now light" })),
+                    ThemeMode::Light => ("Light", None),
+                    ThemeMode::Dark => ("Dark", None),
+                };
+                // The radio button on its own line; its previews below, the
+                // whole width, wrapping.
+                let radio = ui
+                    .scope_builder(UiBuilder::new().accessibility_parent(ids[0]), |ui| {
+                        radio_row(ui, theme, label, note, chosen, focused[0] && mode_cursor == i)
+                    })
+                    .inner;
+                let mut take_mode = radio.clicked();
+                if radio.clicked() && !chosen {
+                    actions.push(SettingsAction::Run(CommandId::SetTheme(mode)));
+                }
+                match mode {
+                    ThemeMode::System => {
+                        // The mode group's Tab stop, first of the setting's.
+                        group_focus(ui, ids[0], radio.rect, "Mode", false, false);
+                        // Its one preview, and in the room it leaves the themes
+                        // folder, which takes theme files dropped on the window.
+                        ui.add_space(STRIP_PAD);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = TILE_GAP;
+                            ui.add_space(STRIP_PAD); // in line with the rows' first previews
+                            let r = system_preview(ui, theme, v);
+                            if r.clicked() {
+                                take_mode = true;
+                                if !chosen {
+                                    actions.push(SettingsAction::Run(CommandId::SetTheme(ThemeMode::System)));
+                                }
+                            }
+                            let dropping = ui.data(|d| d.get_temp::<bool>(Id::unique(DROPPING))).unwrap_or(false);
+                            let open = folder_tile(ui, theme, dropping).on_hover_text(
+                                "Your theme files (.toml): they show up under Light or Dark. Drop theme files on this window to add them.",
+                            );
+                            if open.clicked() {
+                                actions.push(SettingsAction::OpenThemesFolder);
+                            }
+                        });
+                    }
+                    ThemeMode::Light | ThemeMode::Dark => {
+                        let dark = mode == ThemeMode::Dark;
+                        let k = if dark { 2 } else { 1 };
+                        let (choices, current, cursor) =
+                            if dark { (&darks, current_dark, dark_cursor) } else { (&lights, current_light, light_cursor) };
+                        let cursor = focused[k].then_some(cursor);
+                        let (clicked, rect) = theme_row(ui, theme, choices, current, cursor, ids[k], dark, actions);
+                        group_focus(ui, ids[k], rect, if dark { "Dark theme" } else { "Light theme" }, clicked, true);
+                    }
+                }
+                if take_mode {
+                    ui.memory_mut(|m| m.request_focus(ids[0]));
+                    ui.ctx().request_repaint(); // see `group_focus`
+                }
+            });
+        });
+        ui.add_space(2.0);
+    }
+    // Theme files that aren't themes, each with a way to it.
+    for (path, error) in v.theme_file_errors {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(error).size(12.5).color(theme.error));
+            if ui.link("Show").on_hover_text(path.display().to_string()).clicked() {
+                actions.push(SettingsAction::ShowThemeFile(path.clone()));
+            }
+        });
+    }
+    if let Some(error) = v.theme_error {
+        ui.add(egui::Label::new(RichText::new(error).size(12.5).color(theme.error)).wrap());
+    }
+    ui.add_space(8.0);
+}
+
+/// The themes of one kind: the built-in ones, then the custom ones by name.
+fn theme_choices(v: &SettingsView<'_>, dark: bool) -> Vec<ThemeChoice> {
+    let mut customs: Vec<ThemeChoice> = v.custom_themes.iter().filter(|c| c.palette.dark == dark).cloned().collect();
+    customs.sort_by_key(|c| c.name.to_lowercase());
+    ThemeId::ALL.into_iter().filter(|id| id.is_dark() == dark).map(ThemeChoice::builtin).chain(customs).collect()
+}
+
+/// A radio button and its label (and a note after it), the width of the
+/// row. Not focusable itself: its group is (see [`group_keys`]).
+fn radio_row(ui: &mut Ui, theme: &Theme, label: &str, note: Option<&str>, on: bool, cursor: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::CLICK);
+    let p = ui.painter();
+    let c = pos2(rect.left() + 8.0, rect.top() + 11.0);
+    p.circle_stroke(c, 7.0, Stroke::new(1.5_f32, if on { theme.accent } else { theme.muted }));
+    if on {
+        p.circle_filled(c, 3.5, theme.accent);
+    }
+    let text = p.text(pos2(c.x + 14.0, c.y), Align2::LEFT_CENTER, label, FontId::proportional(13.5), theme.text);
+    let mut right = text.right();
+    if let Some(note) = note {
+        right = p.text(pos2(right + 8.0, c.y), Align2::LEFT_CENTER, note, FontId::proportional(12.0), theme.muted).right();
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if cursor {
+        let ring = Rect::from_min_max(pos2(rect.left() - 3.0, rect.top()), pos2(right + 6.0, rect.bottom()));
+        p.rect_stroke(ring, 6.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
+    }
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(accesskit::Role::RadioButton);
+        b.set_label(match note {
+            Some(note) => format!("{label}, {note}"),
+            None => label.to_owned(),
+        });
+        b.set_toggled(if on { accesskit::Toggled::True } else { accesskit::Toggled::False });
+        b.add_action(accesskit::Action::Click);
+    });
+    resp
+}
+
+/// System's preview: the light theme's miniature on the left half, the
+/// dark theme's on the right.
+fn system_preview(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(TILE_W, TILE_H), Sense::CLICK);
+    let mini = Rect::from_min_size(rect.min, vec2(TILE_W, TILE_MINI_H));
+    let p = ui.painter();
+    let mid = mini.center().x.round();
+    draw_mini(&p.with_clip_rect(Rect::from_min_max(mini.min, pos2(mid, mini.bottom()))), mini, &v.light_theme.palette);
+    draw_mini(&p.with_clip_rect(Rect::from_min_max(pos2(mid, mini.top()), mini.max)), mini, &v.dark_theme.palette);
+    let name = format!("{} / {}", v.light_theme.name, v.dark_theme.name);
+    finish_tile(ui, theme, &resp, rect, mini, &name, false, false); // its tooltip has the names
+    resp.on_hover_text(name)
+}
+
+/// A row of theme previews, wrapping; `current` is ringed and checked,
+/// `cursor` (while the group has the keyboard) has the focus ring. Returns
+/// whether one was clicked, and where the row is.
+fn theme_row(
+    ui: &mut Ui,
+    theme: &Theme,
+    choices: &[ThemeChoice],
+    current: Option<usize>,
+    cursor: Option<usize>,
+    group: Id,
+    dark: bool,
+    actions: &mut Vec<SettingsAction>,
+) -> (bool, Rect) {
+    let mut clicked = false;
+    let rect = ui
+        .scope_builder(UiBuilder::new().accessibility_parent(group), |ui| {
+            // Room around the previews for their focus ring and outline.
+            egui::Frame::NONE
+                .inner_margin(Margin { left: STRIP_PAD as i8, right: STRIP_PAD as i8, top: STRIP_PAD as i8, bottom: 0 })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(TILE_GAP, TILE_GAP);
+                        for (i, choice) in choices.iter().enumerate() {
+                            let on = current == Some(i);
+                            let (rect, resp) = ui.allocate_exact_size(vec2(TILE_W, TILE_H), Sense::CLICK);
+                            let mini = Rect::from_min_size(rect.min, vec2(TILE_W, TILE_MINI_H));
+                            draw_mini(ui.painter(), mini, &choice.palette);
+                            let elided = finish_tile(ui, theme, &resp, rect, mini, &choice.name, on, cursor == Some(i));
+                            ui.ctx().accesskit_node_builder(resp.id, |b| {
+                                b.set_role(accesskit::Role::RadioButton);
+                                b.set_label(choice.name.as_str());
+                                b.set_toggled(if on { accesskit::Toggled::True } else { accesskit::Toggled::False });
+                                b.set_position_in_set(i + 1);
+                                b.set_size_of_set(choices.len());
+                                b.add_action(accesskit::Action::Click);
+                            });
+                            if resp.clicked() {
+                                clicked = true;
+                                if !on {
+                                    actions.push(SettingsAction::SelectTheme(choice.clone()));
+                                }
+                            }
+                            // Your own themes: double-click edits; a menu to edit or
+                            // delete. (The first click chose it.)
+                            // A shortened name in full in the tooltip.
+                            let resp = if elided { resp.on_hover_text(choice.name.as_str()) } else { resp };
+                            if let ThemeSource::File(path) = &choice.source {
+                                if resp.double_clicked() {
+                                    actions.push(SettingsAction::EditTheme(choice.clone()));
+                                }
+                                resp.context_menu(|ui| theme_menu(ui, choice, path, actions));
+                                // The pencil: it can be edited, and a click on it does.
+                                if edit_badge(ui, theme, resp.id, mini, &choice.name).clicked() {
+                                    actions.push(SettingsAction::EditTheme(choice.clone()));
+                                }
+                            }
+                        }
+                        // "+": a new theme of this kind.
+                        let n = choices.len();
+                        let (rect, resp) = ui.allocate_exact_size(vec2(TILE_W, TILE_H), Sense::CLICK);
+                        new_tile(ui, theme, &resp, rect, cursor == Some(n));
+                        let kind = if dark { "dark" } else { "light" };
+                        ui.ctx().accesskit_node_builder(resp.id, |b| {
+                            b.set_role(accesskit::Role::Button);
+                            b.set_label(format!("New {kind} theme"));
+                            b.add_action(accesskit::Action::Click);
+                        });
+                        let resp = resp.on_hover_text(format!("A copy of your {kind} theme, to change in the theme editor"));
+                        if resp.clicked() {
+                            clicked = true;
+                            actions.push(SettingsAction::NewTheme(dark));
+                        }
+                    });
+                })
+                .response
+                .rect
+        })
+        .inner;
+    (clicked, rect)
+}
+
+/// The right-click menu of one of your own themes: Edit (the default, as
+/// double-click), Delete.
+fn theme_menu(ui: &mut Ui, choice: &ThemeChoice, path: &std::path::Path, actions: &mut Vec<SettingsAction>) {
+    if ui.button(RichText::new("Edit theme").strong()).clicked() {
+        actions.push(SettingsAction::EditTheme(choice.clone()));
+        ui.close();
+    }
+    if ui.button("Delete").clicked() {
+        actions.push(SettingsAction::DeleteTheme(path.to_owned(), false));
+        ui.close();
+    }
+}
+
+/// The themes folder's tile, the size of a preview: a folder, "Themes
+/// folder" below. While theme files are dragged over the window, a dashed
+/// outline in the accent and "Drop to add": it takes them.
+fn folder_tile(ui: &mut Ui, theme: &Theme, dropping: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(TILE_W, TILE_H), Sense::click());
+    let mini = Rect::from_min_size(rect.min, vec2(TILE_W, TILE_MINI_H));
+    let hot = resp.hovered();
+    let p = ui.painter();
+    if hot || dropping {
+        p.rect_filled(mini, 6.0, theme.hover);
+    }
+    if dropping {
+        let r = mini.shrink(0.5);
+        let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+        p.extend(egui::Shape::dashed_line(&corners, Stroke::new(1.5_f32, theme.accent), 5.0, 3.0));
+    } else {
+        p.rect_stroke(mini, 6.0, Stroke::new(1.0_f32, if hot { theme.muted } else { theme.border }), egui::StrokeKind::Outside);
+    }
+    // A folder, as the panels draw one, larger.
+    let body = Rect::from_center_size(mini.center() + vec2(0.0, 2.0), vec2(36.0, 24.0));
+    let tab = Rect::from_min_size(body.min - vec2(0.0, 5.0), vec2(14.0, 7.0));
+    let edge = Stroke::new(1.0_f32, theme.folder_edge.unwrap_or(theme.folder));
+    p.rect(tab, 2.0, theme.folder, edge, egui::StrokeKind::Middle);
+    p.rect(body, 3.0, theme.folder, edge, egui::StrokeKind::Middle);
+    let seam = Rect::from_min_max(pos2(tab.left() + 1.0, body.top() - 1.0), pos2(tab.right() - 1.0, body.top() + 1.0));
+    p.rect_filled(seam, 0.0, theme.folder);
+    let (name, color) = if dropping { ("Drop to add", theme.accent) } else { ("Themes folder", if hot { theme.text } else { theme.muted }) };
+    tile_name(ui, rect, mini, name, color);
+    if hot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.has_focus() {
+        p.rect_stroke(mini.expand(3.5), 8.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
+    }
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(accesskit::Role::Button);
+        b.set_label("Open themes folder");
+        b.add_action(accesskit::Action::Click);
+    });
+    resp
+}
+
+/// The keys of a group of options with one Tab stop (`id`), laid out in a
+/// row (`horizontal`) or a column: while it has the keyboard, the arrows
+/// along it, Home and End move its cursor (from `current`), and Enter or
+/// Space choose. The other arrows are left to egui, which moves the keyboard
+/// to whatever is that way (the row above or below, say). Returns the cursor,
+/// and whether it was chosen.
+fn group_keys(ui: &mut Ui, id: Id, len: usize, current: usize, horizontal: bool) -> (usize, bool) {
+    let key = id.with("cursor");
+    if len == 0 || !ui.memory(|m| m.has_focus(id)) {
+        ui.data_mut(|d| d.remove::<usize>(key));
+        return (current.min(len.saturating_sub(1)), false);
+    }
+    let mut cursor = ui.data(|d| d.get_temp::<usize>(key)).unwrap_or(current).min(len - 1);
+    let (back_key, forward_key) = if horizontal { (Key::ArrowLeft, Key::ArrowRight) } else { (Key::ArrowUp, Key::ArrowDown) };
+    let (back, forward, home, end, choose) = ui.input_mut(|i| {
+        let back = i.count_and_consume_key(Modifiers::NONE, back_key);
+        let forward = i.count_and_consume_key(Modifiers::NONE, forward_key);
+        let home = i.consume_key(Modifiers::NONE, Key::Home);
+        let end = i.consume_key(Modifiers::NONE, Key::End);
+        let enter = i.consume_key(Modifiers::NONE, Key::Enter);
+        let space = i.consume_key(Modifiers::NONE, Key::Space);
+        (back, forward, home, end, enter || space)
+    });
+    if home {
+        cursor = 0;
+    } else if end {
+        cursor = len - 1;
+    } else {
+        cursor = (cursor + forward).saturating_sub(back).min(len - 1);
+    }
+    // The arrows used here don't also move the keyboard elsewhere: egui saw
+    // them at the start of the frame, and only skips them from the frame
+    // after the group got the keyboard (see `group_focus`).
+    if back + forward > 0 {
+        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
+    ui.data_mut(|d| d.insert_temp(key, cursor));
+    (cursor, choose)
+}
+
+/// After a group's options are drawn: its one Tab stop, over `rect` (the
+/// group's accessible node), taking the keyboard when `take` (one of its
+/// options was clicked). While it has it, the arrows along it (see
+/// [`group_keys`]) stay in it; the others move the keyboard away.
+fn group_focus(ui: &mut Ui, id: Id, rect: Rect, label: &str, take: bool, horizontal: bool) {
+    if !rect.is_positive() {
+        return;
+    }
+    let r = ui.interact(rect, id, Sense::FOCUSABLE);
+    if take {
+        r.request_focus();
+        // egui locks the arrows in from the frame after: have one now, so
+        // the first arrow pressed already moves along the group.
+        ui.ctx().request_repaint();
+    }
+    ui.ctx().accesskit_node_builder(id, |b| {
+        b.set_role(accesskit::Role::RadioGroup);
+        b.set_label(label);
+    });
+    if r.has_focus() || take {
+        ui.data_mut(|d| d.insert_temp(Id::unique(GROUP_FOCUSED), true));
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                id,
+                egui::EventFilter { tab: false, horizontal_arrows: horizontal, vertical_arrows: !horizontal, escape: false },
+            )
+        });
+    }
+}
+
+/// A miniature of the app in `pal`, filling `mini`: two panels with rows
+/// of an icon and a name, the left one active with its cursor row.
+pub fn draw_mini(p: &egui::Painter, mini: Rect, pal: &Theme) {
+    p.rect_filled(mini, 6.0, pal.bg);
+    let inner = mini.shrink(6.0);
+    let half = (inner.width() - 4.0) / 2.0;
+    let rows = (((inner.height() - 4.0) / 8.0).floor() as usize).clamp(1, 8);
+    for side in 0..2usize {
+        let left = inner.left() + side as f32 * (half + 4.0);
+        let panel = Rect::from_min_size(pos2(left, inner.top()), vec2(half, inner.height()));
+        let edge = if side == 0 { pal.border_active } else { pal.border };
+        p.rect(panel, 3.0, pal.panel, Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
+        for k in 0..rows {
+            let y = panel.top() + 7.0 + k as f32 * 8.0;
+            let cursor = side == 0 && k == 1;
+            if cursor {
+                let row = Rect::from_min_max(pos2(panel.left() + 2.0, y - 3.5), pos2(panel.right() - 2.0, y + 3.5));
+                p.rect_filled(row, 1.5, pal.selection);
+            }
+            let icon = if k < 2 { pal.folder } else { pal.file_icon };
+            p.rect_filled(Rect::from_center_size(pos2(panel.left() + 7.0, y), vec2(4.0, 4.0)), 1.0, icon);
+            let len = [0.62, 0.45, 0.7, 0.38, 0.55][(k + side * 2) % 5] * (half - 16.0).min(60.0);
+            let color = if cursor { pal.selected_text } else if k + 1 == rows { pal.muted } else { pal.text };
+            p.rect_filled(Rect::from_min_size(pos2(panel.left() + 12.0, y - 1.0), vec2(len, 2.0)), 1.0, color);
+        }
+    }
+}
+
+/// A preview's name, centered under its miniature, using the gaps beside it
+/// too; a name too long even for that ends in "…" (and true is returned).
+fn tile_name(ui: &Ui, rect: Rect, mini: Rect, name: &str, color: Color32) -> bool {
+    let mut job = egui::text::LayoutJob::simple_singleline(name.to_owned(), FontId::proportional(12.5), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() + TILE_GAP - 2.0);
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let at = pos2(rect.center().x - galley.size().x / 2.0, mini.bottom() + 3.0);
+    let elided = galley.elided;
+    ui.painter().galley(at, galley, color);
+    elided
+}
+
+/// The pencil in the bottom-right corner of one of your own themes'
+/// miniature: it can be edited. A click on it opens it in the theme editor
+/// (over the preview, so the preview isn't chosen by that click).
+fn edit_badge(ui: &Ui, theme: &Theme, tile: Id, mini: Rect, name: &str) -> Response {
+    let c = pos2(mini.right() - 10.0, mini.bottom() - 10.0);
+    let rect = Rect::from_center_size(c, vec2(18.0, 18.0));
+    let resp = ui.interact(rect, tile.with("edit"), Sense::CLICK).on_hover_text("Edit");
+    let hot = resp.hovered();
+    let p = ui.painter();
+    p.circle(c, 8.0, if hot { theme.panel } else { theme.raised }, Stroke::new(1.0_f32, if hot { theme.muted } else { theme.border }));
+    let ink = if hot { theme.text } else { theme.muted };
+    // A pencil, its point down to the left.
+    p.line_segment([c + vec2(-1.6, 1.6), c + vec2(3.0, -3.0)], Stroke::new(2.4_f32, ink));
+    p.add(egui::Shape::convex_polygon(
+        vec![c + vec2(-3.8, 3.8), c + vec2(-3.2, 1.5), c + vec2(-1.5, 3.2)],
+        ink,
+        Stroke::NONE,
+    ));
+    if hot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(accesskit::Role::Button);
+        b.set_label(format!("Edit {name}"));
+        b.add_action(accesskit::Action::Click);
+    });
+    resp
+}
+
+/// The "+" after a row's themes: a dashed outline with a plus, "New theme"
+/// below.
+fn new_tile(ui: &Ui, theme: &Theme, resp: &Response, rect: Rect, cursor: bool) {
+    let mini = Rect::from_min_size(rect.min, vec2(TILE_W, TILE_MINI_H));
+    let hot = resp.hovered();
+    let color = if hot { theme.text } else { theme.muted };
+    let p = ui.painter();
+    if hot {
+        p.rect_filled(mini, 6.0, theme.hover);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let r = mini.shrink(0.5);
+    let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+    p.extend(egui::Shape::dashed_line(&corners, Stroke::new(1.0_f32, if hot { theme.muted } else { theme.border }), 4.0, 3.0));
+    let c = mini.center();
+    let stroke = Stroke::new(1.6_f32, color);
+    p.line_segment([c - vec2(7.0, 0.0), c + vec2(7.0, 0.0)], stroke);
+    p.line_segment([c - vec2(0.0, 7.0), c + vec2(0.0, 7.0)], stroke);
+    tile_name(ui, rect, mini, "New theme", color);
+    if cursor {
+        p.rect_stroke(mini.expand(3.5), 8.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
+    }
+}
+
+/// What a preview has around its miniature: its outline (the accent, and a
+/// check, when `on`), its name below, the pointer, and the focus ring when
+/// `cursor`.
+#[allow(clippy::too_many_arguments)]
+fn finish_tile(ui: &Ui, theme: &Theme, resp: &Response, rect: Rect, mini: Rect, name: &str, on: bool, cursor: bool) -> bool {
+    let p = ui.painter();
+    let (ring, width) = if on {
+        (theme.accent, 2.0)
+    } else if resp.hovered() {
+        (theme.muted, 1.0)
+    } else {
+        (theme.border, 1.0)
+    };
+    p.rect_stroke(mini, 6.0, Stroke::new(width, ring), egui::StrokeKind::Outside);
+    if on {
+        let c = pos2(mini.right() - 9.0, mini.top() + 9.0);
+        p.circle(c, 7.0, theme.accent, Stroke::new(1.5_f32, theme.raised));
+        let ink = Stroke::new(1.6_f32, theme.raised);
+        p.line_segment([c + vec2(-3.2, 0.2), c + vec2(-0.9, 2.5)], ink);
+        p.line_segment([c + vec2(-0.9, 2.5), c + vec2(3.3, -2.3)], ink);
+    }
+    let elided = tile_name(ui, rect, mini, name, if on { theme.text } else { theme.muted });
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if cursor {
+        p.rect_stroke(mini.expand(3.5), 8.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
+    }
+    elided
 }
 
 fn draw_items(
@@ -655,7 +1116,6 @@ fn draw_items(
     v: &SettingsView<'_>,
     items: &[&Entry],
     icon: Option<&egui::TextureHandle>,
-    theme_picker: &mut ThemePicker,
     actions: &mut Vec<SettingsAction>,
 ) {
     let mut first = true;
@@ -663,7 +1123,7 @@ fn draw_items(
         if let Item::Shortcut(k) = e.item {
             shortcut_row(ui, theme, &COMMANDS[k], first);
         } else {
-            item(ui, theme, v, e, first, icon, theme_picker, actions);
+            item(ui, theme, v, e, first, icon, actions);
         }
         first = false;
     }
@@ -685,7 +1145,11 @@ fn row(
     }
     ui.add_space(12.0);
     let w = ui.available_width();
-    // The control takes exactly `control_w` at the right edge.
+    // The control ends at the right edge. `control_w` is a first guess: the
+    // width its widgets took last frame, measured below, is used after.
+    let measured_id = ui.make_persistent_id(("xcmd-settings-row-control", title));
+    let measured: Option<f32> = ui.data(|d| d.get_temp(measured_id));
+    let control_w = if control_w > 0.0 { measured.unwrap_or(control_w) } else { 0.0 };
     let gap = 16.0;
     let text_w = (w - control_w - gap).max(160.0);
     ui.horizontal(|ui| {
@@ -700,9 +1164,36 @@ fn row(
         });
         if control_w > 0.0 {
             ui.add_space(gap);
-            ui.allocate_ui_with_layout(vec2(control_w, 30.0), Layout::left_to_right(Align::Center), control);
+            let used = ui
+                .allocate_ui_with_layout(vec2(control_w, 30.0), Layout::left_to_right(Align::Center), control)
+                .response
+                .rect
+                .width();
+            if measured.is_none_or(|m| (m - used).abs() > 0.5) {
+                ui.data_mut(|d| d.insert_temp(measured_id, used));
+                ui.ctx().request_repaint(); // laid out again at that width
+            }
         }
     });
+    ui.add_space(12.0);
+}
+
+/// A setting whose controls get a line of their own under the title and
+/// description, left-aligned, so something shown only at times (a reset
+/// button) can follow them without moving anything.
+fn stacked_row(ui: &mut Ui, theme: &Theme, first: bool, title: &str, about: &str, control: impl FnOnce(&mut Ui)) {
+    if !first {
+        let y = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0_f32, theme.border));
+    }
+    ui.add_space(12.0);
+    ui.label(RichText::new(title).size(13.5).color(theme.text));
+    if !about.is_empty() {
+        ui.add_space(1.0);
+        ui.add(egui::Label::new(RichText::new(about).size(12.0).color(theme.muted)).wrap());
+    }
+    ui.add_space(8.0);
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), FIELD_H), Layout::left_to_right(Align::Center), control);
     ui.add_space(12.0);
 }
 
@@ -713,7 +1204,6 @@ fn item(
     e: &Entry,
     first: bool,
     icon: Option<&egui::TextureHandle>,
-    theme_picker: &mut ThemePicker,
     actions: &mut Vec<SettingsAction>,
 ) {
     match e.item {
@@ -740,12 +1230,15 @@ fn item(
                 |_| {},
             );
             let mut text = v.editor.to_owned();
-            let field = ui.add(
+            let field = crate::dialog::boxed_edit(
+                ui,
+                theme,
+                ui.make_persistent_id("xcmd-settings-editor"),
+                crate::dialog::FIELD,
                 egui::TextEdit::singleline(&mut text)
                     .hint_text(crate::remote_edit::default_editor().join(" "))
                     .font(egui::TextStyle::Monospace)
-                    .desired_width(ui.available_width())
-                    .margin(Margin::symmetric(8, 5)),
+                    .desired_width(f32::INFINITY),
             );
             ctx_name(ui, &field, "Editor");
             if field.changed() {
@@ -753,107 +1246,57 @@ fn item(
             }
             ui.add_space(12.0);
         }
-        Item::Theme => {
-            row(
-                ui,
-                theme,
-                first,
-                e.title,
-                "Follow the system, or always light or dark.",
-                3.0 * 66.0 + 2.0 * 4.0,
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for (mode, name) in
-                        [(ThemeMode::System, "System"), (ThemeMode::Light, "Light"), (ThemeMode::Dark, "Dark")]
-                    {
-                        let resp = segment(ui, theme, name, v.theme_mode == mode);
-                        if resp.clicked() && (v.theme_mode != mode || v.theme_preview.is_some()) {
-                            theme_picker.cursor = None;
-                            actions.push(SettingsAction::Run(CommandId::SetTheme(mode)));
-                        }
-                    }
-                },
-            );
-            theme_list(ui, theme, v, theme_picker, actions);
-            ui.add_space(8.0);
-            ui.add(egui::Label::new(
-                RichText::new("Click a theme or press Enter to preview it, then use Select to save. Selecting the opposite kind switches Light/Dark mode.")
-                    .size(12.0).color(theme.muted),
-            ).wrap());
-            ui.add_space(8.0);
-            ui.label(RichText::new("Custom theme file (.toml)").color(theme.text));
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - 112.0).max(80.0);
-                let field = ui.add(egui::TextEdit::singleline(&mut theme_picker.file)
-                    .hint_text("Absolute path to a theme file").desired_width(width));
-                ctx_name(ui, &field, "Custom theme file");
-                if ui.add_enabled(!theme_picker.file.trim().is_empty(), egui::Button::new("Load file")).clicked() {
-                    actions.push(SettingsAction::LoadThemeFile(theme_picker.file.clone()));
-                }
-            });
-            if let Some(error) = v.theme_error {
-                ui.add(egui::Label::new(RichText::new(error).color(theme.error)).wrap());
-            }
-        }
+        Item::Theme => theme_setting(ui, theme, v, first, actions),
         Item::FileFont => {
-            row(ui, theme, first, e.title, "Applied and saved immediately; only affects the file lists.", 0.0, |_| {});
             let mut family = v.file_font_family.to_owned();
             let mut size = v.file_font_size;
-            ui.horizontal_wrapped(|ui| {
-                egui::ComboBox::from_id_salt("file-font-family")
-                    .width(210.0)
-                    .selected_text(if family.is_empty() { "System default" } else { &family })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut family, String::new(), "System default");
-                        for name in v.font_families {
-                            ui.selectable_value(&mut family, name.clone(), name);
-                        }
-                    });
-                ui.label("Size");
-                let response = ui.add(egui::DragValue::new(&mut size).speed(0.5).min_decimals(1).max_decimals(1)
-                    .range(crate::fonts::MIN_FILE_SIZE..=crate::fonts::MAX_FILE_SIZE).suffix(" pt"));
-                ctx_name(ui, &response, "File-list font size");
+            stacked_row(ui, theme, first, e.title, "Only the file lists, on top of the zoom.", |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                font_picker(ui, theme, v, &mut family, actions);
+                let range = crate::fonts::MIN_FILE_SIZE..=crate::fonts::MAX_FILE_SIZE;
+                if let Some(new) = stepper(ui, theme, "xcmd-file-font-size", size, 0.5, range, " pt", 1, "File-list font size", &[]) {
+                    size = new;
+                }
+                // Both, the font and its size, back to the default.
+                let default = crate::fonts::DEFAULT_FILE_SIZE;
+                let changed = !family.is_empty() || (size - default).abs() > 1e-3;
+                let id = ui.make_persistent_id("xcmd-file-font-reset");
+                let tip = format!("Back to System default, {default} pt");
+                if crate::dialog::reset_button(ui, theme, id, changed, "Reset the file-list font", &tip) {
+                    family.clear();
+                    size = default;
+                }
             });
             if family != v.file_font_family || size != v.file_font_size {
                 actions.push(SettingsAction::SetFileFont(family, size));
             }
             if let Some(error) = v.font_error {
                 ui.add(egui::Label::new(RichText::new(error).color(theme.error)).wrap());
+                ui.add_space(4.0);
             }
+            // The font highlighted in the menu while it is open, else the
+            // file lists' own.
+            let font = v.preview_font.clone().unwrap_or_else(|| v.file_font.clone());
+            font_preview(ui, theme, &font);
+            ui.add_space(12.0);
         }
-        Item::Zoom => row(
+        Item::Zoom => stacked_row(
             ui,
             theme,
             first,
             e.title,
-            "Ctrl++ and Ctrl+- or Ctrl+mouse wheel; Ctrl+0 resets.",
-            30.0 + 52.0 + 30.0 + 56.0 + 3.0 * 6.0,
+            "Everything: the panels, menus and dialogs. Ctrl++, Ctrl+- or Ctrl+wheel; Ctrl+0 resets.",
             |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let out = ui.add_enabled(
-                    v.zoom > crate::settings::MIN_ZOOM + 0.001,
-                    egui::Button::new(" − ").min_size(vec2(30.0, 26.0)),
-                );
-                ctx_name(ui, &out, "Zoom out");
-                focus_ring(ui, &out, theme);
-                if out.clicked() {
-                    actions.push(SettingsAction::Run(CommandId::ZoomOut));
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (min, max) = (crate::settings::MIN_ZOOM * 100.0, crate::settings::MAX_ZOOM * 100.0);
+                let pct = (v.zoom * 100.0).round();
+                let presets = [80.0, 90.0, 100.0, 110.0, 125.0, 150.0, 175.0, 200.0];
+                if let Some(new) = stepper(ui, theme, "xcmd-zoom", pct, 10.0, min..=max, " %", 0, "Zoom", &presets) {
+                    actions.push(SettingsAction::SetZoom(new / 100.0));
                 }
-                let pct = format!("{:.0} %", v.zoom * 100.0);
-                ui.add_sized(vec2(52.0, 26.0), egui::Label::new(RichText::new(pct).color(theme.text)));
-                let inn = ui.add_enabled(
-                    v.zoom < crate::settings::MAX_ZOOM - 0.001,
-                    egui::Button::new(" + ").min_size(vec2(30.0, 26.0)),
-                );
-                ctx_name(ui, &inn, "Zoom in");
-                focus_ring(ui, &inn, theme);
-                if inn.clicked() {
-                    actions.push(SettingsAction::Run(CommandId::ZoomIn));
-                }
-                let reset =
-                    ui.add_enabled((v.zoom - 1.0).abs() > 0.001, egui::Button::new("Reset").min_size(vec2(56.0, 26.0)));
-                focus_ring(ui, &reset, theme);
-                if reset.clicked() {
+                let changed = (v.zoom - 1.0).abs() > 0.001;
+                let id = ui.make_persistent_id("xcmd-zoom-reset");
+                if crate::dialog::reset_button(ui, theme, id, changed, "Reset zoom", "Back to 100 %") {
                     actions.push(SettingsAction::Run(CommandId::ZoomReset));
                 }
             },
@@ -983,7 +1426,7 @@ fn item(
                 .wrap(),
             );
             ui.add_space(6.0);
-            ui.label(RichText::new(format!("Licence: {}", env!("CARGO_PKG_LICENSE"))).color(theme.muted));
+            ui.label(RichText::new(format!("License: {}", env!("CARGO_PKG_LICENSE"))).color(theme.muted));
         }
     }
 }
@@ -1015,7 +1458,7 @@ fn columns_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, 
         ui.spacing_mut().item_spacing.x = 8.0;
         picker_label(ui, "Plugin");
         let name = c.plugins.iter().find(|(id, ..)| *id == c.plugin).map_or(c.plugin.as_str(), |(_, n, _)| n.as_str());
-        let combo = egui::ComboBox::from_id_salt("xcmd-settings-column-plugin").selected_text(name).width(220.0).show_ui(ui, |ui| {
+        let combo = egui::ComboBox::from_id_salt("xcmd-settings-column-plugin").selected_text(name).width(220.0).icon(triangle(theme)).show_ui(ui, |ui| {
             for (id, name, why) in &c.plugins {
                 let current = *id == c.plugin;
                 // Dimmed when its columns can't be set up; the note below says why.
@@ -1035,7 +1478,7 @@ fn columns_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, 
         let shown = if c.top { "Top level" } else { c.set.as_deref().unwrap_or("Default") };
         let known = c.columns.is_some();
         ui.add_enabled_ui(known, |ui| {
-            let combo = egui::ComboBox::from_id_salt("xcmd-settings-column-set").selected_text(shown).width(220.0).show_ui(ui, |ui| {
+            let combo = egui::ComboBox::from_id_salt("xcmd-settings-column-set").selected_text(shown).width(220.0).icon(triangle(theme)).show_ui(ui, |ui| {
                 // Not a set: the drives' or connections' columns, which
                 // every tab shows there. First, apart from the sets.
                 if c.has_top {
@@ -1117,6 +1560,335 @@ fn columns_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, 
     ui.add_space(12.0);
 }
 
+// ------------------------------------------------------------- text --
+
+/// The fields' height, as Find's (the font menu, the steppers).
+const FIELD_H: f32 = crate::find_dlg::FIELD_H;
+
+/// The font menu's width, and a stepper's (−, the value, +).
+const FONT_PICKER_W: f32 = 240.0;
+
+/// The file-list font's menu: "System default" and every installed family,
+/// with a field to search them and a switch for fixed-width ones only. The
+/// one under the pointer is previewed (see [`font_preview`]); a click, or
+/// Enter for the first match, chooses it.
+fn font_picker(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, family: &mut String, actions: &mut Vec<SettingsAction>) {
+    let id = ui.make_persistent_id("xcmd-file-font-picker");
+    let (filter_id, mono_id, open_id, sent_id) = (id.with("filter"), id.with("mono"), id.with("open"), id.with("sent"));
+    let mut filter: String = ui.data(|d| d.get_temp(filter_id)).unwrap_or_default();
+    let mut mono: bool = ui.data(|d| d.get_temp(mono_id)).unwrap_or(false);
+    let was_open: bool = ui.data(|d| d.get_temp(open_id)).unwrap_or(false);
+    let mut hovered: Option<String> = None;
+    let shown = if family.is_empty() { "System default".to_owned() } else { family.clone() };
+    // A field-like button, as Find's dropdowns are (and as tall as the
+    // fields beside it); its menu under it.
+    let (rect, button) = ui.allocate_exact_size(vec2(FONT_PICKER_W, FIELD_H), Sense::click());
+    let open_now = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&button));
+    {
+        let p = ui.painter();
+        p.rect_filled(rect, 6.0, if button.hovered() && !open_now { theme.hover } else { theme.panel });
+        let focused = button.has_focus() || open_now;
+        let edge = if focused { Stroke::new(1.5_f32, theme.accent) } else { Stroke::new(1.0_f32, theme.border) };
+        p.rect_stroke(rect, 6.0, edge, egui::StrokeKind::Inside);
+        let text_rect = Rect::from_min_max(pos2(rect.left() + 10.0, rect.top()), pos2(rect.right() - 22.0, rect.bottom()));
+        p.with_clip_rect(text_rect).text(
+            pos2(text_rect.left(), rect.center().y),
+            Align2::LEFT_CENTER,
+            &shown,
+            FontId::proportional(14.0),
+            theme.text,
+        );
+        crate::panel::triangle(p, pos2(rect.right() - 11.0, rect.center().y), true, theme.muted);
+        if button.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+    }
+    ui.ctx().accesskit_node_builder(button.id, |b| {
+        b.set_role(accesskit::Role::ComboBox);
+        b.add_action(accesskit::Action::Click);
+    });
+    let combo = egui::Popup::menu(&button)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        // Right under the box and exactly as wide, like a combo box's list.
+        .align(egui::RectAlign::BOTTOM_START)
+        .width(FONT_PICKER_W)
+        .show(|ui| {
+            ui.set_min_width(FONT_PICKER_W);
+            let field = crate::dialog::boxed_edit(
+                ui,
+                theme,
+                id.with("search"),
+                Margin::symmetric(8, 6),
+                egui::TextEdit::singleline(&mut filter).hint_text("Search fonts").desired_width(f32::INFINITY),
+            );
+            ctx_name(ui, &field, "Search fonts");
+            if !was_open {
+                field.request_focus();
+            }
+            ui.checkbox(&mut mono, "Monospace only");
+            ui.separator();
+            let words = filter.trim().to_lowercase();
+            let matches: Vec<&str> = std::iter::once("")
+                .chain(v.font_families.iter().map(String::as_str))
+                .filter(|name| {
+                    let label = if name.is_empty() { "System default" } else { name };
+                    (words.is_empty() || label.to_lowercase().contains(&words))
+                        && (!mono || name.is_empty() || v.monospace_fonts.contains(*name))
+                })
+                .collect();
+            if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                if let Some(first) = matches.first() {
+                    *family = (*first).to_owned();
+                    ui.close();
+                }
+            }
+            egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+                if matches.is_empty() {
+                    ui.label(RichText::new("No font matches").color(theme.muted));
+                }
+                for name in &matches {
+                    let label = if name.is_empty() { "System default" } else { name };
+                    let r = ui.selectable_label(family.as_str() == *name, label);
+                    if r.hovered() {
+                        hovered = Some((*name).to_owned());
+                    }
+                    if r.clicked() {
+                        *family = (*name).to_owned();
+                        ui.close();
+                    }
+                }
+            });
+        });
+    ctx_name(ui, &button, &format!("File-list font, {shown}"));
+    let open = combo.is_some();
+    if !open {
+        filter.clear();
+    }
+    ui.data_mut(|d| {
+        d.insert_temp(filter_id, filter);
+        d.insert_temp(mono_id, mono);
+        d.insert_temp(open_id, open);
+    });
+    // Preview the highlighted font while the menu is open (asked for only
+    // when it changes: loading a font takes a moment).
+    let want = if open { hovered } else { None };
+    if ui.data(|d| d.get_temp::<Option<String>>(sent_id)) != Some(want.clone()) {
+        ui.data_mut(|d| d.insert_temp(sent_id, want.clone()));
+        actions.push(SettingsAction::PreviewFont(want));
+    }
+}
+
+/// A number in one control: − at its left end, the number (typed into;
+/// Up and Down step it too), its unit, + at its right end: one box, its
+/// parts set off by lines. With `presets`, the unit has ▾ after it and opens
+/// a menu of common values (as Find's units do). `value` moves in `step`s within `range`, shown with `decimals`.
+/// Returns the new value when it is changed.
+#[allow(clippy::too_many_arguments)]
+fn stepper(
+    ui: &mut Ui,
+    theme: &Theme,
+    salt: &str,
+    value: f32,
+    step: f32,
+    range: std::ops::RangeInclusive<f32>,
+    suffix: &str,
+    decimals: usize,
+    name: &str,
+    presets: &[f32],
+) -> Option<f32> {
+    const SEG: f32 = 26.0;
+    const NUMBER: f32 = 46.0;
+    let id = ui.make_persistent_id(salt);
+    let (lo, hi) = (*range.start(), *range.end());
+    let down = || (((value - 1e-3) / step).floor() * step).clamp(lo, hi);
+    let up = || (((value + 1e-3) / step).ceil() * step).clamp(lo, hi);
+    let mut out = None;
+
+    let unit = suffix.trim();
+    let unit_w = ui.fonts_mut(|f| f.layout_no_wrap(unit.to_owned(), FontId::proportional(13.0), theme.muted).size().x) + 14.0;
+    let menu_w = if presets.is_empty() { 0.0 } else { 12.0 };
+    let unit_w = unit_w + menu_w;
+    let (rect, _) = ui.allocate_exact_size(vec2(SEG + NUMBER + unit_w + SEG, FIELD_H), Sense::hover());
+    let at = |x: f32, w: f32| Rect::from_min_size(pos2(x, rect.top()), vec2(w, rect.height()));
+    let minus_r = at(rect.left(), SEG);
+    let number_r = at(minus_r.right(), NUMBER);
+    let unit_r = at(number_r.right(), unit_w);
+    let plus_r = at(unit_r.right(), SEG);
+    ui.painter().rect_filled(rect, 6.0, theme.panel);
+
+    // − and + (and ▾): parts of the box, not Tab stops of their own (Up and
+    // Down in the number do the same).
+    let segment = |ui: &mut Ui, r: Rect, salt: &str, enabled: bool, corners: egui::CornerRadius, label: &str| -> Response {
+        let resp = ui.interact(r, id.with(salt), if enabled { Sense::CLICK } else { Sense::hover() });
+        if enabled && resp.hovered() {
+            ui.painter().rect_filled(r.shrink(1.0), corners, theme.hover);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        ui.ctx().accesskit_node_builder(resp.id, |b| {
+            b.set_role(accesskit::Role::Button);
+            b.set_label(label);
+            if enabled {
+                b.add_action(accesskit::Action::Click);
+            } else {
+                b.set_disabled();
+            }
+        });
+        resp
+    };
+    let left = egui::CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 };
+    let right = egui::CornerRadius { nw: 0, sw: 0, ne: 6, se: 6 };
+    let can_down = value > lo + 1e-3;
+    let can_up = value < hi - 1e-3;
+    let minus = segment(ui, minus_r, "minus", can_down, left, &format!("{name}: smaller"));
+    let plus = segment(ui, plus_r, "plus", can_up, right, &format!("{name}: larger"));
+    let menu = (!presets.is_empty()).then(|| segment(ui, unit_r, "menu", true, egui::CornerRadius::ZERO, &format!("{name}: common values")));
+    if minus.clicked() {
+        out = Some(down());
+    }
+    if plus.clicked() {
+        out = Some(up());
+    }
+
+    // The number, typed into: in a child of its own (placing it with `put`
+    // would move the row's cursor back, and what follows would overlap).
+    let field_id = id.with("field");
+    let typing_id = id.with("typing");
+    if ui.memory(|m| m.has_focus(field_id)) {
+        let (dn, upk) = ui.input_mut(|i| {
+            (i.count_and_consume_key(Modifiers::NONE, Key::ArrowDown), i.count_and_consume_key(Modifiers::NONE, Key::ArrowUp))
+        });
+        if dn + upk > 0 {
+            out = Some(if upk > 0 { up() } else { down() });
+            ui.data_mut(|d| d.remove::<String>(typing_id));
+            // They step the number, not move the keyboard elsewhere.
+            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
+    }
+    let shown = format!("{value:.decimals$}");
+    let mut text: String = ui.data(|d| d.get_temp(typing_id)).unwrap_or_else(|| shown.clone());
+    let inner = Rect::from_min_max(pos2(number_r.left() + 4.0, rect.top() + 4.0), pos2(number_r.right() - 4.0, rect.bottom() - 4.0));
+    let mut field_ui = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
+    let field = field_ui.add(
+        egui::TextEdit::singleline(&mut text)
+            .id(field_id)
+            .frame(egui::Frame::NONE)
+            .margin(Margin::ZERO)
+            .text_color(theme.text)
+            .desired_width(inner.width())
+            .align(Align2::RIGHT_CENTER),
+    );
+    ctx_name(ui, &field, &format!("{name}, in {}", if unit == "%" { "percent" } else { "points" }));
+    if field.has_focus() {
+        ui.data_mut(|d| d.insert_temp(typing_id, text.clone()));
+    }
+    if field.lost_focus() {
+        ui.data_mut(|d| d.remove::<String>(typing_id));
+        let number: String = text.chars().filter(|c| c.is_ascii_digit() || matches!(c, '.' | ',')).collect();
+        if let Ok(typed) = number.replace(',', ".").parse::<f32>() {
+            if typed.is_finite() && (typed - value).abs() > 1e-3 {
+                out = Some(typed.clamp(lo, hi));
+            }
+        }
+    }
+
+    // The common values' menu, under ▾.
+    if let Some(menu) = &menu {
+        // Opens under ▾ with its right edge there, the numbers right-aligned
+        // so their digits line up (80 under 100), as in the box above.
+        egui::Popup::menu(menu).align(egui::RectAlign::BOTTOM_END).width(88.0).show(|ui| {
+            for p in presets {
+                let text = format!("{p:.decimals$} {unit}");
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+                let current = (value - p).abs() < 0.5 * step;
+                if resp.hovered() || resp.has_focus() {
+                    ui.painter().rect_filled(r, 4.0, theme.hover);
+                }
+                let ink = if current { theme.accent } else { theme.text };
+                let font = FontId::proportional(13.0);
+                ui.painter().text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, &text, font, ink);
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::MenuItemRadio, true, current, &text));
+                if resp.clicked() {
+                    out = Some(*p);
+                    ui.close();
+                }
+            }
+        });
+    }
+
+    // Glyphs, lines between the parts, the unit, and the box's border.
+    let p = ui.painter();
+    let glyph = |enabled: bool, hot: bool| {
+        if !enabled {
+            theme.disabled
+        } else if hot {
+            theme.text
+        } else {
+            theme.muted
+        }
+    };
+    let ink = Stroke::new(1.6_f32, glyph(can_down, minus.hovered()));
+    let c = minus_r.center();
+    p.line_segment([c - vec2(4.5, 0.0), c + vec2(4.5, 0.0)], ink);
+    let ink = Stroke::new(1.6_f32, glyph(can_up, plus.hovered()));
+    let c = plus_r.center();
+    p.line_segment([c - vec2(4.5, 0.0), c + vec2(4.5, 0.0)], ink);
+    p.line_segment([c - vec2(0.0, 4.5), c + vec2(0.0, 4.5)], ink);
+    let line = Stroke::new(1.0_f32, theme.border);
+    for x in [minus_r.right(), unit_r.left(), plus_r.left()] {
+        p.vline(x, (rect.top() + 5.0)..=(rect.bottom() - 5.0), line);
+    }
+    // The unit, and right after it ▾ when it opens the common values.
+    let unit_ink = if menu.as_ref().is_some_and(Response::hovered) { theme.text } else { theme.muted };
+    let unit_c = pos2(unit_r.center().x - menu_w / 2.0, unit_r.center().y);
+    let unit_rect = p.text(unit_c, Align2::CENTER_CENTER, unit, FontId::proportional(13.0), unit_ink);
+    if menu.is_some() {
+        let c = pos2(unit_rect.right() + 7.0, unit_r.center().y + 1.0);
+        p.add(egui::Shape::convex_polygon(vec![c + vec2(-3.5, -2.0), c + vec2(3.5, -2.0), c + vec2(0.0, 2.5)], unit_ink, Stroke::NONE));
+    }
+    let edge = if field.has_focus() { Stroke::new(1.5_f32, theme.accent) } else { Stroke::new(1.0_f32, theme.border) };
+    p.rect_stroke(rect, 6.0, edge, egui::StrokeKind::Inside);
+    out
+}
+
+/// A few rows of a file list in `font` and the current theme: a folder and
+/// two files with their sizes and dates, the middle one under the cursor.
+fn font_preview(ui: &mut Ui, theme: &Theme, font: &FontId) {
+    let rows = [
+        ("Documents", true, "", "2026-12-03 09:14"),
+        ("Annual report 2026.pdf", false, "1.2 MB", "2026-11-28 16:40"),
+        ("notes.txt", false, "4 KB", "2026-12-05 11:02"),
+    ];
+    let row_h = (font.size * 1.6).max(20.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h * rows.len() as f32 + 8.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect(rect, 6.0, theme.panel, Stroke::new(1.0_f32, theme.border), egui::StrokeKind::Inside);
+    let dates_w = ui.fonts_mut(|f| f.layout_no_wrap("2026-12-03 09:14".to_owned(), font.clone(), theme.muted).size().x);
+    for (i, (name, is_dir, size, date)) in rows.into_iter().enumerate() {
+        let row = Rect::from_min_size(pos2(rect.left() + 4.0, rect.top() + 4.0 + i as f32 * row_h), vec2(rect.width() - 8.0, row_h));
+        let cursor = i == 1;
+        if cursor {
+            p.rect_filled(row, 4.0, theme.selection);
+        }
+        let y = row.center().y;
+        crate::panel::item_icon(&p, pos2(row.left() + 12.0, y), theme, name, is_dir);
+        let ink = if cursor { theme.selected_text } else { theme.text };
+        p.text(pos2(row.left() + 26.0, y), Align2::LEFT_CENTER, name, font.clone(), ink);
+        p.text(pos2(row.right() - 8.0, y), Align2::RIGHT_CENTER, date, font.clone(), theme.muted);
+        p.text(pos2(row.right() - 8.0 - dates_w - 24.0, y), Align2::RIGHT_CENTER, size, font.clone(), theme.muted);
+    }
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(accesskit::Role::Image);
+        b.set_label("Preview of the file-list font");
+    });
+}
+
+/// A combo box's icon: the small triangle Find's dropdowns and the columns'
+/// sort marks have, instead of egui's own.
+fn triangle(theme: &Theme) -> impl FnOnce(&Ui, Rect, &egui::style::WidgetVisuals, bool) + 'static {
+    let color = theme.muted;
+    move |ui, rect, _, _| crate::panel::triangle(ui.painter(), rect.center(), true, color)
+}
+
 /// The accessible name of a button whose text is a symbol.
 fn ctx_name(ui: &Ui, r: &Response, name: &str) {
     ui.ctx().accesskit_node_builder(r.id, |b| b.set_label(name));
@@ -1194,24 +1966,8 @@ fn shortcut_row(ui: &mut Ui, theme: &Theme, c: &crate::palette::Command, first: 
     });
 }
 
-/// One choice of a segmented control.
-fn segment(ui: &mut Ui, theme: &Theme, label: &str, on: bool) -> Response {
-    let text =
-        if on { RichText::new(label).color(theme.text).strong() } else { RichText::new(label).color(theme.text) };
-    let state = crate::dialog::pointer_state(ui, ui.next_auto_id());
-    let fill = if on { theme.selection } else { crate::dialog::plain_fill(theme, state) };
-    let stroke = if on { Stroke::new(1.0_f32, theme.accent) } else { Stroke::new(1.0_f32, theme.border) };
-    let r = ui.add(egui::Button::new(text).fill(fill).stroke(stroke).corner_radius(6).min_size(vec2(66.0, 26.0)));
-    ui.ctx().accesskit_node_builder(r.id, |b| {
-        b.set_role(accesskit::Role::RadioButton);
-        b.set_toggled(if on { accesskit::Toggled::True } else { accesskit::Toggled::False });
-    });
-    focus_ring(ui, &r, theme);
-    r
-}
-
 /// An on/off switch.
-fn switch(ui: &mut Ui, theme: &Theme, on: bool, name: &str) -> Response {
+pub(crate) fn switch(ui: &mut Ui, theme: &Theme, on: bool, name: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::click());
     let p = ui.painter();
     let track = if on { theme.accent } else { theme.border };

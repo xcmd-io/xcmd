@@ -127,7 +127,7 @@ mod imp {
             icon_or_monitor: 0,
             process: 0,
         };
-        // SAFETY: `info` is fully initialised and its strings, NUL-terminated,
+        // SAFETY: `info` is fully initialized and its strings, NUL-terminated,
         // outlive the call.
         let ok = unsafe { ShellExecuteExW(&mut info) } != 0;
         let err = (!ok).then(std::io::Error::last_os_error);

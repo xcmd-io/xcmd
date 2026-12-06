@@ -33,6 +33,6 @@ rust-version = "1.100"
 lto = "thin"
 codegen-units = 4
 
-# Keep debug builds of the GUI snappy: optimise dependencies even in dev.
+# Keep debug builds of the GUI snappy: optimize dependencies even in dev.
 [profile.dev.package."*"]
 opt-level = 2

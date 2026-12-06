@@ -5,7 +5,7 @@
 //! saved rectangle is checked against the monitors that exist *now*:
 //!
 //! * Windows: the saved title bar must still be on a connected monitor,
-//!   otherwise the window is centred on the primary monitor. Either way it
+//!   otherwise the window is centered on the primary monitor. Either way it
 //!   is shrunk and moved to fit that monitor's work area (screen minus
 //!   taskbar). This covers unplugged monitors and lowered resolutions.
 //! * Elsewhere the window manager keeps windows on screen (macOS, most X11
@@ -113,7 +113,7 @@ impl WindowGeometry {
 
 /// Fits `outer` into the monitor work area `work`. If the window was on a
 /// monitor (`on_screen`), it keeps its position as far as possible;
-/// otherwise it is centred.
+/// otherwise it is centered.
 pub fn fit(outer: PxRect, work: PxRect, on_screen: bool) -> PxRect {
     let w = outer.w.min(work.w).max(1);
     let h = outer.h.min(work.h).max(1);
@@ -331,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn centres_when_the_monitor_is_gone() {
+    fn centers_when_the_monitor_is_gone() {
         // e.g. was on a second monitor to the right that is now unplugged
         let r = PxRect { x: 2500, y: 100, w: 1200, h: 760 };
         assert_eq!(fit(r, WORK, false), PxRect { x: 360, y: 140, w: 1200, h: 760 });

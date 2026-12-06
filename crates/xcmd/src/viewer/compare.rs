@@ -600,7 +600,7 @@ mod tests {
             frame(compare, left, &ctx, vec![key(k, m)]).drop_without_applying_deltas();
         };
         assert_eq!(compare.changes, [2..3, 5..6]);
-        // From the cursor at the top: nothing before it (↑ greyed out).
+        // From the cursor at the top: nothing before it (↑ grayed out).
         assert_eq!(compare.cursor_row, Some(0));
         assert!(compare.change_from_here(false).is_none() && compare.change_from_here(true) == Some(0));
         press(&mut compare, &mut left, Key::ArrowUp, Modifiers::ALT);
@@ -1145,7 +1145,7 @@ impl Comparison {
     }
 
     /// The bar below both sides: how many rows are new, deleted, changed and
-    /// the same (each in the colour of its rows' marks), and (in Text) what
+    /// the same (each in the color of its rows' marks), and (in Text) what
     /// doesn't count as a difference.
     fn compare_bar(&mut self, mode: Mode, ui: &mut Ui, rect: Rect, theme: &Theme) {
         let painter = ui.painter().with_clip_rect(rect);
@@ -1326,7 +1326,7 @@ impl Comparison {
     }
 
     /// Both files in the header, "before ↔ after" (as VS Code names a diff):
-    /// their names, the one with the cursor in the text colour (one name if
+    /// their names, the one with the cursor in the text color (one name if
     /// they are the same), and in a window their folders after them (one
     /// folder for both once, at the end). What
     /// doesn't fit is shortened, the folders first (from their start); the
@@ -1342,7 +1342,7 @@ impl Comparison {
         };
         let paths = [path(targets[0]), path(targets[1])];
         let sep = |t: &Target| if matches!(t, Target::RemoteFile { .. }) { "/" } else { std::path::MAIN_SEPARATOR_STR };
-        // What is drawn, in order: (text, font, colour, is a folder, side).
+        // What is drawn, in order: (text, font, color, is a folder, side).
         let name_color = |side: usize| if side == self.active { theme.text } else { theme.muted };
         let mut pieces: Vec<(String, FontId, Color32, bool, usize)> = Vec::new();
         let same = names[0] == names[1];

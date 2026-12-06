@@ -7,17 +7,17 @@
 //! the work is done on a thread of its own, a chunk at a time, never on the
 //! frame:
 //!
-//! * The rows on screen that have no colours yet are sent to the thread,
+//! * The rows on screen that have no colors yet are sent to the thread,
 //!   with the rows from the nearest known state before them. The state at
 //!   the start of every [`EVERY`]th row reached from the file's start is
 //!   kept, so going back, or a page on, takes a few rows only.
 //! * Far from any known state (a jump into the middle of a big file), the
-//!   rows are first coloured as if a little before them were the start of
+//!   rows are first colored as if a little before them were the start of
 //!   the file ([`BACKTRACK`] rows). That is right but for long comments and
 //!   the like, and is replaced when the exact states catch up, up to
 //!   [`REACH`] bytes on.
 //!
-//! Until its colours come, a row is drawn plain.
+//! Until its colors come, a row is drawn plain.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -37,14 +37,14 @@ const EVERY: usize = 64;
 const CHUNK: usize = 256 * 1024;
 /// Exact states are worked out up to this many bytes before the screen.
 const REACH: u64 = 4 * 1024 * 1024;
-/// Further than this from an exact state, the screen is coloured from a
+/// Further than this from an exact state, the screen is colored from a
 /// guess first (see the module's notes).
 const QUICK: u64 = 128 * 1024;
 /// Rows before the screen a guess starts at.
 const BACKTRACK: usize = 200;
-/// Longer lines are not coloured (a minified file's line could take long).
+/// Longer lines are not colored (a minified file's line could take long).
 const MAX_LINE: usize = 32 * 1024;
-/// Rows' colours kept, beyond those on screen.
+/// Rows' colors kept, beyond those on screen.
 const KEEP_ROWS: usize = 4096;
 /// Text should stand out this much from the background (WCAG AA).
 const MIN_CONTRAST: f32 = 4.5;
@@ -85,17 +85,17 @@ fn language_of_first_line(line: &str) -> Option<String> {
     registry.resolve_language(lang).map(str::to_owned)
 }
 
-/// A row's colours: from the byte `at` (from the row's start) on, until
+/// A row's colors: from the byte `at` (from the row's start) on, until
 /// the next span.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
     pub at: u32,
-    /// `None`: the text's own colour.
+    /// `None`: the text's own color.
     pub color: Option<Color32>,
     pub italic: bool,
 }
 
-/// What the colours are for: when any of it changes, they are worked out
+/// What the colors are for: when any of it changes, they are worked out
 /// anew.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source {
@@ -122,7 +122,7 @@ struct Job {
     /// The rows (start and bytes), and where the row after them starts.
     rows: Vec<(u64, Vec<u8>)>,
     end: u64,
-    /// Colours are sent back for the rows from here to there.
+    /// Colors are sent back for the rows from here to there.
     show: (u64, u64),
 }
 
@@ -149,7 +149,7 @@ pub struct Highlight {
     states: BTreeMap<u64, Option<StateStack>>,
     /// The state after the last guessed rows.
     guess: Option<(u64, StateStack)>,
-    /// Rows' colours, and whether they are exact.
+    /// Rows' colors, and whether they are exact.
     rows: HashMap<u64, (Arc<[Span]>, bool)>,
     ctx: egui::Context,
 }
@@ -170,7 +170,7 @@ impl Highlight {
         }
     }
 
-    /// The file shown (and how). `None`: nothing to colour.
+    /// The file shown (and how). `None`: nothing to color.
     pub fn set_source(&mut self, source: Option<Source>) {
         if source == self.source {
             return;
@@ -209,7 +209,7 @@ impl Highlight {
         self.rows.clear();
     }
 
-    /// The colours of the row starting at `row`, once worked out.
+    /// The colors of the row starting at `row`, once worked out.
     pub fn row(&self, row: u64) -> Option<Arc<[Span]>> {
         self.rows.get(&row).map(|(s, _)| s.clone())
     }
@@ -324,7 +324,7 @@ impl Highlight {
                 self.guess = Some(done.end);
             }
             for (row, spans) in done.rows {
-                // A guess doesn't replace exact colours.
+                // A guess doesn't replace exact colors.
                 if done.exact || !self.rows.get(&row).is_some_and(|(_, exact)| *exact) {
                     self.rows.insert(row, (spans, done.exact));
                 }
@@ -372,7 +372,7 @@ fn spawn(ctx: egui::Context) -> (Sender<Job>, Receiver<Done>) {
 struct Worker {
     session: Option<(String, Session)>,
     theme: Option<(bool, Arc<Theme>)>,
-    /// Colours of the theme as shown on the background.
+    /// Colors of the theme as shown on the background.
     colors: HashMap<(u32, Color32), Option<Color32>>,
 }
 
@@ -439,8 +439,8 @@ impl Worker {
     }
 }
 
-/// A theme's colour, made to stand out enough from the background (`None`:
-/// the text's own colour will do).
+/// A theme's color, made to stand out enough from the background (`None`:
+/// the text's own color will do).
 fn readable(hex: &str, bg: Color32) -> Option<Color32> {
     let c = Color32::from_hex(hex).ok()?;
     let c = Color32::from_rgb(c.r(), c.g(), c.b());
@@ -454,20 +454,9 @@ fn readable(hex: &str, bg: Color32) -> Option<Color32> {
     Some(out)
 }
 
-fn luminance(c: Color32) -> f32 {
-    let f = |v: u8| {
-        let v = f32::from(v) / 255.0;
-        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-    };
-    0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
-}
+use crate::theme::{contrast, luminance};
 
-fn contrast(a: Color32, b: Color32) -> f32 {
-    let (a, b) = (luminance(a), luminance(b));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
-}
-
-/// A row's cells as text in its colours.
+/// A row's cells as text in its colors.
 pub fn layout(cells: &[Cell], spans: &[Span], font: &FontId, text: Color32) -> LayoutJob {
     let mut job = LayoutJob::default();
     let mut run = String::new();
@@ -543,7 +532,7 @@ mod tests {
         rows
     }
 
-    /// Prepares until the rows shown have exact colours.
+    /// Prepares until the rows shown have exact colors.
     fn settle(h: &mut Highlight, doc: &mut Doc, shown: &[u64]) {
         let until = Instant::now() + Duration::from_secs(30);
         while !shown.iter().all(|r| h.rows.get(r).is_some_and(|(_, exact)| *exact)) {
@@ -578,7 +567,7 @@ mod tests {
         let first = |row: u64| h.row(row).unwrap()[0];
         let keyword = first(0);
         assert!(keyword.color.is_some());
-        // Inside the comment, `fn` is coloured as the comment.
+        // Inside the comment, `fn` is colored as the comment.
         let comment = first(shown[1]);
         assert_eq!(first(shown[2]).color, comment.color);
         assert_ne!(comment.color, keyword.color);
@@ -623,7 +612,7 @@ mod tests {
             h.prepare(&mut doc, &shown, &mut Vec::new());
             thread::sleep(Duration::from_millis(1));
         }
-        // The guess starts after the comment's opening: not all one colour.
+        // The guess starts after the comment's opening: not all one color.
         assert!(h.row(shown[0]).unwrap().len() > 1);
         settle(&mut h, &mut doc, &shown);
         assert_eq!(h.row(shown[0]).unwrap().len(), 1, "inside the comment");
@@ -640,18 +629,18 @@ mod tests {
         assert!(h.row(0).is_none());
         h.set_source(Some(source("a.txt")));
         h.prepare(&mut doc, &shown, &mut Vec::new());
-        assert!(h.lang.is_none() && !h.busy, "nothing to colour in plain text");
+        assert!(h.lang.is_none() && !h.busy, "nothing to color in plain text");
     }
 
     #[test]
-    fn colours_stand_out_from_the_background() {
+    fn colors_stand_out_from_the_background() {
         let bg = Color32::from_gray(250);
         let c = readable("#DCDCAA", bg).unwrap();
         assert!(contrast(c, bg) >= MIN_CONTRAST);
     }
 
     #[test]
-    fn cells_take_their_spans_colours() {
+    fn cells_take_their_spans_colors() {
         let cells: Vec<Cell> = "ab\u{0}cd".chars().enumerate().map(|(i, ch)| Cell { ch, at: i as u32, synthetic: false }).collect();
         let red = Some(Color32::RED);
         let spans = [Span { at: 0, color: None, italic: false }, Span { at: 2, color: red, italic: false }];

@@ -119,11 +119,11 @@ h1 em, h2 em { color: var(--blue); font-family: Georgia, "Times New Roman", seri
 .active-tab b { visibility: visible; }
 .mock-tab .folder-icon { flex: none; margin-right: 0; }
 .active-tab { position: relative; z-index: 1; margin-bottom: -1px; color: #dcdfe5; background: #1a1d23; border: 1px solid #2a2e37; border-bottom-color: #1a1d23; border-radius: 5px 5px 0 0; }
-.mock-side:first-child .active-tab { border-color: #4267ab; border-bottom-color: #1a1d23; }
+.mock-side:first-child .active-tab { border-color: #496fb3; border-bottom-color: #1a1d23; }
 .tab-chevron, .tab-plus, .tab-menu { display: grid; place-items: center; flex: none; width: 17px; color: #a1a5af; font-size: 16px; }
 .tab-menu { font-size: 12px; }
 .mock-panel { min-width: 0; overflow: hidden; background: #1a1d23; border: 1px solid #2a2e37; border-radius: 5px; }
-.focused-panel { border-color: #4267ab; }
+.focused-panel { border-color: #496fb3; }
 .mock-path { height: 32px; display: flex; align-items: center; justify-content: space-between; gap: 7px; padding: 0 9px; color: #dcdfe5; font-size: 10px; }
 .mock-path > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .mock-path small { flex: none; color: #a1a5af; font-size: 8px; }
@@ -137,7 +137,7 @@ h1 em, h2 em { color: var(--blue); font-family: Georgia, "Times New Roman", seri
 .mock-files { height: 202px; padding: 2px 3px; }
 .mock-row { height: 18px; padding: 0 5px; color: #dcdfe5; border-radius: 4px; font-size: 9px; }
 .mock-row > span:nth-child(n+2) { color: #a1a5af; font-size: 8px; }
-.mock-row.selected { background: #263448; outline: 1px solid #5b9bff; outline-offset: -1px; }
+.mock-row.selected { background: #263448; outline: 1px solid #5d9dff; outline-offset: -1px; }
 .mock-row.inactive-cursor { background: #ffffff12; }
 .folder-icon, .file-icon { position: relative; display: inline-block; width: 11px; height: 8px; margin-right: 5px; border-radius: 2px; background: #e8b34b; vertical-align: 0; }
 .folder-icon::before { content: ""; position: absolute; top: -2px; left: 1px; width: 5px; height: 3px; border-radius: 2px 2px 0 0; background: #e8b34b; }

@@ -45,7 +45,7 @@ const FIND_H: f32 = 26.0;
 const FOOTER_H: f32 = 26.0;
 const LINE_H: f32 = 18.0;
 /// How far text sits below the middle of its line: a font's box leaves
-/// room for descenders below the text, so centring the box puts the
+/// room for descenders below the text, so centering the box puts the
 /// letters themselves too high (against the selection and the caret).
 const TEXT_DY: f32 = 1.5;
 /// Where the middle of a line's text is, from the line's top.
@@ -408,7 +408,7 @@ pub struct Viewer {
     pictures: Vec<(PictureKey, Arc<ShownPicture>)>,
     /// The zoom (1: one image pixel a screen pixel); `None`: fit to the view.
     zoom: Option<f32>,
-    /// Where the image's centre is from the view's centre.
+    /// Where the image's center is from the view's center.
     pan: Vec2,
     /// The image's scrollbars last frame, down and across: their room is
     /// taken from the view.
@@ -444,7 +444,7 @@ pub struct Viewer {
     /// it: when the text of an Alt shortcut comes before its key, the
     /// shortcut takes it out again.
     just_typed: Option<(String, LineEdit)>,
-    /// Text mode: the colours of the code (see `highlight`).
+    /// Text mode: the colors of the code (see `highlight`).
     syntax: Highlight,
     ctx: egui::Context,
 }
@@ -2567,8 +2567,8 @@ impl Viewer {
         // Zooms to `new`, keeping the point `at` of the image where it is.
         let zoom_at = |zoom: &mut f32, pan: &mut Vec2, new: f32, at: Pos2| {
             let new = new.clamp(MIN_ZOOM.min(fit), MAX_ZOOM);
-            let centre = area.center() + *pan;
-            let moved = at - (at - centre) * (new / *zoom);
+            let center = area.center() + *pan;
+            let moved = at - (at - center) * (new / *zoom);
             *pan = moved - area.center();
             *zoom = new;
         };
@@ -2677,7 +2677,7 @@ impl Viewer {
             bars = (shown_size.y > r.height() + 0.25, shown_size.x > r.width() + 0.25);
         }
         if bars != self.img_bars {
-            // Keeps the image's centre where it was on the screen.
+            // Keeps the image's center where it was on the screen.
             let before = area.center();
             self.img_bars = bars;
             area = room(bars);
@@ -3002,7 +3002,7 @@ impl Viewer {
                 ui.ctx().request_repaint();
             }
         }
-        // Colours for the rows on screen come from another thread, for a
+        // Colors for the rows on screen come from another thread, for a
         // frame to come.
         let mut shown: Vec<u64> = lines.iter().map(|l| l.row).collect();
         shown.dedup();
@@ -3855,7 +3855,7 @@ impl Viewer {
 }
 
 /// A button in the header: `w` wide, its right edge at `x` (which moves on
-/// to the left of it), centred on `y`. Returns where it is and whether it
+/// to the left of it), centered on `y`. Returns where it is and whether it
 /// was clicked.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn header_button(ui: &mut Ui, theme: &Theme, id: egui::Id, x: &mut f32, y: f32, w: f32, on: bool, enabled: bool, tip: &str, kind: Ak) -> (Rect, bool) {
@@ -4289,7 +4289,7 @@ fn note(ui: &Ui, p: &egui::Painter, body: Rect, theme: &Theme, title: &str, text
             response.on_hover_text_at_pointer(title);
         }
     }
-    // The text: wrapped, each line centred.
+    // The text: wrapped, each line centered.
     let mut job = egui::text::LayoutJob::simple(text.to_owned(), FontId::proportional(13.0), theme.faint, room);
     job.halign = egui::Align::Center;
     let g = ui.fonts_mut(|f| f.layout_job(job));
@@ -4383,7 +4383,7 @@ fn thumb_color(theme: &Theme) -> Color32 {
     }
 }
 
-/// The selection while the viewer hasn't the keys: grey, and as plain to
+/// The selection while the viewer hasn't the keys: gray, and as plain to
 /// see as the blue one.
 fn inactive_selection(theme: &Theme) -> Color32 {
     if theme.dark {
@@ -4935,7 +4935,7 @@ mod tests {
     }
 
     #[test]
-    fn code_is_shown_in_colour() {
+    fn code_is_shown_in_color() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("main.rs");
         std::fs::write(&path, "fn main() {\n    let s = \"hi\";\n}\n").unwrap();
@@ -4948,7 +4948,7 @@ mod tests {
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 viewer.show(ui, Look { theme: &theme, focused: true, in_window: true, attached: None, joined: false });
             });
-            let colours: Vec<Color32> = output
+            let colors: Vec<Color32> = output
                 .shapes
                 .iter()
                 .filter_map(|s| match &s.shape {
@@ -4958,10 +4958,10 @@ mod tests {
                 .flatten()
                 .collect();
             output.drop_without_applying_deltas();
-            if colours.iter().any(|c| *c != theme.text) {
+            if colors.iter().any(|c| *c != theme.text) {
                 break;
             }
-            assert!(Instant::now() < deadline, "the code was not coloured");
+            assert!(Instant::now() < deadline, "the code was not colored");
             std::thread::sleep(Duration::from_millis(5));
         }
     }

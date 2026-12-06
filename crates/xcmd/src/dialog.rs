@@ -31,7 +31,7 @@ pub const FOOTER_PAD: f32 = 12.0;
 pub struct DialogWindow {
     pub title: String,
     pub viewport: ViewportId,
-    /// Where it opened: centred over the main window, if known.
+    /// Where it opened: centered over the main window, if known.
     pos: Option<Pos2>,
     /// Inner size in points; the height follows the contents.
     size: Vec2,
@@ -73,7 +73,7 @@ pub struct Shown<R> {
 }
 
 impl DialogWindow {
-    /// A new window, centred over the upper part of the main window
+    /// A new window, centered over the upper part of the main window
     /// (`ctx` is the main window's). `n` makes it unique.
     pub fn new(ctx: &Context, n: u64, title: String) -> Self {
         let size = vec2(WIDTH, 236.0);
@@ -95,7 +95,7 @@ impl DialogWindow {
         }
     }
 
-    /// A window the user can resize, opening at `size` (still centred),
+    /// A window the user can resize, opening at `size` (still centered),
     /// at least `min`. Its contents get the whole window, with no margin.
     pub fn resizable(mut self, size: Vec2, min: Vec2) -> Self {
         self = self.with_width(size.x);
@@ -110,13 +110,21 @@ impl DialogWindow {
         self
     }
 
-    /// A wider window (e.g. for more buttons), still centred.
+    /// A wider window (e.g. for more buttons), still centered.
     pub fn with_width(mut self, width: f32) -> Self {
         if let Some(pos) = &mut self.pos {
             pos.x -= (width - self.size.x) / 2.0;
         }
         self.size.x = width;
         self
+    }
+
+    /// The window's inner size in points, when it is a window of its own.
+    pub fn inner_size(&self, ctx: &Context) -> Option<Vec2> {
+        if self.embedded {
+            return None;
+        }
+        ctx.input_for(self.viewport, |i| i.viewport().inner_rect).map(|r| r.size())
     }
 
     /// Brings the window to the front.
@@ -141,7 +149,7 @@ impl DialogWindow {
         }
         // Zoomed while open. A dialog is sized by the app for its contents,
         // so it scales with them: the same size in points, around its
-        // centre. A window the user arranges (the viewer) keeps its size, as
+        // center. A window the user arranges (the viewer) keeps its size, as
         // the main window does, and its contents adapt.
         let zoom = ctx.zoom_factor();
         if (zoom - self.zoom).abs() > 1e-4 {
@@ -159,9 +167,9 @@ impl DialogWindow {
                     ctx.send_viewport_cmd_to(self.viewport, egui::ViewportCommand::MinInnerSize(fit(min)));
                 }
                 if let (Some(outer), Some(inner)) = (outer, inner) {
-                    let centre = outer.center().to_vec2() * ratio;
+                    let center = outer.center().to_vec2() * ratio;
                     let chrome = (outer.size() - inner.size()) * ratio;
-                    let pos = (centre - (size + chrome) / 2.0).to_pos2();
+                    let pos = (center - (size + chrome) / 2.0).to_pos2();
                     ctx.send_viewport_cmd_to(self.viewport, egui::ViewportCommand::OuterPosition(pos));
                 }
             }
@@ -293,7 +301,7 @@ pub fn keys_shown(ctx: &Context) -> bool {
 }
 
 /// A keycap: `text` (a key, `Alt`, `C`) in a small raised box whose
-/// left edge is at `left`, centred on `y`. Returns where it is.
+/// left edge is at `left`, centered on `y`. Returns where it is.
 pub fn keycap(p: &egui::Painter, theme: &Theme, left: f32, y: f32, text: &str) -> egui::Rect {
     let galley = p.layout_no_wrap(text.to_owned(), FontId::proportional(11.0), theme.text);
     let w = (galley.size().x + 8.0).max(16.0);
@@ -305,7 +313,7 @@ pub fn keycap(p: &egui::Painter, theme: &Theme, left: f32, y: f32, text: &str) -
 }
 
 /// While the keys show (see [`keys_shown`]): `key`'s keycap at `left`,
-/// centred on `y`, over everything else in the window. For a screen
+/// centered on `y`, over everything else in the window. For a screen
 /// reader, widget `id` (if any) says it has the shortcut Alt and `key`.
 pub fn key_badge(ui: &Ui, theme: &Theme, left: f32, y: f32, key: char, id: Option<Id>) {
     if let Some(id) = id {
@@ -431,16 +439,29 @@ pub fn text_field(
 /// painted over the box, not counted in its size, so the keyboard going
 /// from field to field never moves anything.
 pub fn field_box<R>(ui: &mut Ui, theme: &Theme, focused: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let shown = egui::Frame::NONE
-        .fill(theme.panel)
-        .corner_radius(6)
-        // The margin inside, and room for a 1-point border (as the box had).
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, add);
+    // The margin inside, and room for a 1-point border (as the box had).
+    field_box_with(ui, theme, focused, Margin::symmetric(10, 8), add)
+}
+
+/// [`field_box`] with another margin inside (a small field beside buttons).
+pub fn field_box_with<R>(ui: &mut Ui, theme: &Theme, focused: bool, margin: Margin, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let shown = egui::Frame::NONE.fill(theme.panel).corner_radius(6).inner_margin(margin).show(ui, add);
     let stroke = if focused { Stroke::new(1.5_f32, theme.accent) } else { Stroke::new(1.0_f32, theme.border) };
     ui.painter().rect_stroke(shown.response.rect, 6.0, stroke, egui::StrokeKind::Inside);
     shown.inner
 }
+
+/// `edit` as the dialogs' fields are: in a [`field_box`] (with `margin`
+/// inside), its own frame and margin dropped, in the theme's text color.
+pub fn boxed_edit(ui: &mut Ui, theme: &Theme, id: Id, margin: Margin, edit: egui::TextEdit<'_>) -> Response {
+    let focused = ui.ctx().memory(|m| m.has_focus(id));
+    field_box_with(ui, theme, focused, margin, |ui| {
+        ui.add(edit.id(id).frame(egui::Frame::NONE).margin(Margin::ZERO).text_color(theme.text))
+    })
+}
+
+/// The margin inside a full-size field.
+pub const FIELD: Margin = Margin::symmetric(10, 8);
 
 /// The file or folder a dialog acts on, in full: an inset box with its
 /// icon and path (wrapped, selectable so it can be copied).
@@ -481,7 +502,7 @@ fn context_frame(ui: &mut Ui, theme: &Theme, text: &str, icon: Option<bool>) {
 pub enum ButtonKind {
     /// Outlined: Cancel, Skip…
     Plain,
-    /// Filled with the accent colour: the expected action.
+    /// Filled with the accent color: the expected action.
     Primary,
     /// Filled red: an action that can't be undone.
     Danger,
@@ -546,7 +567,7 @@ pub fn footer(ui: &mut Ui, theme: &Theme, own_window: bool, buttons: &[Button<'_
         ui.add_space((ui.available_width() - total - gap).max(0.0));
         for (b, w) in buttons.iter().zip(widths) {
             // Readable text on each fill: dark on the light dark-theme
-            // colours, white on the light theme's deep ones (≥ 4.5:1).
+            // colors, white on the light theme's deep ones (≥ 4.5:1).
             let on_fill = if theme.dark { Color32::from_rgb(0x0b, 0x12, 0x20) } else { Color32::WHITE };
             let state = if b.enabled { pointer_state(ui, ui.next_auto_id()) } else { PointerState::None };
             let widget = match b.kind {
@@ -589,7 +610,7 @@ pub fn pointer_state(ui: &Ui, id: egui::Id) -> PointerState {
     }
 }
 
-/// A coloured fill (Primary, Danger) under the pointer: a step away from
+/// A colored fill (Primary, Danger) under the pointer: a step away from
 /// the background (lighter on the dark theme, darker on the light one),
 /// which only raises the contrast of the text on it.
 pub fn filled(theme: &Theme, fill: Color32, state: PointerState) -> Color32 {
@@ -608,6 +629,49 @@ pub fn plain_fill(theme: &Theme, state: PointerState) -> Color32 {
         PointerState::Hovered => theme.hover,
         PointerState::Pressed => theme.hover.lerp_to_gamma(theme.text, 0.12),
     }
+}
+
+/// A setting's reset: a borderless ↺, 22 points square, `label` for screen
+/// readers and `tip` (what it goes back to) on hover. When not `shown` (the
+/// setting is as it was), its room is kept, so nothing beside it moves.
+/// True when clicked.
+pub fn reset_button(ui: &mut Ui, theme: &Theme, id: Id, shown: bool, label: &str, tip: &str) -> bool {
+    let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+    if !shown {
+        return false;
+    }
+    let resp = ui.interact(rect, id, Sense::click()).on_hover_text(tip);
+    let hot = resp.hovered();
+    let p = ui.painter();
+    if hot {
+        p.rect_filled(rect, 5.0, theme.hover);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let ink = Stroke::new(1.5_f32, if hot { theme.text } else { theme.muted });
+    // An open circle from the top right, clockwise to the top left, its
+    // arrowhead at the start, pointing back (↺).
+    let (c, r) = (rect.center(), 5.5);
+    let at = |deg: f32| {
+        let a = deg.to_radians();
+        c + vec2(a.cos(), a.sin()) * r
+    };
+    let arc: Vec<Pos2> = (0..=24).map(|i| at(-60.0 + i as f32 * 12.5)).collect();
+    p.add(egui::Shape::line(arc, ink));
+    let a = (-60.0_f32).to_radians();
+    let (radial, back) = (vec2(a.cos(), a.sin()), vec2(a.sin(), -a.cos()));
+    let tip_at = at(-60.0) + back * 3.0;
+    p.add(egui::Shape::convex_polygon(
+        vec![tip_at, at(-60.0) + radial * 3.0 - back * 1.0, at(-60.0) - radial * 3.0 - back * 1.0],
+        ink.color,
+        Stroke::NONE,
+    ));
+    focus_ring(ui, &resp, theme);
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(egui::accesskit::Role::Button);
+        b.set_label(label);
+        b.add_action(egui::accesskit::Action::Click);
+    });
+    resp.clicked()
 }
 
 /// A keyboard focus indicator around a button (3:1 against the background).

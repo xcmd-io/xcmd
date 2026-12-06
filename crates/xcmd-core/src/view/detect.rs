@@ -155,7 +155,7 @@ mod tests {
     }
 
     #[test]
-    fn recognises_images() {
+    fn recognizes_images() {
         assert_eq!(detect(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").image, Some("PNG"));
         assert_eq!(detect(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10]).image, Some("JPEG"));
         assert_eq!(detect(b"GIF89a\x01\x00").kind, Kind::Binary);
@@ -164,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn recognises_svg_without_losing_text_encoding() {
+    fn recognizes_svg_without_losing_text_encoding() {
         let d = detect(b"\xef\xbb\xbf<?xml version=\"1.0\"?>\n<!-- comment --><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\">");
         assert_eq!((d.kind, d.encoding, d.bom, d.image), (Kind::Text, Encoding::Utf8, 3, Some("SVG")));
         assert_eq!(detect(b"<s:svg xmlns:s=\"http://www.w3.org/2000/svg\"/>").image, Some("SVG"));

@@ -33,6 +33,8 @@ mod status;
 mod tabs;
 mod terminal;
 mod theme;
+mod theme_editor;
+mod themes_dir;
 mod viewer;
 mod updater;
 

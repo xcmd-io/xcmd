@@ -1632,7 +1632,7 @@ pub(crate) fn paint_toggle(ui: &Ui, theme: &Theme, rect: Rect, on: bool, hovered
         p.rect_stroke(rect.expand(1.5), 5.0, Stroke::new(1.5_f32, theme.accent), egui::StrokeKind::Outside);
     }
     let color = if !enabled { theme.disabled } else if on { theme.text } else { theme.muted };
-    // Centred on its letters' box, as the fields' text is (see `text_line`).
+    // Centered on its letters' box, as the fields' text is (see `text_line`).
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), FontId::proportional(13.0), color));
     p.galley((rect.center() - galley.size() / 2.0).round(), galley, color);
 }

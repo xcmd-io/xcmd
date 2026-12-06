@@ -16,7 +16,7 @@ use crate::panel::{elide_end, elide_start, spinner};
 use crate::theme::Theme;
 
 /// Height of the bar. The panels above end 2 pt above it (room for their
-/// border), so 1 pt above the buttons and 3 below centre them between the
+/// border), so 1 pt above the buttons and 3 below center them between the
 /// panels' bottom border and the window's edge: a slim bar.
 pub const BAR_H: f32 = 26.0;
 const BUTTON_H: f32 = 22.0;
@@ -73,7 +73,7 @@ pub struct TaskInfo {
 /// What the status bar needs to know about the app this frame.
 pub struct StatusView<'a> {
     pub tasks: &'a [TaskInfo],
-    /// Error or toast to show, with its colour.
+    /// Error or toast to show, with its color.
     pub message: Option<(&'a str, Color32)>,
 }
 

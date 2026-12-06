@@ -24,7 +24,7 @@ use crate::theme::Theme;
 
 /// What the system calls its trash.
 pub const TRASH: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
-const TO_TRASH: &str = if cfg!(windows) { "Move to Recycle Bin" } else { "Move to Trash" };
+pub const TO_TRASH: &str = if cfg!(windows) { "Move to Recycle Bin" } else { "Move to Trash" };
 
 /// Width of Copy and Move windows: a name clash has five buttons.
 pub const TRANSFER_WIDTH: f32 = 540.0;
@@ -1052,7 +1052,7 @@ fn compare(src: &ItemInfo, dst: &ItemInfo) -> Option<&'static str> {
     }
 }
 
-/// The plugin's question, in a box with a coloured edge, the two items of a
+/// The plugin's question, in a box with a colored edge, the two items of a
 /// name clash side by side, and "for all".
 /// `ours`: the dialog's window, or it has the keyboard (for Alt+D).
 fn question_box(ui: &mut Ui, theme: &Theme, q: &mut Question, op: Op, ours: bool) {

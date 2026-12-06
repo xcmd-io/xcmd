@@ -14,7 +14,7 @@ mod renames;
 mod roots;
 mod size;
 mod pe;
-mod trash;
+pub mod trash;
 mod transfer;
 
 use std::collections::HashMap;

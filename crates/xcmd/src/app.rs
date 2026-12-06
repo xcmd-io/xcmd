@@ -35,7 +35,8 @@ use crate::remote_edit::{Edits, Kind as EditKind, Opening, Outcome as EditOutcom
 use crate::settings_dlg::{ColumnsAction, ColumnsView, PluginView, Section, SettingsAction, SettingsView, SettingsWindow};
 use crate::settings::{Bookmark, SavedTab, Settings, DEFAULT_SPLIT, MAX_SPLIT, MAX_ZOOM, MIN_SPLIT, MIN_ZOOM};
 use crate::status::{Popup, StatusAction, StatusBar, StatusView, TaskId, TaskInfo};
-use crate::theme::{Theme, ThemeChoice, ThemeMode, ThemeSource};
+use crate::theme::{Theme, ThemeChoice, ThemeId, ThemeMode, ThemeSource};
+use crate::theme_editor::{EditorAction, ThemeEditor};
 use crate::viewer::{self, Look, Viewer, ViewerWindow};
 
 mod compare_mode;
@@ -194,7 +195,7 @@ fn splitter_input(ui: &egui::Ui, rect: Rect, key: &'static str, blocked: bool) -
 /// The terminal's buttons, at the top right of its frame `rect`, right to
 /// left. They use the quick view's button size and spacing.
 fn terminal_buttons(ui: &mut egui::Ui, rect: Rect, buttons: &[TerminalAction], capture: (bool, bool), theme: &Theme) -> Option<TerminalAction> {
-    // Centred on the top row (the only one of the one-line terminal).
+    // Centered on the top row (the only one of the one-line terminal).
     let cy = rect.top() + crate::terminal::line_height(ui) / 2.0;
     let mut x = rect.right() - 4.0;
     let mut action = None;
@@ -321,6 +322,19 @@ impl PromptFor {
             PromptFor::RemoveBookmarks { .. } => None,
         }
     }
+}
+
+/// The question before deleting one of your themes, as Delete asks about a
+/// file (see `op_dlg`).
+struct ThemeDeletion {
+    path: std::path::PathBuf,
+    /// To the trash (else for good).
+    trash: bool,
+    win: DialogWindow,
+    /// Give the action button the keyboard next frame.
+    focus: bool,
+    /// One of its buttons has the keyboard.
+    has_focus: bool,
 }
 
 /// A file being added to an archive, to edit it once there (Shift+F4).
@@ -579,7 +593,7 @@ const SPLITTER_LINE: f32 = 4.0;
 const SPLITTER_HOVER_DELAY: f64 = 0.3;
 
 /// Whether the splitter `key` shows its line (in the active border's
-/// colour): while it is dragged, or once it has been pointed at (`over`)
+/// color): while it is dragged, or once it has been pointed at (`over`)
 /// for [`SPLITTER_HOVER_DELAY`]. The cursor changes at once regardless.
 fn splitter_lit(ctx: &egui::Context, key: &'static str, over: bool, dragging: bool) -> bool {
     let id = egui::Id::unique((key, "since"));
@@ -769,8 +783,16 @@ pub struct XcmdApp {
     custom_themes: Vec<ThemeChoice>,
     theme_preview: Option<ThemeChoice>,
     theme_error: Option<String>,
+    /// The themes folder's themes, as last read.
+    themes_dir: crate::themes_dir::ThemesDir,
+    /// The theme editor, while it is open.
+    theme_editor: Option<ThemeEditor>,
+    /// The question before deleting a theme, while it is asked.
+    theme_deletion: Option<ThemeDeletion>,
     fonts: crate::fonts::SystemFonts,
     file_font: egui::FontId,
+    /// The family highlighted in Settings' font menu, and its preview font.
+    font_preview: Option<(String, egui::FontId)>,
     font_error: Option<String>,
     settings: Settings,
     updater: crate::updater::Updater,
@@ -898,7 +920,7 @@ impl XcmdApp {
 
     fn with_hosts<const N: usize>(
         ctx: &egui::Context,
-        settings: Settings,
+        mut settings: Settings,
         restorer: Restorer,
         hosts: [Option<PluginHost>; N],
         plugin_errors: [Option<String>; N],
@@ -915,11 +937,31 @@ impl XcmdApp {
                 font_error = Some(error);
                 egui::FontId::proportional(crate::fonts::DEFAULT_FILE_SIZE)
             });
+        // Your themes are in the themes folder, named in the settings by
+        // their file names. A full path (earlier versions) is moved in once.
+        let mut moved_in = Vec::new();
+        let mut settings_changed = false;
+        for file in [&mut settings.dark_theme_file, &mut settings.light_theme_file] {
+            match file.as_deref().and_then(crate::themes_dir::move_in) {
+                Some(Ok(moved)) => {
+                    if moved.copied {
+                        moved_in.push(moved.setting.display().to_string());
+                    }
+                    *file = Some(moved.setting);
+                    settings_changed = true;
+                }
+                Some(Err(error)) => eprintln!("xcmd: cannot move a theme into the themes folder: {error}"),
+                None => {}
+            }
+        }
+        if settings_changed {
+            settings.save();
+        }
         let mut theme_errors = Vec::new();
         let [dark_theme, light_theme] = [
-            (settings.dark_theme, settings.dark_theme_file.as_deref()),
-            (settings.light_theme, settings.light_theme_file.as_deref()),
-        ].map(|(id, path)| ThemeChoice::configured(id, path).unwrap_or_else(|error| {
+            (settings.dark_theme, settings.dark_theme_file.as_deref().map(crate::themes_dir::resolve)),
+            (settings.light_theme, settings.light_theme_file.as_deref().map(crate::themes_dir::resolve)),
+        ].map(|(id, path)| ThemeChoice::configured(id, path.as_deref()).unwrap_or_else(|error| {
             eprintln!("xcmd: cannot load theme: {error}");
             theme_errors.push(error);
             ThemeChoice::builtin(id)
@@ -1060,8 +1102,12 @@ impl XcmdApp {
             custom_themes,
             theme_preview: None,
             theme_error,
+            themes_dir: Default::default(),
+            theme_editor: None,
+            theme_deletion: None,
             fonts,
             file_font,
+            font_preview: None,
             font_error,
             settings,
             updater: crate::updater::Updater::disabled(),
@@ -1102,6 +1148,8 @@ impl XcmdApp {
         }
         if let Some(error) = app.theme_error.clone() {
             app.toast(error);
+        } else if !moved_in.is_empty() {
+            app.toast(format!("Copied your theme into the themes folder: {}", moved_in.join(", ")));
         }
         if let Some(error) = app.font_error.clone() {
             app.toast(error);
@@ -4891,7 +4939,7 @@ impl XcmdApp {
         self.open_prompt(ctx, PromptFor::NewFolder { uid, dir }, prompt);
     }
 
-    /// Opens a dialog window, centred over the upper part of the main window.
+    /// Opens a dialog window, centered over the upper part of the main window.
     fn open_prompt(&mut self, ctx: &egui::Context, what: PromptFor, prompt: Prompt) {
         let Some((side, tab)) = what.uid().and_then(|uid| self.tab_index(uid)) else { return };
         let panel = &self.sides[side].tabs[tab];
@@ -5057,7 +5105,8 @@ impl XcmdApp {
                     text.clone(),
                     Pending::Rename { uid: *uid, dir: dir.clone(), old: old.clone() },
                 )),
-                PromptFor::Select { .. } | PromptFor::NewFile { .. } | PromptFor::ColumnSet { .. } | PromptFor::RemoveBookmarks { .. } => None,
+                PromptFor::Select { .. } | PromptFor::NewFile { .. } | PromptFor::ColumnSet { .. }
+                | PromptFor::RemoveBookmarks { .. } => None,
             }
         });
         if let Some((plugin, edit, name, pending)) = archive {
@@ -5080,7 +5129,8 @@ impl XcmdApp {
         };
         match &open.what {
             // Handled above (without the plugin).
-            PromptFor::Select { .. } | PromptFor::NewFile { .. } | PromptFor::ColumnSet { .. } | PromptFor::RemoveBookmarks { .. } => {}
+            PromptFor::Select { .. } | PromptFor::NewFile { .. } | PromptFor::ColumnSet { .. }
+            | PromptFor::RemoveBookmarks { .. } => {}
             PromptFor::Rename { uid, dir, old, .. } => {
                 let id = host.next_id();
                 match host.send(&Request::Rename { id, path: dir.clone(), name: old.clone(), to: text }) {
@@ -6593,36 +6643,10 @@ impl XcmdApp {
         }
     }
 
-    fn load_theme_file(&mut self, ctx: &egui::Context, path: &str) {
-        match ThemeChoice::load(std::path::Path::new(path.trim())) {
-            Ok(choice) => {
-                self.theme_error = None;
-                if let Some(old) = self.custom_themes.iter_mut().find(|old| old.source == choice.source) {
-                    *old = choice.clone();
-                } else {
-                    self.custom_themes.push(choice.clone());
-                }
-                self.theme_preview = Some(choice);
-                self.apply_theme(ctx);
-            }
-            Err(error) => {
-                let message = format!("Cannot load theme: {error}");
-                self.theme_error = Some(message.clone());
-                self.toast(message);
-            }
-        }
-    }
-
     fn confirm_theme(&mut self, ctx: &egui::Context) {
         if let Some(choice) = self.theme_preview.take() {
-            let current_dark = match self.settings.theme {
-                ThemeMode::Dark => true,
-                ThemeMode::Light => false,
-                ThemeMode::System => ctx.system_theme().unwrap_or_else(|| ctx.options(|o| o.fallback_theme)) == egui::Theme::Dark,
-            };
-            if choice.palette.dark != current_dark {
-                self.settings.theme = if choice.palette.dark { ThemeMode::Dark } else { ThemeMode::Light };
-            }
+            // The theme of its kind; the mode stays (Settings' previews show
+            // the theme while the other kind is in use).
             let message = format!("{} saved as your {} theme", choice.name, choice.kind().to_ascii_lowercase());
             let (id, file, saved) = if choice.palette.dark {
                 (&mut self.settings.dark_theme, &mut self.settings.dark_theme_file, &mut self.dark_theme)
@@ -6631,7 +6655,7 @@ impl XcmdApp {
             };
             match &choice.source {
                 ThemeSource::BuiltIn(builtin) => { *id = *builtin; *file = None; }
-                ThemeSource::File(path) => *file = Some(path.clone()),
+                ThemeSource::File(path) => *file = path.file_name().map(std::path::PathBuf::from),
             };
             *saved = choice;
             self.theme_error = None;
@@ -6659,6 +6683,8 @@ impl XcmdApp {
             || self.multi_rename_has_keyboard()
             || self.ops.iter().any(|o| o.win.embedded && o.dlg.has_focus)
             || self.settings_win.as_ref().is_some_and(|w| w.win.embedded && w.has_focus())
+            || self.theme_editor.as_ref().is_some_and(|w| w.win.embedded && w.e.has_focus)
+            || self.theme_deletion.as_ref().is_some_and(|d| d.win.embedded && d.has_focus)
             || self.drives.is_open()
             // A viewer window drawn inside the main window takes its keys.
             || self.viewers.iter().any(|w| w.win.embedded)
@@ -7219,11 +7245,13 @@ impl XcmdApp {
                 // The Columns setting starts with the active tab's columns.
                 self.settings_columns = None;
                 // Its own viewport id: there is only ever one.
-                let win = DialogWindow::new(ctx, u64::MAX, "Settings".to_owned())
-                    .resizable(crate::settings_dlg::SIZE, crate::settings_dlg::MIN_SIZE);
+                let min = crate::settings_dlg::MIN_SIZE;
+                let size = self.settings.settings_size.map_or(crate::settings_dlg::SIZE, |[w, h]| vec2(w, h).max(min));
+                let win = DialogWindow::new(ctx, u64::MAX, "Settings".to_owned()).resizable(size, min);
                 self.settings_win = Some(SettingsWindow::new(win, section.unwrap_or(Section::General)));
             }
         }
+        self.refresh_themes(ctx, true);
         self.announce("Settings");
     }
 
@@ -7243,6 +7271,7 @@ impl XcmdApp {
         if self.settings_win.is_none() {
             return;
         }
+        self.refresh_themes(ctx, false);
         let plugins = [LOCAL, S3, SFTP].into_iter().map(|index| {
             let host = self.hosts[index].as_ref();
             PluginView {
@@ -7284,9 +7313,13 @@ impl XcmdApp {
             dark_theme: &self.dark_theme,
             light_theme: &self.light_theme,
             custom_themes: &self.custom_themes,
-            theme_preview: self.theme_preview.as_ref(),
             theme_error: self.theme_error.as_deref(),
+            theme_file_errors: &self.themes_dir.errors,
+            system_dark: ctx.system_theme().unwrap_or_else(|| ctx.options(|o| o.fallback_theme)) == egui::Theme::Dark,
             font_families: &self.fonts.families,
+            monospace_fonts: &self.fonts.monospace,
+            file_font: &self.file_font,
+            preview_font: self.font_preview.as_ref().map(|(_, f)| egui::FontId::new(self.settings.file_font_size, f.family.clone())),
             file_font_family: &self.settings.file_font_family,
             file_font_size: self.settings.file_font_size,
             font_error: self.font_error.as_deref(),
@@ -7306,14 +7339,34 @@ impl XcmdApp {
         for a in actions {
             match a {
                 SettingsAction::Run(cmd) => self.run(ctx, cmd),
-                SettingsAction::PreviewTheme(choice) => self.preview_theme(ctx, choice),
-                SettingsAction::SelectTheme(choice) => {
-                    self.preview_theme(ctx, choice);
-                    self.confirm_theme(ctx);
+                SettingsAction::SelectTheme(choice) => self.select_theme(ctx, choice),
+                SettingsAction::OpenThemesFolder => match crate::themes_dir::ensure() {
+                    Ok(dir) => self.show_local(ctx, &dir, None),
+                    Err(e) => self.toast(format!("Cannot make the themes folder: {e}")),
+                },
+                SettingsAction::DeleteTheme(path, permanent) => self.ask_delete_theme(ctx, path, permanent),
+                SettingsAction::NewTheme(dark) => {
+                    let from = if dark { self.dark_theme.clone() } else { self.light_theme.clone() };
+                    self.copy_theme(ctx, from);
                 }
-                SettingsAction::LoadThemeFile(path) => self.load_theme_file(ctx, &path),
-                SettingsAction::CancelTheme => self.cancel_theme_preview(ctx),
+                SettingsAction::EditTheme(choice) => self.open_theme_editor(ctx, &choice),
+                SettingsAction::ShowThemeFile(path) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                    if let Some(dir) = path.parent() {
+                        self.show_local(ctx, dir, name);
+                    }
+                }
+                SettingsAction::AddThemeFiles(paths) => self.add_theme_files(ctx, paths),
                 SettingsAction::SetFileFont(family, size) => self.set_file_font(ctx, family, size),
+                SettingsAction::PreviewFont(family) => {
+                    self.font_preview = family.filter(|f| *f != self.settings.file_font_family).and_then(|f| {
+                        let font = self.fonts.preview_font(ctx, &f, self.settings.file_font_size).ok()?;
+                        Some((f, font))
+                    });
+                }
+                SettingsAction::SetZoom(zoom) => {
+                    ctx.set_zoom_factor(zoom.clamp(crate::settings::MIN_ZOOM, crate::settings::MAX_ZOOM));
+                }
                 SettingsAction::Columns(action) => self.settings_columns_action(ctx, action),
                 SettingsAction::SetEditor(editor) => {
                     self.settings.editor = editor;
@@ -7326,8 +7379,303 @@ impl XcmdApp {
             }
         }
         if close {
+            if let Some(size) = self.settings_win.as_ref().and_then(|w| w.win.inner_size(ctx)) {
+                self.settings.settings_size = Some([size.x, size.y]);
+                self.mark_settings_dirty();
+            }
             self.settings_win = None;
+        }
+    }
+
+    // ---------------------------------------------------------- themes --
+
+    /// Makes `choice` the theme of its kind (the mode stays).
+    fn select_theme(&mut self, ctx: &egui::Context, choice: ThemeChoice) {
+        // The theme editor's preview, if open, is taken over and shown again.
+        let editing = self.theme_preview.take();
+        self.preview_theme(ctx, choice);
+        self.confirm_theme(ctx);
+        if let (Some(preview), Some(_)) = (editing, &self.theme_editor) {
+            self.preview_theme(ctx, preview);
+        }
+    }
+
+    /// Reads the themes folder again if it changed (at most once a second
+    /// unless `now`), and updates the themes chosen from it.
+    fn refresh_themes(&mut self, ctx: &egui::Context, now: bool) {
+        if self.themes_dir.refresh(now) {
+            self.sync_custom_themes(ctx);
+        }
+    }
+
+    /// The custom themes: the folder's. A chosen one follows its file; if
+    /// the file is gone (or no longer a theme of its kind), the built-in
+    /// theme is used instead.
+    fn sync_custom_themes(&mut self, ctx: &egui::Context) {
+        let customs = self.themes_dir.themes.clone();
+        let mut repaint = false;
+        for dark in [true, false] {
+            let chosen = if dark { self.dark_theme.clone() } else { self.light_theme.clone() };
+            if !matches!(chosen.source, ThemeSource::File(_)) {
+                continue;
+            }
+            let fresh = self.themes_dir.themes.iter().find(|c| c.source == chosen.source && c.palette.dark == dark).cloned();
+            let next = match fresh {
+                Some(fresh) if fresh.palette == chosen.palette && fresh.name == chosen.name => continue,
+                Some(fresh) => fresh,
+                None => {
+                    let (id, file) = if dark {
+                        (self.settings.dark_theme, &mut self.settings.dark_theme_file)
+                    } else {
+                        (self.settings.light_theme, &mut self.settings.light_theme_file)
+                    };
+                    *file = None;
+                    self.settings.save();
+                    self.toast(format!("{} is no longer a theme; using {} instead", chosen.name, id.label()));
+                    ThemeChoice::builtin(id)
+                }
+            };
+            if dark {
+                self.dark_theme = next;
+            } else {
+                self.light_theme = next;
+            }
+            repaint = true;
+        }
+        self.custom_themes = customs;
+        if repaint {
+            self.apply_theme(ctx);
+        }
+    }
+
+    /// Shows the local folder `dir` in the active panel (with the cursor on
+    /// `select`), and brings the main window to the front.
+    fn show_local(&mut self, ctx: &egui::Context, dir: &std::path::Path, select: Option<String>) {
+        let (idx, tab) = (self.active, self.sides[self.active].current);
+        self.navigate_plugin(idx, tab, LOCAL, dir.to_string_lossy().into_owned(), None, select);
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+    }
+
+    /// Copies `from` into the themes folder under a free name, chooses the
+    /// copy, and opens it in the theme editor.
+    fn copy_theme(&mut self, ctx: &egui::Context, from: ThemeChoice) {
+        let dir = match crate::themes_dir::ensure() {
+            Ok(dir) => dir,
+            Err(e) => return self.toast(format!("Cannot make the themes folder: {e}")),
+        };
+        let taken: Vec<String> = ThemeId::ALL.iter().map(|id| id.label().to_owned())
+            .chain(self.custom_themes.iter().map(|c| c.name.clone())).collect();
+        let name = crate::themes_dir::copy_name(&from.name, taken.iter().map(String::as_str));
+        let path = crate::themes_dir::free_path(&dir, &name);
+        let base = from.base();
+        let copy = ThemeChoice { source: ThemeSource::File(path.clone()), name, palette: from.palette, base: Some(base) };
+        if let Err(e) = crate::themes_dir::write_atomic(&path, &copy.to_toml(base)) {
+            return self.toast(format!("Cannot save {}: {e}", path.display()));
+        }
+        self.refresh_themes(ctx, true);
+        self.select_theme(ctx, copy.clone());
+        self.open_theme_editor(ctx, &copy);
+    }
+
+    /// Asks before deleting the theme file `path`, as Delete asks about a
+    /// file: to the trash (if its volume has one), or for good when
+    /// `permanent`.
+    fn ask_delete_theme(&mut self, ctx: &egui::Context, path: std::path::PathBuf, permanent: bool) {
+        if let Some(d) = &self.theme_deletion {
+            if d.path == path {
+                return d.win.focus(ctx);
+            }
+        }
+        let trash = !permanent && xcmd_plugin_local::trash::available(&path);
+        let win = self.new_window(ctx, "Delete theme".to_owned());
+        self.theme_deletion = Some(ThemeDeletion { path, trash, win, focus: true, has_focus: false });
+    }
+
+    /// Draws the question before deleting a theme, if asked, and deletes it
+    /// on yes.
+    fn show_theme_deletion(&mut self, ctx: &egui::Context, theme: &Theme) {
+        let Some(d) = &mut self.theme_deletion else { return };
+        let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
+        let ThemeDeletion { path, trash, win, focus, has_focus } = d;
+        let shown = win.show(ctx, &env, |ui, own_window| {
+            // Escape cancels (inside the main window: while it has the keyboard).
+            if (own_window || *has_focus) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                return Some(false);
+            }
+            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+            let trash_name = crate::op_dlg::TRASH;
+            let title = if *trash {
+                format!("Move this theme to the {trash_name}?")
+            } else {
+                "Delete this theme permanently?".to_owned()
+            };
+            crate::dialog::heading(ui, theme, &title);
+            crate::dialog::context_box(ui, theme, &path.display().to_string(), false);
+            ui.add_space(10.0);
+            let (note, color) = if *trash {
+                (format!("You can restore it from the {trash_name}."), theme.muted)
+            } else {
+                ("It can't be restored.".to_owned(), theme.error)
+            };
+            ui.label(egui::RichText::new(note).size(12.5).color(color));
+            ui.add_space(16.0);
+            let go = if *trash {
+                crate::dialog::Button::primary(crate::op_dlg::TO_TRASH)
+            } else {
+                crate::dialog::Button::danger("Delete")
+            };
+            let b = crate::dialog::footer(ui, theme, own_window, &[crate::dialog::Button::plain("Cancel"), go]);
+            if std::mem::take(focus) {
+                b[1].request_focus();
+            }
+            *has_focus = b.iter().any(|r| r.has_focus());
+            if b[0].clicked() {
+                Some(false)
+            } else if b[1].clicked() {
+                Some(true)
+            } else {
+                None
+            }
+        });
+        let outcome = if shown.close_requested { Some(false) } else { shown.inner.flatten() };
+        if let Some(yes) = outcome {
+            let Some(d) = self.theme_deletion.take() else { return };
+            if yes {
+                self.delete_theme(ctx, &d.path, !d.trash);
+            } else {
+                self.announce("Cancelled");
+            }
+        }
+    }
+
+    /// Deletes the theme file `path` (asked already): to the trash, unless
+    /// `permanent` or its volume has none. Its editor closes; if it was a
+    /// chosen theme, the built-in one takes over (see `sync_custom_themes`).
+    fn delete_theme(&mut self, ctx: &egui::Context, path: &std::path::Path, permanent: bool) {
+        let name = self.theme_name(path);
+        let trash = !permanent && xcmd_plugin_local::trash::available(path);
+        let result = if trash { xcmd_plugin_local::trash::move_to_trash(path) } else { std::fs::remove_file(path) };
+        match result {
+            Ok(()) => {
+                if self.theme_editor.as_ref().is_some_and(|e| e.e.path == path) {
+                    self.theme_editor = None;
+                    self.cancel_theme_preview(ctx);
+                }
+                self.refresh_themes(ctx, true);
+                self.toast(if trash {
+                    format!("Moved theme {name} to the {}", xcmd_plugin_local::trash::NAME)
+                } else {
+                    format!("Deleted theme {name}")
+                });
+            }
+            Err(e) => self.toast(format!("Cannot delete theme {name}: {e}")),
+        }
+    }
+
+    /// The theme file `old` was renamed to the editor's file: where it is a
+    /// chosen theme, the setting follows it.
+    fn theme_renamed(&mut self, old: &std::path::Path) {
+        let Some(new) = self.theme_editor.as_ref().map(|e| e.e.path.clone()) else { return };
+        let old_source = ThemeSource::File(old.to_owned());
+        for dark in [true, false] {
+            let (chosen, file) = if dark {
+                (&mut self.dark_theme, &mut self.settings.dark_theme_file)
+            } else {
+                (&mut self.light_theme, &mut self.settings.light_theme_file)
+            };
+            if chosen.source == old_source {
+                chosen.source = ThemeSource::File(new.clone());
+                *file = new.file_name().map(std::path::PathBuf::from);
+                self.settings.save();
+            }
+        }
+        if let Some(preview) = &mut self.theme_preview {
+            if preview.source == old_source {
+                preview.source = ThemeSource::File(new);
+            }
+        }
+    }
+
+    /// A theme file's theme name, else its file name.
+    fn theme_name(&self, path: &std::path::Path) -> String {
+        let source = ThemeSource::File(path.to_owned());
+        self.custom_themes.iter().find(|c| c.source == source).map_or_else(
+            || path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+            |c| c.name.clone(),
+        )
+    }
+
+    /// Copies theme files (dropped on Settings) into the themes folder,
+    /// never over a file that is there: under a free name instead.
+    fn add_theme_files(&mut self, ctx: &egui::Context, paths: Vec<std::path::PathBuf>) {
+        let dir = match crate::themes_dir::ensure() {
+            Ok(dir) => dir,
+            Err(e) => return self.toast(format!("Cannot make the themes folder: {e}")),
+        };
+        let mut added = 0;
+        for path in paths {
+            if path.parent() == Some(dir.as_path()) {
+                continue;
+            }
+            let choice = match ThemeChoice::load(&path) {
+                Ok(choice) => choice,
+                Err(e) => {
+                    self.toast(format!("Cannot add theme: {e}"));
+                    continue;
+                }
+            };
+            // Named after its theme, as the folder's files are.
+            let target = crate::themes_dir::free_path(&dir, &choice.name);
+            match std::fs::copy(&path, &target) {
+                Ok(_) => added += 1,
+                Err(e) => self.toast(format!("Cannot copy {}: {e}", path.display())),
+            }
+        }
+        if added > 0 {
+            self.refresh_themes(ctx, true);
+            self.toast(format!("Added {}", crate::fmt::plural(added, "theme", "themes")));
+        }
+    }
+
+    /// Opens the theme editor on `choice` (a theme file), or brings it to
+    /// the front if it is already editing that file.
+    fn open_theme_editor(&mut self, ctx: &egui::Context, choice: &ThemeChoice) {
+        let ThemeSource::File(path) = &choice.source else { return };
+        if let Some(editor) = &self.theme_editor {
+            if &editor.e.path == path {
+                return editor.win.focus(ctx);
+            }
+        }
+        // Its kind in the title: the editor itself shows the theme.
+        let title = format!("Edit {} theme", choice.kind().to_lowercase());
+        let win = DialogWindow::new(ctx, u64::MAX - 1, title).resizable(crate::theme_editor::SIZE, crate::theme_editor::MIN_SIZE);
+        self.theme_editor = ThemeEditor::new(win, choice);
+    }
+
+    /// Draws the theme editor, if open, and does what it asks.
+    fn show_theme_editor(&mut self, ctx: &egui::Context, theme: &Theme) {
+        let Some(editor) = &mut self.theme_editor else { return };
+        let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
+        let (actions, close) = editor.show(ctx, &env);
+        for action in actions {
+            match action {
+                EditorAction::Preview(choice) => self.preview_theme(ctx, choice),
+                // The folder's change shows the saved theme (and updates it
+                // where it is chosen).
+                EditorAction::Saved(renamed) => {
+                    // A chosen theme renamed with its file stays chosen.
+                    if let Some(old) = renamed {
+                        self.theme_renamed(&old);
+                    }
+                    self.refresh_themes(ctx, true);
+                }
+            }
+        }
+        if close {
+            self.theme_editor = None;
             self.cancel_theme_preview(ctx);
+        } else if self.settings_win.is_none() {
+            self.refresh_themes(ctx, false);
         }
     }
 
@@ -7604,7 +7952,7 @@ impl XcmdApp {
 impl eframe::App for XcmdApp {
     /// The window background behind the panels: the theme's, so a seam
     /// between panels (at fractional display scaling, sizes land between
-    /// pixels) shows nothing instead of eframe's default dark grey.
+    /// pixels) shows nothing instead of eframe's default dark gray.
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
@@ -7710,6 +8058,7 @@ impl eframe::App for XcmdApp {
         }
 
         self.show_prompts(ctx, &theme);
+        self.show_theme_deletion(ctx, &theme);
         self.show_bookmark_forms(ctx, &theme);
         self.show_finds(ctx, &theme);
         self.show_multi_renames(ctx, &theme);
@@ -7717,6 +8066,7 @@ impl eframe::App for XcmdApp {
         let form_env = WindowEnv { theme: &theme, icon: &self.icon, main_window: self.main_window };
         self.plugin_forms.retain_mut(|form| form.show(ctx, &form_env));
         self.show_settings(ctx, &theme);
+        self.show_theme_editor(ctx, &theme);
         self.show_viewers(ctx, &theme);
         if let Some(v) = self.focus_viewport.take() {
             ctx.send_viewport_cmd_to(v, egui::ViewportCommand::Focus);
@@ -9016,12 +9366,12 @@ mod key_tests {
     }
 
     #[test]
-    fn theme_previews_require_confirmation_and_restore_on_close() {
+    fn theme_tiles_apply_and_save_at_once() {
         const CHILD: &str = "XCMD_TEST_THEME_PREVIEW_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let config = tempfile::tempdir().unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "app::key_tests::theme_previews_require_confirmation_and_restore_on_close", "--nocapture"])
+                .args(["--exact", "app::key_tests::theme_tiles_apply_and_save_at_once", "--nocapture"])
                 .env(CHILD, "1")
                 .env("APPDATA", config.path())
                 .env("XDG_CONFIG_HOME", config.path())
@@ -9120,146 +9470,148 @@ mod key_tests {
         app.open_settings(&ctx, Some(Section::Appearance));
         hover(&mut app, &ctx, "Sand");
         assert!(app.theme.dark);
-        assert!(app.theme_preview.is_none(), "hover must not preview a theme");
+        assert!(app.theme_preview.is_none(), "hover must not change the theme");
+
+        // A tile makes its theme the one of its kind, saved at once; the
+        // mode stays.
         click(&mut app, &ctx, "Sand");
+        assert!(app.theme.dark);
+        assert_eq!(app.theme.bg, ThemeId::Midnight.palette().bg);
+        assert!(app.theme_preview.is_none(), "a click applies, not previews");
+        let saved = Settings::load();
+        assert_eq!(saved.light_theme, ThemeId::Sand);
+        assert_eq!(saved.theme, ThemeMode::Dark);
+
+        // The keyboard, right after a click: Left and Right move along the
+        // row (not away from it), Enter chooses; the mode stays.
+        key(&mut app, &ctx, Key::ArrowLeft);
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(Settings::load().light_theme, ThemeId::Daylight, "Left moved to Daylight");
+        key(&mut app, &ctx, Key::ArrowRight);
+        key(&mut app, &ctx, Key::ArrowRight);
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(Settings::load().light_theme, ThemeId::Mint, "Right twice moved to Mint");
+        assert_eq!(Settings::load().theme, ThemeMode::Dark);
+        click(&mut app, &ctx, "Sand");
+        assert_eq!(Settings::load().light_theme, ThemeId::Sand);
+
+        // The mode cards switch.
+        click(&mut app, &ctx, "Light");
         assert!(!app.theme.dark);
         assert_eq!(app.theme.bg, ThemeId::Sand.palette().bg);
-        assert_eq!(app.settings, settings);
-        app.settings.save();
-        assert_eq!(Settings::load(), settings, "unrelated saves must not persist a preview");
-        let sand = point(&mut app, &ctx, "Sand");
-        let select = point(&mut app, &ctx, "Select");
-        assert!((sand.y - select.y).abs() < 2.0 && select.x > sand.x + 100.0,
-            "Select must be on the right of the previewed row");
-        let output = frame(&mut app, &ctx, vec![]);
-        assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
-            if t.galley.text() == "Cancel preview" || t.galley.text().contains("(Light)") || t.galley.text().contains("(Dark)"))));
-        output.drop_without_applying_deltas();
-        key(&mut app, &ctx, Key::Escape);
-        assert_eq!(app.theme.bg, ThemeId::Midnight.palette().bg);
-        assert!(app.theme.dark);
-        app.open_settings(&ctx, Some(Section::Appearance));
-
-        for id in [ThemeId::Forest, ThemeId::Mint] {
-            let saved = Settings::load();
-            click(&mut app, &ctx, id.label());
-            assert!(app.theme_preview.is_some());
-            assert_eq!(Settings::load(), saved);
-            click(&mut app, &ctx, "Select");
-            assert!(app.theme_preview.is_none());
-            assert_eq!(app.settings.theme, if id.is_dark() { ThemeMode::Dark } else { ThemeMode::Light });
-        }
+        assert_eq!(Settings::load().theme, ThemeMode::Light);
+        click(&mut app, &ctx, "Forest");
+        assert_eq!(app.theme.bg, ThemeId::Sand.palette().bg, "a dark theme in Light mode is saved, not shown");
+        click(&mut app, &ctx, "Mint");
+        assert_eq!(app.theme.bg, ThemeId::Mint.palette().bg);
         let saved = Settings::load();
         assert_eq!(saved.dark_theme, ThemeId::Forest);
         assert_eq!(saved.light_theme, ThemeId::Mint);
-        assert_eq!(app.theme.bg, ThemeId::Mint.palette().bg);
+        assert_eq!(saved.theme, ThemeMode::Light);
+        click(&mut app, &ctx, "Dark");
+        assert_eq!(app.theme.bg, ThemeId::Forest.palette().bg);
         app.run(&ctx, CommandId::ToggleTheme);
-        assert_eq!(app.theme.bg, ThemeId::Forest.palette().bg);
+        assert_eq!(app.theme.bg, ThemeId::Mint.palette().bg);
+        click(&mut app, &ctx, "System");
+        assert_eq!(Settings::load().theme, ThemeMode::System);
 
-        click(&mut app, &ctx, "Forest");
-        key(&mut app, &ctx, Key::ArrowDown);
-        frame(&mut app, &ctx, vec![]).drop_without_applying_deltas();
-        assert_eq!(app.theme.bg, ThemeId::Forest.palette().bg, "keyboard navigation must not preview");
-        assert_eq!(Settings::load().dark_theme, ThemeId::Forest);
-        key(&mut app, &ctx, Key::Enter);
-        assert_eq!(app.theme.bg, ThemeId::NortonCommander.palette().bg);
-        assert_eq!(Settings::load().dark_theme, ThemeId::Forest, "Enter previews without saving");
-        frame(&mut app, &ctx, vec![]).drop_without_applying_deltas();
-        frame(&mut app, &ctx, vec![
-            egui::Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::SHIFT },
-            egui::Event::Key { key: Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::SHIFT },
-        ]).drop_without_applying_deltas();
-        key(&mut app, &ctx, Key::Enter);
-        assert_eq!(Settings::load().dark_theme, ThemeId::NortonCommander);
-        assert!(app.theme_preview.is_none());
-        key(&mut app, &ctx, Key::Home);
-        assert_eq!(app.theme.bg, ThemeId::NortonCommander.palette().bg);
-        key(&mut app, &ctx, Key::Enter);
-        assert_eq!(app.theme.bg, ThemeId::Daylight.palette().bg);
-        assert_eq!(Settings::load().theme, ThemeMode::Dark, "keyboard previews must not change the saved mode");
-        key(&mut app, &ctx, Key::End);
-        assert_eq!(app.theme.bg, ThemeId::Daylight.palette().bg);
-        key(&mut app, &ctx, Key::Enter);
-        assert_eq!(app.theme.bg, ThemeId::NortonCommander.palette().bg);
-        key(&mut app, &ctx, Key::ArrowUp);
-        assert_eq!(app.theme.bg, ThemeId::NortonCommander.palette().bg);
-        key(&mut app, &ctx, Key::Enter);
-        assert_eq!(app.theme.bg, ThemeId::Forest.palette().bg);
-        key(&mut app, &ctx, Key::Escape);
-        assert_eq!(app.theme.bg, ThemeId::NortonCommander.palette().bg);
-        app.open_settings(&ctx, Some(Section::Appearance));
-
-        for (system, id, expected) in [
-            (egui::Theme::Light, ThemeId::NortonCommander, ThemeMode::Dark),
-            (egui::Theme::Dark, ThemeId::Sand, ThemeMode::Light),
-            (egui::Theme::Dark, ThemeId::Forest, ThemeMode::System),
-            (egui::Theme::Light, ThemeId::Mint, ThemeMode::System),
+        // In System mode too: saved for its kind, shown when the system is
+        // of that kind.
+        for (system, id) in [
+            (egui::Theme::Light, ThemeId::NortonCommander),
+            (egui::Theme::Dark, ThemeId::Sand),
+            (egui::Theme::Dark, ThemeId::Forest),
+            (egui::Theme::Light, ThemeId::Mint),
         ] {
             ctx.run_ui(egui::RawInput { system_theme: Some(system), ..Default::default() }, |_| {})
                 .drop_without_applying_deltas();
             app.run(&ctx, CommandId::SetTheme(ThemeMode::System));
             click(&mut app, &ctx, id.label());
-            click(&mut app, &ctx, "Select");
-            assert_eq!(app.settings.theme, expected);
-            assert_eq!(Settings::load().theme, expected);
-            assert_eq!(app.theme.bg, id.palette().bg);
+            let saved = Settings::load();
+            assert_eq!(app.settings.theme, ThemeMode::System);
+            assert_eq!(saved.theme, ThemeMode::System);
+            assert_eq!(if id.is_dark() { saved.dark_theme } else { saved.light_theme }, id);
+            if (system == egui::Theme::Dark) == id.is_dark() {
+                assert_eq!(app.theme.bg, id.palette().bg);
+            }
         }
-        click(&mut app, &ctx, "Forest");
-        click(&mut app, &ctx, "Select");
-        let saved = Settings::load();
-        let themes = tempfile::tempdir().unwrap();
-        let path = themes.path().join("ocean.toml");
+
+        // The themes folder: made with its README; its files are themes,
+        // chosen like the others, followed when they change.
+        app.run(&ctx, CommandId::SetTheme(ThemeMode::Dark));
+        let dir = crate::themes_dir::ensure().unwrap();
+        assert!(dir.join("README.txt").is_file());
+        let path = dir.join("ocean.toml");
         std::fs::write(&path, "name = 'Ocean'\ndark = true\n[colors]\nbg = '#071119'\n").unwrap();
-        click(&mut app, &ctx, "Absolute path to a theme file");
-        frame(&mut app, &ctx, vec![egui::Event::Text(path.to_string_lossy().into_owned())]).drop_without_applying_deltas();
-        click(&mut app, &ctx, "Load file");
+        app.refresh_themes(&ctx, true);
+        // Past the built-in dark themes: maybe scrolled out of view.
+        let ocean = app.custom_themes.iter().find(|c| c.name == "Ocean").expect("listed").clone();
+        app.select_theme(&ctx, ocean);
         assert_eq!(app.theme.bg, egui::Color32::from_rgb(7, 17, 25));
-        assert_eq!(Settings::load(), saved, "previewing a file must not save its path");
-        key(&mut app, &ctx, Key::Escape);
-        assert_eq!(app.theme.bg, ThemeId::Forest.palette().bg);
-        app.open_settings(&ctx, Some(Section::Appearance));
-        click(&mut app, &ctx, "Ocean");
-        click(&mut app, &ctx, "Select");
-        assert_eq!(Settings::load().dark_theme_file.as_deref(), Some(path.as_path()));
+        assert_eq!(Settings::load().dark_theme_file.as_deref(), Some(std::path::Path::new("ocean.toml")), "kept by file name");
         let reloaded = XcmdApp::with_hosts(
             &ctx, Settings::load(), Restorer::new(None, false),
             [None, None, None], [None, None, None],
         );
         assert_eq!(reloaded.theme.bg, egui::Color32::from_rgb(7, 17, 25));
         drop(reloaded);
+        std::fs::write(&path, "# edited\nname = 'Ocean'\ndark = true\n[colors]\nbg = '#081a26'\n").unwrap();
+        app.refresh_themes(&ctx, true);
+        assert_eq!(app.theme.bg, egui::Color32::from_rgb(8, 26, 38), "a chosen theme follows its file");
         std::fs::write(&path, "name = 'Broken'\n").unwrap();
-        app.load_theme_file(&ctx, &path.to_string_lossy());
-        assert!(app.theme_error.as_ref().unwrap().contains("dark = true or false"));
-        assert_eq!(app.theme.bg, egui::Color32::from_rgb(7, 17, 25), "bad files must not replace the active palette");
-        let failed = XcmdApp::with_hosts(
-            &ctx, Settings::load(), Restorer::new(None, false),
-            [None, None, None], [None, None, None],
-        );
-        assert!(failed.theme_error.is_some());
-        assert!(failed.toast.as_ref().unwrap().0.contains("Cannot load theme"));
-        assert_eq!(failed.theme.bg, ThemeId::Forest.palette().bg);
-        assert_eq!(Settings::load().dark_theme_file.as_deref(), Some(path.as_path()));
-        drop(failed);
-        app.apply_theme(&ctx);
-        click(&mut app, &ctx, "Forest");
-        click(&mut app, &ctx, "Select");
-        assert!(Settings::load().dark_theme_file.is_none());
-
-        click(&mut app, &ctx, "Graphite");
-        app.open_settings(&ctx, Some(Section::General));
-        frame(&mut app, &ctx, vec![]).drop_without_applying_deltas();
-        assert!(app.theme_preview.is_none());
+        app.refresh_themes(&ctx, true);
+        assert!(app.themes_dir.errors.iter().any(|(_, e)| e.starts_with("ocean.toml: ") && e.contains("dark = true or false")));
+        assert!(Settings::load().dark_theme_file.is_none(), "a broken chosen theme isn't kept");
         assert_eq!(app.theme.bg, ThemeId::Forest.palette().bg);
+        std::fs::remove_file(&path).unwrap();
+        app.refresh_themes(&ctx, true);
+        assert!(app.themes_dir.errors.is_empty());
 
-        app.open_settings(&ctx, Some(Section::Appearance));
-        click(&mut app, &ctx, "Norton Commander");
+        // Copy as new theme: a file in the folder, chosen, in the editor.
+        app.copy_theme(&ctx, ThemeChoice::builtin(ThemeId::Graphite));
+        let copy = dir.join("Graphite copy.toml");
+        assert!(copy.is_file());
+        assert_eq!(Settings::load().dark_theme_file.as_deref(), Some(std::path::Path::new("Graphite copy.toml")));
+        assert!(app.custom_themes.iter().any(|c| c.name == "Graphite copy"));
+        assert_eq!(app.theme_editor.as_ref().map(|e| e.e.path.clone()), Some(copy.clone()));
+
+        // Shift+Delete asks, then deletes it for good: its editor closes, and
+        // the built-in theme takes over.
+        app.ask_delete_theme(&ctx, copy.clone(), true);
+        assert!(app.theme_deletion.as_ref().is_some_and(|d| d.path == copy && !d.trash), "asked, for good");
+        app.theme_deletion = None;
+        app.delete_theme(&ctx, &copy, true);
+        assert!(!copy.exists());
+        assert!(app.theme_editor.is_none());
+        assert!(Settings::load().dark_theme_file.is_none());
+        assert!(!app.custom_themes.iter().any(|c| c.name == "Graphite copy"));
+
+        // A theme file elsewhere, named by full path in older settings: copied
+        // into the folder once (named after its theme), and the setting
+        // becomes its file name; the original stays.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let old = elsewhere.path().join("my-sea.toml");
+        std::fs::write(&old, "name = 'Sea'\ndark = true\n[colors]\nbg = '#0a1a2a'\n").unwrap();
+        let older = Settings { theme: ThemeMode::Dark, dark_theme_file: Some(old.clone()), ..Settings::load() };
+        let moved = XcmdApp::with_hosts(&ctx, older, Restorer::new(None, false), [None, None, None], [None, None, None]);
+        assert_eq!(moved.theme.bg, egui::Color32::from_rgb(0x0a, 0x1a, 0x2a));
+        assert!(dir.join("Sea.toml").is_file(), "copied in, named after its theme");
+        assert!(old.is_file(), "the original stays");
+        assert_eq!(Settings::load().dark_theme_file.as_deref(), Some(std::path::Path::new("Sea.toml")));
+        assert!(moved.toast.as_ref().is_some_and(|t| t.0.contains("Sea.toml")));
+        drop(moved);
+        std::fs::remove_file(dir.join("Sea.toml")).unwrap();
+        app.settings.save(); // the test's own app's settings again
+        app.refresh_themes(&ctx, true);
+
+        // Closing keeps what was chosen.
+        click(&mut app, &ctx, "Graphite");
         key(&mut app, &ctx, Key::Escape);
         assert!(app.settings_win.is_none());
-        assert!(app.theme_preview.is_none());
-        assert_eq!(app.theme.bg, ThemeId::Forest.palette().bg);
-        assert_eq!(Settings::load(), saved);
+        assert_eq!(app.theme.bg, ThemeId::Graphite.palette().bg);
+        assert_eq!(Settings::load().dark_theme, ThemeId::Graphite);
 
-        app.open_settings(&ctx, Some(Section::Appearance));
+        app.open_settings(&ctx, Some(Section::Text));
         let body_font = ctx.global_style().text_styles[&egui::TextStyle::Body].clone();
         let family = app.fonts.families.first().expect("installed system font").clone();
         click(&mut app, &ctx, "System default");
@@ -9275,11 +9627,11 @@ mod key_tests {
         ]).drop_without_applying_deltas();
         assert_eq!(Settings::load().file_font_size, 24.0, "size changes save without a Save button");
         let font = app.file_font.clone();
-        click(&mut app, &ctx, "Graphite");
+        app.select_theme(&ctx, ThemeChoice::builtin(ThemeId::Midnight));
         assert_eq!(ctx.global_style().text_styles[&crate::fonts::file_list_style()], font);
         assert_eq!(ctx.global_style().text_styles[&egui::TextStyle::Body], body_font);
         key(&mut app, &ctx, Key::Escape);
-        assert_eq!(app.settings.file_font_size, 24.0, "closing cancels only the theme preview");
+        assert_eq!(app.settings.file_font_size, 24.0, "a theme change keeps the file-list font");
         let saved = Settings::load();
         let reloaded = XcmdApp::with_hosts(
             &ctx, saved.clone(), Restorer::new(None, false), [None, None, None], [None, None, None],

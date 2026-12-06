@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId, TextStyle};
 use fontdb::{Database, Family, Query};
 
@@ -9,7 +11,14 @@ pub struct SystemFonts {
     db: Database,
     definitions: FontDefinitions,
     pub families: Vec<String>,
+    /// The families with a monospaced face (fixed-width).
+    pub monospace: BTreeSet<String>,
+    /// The family loaded as Settings' preview font, if any.
+    preview: Option<String>,
 }
+
+/// The one preview font's name in egui's font definitions.
+const PREVIEW: &str = "file-list-preview";
 
 pub fn file_list_style() -> TextStyle {
     TextStyle::Name("file-list".into())
@@ -38,6 +47,35 @@ impl SystemFonts {
                 return Err(format!("Cannot load font family: {family}"));
             }
             self.definitions.families.get_mut(&font_family).unwrap().extend(fallback);
+            ctx.set_fonts(self.definitions.clone());
+        }
+        Ok(FontId::new(size, font_family))
+    }
+
+    /// `family` at `size`, to preview it in Settings without choosing it:
+    /// the file list's font if it is loaded, else the one preview font, which
+    /// replaces the one before (moving through the list doesn't keep every
+    /// font in memory).
+    pub fn preview_font(&mut self, ctx: &egui::Context, family: &str, size: f32) -> Result<FontId, String> {
+        let size = size.clamp(MIN_FILE_SIZE, MAX_FILE_SIZE);
+        if family.is_empty() {
+            return Ok(FontId::proportional(size));
+        }
+        let loaded = FontFamily::Name(format!("file-list:{family}").into());
+        if self.definitions.families.contains_key(&loaded) {
+            return Ok(FontId::new(size, loaded));
+        }
+        let font_family = FontFamily::Name(PREVIEW.into());
+        if self.preview.as_deref() != Some(family) {
+            self.definitions.families.remove(&font_family);
+            self.definitions.font_data.remove(PREVIEW);
+            self.preview = None;
+            let fallback = self.definitions.families[&FontFamily::Proportional].clone();
+            if !add_system_font(&self.db, &mut self.definitions, font_family.clone(), &[Family::Name(family)], PREVIEW) {
+                return Err(format!("Cannot load font family: {family}"));
+            }
+            self.definitions.families.get_mut(&font_family).unwrap().extend(fallback);
+            self.preview = Some(family.to_owned());
             ctx.set_fonts(self.definitions.clone());
         }
         Ok(FontId::new(size, font_family))
@@ -85,7 +123,12 @@ pub fn install(ctx: &egui::Context) -> SystemFonts {
     let mut families: Vec<_> = db.faces().flat_map(|face| face.families.iter().map(|(name, _)| name.clone())).collect();
     families.sort_by_cached_key(|name| name.to_lowercase());
     families.dedup();
-    SystemFonts { db, definitions: fonts, families }
+    let monospace = db
+        .faces()
+        .filter(|face| face.monospaced)
+        .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+        .collect();
+    SystemFonts { db, definitions: fonts, families, monospace, preview: None }
 }
 
 fn add_system_font(
@@ -126,7 +169,7 @@ mod tests {
         let fallback = definitions.families[&FontFamily::Proportional].clone();
         let mut db = Database::new();
         db.load_font_data(definitions.font_data["Ubuntu-Light"].bytes().to_vec());
-        let mut fonts = SystemFonts { db, definitions, families: vec!["Ubuntu".into()] };
+        let mut fonts = SystemFonts { db, definitions, families: vec!["Ubuntu".into()], monospace: BTreeSet::new(), preview: None };
         let font = fonts.file_list_font(&ctx, "Ubuntu", 24.0).unwrap();
         let family = &fonts.definitions.families[&font.family];
         assert_eq!(family[0], "file-list:Ubuntu");
@@ -140,6 +183,11 @@ mod tests {
             assert!(fonts.file_list_font(&ctx, "Ubuntu", size).is_err());
         }
         assert_eq!(fonts.definitions, loaded);
+        // A loaded family previews as itself; the system default as the
+        // proportional font.
+        assert_eq!(fonts.preview_font(&ctx, "Ubuntu", 20.0).unwrap(), FontId::new(20.0, font.family.clone()));
+        assert_eq!(fonts.preview_font(&ctx, "", 20.0).unwrap(), FontId::proportional(20.0));
+        assert!(fonts.preview_font(&ctx, "Missing Font", 20.0).is_err());
         let body = ctx.global_style().text_styles[&TextStyle::Body].clone();
         apply_file_list(&ctx, &larger);
         ctx.run_ui(Default::default(), |ui| {

@@ -18,7 +18,7 @@ pub const BAR_H: f32 = 28.0;
 const TAB_ROUND: f32 = 6.0;
 /// Other tabs' hover highlight and the buttons' are inset this much at the
 /// top and bottom: clear of the panel's edge (only the current tab touches
-/// it), and centred on their contents.
+/// it), and centered on their contents.
 const INSET: f32 = 3.0;
 /// Width of the scroll arrow buttons.
 const ARROW_W: f32 = 22.0;
@@ -107,8 +107,8 @@ pub fn cancel_drag(ctx: &egui::Context) {
 }
 
 /// Where a dragged tab lands: the position among the other tabs whose place
-/// (where it would sit, `width` wide) has its centre closest to `x`, the
-/// dragged tab's centre measured from the first tab's left edge. Pushed
+/// (where it would sit, `width` wide) has its center closest to `x`, the
+/// dragged tab's center measured from the first tab's left edge. Pushed
 /// against either end of the strip it always gets the first or last place,
 /// however wide it is. `from`: the dragged tab's index if it is one of
 /// `widths` (dragged within its strip); None if it comes from the other strip.
@@ -647,7 +647,7 @@ fn tab(
     if selected {
         // The panel's surface, rising out of its top edge: rounded top
         // corners, open at the bottom where it joins the panel.
-        // Same colour (and width) as the panel's border, which it continues.
+        // Same color (and width) as the panel's border, which it continues.
         let (edge, width) = if t.drop_target || drop_here {
             (theme.accent, 2.0)
         } else if panel_active {
@@ -682,7 +682,7 @@ fn tab(
         }
     }
 
-    // Everything centred between the window margin and the panel's edge.
+    // Everything centered between the window margin and the panel's edge.
     let icon_c = pos2(rect.left() + PAD_L + 7.0, rect.center().y);
     if t.filtered {
         funnel_icon(painter, icon_c, theme.accent);
@@ -899,14 +899,14 @@ mod tests {
 
     #[test]
     fn drop_index_picks_the_nearest_place() {
-        // Within the strip; places' centres at 50, 154, 258.
+        // Within the strip; places' centers at 50, 154, 258.
         assert_eq!(drop_index(&W, Some(0), 100.0, 50.0), 0);
         assert_eq!(drop_index(&W, Some(0), 100.0, 101.0), 0);
         assert_eq!(drop_index(&W, Some(0), 100.0, 103.0), 1);
         assert_eq!(drop_index(&W, Some(0), 100.0, 400.0), 2);
         assert_eq!(drop_index(&W, Some(2), 100.0, 10.0), 0);
         assert_eq!(drop_index(&W, Some(2), 100.0, 110.0), 1);
-        // A wide tab pushed against the start (its centre at half its width)
+        // A wide tab pushed against the start (its center at half its width)
         // still goes first, past a narrow first tab.
         let narrow_first = [72.0, 100.0, 200.0];
         assert_eq!(drop_index(&narrow_first, Some(2), 200.0, 100.0), 0);

@@ -101,7 +101,7 @@ mod imp {
             hNameMappings: std::ptr::null_mut(),
             lpszProgressTitle: std::ptr::null(),
         };
-        // SAFETY: `op` is fully initialised and `from` outlives the call.
+        // SAFETY: `op` is fully initialized and `from` outlives the call.
         let r = unsafe { SHFileOperationW(&mut op) };
         if r != 0 {
             return Err(io::Error::other(format!("the Recycle Bin refused it (error {r:#x})")));

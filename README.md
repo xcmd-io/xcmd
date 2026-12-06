@@ -406,9 +406,9 @@ while preceding blocks establish the indentation state. Very deep content
 has bounded display indentation. Format is disabled for other file types
 and for Hex/Image mode.
 
-Text mode colours code with the TextMate grammars VS Code uses (run by
+Text mode colors code with the TextMate grammars VS Code uses (run by
 [irosashi](https://github.com/frostybee/irosashi), with the Dark+ and Light+
-colours made readable on the viewer's background). The language is found
+colors made readable on the viewer's background). The language is found
 from the file name, or from the first line (`#!/usr/bin/env node`,
 `<?xml …?>`). JSON, HTML, XML, JavaScript/JSX, TypeScript/TSX, Java, C#,
 Rust, Smithy, CSS and Markdown are among the more than 200 languages included.
@@ -417,9 +417,9 @@ return to automatic detection, or turn highlighting off with Plain Text. The
 menu lists languages by their usual names and can be searched by name or
 grammar ID; use the wheel or arrow and Page Up/Down keys to navigate. A manual
 choice applies to the current file; the next file is detected automatically.
-Colouring never holds up the viewer: it is done on a thread of its own, and
-the lines on screen stay plain until their colours are ready. Lines over
-32 KB aren't coloured.
+Coloring never holds up the viewer: it is done on a thread of its own, and
+the lines on screen stay plain until their colors are ready. Lines over
+32 KB aren't colored.
 
 An image is fitted to the view (small ones aren't enlarged). The wheel
 zooms where the mouse is, `+` and `-` zoom, `0` fits it again, `Z` shows it
@@ -559,7 +559,7 @@ next / previous change: a run of rows that aren't the same. Its first row
 comes a third of the way down, the active side's cursor goes to its first
 line there, and the bar says which it is ("Change 2 of 5"); past the last
 (or before the first) it says "No later change" ("No earlier change"), and
-the button that has nowhere to go is greyed out. They go from the cursor
+the button that has nowhere to go is grayed out. They go from the cursor
 (of the active side): the next change is the first one starting below its
 line, the previous one the last starting above it (so with the cursor in a
 change, `Alt+↓` goes past it and `Alt+↑` to its start). The bar also says
@@ -589,7 +589,7 @@ the usual per-image zoom and pan.
 
 The single toolbar shows both names (`a.txt ↔ b.txt`, or one name if they
 are the same; in a window also their folders, a shared one once), the active
-file's in the text colour; hovering shows both paths. Then come **Side by
+file's in the text color; hovering shows both paths. Then come **Side by
 side** and **Inline**, followed by the ordinary viewer's controls. Click a
 side or press `Tab` to switch the active file.
 
@@ -614,8 +614,8 @@ the bar says *Roughly*.
 
 Commands that work on items (Delete for now) act on the selected items, or,
 if nothing is selected, on the item under the cursor. Selected items are
-shown in the accent colour on a light band with a bar at the left;
-neighbouring selected items share one band and one bar. The cursor is an
+shown in the accent color on a light band with a bar at the left;
+neighboring selected items share one band and one bar. The cursor is an
 outline, so the two never look alike, and the bar stays visible when the
 cursor is on a selected item. The footer shows how many items
 are selected and their size.
@@ -1103,31 +1103,54 @@ grayscale antialiasing, not Windows ClearType.
 
 xcmd includes four **dark** themes (Midnight, Graphite, Forest and the classic
 blue/cyan/yellow **Norton Commander**) and three **light** themes (Daylight,
-Sand and Mint). Settings → **Appearance** has one list grouped into light and
-dark themes, including loaded custom themes. **Up/Down**, **Home**, and **End**
-move through the list without changing the appearance; hovering also makes no
-changes. **Click** a row or press **Enter** to preview it throughout the app,
-then click **Select** on the right of that row to save it. Saved preferences show
-**Selected** on the right. Closing Settings or leaving the theme setting
-restores your saved appearance without saving the preview. Midnight and Daylight
-preserve the original palettes and remain the defaults.
+Sand and Mint). Midnight and Daylight are the defaults. Every
+built-in theme keeps text at 4.5:1, and icons and borders at 3:1, against
+what they are drawn on; for that, Midnight's and Daylight's accents and
+Midnight's active border were adjusted very slightly.
 
-**File-list font** in Appearance lets you choose an installed font family and
-a size from 8 to 48 points, independently of the rest of the interface. Changes
-apply and save immediately, including while a theme is being previewed. File
-rows grow to fit the chosen font, and **System default** restores the usual
-system font with bundled glyph fallbacks.
+Settings → **Appearance** has three radio buttons, one above the other:
+**System**, **Light** and **Dark**. Under each is a row of previews, each a
+miniature of the panels in a theme's colors; a row too long for the window
+wraps onto another line:
 
-Selecting a dark theme while the saved mode currently displays light switches
-to **Dark**, and selecting a light theme while it displays dark switches to
-**Light**, including when **System** was following the opposite appearance.
-Selecting the same kind preserves System mode. You can also choose **System**,
-**Light**, or **Dark** directly. By default xcmd **follows the system**, including
+* **System**: one preview, your light theme on the left half and your dark
+  theme on the right (whether the system is light or dark now is beside the
+  button), and the **Themes folder** tile.
+* **Light** and **Dark**: the themes of that kind, built-in ones first, then
+  your own. Your choice is ringed and checked. The last one, **+ New theme**,
+  copies your current theme of that kind into your themes folder, chooses the
+  copy, and opens it in the theme editor.
+
+**Click** a preview to make it your light or dark theme: like every other
+setting, it applies and saves at once. Choosing a theme never changes the
+mode: a dark theme chosen in Light mode shows in System's preview and is used
+when you switch to dark. From the keyboard, **Tab** moves between the three
+groups (mode, light themes, dark themes). **Up** and **Down** move between the
+mode's radio buttons; in a row of themes, **Left** and **Right** move along it,
+and **Up** and **Down** go to whatever is above or below. **Home** and **End** go
+to a group's ends, and **Enter** or **Space** choose.
+
+Settings → **Text** has **Zoom**, which sizes everything: the panels, menus and dialogs.
+It is one box: **−**, the percentage (type it, or press **Up** and **Down**
+in it), **% ▾** for common ones (80 % to 200 %), and **+** (10 % steps);
+**↺** after it, shown once it is changed, goes back to 100 %; `Ctrl++`, `Ctrl+-`, `Ctrl+0` and
+`Ctrl`+wheel work anywhere.
+
+**File-list font** changes only the file lists, on top of the zoom. Its menu
+lists **System default** and every installed font family. Type in it to search,
+switch on **Monospace only** for fixed-width fonts, and press **Enter** for the
+first match. The size goes from 8 to 48 points in 0.5-point steps, in the same kind of
+box: **−**, the size (typed, or **Up** and **Down**), **+**. A small file list under the setting shows the font in your
+theme, and while the menu is open, the font under the pointer. **↺** after
+the size goes back to System default at 13.5 points. Changes apply and save
+immediately; file rows grow to fit the chosen font.
+
+By default xcmd **follows the system**, including
 changes while running, using your chosen light and dark themes. The command palette's
 `Theme: follow system / light / dark` and `Toggle light / dark theme` commands
 use those same choices.
 The choice, whether hidden files are shown, the zoom level, the panel width, the open tabs, the
-columns, the editor and the window's size, position and maximized state are saved in `settings.toml`:
+columns, the editor, the window's size, position and maximized state, and the Settings window's size are saved in `settings.toml`:
 
 * Windows: `%APPDATA%\xcmd\settings.toml`
 * macOS: `~/Library/Application Support/xcmd/settings.toml`
@@ -1140,14 +1163,52 @@ configuration. Updates are locked and written atomically. An existing
 `settings.ini` is imported when no TOML file exists, and left untouched as a
 backup. Malformed TOML is reported and is not overwritten.
 
-**Custom theme files.** In Settings → **Appearance**, enter the absolute path
-to a UTF-8 TOML file under **Custom theme file (.toml)**, then choose
-**Load file**. This adds the theme to the list and previews it; click **Select**
-on its row to save it as your dark or light choice.
-Closing Settings without selecting leaves your theme preferences unchanged. Files are read in place,
-not copied. Selected files are reloaded at startup; use **Load file** again
-to reload edits while running. Other loaded files remain in the list for
-the current session only.
+**Your own themes** live in a `themes` folder next to `settings.toml`. Every
+`.toml` file there is a theme and shows under Light or Dark. The folder doesn't
+exist until it is needed. The **Themes folder** tile, beside System's preview, creates it,
+with a `README.txt` on the format, and shows it in the active panel. While
+Settings is open, the folder is checked every second: new, changed and removed
+files show at once, and a chosen theme follows its file. A file that isn't a
+valid theme is listed under the themes with the reason, and **Show** shows it
+in the active panel. If your chosen theme's
+file goes away or breaks, the built-in theme is used instead. Theme files
+dropped on the Settings window are copied into the folder, named after their
+theme (with " 2" and so on if that name is taken); while you drag them over
+it, the Themes folder tile shows **Drop to add**. The folder's files follow
+their themes' names: renaming a theme in the theme editor renames its file
+when you save, and a chosen theme stays chosen. Your themes live only there: `settings.toml` names a chosen one by its file
+name (`dark_theme_file`, `light_theme_file`). An older setting with a full
+path to a theme file elsewhere is moved over once at startup: the file is
+copied into the folder, named after its theme, and the original stays.
+
+**Your own themes** (the ones from the folder) can be edited and deleted:
+
+* They have a pencil in their preview's corner. Click it, **double-click** the
+  preview, press **F4** on it, or choose **Edit theme** from its right-click
+  menu: it opens in the theme editor.
+* Press **Delete** on it, or choose **Delete** from its menu: its file moves to the
+  Recycle Bin or Trash, after asking. **Shift+Delete** deletes it for good.
+  If it was your theme, your built-in theme of that kind is used again.
+
+**The theme editor** is a window of its own. While it is open, xcmd is painted
+in the theme being edited, and closing it without saving goes back.
+
+* **Simple**: pick an **Accent** and a **Background**. The panels, popups,
+  borders, selection, selected text and active border are worked out from
+  them. Selected text is kept readable on the selection.
+* **All colors**: every color, grouped, each with a color picker, its hex
+  value, and ↺ to go back to the base theme's. A color that Simple works out
+  but that you set here is left alone by Simple from then on, and Simple
+  offers **Reset them**.
+* **Based on**: the built-in theme of the same kind it starts from. Changing
+  it keeps the colors you changed.
+* **Contrast**: lists text below 4.5:1, and borders and icons below 3:1, on
+  the background, the panel and the selection, each with **Fix**. Fix makes
+  the color just light or dark enough and keeps its hue. Translucent colors
+  aren't checked.
+* **Save** (`Ctrl+S`) writes only the colors that differ from the base theme.
+  `Ctrl+Z` and `Ctrl+Y` undo and redo. Closing with unsaved changes asks once;
+  closing again discards them.
 
 ```toml
 name = "Ocean"
@@ -1174,11 +1235,12 @@ keys in `[colors]` are `bg`, `panel`, `raised`, `border`, `border_active`,
 
 Invalid properties, colors, or classifications produce an error without
 replacing the active appearance. Files are limited to 64 KiB. Custom colors
-are not automatically contrast-corrected. The paths are saved as
-`dark_theme_file` and `light_theme_file` in `[app]`. If a selected file cannot
-be loaded at startup, xcmd reports the error and uses the last built-in choice
-for that mode without discarding the saved path. Confirming a built-in theme
-clears the corresponding custom-file preference.
+are not corrected automatically; the theme editor's **Contrast** list points
+out the ones hard to read, with a **Fix** for each. The chosen files' names are
+saved as `dark_theme_file` and `light_theme_file` in `[app]`. If a chosen file
+cannot be loaded at startup, xcmd reports the error and uses the last built-in
+choice for that mode without discarding the setting. Choosing a built-in theme
+clears the corresponding file setting.
 
 In Settings → **Updates**, **Automatically restart after downloading an update**
 installs and restarts xcmd as soon as a download has been verified. It is off
@@ -1199,7 +1261,7 @@ what was downloaded so far; **Download update** starts again from the
 beginning.
 
 If the saved window position can't be used, because its monitor was
-unplugged or the resolution dropped, Windows centres the window on the
+unplugged or the resolution dropped, Windows centers the window on the
 primary monitor and shrinks it to fit. On other systems the window manager
 keeps the window on screen. Everywhere, the window is never opened larger
 than the monitor.
@@ -1235,15 +1297,15 @@ than the monitor.
   for this.
   In the viewer, buttons that are on (a mode, Wrap, Match case) are outlined,
   and a scrollbar's thumb is 3:1 even when the mouse isn't on it.
-* **Not by colour alone:** the cursor row has an outline as well as a fill,
+* **Not by color alone:** the cursor row has an outline as well as a fill,
   hidden files are italic as well as dimmed, and errors start with "Error:".
-  The viewer's current match is outlined, not only coloured.
+  The viewer's current match is outlined, not only colored.
 * **Text size:** `Ctrl++`, `Ctrl+-`, `Ctrl+0` and `Ctrl`+mouse wheel zoom the whole UI (also in
   the palette), in whichever window has the keyboard. Dialogs (Settings, Copy, Rename…) grow
-  and shrink with it around their centre, within the screen; the main window and the viewer
+  and shrink with it around their center, within the screen; the main window and the viewer
   keep their size, and their contents adapt. The zoom level is saved in `settings.toml`.
 
-Known gaps: Windows High Contrast colours aren't picked up yet, and
+Known gaps: Windows High Contrast colors aren't picked up yet, and
 animations (loading spinner, tab-strip scrolling) ignore the OS "reduce
 motion" setting.
 
@@ -1788,7 +1850,7 @@ scripts/             release tooling (third-party license notices)
   a chunk of at most 256 KB at a time. It keeps the grammar state at the
   start of every 64th row reached from the file's start, so going back or a
   page on only takes a few rows. After a jump far into a file, the rows on
-  screen are first coloured from a guess (the grammar started 200 rows
+  screen are first colored from a guess (the grammar started 200 rows
   earlier). Exact states then catch up for up to 4 MB.
 
 ## Icon

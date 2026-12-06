@@ -127,7 +127,7 @@ impl BookmarkForm {
         if take(ui, keys[0]) {
             self.focus = Some((0, None));
         }
-        labelled(ui, theme, "Name", keys[0]);
+        labeled(ui, theme, "Name", keys[0]);
         let id = Id::unique("xcmd-bookmark-name").with(self.editing);
         let (name, name_changed) = self.field(ui, theme, id, 0, FieldOf::Name);
         if name_changed {
@@ -137,7 +137,7 @@ impl BookmarkForm {
 
         // Plugin.
         let pick_plugin = take(ui, keys[1]);
-        labelled(ui, theme, "Plugin", keys[1]);
+        labeled(ui, theme, "Plugin", keys[1]);
         let options: Vec<(usize, &str)> = self.plugins.iter().map(|p| (p.plugin, p.label.as_str())).collect();
         // The chosen plugin's icon inside the box, as in the drive menu.
         let plugins = &self.plugins;
@@ -158,7 +158,7 @@ impl BookmarkForm {
         if take(ui, keys[2]) {
             self.focus = Some((1, None));
         }
-        labelled(ui, theme, "Folder", keys[2]);
+        labeled(ui, theme, "Folder", keys[2]);
         let id = Id::unique("xcmd-bookmark-path").with(self.editing);
         let (path, path_changed) = self.field(ui, theme, id, 1, FieldOf::Path);
         if path_changed && self.name_follows {
@@ -253,7 +253,7 @@ enum FieldOf {
 }
 
 /// A field's caption, with its Alt letter underlined if it has one.
-fn labelled(ui: &mut Ui, theme: &Theme, text: &str, key: Option<char>) {
+fn labeled(ui: &mut Ui, theme: &Theme, text: &str, key: Option<char>) {
     match key {
         Some(k) => keyed_caption(ui, theme, text, k),
         None => caption(ui, theme, text),

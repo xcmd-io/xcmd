@@ -1059,7 +1059,7 @@ pub(super) fn compare_bar(ui: &mut Ui, rect: Rect, view: &BarView, theme: &Theme
             actions.push(action);
         }
     }
-    // From the left: the counts, each in the colour of its rows' marks (as
+    // From the left: the counts, each in the color of its rows' marks (as
     // many as there is room for).
     let n = &view.counts;
     let counts = [

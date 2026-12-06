@@ -1634,7 +1634,7 @@ fn rows_for(cell_h: f32, height: f32) -> u16 {
         .clamp(1.0, u16::MAX as f32) as u16
 }
 
-/// Where to place text in a cell so its visible ink looks centred vertically
+/// Where to place text in a cell so its visible ink looks centered vertically
 /// (the font's line box has more room above the glyphs than below). The
 /// extra pixel compensates for "Mg" descenders, which make the measured ink
 /// sit lower than typical text does.

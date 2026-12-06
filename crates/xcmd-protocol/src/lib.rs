@@ -74,7 +74,7 @@ pub mod op {
     /// With `size`, also report the totals of subfolders (`subsize`) when
     /// asked to (`"subfolders":true`).
     pub const SIZE_SUBFOLDERS: &str = "size_subfolders";
-    /// Set modification times: honour `mtime` in `write_begin`, and
+    /// Set modification times: honor `mtime` in `write_begin`, and
     /// `set_mtime` for existing items (folders, after their contents).
     pub const MTIME: &str = "mtime";
 }

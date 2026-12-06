@@ -1,4 +1,4 @@
-//! Built-in and file-based colour palettes and the user's light/dark mode preference.
+//! Built-in and file-based color palettes and the user's light/dark mode preference.
 //!
 //! The chosen light and dark palettes are installed into egui up front, and egui
 //! picks the active one from the preference: Light, Dark, or System — which
@@ -188,15 +188,25 @@ pub struct ThemeChoice {
     pub source: ThemeSource,
     pub name: String,
     pub palette: Theme,
+    /// A file's `base`, when it names one.
+    pub base: Option<ThemeId>,
 }
 
 impl ThemeChoice {
     pub fn builtin(id: ThemeId) -> Self {
-        Self { source: ThemeSource::BuiltIn(id), name: id.label().into(), palette: id.palette() }
+        Self { source: ThemeSource::BuiltIn(id), name: id.label().into(), palette: id.palette(), base: None }
     }
 
     pub fn kind(&self) -> &'static str {
         if self.palette.dark { "Dark" } else { "Light" }
+    }
+
+    /// The built-in theme it is (or is based on, for a file).
+    pub fn base(&self) -> ThemeId {
+        match &self.source {
+            ThemeSource::BuiltIn(id) => *id,
+            ThemeSource::File(_) => self.base.unwrap_or(if self.palette.dark { ThemeId::Midnight } else { ThemeId::Daylight }),
+        }
     }
 
     pub fn configured(id: ThemeId, file: Option<&Path>) -> Result<Self, String> {
@@ -225,7 +235,7 @@ impl ThemeChoice {
         read().map_err(|error| format!("{}: {error}", path.display()))
     }
 
-    fn parse(path: &Path, text: &str) -> Result<Self, String> {
+    pub fn parse(path: &Path, text: &str) -> Result<Self, String> {
         let table: toml::Table = toml::from_str(text).map_err(|e| format!("Invalid theme TOML: {e}"))?;
         for key in table.keys() {
             if !matches!(key.as_str(), "name" | "dark" | "base" | "colors") {
@@ -235,10 +245,11 @@ impl ThemeChoice {
         let name = table.get("name").and_then(toml::Value::as_str).map(str::trim).filter(|s| !s.is_empty())
             .ok_or("Theme requires a non-empty name")?;
         let dark = table.get("dark").and_then(toml::Value::as_bool).ok_or("Theme requires dark = true or false")?;
-        let base = match table.get("base") {
-            Some(value) => value.as_str().and_then(ThemeId::parse).ok_or("base must name a built-in theme")?,
-            None => if dark { ThemeId::Midnight } else { ThemeId::Daylight },
+        let named = match table.get("base") {
+            Some(value) => Some(value.as_str().and_then(ThemeId::parse).ok_or("base must name a built-in theme")?),
+            None => None,
         };
+        let base = named.unwrap_or(if dark { ThemeId::Midnight } else { ThemeId::Daylight });
         if base.is_dark() != dark {
             return Err("The base theme must have the same light/dark classification".into());
         }
@@ -257,44 +268,264 @@ impl ThemeChoice {
                     palette.folder_edge = Some(color);
                     continue;
                 }
-                let slot = match key.as_str() {
-                    "bg" => &mut palette.bg,
-                    "panel" => &mut palette.panel,
-                    "raised" => &mut palette.raised,
-                    "border" => &mut palette.border,
-                    "border_active" => &mut palette.border_active,
-                    "disabled" => &mut palette.disabled,
-                    "text" => &mut palette.text,
-                    "muted" => &mut palette.muted,
-                    "faint" => &mut palette.faint,
-                    "accent" => &mut palette.accent,
-                    "selection" => &mut palette.selection,
-                    "selection_inactive" => &mut palette.selection_inactive,
-                    "selected_text" => &mut palette.selected_text,
-                    "hover" => &mut palette.hover,
-                    "folder" => &mut palette.folder,
-                    "file_icon" => &mut palette.file_icon,
-                    "error" => &mut palette.error,
-                    "added" => &mut palette.added,
-                    "removed" => &mut palette.removed,
-                    "changed" => &mut palette.changed,
-                    _ => return Err(format!("Unknown theme color: {key}")),
-                };
+                let slot = palette.color_mut(key).ok_or_else(|| format!("Unknown theme color: {key}"))?;
                 *slot = color;
             }
         }
-        Ok(Self { source: ThemeSource::File(path.to_owned()), name: name.into(), palette })
+        Ok(Self { source: ThemeSource::File(path.to_owned()), name: name.into(), palette, base: named })
+    }
+
+    /// The theme as a theme file: its name, kind and base, and the colors
+    /// that differ from the base's.
+    pub fn to_toml(&self, base: ThemeId) -> String {
+        let mut out = format!("name = {}\ndark = {}\nbase = \"{}\"\n", toml::Value::from(self.name.as_str()), self.palette.dark, base.as_str());
+        let from = base.palette();
+        let mut colors = String::new();
+        for key in COLOR_KEYS {
+            if *key == "folder_edge" {
+                if self.palette.folder_edge != from.folder_edge {
+                    let value = self.palette.folder_edge.map_or_else(|| "none".to_owned(), hex);
+                    colors.push_str(&format!("folder_edge = \"{value}\"\n"));
+                }
+                continue;
+            }
+            let (Some(mine), Some(theirs)) = (self.palette.color(key), from.color(key)) else { continue };
+            if mine != theirs {
+                colors.push_str(&format!("{key} = \"{}\"\n", hex(mine)));
+            }
+        }
+        if !colors.is_empty() {
+            out.push_str("\n[colors]\n");
+            out.push_str(&colors);
+        }
+        out
     }
 }
 
-/// Colours used for custom painting.
+/// `#rrggbb`, or `#rrggbbaa` when not opaque.
+pub fn hex(c: Color32) -> String {
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    if a == 255 { format!("#{r:02x}{g:02x}{b:02x}") } else { format!("#{r:02x}{g:02x}{b:02x}{a:02x}") }
+}
+
+/// Every color key of a theme file, in the order the editor groups them.
+pub const COLOR_KEYS: &[&str] = &[
+    "bg", "panel", "raised", "border", "border_active",
+    "text", "muted", "faint", "disabled",
+    "accent", "selection", "selection_inactive", "selected_text", "hover",
+    "folder", "folder_edge", "file_icon",
+    "added", "removed", "changed", "error",
+];
+
+/// The editor's groups of color keys.
+pub const COLOR_GROUPS: &[(&str, &[&str])] = &[
+    ("Surfaces", &["bg", "panel", "raised", "border", "border_active"]),
+    ("Text", &["text", "muted", "faint", "disabled"]),
+    ("Accent and selection", &["accent", "selection", "selection_inactive", "selected_text", "hover"]),
+    ("Icons", &["folder", "folder_edge", "file_icon"]),
+    ("Compare and errors", &["added", "removed", "changed", "error"]),
+];
+
+/// A color key's name in the editor.
+pub fn color_label(key: &str) -> &'static str {
+    match key {
+        "bg" => "Background",
+        "panel" => "Panel",
+        "raised" => "Popups",
+        "border" => "Border",
+        "border_active" => "Active panel border",
+        "text" => "Text",
+        "muted" => "Muted text",
+        "faint" => "Faint text",
+        "disabled" => "Disabled",
+        "accent" => "Accent",
+        "selection" => "Selection",
+        "selection_inactive" => "Selection, inactive panel",
+        "selected_text" => "Selected text",
+        "hover" => "Hover",
+        "folder" => "Folder icon",
+        "folder_edge" => "Folder icon outline",
+        "file_icon" => "File icon",
+        "added" => "Added",
+        "removed" => "Removed",
+        "changed" => "Changed",
+        "error" => "Error",
+        _ => "",
+    }
+}
+
+// ------------------------------------------------- contrast and OKLab --
+
+/// Relative luminance (WCAG).
+pub fn luminance(c: Color32) -> f32 {
+    let f = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+}
+
+/// Contrast ratio (WCAG), 1 to 21.
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `top` painted over the opaque `under`.
+pub fn over(top: Color32, under: Color32) -> Color32 {
+    if top.a() == 255 {
+        return top;
+    }
+    let k = 1.0 - f32::from(top.a()) / 255.0;
+    // Premultiplied: top's channels already carry its alpha.
+    let mix = |t: u8, u: u8| (f32::from(t) + f32::from(u) * k).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(mix(top.r(), under.r()), mix(top.g(), under.g()), mix(top.b(), under.b()))
+}
+
+/// A color in OKLab: `l` lightness 0–1, `a` and `b` its hue and chroma.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lab {
+    pub l: f32,
+    pub a: f32,
+    pub b: f32,
+}
+
+fn linear(v: u8) -> f32 {
+    let c = f32::from(v) / 255.0;
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+fn gamma(x: f32) -> u8 {
+    let x = x.clamp(0.0, 1.0);
+    let v = if x <= 0.003_130_8 { 12.92 * x } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+    (v * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// The color (its alpha ignored) in OKLab.
+pub fn to_lab(c: Color32) -> Lab {
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    let (r, g, b) = (linear(r), linear(g), linear(b));
+    let l = (0.412_221_47 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    Lab {
+        l: 0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        a: 1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        b: 0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    }
+}
+
+/// The OKLab color as sRGB, with `alpha`; out-of-gamut channels clamped.
+pub fn from_lab(c: Lab, alpha: u8) -> Color32 {
+    let l = (c.l + 0.396_337_78 * c.a + 0.215_803_76 * c.b).powi(3);
+    let m = (c.l - 0.105_561_346 * c.a - 0.063_854_17 * c.b).powi(3);
+    let s = (c.l - 0.089_484_18 * c.a - 1.291_485_5 * c.b).powi(3);
+    let r = 4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_94 * s;
+    let g = -1.268_438 * l + 2.609_757_4 * m - 0.341_319_38 * s;
+    let b = -0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s;
+    Color32::from_rgba_unmultiplied(gamma(r), gamma(g), gamma(b), alpha)
+}
+
+/// The color with OKLab lightness `l`, its hue kept.
+pub fn with_lightness(c: Color32, l: f32) -> Color32 {
+    let lab = to_lab(c);
+    from_lab(Lab { l: l.clamp(0.0, 1.0), ..lab }, c.to_srgba_unmultiplied()[3])
+}
+
+/// `a` moved towards `b` by `t` (0–1) in OKLab; opaque.
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let (x, y) = (to_lab(a), to_lab(b));
+    from_lab(Lab { l: x.l + (y.l - x.l) * t, a: x.a + (y.a - x.a) * t, b: x.b + (y.b - x.b) * t }, 255)
+}
+
+/// How far apart two colors look (OKLab distance).
+pub fn distance(a: Color32, b: Color32) -> f32 {
+    let (x, y) = (to_lab(a), to_lab(b));
+    ((x.l - y.l).powi(2) + (x.a - y.a).powi(2) + (x.b - y.b).powi(2)).sqrt()
+}
+
+/// `fg` made just light or dark enough (away from `bg`, its hue kept) to
+/// reach `target` contrast on `bg`; as it is if it does already, and as
+/// close as it gets if it can't.
+pub fn fix_contrast(fg: Color32, bg: Color32, target: f32) -> Color32 {
+    let up = to_lab(bg).l < 0.5;
+    let mut l = to_lab(fg).l;
+    let mut c = fg;
+    while contrast(c, bg) < target && (0.0..=1.0).contains(&l) {
+        l += if up { 0.005 } else { -0.005 };
+        c = with_lightness(fg, l);
+    }
+    c
+}
+
+/// Simple editing: `base` with a new accent and background, and the colors
+/// that go with them worked out (tuned against the built-in themes).
+pub fn derive(base: &Theme, accent: Color32, bg: Color32) -> Theme {
+    let dark = base.dark;
+    let g = to_lab(bg);
+    let shift = |dl: f32, chroma: f32| from_lab(Lab { l: (g.l + dl).clamp(0.0, 1.0), a: g.a * chroma, b: g.b * chroma }, 255);
+    let mut t = base.clone();
+    t.bg = bg;
+    t.panel = shift(0.045, 1.0);
+    t.raised = if dark { shift(0.08, 1.0) } else { t.panel };
+    t.border = if dark { shift(0.15, 1.2) } else { shift(-0.08, 1.4) };
+    t.accent = accent;
+    t.selection = mix(t.panel, accent, if dark { 0.13 } else { 0.10 });
+    let al = to_lab(accent).l;
+    t.selected_text = fix_contrast(with_lightness(accent, al + if dark { 0.06 } else { -0.06 }), t.selection, 4.6);
+    t.border_active = fix_contrast(with_lightness(accent, al + if dark { -0.12 } else { 0.10 }), bg, 3.0);
+    t
+}
+
+/// What a contrast check found: `fg` (a color key) on `bg` (one) reaches
+/// `ratio`, short of `needed`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shortfall {
+    pub fg: &'static str,
+    pub bg: &'static str,
+    pub ratio: f32,
+    pub needed: f32,
+}
+
+/// The contrast rules the built-in themes meet: text colors 4.5:1 and
+/// indicators 3:1 on the background, the panel and the selection.
+/// Translucent colors are left out.
+pub fn shortfalls(t: &Theme) -> Vec<Shortfall> {
+    let surfaces: [(&'static str, Color32); 3] =
+        [("bg", t.bg), ("panel", t.panel), ("selection", over(t.selection, t.panel))];
+    // The active panel's border goes around the panel, never on the
+    // selection: that pair is never seen.
+    let rules: [(&'static str, f32); 9] = [
+        ("text", 4.5), ("muted", 4.5), ("faint", 4.5), ("accent", 4.5), ("selected_text", 4.5), ("error", 4.5),
+        ("border_active", 3.0), ("file_icon", 3.0), ("folder", 3.0),
+    ];
+    let mut out = Vec::new();
+    for (fg, needed) in rules {
+        let color = if fg == "folder" { t.folder_edge.unwrap_or(t.folder) } else { t.color(fg).unwrap_or(t.text) };
+        if color.a() != 255 {
+            continue;
+        }
+        for (bg, surface) in surfaces {
+            if surface.a() != 255 || (fg == "border_active" && bg == "selection") {
+                continue;
+            }
+            let ratio = contrast(color, surface);
+            if ratio < needed {
+                out.push(Shortfall { fg, bg, ratio, needed });
+            }
+        }
+    }
+    out
+}
+
+/// Colors used for custom painting.
 ///
 /// Built-in palette contrast (WCAG 2.2 AA) is checked for drawn pairs: text
-/// colours (`text`, `muted`, `faint`, `error`, `accent`) reach 4.5:1 on
+/// colors (`text`, `muted`, `faint`, `error`, `accent`) reach 4.5:1 on
 /// `panel`, `bg` and on a selected row; `border_active` and `accent` (cursor
 /// outline) reach 3:1 as non-text indicators, and so do icons (the light
 /// folder through its `folder_edge`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Theme {
     pub dark: bool,
     /// Window background (around the panels).
@@ -326,7 +557,7 @@ pub struct Theme {
     pub file_icon: Color32,
     pub error: Color32,
     /// Compare mode: new items, deleted items, and the cells that changed
-    /// (markers in these colours reach 3:1; rows and cells get light tints).
+    /// (markers in these colors reach 3:1; rows and cells get light tints).
     pub added: Color32,
     pub removed: Color32,
     pub changed: Color32,
@@ -340,12 +571,15 @@ impl Theme {
             panel: Color32::from_rgb(0x1a, 0x1d, 0x23),
             raised: Color32::from_rgb(0x22, 0x26, 0x2e),
             border: Color32::from_rgb(0x2a, 0x2e, 0x37),
-            border_active: Color32::from_rgb(0x42, 0x67, 0xab),
+            // A touch lighter than the original #4267ab, for 3:1 on popups.
+            border_active: Color32::from_rgb(0x49, 0x6f, 0xb3),
             disabled: Color32::from_rgb(0x4a, 0x4f, 0x5a),
             text: Color32::from_rgb(0xdc, 0xdf, 0xe5),
             muted: Color32::from_rgb(0xa1, 0xa5, 0xaf),
             faint: Color32::from_rgb(0x97, 0x9c, 0xa8),
-            accent: Color32::from_rgb(0x5b, 0x9b, 0xff),
+            // A touch lighter than the original #5b9bff, for 4.5:1 on the
+            // selection (as the other themes have).
+            accent: Color32::from_rgb(0x5d, 0x9d, 0xff),
             selection: Color32::from_rgba_unmultiplied(0x5b, 0x9b, 0xff, 0x30),
             selection_inactive: Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 0x12),
             selected_text: Color32::from_rgb(0x84, 0xb4, 0xff),
@@ -372,7 +606,9 @@ impl Theme {
             text: Color32::from_rgb(0x1f, 0x23, 0x2b),
             muted: Color32::from_rgb(0x5f, 0x66, 0x72),
             faint: Color32::from_rgb(0x61, 0x68, 0x73),
-            accent: Color32::from_rgb(0x0e, 0x5e, 0xf3),
+            // A touch darker than the original #0e5ef3, for 4.5:1 on the
+            // selection (as the other themes have).
+            accent: Color32::from_rgb(0x08, 0x5a, 0xef),
             // Opaque blue (hue 225°) rather than a translucent accent over
             // white, which came out as a pale cyan. Only drawn on white
             // surfaces (panel, palette), so opaque is equivalent.
@@ -388,6 +624,64 @@ impl Theme {
             removed: Color32::from_rgb(0xc7, 0x28, 0x28),
             changed: Color32::from_rgb(0x9a, 0x67, 0x00),
         }
+    }
+
+    /// The color of a theme file's key (`folder_edge`: when it has one).
+    pub fn color(&self, key: &str) -> Option<Color32> {
+        if key == "folder_edge" {
+            return self.folder_edge;
+        }
+        Some(match key {
+            "bg" => self.bg,
+            "panel" => self.panel,
+            "raised" => self.raised,
+            "border" => self.border,
+            "border_active" => self.border_active,
+            "disabled" => self.disabled,
+            "text" => self.text,
+            "muted" => self.muted,
+            "faint" => self.faint,
+            "accent" => self.accent,
+            "selection" => self.selection,
+            "selection_inactive" => self.selection_inactive,
+            "selected_text" => self.selected_text,
+            "hover" => self.hover,
+            "folder" => self.folder,
+            "file_icon" => self.file_icon,
+            "error" => self.error,
+            "added" => self.added,
+            "removed" => self.removed,
+            "changed" => self.changed,
+            _ => return None,
+        })
+    }
+
+    /// The color of a theme file's key, to change (not `folder_edge`,
+    /// which is optional).
+    pub fn color_mut(&mut self, key: &str) -> Option<&mut Color32> {
+        Some(match key {
+            "bg" => &mut self.bg,
+            "panel" => &mut self.panel,
+            "raised" => &mut self.raised,
+            "border" => &mut self.border,
+            "border_active" => &mut self.border_active,
+            "disabled" => &mut self.disabled,
+            "text" => &mut self.text,
+            "muted" => &mut self.muted,
+            "faint" => &mut self.faint,
+            "accent" => &mut self.accent,
+            "selection" => &mut self.selection,
+            "selection_inactive" => &mut self.selection_inactive,
+            "selected_text" => &mut self.selected_text,
+            "hover" => &mut self.hover,
+            "folder" => &mut self.folder,
+            "file_icon" => &mut self.file_icon,
+            "error" => &mut self.error,
+            "added" => &mut self.added,
+            "removed" => &mut self.removed,
+            "changed" => &mut self.changed,
+            _ => return None,
+        })
     }
 
     fn of(theme: egui::Theme, dark: &Theme, light: &Theme) -> Self {
@@ -421,10 +715,28 @@ impl Theme {
         v.window_corner_radius = CornerRadius::same(10);
         v.menu_corner_radius = CornerRadius::same(8);
         v.selection.bg_fill = self.selection;
+        // Links (a Fix, a Reset them) in the theme's accent, not egui's blue.
+        v.hyperlink_color = self.accent;
         v.selection.stroke = Stroke::new(1.0_f32, self.text);
         v.widgets.noninteractive.fg_stroke.color = self.text;
         v.widgets.noninteractive.bg_stroke.color = self.border;
         v.widgets.inactive.fg_stroke.color = self.text;
+        // egui's own buttons, menus and combo boxes as the dialogs' plain
+        // buttons are (`dialog::plain_fill`): no fill but under the pointer,
+        // the theme's border, its text. (`bg_fill` stays: scroll bars use it.)
+        let border = Stroke::new(1.0_f32, self.border);
+        let pressed = self.hover.lerp_to_gamma(self.text, 0.12);
+        v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        v.widgets.inactive.bg_stroke = border;
+        for (w, fill) in [
+            (&mut v.widgets.hovered, self.hover),
+            (&mut v.widgets.open, self.hover),
+            (&mut v.widgets.active, pressed),
+        ] {
+            w.weak_bg_fill = fill;
+            w.bg_stroke = border;
+            w.fg_stroke.color = self.text;
+        }
 
         style.text_styles.insert(TextStyle::Body, FontId::proportional(14.0));
         style.text_styles.insert(TextStyle::Button, FontId::proportional(14.0));
@@ -520,9 +832,11 @@ mod tests {
             let (a, b) = (luminance(a), luminance(b));
             (a.max(b) + 0.05) / (a.min(b) + 0.05)
         };
-        for id in [ThemeId::Graphite, ThemeId::Forest, ThemeId::NortonCommander, ThemeId::Sand, ThemeId::Mint] {
+        for id in ThemeId::ALL {
             let t = id.palette();
-            for (surface, bg) in [("background", t.bg), ("panel", t.panel), ("popup", t.raised), ("selection", t.selection)] {
+            // The selection as drawn: over the panel (Midnight's is translucent).
+            let selection = over(t.selection, t.panel);
+            for (surface, bg) in [("background", t.bg), ("panel", t.panel), ("popup", t.raised), ("selection", selection)] {
                 for (role, fg) in [
                     ("text", t.text), ("muted", t.muted), ("faint", t.faint),
                     ("accent", t.accent), ("selected text", t.selected_text), ("error", t.error),
@@ -535,11 +849,80 @@ mod tests {
                     ("folder outline", t.folder_edge.unwrap_or(t.folder)),
                     ("added", t.added), ("removed", t.removed), ("changed", t.changed),
                 ] {
+                    // The active panel's border is never drawn on the selection.
+                    if role == "active border" && surface == "selection" {
+                        continue;
+                    }
                     let ratio = contrast(fg, bg);
                     assert!(ratio >= 3.0, "{id:?}: {role} on {surface}: {ratio:.2}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn simple_editing_comes_close_to_the_built_in_themes() {
+        for id in ThemeId::ALL {
+            let t = id.palette();
+            let d = derive(&t, t.accent, t.bg);
+            assert!(contrast(d.selected_text, d.selection) >= 4.5, "{id:?}: selected text");
+            assert!(contrast(d.border_active, d.bg) >= 3.0, "{id:?}: active border");
+            if id == ThemeId::NortonCommander {
+                continue; // its cyan borders and white selection are its own
+            }
+            for key in ["panel", "raised", "border", "selection", "selected_text"] {
+                let (mine, theirs) = (d.color(key).unwrap(), t.color(key).unwrap());
+                if theirs.a() != 255 {
+                    continue;
+                }
+                assert!(distance(mine, theirs) < 0.06, "{id:?}: {key} {} vs {}", hex(mine), hex(theirs));
+            }
+            assert!(distance(d.border_active, t.border_active) < 0.09, "{id:?}: border_active");
+        }
+    }
+
+    #[test]
+    fn oklab_round_trips_and_fixes_keep_the_hue() {
+        for c in [Color32::from_rgb(0x85, 0x40, 0x0a), Color32::from_rgb(0x5b, 0x9b, 0xff), Color32::WHITE, Color32::BLACK] {
+            let back = from_lab(to_lab(c), 255);
+            for (a, b) in [(c.r(), back.r()), (c.g(), back.g()), (c.b(), back.b())] {
+                assert!(a.abs_diff(b) <= 1, "{} vs {}", hex(c), hex(back));
+            }
+        }
+        let bg = Color32::from_rgb(0x20, 0x37, 0x2b);
+        let fg = Color32::from_rgb(0x4d, 0x9d, 0x70);
+        let fixed = fix_contrast(fg, bg, 4.5);
+        assert!(contrast(fixed, bg) >= 4.5);
+        let (a, b) = (to_lab(fg), to_lab(fixed));
+        assert!((a.a.atan2(a.b) - b.a.atan2(b.b)).abs() < 0.1, "hue kept");
+        assert_eq!(fix_contrast(Color32::WHITE, bg, 4.5), Color32::WHITE, "already enough");
+        assert_eq!(over(Color32::from_rgba_unmultiplied(255, 255, 255, 0), bg), bg);
+    }
+
+    #[test]
+    fn theme_files_hold_only_what_differs_from_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.toml");
+        let mut choice = ThemeChoice::builtin(ThemeId::Sand);
+        choice.source = ThemeSource::File(path.clone());
+        choice.name = "Paper \"one\"".into();
+        let text = choice.to_toml(ThemeId::Sand);
+        assert!(!text.contains("[colors]"), "{text}");
+        choice.palette.accent = Color32::from_rgb(1, 2, 3);
+        choice.palette.hover = Color32::from_rgba_unmultiplied(0, 0, 0, 0x10);
+        choice.palette.folder_edge = None;
+        let text = choice.to_toml(ThemeId::Sand);
+        std::fs::write(&path, &text).unwrap();
+        let back = ThemeChoice::load(&path).unwrap();
+        assert_eq!(back.name, "Paper \"one\"");
+        assert_eq!(back.base, Some(ThemeId::Sand));
+        assert_eq!(back.palette, choice.palette, "{text}");
+        assert_eq!(text.matches(" = \"#").count(), 2, "accent and hover only: {text}");
+        assert!(text.contains("folder_edge = \"none\""), "{text}");
+        assert!(shortfalls(&ThemeId::Sand.palette()).is_empty());
+        let mut poor = ThemeId::Sand.palette();
+        poor.muted = poor.panel;
+        assert!(shortfalls(&poor).iter().any(|s| s.fg == "muted" && s.bg == "panel"));
     }
 
     #[test]

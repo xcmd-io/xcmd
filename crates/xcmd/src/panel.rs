@@ -1173,7 +1173,7 @@ impl Panel {
         }
 
         let painter = ui.painter().clone();
-        // Stroke drawn inside `outer` (egui centres strokes on the edge), so
+        // Stroke drawn inside `outer` (egui centers strokes on the edge), so
         // no part of the border can be clipped by the surrounding area.
         let border = if active { theme.border_active } else { theme.border };
         if !self.joined {
@@ -2082,7 +2082,7 @@ impl Panel {
         let row_rect = rect.shrink2(vec2(4.0, 1.0));
         let marked = name != UP_NAME && self.selected.contains(&name);
         // Compare mode: deleted items are tinted on the left, new ones on
-        // the right (the gutter's marker says it without colour).
+        // the right (the gutter's marker says it without color).
         if let Some(p) = &pair {
             let tint = match p.state {
                 State::Deleted if side == Side::Left => Some(theme.removed),
@@ -2148,7 +2148,7 @@ impl Panel {
             }
         }
         // The selection's bar: a shape, so being selected is not shown by
-        // colour only, and unlike the cursor's outline. Drawn over the cursor,
+        // color only, and unlike the cursor's outline. Drawn over the cursor,
         // so a selected item under the cursor still shows it is selected.
         if let Some((block, top, bottom)) = selection_edge {
             // 4 px: clearly thicker than the cursor's 1.5 px outline it covers.
@@ -2172,7 +2172,7 @@ impl Panel {
         let left = rect.left();
         let cy = rect.center().y;
         // Hidden and not-yet-confirmed rows are dimmed (still AA contrast);
-        // hidden ones are also italic so the cue does not rely on colour.
+        // hidden ones are also italic so the cue does not rely on color.
         let dim = hidden || stale;
         // Selected: accent text, inside the outlined block drawn above.
         let text_color = if marked { theme.selected_text } else if dim { theme.muted } else { theme.text };
@@ -2180,7 +2180,7 @@ impl Panel {
         let mut meta_font = self.file_font.clone();
         meta_font.size -= 1.0;
         // Compare mode: the cells that differ are highlighted, and the newer
-        // time is drawn in the text colour (the other in the usual muted one).
+        // time is drawn in the text color (the other in the usual muted one).
         let (size_col, time_col) = (compare::size_column(columns), compare::time_column(columns));
         let (size_differs, time_differs) = pair.as_ref().map_or((false, false), |p| (p.size_differs, p.time_differs));
         let newer_here = pair.as_ref().is_some_and(|p| p.newer == Some(side));
@@ -2229,7 +2229,7 @@ impl Panel {
             let Some(text) = cells.get(c).filter(|t| !t.is_empty()) else { return };
             let strong = newer_here && !marked && cell.col.is_some() && cell.col == time_col;
             let color = if strong { theme.text } else { meta_color };
-            // A cached folder size: dimmed, and italic (not by colour only).
+            // A cached folder size: dimmed, and italic (not by color only).
             let cached_size = cached.is_some() && cell.kind == ColumnType::Size;
             let color = if cached_size && !marked { color.gamma_multiply(0.75) } else { color };
             if cached_size {
@@ -2372,7 +2372,7 @@ impl Panel {
 }
 
 /// Compare mode: the pair's marker (− + ~ !) at the row's left edge, so its
-/// state shows without relying on colour.
+/// state shows without relying on color.
 fn gutter_marker(painter: &Painter, rect: Rect, pair: &Pair, theme: &Theme) {
     let y = rect.center().y;
     let marker = pair.state.marker();
@@ -2942,7 +2942,7 @@ fn outline_shapes(outer: Rect, attached: Option<(f32, f32)>, fill: Color32, stro
     let square = attached.is_some_and(|(x0, _)| x0 <= outer.left() + 0.5);
     let nw = if square { 0.0 } else { r };
     let corners = egui::epaint::CornerRadiusF32 { nw, ne: r, sw: r, se: r };
-    // The stroke is drawn inside `outer` (egui centres strokes on the line),
+    // The stroke is drawn inside `outer` (egui centers strokes on the line),
     // so no part of it can be clipped by the surrounding area.
     vec![egui::Shape::Rect(egui::epaint::RectShape::filled(outer, corners, fill)), border_shape(outer, attached, stroke)]
 }

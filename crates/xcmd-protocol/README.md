@@ -168,7 +168,7 @@ characters at most everywhere.
 
 **The plugin decides which columns exist.** xcmd knows a column only by its
 `key` (used for sorting and for the user's saved column settings) and its
-`type`, which decides how values are formatted, aligned, sorted and totalled.
+`type`, which decides how values are formatted, aligned, sorted and totaled.
 The user chooses which of them are shown, in what order and how wide; what
 the plugin declares is the default. Keep a column's `key` the same from one
 version of the plugin to the next, since saved settings refer to it (a
@@ -190,7 +190,7 @@ same: sizes as "1.2 MB", dates in local time.
 | exts     | For lazy columns: only files with these (lower-case) extensions | all     |
 | folders  | For lazy columns: folders have it too (`exts` is for files only) | false   |
 
-| type       | value sent                       | shown as / behaviour                          |
+| type       | value sent                       | shown as / behavior                          |
 |------------|----------------------------------|-----------------------------------------------|
 | `name`     | none (from the item's `n`)       | icon + name; without the extension while an `ext` column is shown |
 | `ext`      | none (derived from `n`)          | the part after the last dot; not for folders, dot-files (`.gitignore`) or a trailing dot |
@@ -503,7 +503,7 @@ upload requiring cleanup.
 
 Plugins advertising `write_compare` accept `write_compare_begin` followed by
 the same `write_chunk`, `write_commit`, and `write_abort` messages and
-acknowledgements as `write`:
+acknowledgments as `write`:
 
 ```json
 {"id":30,"op":"write_compare_begin","path":"/file","expected_size":3,"size":3}
@@ -561,7 +561,7 @@ that don't get smaller).
 Destination collisions fail; a missing target or a stale expected input
 fails the entire rewrite. `inputs` lists byte lengths in index order; the
 client sends their concatenated contents through `write_chunk`, with a
-`write_ready` acknowledgement after begin and each chunk, as for `write`.
+`write_ready` acknowledgment after begin and each chunk, as for `write`.
 Empty inputs need no chunks.
 
 ```json
@@ -926,7 +926,7 @@ optional and lets xcmd react to the kind of failure:
   not seen again are removed. The UI re-sorts at most ten times a second while
   loading.
 * Leaving a folder that is still loading sends `cancel`; the partial result
-  is kept in the cache (and labelled as partial when shown again).
+  is kept in the cache (and labeled as partial when shown again).
 * The user can also cancel any running `list` or `details` request from the
   background tasks popup in the status bar. xcmd stops routing its responses
   at once, so a plugin that finishes the request anyway does no harm.
