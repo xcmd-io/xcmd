@@ -40,6 +40,10 @@ pub const UP_NAME: &str = "..";
 /// Compare mode: how much further right the columns start, for the markers
 /// (the pair's state, then what comparing its contents found).
 const GUTTER: f32 = 20.0;
+/// The bar that scrolls the columns sideways, under the rows.
+const H_BAR_H: f32 = 10.0;
+/// How far ← / → scroll the columns.
+const H_SCROLL_STEP: f32 = 60.0;
 /// Middle-button autoscroll: moving this far from where the button went down
 /// turns a press into a drag (same as egui's click distance, so a drag never
 /// also counts as a middle-click).
@@ -276,6 +280,10 @@ pub struct Panel {
     scroll_to_cursor: bool,
     scroll_offset: f32,
     viewport_h: f32,
+    /// How far the columns are scrolled sideways (when they are wider than
+    /// the panel), and how far they can be (as of the last frame).
+    h_offset: f32,
+    h_max: f32,
     file_font: FontId,
     row_height: f32,
     last_refresh: Instant,
@@ -374,6 +382,8 @@ impl Panel {
             scroll_to_cursor: false,
             scroll_offset: 0.0,
             viewport_h: 0.0,
+            h_offset: 0.0,
+            h_max: 0.0,
             file_font: FontId::proportional(crate::fonts::DEFAULT_FILE_SIZE),
             row_height: ROW_H,
             last_refresh: Instant::now(),
@@ -1012,6 +1022,12 @@ impl Panel {
         self.move_cursor_keep_anchor(m);
     }
 
+    /// ← / →: scrolls the columns sideways (`dir` -1 or 1), when they are
+    /// wider than the panel.
+    pub fn scroll_columns(&mut self, dir: f32) {
+        self.h_offset = (self.h_offset + dir * H_SCROLL_STEP).clamp(0.0, self.h_max);
+    }
+
     fn move_cursor_keep_anchor(&mut self, m: Move) {
         let n = self.ui_len();
         if n == 0 {
@@ -1245,8 +1261,19 @@ impl Panel {
         let columns = self.listing.columns().clone();
         // Compare mode: room at the left for the rows' markers.
         let gutter = if self.compare.is_some() { GUTTER } else { 0.0 };
-        let layout = ColLayout::new(cols_rect.width() - gutter, &columns);
-        let layout = if gutter > 0.0 { layout.shifted(&vec![gutter; layout.cells.len()]) } else { layout };
+        let avail = cols_rect.width() - gutter;
+        let layout = ColLayout::new(avail, &columns);
+        // Wider than the panel: scrolled sideways (the wheel with Shift, a
+        // touchpad, ←/→, the bar under the rows).
+        self.h_max = (layout.content_width() - avail).max(0.0);
+        let over_list = hover && ui.rect_contains_pointer(Rect::from_min_max(cols_rect.min, pos2(outer.right(), outer.bottom() - FOOTER_H)));
+        if over_list && self.h_max > 0.0 {
+            let dx = ui.input(|i| i.smooth_scroll_delta.x);
+            self.h_offset -= dx;
+        }
+        self.h_offset = self.h_offset.clamp(0.0, self.h_max);
+        let dx = gutter - self.h_offset;
+        let layout = if dx != 0.0 { layout.shifted(&vec![dx; layout.cells.len()]) } else { layout };
         let (offsets, floating) = self.column_header(ui, idx, cols_rect, &layout, &columns, hover, theme, &mut actions);
         // While a header is moved, its column's values move with it and the
         // other columns' values slide aside with theirs.
@@ -1314,7 +1341,12 @@ impl Panel {
         }
 
         // Rows.
-        let list_rect = Rect::from_min_max(pos2(outer.left() + 1.0, cols_rect.bottom() + 1.0), pos2(outer.right() - 1.0, footer.top() - 1.0));
+        let mut list_rect = Rect::from_min_max(pos2(outer.left() + 1.0, cols_rect.bottom() + 1.0), pos2(outer.right() - 1.0, footer.top() - 1.0));
+        if self.h_max > 0.0 {
+            let bar = Rect::from_min_max(pos2(list_rect.left(), list_rect.bottom() - H_BAR_H), list_rect.max);
+            list_rect.max.y = bar.top();
+            self.h_scrollbar(ui, idx, bar, avail, gutter, theme);
+        }
         let n = self.ui_len();
         // A search whose items are no longer kept: where the button that
         // runs it again goes (drawn over the list, after it).
@@ -1427,6 +1459,40 @@ impl Panel {
         actions
     }
 
+    /// The bar under the rows that scrolls the columns sideways, when they
+    /// are wider than the panel (`avail` wide, after the `gutter`): drag its
+    /// thumb, or click beside it for a page.
+    fn h_scrollbar(&mut self, ui: &mut Ui, idx: usize, bar: Rect, avail: f32, gutter: f32, theme: &Theme) {
+        let track = Rect::from_min_max(pos2(bar.left() + gutter + 2.0, bar.top() + 2.0), pos2(bar.right() - 2.0, bar.bottom() - 2.0));
+        let max = self.h_max;
+        let content = avail + max;
+        let thumb_w = (track.width() * avail / content).max(24.0).min(track.width());
+        let travel = (track.width() - thumb_w).max(1.0);
+        let thumb_x = |offset: f32| track.left() + travel * offset / max;
+        let resp = ui.interact(bar, Id::unique(("xcmd-hbar", idx, self.uid)), Sense::click_and_drag());
+        if resp.dragged() {
+            self.h_offset += resp.drag_delta().x * max / travel;
+        } else if resp.clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let x = thumb_x(self.h_offset);
+                if p.x < x {
+                    self.h_offset -= avail;
+                } else if p.x > x + thumb_w {
+                    self.h_offset += avail;
+                }
+            }
+        }
+        self.h_offset = self.h_offset.clamp(0.0, max);
+        let thumb = Rect::from_min_size(pos2(thumb_x(self.h_offset), track.top()), vec2(thumb_w, track.height()));
+        let color = if resp.dragged() { theme.muted } else if resp.hovered() { theme.faint } else { theme.border };
+        ui.painter().rect_filled(thumb, track.height() / 2.0, color);
+        ui.ctx().accesskit_node_builder(resp.id, |b| {
+            b.set_role(accesskit::Role::ScrollBar);
+            b.set_label("Columns, scrolled sideways (← →)");
+            b.set_bounds(ak_rect(bar));
+        });
+    }
+
     /// The column header. Click a header to sort by it; drag it sideways to
     /// move the column; drag the gap beside it to resize the column (the
     /// gap belongs to the column on its side away from the name column, as
@@ -1493,7 +1559,8 @@ impl Panel {
             .filter_map(|g| {
                 let c = if g < name { g } else { g + 1 };
                 def_of(&cells[c]).filter(|d| can_resize(d))?;
-                Some((c, Rect::from_x_y_ranges(at(cells[g].x1)..=at(cells[g + 1].x0), cols_rect.y_range())))
+                let r = Rect::from_x_y_ranges(at(cells[g].x1)..=at(cells[g + 1].x0), cols_rect.y_range());
+                Some((c, r)).filter(|_| cols_rect.contains_rect(r))
             })
             .collect();
         let over = |r: &Rect| free && pointer.is_some_and(|p| r.contains(p)) && ui.rect_contains_pointer(*r);
@@ -1501,10 +1568,11 @@ impl Panel {
         // Where a header can be pressed: its own width (the gaps beside it
         // are the resize handles'), out to the panel's edge for the first
         // and the last.
+        // (Scrolled sideways, only the part within the header.)
         let hit = |c: usize| {
             let x0 = if c == 0 { cols_rect.left() } else { at(cells[c].x0) };
-            let x1 = if c + 1 == cells.len() { cols_rect.right() } else { at(cells[c].x1) };
-            Rect::from_x_y_ranges(x0..=x1, cols_rect.y_range())
+            let x1 = if c + 1 == cells.len() { cols_rect.right().max(at(cells[c].x1)) } else { at(cells[c].x1) };
+            Rect::from_x_y_ranges(x0..=x1, cols_rect.y_range()).intersect(cols_rect)
         };
         // A moved header follows the pointer (within the header row) and the
         // others slide aside to make room, as tabs do. It lands on the place
@@ -1632,7 +1700,7 @@ impl Panel {
                 offsets[c] = dx;
                 let (x0, x1) = (cell.x0 + dx, cell.x1 + dx);
                 if free && hover && resp.hovered() && cell.sortable && self.col_drag.is_none() && over_handle.is_none() {
-                    painter.rect_filled(highlight(x0, x1), 4.0, theme.hover);
+                    header_painter.rect_filled(highlight(x0, x1), 4.0, theme.hover);
                 }
                 label(cell, x0, x1);
             }
@@ -1676,7 +1744,7 @@ impl Panel {
         };
         if let Some((_, r)) = shown.and_then(|c| handles.iter().find(|(h, _)| *h == c)) {
             let color = if resizing { theme.border_active } else { theme.border };
-            painter.vline(r.center().x, r.top() + 4.0..=r.bottom() - 4.0, Stroke::new(2.0_f32, color));
+            header_painter.vline(r.center().x, r.top() + 4.0..=r.bottom() - 4.0, Stroke::new(2.0_f32, color));
         }
         if resizing || (over_handle.is_some() && self.col_drag.is_none()) {
             ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
@@ -1768,12 +1836,18 @@ impl Panel {
         }
         let Some(a) = self.autoscroll.filter(Autoscroll::scrolling) else { return 0.0 };
         let Some(p) = pos else { return 0.0 };
-        let d = p.y - a.origin.y;
-        let excess = (d.abs() - AUTOSCROLL_DEAD).max(0.0);
         // Slow and precise near the origin, fast further away.
-        let speed = (excess * 6.0 + excess * excess * 0.08).min(20_000.0);
+        let speed = |d: f32| {
+            let excess = (d.abs() - AUTOSCROLL_DEAD).max(0.0);
+            (excess * 6.0 + excess * excess * 0.08).min(20_000.0).copysign(d)
+        };
+        // Sideways too, when the columns are wider than the panel.
+        if self.h_max > 0.0 {
+            let dt = ui.input(|i| i.stable_dt).min(0.1);
+            self.h_offset = (self.h_offset + speed(p.x - a.origin.x) * dt).clamp(0.0, self.h_max);
+        }
         ui.ctx().request_repaint();
-        speed.copysign(d)
+        speed(p.y - a.origin.y)
     }
 
     /// Ends a held autoscroll on release (a plain click turns it sticky) and
@@ -1792,20 +1866,21 @@ impl Panel {
         if !a.scrolling() {
             return;
         }
-        let d = ui.input(|i| i.pointer.latest_pos()).map_or(0.0, |p| p.y - a.origin.y);
-        ui.ctx().set_cursor_icon(if d < -AUTOSCROLL_DEAD {
-            CursorIcon::ResizeNorth
-        } else if d > AUTOSCROLL_DEAD {
-            CursorIcon::ResizeSouth
+        let sideways = self.h_max > 0.0;
+        let d = ui.input(|i| i.pointer.latest_pos()).map_or(egui::Vec2::ZERO, |p| p - a.origin);
+        let d = if sideways { d } else { vec2(0.0, d.y) };
+        let still = d.x.abs() <= AUTOSCROLL_DEAD && d.y.abs() <= AUTOSCROLL_DEAD;
+        ui.ctx().set_cursor_icon(if still {
+            if sideways { CursorIcon::AllScroll } else { CursorIcon::ResizeVertical }
+        } else if d.y.abs() >= d.x.abs() {
+            if d.y < 0.0 { CursorIcon::ResizeNorth } else { CursorIcon::ResizeSouth }
+        } else if d.x < 0.0 {
+            CursorIcon::ResizeWest
         } else {
-            CursorIcon::ResizeVertical
+            CursorIcon::ResizeEast
         });
         let p = ui.ctx().layer_painter(LayerId::new(Order::Foreground, Id::unique(("xcmd-autoscroll", self.uid))));
-        let c = a.origin;
-        p.circle(c, 11.0, theme.panel, Stroke::new(1.0_f32, theme.muted));
-        p.circle_filled(c, 1.5, theme.muted);
-        triangle(&p, c - vec2(0.0, 5.5), false, theme.text);
-        triangle(&p, c + vec2(0.0, 5.5), true, theme.text);
+        autoscroll_marker(&p, a.origin, sideways, theme);
     }
 
     /// The quick search box, over the footer: the text typed, a caret, and
@@ -2452,9 +2527,9 @@ impl ColLayout {
 
     const PAD: f32 = 12.0;
     const GAP: f32 = 14.0;
-    /// The name column never gets narrower than this; other columns are
-    /// dropped (last declared first) to keep it.
-    const NAME_MIN: f32 = 160.0;
+    /// The name column never gets narrower than this; past it, the columns
+    /// are wider than the panel, which scrolls them sideways.
+    const NAME_MIN: f32 = 100.0;
 
     fn default_width(kind: ColumnType) -> f32 {
         match kind {
@@ -2470,19 +2545,16 @@ impl ColLayout {
         let defs = &columns.defs;
         let name_col = defs.iter().position(|c| c.kind == ColumnType::Name && c.visible);
         // Other visible columns, in declared order, with their widths.
-        let mut others: Vec<(usize, f32)> = defs
+        let others: Vec<(usize, f32)> = defs
             .iter()
             .enumerate()
             .filter(|(i, c)| c.visible && Some(*i) != name_col && c.kind != ColumnType::Name)
             .map(|(i, c)| (i, c.width.unwrap_or_else(|| Self::default_width(c.kind))))
             .collect();
-        let needed = |others: &[(usize, f32)]| {
-            2.0 * Self::PAD + Self::NAME_MIN + others.iter().map(|(_, w)| w + Self::GAP).sum::<f32>()
-        };
-        while !others.is_empty() && needed(&others) > width {
-            others.pop();
-        }
-        let name_w = (width - needed(&others) + Self::NAME_MIN).max(60.0);
+        let needed = 2.0 * Self::PAD + Self::NAME_MIN + others.iter().map(|(_, w)| w + Self::GAP).sum::<f32>();
+        // The room the others leave, but no less than its minimum: then
+        // the columns are wider than `width` (see `content_width`).
+        let name_w = (width - needed + Self::NAME_MIN).max(Self::NAME_MIN);
 
         // Lay out in declared order; the name column sits where the plugin put it
         // (first if the plugin declares no name column).
@@ -2505,6 +2577,11 @@ impl ColLayout {
         }
         let show_ext = cells.iter().any(|c| c.kind == ColumnType::Ext);
         ColLayout { cells, show_ext }
+    }
+
+    /// How wide the columns are, with the padding at both ends.
+    fn content_width(&self) -> f32 {
+        self.cells.last().map_or(0.0, |c| c.x1) + Self::PAD
     }
 }
 
@@ -2751,6 +2828,26 @@ pub(crate) fn spinner(p: &Painter, c: Pos2, r: f32, color: Color32, time: f64) {
 
 /// The sort order indicator of a column header (also the Find files dialog's
 /// dropdowns).
+/// Where middle-button autoscroll started (in the panels, the viewer and
+/// file comparison alike): a disc with a dot and arrows up and down, and
+/// left and right too when it also scrolls `sideways`.
+pub(crate) fn autoscroll_marker(p: &Painter, origin: Pos2, sideways: bool, theme: &Theme) {
+    let fg = theme.muted;
+    p.circle(origin, 11.0, theme.panel, Stroke::new(1.0_f32, fg));
+    let arrow = |dir: egui::Vec2| {
+        let tip = origin + dir * 8.0;
+        let side = vec2(-dir.y, dir.x) * 3.0;
+        p.add(Shape::convex_polygon(vec![tip, tip - dir * 3.5 + side, tip - dir * 3.5 - side], fg, Stroke::NONE));
+    };
+    arrow(vec2(0.0, -1.0));
+    arrow(vec2(0.0, 1.0));
+    if sideways {
+        arrow(vec2(-1.0, 0.0));
+        arrow(vec2(1.0, 0.0));
+    }
+    p.circle_filled(origin, 1.5, fg);
+}
+
 pub(crate) fn triangle(p: &Painter, c: Pos2, down: bool, color: Color32) {
     let (w, h) = (3.5, 2.5);
     let pts = if down {
@@ -2932,6 +3029,28 @@ fn border_shape(outer: Rect, attached: Option<(f32, f32)>, stroke: Stroke) -> eg
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_panels_scroll_columns_instead_of_dropping_them() {
+        let columns = Columns::new(vec![
+            ColumnDef::new("name", "Name", ColumnType::Name),
+            ColumnDef::new("ext", "Ext", ColumnType::Ext),
+            ColumnDef::new("size", "Size", ColumnType::Size),
+            ColumnDef::new("modified", "Modified", ColumnType::DateTime),
+        ]);
+        let name_w = |l: &ColLayout| l.cells.iter().find(|c| c.kind == ColumnType::Name).map(|c| c.x1 - c.x0).unwrap();
+        // Room enough: Name takes what the others leave; nothing to scroll.
+        let wide = ColLayout::new(800.0, &columns);
+        assert_eq!(wide.cells.len(), 4);
+        assert!(name_w(&wide) > ColLayout::NAME_MIN);
+        assert!((wide.content_width() - 800.0).abs() < 0.5);
+        // Too narrow: every column stays, Name at its minimum, wider than the panel.
+        let narrow = ColLayout::new(250.0, &columns);
+        assert_eq!(narrow.cells.len(), 4, "no column is dropped");
+        assert_eq!(name_w(&narrow), ColLayout::NAME_MIN);
+        assert!(narrow.content_width() > 250.0);
+        assert!(narrow.show_ext);
+    }
     use xcmd_protocol::{ColumnDef, Entry, Kind};
 
     fn panel_with(names: &[&str]) -> Panel {

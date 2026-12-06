@@ -3007,7 +3007,8 @@ impl Viewer {
         let mut shown: Vec<u64> = lines.iter().map(|l| l.row).collect();
         shown.dedup();
         self.syntax.prepare(doc, &shown, want);
-        self.autoscroll(ui, p, content, !self.wrap, theme);
+        // Sideways only when there is somewhere to go (the bar is shown).
+        self.autoscroll(ui, p, content, self.hbar, theme);
         self.text_mouse(ui, content, char_w, &lines, &lays);
         self.a11y_text(ui, content, char_w, &lines, &lays);
         // Read ahead: a block before and after what is on screen.
@@ -3308,21 +3309,8 @@ impl Viewer {
         }
         ui.ctx().request_repaint();
 
-        // Where it was pressed: a disc with arrows; the pointer shows the way.
-        let fg = theme.muted;
-        p.circle(origin, 11.0, theme.panel, Stroke::new(1.0_f32, fg));
-        let arrow = |dir: Vec2| {
-            let tip = origin + dir * 8.0;
-            let side = vec2(-dir.y, dir.x) * 3.0;
-            p.add(egui::Shape::convex_polygon(vec![tip, tip - dir * 3.5 + side, tip - dir * 3.5 - side], fg, Stroke::NONE));
-        };
-        arrow(vec2(0.0, -1.0));
-        arrow(vec2(0.0, 1.0));
-        if sideways {
-            arrow(vec2(-1.0, 0.0));
-            arrow(vec2(1.0, 0.0));
-        }
-        p.circle_filled(origin, 1.5, fg);
+        // Where it was pressed (as in the panels); the pointer shows the way.
+        crate::panel::autoscroll_marker(p, origin, sideways, theme);
         let icon = if d.length() <= AUTO_STILL {
             if sideways {
                 CursorIcon::AllScroll

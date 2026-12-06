@@ -444,7 +444,8 @@ moves a byte at a time; what is copied are the hex digits (`41 42 FF`), or
 the text when the selection was made in the characters' column. `Esc`
 drops the selection, and pressed again closes the viewer. The wheel, the
 scrollbar and `Ctrl+↑ ↓` scroll without moving the cursor; `Shift`+wheel
-scrolls lines that aren't wrapped sideways. So does the middle button: held
+scrolls lines that aren't wrapped sideways. So does the middle button (sideways
+only while there is the horizontal scrollbar): held
 and moved away from where it was pressed, it scrolls that way, faster the
 further the mouse goes, until it is let go; clicked without moving, it keeps
 scrolling until the next click or key (`Esc` only stops it). It does the
@@ -910,9 +911,11 @@ Free (on Windows), SFTP's connections Address and Server key (trusted yet or
 not), S3's profiles Region and Endpoint. Names are
 shown without their extension while the Ext column is visible; folders and
 dot-files are never split. Click a column header to sort by it, or use the
-palette's "Sort by …" commands. When a panel is too narrow, columns are
-dropped from the end and the Name column keeps at least 160 px, showing full
-names again if Ext was dropped. See [the protocol](crates/xcmd-protocol/README.md#columns).
+palette's "Sort by …" commands. When a panel gets narrower, the Name column
+gives up its room first, down to 100 px; past that the columns are wider than
+the panel and scroll sideways, with a bar under the rows: the wheel with
+`Shift`, a touchpad, `←` / `→` (as in Total Commander) or the bar. Columns
+never disappear on their own. See [the protocol](crates/xcmd-protocol/README.md#columns).
 
 You choose which columns are shown, in what order and how wide:
 
@@ -1655,6 +1658,7 @@ commit errors may require inspecting the source.
 | `Ctrl+Shift+P`, `Ctrl+P`, `F1` | Command palette             |
 | `↑ ↓ PgUp PgDn Home End`    | Move                           |
 | `Ctrl+Home`, `Ctrl+End`     | First / last item              |
+| `←` / `→`                   | Scroll the columns sideways, when wider than the panel |
 | `Enter`, double-click | Open folder, or file with its default app |
 | `Ctrl+PgDn` | Open folder, or browse a file with a matching container plugin |
 | `Backspace`, `Ctrl+PgUp`, `Alt+↑`  | Parent folder (`Alt+↑` not in compare mode) |
@@ -1721,7 +1725,8 @@ cancel any of them. A folder whose
 read was cancelled keeps what was read so far; `Ctrl+R` reads it again.
 
 Hold the mouse wheel button over a list and move the mouse up or down to
-scroll; the further from the starting point, the faster. A middle-click that
+scroll, or sideways when the columns are wider than the panel (there is a
+scrollbar under the rows); the further from the starting point, the faster. A middle-click that
 is not on a folder starts autoscroll that keeps going without holding the
 button; any click, key or wheel turn stops it.
 

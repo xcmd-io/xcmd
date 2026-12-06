@@ -7047,6 +7047,7 @@ impl XcmdApp {
             let Some(action) = action else { continue };
             match action {
                 KeyAction::Move(m) => self.panel_mut(a).move_cursor(m),
+                KeyAction::ScrollColumns(dir) => self.panel_mut(a).scroll_columns(dir),
                 KeyAction::Extend(m) => self.panel_mut(a).extend(m),
                 KeyAction::Toggle(advance) => {
                     let p = self.panel_mut(a);
@@ -8231,6 +8232,8 @@ fn drag_label(ctx: &egui::Context, d: &DragItems, theme: &Theme) {
 
 enum KeyAction {
     Move(Move),
+    /// ← / →: the columns scrolled sideways (-1 / 1), if wider than the panel.
+    ScrollColumns(f32),
     /// Shift+movement: move and select the range.
     Extend(Move),
     /// Insert (true: also move down) / Space.
@@ -8558,6 +8561,9 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
         Key::PageDown => M(Move::PageDown),
         Key::Home => M(Move::Home),
         Key::End => M(Move::End),
+        // As in Total Commander, when the columns don't fit.
+        Key::ArrowLeft => KeyAction::ScrollColumns(-1.0),
+        Key::ArrowRight => KeyAction::ScrollColumns(1.0),
         _ => return None,
     })
 }
@@ -11625,6 +11631,8 @@ mod key_tests {
         assert!(matches!(key_action(Key::ArrowLeft, alt), Some(KeyAction::Run(CommandId::Back))));
         assert!(matches!(key_action(Key::ArrowRight, alt), Some(KeyAction::Run(CommandId::Forward))));
         assert!(matches!(key_action(Key::ArrowLeft, ctrl()), Some(KeyAction::Run(CommandId::FolderToLeft))));
+        assert!(matches!(key_action(Key::ArrowLeft, none), Some(KeyAction::ScrollColumns(d)) if d < 0.0));
+        assert!(matches!(key_action(Key::ArrowRight, none), Some(KeyAction::ScrollColumns(d)) if d > 0.0));
         assert!(matches!(key_action(Key::ArrowRight, ctrl()), Some(KeyAction::Run(CommandId::FolderToRight))));
         assert!(matches!(key_action(Key::Tab, none), Some(KeyAction::Run(CommandId::SwitchPanel))));
         assert!(matches!(key_action(Key::Num9, ctrl()), Some(KeyAction::Run(CommandId::GoToTab(9)))));

@@ -212,11 +212,9 @@ columns need `"folders":true`. Examples: the local plugin on Windows declares
 Name, Label, Type, Size and Free for its drives, with only Type inline; SFTP,
 Name, Address and Server key; S3, Name, Region and Endpoint.
 
-Unknown types are shown as text. When a panel is too narrow, columns are
-dropped from the end of the list (in the user's order); the name column
-always stays at least 160 points wide and can't be hidden. If the `ext`
-column is dropped, names are shown in full again.
-Folders always sort before files.
+Unknown types are shown as text. The name column takes the room the others
+leave, at least 100 points, and can't be hidden; when the columns are wider
+than the panel, it scrolls them sideways. Folders always sort before files.
 
 ### `list` — read a directory
 
