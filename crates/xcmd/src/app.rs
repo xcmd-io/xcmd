@@ -2177,7 +2177,7 @@ impl XcmdApp {
     /// Ctrl+Up / middle-click: the folder under the cursor in a new tab.
     fn open_in_new_tab(&mut self, side: usize, switch_to: bool) {
         if self.panel(side).plugin == BOOKMARKS {
-            return self.open_bookmark_row(side, true);
+            return self.open_bookmark_row(side, Some(switch_to));
         }
         let p = self.panel(side);
         if matches!(p.item(p.cursor), Some(Item::Up)) && p.listing.path == p.sep {
@@ -2199,7 +2199,7 @@ impl XcmdApp {
 
     fn open_at_cursor(&mut self, idx: usize) {
         if self.panel(idx).plugin == BOOKMARKS {
-            return self.open_bookmark_row(idx, false);
+            return self.open_bookmark_row(idx, None);
         }
         if self.compare_open(idx) {
             return;
@@ -3634,17 +3634,22 @@ impl XcmdApp {
 
     /// Shows bookmark `i` in the current tab of `side`.
     fn open_bookmark(&mut self, side: usize, i: usize) {
-        self.open_bookmark_in(side, i, false);
+        self.open_bookmark_in(side, i, None);
     }
 
     /// Shows bookmark `i` in the current tab of `side`, or in a new one.
-    fn open_bookmark_in(&mut self, side: usize, i: usize, new_tab: bool) {
+    /// `new_tab`: `None` goes there in this tab; `Some(switch_to)` opens a
+    /// new tab, switched to or left in the background.
+    fn open_bookmark_in(&mut self, side: usize, i: usize, new_tab: Option<bool>) {
         let Some(row) = self.bookmark_rows().into_iter().nth(i) else { return };
         match (row.plugin, row.unavailable) {
             (_, Some(why)) => self.toast(why),
             (Some(plugin), None) => {
                 self.active = side;
-                self.select_plugin_place(side, plugin, row.path, new_tab);
+                match new_tab {
+                    Some(switch_to) => self.new_tab_for_plugin(side, plugin, row.path, None, switch_to, false),
+                    None => self.select_plugin_place(side, plugin, row.path, false),
+                }
             }
             (None, None) => {}
         }
@@ -3657,7 +3662,7 @@ impl XcmdApp {
 
     /// Enter (or a middle-click) in the Bookmarks location: goes to the
     /// bookmark at the cursor, in this tab (or a new one).
-    fn open_bookmark_row(&mut self, side: usize, new_tab: bool) {
+    fn open_bookmark_row(&mut self, side: usize, new_tab: Option<bool>) {
         if let Some(i) = self.bookmark_at_cursor(side) {
             self.open_bookmark_in(side, i, new_tab);
         }
@@ -3741,8 +3746,8 @@ impl XcmdApp {
     /// anywhere else (moving, selecting, tabs…).
     fn run_in_bookmarks(&mut self, ctx: &egui::Context, side: usize, cmd: CommandId) -> bool {
         match cmd {
-            CommandId::Open => self.open_bookmark_row(side, false),
-            CommandId::OpenInNewTab => self.open_bookmark_row(side, true),
+            CommandId::Open => self.open_bookmark_row(side, None),
+            CommandId::OpenInNewTab => self.open_bookmark_row(side, Some(true)),
             CommandId::Rename => {
                 if let Some(i) = self.bookmark_at_cursor(side) {
                     self.ask_edit_bookmark(ctx, i);
@@ -11778,7 +11783,7 @@ mod key_tests {
         app.run(&ctx, CommandId::NextChangedFile);
         assert_eq!(app.settings.bookmarks[0].plugin, "s3", "and back down");
         // A bookmark: its place, in this tab; Alt+← comes back.
-        app.open_bookmark_in(0, app.bookmark_by_row("src").unwrap(), false);
+        app.open_bookmark_in(0, app.bookmark_by_row("src").unwrap(), None);
         finish_requests(&mut app);
         assert_eq!(app.panel(0).plugin, S3);
         app.go_history(0, true);
