@@ -1444,6 +1444,16 @@ whose text adds terms get a full copy. CI generates them for pull requests too,
 so a new dependency whose license isn't in `accepted` (or can't be identified)
 fails the build; accept the license or add a `clarify` entry in `about.toml`.
 
+Settings → **Plugins** lists every plugin with its icon, name and version:
+Local files, SFTP, Amazon S3, and the archive plugins (asked when the section
+is first shown). Each is **Ready**, **Not installed** (with the file to put
+next to xcmd) or **Failed** (with why); one that can't change anything says
+**Read only**. A failed plugin has **Restart** (Local files, SFTP, S3): it is
+started again, its tabs are read again, and the drive menu asks it for its
+places when next opened. Tabs of a failed plugin offer **Restart the plugin**
+under their error too. A failed archive plugin has **Check again**, and is
+tried again anyway with the next archive opened.
+
 ### SFTP plugin
 
 Build the standalone plugin alongside xcmd (use the same debug/release
@@ -1738,6 +1748,10 @@ in preparing these unsupported edits leave the original archive unchanged;
 commit errors may require inspecting the source.
 
 ## Keys
+
+On macOS, `Cmd` takes the place of `Ctrl` in these keys, except for the
+terminal's ``Ctrl+` `` and `Ctrl+O`, which use Control there too. Settings →
+**Keyboard** lists them by group, as they are pressed on your system.
 
 | Key                         | Action                         |
 |-----------------------------|--------------------------------|

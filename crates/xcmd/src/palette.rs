@@ -187,6 +187,51 @@ pub struct Command {
     pub keys: &'static str,
 }
 
+impl Command {
+    /// Its keys as they are pressed on this system: on macOS, Cmd where the
+    /// list says Ctrl (egui's command key), except for the terminal's, which
+    /// take Control there too.
+    pub fn shown_keys(&self) -> std::borrow::Cow<'static, str> {
+        shown_keys(self.id, self.keys)
+    }
+
+    /// Where the Keyboard settings list it (see [`SHORTCUT_GROUPS`]).
+    pub fn group(&self) -> usize {
+        use CommandId as C;
+        match self.id {
+            C::Open | C::OpenContainer | C::GoUp | C::GoTo | C::GoHome | C::Back | C::Forward | C::Refresh
+            | C::Bookmarks | C::ToggleBookmark | C::DrivesLeft | C::DrivesRight => 0,
+            C::Copy | C::Move | C::CopyHere | C::MoveHere | C::Pack | C::CalcSizes | C::CopyToClipboard
+            | C::CutToClipboard | C::Paste | C::Edit | C::EditNew | C::NewFolder | C::Rename | C::MultiRename
+            | C::UndoMultiRename | C::Delete | C::DeletePermanently => 1,
+            C::SelectAll | C::DeselectAll | C::InvertSelection | C::SelectPattern | C::DeselectPattern => 2,
+            C::Search | C::RegexSearch | C::Filter | C::ClearFilter | C::FindFiles | C::RevealItem => 3,
+            C::NewTab | C::OpenInNewTab | C::CloseTab | C::ReopenTab | C::NextTab | C::PrevTab | C::MoveTabLeft
+            | C::MoveTabRight | C::MoveTabToOtherPanel => 4,
+            C::SwitchPanel | C::FolderToLeft | C::FolderToRight | C::SwapPanels | C::MirrorPanel | C::ToggleHidden => 5,
+            C::View | C::QuickView | C::CompareFiles | C::CompareFilesInPanels | C::Compare | C::NextChangedFile
+            | C::PrevChangedFile => 6,
+            C::ToggleTerminal | C::ExpandTerminal | C::RestartTerminal => 7,
+            _ => 8,
+        }
+    }
+}
+
+/// The Keyboard settings' groups, in order (see [`Command::group`]).
+pub const SHORTCUT_GROUPS: [&str; 9] =
+    ["Navigation", "Files", "Selection", "Search and filter", "Tabs", "Panels", "View and compare", "Terminal", "Window"];
+
+/// `keys` of command `id` as they are pressed on this system (see
+/// [`Command::shown_keys`]).
+fn shown_keys(id: CommandId, keys: &'static str) -> std::borrow::Cow<'static, str> {
+    let control_too = matches!(id, CommandId::ToggleTerminal | CommandId::ExpandTerminal);
+    if cfg!(target_os = "macos") && !control_too && keys.contains("Ctrl") {
+        keys.replace("Ctrl", "Cmd").into()
+    } else {
+        keys.into()
+    }
+}
+
 /// A command made at run time (e.g. "Sort by version" from a plugin column).
 pub struct DynCommand {
     pub id: CommandId,
@@ -214,8 +259,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::GoUp, title: "Go to parent folder", keys: "Backspace, Ctrl+PgUp" },
     Command { id: CommandId::GoTo, title: "Go to path…", keys: "Ctrl+L" },
     Command { id: CommandId::GoHome, title: "Go to home folder", keys: "" },
-    Command { id: CommandId::Back, title: "Back (previous folder)", keys: "Alt+←, mouse back button" },
-    Command { id: CommandId::Forward, title: "Forward", keys: "Alt+→, mouse forward button" },
+    Command { id: CommandId::Back, title: "Back (previous folder)", keys: "Alt+←, Mouse back" },
+    Command { id: CommandId::Forward, title: "Forward", keys: "Alt+→, Mouse forward" },
     Command { id: CommandId::Refresh, title: "Refresh", keys: "Ctrl+R" },
     Command { id: CommandId::Copy, title: "Copy to other panel…", keys: "F5" },
     Command { id: CommandId::Move, title: "Move to other panel…", keys: "F6" },
@@ -278,8 +323,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::SetTheme(ThemeMode::System), title: "Theme: follow system", keys: "" },
     Command { id: CommandId::SetTheme(ThemeMode::Light), title: "Theme: light", keys: "" },
     Command { id: CommandId::SetTheme(ThemeMode::Dark), title: "Theme: dark", keys: "" },
-    Command { id: CommandId::ZoomIn, title: "Zoom in (larger text)", keys: "Ctrl++, Ctrl+wheel" },
-    Command { id: CommandId::ZoomOut, title: "Zoom out (smaller text)", keys: "Ctrl+-, Ctrl+wheel" },
+    Command { id: CommandId::ZoomIn, title: "Zoom in (larger text)", keys: "Ctrl++, Ctrl+Mouse wheel" },
+    Command { id: CommandId::ZoomOut, title: "Zoom out (smaller text)", keys: "Ctrl+-, Ctrl+Mouse wheel" },
     Command { id: CommandId::ZoomReset, title: "Reset zoom", keys: "Ctrl+0" },
     Command { id: CommandId::OpenSettings, title: "Settings…", keys: "Ctrl+," },
     Command { id: CommandId::DownloadUpdate, title: "Download update", keys: "" },
@@ -365,9 +410,13 @@ impl Palette {
             return None;
         }
 
+        // The keys as pressed on this system (Cmd on macOS), kept for the
+        // entries to borrow.
+        let shown: Vec<std::borrow::Cow<'static, str>> = COMMANDS.iter().map(Command::shown_keys).collect();
         let all: Vec<Entry<'_>> = COMMANDS
             .iter()
-            .map(|c| Entry { id: c.id, title: c.title, keys: c.keys })
+            .zip(&shown)
+            .map(|(c, keys)| Entry { id: c.id, title: c.title, keys: keys.as_ref() })
             .chain(extra.iter().map(|d| Entry { id: d.id, title: &d.title, keys: "" }))
             .collect();
         let matches: Vec<(usize, Vec<usize>)> = match self.mode {

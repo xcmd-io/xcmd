@@ -15,6 +15,10 @@ struct Provider {
     rules: ContainerRules,
     /// The version it reported in `hello`, if any.
     version: Option<String>,
+    /// Its name, and whether it can only read (no operation that changes
+    /// anything), as it reported them.
+    name: String,
+    read_only: bool,
 }
 
 impl Provider {
@@ -45,7 +49,7 @@ impl Provider {
 /// The bundled container providers (or their standalone overrides) and
 /// standalone container-capable plugins, with what they advertise; and
 /// why any of them couldn't be asked.
-fn providers(cancelled: &AtomicBool) -> io::Result<(Vec<Provider>, Vec<String>)> {
+fn providers(cancelled: &AtomicBool) -> io::Result<(Vec<Provider>, Vec<(String, String)>)> {
     let exe = std::env::current_exe()?;
     let directory = exe
         .parent()
@@ -82,7 +86,8 @@ pub fn find(name: &str, prefix: &[u8], cancelled: &AtomicBool) -> io::Result<(St
     let (providers, failures) = providers(cancelled)?;
     let provider = choose(&providers, name, prefix).map_err(|error| {
         if error.kind() == io::ErrorKind::Unsupported && !failures.is_empty() {
-            io::Error::new(error.kind(), format!("{error}; {}", failures.join("; ")))
+            let messages: Vec<&str> = failures.iter().map(|(_, m)| m.as_str()).collect();
+            io::Error::new(error.kind(), format!("{error}; {}", messages.join("; ")))
         } else {
             error
         }
@@ -174,7 +179,7 @@ fn choose_creator<'a>(providers: &'a [Provider], name: &str) -> io::Result<&'a P
 fn discover(
     commands: Vec<(String, PathBuf, Vec<String>)>,
     cancelled: &AtomicBool,
-) -> io::Result<(Vec<Provider>, Vec<String>)> {
+) -> io::Result<(Vec<Provider>, Vec<(String, String)>)> {
     let mut providers = Vec::new();
     let mut failures = Vec::new();
     for (key, executable, args) in commands {
@@ -196,7 +201,7 @@ fn discover(
             Err(error) => {
                 let message = format!("Cannot inspect plugin {key}: {error}");
                 eprintln!("xcmd: {message}");
-                failures.push(message);
+                failures.push((key, message));
                 continue;
             }
         };
@@ -204,6 +209,8 @@ fn discover(
             continue;
         };
         let version = host.info.version.clone();
+        let name = host.info.name.clone();
+        let read_only = !host.info.ops.iter().any(|o| changes(o));
         if !rules.is_valid() {
             return Err(io::Error::other(format!(
                 "Container plugin {key} advertised invalid rules"
@@ -215,9 +222,79 @@ fn discover(
             args,
             rules,
             version,
+            name,
+            read_only,
         });
     }
     Ok((providers, failures))
+}
+
+/// Whether operation `name` changes anything (a plugin with none of these
+/// is read only).
+pub fn changes(name: &str) -> bool {
+    use xcmd_protocol::op;
+    [op::WRITE, op::CONTAINER_REWRITE, op::MKDIR, op::RENAME, op::RENAMES, op::DELETE, op::TRASH, op::COPY, op::MOVE]
+        .contains(&name)
+}
+
+/// An archive plugin as Settings lists it: its key, and what it reported
+/// (`Ok`) or why it couldn't be asked (`Err`).
+#[derive(Clone, Debug)]
+pub struct Inspected {
+    pub key: String,
+    pub result: Result<About, String>,
+}
+
+/// What an archive plugin reported about itself.
+#[derive(Clone, Debug)]
+pub struct About {
+    pub name: String,
+    pub version: Option<String>,
+    pub read_only: bool,
+}
+
+static INSPECTED: std::sync::Mutex<Option<Arc<Vec<Inspected>>>> = std::sync::Mutex::new(None);
+static INSPECTING: AtomicBool = AtomicBool::new(false);
+
+/// The archive plugins, each asked what it is (in the background, from the
+/// first call, and again after [`inspect_again`]); `None` until they have
+/// answered.
+pub fn inspected() -> Option<Arc<Vec<Inspected>>> {
+    if let Some(found) = INSPECTED.lock().ok()?.clone() {
+        return Some(found);
+    }
+    if !INSPECTING.swap(true, Ordering::AcqRel) {
+        std::thread::spawn(|| {
+            let found = match providers(&AtomicBool::new(false)) {
+                Ok((providers, failures)) => {
+                    let mut all: Vec<Inspected> = providers
+                        .into_iter()
+                        .map(|p| Inspected {
+                            key: p.key,
+                            result: Ok(About { name: p.name, version: p.version, read_only: p.read_only }),
+                        })
+                        .chain(failures.into_iter().map(|(key, message)| Inspected { key, result: Err(message) }))
+                        .collect();
+                    all.sort_by(|a, b| a.key.cmp(&b.key));
+                    all
+                }
+                Err(error) => vec![Inspected { key: "archives".into(), result: Err(error.to_string()) }],
+            };
+            if let Ok(mut slot) = INSPECTED.lock() {
+                *slot = Some(Arc::new(found));
+            }
+            INSPECTING.store(false, Ordering::Release);
+        });
+    }
+    None
+}
+
+/// Forgets what the archive plugins said: the next [`inspected`] asks them
+/// again (Settings' Check again, for one that failed).
+pub fn inspect_again() {
+    if let Ok(mut slot) = INSPECTED.lock() {
+        *slot = None;
+    }
 }
 
 fn standalone_providers(directory: &Path) -> io::Result<Vec<(String, PathBuf, Vec<String>)>> {
@@ -286,6 +363,8 @@ mod tests {
             executable: PathBuf::from(key),
             args: Vec::new(),
             version: None,
+            name: key.into(),
+            read_only: false,
             rules: ContainerRules {
                 extensions: vec![ext.into()],
                 signatures: vec![xcmd_protocol::ContainerSignature { offset: 0, bytes: prefix.into() }],
@@ -382,6 +461,8 @@ mod tests {
             executable: PathBuf::from("tar"),
             args: Vec::new(),
             version: None,
+            name: "tar".into(),
+            read_only: false,
             rules: xcmd_plugin_tar::plugin_info().container.unwrap(),
         };
         let zip = provider("zip", "zip", "504b0304");
@@ -401,6 +482,8 @@ mod tests {
             executable: PathBuf::from("rar"),
             args: Vec::new(),
             version: None,
+            name: "rar".into(),
+            read_only: false,
             rules: xcmd_plugin_rar::plugin_info().container.unwrap(),
         };
         let zip = provider("zip", "zip", "504b0304");
@@ -467,7 +550,7 @@ mod tests {
         assert_eq!(providers.len(), 1);
         assert_eq!(choose(&providers, "archive.zip", b"").unwrap().key, "container");
         assert_eq!(failures.len(), 1);
-        assert!(failures[0].contains("fail"), "{failures:?}");
+        assert!(failures[0].1.contains("fail"), "{failures:?}");
     }
 
     #[test]

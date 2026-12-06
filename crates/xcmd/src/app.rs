@@ -1265,7 +1265,7 @@ impl XcmdApp {
         let running = (0..self.hosts.len().min(self.plugin_keys.len()))
             .find_map(|j| if self.plugin_keys[j] == key { self.hosts[j].as_ref() } else { None });
         match (running, key) {
-            (_, "zip") => crate::tabs::RootIcon::Archive,
+            (_, "zip" | "tar" | "gz" | "xz" | "7z" | "rar") => crate::tabs::RootIcon::Archive,
             (_, "bookmarks") => crate::tabs::RootIcon::Bookmark,
             (Some(host), _) => crate::tabs::RootIcon::from_name(host.info.root_icon.as_deref()),
             (None, "s3") => crate::tabs::RootIcon::Bucket,
@@ -1340,6 +1340,56 @@ impl XcmdApp {
                 why.as_deref() != Some("isn't installed") || self.settings.columns.contains_key(key) || *key == shown
             })
             .collect()
+    }
+
+    /// Starts plugin `plugin` (Local files, S3 or SFTP) again after it
+    /// failed to start or stopped: as at startup; then its tabs are read
+    /// again (the others when first shown), and the drive menu asks it for
+    /// its places when next opened.
+    fn restart_plugin(&mut self, plugin: usize) {
+        if !matches!(plugin, LOCAL | S3 | SFTP) || self.hosts[plugin].is_some() {
+            return;
+        }
+        let key = self.plugin_keys[plugin].clone();
+        let name = self.plugin_name(&key);
+        let command = if plugin == LOCAL { local_plugin_command() } else { standalone_plugin_command(&key) };
+        let Some(command) = command else {
+            let message = format!("The {name} plugin isn't installed");
+            self.plugin_errors[plugin] = Some(message.clone());
+            return self.toast(message);
+        };
+        let host = match PluginHost::spawn(command, self.waker.clone()) {
+            Ok(host) => host,
+            Err(e) => {
+                let message = format!("Could not start the {name} plugin: {e}");
+                self.plugin_errors[plugin] = Some(message.clone());
+                return self.toast(message);
+            }
+        };
+        let info = host.info.clone();
+        self.columns[plugin] = Arc::new(plugin_columns(&self.settings, &key, info.columns.clone(), None));
+        self.hosts[plugin] = Some(Arc::new(host));
+        self.plugin_errors[plugin] = None;
+        let mut shown = Vec::new();
+        for (si, side) in self.sides.iter_mut().enumerate() {
+            let current = side.current;
+            for (ti, p) in side.tabs.iter_mut().enumerate() {
+                if p.plugin != plugin {
+                    continue;
+                }
+                p.set_plugin_info(&info);
+                p.sep = info.sep.clone();
+                if ti == current {
+                    shown.push((si, ti, p.listing.path.clone(), p.cursor_name()));
+                } else {
+                    p.needs_load = true;
+                }
+            }
+        }
+        for (si, ti, path, cursor) in shown {
+            self.navigate_tab(si, ti, path, cursor);
+        }
+        self.toast(format!("The {name} plugin started again"));
     }
 
     /// Applies a change made in the Columns setting.
@@ -7341,14 +7391,25 @@ impl XcmdApp {
             return;
         }
         self.refresh_themes(ctx, false);
-        let plugins = [LOCAL, S3, SFTP].into_iter().map(|index| {
+        // The plugins xcmd starts itself (the archive plugins, Settings asks).
+        let plugins = [LOCAL, SFTP, S3].into_iter().map(|index| {
+            let key = self.plugin_keys[index].clone();
             let host = self.hosts[index].as_ref();
+            let status = match (host, &self.plugin_errors[index]) {
+                (_, Some(error)) => crate::settings_dlg::PluginStatus::Failed(error.clone()),
+                (Some(_), None) => crate::settings_dlg::PluginStatus::Ready,
+                (None, None) => crate::settings_dlg::PluginStatus::NotInstalled(format!(
+                    "Put xcmd-plugin-{key}{} next to xcmd to add it.",
+                    std::env::consts::EXE_SUFFIX
+                )),
+            };
             PluginView {
-                name: host.map_or(match index { LOCAL => "Local files", S3 => "Amazon S3", _ => "SFTP" }, |h| h.info.name.as_str()),
-                protocol: host.map(|h| h.info.protocol),
-                columns: host.map_or_else(Vec::new, |h| h.info.columns.iter().map(|c| c.label.as_str()).filter(|l| !l.is_empty()).collect()),
-                ops: host.map_or(&[], |h| &h.info.ops),
-                error: self.plugin_errors[index].as_deref(),
+                name: self.plugin_name(&key),
+                icon: self.plugin_icon(&key),
+                version: host.and_then(|h| h.info.version.clone()),
+                read_only: host.is_some_and(|h| !h.info.ops.iter().any(|o| crate::containers::changes(o))),
+                status,
+                restart: Some(key),
             }
         }).collect();
         // The Columns setting: one plugin's columns, in one of its sets.
@@ -7421,6 +7482,11 @@ impl XcmdApp {
                     Ok(dir) => self.show_local(ctx, &dir, None),
                     Err(e) => self.toast(format!("Cannot make the themes folder: {e}")),
                 },
+                SettingsAction::RestartPlugin(key) => {
+                    if let Some(plugin) = self.plugin_keys.iter().position(|k| *k == key) {
+                        self.restart_plugin(plugin);
+                    }
+                }
                 SettingsAction::ShowFile(path) => {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
                     if let Some(dir) = path.parent() {
@@ -8304,6 +8370,10 @@ impl eframe::App for XcmdApp {
                 .show(ui, |ui| {
                     let active = self.active;
                     let hover = self.mouse_mode;
+                    // A tab of a plugin that failed offers to start it again.
+                    for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
+                        p.restartable = matches!(p.plugin, LOCAL | S3 | SFTP) && self.plugin_errors[p.plugin].is_some();
+                    }
                     let sides = &mut self.sides;
                     let mounting = &self.mounting;
                     let pane = &mut self.pane;
@@ -8595,6 +8665,11 @@ impl eframe::App for XcmdApp {
                 PanelAction::SearchAgain => {
                     self.active = i;
                     self.refresh(i);
+                }
+                PanelAction::RestartPlugin => {
+                    self.active = i;
+                    let plugin = self.panel(i).plugin;
+                    self.restart_plugin(plugin);
                 }
             }
         }
@@ -10817,6 +10892,22 @@ mod key_tests {
         assert_eq!(app.settings.columns["local"].names(), ["dlls"], "the default set can't be deleted");
         app.update_column_set_menus();
         assert_eq!(app.panel(0).column_sets, ColumnSetMenu { names: vec!["dlls".into()], shown: None });
+    }
+
+    #[test]
+    fn a_failed_plugin_can_be_restarted() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), None, None, None];
+        let errors = [None, None, None, Some("The sftp plugin stopped unexpectedly".to_owned())];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, errors);
+        finish_requests(&mut app);
+        // A plugin that is running isn't started again.
+        app.restart_plugin(LOCAL);
+        assert!(app.hosts[LOCAL].is_some() && app.plugin_errors[LOCAL].is_none());
+        // SFTP's program isn't next to the test: it says so, still failed.
+        app.restart_plugin(SFTP);
+        assert!(app.hosts[SFTP].is_none());
+        assert!(app.plugin_errors[SFTP].as_deref().is_some_and(|e| e.contains("isn't installed")), "{:?}", app.plugin_errors[SFTP]);
     }
 
     #[test]

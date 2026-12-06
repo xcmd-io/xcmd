@@ -103,6 +103,8 @@ pub enum PanelAction {
     ChangeSearch,
     /// Search again, for a search whose items are no longer kept.
     SearchAgain,
+    /// Start the tab's plugin again, which failed.
+    RestartPlugin,
 }
 
 /// Compare mode (Shift+F2): this tab is one side of the comparison, and
@@ -252,6 +254,9 @@ pub struct Panel {
     pub uid: u64,
     /// Restored at start-up but not shown yet: read the folder on first view.
     pub needs_load: bool,
+    /// Its plugin failed and can be started again: the list offers Restart
+    /// under its error (the app sets it before each frame).
+    pub restartable: bool,
     /// Index of the plugin providing this panel's content.
     pub plugin: usize,
     /// Persistent plugin identifier, including when that plugin is unavailable.
@@ -376,6 +381,7 @@ impl Panel {
             cursor: 0,
             pending_select: None,
             list_req: None,
+            restartable: false,
             details_requested: HashSet::new(),
             details_paused: false,
             visible: 0..0,
@@ -1352,6 +1358,7 @@ impl Panel {
         // A search whose items are no longer kept: where the button that
         // runs it again goes (drawn over the list, after it).
         let mut search_again = None;
+        let mut restart = None;
         // Compare mode lists the pairs: a message only when there are none.
         let nothing = match &self.compare {
             Some(c) => c.pairs.is_empty(),
@@ -1376,6 +1383,9 @@ impl Panel {
             painter.text(pos2(list_rect.center().x, y), Align2::CENTER_CENTER, msg, FontId::proportional(13.0), theme.faint);
             if self.results.as_ref().is_some_and(|r| r.expired) {
                 search_again = Some(Rect::from_center_size(pos2(list_rect.center().x, y + 32.0), vec2(170.0, 28.0)));
+            }
+            if self.restartable && matches!(self.listing.state, LoadState::Failed(_)) {
+                restart = Some(Rect::from_center_size(pos2(list_rect.center().x, y + 32.0), vec2(150.0, 28.0)));
             }
         }
 
@@ -1454,6 +1464,16 @@ impl Panel {
             if ui.put(at, button).clicked() {
                 actions.push(PanelAction::Focus);
                 actions.push(PanelAction::SearchAgain);
+            }
+        }
+        if let Some(at) = restart {
+            let button = egui::Button::new(egui::RichText::new("Restart the plugin").color(theme.text))
+                .fill(theme.raised)
+                .stroke(Stroke::new(1.0_f32, theme.border))
+                .corner_radius(5);
+            if ui.put(at, button).clicked() {
+                actions.push(PanelAction::Focus);
+                actions.push(PanelAction::RestartPlugin);
             }
         }
 

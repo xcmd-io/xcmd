@@ -75,7 +75,11 @@ impl Section {
         match self {
             Section::General | Section::Appearance | Section::Text | Section::Panels => "",
             Section::Keyboard => {
-                "The shortcut of every command. All commands are also in the command palette (Ctrl+Shift+P)."
+                if cfg!(target_os = "macos") {
+                    "The shortcut of every command. All commands are also in the command palette (Cmd+Shift+P)."
+                } else {
+                    "The shortcut of every command. All commands are also in the command palette (Ctrl+Shift+P)."
+                }
             }
             Section::Plugins => "Plugins give the panels their files: each one is a program of its own.",
             Section::Updates => "Which version this is, and getting new ones.",
@@ -84,13 +88,29 @@ impl Section {
     }
 }
 
-/// The plugin, as the Plugins section shows it.
-pub struct PluginView<'a> {
-    pub name: &'a str,
-    pub protocol: Option<i64>,
-    pub columns: Vec<&'a str>,
-    pub ops: &'a [String],
-    pub error: Option<&'a str>,
+/// A plugin, as the Plugins section shows it.
+pub struct PluginView {
+    pub name: String,
+    pub icon: crate::tabs::RootIcon,
+    /// Its own version, if it says.
+    pub version: Option<String>,
+    /// It can't change anything.
+    pub read_only: bool,
+    pub status: PluginStatus,
+    /// When it failed: Restart (the plugin's key) for one xcmd starts
+    /// itself; else Check again (an archive plugin).
+    pub restart: Option<String>,
+}
+
+/// Whether a plugin can be used.
+pub enum PluginStatus {
+    Ready,
+    /// Not there: where its file goes.
+    NotInstalled(String),
+    /// It didn't start, or stopped: why.
+    Failed(String),
+    /// Not known yet (the archive plugins are being asked).
+    Checking,
 }
 
 /// What the Columns setting shows: one plugin's columns, in one of its
@@ -166,7 +186,7 @@ pub struct SettingsView<'a> {
     pub config_file: Option<PathBuf>,
     /// The Editor setting (F4).
     pub editor: &'a str,
-    pub plugins: Vec<PluginView<'a>>,
+    pub plugins: Vec<PluginView>,
     pub columns: ColumnsView,
     pub update: &'a crate::updater::Updater,
 }
@@ -185,6 +205,8 @@ pub enum SettingsAction {
     EditTheme(ThemeChoice),
     /// Show this file in the active panel: its folder, the cursor on it.
     ShowFile(PathBuf),
+    /// Start this plugin (by key) again: it failed.
+    RestartPlugin(String),
     /// Show the themes folder in the active panel (made if needed).
     ShowThemesFolder,
     /// Copy these files (dropped on the window) into the themes folder.
@@ -280,10 +302,13 @@ fn entries() -> Vec<Entry> {
             words: "column show hide order move width resize reset set view name ext extension size modified date version",
         },
     ];
-    for (k, c) in COMMANDS.iter().enumerate() {
-        if !c.keys.is_empty() {
-            v.push(Entry { item: Item::Shortcut(k), section: Section::Keyboard, title: c.title, words: c.keys });
-        }
+    // By group (see `palette::SHORTCUT_GROUPS`), in the palette's order
+    // within each.
+    let mut shortcuts: Vec<usize> = (0..COMMANDS.len()).filter(|&k| !COMMANDS[k].keys.is_empty()).collect();
+    shortcuts.sort_by_key(|&k| COMMANDS[k].group());
+    for k in shortcuts {
+        let c = &COMMANDS[k];
+        v.push(Entry { item: Item::Shortcut(k), section: Section::Keyboard, title: c.title, words: c.keys });
     }
     v.push(Entry {
         item: Item::Plugin,
@@ -1122,8 +1147,16 @@ fn draw_items(
     actions: &mut Vec<SettingsAction>,
 ) {
     let mut first = true;
+    let mut group = None;
     for e in items {
         if let Item::Shortcut(k) = e.item {
+            // A heading where a group starts; no line above its first row.
+            let g = COMMANDS[k].group();
+            if group != Some(g) {
+                shortcut_heading(ui, theme, crate::palette::SHORTCUT_GROUPS[g], first);
+                group = Some(g);
+                first = true;
+            }
             shortcut_row(ui, theme, &COMMANDS[k], first);
         } else {
             item(ui, theme, v, e, first, icon, actions);
@@ -1420,7 +1453,13 @@ fn item(
             // The font highlighted in the menu while it is open, else the
             // file lists' own.
             let font = v.preview_font.clone().unwrap_or_else(|| v.file_font.clone());
-            font_preview(ui, theme, &font);
+            // A caption, as dialogs label their boxes: it looks like a real
+            // file list, and isn't one.
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                crate::dialog::caption(ui, theme, "Preview");
+                font_preview(ui, theme, &font);
+            });
             ui.add_space(12.0);
         }
         Item::Zoom => stacked_row(
@@ -1473,12 +1512,11 @@ fn item(
         Item::Shortcut(_) => {}
         Item::Plugin => {
             for plugin in &v.plugins {
-                plugin_card(ui, theme, plugin);
+                plugin_card(ui, theme, plugin, actions);
             }
-            ui.add(
-                egui::Label::new(RichText::new("Build the S3 plugin next to xcmd to enable it.").size(12.0).color(theme.muted))
-                    .wrap(),
-            );
+            for plugin in archive_plugins(ui) {
+                plugin_card(ui, theme, &plugin, actions);
+            }
         }
         Item::Version => {
             let version = format!("Cross Commander {}", option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")));
@@ -2327,76 +2365,197 @@ fn ctx_name(ui: &Ui, r: &Response, name: &str) {
     ui.ctx().accesskit_node_builder(r.id, |b| b.set_label(name));
 }
 
-fn plugin_card(ui: &mut Ui, theme: &Theme, p: &PluginView<'_>) {
+fn plugin_card(ui: &mut Ui, theme: &Theme, p: &PluginView, actions: &mut Vec<SettingsAction>) {
     egui::Frame::NONE
         .fill(theme.panel)
         .stroke(Stroke::new(1.0_f32, theme.border))
         .corner_radius(8)
-        .inner_margin(Margin::same(14))
+        .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(p.name).size(14.0).strong().color(theme.text));
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (icon, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                crate::tabs::root_icon(ui.painter(), icon.center(), theme.file_icon, p.icon);
+                ui.label(RichText::new(&p.name).size(13.5).color(theme.text));
+                if let Some(version) = &p.version {
+                    ui.label(RichText::new(version).size(12.5).color(theme.muted));
+                }
+                if p.read_only {
+                    ui.label(RichText::new("Read only").size(12.0).color(theme.muted));
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (text, color) = match (p.protocol, p.error) {
-                        (_, Some(_)) => ("Not working", theme.error),
-                        (Some(_), None) => ("Running", theme.accent),
-                        (None, None) => ("Not running", theme.muted),
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (text, color) = match &p.status {
+                        PluginStatus::Ready => ("Ready", theme.text),
+                        PluginStatus::NotInstalled(_) => ("Not installed", theme.muted),
+                        PluginStatus::Failed(_) => ("Failed", theme.error),
+                        PluginStatus::Checking => ("Checking…", theme.muted),
                     };
-                    ui.label(RichText::new(text).size(12.0).strong().color(color));
+                    ui.label(RichText::new(text).size(12.5).color(color));
+                    if matches!(p.status, PluginStatus::Ready) {
+                        let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.5, theme.added);
+                    }
                 });
             });
-            ui.add_space(4.0);
-            if let Some(err) = p.error {
-                ui.add(egui::Label::new(RichText::new(err).size(12.5).color(theme.error)).wrap());
-                ui.add_space(4.0);
+            // Why it failed, or where it goes.
+            let note = match &p.status {
+                PluginStatus::Failed(why) => Some((why.as_str(), theme.error)),
+                PluginStatus::NotInstalled(how) => Some((how.as_str(), theme.muted)),
+                _ => None,
+            };
+            if let Some((text, color)) = note {
+                ui.horizontal(|ui| {
+                    ui.add_space(26.0); // under the name
+                    ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).wrap());
+                });
             }
-            if let Some(protocol) = p.protocol {
-                let line = |ui: &mut Ui, what: &str, text: String| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(what).size(12.5).color(theme.muted));
-                        ui.label(RichText::new(text).size(12.5).color(theme.text));
-                    });
-                };
-                line(ui, "Protocol version", protocol.to_string());
-                line(ui, "Columns", p.columns.join(", "));
-                let ops = if p.ops.is_empty() { "none (read only)".to_owned() } else { p.ops.join(", ") };
-                line(ui, "Operations", ops);
+            // A failed plugin: try it again.
+            if matches!(p.status, PluginStatus::Failed(_)) {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(26.0);
+                    let label = if p.restart.is_some() { "Restart" } else { "Check again" };
+                    let b = crate::dialog::plain_button(ui, theme, label, true, FIELD_H);
+                    ctx_name(ui, &b, &format!("{label} {}", p.name));
+                    if b.clicked() {
+                        match &p.restart {
+                            Some(key) => actions.push(SettingsAction::RestartPlugin(key.clone())),
+                            None => crate::containers::inspect_again(),
+                        }
+                    }
+                });
             }
         });
-    ui.add_space(10.0);
+    ui.add_space(6.0);
 }
 
-/// A command and its keys, as key caps.
+/// The archive plugins, as Settings lists them: asked once what they are
+/// (see `containers::inspected`); one "Checking…" card until they answer.
+fn archive_plugins(ui: &Ui) -> Vec<PluginView> {
+    let Some(found) = crate::containers::inspected() else {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        return vec![PluginView {
+            name: "Archives".into(),
+            icon: crate::tabs::RootIcon::Archive,
+            version: None,
+            read_only: false,
+            status: PluginStatus::Checking,
+            restart: None,
+        }];
+    };
+    found
+        .iter()
+        .map(|p| match &p.result {
+            Ok(about) => PluginView {
+                name: about.name.clone(),
+                icon: crate::tabs::RootIcon::Archive,
+                version: about.version.clone(),
+                read_only: about.read_only,
+                status: PluginStatus::Ready,
+                restart: None,
+            },
+            Err(why) => PluginView {
+                name: p.key.to_uppercase(),
+                icon: crate::tabs::RootIcon::Archive,
+                version: None,
+                read_only: false,
+                status: PluginStatus::Failed(why.clone()),
+                restart: None,
+            },
+        })
+        .collect()
+}
+
+/// A command and its keys: each key in a cap of its own (`[Ctrl] [T]`),
+/// "or" between alternatives, and what isn't a key (the mouse, typing) as
+/// plain text after.
 fn shortcut_row(ui: &mut Ui, theme: &Theme, c: &crate::palette::Command, first: bool) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), SHORTCUT_H), Sense::hover());
     let p = ui.painter();
     if !first {
         p.hline(rect.x_range(), rect.top(), Stroke::new(1.0_f32, theme.border));
     }
-    p.text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, c.title, FontId::proportional(13.0), theme.text);
+    // The "opens a dialog" dots mean nothing in a list of keys.
+    let title = c.title.trim_end_matches('…');
+    p.text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, title, FontId::proportional(13.0), theme.text);
+    let keys = c.shown_keys();
     let font = FontId::proportional(11.5);
+    let text_font = FontId::proportional(12.0);
+    // Laid out from the right: alternatives last to first, each's parts
+    // last to first.
     let mut x = rect.right();
-    for (n, keys) in c.keys.split(", ").collect::<Vec<_>>().into_iter().rev().enumerate() {
+    let alternatives: Vec<&str> = keys.split(", ").collect();
+    for (n, alternative) in alternatives.iter().rev().enumerate() {
         if n > 0 {
-            let g = ui.fonts_mut(|f| f.layout_no_wrap("or".to_owned(), font.clone(), theme.muted));
+            let g = ui.fonts_mut(|f| f.layout_no_wrap("or".to_owned(), text_font.clone(), theme.muted));
             x -= g.size().x + 6.0;
             p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, theme.muted);
             x -= 6.0;
         }
-        let g = ui.fonts_mut(|f| f.layout_no_wrap(keys.to_owned(), font.clone(), theme.text));
-        let cap =
-            Rect::from_min_size(pos2(x - g.size().x - 12.0, rect.center().y - 10.0), vec2(g.size().x + 12.0, 20.0));
-        p.rect(cap, 4.0, theme.raised, Stroke::new(1.0_f32, theme.border), egui::StrokeKind::Middle);
-        p.galley(pos2(cap.left() + 6.0, rect.center().y - g.size().y / 2.0), g, theme.text);
-        x = cap.left();
+        let alternative = alternative.strip_prefix("or ").unwrap_or(alternative);
+        for (k, part) in key_parts(alternative).iter().rev().enumerate() {
+            if k > 0 {
+                x -= 3.0;
+            }
+            if is_key(part) {
+                let g = ui.fonts_mut(|f| f.layout_no_wrap(part.clone(), font.clone(), theme.text));
+                let w = (g.size().x + 12.0).max(20.0);
+                let cap = Rect::from_min_size(pos2(x - w, rect.center().y - 10.0), vec2(w, 20.0));
+                p.rect(cap, 4.0, theme.raised, Stroke::new(1.0_f32, theme.border), egui::StrokeKind::Middle);
+                p.galley(pos2(cap.center().x - g.size().x / 2.0, rect.center().y - g.size().y / 2.0), g, theme.text);
+                x = cap.left();
+            } else {
+                let g = ui.fonts_mut(|f| f.layout_no_wrap(part.clone(), text_font.clone(), theme.muted));
+                x -= g.size().x + 2.0;
+                p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, theme.muted);
+            }
+        }
     }
     // One readable line for a screen reader.
     let id = Id::unique(("xcmd-shortcut", c.title));
     ui.ctx().accesskit_node_builder(id, |b| {
         b.set_role(accesskit::Role::Label);
-        b.set_label(format!("{}: {}", c.title, c.keys.replace(", ", " or ")));
+        b.set_label(format!("{title}: {}", keys.replace(", or ", " or ").replace(", ", " or ")));
     });
+}
+
+/// The parts of one shortcut: its keys (`Ctrl++` is Ctrl and +; the
+/// mouse's buttons and wheel count as keys) and anything else as it is
+/// ("start typing").
+fn key_parts(shortcut: &str) -> Vec<String> {
+    if shortcut.contains(' ') && !shortcut.contains('+') {
+        return vec![shortcut.to_owned()];
+    }
+    let mut parts = Vec::new();
+    let mut part = String::new();
+    for c in shortcut.chars() {
+        if c == '+' && !part.is_empty() {
+            parts.push(std::mem::take(&mut part));
+        } else {
+            part.push(c);
+        }
+    }
+    if !part.is_empty() {
+        parts.push(part);
+    }
+    parts
+}
+
+/// A part of a shortcut that is pressed (in a cap): a key, or a mouse
+/// button or the wheel; not words such as "start typing".
+fn is_key(part: &str) -> bool {
+    !part.contains(' ') || part.starts_with("Mouse ")
+}
+
+/// A group's heading in the Keyboard section.
+fn shortcut_heading(ui: &mut Ui, theme: &Theme, name: &str, first: bool) {
+    if !first {
+        ui.add_space(14.0);
+    }
+    ui.label(RichText::new(name).size(12.5).strong().color(theme.muted));
+    ui.add_space(2.0);
 }
 
 /// An on/off switch.
@@ -2428,4 +2587,38 @@ fn switch_sensing(ui: &mut Ui, theme: &Theme, on: bool, name: &str, sense: Sense
         b.add_action(accesskit::Action::Click);
     });
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcuts_split_into_keys_and_words() {
+        assert_eq!(key_parts("Ctrl+Shift+PgUp"), ["Ctrl", "Shift", "PgUp"]);
+        assert_eq!(key_parts("Ctrl++"), ["Ctrl", "+"]);
+        assert_eq!(key_parts("+"), ["+"]);
+        assert_eq!(key_parts("Alt+."), ["Alt", "."]);
+        assert_eq!(key_parts("Mouse back"), ["Mouse back"]);
+        assert_eq!(key_parts("Ctrl+Mouse wheel"), ["Ctrl", "Mouse wheel"]);
+        assert_eq!(key_parts("start typing"), ["start typing"]);
+        assert!(is_key("PgUp") && is_key("+") && is_key("Mouse wheel") && !is_key("start typing"));
+    }
+
+    #[test]
+    fn only_the_window_s_own_shortcuts_fall_under_window() {
+        // A command given keys but no group would land under Window.
+        let window: Vec<&str> = COMMANDS
+            .iter()
+            .filter(|c| !c.keys.is_empty() && crate::palette::SHORTCUT_GROUPS[c.group()] == "Window")
+            .map(|c| c.title)
+            .collect();
+        for title in &window {
+            assert!(
+                title.starts_with("Zoom") || title.starts_with("Reset zoom") || title.starts_with("Settings")
+                    || title.starts_with("Quit") || title.contains("palette") || title.contains("Palette"),
+                "{title} has keys but no group: add it to Command::group"
+            );
+        }
+    }
 }
