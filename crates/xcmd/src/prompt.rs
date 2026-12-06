@@ -42,6 +42,8 @@ pub struct Prompt {
     /// The context's icon: of a folder (`Some(true)`), of a file, or none
     /// when the context is no file or folder.
     context_icon: Option<bool>,
+    /// The context is a plugin: its icon (instead of `context_icon`).
+    context_plugin: Option<crate::tabs::RootIcon>,
     /// The text is the name of an item (`Some(is_dir)`): F2
     /// cycles the selection through name, all, extension.
     name_of: Option<bool>,
@@ -118,6 +120,7 @@ impl Prompt {
             context_label: t.context_label.into(),
             context: t.context,
             context_icon: Some(t.context_is_dir),
+            context_plugin: None,
             name_of: None,
             cycle: 0,
             label: t.label.into(),
@@ -136,6 +139,9 @@ impl Prompt {
 
     /// The context box, with its icon.
     fn context_box(&self, ui: &mut Ui, theme: &Theme) {
+        if let Some(icon) = self.context_plugin {
+            return crate::dialog::context_plugin_box(ui, theme, &self.context, icon);
+        }
         match self.context_icon {
             Some(is_dir) => context_box(ui, theme, &self.context, is_dir),
             None => context_text_box(ui, theme, &self.context),
@@ -152,9 +158,10 @@ impl Prompt {
         self
     }
 
-    /// The context is no file or folder (a plugin, say): it gets no icon.
-    pub fn plain_context(mut self) -> Self {
-        self.context_icon = None;
+    /// The context is a plugin: it gets the plugin's `icon`, as the drive
+    /// menu shows it.
+    pub fn plugin_context(mut self, icon: crate::tabs::RootIcon) -> Self {
+        self.context_plugin = Some(icon);
         self
     }
 

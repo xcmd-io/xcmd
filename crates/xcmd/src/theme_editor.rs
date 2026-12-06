@@ -328,7 +328,7 @@ impl Editor {
         // What to say above the buttons, if anything: room is kept for it,
         // so the buttons stay in the window.
         let note = if self.closing {
-            Some("Unsaved changes: save them, or close again to discard them.".to_owned())
+            Some("Unsaved changes: save them, or cancel again to discard them.".to_owned())
         } else {
             self.error.clone()
         };
@@ -364,13 +364,20 @@ impl Editor {
                 ui.add(egui::Label::new(note));
             });
         }
-        let buttons = [dialog::Button::plain("Close"), dialog::Button::primary("Save").enabled(self.new || self.unsaved())];
+        // Save (Create, for a new theme) saves and closes; Cancel closes
+        // unsaved, asking once if anything changed. Ctrl+S saves and stays.
+        let go = if self.new { "Create" } else { "Save" };
+        let buttons = [dialog::Button::plain("Cancel"), dialog::Button::primary(go)];
         let r = dialog::footer(ui, theme, own_window, &buttons);
         if r[0].clicked() {
             *close = self.close_asked();
         }
         if r[1].clicked() {
-            actions.extend(self.save());
+            if let Some(saved) = self.save() {
+                actions.push(saved);
+                // Kept open when something went wrong (a rename), to say so.
+                *close = self.error.is_none();
+            }
         }
     }
 
@@ -390,7 +397,7 @@ impl Editor {
                     ui,
                     theme,
                     ui.make_persistent_id("xcmd-theme-editor-name"),
-                    Margin::symmetric(9, 5),
+                    dialog::FIELD,
                     egui::TextEdit::singleline(&mut self.now.name).desired_width(f32::INFINITY),
                 );
                 ui.ctx().accesskit_node_builder(name.id, |b| b.set_label("Name"));

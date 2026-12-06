@@ -460,24 +460,40 @@ pub fn boxed_edit(ui: &mut Ui, theme: &Theme, id: Id, margin: Margin, edit: egui
     })
 }
 
-/// The margin inside a full-size field.
-pub const FIELD: Margin = Margin::symmetric(10, 8);
+/// The margin inside a field, so it is as tall as Find's fields (28).
+pub const FIELD: Margin = Margin::symmetric(9, 5);
 
 /// The file or folder a dialog acts on, in full: an inset box with its
 /// icon and path (wrapped, selectable so it can be copied).
 pub fn context_box(ui: &mut Ui, theme: &Theme, path: &str, is_dir: bool) {
-    context_frame(ui, theme, path, Some(is_dir));
+    context_frame(ui, theme, path, Some(ContextIcon::Item(is_dir)));
 }
 
-/// The same for what a dialog acts on that is no file or folder (a
-/// plugin, say): the text alone, with no icon.
+/// The same for what a dialog acts on that is no file or folder: the text
+/// alone, with no icon.
 pub fn context_text_box(ui: &mut Ui, theme: &Theme, text: &str) {
     context_frame(ui, theme, text, None);
 }
 
-/// `text` in the context box, after the icon of an item named `text` if
-/// `icon` is `Some(is_dir)`.
-fn context_frame(ui: &mut Ui, theme: &Theme, text: &str, icon: Option<bool>) {
+/// The same for a plugin: its name after its icon, as the drive menu
+/// shows it.
+pub fn context_plugin_box(ui: &mut Ui, theme: &Theme, name: &str, icon: crate::tabs::RootIcon) {
+    context_frame(ui, theme, name, Some(ContextIcon::Root(icon)));
+}
+
+/// A context box's icon: of an item (a folder if true), or of a plugin.
+#[derive(Clone, Copy)]
+enum ContextIcon {
+    Item(bool),
+    Root(crate::tabs::RootIcon),
+}
+
+/// Space between the icon and the path in a context box.
+const ICON_GAP: f32 = 8.0;
+
+/// `text` in the context box, after `icon` if any (an item's is that of an
+/// item named `text`).
+fn context_frame(ui: &mut Ui, theme: &Theme, text: &str, icon: Option<ContextIcon>) {
     egui::Frame::NONE
         .fill(theme.panel)
         .stroke(Stroke::new(1.0_f32, theme.border))
@@ -486,9 +502,15 @@ fn context_frame(ui: &mut Ui, theme: &Theme, text: &str, icon: Option<bool>) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
-                if let Some(is_dir) = icon {
-                    let (icon, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
-                    item_icon(ui.painter(), icon.center(), theme, text, is_dir);
+                // The gap after the icon is the box's own, whatever spacing
+                // the caller uses around it.
+                ui.spacing_mut().item_spacing.x = ICON_GAP;
+                if let Some(icon) = icon {
+                    let (rect, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
+                    match icon {
+                        ContextIcon::Item(is_dir) => item_icon(ui.painter(), rect.center(), theme, text, is_dir),
+                        ContextIcon::Root(root) => crate::tabs::root_icon(ui.painter(), rect.center(), theme.file_icon, root),
+                    }
                 }
                 ui.vertical(|ui| {
                     let text = RichText::new(text).size(13.5).color(theme.text);
@@ -620,6 +642,22 @@ pub fn filled(theme: &Theme, fill: Color32, state: PointerState) -> Color32 {
         PointerState::Hovered => fill.lerp_to_gamma(toward, 0.12),
         PointerState::Pressed => fill.lerp_to_gamma(toward, 0.24),
     }
+}
+
+/// A plain (outlined) button, as the dialogs' Cancel is, `height` tall,
+/// for use outside a footer (Settings' New… and Rename…, say). Disabled
+/// (dimmed) unless `enabled`.
+pub fn plain_button(ui: &mut Ui, theme: &Theme, label: &str, enabled: bool, height: f32) -> Response {
+    let state = if enabled { pointer_state(ui, ui.next_auto_id()) } else { PointerState::None };
+    let color = if enabled { theme.text } else { theme.disabled };
+    let button = egui::Button::new(RichText::new(label).color(color))
+        .fill(plain_fill(theme, state))
+        .stroke(Stroke::new(1.0_f32, theme.border))
+        .corner_radius(6)
+        .min_size(vec2(64.0, height));
+    let r = ui.add_enabled(enabled, button);
+    focus_ring(ui, &r, theme);
+    r
 }
 
 /// A plain (outlined) button's fill under the pointer.

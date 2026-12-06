@@ -310,6 +310,8 @@ enum PromptFor {
     ColumnSet { tab: Option<u64>, key: String, rename: Option<String>, from: Option<String> },
     /// Yes to removing the bookmarks of these rows of the Bookmarks location.
     RemoveBookmarks { names: Vec<String> },
+    /// Yes to deleting column set `name` of plugin `key`.
+    DeleteColumnSet { key: String, name: String },
 }
 
 impl PromptFor {
@@ -319,7 +321,7 @@ impl PromptFor {
             PromptFor::NewFolder { uid, .. } | PromptFor::Rename { uid, .. } | PromptFor::Select { uid, .. }
             | PromptFor::NewFile { uid, .. } => Some(*uid),
             PromptFor::ColumnSet { tab, .. } => *tab,
-            PromptFor::RemoveBookmarks { .. } => None,
+            PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } => None,
         }
     }
 }
@@ -902,7 +904,7 @@ impl XcmdApp {
                 Ok(h) => (Some(h), None),
                 Err(e) => (None, Some(format!("Could not start the local file system plugin: {e}"))),
             },
-            None => (None, Some("Local file system plugin not found".to_owned())),
+            None => (None, Some("Local files plugin not found".to_owned())),
         };
         let spawn = |id: &str| match standalone_plugin_command(id) {
             Some(cmd) => match PluginHost::spawn(cmd, waker.clone()) {
@@ -1257,12 +1259,27 @@ impl XcmdApp {
     }
 
     /// A plugin's name, by id.
+    /// A plugin's icon, as the drive menu shows it (an archive plugin's:
+    /// an archive).
+    fn plugin_icon(&self, key: &str) -> crate::tabs::RootIcon {
+        let running = (0..self.hosts.len().min(self.plugin_keys.len()))
+            .find_map(|j| if self.plugin_keys[j] == key { self.hosts[j].as_ref() } else { None });
+        match (running, key) {
+            (_, "zip") => crate::tabs::RootIcon::Archive,
+            (_, "bookmarks") => crate::tabs::RootIcon::Bookmark,
+            (Some(host), _) => crate::tabs::RootIcon::from_name(host.info.root_icon.as_deref()),
+            (None, "s3") => crate::tabs::RootIcon::Bucket,
+            (None, "sftp") => crate::tabs::RootIcon::Terminal,
+            (None, _) => crate::tabs::RootIcon::Drive,
+        }
+    }
+
     fn plugin_name(&self, key: &str) -> String {
         let running = (0..self.hosts.len().min(self.plugin_keys.len()))
             .find_map(|j| if self.plugin_keys[j] == key { self.hosts[j].as_ref() } else { None });
         match (running, key) {
             (Some(host), _) => host.info.name.clone(),
-            (None, "local") => "Local file system".into(),
+            (None, "local") => "Local files".into(),
             (None, "s3") => "Amazon S3".into(),
             (None, "sftp") => "SFTP".into(),
             (None, "zip") => xcmd_plugin_zip::plugin_info().name,
@@ -1300,7 +1317,7 @@ impl XcmdApp {
     /// its columns aren't known, if they aren't. A plugin that isn't
     /// installed is left out, unless it has column settings saved or the
     /// setting shows it.
-    fn column_plugins(&self) -> Vec<(String, String, Option<String>)> {
+    fn column_plugins(&self) -> Vec<(String, String, Option<String>, crate::tabs::RootIcon)> {
         let shown = self.settings_columns_target().0;
         let mut keys: Vec<String> = ["local", "s3", "sftp", "zip"].map(String::from).into();
         for key in self.plugin_keys.iter().chain(self.settings.columns.keys()) {
@@ -1317,9 +1334,9 @@ impl XcmdApp {
                         None => "isn't installed".to_owned(),
                     }
                 });
-                (key.clone(), self.plugin_name(&key), why)
+                (key.clone(), self.plugin_name(&key), why, self.plugin_icon(&key))
             })
-            .filter(|(key, _, why)| {
+            .filter(|(key, _, why, _)| {
                 why.as_deref() != Some("isn't installed") || self.settings.columns.contains_key(key) || *key == shown
             })
             .collect()
@@ -1389,7 +1406,7 @@ impl XcmdApp {
             ColumnsAction::NewSet => self.ask_settings_column_set_name(ctx, false),
             ColumnsAction::RenameSet => self.ask_settings_column_set_name(ctx, true),
             ColumnsAction::DeleteSet => match set {
-                Some(name) => self.delete_plugin_column_set(&key, &name),
+                Some(name) => self.ask_delete_column_set(ctx, key, name),
                 None => self.toast("The default column set can't be deleted"),
             },
         }
@@ -1506,8 +1523,8 @@ impl XcmdApp {
             },
             text,
         )
-        // A plugin: no file or folder icon.
-        .plain_context();
+        // A plugin: its icon, as in the Plugin menu.
+        .plugin_context(self.plugin_icon(&key));
         let plugin = (0..self.hosts.len().min(self.plugin_keys.len())).find(|&j| self.plugin_keys[j] == key).unwrap_or(UNKNOWN);
         let what = PromptFor::ColumnSet { tab: None, key, rename: if rename { set.clone() } else { None }, from: set };
         self.open_prompt_for(ctx, what, plugin, "/".into(), prompt);
@@ -1585,9 +1602,9 @@ impl XcmdApp {
         }
     }
 
-    /// Deletes the column set the panel on `side` shows; tabs showing it
-    /// show the default set.
-    fn delete_column_set(&mut self, side: usize) {
+    /// Asks before deleting the column set the panel on `side` shows; tabs
+    /// showing it then show the default set.
+    fn delete_column_set(&mut self, ctx: &egui::Context, side: usize) {
         if self.at_top_level(side) {
             return self.toast("The top level has no column sets");
         }
@@ -1595,7 +1612,36 @@ impl XcmdApp {
             return self.toast("The default column set can't be deleted");
         };
         let key = self.plugin_keys[self.panel(side).plugin].clone();
-        self.delete_plugin_column_set(&key, &name);
+        self.ask_delete_column_set(ctx, key, name);
+    }
+
+    /// Asks, as the Delete dialog does, before deleting column set `name`
+    /// of plugin `key` (see `delete_plugin_column_set`).
+    fn ask_delete_column_set(&mut self, ctx: &egui::Context, key: String, name: String) {
+        if self.focus_prompt(ctx, |w| matches!(w, PromptFor::DeleteColumnSet { key: k, name: n } if *k == key && *n == name)) {
+            return;
+        }
+        let plugin_name = self.plugin_name(&key);
+        let prompt = Prompt::new(
+            PromptText {
+                title: format!("Delete column set {name}"),
+                context_label: "Column set of",
+                // The plugin first, by its icon; then its set.
+                context: format!("{plugin_name} — {name}"),
+                context_is_dir: false,
+                label: "",
+                action: "Delete",
+                busy_action: "Deleting…",
+            },
+            String::new(),
+        )
+        .plugin_context(self.plugin_icon(&key))
+        .confirm(
+            "Delete this column set?".to_owned(),
+            None,
+            "Tabs showing it will show the default set. This can't be undone.".to_owned(),
+        );
+        self.open_prompt_for(ctx, PromptFor::DeleteColumnSet { key, name }, UNKNOWN, "/".into(), prompt);
     }
 
     /// Deletes column set `name` of plugin `key`; tabs showing it show the
@@ -3794,18 +3840,14 @@ impl XcmdApp {
     }
 
     /// The plugins a bookmark can be in, as the bookmark form offers them:
-    /// named as the drive menu names them.
+    /// named and drawn as Settings' Columns lists plugins.
     fn plugin_choices(&self) -> Vec<crate::bookmark_dlg::PluginChoice> {
         [LOCAL, S3, SFTP]
             .into_iter()
             .map(|plugin| {
                 let key = self.plugin_keys[plugin].clone();
-                let info = self.plugin_info(plugin);
-                let label = info.as_ref().map_or_else(
-                    || self.plugin_name(&key),
-                    |i| i.root_name.clone().unwrap_or_else(|| if i.local { "Drives".into() } else { i.name.clone() }),
-                );
-                let icon = crate::tabs::RootIcon::from_name(info.as_ref().and_then(|i| i.root_icon.as_deref()));
+                let label = self.plugin_name(&key);
+                let icon = self.plugin_icon(&key);
                 crate::bookmark_dlg::PluginChoice { plugin, label, key, icon }
             })
             .collect()
@@ -5024,7 +5066,7 @@ impl XcmdApp {
                 PromptFor::ColumnSet { rename: Some(old), .. } => sets
                     .check_name(t, Some(old.as_str()))
                     .map(|_| Some("Every tab showing it keeps showing it".to_owned())),
-                PromptFor::RemoveBookmarks { .. } => Ok(None),
+                PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } => Ok(None),
                 PromptFor::NewFolder { .. } => rules.components(t, sep).map(|parts| folder_preview(&parts)),
                 PromptFor::NewFile { dir, .. } => {
                     rules.check(t)?;
@@ -5086,6 +5128,11 @@ impl XcmdApp {
     }
 
     fn submit_prompt(&mut self, k: usize, text: String) {
+        if let Some(OpenPrompt { what: PromptFor::DeleteColumnSet { key, name }, .. }) = self.prompts.get(k) {
+            let (key, name) = (key.clone(), name.clone());
+            self.prompts.remove(k);
+            return self.delete_plugin_column_set(&key, &name);
+        }
         if let Some(OpenPrompt { what: PromptFor::RemoveBookmarks { names }, .. }) = self.prompts.get(k) {
             let names = names.clone();
             self.prompts.remove(k);
@@ -5128,7 +5175,7 @@ impl XcmdApp {
                     Pending::Rename { uid: *uid, dir: dir.clone(), old: old.clone() },
                 )),
                 PromptFor::Select { .. } | PromptFor::NewFile { .. } | PromptFor::ColumnSet { .. }
-                | PromptFor::RemoveBookmarks { .. } => None,
+                | PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } => None,
             }
         });
         if let Some((plugin, edit, name, pending)) = archive {
@@ -5152,7 +5199,7 @@ impl XcmdApp {
         match &open.what {
             // Handled above (without the plugin).
             PromptFor::Select { .. } | PromptFor::NewFile { .. } | PromptFor::ColumnSet { .. }
-            | PromptFor::RemoveBookmarks { .. } => {}
+            | PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } => {}
             PromptFor::Rename { uid, dir, old, .. } => {
                 let id = host.next_id();
                 match host.send(&Request::Rename { id, path: dir.clone(), name: old.clone(), to: text }) {
@@ -6574,7 +6621,7 @@ impl XcmdApp {
             }
             CommandId::NewColumnSet => self.ask_column_set_name(ctx, a, false),
             CommandId::RenameColumnSet => self.ask_column_set_name(ctx, a, true),
-            CommandId::DeleteColumnSet => self.delete_column_set(a),
+            CommandId::DeleteColumnSet => self.delete_column_set(ctx, a),
             CommandId::ResetColumns => self.reset_columns(a),
             CommandId::ColumnSettings => self.open_column_settings(ctx, a),
             CommandId::SortBy(c) => {
@@ -7297,7 +7344,7 @@ impl XcmdApp {
         let plugins = [LOCAL, S3, SFTP].into_iter().map(|index| {
             let host = self.hosts[index].as_ref();
             PluginView {
-                name: host.map_or(match index { LOCAL => "Local file system", S3 => "Amazon S3", _ => "SFTP" }, |h| h.info.name.as_str()),
+                name: host.map_or(match index { LOCAL => "Local files", S3 => "Amazon S3", _ => "SFTP" }, |h| h.info.name.as_str()),
                 protocol: host.map(|h| h.info.protocol),
                 columns: host.map_or_else(Vec::new, |h| h.info.columns.iter().map(|c| c.label.as_str()).filter(|l| !l.is_empty()).collect()),
                 ops: host.map_or(&[], |h| &h.info.ops),
@@ -7370,7 +7417,11 @@ impl XcmdApp {
                     self.copy_theme(ctx, from);
                 }
                 SettingsAction::EditTheme(choice) => self.open_theme_editor(ctx, &choice, false),
-                SettingsAction::ShowThemeFile(path) => {
+                SettingsAction::ShowThemesFolder => match crate::themes_dir::ensure() {
+                    Ok(dir) => self.show_local(ctx, &dir, None),
+                    Err(e) => self.toast(format!("Cannot make the themes folder: {e}")),
+                },
+                SettingsAction::ShowFile(path) => {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
                     if let Some(dir) = path.parent() {
                         self.show_local(ctx, dir, name);
@@ -10668,7 +10719,11 @@ mod key_tests {
         assert_eq!(app.panel(0).column_set, None);
         app.settings_columns_action(&ctx, ColumnsAction::RenameSet);
         assert!(app.prompts.iter().any(|p| matches!(&p.what, PromptFor::ColumnSet { tab: None, rename: Some(r), .. } if r == "Bare")));
+        // Delete asks first; yes: the setting shows the default set.
         app.settings_columns_action(&ctx, ColumnsAction::DeleteSet);
+        assert_eq!(app.settings.columns["zip"].names(), ["Bare"], "not before yes");
+        let k = app.prompts.iter().position(|p| matches!(&p.what, PromptFor::DeleteColumnSet { key, name } if key == "zip" && name == "Bare")).unwrap();
+        app.submit_prompt(k, String::new());
         assert_eq!(app.settings_columns_target(), ("zip".to_owned(), None));
         assert_eq!(app.settings.columns["zip"].names(), Vec::<&str>::new());
 
@@ -10748,13 +10803,17 @@ mod key_tests {
         app.name_column_set(uid(&app, 0), None, "DLLS".into());
         assert_eq!(app.settings.columns["local"].names(), ["dlls", "Narrow"]);
 
-        // Deleting: its tabs show the default set.
-        app.delete_column_set(0);
+        // Deleting asks first; yes: its tabs show the default set.
+        app.delete_column_set(&ctx, 0);
+        assert_eq!(app.settings.columns["local"].names(), ["dlls", "Narrow"], "not before yes");
+        let k = app.prompts.iter().position(|p| matches!(&p.what, PromptFor::DeleteColumnSet { name, .. } if name == "Narrow")).unwrap();
+        app.submit_prompt(k, String::new());
         assert_eq!(app.panel(0).column_set, None);
         assert_eq!(app.panel(1).column_set, None);
         assert_eq!(shown(&app, 0, 0), "name ext version");
         assert_eq!(app.settings.columns["local"].names(), ["dlls"]);
-        app.delete_column_set(0);
+        app.delete_column_set(&ctx, 0);
+        assert!(!app.prompts.iter().any(|p| matches!(p.what, PromptFor::DeleteColumnSet { .. })), "nothing to ask");
         assert_eq!(app.settings.columns["local"].names(), ["dlls"], "the default set can't be deleted");
         app.update_column_set_menus();
         assert_eq!(app.panel(0).column_sets, ColumnSetMenu { names: vec!["dlls".into()], shown: None });

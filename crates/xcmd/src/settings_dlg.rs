@@ -73,9 +73,7 @@ impl Section {
 
     fn blurb(self) -> &'static str {
         match self {
-            Section::General => "Where your settings are kept, and the editor files open in.",
-            Section::Appearance | Section::Text => "",
-            Section::Panels => "What the file panels show.",
+            Section::General | Section::Appearance | Section::Text | Section::Panels => "",
             Section::Keyboard => {
                 "The shortcut of every command. All commands are also in the command palette (Ctrl+Shift+P)."
             }
@@ -98,9 +96,9 @@ pub struct PluginView<'a> {
 /// What the Columns setting shows: one plugin's columns, in one of its
 /// column sets.
 pub struct ColumnsView {
-    /// Every plugin: its id, its name, and why its columns can't be set up,
-    /// if so ("isn't installed", "didn't start").
-    pub plugins: Vec<(String, String, Option<String>)>,
+    /// Every plugin: its id, its name, why its columns can't be set up, if
+    /// so ("isn't installed", "didn't start"), and its icon.
+    pub plugins: Vec<(String, String, Option<String>, crate::tabs::RootIcon)>,
     /// The id of the plugin shown.
     pub plugin: String,
     /// Its named column sets, as menus list them.
@@ -185,8 +183,10 @@ pub enum SettingsAction {
     DeleteTheme(PathBuf),
     /// Edit this theme (a file) in the theme editor.
     EditTheme(ThemeChoice),
-    /// Show this theme file in the active panel.
-    ShowThemeFile(PathBuf),
+    /// Show this file in the active panel: its folder, the cursor on it.
+    ShowFile(PathBuf),
+    /// Show the themes folder in the active panel (made if needed).
+    ShowThemesFolder,
     /// Copy these files (dropped on the window) into the themes folder.
     AddThemeFiles(Vec<PathBuf>),
     SetFileFont(String, f32),
@@ -210,6 +210,7 @@ pub enum SettingsAction {
 enum Item {
     SettingsFile,
     Editor,
+    ThemesFolder,
     Theme,
     FileFont,
     Zoom,
@@ -245,6 +246,12 @@ fn entries() -> Vec<Entry> {
             section: Section::General,
             title: "Editor",
             words: "edit f4 text program notepad command open",
+        },
+        Entry {
+            item: Item::ThemesFolder,
+            section: Section::Appearance,
+            title: "Themes folder",
+            words: "custom theme files toml location folder path backup",
         },
         Entry {
             item: Item::Theme,
@@ -578,7 +585,9 @@ fn section_row(ui: &mut Ui, theme: &Theme, label: &str, selected: bool, dim: boo
 /// light theme left, the dark one right), Light and Dark their themes.
 /// Choosing a theme never changes the mode.
 fn theme_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, first: bool, actions: &mut Vec<SettingsAction>) {
-    let _ = first; // it comes first in its section: no line above
+    // Under the themes folder, with no line between them: it would cost
+    // height the section doesn't have.
+    let _ = first;
     let lights = theme_choices(v, false);
     let darks = theme_choices(v, true);
     let modes = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark];
@@ -710,7 +719,7 @@ fn theme_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, first: bool, 
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(error).size(12.5).color(theme.error));
             if ui.link("Show").on_hover_text(path.display().to_string()).clicked() {
-                actions.push(SettingsAction::ShowThemeFile(path.clone()));
+                actions.push(SettingsAction::ShowFile(path.clone()));
             }
         });
     }
@@ -855,7 +864,7 @@ fn theme_menu(ui: &mut Ui, choice: &ThemeChoice, path: &std::path::Path, actions
         ui.close();
     }
     if ui.button("Show file").clicked() {
-        actions.push(SettingsAction::ShowThemeFile(path.to_owned()));
+        actions.push(SettingsAction::ShowFile(path.to_owned()));
         ui.close();
     }
     if ui.button("Delete").clicked() {
@@ -909,6 +918,11 @@ fn group_keys(ui: &mut Ui, id: Id, len: usize, current: usize, horizontal: bool)
 /// options was clicked). While it has it, the arrows along it (see
 /// [`group_keys`]) stay in it; the others move the keyboard away.
 fn group_focus(ui: &mut Ui, id: Id, rect: Rect, label: &str, take: bool, horizontal: bool) {
+    group_focus_as(ui, id, rect, label, take, horizontal, accesskit::Role::RadioGroup);
+}
+
+/// The same, with the group's accessible `role` (a list, say).
+fn group_focus_as(ui: &mut Ui, id: Id, rect: Rect, label: &str, take: bool, horizontal: bool, role: accesskit::Role) {
     if !rect.is_positive() {
         return;
     }
@@ -920,7 +934,7 @@ fn group_focus(ui: &mut Ui, id: Id, rect: Rect, label: &str, take: bool, horizon
         ui.ctx().request_repaint();
     }
     ui.ctx().accesskit_node_builder(id, |b| {
-        b.set_role(accesskit::Role::RadioGroup);
+        b.set_role(role);
         b.set_label(label);
     });
     if r.has_focus() || take {
@@ -1119,6 +1133,114 @@ fn draw_items(
 }
 
 /// A setting: its name and what it does on the left, its control on the right.
+/// ▾ at the Editor field's right end (`rect`, inside its box), where the
+/// app's dropdowns have theirs: it opens the editors found on this computer
+/// (and System default). Returns the command line of the one picked.
+fn editor_menu(ui: &mut Ui, theme: &Theme, current: &str, rect: Rect) -> Option<String> {
+    let id = ui.make_persistent_id("xcmd-settings-editor-menu");
+    let state = crate::dialog::pointer_state(ui, id);
+    let button = ui.interact(rect, id, Sense::click());
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&button));
+    let fill = if open { theme.hover } else { crate::dialog::plain_fill(theme, state) };
+    let p = ui.painter();
+    // Around the arrow (where the app's dropdowns have it), not the whole
+    // click area: else it sits off-center in the fill.
+    let arrow = pos2(rect.right() - 11.0, rect.center().y);
+    p.rect_filled(Rect::from_center_size(arrow, vec2(18.0, rect.height() - 8.0)), 4.0, fill);
+    let ink = if button.hovered() || open { theme.text } else { theme.muted };
+    crate::panel::triangle(ui.painter(), arrow, true, ink);
+    if button.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    focus_ring(ui, &button, theme);
+    ui.ctx().accesskit_node_builder(button.id, |b| {
+        b.set_role(accesskit::Role::Button);
+        b.set_label("Installed editors");
+        b.add_action(accesskit::Action::Click);
+    });
+    let button = button.on_hover_text("Installed editors");
+    let mut picked = None;
+    egui::Popup::menu(&button).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+        ui.set_min_width(200.0);
+        let mut item = |ui: &mut Ui, name: &str, command: &str| {
+            if ui.selectable_label(current.trim() == command, name).clicked() {
+                picked = Some(command.to_owned());
+                ui.close();
+            }
+        };
+        item(ui, "System default", "");
+        match crate::editors::installed() {
+            Some(found) => {
+                for e in found {
+                    item(ui, &e.name, &e.command);
+                }
+                if found.is_empty() {
+                    ui.label(RichText::new("No other editors found").size(12.5).color(theme.muted));
+                }
+            }
+            None => {
+                ui.label(RichText::new("Looking for editors…").size(12.5).color(theme.muted));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+    });
+    picked.filter(|p| p != current)
+}
+
+/// A file or folder's path as the dialogs show what they act on ("Create
+/// in"): its icon and the path, which can be selected, in a box; then a
+/// borderless button with a folder's outline that shows it in the active panel
+/// (`name` for screen readers). True when it is clicked.
+fn path_box(ui: &mut Ui, theme: &Theme, path: &std::path::Path, is_dir: bool, name: &str) -> bool {
+    // The box's height with one line of path: the button is as tall.
+    const BUTTON: f32 = 34.0;
+    // Close to the box (its hover fill is inset 3 more).
+    let gap = 2.0;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let w = (ui.available_width() - BUTTON - gap).max(120.0);
+        ui.allocate_ui_with_layout(vec2(w, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(w);
+            crate::dialog::context_box(ui, theme, &path.display().to_string(), is_dir);
+        });
+        let id = ui.next_auto_id();
+        let state = crate::dialog::pointer_state(ui, id);
+        let (rect, resp) = ui.allocate_exact_size(vec2(BUTTON, BUTTON), Sense::click());
+        let p = ui.painter();
+        // Borderless, as the app's other icon buttons (it is secondary):
+        // a fill under the pointer only.
+        p.rect_filled(rect.shrink(3.0), 5.0, crate::dialog::plain_fill(theme, state));
+        // A folder's outline.
+        let ink = Stroke::new(1.3_f32, if resp.hovered() { theme.text } else { theme.muted });
+        let c = rect.center();
+        let body = Rect::from_center_size(c + vec2(0.0, 1.0), vec2(16.0, 11.0));
+        let tab_w = 6.5;
+        let top = body.top() - 2.5;
+        p.add(egui::Shape::closed_line(
+            vec![
+                body.left_bottom(),
+                pos2(body.left(), top),
+                pos2(body.left() + tab_w, top),
+                pos2(body.left() + tab_w + 2.0, body.top()),
+                body.right_top(),
+                body.right_bottom(),
+            ],
+            ink,
+        ));
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        focus_ring(ui, &resp, theme);
+        ui.ctx().accesskit_node_builder(resp.id, |b| {
+            b.set_role(accesskit::Role::Button);
+            b.set_label(name);
+            b.add_action(accesskit::Action::Click);
+        });
+        resp.on_hover_text("Show in the active panel").clicked()
+    })
+    .inner
+}
+
 fn row(
     ui: &mut Ui,
     theme: &Theme,
@@ -1197,15 +1319,38 @@ fn item(
 ) {
     match e.item {
         Item::SettingsFile => {
-            let path = v
-                .config_file
-                .as_ref()
-                .map_or_else(|| "Not available on this system".to_owned(), |p| p.display().to_string());
-            row(ui, theme, first, e.title, "Every change is saved there automatically.", 0.0, |_| {});
-            ui.add(
-                egui::Label::new(RichText::new(path).size(12.5).color(theme.text).monospace()).wrap().selectable(true),
-            );
-            ui.add_space(12.0);
+            // As a dialog shows what it acts on: a caption, the path's box.
+            ui.add_space(4.0);
+            // The dialogs' spacing: nothing between the caption and the box
+            // but the caption's own.
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                crate::dialog::caption(ui, theme, e.title);
+                match &v.config_file {
+                    Some(file) => {
+                        if path_box(ui, theme, file, false, "Show the settings file") {
+                            actions.push(SettingsAction::ShowFile(file.clone()));
+                        }
+                    }
+                    None => crate::dialog::context_text_box(ui, theme, "Not available on this system"),
+                }
+            });
+            ui.add_space(16.0);
+        }
+        Item::ThemesFolder => {
+            ui.add_space(4.0);
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                crate::dialog::caption(ui, theme, e.title);
+                if let Some(dir) = v.config_file.as_ref().and_then(|f| f.parent()).map(|d| d.join("themes")) {
+                    if path_box(ui, theme, &dir, true, "Show the themes folder") {
+                        actions.push(SettingsAction::ShowThemesFolder);
+                    }
+                } else {
+                    crate::dialog::context_text_box(ui, theme, "Not available on this system");
+                }
+            });
+            ui.add_space(10.0);
         }
         Item::Editor => {
             row(
@@ -1213,25 +1358,34 @@ fn item(
                 theme,
                 first,
                 e.title,
-                "The program F4 opens files in: a command line, in which %f stands for the file (without it, the file goes \
-                 last). Empty: the system's text editor.",
+                "The program F4 opens files in. In its command line, %f stands for the file; without it, the file goes last.",
                 0.0,
                 |_| {},
             );
             let mut text = v.editor.to_owned();
+            // An editable combo box: the field, and ▾ inside its right end
+            // (the text stops before it). As tall as the app's other fields
+            // (Find's, the theme editor's Name), in their font.
+            let margin = crate::dialog::FIELD;
+            let menu_w = 30.0;
             let field = crate::dialog::boxed_edit(
                 ui,
                 theme,
                 ui.make_persistent_id("xcmd-settings-editor"),
-                crate::dialog::FIELD,
+                Margin { right: margin.right + menu_w as i8, ..margin },
                 egui::TextEdit::singleline(&mut text)
                     .hint_text(crate::remote_edit::default_editor().join(" "))
-                    .font(egui::TextStyle::Monospace)
                     .desired_width(f32::INFINITY),
             );
             ctx_name(ui, &field, "Editor");
             if field.changed() {
-                actions.push(SettingsAction::SetEditor(text));
+                actions.push(SettingsAction::SetEditor(text.clone()));
+            }
+            let outer = field.rect.expand2(vec2(0.0, f32::from(margin.top)));
+            let right = outer.right() + f32::from(margin.right) + menu_w;
+            let menu_rect = Rect::from_min_max(pos2(right - menu_w, outer.top()), pos2(right, outer.bottom()));
+            if let Some(command) = editor_menu(ui, theme, &text, menu_rect) {
+                actions.push(SettingsAction::SetEditor(command));
             }
             ui.add_space(12.0);
         }
@@ -1296,9 +1450,9 @@ fn item(
             first,
             e.title,
             if cfg!(target_os = "macos") {
-                "Also list files and folders marked hidden, such as those whose name starts with a dot. Cmd+Shift+. or Alt+."
+                "Also list files and folders marked hidden. Cmd+Shift+. or Alt+."
             } else {
-                "Also list files and folders marked hidden, such as those whose name starts with a dot. Ctrl+H or Alt+."
+                "Also list files and folders marked hidden. Ctrl+H or Alt+."
             },
             40.0,
             |ui| {
@@ -1425,128 +1579,425 @@ fn item(
 fn columns_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, first: bool, actions: &mut Vec<SettingsAction>) {
     let c = &v.columns;
     let act = |actions: &mut Vec<SettingsAction>, a: ColumnsAction| actions.push(SettingsAction::Columns(a));
-    let about = "Which columns each plugin's tabs show, in each of its column sets. Tabs pick a set in \
-        the column header's right-click menu. Top level: the columns of a plugin's drives or connections, \
-        the same in every tab. In the panel, drag a column's header to move it and the gap \
-        beside the header to resize it.";
-    row(ui, theme, first, e.title, about, 74.0, |ui| {
-        let reset = ui.add_enabled(c.customized, egui::Button::new("Reset").min_size(vec2(70.0, 26.0)));
-        ctx_name(ui, &reset, "Reset columns");
-        focus_ring(ui, &reset, theme);
-        if reset.clicked() {
-            act(actions, ColumnsAction::Reset);
-        }
-    });
+    let about = "Which columns each plugin's tabs show. A tab picks its column set in the column header's right-click menu.";
+    row(ui, theme, first, e.title, about, 0.0, |_| {});
     let picker_label = |ui: &mut Ui, text: &str| {
-        let (r, _) = ui.allocate_exact_size(vec2(84.0, 20.0), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(vec2(84.0, FIELD_H), Sense::hover());
         ui.painter().text(r.left_center(), Align2::LEFT_CENTER, text, egui::FontId::proportional(13.0), theme.text);
     };
     // Whose columns.
     ui.horizontal(|ui| {
-        ui.set_min_height(34.0);
         ui.spacing_mut().item_spacing.x = 8.0;
         picker_label(ui, "Plugin");
-        let name = c.plugins.iter().find(|(id, ..)| *id == c.plugin).map_or(c.plugin.as_str(), |(_, n, _)| n.as_str());
-        let combo = egui::ComboBox::from_id_salt("xcmd-settings-column-plugin").selected_text(name).width(220.0).icon(triangle(theme)).show_ui(ui, |ui| {
-            for (id, name, why) in &c.plugins {
-                let current = *id == c.plugin;
-                // Dimmed when its columns can't be set up; the note below says why.
-                let text = RichText::new(name).color(if why.is_some() { theme.muted } else { theme.text });
-                if ui.selectable_label(current, text).clicked() && !current {
-                    act(actions, ColumnsAction::Plugin(id.clone()));
-                }
-            }
-        });
-        ctx_name(ui, &combo.response, &format!("Plugin, {name}"));
-    });
-    // Which set, and making, renaming and deleting sets.
-    ui.horizontal(|ui| {
-        ui.set_min_height(34.0);
-        ui.spacing_mut().item_spacing.x = 8.0;
-        picker_label(ui, "Column set");
-        let shown = if c.top { "Top level" } else { c.set.as_deref().unwrap_or("Default") };
-        let known = c.columns.is_some();
-        ui.add_enabled_ui(known, |ui| {
-            let combo = egui::ComboBox::from_id_salt("xcmd-settings-column-set").selected_text(shown).width(220.0).icon(triangle(theme)).show_ui(ui, |ui| {
-                // Not a set: the drives' or connections' columns, which
-                // every tab shows there. First, apart from the sets.
-                if c.has_top {
-                    if ui.selectable_label(c.top, "Top level").clicked() && !c.top {
-                        act(actions, ColumnsAction::Top);
-                    }
-                    ui.separator();
-                }
-                for name in std::iter::once(None).chain(c.sets.iter().map(Some)) {
-                    let current = !c.top && c.set.as_ref() == name;
-                    if ui.selectable_label(current, name.map_or("Default", String::as_str)).clicked() && !current {
-                        act(actions, ColumnsAction::Set(name.cloned()));
-                    }
-                }
-            });
-            ctx_name(ui, &combo.response, &format!("Column set, {shown}"));
-        });
-        let named = c.set.is_some() && !c.top;
-        for (text, name, a, enabled) in [
-            ("New…", "New column set", ColumnsAction::NewSet, known && !c.top),
-            ("Rename…", "Rename the column set", ColumnsAction::RenameSet, known && named),
-            ("Delete", "Delete the column set", ColumnsAction::DeleteSet, known && named),
-        ] {
-            let b = ui.add_enabled(enabled, egui::Button::new(text).min_size(vec2(0.0, 26.0)));
-            ctx_name(ui, &b, name);
-            focus_ring(ui, &b, theme);
-            if b.clicked() {
-                act(actions, a);
+        let names: Vec<(usize, &str)> = c.plugins.iter().enumerate().map(|(i, (_, name, ..))| (i, name.as_str())).collect();
+        let current = c.plugins.iter().position(|(id, ..)| *id == c.plugin).unwrap_or(0);
+        let mut pick = current;
+        // Each with its icon, as the drive menu and the bookmark form show them.
+        let icon_of = |i: usize| c.plugins.get(i).map_or(crate::tabs::RootIcon::Drive, |p| p.3);
+        let id = ui.make_persistent_id("xcmd-settings-column-plugin");
+        let r = crate::find_dlg::icon_dropdown(ui, theme, id, &mut pick, &names, &icon_of, 220.0, FIELD_H);
+        let name = names.get(current).map_or("", |(_, n)| *n);
+        ui.ctx().accesskit_node_builder(r.id, |b| b.set_label(format!("Plugin, {name}")));
+        if pick != current {
+            if let Some((id, ..)) = c.plugins.get(pick) {
+                act(actions, ColumnsAction::Plugin(id.clone()));
             }
         }
     });
+    ui.add_space(6.0);
     let Some(columns) = &c.columns else {
+        // Its columns aren't known: no sets to pick from, nothing to show.
         let (name, why) = c
             .plugins
             .iter()
             .find(|(id, ..)| *id == c.plugin)
-            .map_or((c.plugin.as_str(), "isn't running"), |(_, name, why)| (name.as_str(), why.as_deref().unwrap_or("isn't running")));
-        ui.add_space(6.0);
+            .map_or((c.plugin.as_str(), "isn't running"), |(_, name, why, _)| (name.as_str(), why.as_deref().unwrap_or("isn't running")));
         let text = format!("{name} {why}. Its columns are known once it runs.");
         ui.add(egui::Label::new(RichText::new(text).size(12.5).color(theme.muted)).wrap());
         ui.add_space(12.0);
         return;
     };
-    let n = columns.len();
-    for (i, (key, label, shown, hideable)) in columns.iter().enumerate() {
+    // Which set (or the top level), making, renaming and deleting sets, and
+    // the set's columns back to the plugin's own.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        picker_label(ui, "Column set");
+        // 0: the top level (if it has one), then the default set, then the
+        // named ones.
+        let top_n = usize::from(c.has_top);
+        let mut options: Vec<(usize, &str)> = Vec::new();
+        if c.has_top {
+            options.push((0, "Top level"));
+        }
+        options.push((top_n, "Default"));
+        options.extend(c.sets.iter().enumerate().map(|(i, s)| (top_n + 1 + i, s.as_str())));
+        let current = if c.top {
+            0
+        } else {
+            c.set.as_ref().and_then(|s| c.sets.iter().position(|n| n == s)).map_or(top_n, |i| top_n + 1 + i)
+        };
+        let mut pick = current;
+        let r = crate::find_dlg::dropdown(ui, theme, ui.make_persistent_id("xcmd-settings-column-set"), &mut pick, &options, 220.0);
+        let shown = options.iter().find(|(i, _)| *i == current).map_or("", |(_, n)| *n);
+        ui.ctx().accesskit_node_builder(r.id, |b| b.set_label(format!("Column set, {shown}")));
+        if pick != current {
+            if c.has_top && pick == 0 {
+                act(actions, ColumnsAction::Top);
+            } else if pick == top_n {
+                act(actions, ColumnsAction::Set(None));
+            } else if let Some(name) = c.sets.get(pick - top_n - 1) {
+                act(actions, ColumnsAction::Set(Some(name.clone())));
+            }
+        }
+        let named = c.set.is_some() && !c.top;
+        for (text, name, a, enabled) in [
+            ("New…", "New column set", ColumnsAction::NewSet, !c.top),
+            ("Rename…", "Rename the column set", ColumnsAction::RenameSet, named),
+            ("Delete", "Delete the column set", ColumnsAction::DeleteSet, named),
+        ] {
+            let b = crate::dialog::plain_button(ui, theme, text, enabled, FIELD_H);
+            ctx_name(ui, &b, name);
+            if b.clicked() {
+                act(actions, a);
+            }
+        }
+        let id = ui.make_persistent_id("xcmd-settings-columns-reset");
+        let tip = if c.top { "Back to the plugin's own top-level columns" } else { "Back to the plugin's own columns in this set" };
+        if crate::dialog::reset_button(ui, theme, id, c.customized, "Reset the columns", tip) {
+            act(actions, ColumnsAction::Reset);
+        }
+    });
+    if c.top {
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.set_min_height(32.0);
-            ui.spacing_mut().item_spacing.x = 0.0;
-            if *hideable {
-                if switch(ui, theme, *shown, &format!("Show the {label} column")).clicked() {
-                    act(actions, ColumnsAction::Toggle(key.clone()));
-                }
-            } else {
-                ui.add_space(40.0);
-            }
-            ui.add_space(12.0);
-            ui.label(RichText::new(label).size(13.0).color(if *shown { theme.text } else { theme.muted }));
-            if !*hideable {
-                ui.add_space(8.0);
-                ui.label(RichText::new("always shown").size(12.0).color(theme.faint));
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let down = ui.add_enabled(i + 1 < n, egui::Button::new("↓").min_size(vec2(30.0, 26.0)));
-                ctx_name(ui, &down, &format!("Move {label} later"));
-                focus_ring(ui, &down, theme);
-                if down.clicked() {
-                    act(actions, ColumnsAction::Move(key.clone(), 1));
-                }
-                let up = ui.add_enabled(i > 0, egui::Button::new("↑").min_size(vec2(30.0, 26.0)));
-                ctx_name(ui, &up, &format!("Move {label} earlier"));
-                focus_ring(ui, &up, theme);
-                if up.clicked() {
-                    act(actions, ColumnsAction::Move(key.clone(), -1));
-                }
-            });
+            ui.add_space(92.0); // under the menu
+            ui.add(
+                egui::Label::new(
+                    RichText::new("The columns of the plugin's drives or connections, the same in every tab.")
+                        .size(12.5)
+                        .color(theme.muted),
+                )
+                .wrap(),
+            );
         });
     }
+    ui.add_space(10.0);
+    column_list(ui, theme, columns, actions);
+    ui.add_space(6.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "Drag a row or press Alt+↑ / Alt+↓ to move a column.",
+            )
+            .size(12.0)
+            .color(theme.muted),
+        )
+        .wrap(),
+    );
     ui.add_space(12.0);
+}
+
+/// A column being dragged to another place in the Columns list (as a tab
+/// in its strip): it follows the pointer, and the other rows slide aside.
+#[derive(Clone)]
+struct RowDrag {
+    key: String,
+    /// Pointer y minus the row's top where the drag started.
+    grab_dy: f32,
+    /// Esc pressed: it goes back, ignored until the button is released.
+    cancelled: bool,
+}
+
+/// A row of the Columns list, as tall as the panels' rows.
+const COLUMN_ROW_H: f32 = 32.0;
+
+/// A set's columns in a box, one row each: dots that say it can be dragged,
+/// a switch to show or hide the column (locked on for one that is always
+/// shown), its name, and ↑ ↓ at the right end to move it one place.
+///
+/// A row is dragged (from anywhere but its switch and arrows) as a tab is:
+/// it follows the pointer, the others slide aside to show where it will
+/// go, and Esc puts it back.
+///
+/// The list is one Tab stop (as the theme groups): ↑ ↓ (Home, End) move
+/// its cursor between the rows, Space or Enter shows or hides that column,
+/// and Alt+↑ / Alt+↓ move it, the cursor going along. A click on a row
+/// gives the list the keyboard, on that row.
+fn column_list(ui: &mut Ui, theme: &Theme, columns: &[(String, String, bool, bool)], actions: &mut Vec<SettingsAction>) {
+    let act = |actions: &mut Vec<SettingsAction>, a: ColumnsAction| actions.push(SettingsAction::Columns(a));
+    let n = columns.len();
+    if n == 0 {
+        return;
+    }
+    let gid = ui.make_persistent_id("xcmd-settings-column-list");
+    let cursor_key = gid.with("cursor");
+    let drag_key = gid.with("dragging");
+    let gen_key = gid.with("generation");
+    let focused = ui.memory(|m| m.has_focus(gid));
+
+    // Alt+↑ / Alt+↓ move the cursor's column, before `group_keys` takes
+    // the plain arrows.
+    let mut cursor = ui.data(|d| d.get_temp::<usize>(cursor_key)).unwrap_or(0).min(n - 1);
+    if focused {
+        let (up, down) =
+            ui.input_mut(|i| (i.consume_key(Modifiers::ALT, Key::ArrowUp), i.consume_key(Modifiers::ALT, Key::ArrowDown)));
+        let key = &columns[cursor].0;
+        if up && cursor > 0 {
+            act(actions, ColumnsAction::Move(key.clone(), -1));
+            cursor -= 1;
+        } else if down && cursor + 1 < n {
+            act(actions, ColumnsAction::Move(key.clone(), 1));
+            cursor += 1;
+        }
+        ui.data_mut(|d| d.insert_temp(cursor_key, cursor));
+    }
+    let (cursor, choose) = group_keys(ui, gid, n, cursor, false);
+    if choose && columns[cursor].3 {
+        act(actions, ColumnsAction::Toggle(columns[cursor].0.clone()));
+    }
+
+    let mut drag: Option<RowDrag> = ui.data(|d| d.get_temp(drag_key));
+    if let Some(d) = drag.as_mut().filter(|d| !d.cancelled) {
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            d.cancelled = true;
+            let d = d.clone();
+            ui.data_mut(|m| m.insert_temp(drag_key, d));
+        }
+    }
+    let from = drag.as_ref().filter(|d| !d.cancelled).and_then(|d| columns.iter().position(|c| c.0 == d.key));
+    // How many times each column was dropped by dragging: its glide starts
+    // afresh where it landed (its previous height is no longer where it is).
+    let mut drops: std::collections::HashMap<String, u64> = ui.data(|d| d.get_temp(gen_key)).unwrap_or_default();
+    let pointer = ui.ctx().pointer_latest_pos();
+    let mut take = false; // a row was clicked: the list takes the keyboard
+    let mut start: Option<(usize, f32)> = None; // a row's drag began (its top)
+    let mut drop_to: Option<usize> = None;
+
+    let frame = egui::Frame::NONE
+        .fill(theme.panel)
+        .stroke(Stroke::new(1.0_f32, theme.border))
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(6, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            // The rows' places; while one is dragged they are drawn shifted
+            // from them, and it follows the pointer.
+            let w = ui.available_width();
+            let slots: Vec<Rect> = (0..n).map(|_| ui.allocate_exact_size(vec2(w, COLUMN_ROW_H), Sense::hover()).0).collect();
+            let top = slots[0].top();
+            let bottom = slots[n - 1].bottom();
+            let mut shift = vec![0.0; n];
+            let mut floating: Option<Rect> = None;
+            if let (Some(f), Some(p), Some(d)) = (from, pointer, drag.as_ref()) {
+                let y = (p.y - d.grab_dy).clamp(top, bottom - COLUMN_ROW_H);
+                let heights = vec![COLUMN_ROW_H; n];
+                let to = crate::tabs::drop_index_gap(&heights, Some(f), COLUMN_ROW_H, y + COLUMN_ROW_H / 2.0 - top, 0.0);
+                shift = crate::tabs::shifts_gap(&heights, Some(f), Some(to), COLUMN_ROW_H, 0.0);
+                drop_to = Some(to);
+                floating = Some(Rect::from_min_size(pos2(slots[0].left(), y), vec2(w, COLUMN_ROW_H)));
+            } else {
+                // Hairlines between the rows (not while they move).
+                for r in &slots[..n - 1] {
+                    ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0_f32, theme.border.gamma_multiply(0.5)));
+                }
+            }
+            for i in (0..n).filter(|&i| Some(i) != from).chain(from) {
+                // Each column glides to its place, also when it was moved
+                // (by the arrows or Alt+↑ / Alt+↓) and when others make room
+                // for a dragged one: its height below the list's top is
+                // animated (not its place on screen, which moves when the
+                // page scrolls). The dragged one follows the pointer; once
+                // dropped it starts afresh where it landed (`drops`).
+                let rect = match floating.filter(|_| Some(i) == from) {
+                    Some(r) => r,
+                    None => {
+                        let key = &columns[i].0;
+                        let id = gid.with(("y", key, drops.get(key).copied().unwrap_or(0)));
+                        let y = slots[i].top() - top + shift[i];
+                        let y = ui.ctx().animate_value_with_time(id, y, crate::tabs::SLIDE_TIME);
+                        Rect::from_min_size(pos2(slots[i].left(), top + y), slots[i].size())
+                    }
+                };
+                let lifted = Some(i) == from;
+                let ring = focused && i == cursor && from.is_none();
+                let (row, clicked) = column_row(ui, theme, gid, rect, i, n, &columns[i], ring, lifted, actions);
+                if clicked {
+                    take = true;
+                    ui.data_mut(|d| d.insert_temp(cursor_key, i));
+                }
+                if drag.is_none() && row.drag_started_by(egui::PointerButton::Primary) {
+                    start = Some((i, rect.top()));
+                }
+            }
+        });
+
+    // Drag bookkeeping: start, drop, cancel.
+    if let (Some((i, row_top)), Some(p)) = (start, pointer) {
+        let d = RowDrag { key: columns[i].0.clone(), grab_dy: p.y - row_top, cancelled: false };
+        ui.data_mut(|m| {
+            m.insert_temp(drag_key, d);
+            m.insert_temp(cursor_key, i);
+        });
+        take = true;
+    } else if let Some(d) = drag.as_ref() {
+        if ui.input(|i| i.pointer.any_down()) {
+            ui.ctx().set_cursor_icon(if d.cancelled { egui::CursorIcon::Default } else { egui::CursorIcon::Grabbing });
+            ui.ctx().request_repaint();
+        } else {
+            ui.data_mut(|m| m.remove::<RowDrag>(drag_key));
+            if let (Some(f), Some(to)) = (from, drop_to) {
+                if to != f {
+                    act(actions, ColumnsAction::Move(d.key.clone(), to as isize - f as isize));
+                    *drops.entry(d.key.clone()).or_insert(0) += 1;
+                    ui.data_mut(|m| {
+                        m.insert_temp(cursor_key, to);
+                        m.insert_temp(gen_key, drops);
+                    });
+                }
+            }
+        }
+    }
+
+    let (label, shown) = (&columns[cursor].1, columns[cursor].2);
+    let name = format!(
+        "Columns: {label}, {}, {} of {n}. Space shows or hides it, Alt+Up and Alt+Down move it",
+        if shown { "shown" } else { "hidden" },
+        cursor + 1
+    );
+    group_focus_as(ui, gid, frame.response.rect, &name, take, false, accesskit::Role::List);
+}
+
+/// One row of the Columns list at `rect` (`i` of `n`): the column's dots,
+/// switch, name and ↑ ↓. `ring`: the list's keyboard cursor is on it;
+/// `lifted`: it is being dragged (drawn as a dragged tab: the list's
+/// surface with a thin outline). Returns the row's response (to drag it)
+/// and whether it was clicked (switch or row).
+#[allow(clippy::too_many_arguments)]
+fn column_row(
+    ui: &mut Ui,
+    theme: &Theme,
+    gid: Id,
+    rect: Rect,
+    i: usize,
+    n: usize,
+    column: &(String, String, bool, bool),
+    ring: bool,
+    lifted: bool,
+    actions: &mut Vec<SettingsAction>,
+) -> (Response, bool) {
+    let act = |actions: &mut Vec<SettingsAction>, a: ColumnsAction| actions.push(SettingsAction::Columns(a));
+    let (key, label, shown, hideable) = column;
+    let row = ui.interact(rect, gid.with(("row", key)), Sense::CLICK.union(Sense::DRAG));
+    // The arrows show only while the pointer or the keyboard is on the row
+    // (a tap on a touch screen puts the keyboard's cursor there).
+    let quiet = !(ring || lifted || ui.rect_contains_pointer(rect));
+    let p = ui.painter();
+    // The cursor, and a dragged row, as a tab's outline: one thin line.
+    if lifted {
+        p.rect(rect, 6.0, theme.panel, Stroke::new(1.0_f32, theme.border_active), egui::StrokeKind::Inside);
+    } else if ring {
+        p.rect_stroke(rect, 6.0, Stroke::new(1.0_f32, theme.border_active), egui::StrokeKind::Inside);
+    }
+    // Dots at the left: it can be dragged.
+    let grip = Rect::from_min_size(rect.min, vec2(20.0, rect.height()));
+    let ink = if lifted || row.hovered() { theme.text } else { theme.muted };
+    for (dx, dy) in [(-2.5, -5.0), (2.5, -5.0), (-2.5, 0.0), (2.5, 0.0), (-2.5, 5.0), (2.5, 5.0)] {
+        p.circle_filled(grip.center() + vec2(dx, dy), 1.3, ink);
+    }
+
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .id_salt(("xcmd-column-row", key))
+            .max_rect(Rect::from_min_max(pos2(grip.right() + 4.0, rect.top()), rect.max))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let ui = &mut child;
+    ui.spacing_mut().item_spacing.x = 10.0;
+    // Not Tab stops of their own: the list is one.
+    let toggle = if *hideable {
+        let r = switch_sensing(ui, theme, *shown, &format!("Show the {label} column"), Sense::CLICK);
+        if r.clicked() {
+            act(actions, ColumnsAction::Toggle(key.clone()));
+        }
+        r
+    } else {
+        locked_switch_sensing(ui, theme, &format!("{label} column, always shown"), Sense::hover())
+    };
+    ui.label(RichText::new(label).size(13.0).color(if *shown { theme.text } else { theme.muted }));
+
+    // ↑ ↓ at the right end, always there (faint where the column can't go
+    // that way).
+    let down = Rect::from_center_size(pos2(rect.right() - 14.0, rect.center().y), vec2(22.0, 22.0));
+    let up = down.translate(vec2(-24.0, 0.0));
+    for (r, is_up, enabled, delta, name) in [
+        (up, true, i > 0, -1, format!("Move {label} earlier")),
+        (down, false, i + 1 < n, 1, format!("Move {label} later")),
+    ] {
+        let id = gid.with((if is_up { "up" } else { "down" }, key));
+        if move_arrow(ui, theme, r, id, is_up, enabled, quiet, &name).clicked() && enabled {
+            act(actions, ColumnsAction::Move(key.clone(), delta));
+            ui.data_mut(|d| d.insert_temp(gid.with("cursor"), (i as isize + delta) as usize));
+        }
+    }
+    let clicked = toggle.clicked() || row.clicked();
+    (row, clicked)
+}
+
+/// A switch that is on and can't be turned off (a column always shown):
+/// dimmed, "Always shown" on hover; `sense` as `switch_sensing`'s.
+fn locked_switch_sensing(ui: &mut Ui, theme: &Theme, name: &str, sense: Sense) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 22.0), sense);
+    let p = ui.painter();
+    p.rect_filled(rect, 11.0, theme.accent.gamma_multiply(0.35));
+    p.circle_filled(pos2(rect.right() - 11.0, rect.center().y), 8.0, theme.panel);
+    if resp.has_focus() {
+        p.rect_stroke(rect.expand(2.5), 13.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
+    }
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(accesskit::Role::Switch);
+        b.set_label(name);
+        b.set_toggled(accesskit::Toggled::True);
+        b.set_disabled();
+    });
+    resp.on_hover_text("Always shown")
+}
+
+/// A borderless ↑ or ↓ (`up`) at `rect` (22 points square) at a column's
+/// row's end: a fill under the pointer. `quiet` (its row has neither the
+/// pointer nor the keyboard cursor): not drawn, its place kept (so nothing
+/// shifts when it shows); otherwise as usual, the disabled one dimmed. No
+/// Tab stop: the keyboard moves columns with Alt+↑ / Alt+↓.
+#[allow(clippy::too_many_arguments)]
+fn move_arrow(ui: &mut Ui, theme: &Theme, rect: Rect, id: Id, up: bool, enabled: bool, quiet: bool, name: &str) -> Response {
+    let resp = ui.interact(rect, id, if enabled { Sense::CLICK } else { Sense::hover() });
+    let hot = enabled && resp.hovered();
+    if hot {
+        ui.painter().rect_filled(rect, 5.0, theme.hover);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let ink = match (enabled, quiet) {
+        (_, true) => None,
+        (false, false) => Some(theme.disabled),
+        (true, false) if hot => Some(theme.text),
+        (true, false) => Some(theme.muted),
+    };
+    if let Some(ink) = ink {
+        crate::panel::triangle(ui.painter(), rect.center(), !up, ink);
+    }
+    focus_ring(ui, &resp, theme);
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(accesskit::Role::Button);
+        b.set_label(name);
+        if enabled {
+            b.add_action(accesskit::Action::Click);
+        } else {
+            b.set_disabled();
+        }
+    });
+    // No tooltip: the arrows speak for themselves (and one would cover the
+    // rows below while they move); screen readers have `name`.
+    resp
 }
 
 // ------------------------------------------------------------- text --
@@ -1871,13 +2322,6 @@ fn font_preview(ui: &mut Ui, theme: &Theme, font: &FontId) {
     });
 }
 
-/// A combo box's icon: the small triangle Find's dropdowns and the columns'
-/// sort marks have, instead of egui's own.
-fn triangle(theme: &Theme) -> impl FnOnce(&Ui, Rect, &egui::style::WidgetVisuals, bool) + 'static {
-    let color = theme.muted;
-    move |ui, rect, _, _| crate::panel::triangle(ui.painter(), rect.center(), true, color)
-}
-
 /// The accessible name of a button whose text is a symbol.
 fn ctx_name(ui: &Ui, r: &Response, name: &str) {
     ui.ctx().accesskit_node_builder(r.id, |b| b.set_label(name));
@@ -1957,7 +2401,13 @@ fn shortcut_row(ui: &mut Ui, theme: &Theme, c: &crate::palette::Command, first: 
 
 /// An on/off switch.
 pub(crate) fn switch(ui: &mut Ui, theme: &Theme, on: bool, name: &str) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::click());
+    switch_sensing(ui, theme, on, name, Sense::click())
+}
+
+/// A switch with the given `sense` (without `FOCUSABLE` inside a group
+/// that is one Tab stop).
+fn switch_sensing(ui: &mut Ui, theme: &Theme, on: bool, name: &str, sense: Sense) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 22.0), sense);
     let p = ui.painter();
     let track = if on { theme.accent } else { theme.border };
     p.rect_filled(rect, 11.0, track);

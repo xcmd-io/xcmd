@@ -39,6 +39,10 @@ semver = "1"
 ureq = { version = "2", default-features = false, features = ["tls", "proxy-from-env"] }
 irosashi = "0.3.2"
 
+# Windows' list of installed programs, to find editors (editors.rs).
+[target.'cfg(windows)'.dependencies]
+winreg = "0.10"
+
 [target.'cfg(unix)'.dependencies]
 flate2 = "1"
 tar = "0.4"

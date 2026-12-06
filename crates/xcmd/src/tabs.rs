@@ -809,6 +809,8 @@ pub(crate) enum RootIcon {
     Terminal,
     /// The drive menu's Bookmarks group.
     Bookmark,
+    /// An archive plugin's (ZIP's), where Settings lists plugins.
+    Archive,
 }
 
 impl RootIcon {
@@ -839,6 +841,13 @@ pub(crate) fn root_icon(p: &egui::Painter, c: egui::Pos2, color: egui::Color32, 
         RootIcon::Bookmark => {
             let pts = vec![c + vec2(-4.0, -6.0), c + vec2(4.0, -6.0), c + vec2(4.0, 6.0), c + vec2(0.0, 2.5), c + vec2(-4.0, 6.0), c + vec2(-4.0, -6.0)];
             p.add(egui::Shape::line(pts, stroke));
+        }
+        // A page with a zipper, as the panels draw a ZIP file.
+        RootIcon::Archive => {
+            p.rect_stroke(Rect::from_center_size(c, vec2(10.0, 13.0)), 2.0, stroke, egui::StrokeKind::Middle);
+            let zip = vec![c + vec2(-1.0, -4.5), c + vec2(1.0, -3.0), c + vec2(-1.0, -1.5), c + vec2(1.0, 0.0), c + vec2(-1.0, 1.5)];
+            p.add(egui::Shape::line(zip, Stroke::new(1.0, color)));
+            p.rect_filled(Rect::from_center_size(c + vec2(0.0, 3.5), vec2(2.5, 2.5)), 0.5, color);
         }
     }
 }

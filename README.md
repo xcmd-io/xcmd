@@ -332,7 +332,10 @@ Windows paths are written as they are. On Windows a program such as VS Code's
 `code` is named with its extension (`code.cmd`). Empty, it is the system's
 text editor: Notepad on Windows, the default text editor on macOS (`open -t`),
 on Linux the first of GNOME Text Editor, gedit, Kate, KWrite, Mousepad, Xed,
-Pluma, FeatherPad or Geany found, or else `xdg-open`.
+Pluma, FeatherPad or Geany found, or else `xdg-open`. The **▾** after the
+field lists the editors found on this computer (such as VS Code, Notepad++,
+Sublime Text or Zed, and **System default**): picking one fills in its
+command line, which you can then change.
 
 A local file is edited in place. A file of another plugin is downloaded to a
 temporary copy (a background task, which can be cancelled), and the editor
@@ -935,17 +938,18 @@ You choose which columns are shown, in what order and how wide:
   and all, follows the pointer and the others slide aside, as tabs do.
   `Esc` while dragging puts it back in its place.
 * **Settings → Panels → Columns** sets up the columns of any plugin, in any
-  of its column sets: pick the plugin and the set, then show, hide and move
-  columns with a switch and buttons for each (for the keyboard and screen
-  readers too). For a plugin whose top level has columns of its own
+  of its column sets: pick the plugin and the set, then show or hide each
+  column with its switch (Name's is locked on), and move it with the ↑ ↓
+  shown after its name while the pointer is on its row, or `Alt+↑` /
+  `Alt+↓` on its switch. For a plugin whose top level has columns of its own
   (drives, connections), the set picker offers **Top level** first, above
   the sets. Every installed plugin is listed, and ZIP's columns can be set
-  up with no archive open. A plugin that didn't start, or that isn't
-  installed but has column settings saved, is listed dimmed: its columns
-  are known once it runs. "Column settings…" in the
-  header's right-click menu opens it at that tab's plugin and set. "Reset
-  columns" (header menu, palette or there) brings back the plugin's own
-  columns.
+  up with no archive open. For a plugin that didn't start, or that isn't
+  installed but has column settings saved, it says why: its columns are
+  known once it runs. "Column settings…" in the header's right-click menu
+  opens it at that tab's plugin and set. **↺** after the set's buttons
+  (shown once its columns differ), or "Reset columns" in the header menu or
+  palette, brings back the plugin's own columns.
 
 ### Column sets
 
@@ -961,7 +965,8 @@ one; a new tab shows the set of the tab it was opened from.
   are sets of your own), or use the palette's "Column set: …". The settings
   only set sets up; they don't change what a tab shows.
 * **Rename** or **delete** a set in the settings, or the set the tab shows
-  with the palette. Tabs showing a deleted set show the default set.
+  with the palette. Deleting asks first; tabs showing a deleted set show the
+  default set.
 
 Changing columns changes the set the tab shows, in every tab showing it:
 widths belong to the set, so for different widths in the two panels, use
@@ -1121,8 +1126,8 @@ wraps onto another line:
   theme on the right (whether the system is light or dark now is beside the
   button), and **+ New theme**. New theme opens a copy of the theme xcmd
   shows now in the theme editor, where **Based on** makes it light or dark.
-  **Save** puts it in your themes folder and chooses it; closing the editor
-  without saving leaves nothing behind.
+  **Create** puts it in your themes folder and chooses it; **Cancel** leaves
+  nothing behind.
 * **Light** and **Dark**: the themes of that kind, built-in ones first, then
   your own. Your choice is ringed and has a check in its top-left corner.
 
@@ -1161,6 +1166,9 @@ columns, the editor, the window's size, position and maximized state, and the Se
 * macOS: `~/Library/Application Support/xcmd/settings.toml`
 * Linux: `$XDG_CONFIG_HOME/xcmd/settings.toml` (default `~/.config/xcmd/`)
 
+Settings → General shows the file's path at the top; the folder button beside
+it opens its folder in the active panel with the cursor on the file.
+
 Application settings live in `[app]`; plugin-owned configuration lives in
 `[plugin.<plugin-id>]`, including each plugin's column preferences alongside
 its other configuration. Saving application settings preserves plugin
@@ -1170,8 +1178,9 @@ backup. Malformed TOML is reported and is not overwritten.
 
 **Your own themes** live in a `themes` folder next to `settings.toml`. Every
 `.toml` file there is a theme and shows under Light or Dark. The folder doesn't
-exist until it is needed (your first new or added theme), and is created
-with a `README.txt` on the format. While
+exist until it is needed (your first new or added theme, or **Show**), and is
+created with a `README.txt` on the format. Settings → Appearance shows its
+path at the top; the folder button beside it opens it in the active panel. While
 Settings is open, the folder is checked every second: new, changed and removed
 files show at once, and a chosen theme follows its file. A file that isn't a
 valid theme is listed under the themes with the reason, and **Show** shows it
@@ -1220,9 +1229,10 @@ in the theme being edited, and closing it without saving goes back.
   the background, the panel and the selection, each with **Fix**. Fix makes
   the color just light or dark enough and keeps its hue. Translucent colors
   aren't checked.
-* **Save** (`Ctrl+S`) writes only the colors that differ from the base theme.
-  `Ctrl+Z` and `Ctrl+Y` undo and redo. Closing with unsaved changes asks once;
-  closing again discards them.
+* **Save** (**Create** for a new theme) writes only the colors that differ
+  from the base theme, and closes the editor; `Ctrl+S` saves and keeps it
+  open. `Ctrl+Z` and `Ctrl+Y` undo and redo. **Cancel** (or `Esc`) with
+  unsaved changes asks once; cancelling again discards them.
 
 ```toml
 name = "Ocean"

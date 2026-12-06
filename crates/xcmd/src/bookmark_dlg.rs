@@ -266,7 +266,7 @@ mod tests {
 
     fn plugins() -> Vec<PluginChoice> {
         vec![
-            PluginChoice { plugin: 0, label: "Drives".into(), key: "local".into(), icon: crate::tabs::RootIcon::Drive },
+            PluginChoice { plugin: 0, label: "Local files".into(), key: "local".into(), icon: crate::tabs::RootIcon::Drive },
             PluginChoice { plugin: 3, label: "SFTP".into(), key: "sftp".into(), icon: crate::tabs::RootIcon::Terminal },
         ]
     }

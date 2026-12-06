@@ -14,6 +14,7 @@ mod plugin_form;
 mod os_drag;
 mod os_open;
 mod dialog;
+mod editors;
 mod drives;
 mod find_dlg;
 mod fmt;
