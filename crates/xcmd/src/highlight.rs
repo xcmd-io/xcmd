@@ -26,7 +26,7 @@ use std::thread;
 
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{self, Color32, FontId};
-use irosashi::{Highlighter, Session, StateStack, Theme, TokenizeOptions};
+use irosashi::{Highlighter, HighlighterBuilder, Session, StateStack, Theme, TokenizeOptions};
 use xcmd_core::view::doc::{Doc, Missing};
 use xcmd_core::view::encoding::Encoding;
 use xcmd_core::view::text::Cell;
@@ -52,7 +52,14 @@ const MIN_CONTRAST: f32 = 4.5;
 /// The grammars and themes, loaded once.
 fn highlighter() -> Option<&'static Highlighter> {
     static HL: OnceLock<Option<Highlighter>> = OnceLock::new();
-    HL.get_or_init(|| Highlighter::new().ok()).as_ref()
+    HL.get_or_init(|| {
+        HighlighterBuilder::embedded()
+            .grammar("smithy", include_bytes!("grammars/smithy.json").as_slice())
+            .expect("register Smithy grammar")
+            .build()
+            .ok()
+    })
+    .as_ref()
 }
 
 /// The grammar for a file of this name, if there is one.
@@ -60,6 +67,11 @@ pub fn language_of_name(name: &str) -> Option<String> {
     let registry = highlighter()?.registry();
     let lang = registry.detect_by_filename(name)?;
     registry.resolve_language(lang).map(str::to_owned)
+}
+
+/// The grammar names available in the viewer's language menu.
+pub fn languages() -> Vec<String> {
+    highlighter().map_or_else(Vec::new, Highlighter::languages)
 }
 
 /// The grammar a file's first line asks for (`#!/usr/bin/env node`, `<?xml`).
@@ -92,6 +104,8 @@ pub struct Source {
     pub version: u64,
     pub encoding: Encoding,
     pub name: String,
+    /// `None`: detect from the name or first line; `"plaintext"`: no grammar.
+    pub language: Option<String>,
     pub dark: bool,
     pub bg: Color32,
 }
@@ -161,13 +175,28 @@ impl Highlight {
         if source == self.source {
             return;
         }
-        let renamed = self.source.as_ref().map(|s| &s.name) != source.as_ref().map(|s| &s.name);
-        if renamed {
-            self.lang = source.as_ref().and_then(|s| language_of_name(&s.name));
-            self.sniff = self.lang.is_none() && source.is_some();
+        let file_changed = self.source.as_ref().map(|s| (s.file, &s.name)) != source.as_ref().map(|s| (s.file, &s.name));
+        let language_changed = self.source.as_ref().map(|s| &s.language) != source.as_ref().map(|s| &s.language);
+        if file_changed || language_changed {
+            self.lang = source.as_ref().and_then(|s| match s.language.as_deref() {
+                Some("plaintext") => None,
+                Some(language) => Some(language.to_owned()),
+                None => language_of_name(&s.name),
+            });
+            self.sniff = source.as_ref().is_some_and(|s| s.language.is_none() && self.lang.is_none());
         }
         self.source = source;
         self.reset();
+    }
+
+    /// The grammar currently selected by detection or by hand.
+    pub fn language(&self) -> Option<&str> {
+        self.lang.as_deref()
+    }
+
+    /// Whether the first line is still being checked for a language hint.
+    pub fn detecting_language(&self) -> bool {
+        self.sniff
     }
 
     fn reset(&mut self) {
@@ -491,6 +520,7 @@ mod tests {
             assert_eq!(language_of_name(name).as_deref(), Some(lang), "{name}");
         }
         assert_eq!(language_of_name("notes.txt"), None);
+        assert_eq!(language_of_name("service.smithy").as_deref(), Some("smithy"));
         assert_eq!(language_of_first_line("<?xml version=\"1.0\"?>").as_deref(), Some("xml"));
     }
 
@@ -526,7 +556,15 @@ mod tests {
     }
 
     fn source(name: &str) -> Source {
-        Source { file: 1, version: 0, encoding: Encoding::Utf8, name: name.into(), dark: true, bg: Color32::from_gray(30) }
+        Source {
+            file: 1,
+            version: 0,
+            encoding: Encoding::Utf8,
+            name: name.into(),
+            language: None,
+            dark: true,
+            bg: Color32::from_gray(30),
+        }
     }
 
     #[test]
@@ -547,6 +585,24 @@ mod tests {
         // After it, a keyword again.
         let after = h.row(shown[3]).unwrap();
         assert!(after.iter().any(|s| s.at == 3 && s.color == keyword.color), "{after:?}");
+    }
+
+    #[test]
+    fn smithy_grammar_highlights_and_can_be_selected() {
+        let text = "namespace example\nstructure Greeting {\n    message: String\n}\n";
+        let mut doc = doc_of(text);
+        let mut h = Highlight::new(&egui::Context::default());
+        h.set_source(Some(source("service.smithy")));
+        assert_eq!(h.language(), Some("smithy"));
+        let shown = rows_of(&mut doc, 0, 4);
+        settle(&mut h, &mut doc, &shown);
+        assert!(h.row(0).unwrap().len() > 1);
+
+        h.set_source(Some(Source { language: Some("json".into()), ..source("service.smithy") }));
+        assert_eq!(h.language(), Some("json"));
+        h.set_source(Some(Source { language: Some("plaintext".into()), ..source("service.smithy") }));
+        assert_eq!(h.language(), None);
+        assert!(!h.detecting_language());
     }
 
     #[test]

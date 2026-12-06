@@ -16,7 +16,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2};
@@ -102,6 +102,14 @@ impl PartialEq for RemoteHost {
 }
 
 impl Eq for RemoteHost {}
+
+fn same_file(a: &Target, b: &Target) -> bool {
+    match (a, b) {
+        (Target::File { path: a, .. }, Target::File { path: b, .. }) => a == b,
+        (Target::RemoteFile { path: a, host: ah, .. }, Target::RemoteFile { path: b, host: bh, .. }) => a == b && ah == bh,
+        _ => false,
+    }
+}
 
 /// What the viewer asks of the app.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -375,7 +383,7 @@ pub struct Viewer {
     autoscroll: Option<Autoscroll>,
     /// For screen readers, this frame: the node of what the view shows
     /// (the text, the bytes, the image, a message), and the lit item of
-    /// the encodings' menu. Egui's keyboard focus goes to one of them, or
+    /// either menu. Egui's keyboard focus goes to one of them, or
     /// to the field being typed in, while the viewer has the keys.
     body_node: Option<egui::Id>,
     menu_node: Option<egui::Id>,
@@ -416,6 +424,17 @@ pub struct Viewer {
     /// `encoding::ALL`), and where its button is.
     enc_menu: Option<usize>,
     enc_button: Rect,
+    /// The grammar chosen by hand for the current file; `None`: detect
+    /// from the name or first line.
+    language: Option<String>,
+    /// The file the language choice applies to, including while another opens.
+    language_target: Target,
+    /// The highlighting menu and its button.
+    lang_menu: Option<usize>,
+    lang_button: Rect,
+    lang_query: LineEdit,
+    lang_follow: bool,
+    lang_shortcut: bool,
     /// The search text and options when the bar was closed (it opens with them).
     last_find: (String, bool, bool, bool),
     /// The last key was an Alt shortcut (Alt+C…): the text Windows makes of
@@ -497,6 +516,13 @@ impl Viewer {
             encoding: None,
             enc_menu: None,
             enc_button: Rect::NOTHING,
+            language: None,
+            language_target: Target::Nothing,
+            lang_menu: None,
+            lang_button: Rect::NOTHING,
+            lang_query: LineEdit::new(""),
+            lang_follow: false,
+            lang_shortcut: false,
             last_find: (String::new(), false, false, false),
             after_alt: false,
             just_typed: None,
@@ -514,6 +540,9 @@ impl Viewer {
         if target == self.target {
             return;
         }
+        if !same_file(&self.target, &target) {
+            self.lang_menu = None;
+        }
         match &target {
             Target::File { path, .. } => {
                 let path = PathBuf::from(path);
@@ -529,6 +558,8 @@ impl Viewer {
                 self.loader.cancel();
                 self.shown = None;
                 self.next = None;
+                self.language = None;
+                self.language_target = Target::Nothing;
             }
         }
         self.target = target;
@@ -553,6 +584,11 @@ impl Viewer {
             ctx.request_repaint_after(KEEP_PREVIOUS - waited);
             return;
         }
+        if !same_file(&self.language_target, &self.target) {
+            self.language = None;
+            self.lang_menu = None;
+        }
+        self.language_target = self.target.clone();
         self.shown = Some(view.clone());
         self.next = None;
         // The search bar stays, for the next file, but nothing goes on.
@@ -591,15 +627,17 @@ impl Viewer {
         self.pan = Vec2::ZERO;
     }
 
-    /// Screen readers follow egui's keyboard focus: while the viewer has
-    /// the keys, it is on what takes them (the encodings' menu, a bar's
-    /// field, or the view), and egui doesn't move it on its own keys.
+    /// screen readers follow egui's keyboard focus: while the viewer has
+    /// the keys, it is on what takes them (a footer menu, a bar's field,
+    /// or the view), and egui doesn't move it on its own keys.
     fn a11y_focus(&self, ctx: &egui::Context) {
         if !self.focused {
             return;
         }
         let field = |bar: &str| egui::Id::unique((bar, self.uid)).with("field");
-        let target = if self.enc_menu.is_some() {
+        let target = if self.lang_menu.is_some() {
+            Some(egui::Id::unique(("xcmd-viewer-language-search", self.uid)))
+        } else if self.enc_menu.is_some() {
             self.menu_node
         } else if self.goto.is_some() {
             Some(field("xcmd-viewer-goto"))
@@ -618,10 +656,14 @@ impl Viewer {
         });
     }
 
-    /// The text cursor is drawn: the viewer has the keyboard, not its
-    /// search or Go to bar or the encodings' menu.
+    /// The text cursor is drawn: the viewer has the keyboard, not a bar or
+    /// footer menu.
     fn shows_caret(&self) -> bool {
-        self.focused && !self.find.as_ref().is_some_and(|f| f.typing) && self.goto.is_none() && self.enc_menu.is_none()
+        self.focused
+            && !self.find.as_ref().is_some_and(|f| f.typing)
+            && self.goto.is_none()
+            && self.enc_menu.is_none()
+            && self.lang_menu.is_none()
     }
 
     /// The selected bytes.
@@ -670,7 +712,7 @@ impl Viewer {
     /// An input event, while the viewer has the keyboard: keys, and text
     /// typed or pasted into the search field. `None`: not the viewer's.
     pub fn input(&mut self, e: &egui::Event, in_window: bool) -> Option<Option<Action>> {
-        if self.enc_menu.is_some() {
+        if self.enc_menu.is_some() || self.lang_menu.is_some() {
             return self.menu_input(e);
         }
         if self.goto.is_some() {
@@ -832,8 +874,15 @@ impl Viewer {
         self.ops.push(Op::Find(Direction::Forward, true));
     }
 
-    /// Keys while the encoding menu is open: ↑ ↓ Home End, Enter, Esc.
+    /// Keys while a footer menu is open: ↑ ↓ Home End, Enter, Esc.
     fn menu_input(&mut self, e: &egui::Event) -> Option<Option<Action>> {
+        if self.lang_menu.is_some() {
+            return self.language_menu_input(e);
+        }
+        self.encoding_menu_input(e)
+    }
+
+    fn encoding_menu_input(&mut self, e: &egui::Event) -> Option<Option<Action>> {
         let lit = self.enc_menu?;
         let rows = encoding::ALL.len() + 1;
         match e {
@@ -847,6 +896,66 @@ impl Viewer {
                 _ => return None,
             },
             egui::Event::Text(_) => {}
+            _ => return None,
+        }
+        Some(None)
+    }
+
+    fn language_menu_input(&mut self, e: &egui::Event) -> Option<Option<Action>> {
+        let lit = self.lang_menu?;
+        let matches = language_matches(self.lang_query.text());
+        let rows = matches.len();
+        match e {
+            egui::Event::Key { key, pressed: true, modifiers, .. } => match key {
+                Key::ArrowDown | Key::ArrowUp | Key::PageUp | Key::PageDown if modifiers.is_none() => {
+                    if rows == 0 {
+                        return Some(None);
+                    }
+                    let next = match key {
+                        Key::ArrowDown => (lit + 1).min(rows - 1),
+                        Key::ArrowUp => lit.saturating_sub(1),
+                        Key::PageDown => (lit + 9).min(rows - 1),
+                        Key::PageUp => lit.saturating_sub(9),
+                        _ => unreachable!(),
+                    };
+                    self.lang_menu = Some(next);
+                    self.lang_follow = true;
+                }
+                Key::Enter if modifiers.is_none() => {
+                    if let Some(&index) = matches.get(lit) {
+                        self.choose_language(index);
+                    }
+                }
+                Key::Escape | Key::Tab if modifiers.is_none() => self.lang_menu = None,
+                _ => match edit_key(&mut self.lang_query, *key, *modifiers) {
+                    Some(true) => {
+                        self.lang_menu = Some(0);
+                        self.lang_follow = true;
+                    }
+                    Some(false) => {}
+                    None if modifiers.command || modifiers.alt => return None,
+                    None => {}
+                },
+            },
+            egui::Event::Text(text) | egui::Event::Paste(text) => {
+                if !(self.lang_shortcut && matches!(e, egui::Event::Text(_)) && (text == "l" || text == "L")) {
+                    self.lang_query.insert(text.lines().next().unwrap_or(""));
+                    self.lang_menu = Some(0);
+                    self.lang_follow = true;
+                }
+            }
+            egui::Event::Copy => {
+                if let Some(text) = self.lang_query.selected_text() {
+                    self.ctx.copy_text(text.to_owned());
+                }
+            }
+            egui::Event::Cut => {
+                if let Some(text) = self.lang_query.cut() {
+                    self.ctx.copy_text(text);
+                    self.lang_menu = Some(0);
+                    self.lang_follow = true;
+                }
+            }
             _ => return None,
         }
         Some(None)
@@ -867,8 +976,43 @@ impl Viewer {
         if self.mode != Mode::Text || self.shown.is_none() {
             return;
         }
+        self.lang_menu = None;
         let lit = self.encoding.and_then(|e| encoding::ALL.iter().position(|a| *a == e)).map_or(0, |k| k + 1);
         self.enc_menu = Some(lit);
+    }
+
+    fn choose_language(&mut self, i: usize) {
+        self.language = match i {
+            0 => None,
+            1 => Some("plaintext".to_owned()),
+            k => viewer_languages().get(k - 2).cloned(),
+        };
+        self.lang_menu = None;
+        let label = self.language.as_deref().map_or_else(
+            || "Automatic".to_owned(),
+            |language| language_label(language),
+        );
+        self.say(format!("Highlight as {label}"));
+    }
+
+    /// L: opens the language menu (in Text).
+    fn open_language_menu(&mut self) {
+        if self.mode != Mode::Text || self.shown.is_none() {
+            return;
+        }
+        self.enc_menu = None;
+        let lit = match self.language.as_deref() {
+            None => 0,
+            Some("plaintext") => 1,
+            Some(language) => viewer_languages()
+                .iter()
+                .position(|available| available == language)
+                .map_or(0, |k| k + 2),
+        };
+        self.lang_menu = Some(lit);
+        self.lang_query = LineEdit::new("");
+        self.lang_follow = true;
+        self.lang_shortcut = false;
     }
 
     /// The encoding menu, above its button.
@@ -943,6 +1087,133 @@ impl Viewer {
         {
             // A click elsewhere closes it.
             self.enc_menu = None;
+        }
+    }
+
+    /// The language menu, above its button.
+    fn language_menu(&mut self, ctx: &egui::Context, theme: &Theme) {
+        let Some(lit) = self.lang_menu else { return };
+        const W: f32 = 300.0;
+        const ROW: f32 = 26.0;
+        let screen = ctx.viewport_rect();
+        let x = (self.lang_button.left() - 6.0).min(screen.right() - W - 8.0).max(screen.left() + 8.0);
+        let mut chosen = None;
+        let mut hovered = None;
+        self.lang_shortcut = false;
+        let languages = viewer_languages();
+        let area = egui::Area::new(egui::Id::unique(("xcmd-viewer-languages", self.uid)))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::LEFT_BOTTOM)
+            .fixed_pos(pos2(x, self.lang_button.top() - 2.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).fill(theme.raised).corner_radius(10).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                    ui.set_width(W - 12.0);
+                    let search_id = egui::Id::unique(("xcmd-viewer-language-search", self.uid));
+                    let (field, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+                    let search = ui.interact(field, search_id, Sense::click_and_drag());
+                    if search.hovered() {
+                        ctx.set_cursor_icon(CursorIcon::Text);
+                    }
+                    let painter = ui.painter().clone();
+                    painter.rect(field, 5.0, theme.raised, Stroke::new(1.0, theme.border), egui::StrokeKind::Inside);
+                    let text_x = field.left() + 8.0;
+                    let max_w = field.width() - 16.0;
+                    crate::panel::field_mouse(ui, &search, &mut self.lang_query, text_x, max_w);
+                    ctx.accesskit_node_builder(search_id, |b| {
+                        b.set_role(egui::accesskit::Role::TextInput);
+                        b.set_label("Search highlighting languages");
+                        b.set_placeholder("Search languages...");
+                        b.set_value(self.lang_query.text().to_owned());
+                        b.set_bounds(ak(field));
+                    });
+                    if self.lang_query.is_empty() {
+                        painter.text(pos2(text_x, field.center().y), Align2::LEFT_CENTER, "Search languages...", FontId::proportional(13.5), theme.faint);
+                    }
+                    crate::panel::draw_line_edit(ui, &painter, &self.lang_query, text_x, max_w, field, theme.text, self.focused, theme);
+                    ui.add_space(4.0);
+                    let matches = language_matches(self.lang_query.text());
+                    let lit = self.lang_menu.unwrap_or(lit).min(matches.len().saturating_sub(1));
+                    let status = matches.get(lit).map_or_else(
+                        || "No matching languages".to_owned(),
+                        |&index| {
+                            let name = match index {
+                                0 => "Automatic".to_owned(),
+                                1 => "Plain Text".to_owned(),
+                                k => language_label(&languages[k - 2]),
+                            };
+                            format!("{name}, {} of {}", lit + 1, matches.len())
+                        },
+                    );
+                    announce(ctx, egui::Id::unique(("xcmd-viewer-language-status", self.uid)), &status);
+                    if matches.is_empty() {
+                        ui.label(egui::RichText::new("No matching languages").color(theme.muted));
+                    }
+                    let follow = std::mem::take(&mut self.lang_follow);
+                    egui::ScrollArea::vertical()
+                        .id_salt("xcmd-viewer-language-list")
+                        .max_height((screen.height() - FOOTER_H - 70.0).clamp(ROW * 3.0, ROW * 10.0))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for (i, &index) in matches.iter().enumerate() {
+                                let current = match index {
+                                    0 => self.language.is_none(),
+                                    1 => self.language.as_deref() == Some("plaintext"),
+                                    k => self.language.as_deref() == languages.get(k - 2).map(String::as_str),
+                                };
+                                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+                                if resp.hovered() {
+                                    hovered = Some(i);
+                                }
+                                if i == lit && follow {
+                                    resp.scroll_to_me(None);
+                                }
+                                if i == lit {
+                                    ui.painter().rect_filled(r, 6.0, theme.selection);
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(r, 6.0, theme.hover);
+                                }
+                                if current {
+                                    let c = pos2(r.left() + 12.0, r.center().y);
+                                    let stroke = Stroke::new(1.6_f32, theme.text);
+                                    ui.painter().line_segment([c + vec2(-4.0, 0.0), c + vec2(-1.0, 3.5)], stroke);
+                                    ui.painter().line_segment([c + vec2(-1.0, 3.5), c + vec2(5.0, -4.0)], stroke);
+                                }
+                                let (name, about) = match index {
+                                    0 => ("Automatic".to_owned(), "detect from name or first line".to_owned()),
+                                    1 => ("Plain Text".to_owned(), "no highlighting".to_owned()),
+                                    k => (language_label(&languages[k - 2]), String::new()),
+                                };
+                                ui.ctx().accesskit_node_builder(resp.id, |b| {
+                                    b.set_role(egui::accesskit::Role::MenuItemRadio);
+                                    b.set_label(if about.is_empty() { name.clone() } else { format!("{name}, {about}") });
+                                    set_toggled(b, if current { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False });
+                                    b.set_bounds(ak(r));
+                                    b.add_action(egui::accesskit::Action::Click);
+                                });
+                                let font = FontId::proportional(13.5);
+                                let w = ui.painter().text(pos2(r.left() + 26.0, r.center().y), Align2::LEFT_CENTER, name, font, theme.text).width();
+                                if !about.is_empty() {
+                                    ui.painter().text(pos2(r.left() + 34.0 + w, r.center().y), Align2::LEFT_CENTER, about, FontId::proportional(12.0), theme.faint);
+                                }
+                                if resp.clicked() {
+                                    chosen = Some(index);
+                                }
+                            }
+                        });
+                });
+            });
+        if let Some(i) = hovered {
+            if ctx.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                self.lang_menu = Some(i);
+            }
+        }
+        if let Some(i) = chosen {
+            self.choose_language(i);
+        } else if ctx.input(|i| i.pointer.any_pressed())
+            && !area.response.rect.contains(ctx.input(|i| i.pointer.interact_pos()).unwrap_or_default())
+            && !self.lang_button.contains(ctx.input(|i| i.pointer.interact_pos()).unwrap_or_default())
+        {
+            self.lang_menu = None;
         }
     }
 
@@ -1406,6 +1677,11 @@ impl Viewer {
                     self.open_encoding_menu();
                     None
                 }
+                Key::L => {
+                    self.open_language_menu();
+                    self.lang_shortcut = self.lang_menu.is_some();
+                    None
+                }
                 // Esc drops the selection first.
                 Key::Escape if self.caret != self.anchor => {
                     self.anchor = self.caret;
@@ -1580,7 +1856,7 @@ impl Viewer {
             _ => None,
         });
         self.header(ui, header, &look, detected.is_some(), is_image, &mut actions);
-        if over && self.mode != Mode::Image {
+        if over && self.mode != Mode::Image && self.lang_menu.is_none() && self.enc_menu.is_none() {
             self.wheel_input(ui);
         }
 
@@ -1646,9 +1922,9 @@ impl Viewer {
         let y = footer.center().y;
         let right_w = painter.text(pos2(footer.right() - 12.0, y), Align2::RIGHT_CENTER, right, font.clone(), theme.muted).width();
         let mut x = footer.left() + 12.0;
-        // In Text: the encoding, a button that opens the menu of encodings
-        // (as editors have it in their status bar).
+        // In Text: encoding and language buttons, as in an editor's status bar.
         self.enc_button = Rect::NOTHING;
+        self.lang_button = Rect::NOTHING;
         let text_file = self.mode == Mode::Text && matches!(self.target, Target::File { .. } | Target::RemoteFile { .. });
         if let (Some((e, ends)), true) = (shown_encoding, text_file) {
             x += painter.text(pos2(x, y), Align2::LEFT_CENTER, "Text  ·", font.clone(), theme.muted).width() + 4.0;
@@ -1677,6 +1953,39 @@ impl Viewer {
             }
             self.enc_button = r;
             x = r.right() + 4.0;
+            let language = self.language.as_deref().map_or_else(
+                || {
+                    if self.syntax.detecting_language() {
+                        "Detecting".to_owned()
+                    } else {
+                        self.syntax.language().map(language_label).unwrap_or_else(|| "Plain Text".to_owned())
+                    }
+                },
+                language_label,
+            );
+            let label = format!("{}{}", language, if self.language.is_some() { " •" } else { "" });
+            let w = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), theme.text)).size().x;
+            let r = Rect::from_min_size(pos2(x, y - 10.0), vec2(w + 14.0, 20.0));
+            let lang_id = egui::Id::unique(("xcmd-viewer-language", self.uid));
+            let resp = ui.interact(r, lang_id, Sense::click());
+            let open = self.lang_menu.is_some();
+            ak_button(ui.ctx(), lang_id, r, &format!("Highlighting language: {language} (L)"), Ak::Button, true);
+            ui.ctx().accesskit_node_builder(lang_id, |b| b.set_expanded(open));
+            if open {
+                draw_on(&painter, r, theme);
+            } else if resp.hovered() {
+                painter.rect_filled(r, 5.0, theme.hover);
+            }
+            painter.text(pos2(r.left() + 7.0, y), Align2::LEFT_CENTER, label, font.clone(), theme.text);
+            if crate::dialog::on_hover_keys(resp, theme, &format!("Highlighting language: {language} (L)")).clicked() {
+                if open {
+                    self.lang_menu = None;
+                } else {
+                    self.open_language_menu();
+                }
+            }
+            self.lang_button = r;
+            x = r.right() + 4.0;
             // How its lines end (in what has been read of it).
             if let Some(ends) = ends {
                 x += painter.text(pos2(x, y), Align2::LEFT_CENTER, "·  ", font.clone(), theme.muted).width();
@@ -1696,8 +2005,14 @@ impl Viewer {
         let galley = crate::panel::elide_end(ui, &left, font, theme.muted, left_w);
         painter.galley(pos2(x, y - galley.size().y / 2.0), galley, theme.muted);
         match detected {
-            Some(d) if text_file => self.encoding_menu(ui.ctx(), theme, d.encoding),
-            _ => self.enc_menu = None,
+            Some(d) if text_file => {
+                self.encoding_menu(ui.ctx(), theme, d.encoding);
+                self.language_menu(ui.ctx(), theme);
+            }
+            _ => {
+                self.enc_menu = None;
+                self.lang_menu = None;
+            }
         }
     }
 
@@ -2041,6 +2356,7 @@ impl Viewer {
             version: *version,
             encoding: doc.encoding(),
             name: self.shown_name(),
+            language: self.language.clone(),
             dark: theme.dark,
             bg: theme.panel,
         });
@@ -3613,7 +3929,308 @@ fn parent_of(path: &str) -> &str {
     }
 }
 
-/// The footer's left part: what the file is.
+fn viewer_languages() -> &'static [String] {
+    static LANGUAGES: OnceLock<Vec<String>> = OnceLock::new();
+    LANGUAGES.get_or_init(|| {
+        let mut languages = highlight::languages();
+        languages.sort_by_cached_key(|language| language_label(language).to_lowercase());
+        languages
+    })
+}
+
+fn language_matches(query: &str) -> Vec<usize> {
+    let query = query.trim().to_lowercase();
+    let languages = viewer_languages();
+    let mut matches = Vec::new();
+    if "automatic".contains(&query) {
+        matches.push(0);
+    }
+    if "plain text".contains(&query) || "plaintext".contains(&query) {
+        matches.push(1);
+    }
+    matches.extend(languages.iter().enumerate().filter_map(|(i, language)| {
+        (language.contains(&query) || language_label(language).to_lowercase().contains(&query)).then_some(i + 2)
+    }));
+    matches
+}
+
+fn language_label(language: &str) -> String {
+    known_language_label(language).map_or_else(
+        || {
+            let readable = language.replace('-', " ");
+            let mut chars = readable.chars();
+            chars.next().map_or_else(String::new, |first| first.to_uppercase().collect::<String>() + chars.as_str())
+        },
+        str::to_owned,
+    )
+}
+
+/// Display names for the bundled TextMate grammar IDs.
+fn known_language_label(language: &str) -> Option<&'static str> {
+    match language {
+        "plaintext" => Some("Plain Text"),
+        "smithy" => Some("Smithy"),
+        "abap" => Some("ABAP"),
+        "actionscript-3" => Some("ActionScript 3"),
+        "ada" => Some("Ada"),
+        "ahk" => Some("AutoHotkey"),
+        "ahk2" => Some("AutoHotkey 2"),
+        "angular-expression" => Some("Angular Expression"),
+        "angular-html" => Some("Angular HTML"),
+        "angular-inline-style" => Some("Angular Inline Style"),
+        "angular-inline-template" => Some("Angular Inline Template"),
+        "angular-let-declaration" => Some("Angular Let Declaration"),
+        "angular-template" => Some("Angular Template"),
+        "angular-template-blocks" => Some("Angular Template Blocks"),
+        "angular-ts" => Some("Angular TypeScript"),
+        "apache" => Some("Apache Config"),
+        "apex" => Some("Apex"),
+        "apl" => Some("APL"),
+        "applescript" => Some("AppleScript"),
+        "ara" => Some("Ara"),
+        "asciidoc" => Some("AsciiDoc"),
+        "asm" => Some("Assembly"),
+        "astro" => Some("Astro"),
+        "awk" => Some("AWK"),
+        "ballerina" => Some("Ballerina"),
+        "bat" => Some("Batch File"),
+        "beancount" => Some("Beancount"),
+        "berry" => Some("Berry"),
+        "bibtex" => Some("BibTeX"),
+        "bicep" => Some("Bicep"),
+        "bird2" => Some("BIRD 2 Configuration"),
+        "blade" => Some("Blade"),
+        "bsl" => Some("1C (Enterprise)"),
+        "c" => Some("C"),
+        "c3" => Some("C3"),
+        "cadence" => Some("Cadence"),
+        "cairo" => Some("Cairo"),
+        "chapel" => Some("Chapel"),
+        "clarity" => Some("Clarity"),
+        "clojure" => Some("Clojure"),
+        "cmake" => Some("CMake"),
+        "cobol" => Some("COBOL"),
+        "codeowners" => Some("CODEOWNERS"),
+        "codeql" => Some("CodeQL"),
+        "coffee" => Some("CoffeeScript"),
+        "common-lisp" => Some("Common Lisp"),
+        "coq" => Some("Coq / Rocq"),
+        "cpp" => Some("C++"),
+        "cpp-macro" => Some("C++ Macro"),
+        "crystal" => Some("Crystal"),
+        "csharp" => Some("C#"),
+        "css" => Some("CSS"),
+        "csv" => Some("CSV"),
+        "cue" => Some("CUE"),
+        "cypher" => Some("Cypher"),
+        "d" => Some("D"),
+        "dart" => Some("Dart"),
+        "dax" => Some("DAX"),
+        "desktop" => Some("Desktop Entry"),
+        "diff" => Some("Diff"),
+        "docker" => Some("Dockerfile"),
+        "dotenv" => Some("dotenv"),
+        "dream-maker" => Some("Dream Maker"),
+        "edge" => Some("Edge"),
+        "elixir" => Some("Elixir"),
+        "elm" => Some("Elm"),
+        "emacs-lisp" => Some("Emacs Lisp"),
+        "erb" => Some("ERB"),
+        "erlang" => Some("Erlang"),
+        "es-tag-css" => Some("JavaScript CSS Tagged Template"),
+        "es-tag-glsl" => Some("JavaScript GLSL Tagged Template"),
+        "es-tag-html" => Some("JavaScript HTML Tagged Template"),
+        "es-tag-sql" => Some("JavaScript SQL Tagged Template"),
+        "es-tag-xml" => Some("JavaScript XML Tagged Template"),
+        "fennel" => Some("Fennel"),
+        "fish" => Some("Fish"),
+        "fluent" => Some("Fluent"),
+        "fortran-fixed-form" => Some("Fortran (Fixed Form)"),
+        "fortran-free-form" => Some("Fortran (Free Form)"),
+        "fsharp" => Some("F#"),
+        "gdresource" => Some("Godot Resource"),
+        "gdscript" => Some("GDScript"),
+        "gdshader" => Some("Godot Shader"),
+        "genie" => Some("Genie"),
+        "gherkin" => Some("Gherkin"),
+        "git-commit" => Some("Git Commit Message"),
+        "git-rebase" => Some("Git Rebase Message"),
+        "gleam" => Some("Gleam"),
+        "glimmer-js" => Some("Glimmer JavaScript"),
+        "glimmer-ts" => Some("Glimmer TypeScript"),
+        "glsl" => Some("GLSL"),
+        "gn" => Some("GN"),
+        "gnuplot" => Some("Gnuplot"),
+        "go" => Some("Go"),
+        "graphql" => Some("GraphQL"),
+        "groovy" => Some("Groovy"),
+        "hack" => Some("Hack"),
+        "haml" => Some("Haml"),
+        "handlebars" => Some("Handlebars"),
+        "haskell" => Some("Haskell"),
+        "haxe" => Some("Haxe"),
+        "hcl" => Some("HashiCorp HCL"),
+        "hjson" => Some("Hjson"),
+        "hlsl" => Some("HLSL"),
+        "html" => Some("HTML"),
+        "html-derivative" => Some("HTML (Derivative)"),
+        "http" => Some("HTTP"),
+        "hurl" => Some("Hurl"),
+        "hxml" => Some("HXML"),
+        "hy" => Some("Hy"),
+        "imba" => Some("Imba"),
+        "ini" => Some("INI"),
+        "java" => Some("Java"),
+        "javascript" => Some("JavaScript"),
+        "jinja" => Some("Jinja"),
+        "jinja-html" => Some("Jinja HTML"),
+        "jison" => Some("Jison"),
+        "json" => Some("JSON"),
+        "json5" => Some("JSON5"),
+        "jsonc" => Some("JSON with Comments"),
+        "jsonl" => Some("JSON Lines"),
+        "jsonnet" => Some("Jsonnet"),
+        "jssm" => Some("JSSM"),
+        "jsx" => Some("JSX"),
+        "julia" => Some("Julia"),
+        "just" => Some("Just"),
+        "kdl" => Some("KDL"),
+        "kotlin" => Some("Kotlin"),
+        "kusto" => Some("Kusto"),
+        "latex" => Some("LaTeX"),
+        "lean" => Some("Lean"),
+        "less" => Some("Less"),
+        "liquid" => Some("Liquid"),
+        "llvm" => Some("LLVM IR"),
+        "log" => Some("Log"),
+        "logo" => Some("Logo"),
+        "lua" => Some("Lua"),
+        "luau" => Some("Luau"),
+        "make" => Some("Makefile"),
+        "markdown" => Some("Markdown"),
+        "markdown-nix" => Some("Markdown (Nix)"),
+        "markdown-vue" => Some("Markdown (Vue)"),
+        "marko" => Some("Marko"),
+        "matlab" => Some("MATLAB"),
+        "mdc" => Some("MDC"),
+        "mdx" => Some("MDX"),
+        "mermaid" => Some("Mermaid"),
+        "mipsasm" => Some("MIPS Assembly"),
+        "mojo" => Some("Mojo"),
+        "moonbit" => Some("MoonBit"),
+        "move" => Some("Move"),
+        "narrat" => Some("Narrat"),
+        "nextflow" => Some("Nextflow"),
+        "nextflow-groovy" => Some("Nextflow Groovy"),
+        "nginx" => Some("Nginx"),
+        "nim" => Some("Nim"),
+        "nix" => Some("Nix"),
+        "nushell" => Some("Nushell"),
+        "objective-c" => Some("Objective-C"),
+        "objective-cpp" => Some("Objective-C++"),
+        "ocaml" => Some("OCaml"),
+        "odin" => Some("Odin"),
+        "openscad" => Some("OpenSCAD"),
+        "org" => Some("Org Mode"),
+        "pascal" => Some("Pascal"),
+        "perl" => Some("Perl"),
+        "php" => Some("PHP"),
+        "pkl" => Some("Pkl"),
+        "plsql" => Some("PL/SQL"),
+        "po" => Some("Gettext PO"),
+        "polar" => Some("Polar"),
+        "postcss" => Some("PostCSS"),
+        "powerquery" => Some("Power Query"),
+        "powershell" => Some("PowerShell"),
+        "prisma" => Some("Prisma"),
+        "prolog" => Some("Prolog"),
+        "proto" => Some("Protocol Buffers"),
+        "pug" => Some("Pug"),
+        "puppet" => Some("Puppet"),
+        "purescript" => Some("PureScript"),
+        "python" => Some("Python"),
+        "qml" => Some("QML"),
+        "qmldir" => Some("QML Directory"),
+        "qss" => Some("Qt Style Sheets"),
+        "r" => Some("R"),
+        "racket" => Some("Racket"),
+        "raku" => Some("Raku"),
+        "razor" => Some("ASP.NET Razor"),
+        "reg" => Some("Windows Registry Script"),
+        "regexp" => Some("Regular Expression"),
+        "rel" => Some("Rel"),
+        "riscv" => Some("RISC-V"),
+        "ron" => Some("RON"),
+        "rosmsg" => Some("ROS Interface"),
+        "rst" => Some("reStructuredText"),
+        "ruby" => Some("Ruby"),
+        "rust" => Some("Rust"),
+        "sas" => Some("SAS"),
+        "sass" => Some("Sass"),
+        "scala" => Some("Scala"),
+        "scheme" => Some("Scheme"),
+        "scss" => Some("SCSS"),
+        "sdbl" => Some("1C (Query)"),
+        "shaderlab" => Some("ShaderLab"),
+        "shellscript" => Some("Shell"),
+        "shellsession" => Some("Shell Session"),
+        "smalltalk" => Some("Smalltalk"),
+        "solidity" => Some("Solidity"),
+        "soy" => Some("Closure Templates"),
+        "sparql" => Some("SPARQL"),
+        "splunk" => Some("Splunk Query Language"),
+        "sql" => Some("SQL"),
+        "ssh-config" => Some("SSH Config"),
+        "stata" => Some("Stata"),
+        "stylus" => Some("Stylus"),
+        "surrealql" => Some("SurrealQL"),
+        "svelte" => Some("Svelte"),
+        "swift" => Some("Swift"),
+        "system-verilog" => Some("SystemVerilog"),
+        "systemd" => Some("systemd Units"),
+        "talonscript" => Some("TalonScript"),
+        "tasl" => Some("Tasl"),
+        "tcl" => Some("Tcl"),
+        "templ" => Some("Templ"),
+        "terraform" => Some("Terraform"),
+        "tex" => Some("TeX"),
+        "toml" => Some("TOML"),
+        "ts-tags" => Some("TypeScript with Tags"),
+        "tsv" => Some("TSV"),
+        "tsx" => Some("TSX"),
+        "turtle" => Some("Turtle"),
+        "twig" => Some("Twig"),
+        "typescript" => Some("TypeScript"),
+        "typespec" => Some("TypeSpec"),
+        "typst" => Some("Typst"),
+        "v" => Some("V"),
+        "vala" => Some("Vala"),
+        "vb" => Some("Visual Basic"),
+        "verilog" => Some("Verilog"),
+        "vhdl" => Some("VHDL"),
+        "viml" => Some("Vim Script"),
+        "vue" => Some("Vue"),
+        "vue-directives" => Some("Vue Directives"),
+        "vue-html" => Some("Vue HTML"),
+        "vue-interpolations" => Some("Vue Interpolations"),
+        "vue-sfc-style-variable-injection" => Some("Vue SFC Style Variables"),
+        "vue-vine" => Some("Vue Vine"),
+        "vyper" => Some("Vyper"),
+        "wasm" => Some("WebAssembly"),
+        "wenyan" => Some("Wenyan"),
+        "wgsl" => Some("WGSL"),
+        "wikitext" => Some("Wikitext"),
+        "wit" => Some("WebAssembly Interface Types"),
+        "wolfram" => Some("Wolfram"),
+        "xml" => Some("XML"),
+        "xsl" => Some("XSL"),
+        "yaml" => Some("YAML"),
+        "zenscript" => Some("ZenScript"),
+        "zig" => Some("Zig"),
+        _ => None,
+    }
+}
+
 fn describe(d: &Detected, encoding: Encoding, mode: Mode, len: u64, error: Option<&str>) -> String {
     let what = match (d.kind, d.image) {
         (_, Some(format)) => format!("{format} image"),
@@ -4037,6 +4654,81 @@ impl ViewerWindow {
 mod tests {
     use super::*;
     use crate::theme::ThemeId;
+
+    #[test]
+    fn language_override_is_only_for_the_current_file() {
+        fn frame(viewer: &mut Viewer, ctx: &egui::Context) {
+            ctx.run_ui(
+                egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0))), ..Default::default() },
+                |ui| {
+                    viewer.show(ui, Look { theme: &Theme::light(), focused: true, in_window: true, attached: None, joined: false });
+                },
+            ).drop_without_applying_deltas();
+        }
+        fn wait_for(viewer: &mut Viewer, ctx: &egui::Context, language: &str) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                frame(viewer, ctx);
+                if viewer.next.is_none() && viewer.syntax.language() == Some(language) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "expected {language}, got {:?}", viewer.syntax.language());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let (a, b) = (a.join("script"), b.join("script"));
+        std::fs::write(&a, "<?xml version=\"1.0\"?>\n<root/>\n").unwrap();
+        std::fs::write(&b, "#!/usr/bin/env swift\nprint(1)\n").unwrap();
+        let target = |path: &std::path::Path| Target::File {
+            path: path.to_string_lossy().into_owned(),
+            name: "script".to_owned(),
+        };
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx);
+        viewer.follow(target(&a));
+        wait_for(&mut viewer, &ctx, "xml");
+
+        let index = viewer_languages().iter().position(|language| language == "rust").unwrap() + 2;
+        viewer.choose_language(index);
+        wait_for(&mut viewer, &ctx, "rust");
+        viewer.follow(target(&a));
+        assert_eq!(viewer.language.as_deref(), Some("rust"));
+        viewer.reopen();
+        wait_for(&mut viewer, &ctx, "rust");
+
+        viewer.follow(target(&b));
+        viewer.choose_language(1);
+        wait_for(&mut viewer, &ctx, "swift");
+        assert!(viewer.language.is_none());
+        viewer.follow(target(&a));
+        wait_for(&mut viewer, &ctx, "xml");
+    }
+
+    #[test]
+    fn language_names_cover_the_registry_and_search_uses_names_and_ids() {
+        let languages = viewer_languages();
+        let missing: Vec<_> = languages.iter().filter(|language| known_language_label(language).is_none()).collect();
+        assert!(missing.is_empty(), "languages without display names: {missing:?}");
+        assert!(languages.windows(2).all(|pair| language_label(&pair[0]).to_lowercase() <= language_label(&pair[1]).to_lowercase()));
+        for (id, name, queries) in [
+            ("csharp", "C#", &["C#", "csharp"][..]),
+            ("cpp", "C++", &["C++", "cpp"][..]),
+            ("fsharp", "F#", &["F#", "fsharp"][..]),
+            ("objective-cpp", "Objective-C++", &["Objective-C++", "objective-cpp"][..]),
+            ("shellscript", "Shell", &["Shell", "shellscript"][..]),
+            ("powershell", "PowerShell", &["PowerShell"][..]),
+        ] {
+            assert_eq!(language_label(id), name);
+            let index = languages.iter().position(|language| language == id).unwrap() + 2;
+            for query in queries {
+                assert!(language_matches(query).contains(&index), "{query} must find {name}");
+            }
+        }
+    }
 
     #[test]
     fn svg_raster_size_respects_zoom_and_texture_limit() {

@@ -174,7 +174,8 @@ impl Comparison {
         }
         // The next / previous change: Alt+↓ / Alt+↑, or N / Shift+N.
         if let egui::Event::Key { key, pressed: true, modifiers: m, .. } = event {
-            let quiet = !typing && self.active_viewer(left).goto.is_none() && self.active_viewer(left).enc_menu.is_none();
+            let active = self.active_viewer(left);
+            let quiet = !typing && active.goto.is_none() && active.enc_menu.is_none() && active.lang_menu.is_none();
             let go = match key {
                 Key::ArrowDown if m.alt && !m.command && !m.shift => Some(true),
                 Key::ArrowUp if m.alt && !m.command && !m.shift => Some(false),
@@ -190,6 +191,7 @@ impl Comparison {
             && !typing
             && self.active_viewer(left).goto.is_none()
             && self.active_viewer(left).enc_menu.is_none()
+            && self.active_viewer(left).lang_menu.is_none()
             && left.mode == Mode::Text
             && (left.format_kind.is_some() || self.right.format_kind.is_some())
         {
@@ -203,6 +205,7 @@ impl Comparison {
             && viewer.find.is_none()
             && viewer.goto.is_none()
             && viewer.enc_menu.is_none()
+            && viewer.lang_menu.is_none()
         {
             self.active = 1 - self.active;
             return Some(None);
@@ -438,8 +441,90 @@ mod tests {
         assert_eq!(colors, [Some(Theme::light().muted), Some(Theme::light().text)], "now the right file stands out");
         assert_eq!(compare.active, 1);
         assert!(compare.right.enc_button.is_positive(), "encoding uses the active side's ordinary footer button");
+        assert!(compare.right.lang_button.is_positive(), "language uses the active side's ordinary footer button");
         frame(&mut compare, &mut left, &ctx, vec![key(Key::E, Modifiers::NONE)]).drop_without_applying_deltas();
         assert!(compare.right.enc_menu.is_some() && left.enc_menu.is_none());
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::Escape, Modifiers::NONE)]).drop_without_applying_deltas();
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::L, Modifiers::NONE), egui::Event::Text("l".into())]).drop_without_applying_deltas();
+        assert!(compare.right.lang_menu.is_some() && left.lang_menu.is_none());
+        assert!(compare.right.lang_query.is_empty(), "the shortcut must not become search text");
+        frame(&mut compare, &mut left, &ctx, vec![egui::Event::Text("no such language".into())]).drop_without_applying_deltas();
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::Enter, Modifiers::NONE)]).drop_without_applying_deltas();
+        assert!(compare.right.lang_menu.is_some(), "no match must not select a language");
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::A, ctrl), egui::Event::Text("smithy".into())]).drop_without_applying_deltas();
+        assert_eq!(compare.right.lang_query.text(), "smithy");
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::Enter, Modifiers::NONE)]).drop_without_applying_deltas();
+        assert_eq!(compare.right.language.as_deref(), Some("smithy"));
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::L, Modifiers::NONE)]).drop_without_applying_deltas();
+        frame(&mut compare, &mut left, &ctx, vec![egui::Event::Text("c#".into())]).drop_without_applying_deltas();
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::Enter, Modifiers::NONE)]).drop_without_applying_deltas();
+        assert_eq!(compare.right.language.as_deref(), Some("csharp"));
+        let output = frame(&mut compare, &mut left, &ctx, vec![]);
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "C# •")));
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn language_menu_scrolls_without_moving_the_comparison() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("before.json");
+        let b = dir.path().join("after.json");
+        std::fs::write(&a, "{\"a\":1}\n").unwrap();
+        std::fs::write(&b, "{\"a\":2}\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut left = Viewer::new(&ctx);
+        left.follow(target(&a));
+        let mut compare = Comparison::new(&ctx, target(&b));
+        ready(&mut compare, &mut left, &ctx);
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::L, Modifiers::NONE)]).drop_without_applying_deltas();
+        for _ in 0..3 {
+            frame(&mut compare, &mut left, &ctx, vec![]).drop_without_applying_deltas();
+        }
+        let search = ctx.read_response(egui::Id::unique(("xcmd-viewer-language-search", left.uid))).unwrap().rect;
+        let position = |output: &egui::FullOutput| {
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Automatic" => Some(t.pos.y),
+                _ => None,
+            }).unwrap()
+        };
+        let before = frame(&mut compare, &mut left, &ctx, vec![]);
+        let initial = position(&before);
+        before.drop_without_applying_deltas();
+        let top = compare.top;
+        frame(&mut compare, &mut left, &ctx, vec![
+            egui::Event::PointerMoved(pos2(search.center().x, search.bottom() + 40.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -180.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]).drop_without_applying_deltas();
+        let mut scrolled = initial;
+        for _ in 0..5 {
+            let output = frame(&mut compare, &mut left, &ctx, vec![]);
+            scrolled = position(&output);
+            output.drop_without_applying_deltas();
+        }
+        assert!(scrolled < initial - 20.0, "menu should stay scrolled: {initial} -> {scrolled}");
+        assert_eq!(compare.top, top, "the comparison must not scroll under the menu");
+        frame(&mut compare, &mut left, &ctx, vec![
+            key(Key::PageDown, Modifiers::NONE),
+            key(Key::PageDown, Modifiers::NONE),
+            key(Key::PageDown, Modifiers::NONE),
+            key(Key::PageDown, Modifiers::NONE),
+        ]).drop_without_applying_deltas();
+        let lit = left.lang_menu.unwrap();
+        assert!(lit >= 36, "Page Down should move through the language list");
+        let mut after_keys = scrolled;
+        for _ in 0..5 {
+            let output = frame(&mut compare, &mut left, &ctx, vec![]);
+            after_keys = position(&output);
+            output.drop_without_applying_deltas();
+        }
+        assert!(after_keys < scrolled - 20.0, "keyboard navigation should scroll to the selected language");
     }
 
     #[test]
@@ -1449,6 +1534,7 @@ impl Comparison {
                         version: *version,
                         encoding: doc.encoding(),
                         name: viewer.shown_name(),
+                        language: viewer.language.clone(),
                         dark: theme.dark,
                         bg: theme.panel,
                     }));
@@ -1551,7 +1637,9 @@ impl Comparison {
             }
         }
         let over = ui.rect_contains_pointer(body);
-        if over {
+        if over && left.lang_menu.is_none() && self.right.lang_menu.is_none()
+            && left.enc_menu.is_none() && self.right.enc_menu.is_none()
+        {
             let delta = ui.input(|i| i.smooth_scroll_delta);
             self.wheel -= delta.y / LINE_H;
             let rows = self.wheel.trunc() as i64;

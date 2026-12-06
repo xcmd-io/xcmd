@@ -1,0 +1,52 @@
+{
+  "scopeName": "source.smithy",
+  "fileTypes": ["smithy"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#annotations" },
+    { "include": "#declarations" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#numbers" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.smithy", "match": "//.*$" },
+        { "name": "comment.block.smithy", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.smithy",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.smithy", "match": "\\\\." }
+      ]
+    },
+    "annotations": {
+      "name": "entity.other.attribute-name.annotation.smithy",
+      "match": "@[A-Za-z_][A-Za-z0-9_.-]*"
+    },
+    "declarations": {
+      "match": "\\b(structure|union|enum|intEnum|service|operation|resource|trait)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": { "name": "keyword.declaration.smithy" },
+        "2": { "name": "entity.name.type.smithy" }
+      }
+    },
+    "keywords": {
+      "name": "keyword.control.smithy",
+      "match": "\\b(namespace|use|apply|with|for|version|metadata|open|mixin|true|false)\\b"
+    },
+    "types": {
+      "name": "support.type.smithy",
+      "match": "\\b(blob|boolean|byte|short|integer|long|float|double|bigInteger|bigDecimal|string|timestamp|document|unit|list|map|set)\\b"
+    },
+    "numbers": {
+      "name": "constant.numeric.smithy",
+      "match": "\\b(?:0[xX][0-9A-Fa-f]+|[0-9]+(?:\\.[0-9]+)?)\\b"
+    }
+  }
+}

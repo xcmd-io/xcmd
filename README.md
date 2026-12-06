@@ -411,7 +411,12 @@ Text mode colours code with the TextMate grammars VS Code uses (run by
 colours made readable on the viewer's background). The language is found
 from the file name, or from the first line (`#!/usr/bin/env node`,
 `<?xml …?>`). JSON, HTML, XML, JavaScript/JSX, TypeScript/TSX, Java, C#,
-Rust, CSS and Markdown are among the more than 200 languages included.
+Rust, Smithy, CSS and Markdown are among the more than 200 languages included.
+The footer shows the selected language; click it or press `L` to choose another,
+return to automatic detection, or turn highlighting off with Plain Text. The
+menu lists languages by their usual names and can be searched by name or
+grammar ID; use the wheel or arrow and Page Up/Down keys to navigate. A manual
+choice applies to the current file; the next file is detected automatically.
 Colouring never holds up the viewer: it is done on a thread of its own, and
 the lines on screen stay plain until their colours are ready. Lines over
 32 KB aren't coloured.
