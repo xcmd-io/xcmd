@@ -47,9 +47,10 @@ struct Snapshot {
 pub enum EditorAction {
     /// Paint the app in this theme while the editor is open.
     Preview(ThemeChoice),
-    /// It was saved: read the themes folder again. With the file's old
-    /// path when the file was renamed after the theme.
-    Saved(Option<PathBuf>),
+    /// It was saved: read the themes folder again. `renamed`: the file's
+    /// old path when the file was renamed after the theme. `first`: a new
+    /// theme saved for the first time (its file made now): to be chosen.
+    Saved { renamed: Option<PathBuf>, first: bool },
 }
 
 pub struct ThemeEditor {
@@ -77,13 +78,17 @@ pub struct Editor {
     error: Option<String>,
     /// What a change of kind (a light base for a dark theme, say) did.
     kind_note: Option<String>,
+    /// A new theme (New theme), its file not made yet: Save makes it, and
+    /// is offered even with nothing changed; closing without saving leaves
+    /// nothing behind.
+    new: bool,
     /// A field of the window has the keyboard.
     pub has_focus: bool,
 }
 
 impl ThemeEditor {
-    /// The editor of `choice`, a theme file.
-    pub fn new(win: DialogWindow, choice: &ThemeChoice) -> Option<Self> {
+    /// The editor of `choice`, a theme file; `new`: it was just made.
+    pub fn new(win: DialogWindow, choice: &ThemeChoice, new: bool) -> Option<Self> {
         let ThemeSource::File(path) = &choice.source else { return None };
         let base = choice.base();
         let palette = choice.palette.clone();
@@ -115,6 +120,7 @@ impl ThemeEditor {
             closing: false,
             error: None,
             kind_note: None,
+            new,
             has_focus: false,
         } })
     }
@@ -220,10 +226,17 @@ impl Editor {
         self.now.palette = t;
     }
 
-    fn save(&mut self) -> Option<EditorAction> {
+    pub(crate) fn save(&mut self) -> Option<EditorAction> {
         if self.now.name.trim().is_empty() {
             self.error = Some("Give the theme a name.".into());
             return None;
+        }
+        // A new theme's file is made now, named after it, never over one
+        // that is there.
+        if self.new {
+            if let Some(dir) = self.path.parent() {
+                self.path = crate::themes_dir::free_path(dir, &self.now.name);
+            }
         }
         let text = self.text();
         if let Err(e) = crate::themes_dir::write_atomic(&self.path, &text) {
@@ -233,8 +246,9 @@ impl Editor {
         self.saved = text;
         self.error = None;
         self.closing = false;
+        let first = std::mem::take(&mut self.new);
         let renamed = self.follow_name();
-        Some(EditorAction::Saved(renamed))
+        Some(EditorAction::Saved { renamed, first })
     }
 
     /// The theme's file renamed after the theme, if the name changed.
@@ -243,7 +257,13 @@ impl Editor {
         let dir = self.path.parent()?.to_owned();
         let stem = self.path.file_stem()?.to_string_lossy().into_owned();
         let wanted = crate::themes_dir::file_stem(&self.now.name);
-        if stem == wanted {
+        // Already its name, or its name with a number a taken name got
+        // ("Ocean 2"): kept, not renamed on every save.
+        let numbered = stem
+            .strip_prefix(wanted.as_str())
+            .and_then(|rest| rest.strip_prefix(' '))
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        if stem == wanted || numbered {
             return None;
         }
         // Only the letter case: the same file on most systems, renamed as
@@ -344,7 +364,7 @@ impl Editor {
                 ui.add(egui::Label::new(note));
             });
         }
-        let buttons = [dialog::Button::plain("Close"), dialog::Button::primary("Save").enabled(self.unsaved())];
+        let buttons = [dialog::Button::plain("Close"), dialog::Button::primary("Save").enabled(self.new || self.unsaved())];
         let r = dialog::footer(ui, theme, own_window, &buttons);
         if r[0].clicked() {
             *close = self.close_asked();
@@ -727,7 +747,7 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         let choice = ThemeChoice::load(&path).unwrap();
         let ctx = Context::default();
-        ThemeEditor::new(DialogWindow::new(&ctx, 1, "Edit theme".into()), &choice).unwrap()
+        ThemeEditor::new(DialogWindow::new(&ctx, 1, "Edit theme".into()), &choice, false).unwrap()
     }
 
     #[test]
@@ -774,6 +794,39 @@ mod tests {
         e.e.save().unwrap();
         let again = ThemeChoice::load(&e.e.path).unwrap();
         assert!(!again.palette.dark, "saved as a light theme");
+    }
+
+    #[test]
+    fn a_numbered_file_name_is_kept_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Ocean.toml"), "name = 'Ocean'\ndark = true\n").unwrap();
+        let path = dir.path().join("Ocean 2.toml");
+        std::fs::write(&path, "name = 'Ocean'\ndark = true\n").unwrap();
+        let choice = ThemeChoice::load(&path).unwrap();
+        let ctx = Context::default();
+        let mut e = ThemeEditor::new(DialogWindow::new(&ctx, 1, "Edit theme".into()), &choice, false).unwrap();
+        e.e.now.accent = Color32::from_rgb(0xff, 0x88, 0x00);
+        e.e.save().unwrap();
+        assert_eq!(e.e.path, path, "not renamed to Ocean 3");
+    }
+
+    #[test]
+    fn a_new_theme_is_made_when_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Forest copy.toml");
+        let choice = ThemeChoice {
+            source: ThemeSource::File(path.clone()),
+            name: "Forest copy".into(),
+            palette: ThemeId::Forest.palette(),
+            base: Some(ThemeId::Forest),
+        };
+        let ctx = Context::default();
+        let mut e = ThemeEditor::new(DialogWindow::new(&ctx, 1, "New theme".into()), &choice, true).unwrap();
+        assert!(e.e.close_asked(), "nothing changed: closes, nothing to keep");
+        assert!(!path.exists());
+        assert!(matches!(e.e.save(), Some(EditorAction::Saved { first: true, .. })));
+        assert!(path.is_file());
+        assert!(matches!(e.e.save(), Some(EditorAction::Saved { first: false, .. })));
     }
 
     #[test]

@@ -177,8 +177,6 @@ pub enum SettingsAction {
     Run(CommandId),
     /// Make this the theme of its kind (the mode stays).
     SelectTheme(ThemeChoice),
-    /// Show the themes folder in the active panel (made if needed).
-    OpenThemesFolder,
     /// A new theme: a copy of the one the app shows now, in the themes
     /// folder, chosen and opened in the theme editor (where Based on can
     /// make it light or dark).
@@ -665,9 +663,9 @@ fn theme_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, first: bool, 
                     ThemeMode::System => {
                         // The mode group's Tab stop, first of the setting's.
                         group_focus(ui, ids[0], radio.rect, "Mode", false, false);
-                        // Its one preview, and in the room it leaves the themes
-                        // folder, which takes theme files dropped on the window,
-                        // and a new theme.
+                        // Its one preview, and in the room it leaves a new theme
+                        // (which shows that theme files dropped on the window are
+                        // taken).
                         ui.add_space(STRIP_PAD);
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = TILE_GAP;
@@ -680,14 +678,9 @@ fn theme_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, first: bool, 
                                 }
                             }
                             let dropping = ui.data(|d| d.get_temp::<bool>(Id::unique(DROPPING))).unwrap_or(false);
-                            let open = folder_tile(ui, theme, dropping).on_hover_text(
-                                "Your theme files (.toml): they show up under Light or Dark. Drop theme files on this window to add them.",
-                            );
-                            if open.clicked() {
-                                actions.push(SettingsAction::OpenThemesFolder);
-                            }
-                            let new = new_tile(ui, theme).on_hover_text(
-                                "A copy of the theme shown now, to change in the theme editor; light or dark is its Based on there",
+                            let new = new_tile(ui, theme, dropping).on_hover_text(
+                                "A copy of the theme shown now, to change in the theme editor (where Based on makes it light or dark). \
+                                 Theme files (.toml) dropped on this window are added too.",
                             );
                             if new.clicked() {
                                 actions.push(SettingsAction::NewTheme);
@@ -854,58 +847,21 @@ fn theme_row(
 }
 
 /// The right-click menu of one of your own themes: Edit (the default, as
-/// double-click), Delete.
+/// double-click), Show file (in the themes folder, in the active panel: to
+/// back it up or send it), Delete.
 fn theme_menu(ui: &mut Ui, choice: &ThemeChoice, path: &std::path::Path, actions: &mut Vec<SettingsAction>) {
     if ui.button(RichText::new("Edit theme").strong()).clicked() {
         actions.push(SettingsAction::EditTheme(choice.clone()));
+        ui.close();
+    }
+    if ui.button("Show file").clicked() {
+        actions.push(SettingsAction::ShowThemeFile(path.to_owned()));
         ui.close();
     }
     if ui.button("Delete").clicked() {
         actions.push(SettingsAction::DeleteTheme(path.to_owned()));
         ui.close();
     }
-}
-
-/// The themes folder's tile, the size of a preview: a folder, "Themes
-/// folder" below. While theme files are dragged over the window, a dashed
-/// outline in the accent and "Drop to add": it takes them.
-fn folder_tile(ui: &mut Ui, theme: &Theme, dropping: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(TILE_W, TILE_H), Sense::click());
-    let mini = Rect::from_min_size(rect.min, vec2(TILE_W, TILE_MINI_H));
-    let hot = resp.hovered();
-    let p = ui.painter();
-    if hot || dropping {
-        p.rect_filled(mini, 6.0, theme.hover);
-    }
-    if dropping {
-        let r = mini.shrink(0.5);
-        let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
-        p.extend(egui::Shape::dashed_line(&corners, Stroke::new(1.5_f32, theme.accent), 5.0, 3.0));
-    } else {
-        p.rect_stroke(mini, 6.0, Stroke::new(1.0_f32, if hot { theme.muted } else { theme.border }), egui::StrokeKind::Outside);
-    }
-    // A folder, as the panels draw one, larger.
-    let body = Rect::from_center_size(mini.center() + vec2(0.0, 2.0), vec2(36.0, 24.0));
-    let tab = Rect::from_min_size(body.min - vec2(0.0, 5.0), vec2(14.0, 7.0));
-    let edge = Stroke::new(1.0_f32, theme.folder_edge.unwrap_or(theme.folder));
-    p.rect(tab, 2.0, theme.folder, edge, egui::StrokeKind::Middle);
-    p.rect(body, 3.0, theme.folder, edge, egui::StrokeKind::Middle);
-    let seam = Rect::from_min_max(pos2(tab.left() + 1.0, body.top() - 1.0), pos2(tab.right() - 1.0, body.top() + 1.0));
-    p.rect_filled(seam, 0.0, theme.folder);
-    let (name, color) = if dropping { ("Drop to add", theme.accent) } else { ("Themes folder", if hot { theme.text } else { theme.muted }) };
-    tile_name(ui, rect, mini, name, color);
-    if hot {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if resp.has_focus() {
-        p.rect_stroke(mini.expand(3.5), 8.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
-    }
-    ui.ctx().accesskit_node_builder(resp.id, |b| {
-        b.set_role(accesskit::Role::Button);
-        b.set_label("Open themes folder");
-        b.add_action(accesskit::Action::Click);
-    });
-    resp
 }
 
 /// The keys of a group of options with one Tab stop (`id`), laid out in a
@@ -1047,26 +1003,31 @@ fn edit_badge(ui: &Ui, theme: &Theme, tile: Id, mini: Rect, name: &str) -> Respo
     resp
 }
 
-/// "New theme", after the themes folder: a dashed outline with a plus,
-/// the size of a preview, "New theme" below.
-fn new_tile(ui: &mut Ui, theme: &Theme) -> Response {
+/// "New theme", after System's preview: a dashed outline with a plus, the
+/// size of a preview, "New theme" below. While theme files are dragged
+/// over the window, the outline is the accent and it says "Drop to add":
+/// the window takes them.
+fn new_tile(ui: &mut Ui, theme: &Theme, dropping: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(TILE_W, TILE_H), Sense::click());
     let mini = Rect::from_min_size(rect.min, vec2(TILE_W, TILE_MINI_H));
     let hot = resp.hovered();
-    let color = if hot { theme.text } else { theme.muted };
+    let color = if dropping { theme.accent } else if hot { theme.text } else { theme.muted };
     let p = ui.painter();
-    if hot {
+    if hot || dropping {
         p.rect_filled(mini, 6.0, theme.hover);
+    }
+    if hot {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let r = mini.shrink(0.5);
     let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
-    p.extend(egui::Shape::dashed_line(&corners, Stroke::new(1.0_f32, if hot { theme.muted } else { theme.border }), 4.0, 3.0));
+    let (edge, width) = if dropping { (theme.accent, 1.5_f32) } else if hot { (theme.muted, 1.0) } else { (theme.border, 1.0) };
+    p.extend(egui::Shape::dashed_line(&corners, Stroke::new(width, edge), 4.0, 3.0));
     let c = mini.center();
     let stroke = Stroke::new(1.6_f32, color);
     p.line_segment([c - vec2(7.0, 0.0), c + vec2(7.0, 0.0)], stroke);
     p.line_segment([c - vec2(0.0, 7.0), c + vec2(0.0, 7.0)], stroke);
-    tile_name(ui, rect, mini, "New theme", color);
+    tile_name(ui, rect, mini, if dropping { "Drop to add" } else { "New theme" }, color);
     if resp.has_focus() {
         p.rect_stroke(mini.expand(3.5), 8.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
     }

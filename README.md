@@ -1119,9 +1119,10 @@ wraps onto another line:
 
 * **System**: one preview, your light theme on the left half and your dark
   theme on the right (whether the system is light or dark now is beside the
-  button), the **Themes folder** tile, and **+ New theme**. New theme copies
-  the theme xcmd shows now into your themes folder, chooses the copy, and
-  opens it in the theme editor, where **Based on** makes it light or dark.
+  button), and **+ New theme**. New theme opens a copy of the theme xcmd
+  shows now in the theme editor, where **Based on** makes it light or dark.
+  **Save** puts it in your themes folder and chooses it; closing the editor
+  without saving leaves nothing behind.
 * **Light** and **Dark**: the themes of that kind, built-in ones first, then
   your own. Your choice is ringed and has a check in its top-left corner.
 
@@ -1169,8 +1170,8 @@ backup. Malformed TOML is reported and is not overwritten.
 
 **Your own themes** live in a `themes` folder next to `settings.toml`. Every
 `.toml` file there is a theme and shows under Light or Dark. The folder doesn't
-exist until it is needed. The **Themes folder** tile, beside System's preview, creates it,
-with a `README.txt` on the format, and shows it in the active panel. While
+exist until it is needed (your first new or added theme), and is created
+with a `README.txt` on the format. While
 Settings is open, the folder is checked every second: new, changed and removed
 files show at once, and a chosen theme follows its file. A file that isn't a
 valid theme is listed under the themes with the reason, and **Show** shows it
@@ -1178,18 +1179,21 @@ in the active panel. If your chosen theme's
 file goes away or breaks, the built-in theme is used instead. Theme files
 dropped on the Settings window are copied into the folder, named after their
 theme (with " 2" and so on if that name is taken); while you drag them over
-it, the Themes folder tile shows **Drop to add**. The folder's files follow
+it, **+ New theme** shows **Drop to add**. The folder's files follow
 their themes' names: renaming a theme in the theme editor renames its file
 when you save, and a chosen theme stays chosen. Your themes live only there: `settings.toml` names a chosen one by its file
 name (`dark_theme_file`, `light_theme_file`). An older setting with a full
 path to a theme file elsewhere is moved over once at startup: the file is
 copied into the folder, named after its theme, and the original stays.
 
-**Your own themes** (the ones from the folder) can be edited and deleted:
+**Your own themes** (the ones from the folder) can be edited, found and deleted:
 
 * They have a pencil in their preview's bottom-right corner. Click it,
   **double-click** the preview, press **F4** on it, or choose **Edit theme**
   from its right-click menu: it opens in the theme editor.
+* **Show file** in its menu shows its file in the active panel, in the themes
+  folder: to back it up, or to send it to someone (dropping it on their
+  Settings window adds it).
 * Click the **×** in the top-right corner (shown while the pointer or the
   keyboard is on the preview), press **Delete** on it, or choose **Delete**
   from its menu: its file moves to the Recycle Bin or Trash, after asking, so

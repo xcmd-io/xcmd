@@ -7362,10 +7362,6 @@ impl XcmdApp {
             match a {
                 SettingsAction::Run(cmd) => self.run(ctx, cmd),
                 SettingsAction::SelectTheme(choice) => self.select_theme(ctx, choice),
-                SettingsAction::OpenThemesFolder => match crate::themes_dir::ensure() {
-                    Ok(dir) => self.show_local(ctx, &dir, None),
-                    Err(e) => self.toast(format!("Cannot make the themes folder: {e}")),
-                },
                 SettingsAction::DeleteTheme(path) => self.ask_delete_theme(ctx, path),
                 SettingsAction::NewTheme => {
                     // From the theme the app shows now; Based on in the
@@ -7505,8 +7501,8 @@ impl XcmdApp {
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
     }
 
-    /// Copies `from` into the themes folder under a free name, chooses the
-    /// copy, and opens it in the theme editor.
+    /// A new theme, a copy of `from` under a free name, in the theme editor.
+    /// Its file is made, and it is chosen, when it is saved.
     fn copy_theme(&mut self, ctx: &egui::Context, from: ThemeChoice) {
         let dir = match crate::themes_dir::ensure() {
             Ok(dir) => dir,
@@ -7515,14 +7511,11 @@ impl XcmdApp {
         let taken: Vec<String> = ThemeId::ALL.iter().map(|id| id.label().to_owned())
             .chain(self.custom_themes.iter().map(|c| c.name.clone())).collect();
         let name = crate::themes_dir::copy_name(&from.name, taken.iter().map(String::as_str));
+        // Where it will go: its file is made when it is first saved (see
+        // `Editor::save`), so closing the editor unsaved leaves nothing.
         let path = crate::themes_dir::free_path(&dir, &name);
         let base = from.base();
-        let copy = ThemeChoice { source: ThemeSource::File(path.clone()), name, palette: from.palette, base: Some(base) };
-        if let Err(e) = crate::themes_dir::write_atomic(&path, &copy.to_toml(base)) {
-            return self.toast(format!("Cannot save {}: {e}", path.display()));
-        }
-        self.refresh_themes(ctx, true);
-        self.select_theme(ctx, copy.clone());
+        let copy = ThemeChoice { source: ThemeSource::File(path), name, palette: from.palette, base: Some(base) };
         self.open_theme_editor(ctx, &copy, true);
     }
 
@@ -7698,7 +7691,30 @@ impl XcmdApp {
         // Not its kind: Based on in the editor can change that.
         let title = if new { "New theme" } else { "Edit theme" }.to_owned();
         let win = DialogWindow::new(ctx, u64::MAX - 1, title).resizable(crate::theme_editor::SIZE, crate::theme_editor::MIN_SIZE);
-        self.theme_editor = ThemeEditor::new(win, choice);
+        self.theme_editor = ThemeEditor::new(win, choice, new);
+    }
+
+    /// Does what the theme editor asks.
+    fn editor_action(&mut self, ctx: &egui::Context, action: EditorAction) {
+        match action {
+            EditorAction::Preview(choice) => self.preview_theme(ctx, choice),
+            // The folder's change shows the saved theme (and updates it
+            // where it is chosen).
+            EditorAction::Saved { renamed, first } => {
+                // A chosen theme renamed with its file stays chosen.
+                if let Some(old) = renamed {
+                    self.theme_renamed(&old);
+                }
+                self.refresh_themes(ctx, true);
+                // A new theme, saved: now it is a theme, and chosen.
+                if first {
+                    let path = self.theme_editor.as_ref().map(|e| ThemeSource::File(e.e.path.clone()));
+                    if let Some(saved) = self.custom_themes.iter().find(|c| Some(&c.source) == path.as_ref()).cloned() {
+                        self.select_theme(ctx, saved);
+                    }
+                }
+            }
+        }
     }
 
     /// Draws the theme editor, if open, and does what it asks.
@@ -7707,18 +7723,7 @@ impl XcmdApp {
         let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
         let (actions, close) = editor.show(ctx, &env);
         for action in actions {
-            match action {
-                EditorAction::Preview(choice) => self.preview_theme(ctx, choice),
-                // The folder's change shows the saved theme (and updates it
-                // where it is chosen).
-                EditorAction::Saved(renamed) => {
-                    // A chosen theme renamed with its file stays chosen.
-                    if let Some(old) = renamed {
-                        self.theme_renamed(&old);
-                    }
-                    self.refresh_themes(ctx, true);
-                }
-            }
+            self.editor_action(ctx, action);
         }
         if close {
             self.theme_editor = None;
@@ -9622,13 +9627,21 @@ mod key_tests {
         app.refresh_themes(&ctx, true);
         assert!(app.themes_dir.errors.is_empty());
 
-        // Copy as new theme: a file in the folder, chosen, in the editor.
+        // New theme: in the editor, but nothing made until it is saved;
+        // closed unsaved, nothing is left.
         app.copy_theme(&ctx, ThemeChoice::builtin(ThemeId::Graphite));
         let copy = dir.join("Graphite copy.toml");
+        assert_eq!(app.theme_editor.as_ref().map(|e| e.e.path.clone()), Some(copy.clone()));
+        assert!(!copy.exists(), "not made before saving");
+        app.theme_editor = None;
+        assert!(!copy.exists());
+        // Saved: its file is made, and it is chosen.
+        app.copy_theme(&ctx, ThemeChoice::builtin(ThemeId::Graphite));
+        let saved = app.theme_editor.as_mut().and_then(|e| e.e.save()).expect("saved");
+        app.editor_action(&ctx, saved);
         assert!(copy.is_file());
         assert_eq!(Settings::load().dark_theme_file.as_deref(), Some(std::path::Path::new("Graphite copy.toml")));
         assert!(app.custom_themes.iter().any(|c| c.name == "Graphite copy"));
-        assert_eq!(app.theme_editor.as_ref().map(|e| e.e.path.clone()), Some(copy.clone()));
 
         // Delete asks (to the trash, where there is one); deleted, its
         // editor closes and the built-in theme takes over. (For good here,
