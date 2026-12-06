@@ -2987,6 +2987,23 @@ impl XcmdApp {
         self.navigate_plugin(idx, tab, visit.plugin, visit.path, None, visit.select);
     }
 
+    /// The app got the focus back: each panel's shown tab, if it is a
+    /// local folder (not a search, nor being read already), is read again.
+    /// Remote and archive folders aren't: reading them costs more, and
+    /// another program rarely changes them.
+    fn refresh_on_focus(&mut self) {
+        for idx in 0..self.sides.len() {
+            let tab = self.sides[idx].current;
+            let p = &self.sides[idx].tabs[tab];
+            if p.plugin != LOCAL || p.in_search() || p.list_req.is_some() || p.listing.path.is_empty() {
+                continue;
+            }
+            let (path, name) = (p.listing.path.clone(), p.cursor_name());
+            self.cache.remove(&(LOCAL, path.clone()));
+            self.navigate_tab(idx, tab, path, name);
+        }
+    }
+
     fn refresh(&mut self, idx: usize) {
         // A search: searched again (in its place in the history).
         if let Some(r) = &self.panel(idx).results {
@@ -7982,10 +7999,13 @@ impl eframe::App for XcmdApp {
             |choice| choice.palette.clone(),
         );
         self.process_events();
-        // Back from another program: items cut here may have been pasted
-        // (moved) there, so their folder is read again.
+        // Back from another program: the folders shown may have changed
+        // there, so the panels' local folders are read again (keeping the
+        // cursor and selection); and items cut here may have been pasted
+        // (moved) there, so their folder is read again too.
         let focused = ctx.input(|i| i.focused);
         if focused && !self.was_focused {
+            self.refresh_on_focus();
             if let Some((plugin, dir)) = self.cut_from.clone() {
                 self.reread_folder(plugin, &dir);
             }

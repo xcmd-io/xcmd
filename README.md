@@ -635,6 +635,10 @@ are selected and their size.
   match folders only (`build*/`). `*.*` means everything.
 
 Going to another folder clears the selection; refreshing keeps it.
+`Ctrl+R` refreshes the active panel. Coming back to xcmd from another program
+refreshes both panels' local folders on its own, keeping the cursor and the
+selection; remote and archive folders, and search results, are left as they
+are (`Ctrl+R` reads them again).
 
 ## Comparing folders
 
