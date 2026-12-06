@@ -1119,11 +1119,11 @@ wraps onto another line:
 
 * **System**: one preview, your light theme on the left half and your dark
   theme on the right (whether the system is light or dark now is beside the
-  button), and the **Themes folder** tile.
+  button), the **Themes folder** tile, and **+ New theme**. New theme copies
+  the theme xcmd shows now into your themes folder, chooses the copy, and
+  opens it in the theme editor, where **Based on** makes it light or dark.
 * **Light** and **Dark**: the themes of that kind, built-in ones first, then
-  your own. Your choice is ringed and checked. The last one, **+ New theme**,
-  copies your current theme of that kind into your themes folder, chooses the
-  copy, and opens it in the theme editor.
+  your own. Your choice is ringed and has a check in its top-left corner.
 
 **Click** a preview to make it your light or dark theme: like every other
 setting, it applies and saves at once. Choosing a theme never changes the
@@ -1187,12 +1187,14 @@ copied into the folder, named after its theme, and the original stays.
 
 **Your own themes** (the ones from the folder) can be edited and deleted:
 
-* They have a pencil in their preview's corner. Click it, **double-click** the
-  preview, press **F4** on it, or choose **Edit theme** from its right-click
-  menu: it opens in the theme editor.
-* Press **Delete** on it, or choose **Delete** from its menu: its file moves to the
-  Recycle Bin or Trash, after asking. **Shift+Delete** deletes it for good.
-  If it was your theme, your built-in theme of that kind is used again.
+* They have a pencil in their preview's bottom-right corner. Click it,
+  **double-click** the preview, press **F4** on it, or choose **Edit theme**
+  from its right-click menu: it opens in the theme editor.
+* Click the **×** in the top-right corner (shown while the pointer or the
+  keyboard is on the preview), press **Delete** on it, or choose **Delete**
+  from its menu: its file moves to the Recycle Bin or Trash, after asking, so
+  it can be restored. If it was your theme, your built-in theme of that kind
+  is used again.
 
 **The theme editor** is a window of its own. While it is open, xcmd is painted
 in the theme being edited, and closing it without saving goes back.
@@ -1204,8 +1206,12 @@ in the theme being edited, and closing it without saving goes back.
   value, and ↺ to go back to the base theme's. A color that Simple works out
   but that you set here is left alone by Simple from then on, and Simple
   offers **Reset them**.
-* **Based on**: the built-in theme of the same kind it starts from. Changing
-  it keeps the colors you changed.
+* **Based on**: the built-in theme it starts from, which also makes it light
+  or dark. Another base of the same kind keeps the colors you changed. A base
+  of the other kind turns the theme into that kind: its colors come from the
+  new base and only the accent stays (`Ctrl+Z` undoes it). If it was your
+  chosen theme, once saved it becomes your theme of its new kind, and the
+  built-in theme takes its old place.
 * **Contrast**: lists text below 4.5:1, and borders and icons below 3:1, on
   the background, the panel and the selection, each with **Fix**. Fix makes
   the color just light or dark enough and keeps its hue. Translucent colors

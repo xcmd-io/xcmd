@@ -75,6 +75,8 @@ pub struct Editor {
     /// Close was asked for with unsaved changes (asked again: discard).
     closing: bool,
     error: Option<String>,
+    /// What a change of kind (a light base for a dark theme, say) did.
+    kind_note: Option<String>,
     /// A field of the window has the keyboard.
     pub has_focus: bool,
 }
@@ -112,6 +114,7 @@ impl ThemeEditor {
             typing: None,
             closing: false,
             error: None,
+            kind_note: None,
             has_focus: false,
         } })
     }
@@ -182,9 +185,22 @@ impl Editor {
         self.now.palette = t;
     }
 
-    /// A new base: the colors that differed from the old base stay.
+    /// A new base: the colors that differed from the old base stay. A base
+    /// of the other kind makes the theme that kind: only the accent stays,
+    /// the rest comes from the new base (and Simple works it out again).
     fn rebase(&mut self, base: ThemeId) {
         let (old, new) = (self.now.base.palette(), base.palette());
+        if new.dark != old.dark {
+            self.now.base = base;
+            self.now.palette = new.clone();
+            self.now.background = new.bg;
+            self.now.by_hand.clear();
+            self.rederive();
+            let kind = if new.dark { "dark" } else { "light" };
+            self.kind_note = Some(format!("Now a {kind} theme: its colors come from {}, but the accent stays. Ctrl+Z undoes it.", base.label()));
+            return;
+        }
+        self.kind_note = None;
         let mut t = new.clone();
         for key in theme::COLOR_KEYS {
             if *key == "folder_edge" {
@@ -268,6 +284,9 @@ impl Editor {
         });
         if save {
             actions.extend(self.save());
+        }
+        if undo || redo {
+            self.kind_note = None;
         }
         if undo {
             if let Some(s) = self.undo.pop() {
@@ -357,18 +376,29 @@ impl Editor {
                 ui.ctx().accesskit_node_builder(name.id, |b| b.set_label("Name"));
                 ui.add_space(10.0);
                 dialog::caption(ui, theme, "Based on");
-                let dark = self.now.palette.dark;
-                let options: Vec<(ThemeId, &str)> =
-                    ThemeId::ALL.into_iter().filter(|id| id.is_dark() == dark).map(|id| (id, id.label())).collect();
+                // Every built-in theme, light ones first: the base makes the
+                // theme light or dark.
+                let labels: Vec<(ThemeId, String)> = ThemeId::ALL
+                    .into_iter()
+                    .filter(|id| !id.is_dark())
+                    .chain(ThemeId::ALL.into_iter().filter(|id| id.is_dark()))
+                    .map(|id| (id, format!("{} ({})", id.label(), id.kind().to_lowercase())))
+                    .collect();
+                let options: Vec<(ThemeId, &str)> = labels.iter().map(|(id, l)| (*id, l.as_str())).collect();
                 let mut base = self.now.base;
                 let width = ui.available_width();
                 let r = crate::find_dlg::dropdown(ui, theme, ui.make_persistent_id("xcmd-theme-editor-base"), &mut base, &options, width);
                 ui.ctx().accesskit_node_builder(r.id, |b| b.set_label("Based on"));
                 if base != self.now.base {
+                    let kind_changes = base.is_dark() != self.now.base.is_dark();
                     self.rebase(base);
-                    if self.simple {
+                    if self.simple && !kind_changes {
                         self.rederive();
                     }
+                }
+                if let Some(note) = &self.kind_note {
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(RichText::new(note).size(12.5).color(theme.muted)).wrap());
                 }
             });
         });
@@ -727,6 +757,23 @@ mod tests {
         e.e.rebase(ThemeId::Graphite);
         assert_eq!(e.e.now.palette.error, Color32::from_rgb(0xff, 0, 0));
         assert_eq!(e.e.now.palette.bg, ThemeId::Graphite.palette().bg);
+    }
+
+    #[test]
+    fn a_base_of_the_other_kind_changes_the_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = editor(dir.path(), "name = 'Ocean'\ndark = true\nbase = 'forest'\n[colors]\naccent = '#4fc1e9'\nerror = '#ff0000'\n");
+        let accent = e.e.now.accent;
+        e.e.rebase(ThemeId::Daylight);
+        assert!(!e.e.now.palette.dark);
+        assert_eq!(e.e.now.base, ThemeId::Daylight);
+        assert_eq!(e.e.now.accent, accent, "the accent stays");
+        assert_eq!(e.e.now.palette.bg, ThemeId::Daylight.palette().bg);
+        assert_eq!(e.e.now.palette.error, ThemeId::Daylight.palette().error, "the rest is the new base's");
+        assert!(e.e.kind_note.is_some());
+        e.e.save().unwrap();
+        let again = ThemeChoice::load(&e.e.path).unwrap();
+        assert!(!again.palette.dark, "saved as a light theme");
     }
 
     #[test]

@@ -7366,12 +7366,14 @@ impl XcmdApp {
                     Ok(dir) => self.show_local(ctx, &dir, None),
                     Err(e) => self.toast(format!("Cannot make the themes folder: {e}")),
                 },
-                SettingsAction::DeleteTheme(path, permanent) => self.ask_delete_theme(ctx, path, permanent),
-                SettingsAction::NewTheme(dark) => {
-                    let from = if dark { self.dark_theme.clone() } else { self.light_theme.clone() };
+                SettingsAction::DeleteTheme(path) => self.ask_delete_theme(ctx, path),
+                SettingsAction::NewTheme => {
+                    // From the theme the app shows now; Based on in the
+                    // editor makes it light or dark.
+                    let from = if self.theme.dark { self.dark_theme.clone() } else { self.light_theme.clone() };
                     self.copy_theme(ctx, from);
                 }
-                SettingsAction::EditTheme(choice) => self.open_theme_editor(ctx, &choice),
+                SettingsAction::EditTheme(choice) => self.open_theme_editor(ctx, &choice, false),
                 SettingsAction::ShowThemeFile(path) => {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
                     if let Some(dir) = path.parent() {
@@ -7431,11 +7433,14 @@ impl XcmdApp {
     }
 
     /// The custom themes: the folder's. A chosen one follows its file; if
-    /// the file is gone (or no longer a theme of its kind), the built-in
-    /// theme is used instead.
+    /// the file is gone, the built-in theme is used instead, and if it is
+    /// now of the other kind, it is chosen for that kind.
     fn sync_custom_themes(&mut self, ctx: &egui::Context) {
         let customs = self.themes_dir.themes.clone();
         let mut repaint = false;
+        // A chosen theme made the other kind (in the editor): chosen for
+        // that kind instead, the built-in one taking its old place.
+        let mut switched = None;
         for dark in [true, false] {
             let chosen = if dark { self.dark_theme.clone() } else { self.light_theme.clone() };
             if !matches!(chosen.source, ThemeSource::File(_)) {
@@ -7446,6 +7451,8 @@ impl XcmdApp {
                 Some(fresh) if fresh.palette == chosen.palette && fresh.name == chosen.name => continue,
                 Some(fresh) => fresh,
                 None => {
+                    // Still a theme, of the other kind now (edited so)?
+                    let other_kind = self.themes_dir.themes.iter().find(|c| c.source == chosen.source).cloned();
                     let (id, file) = if dark {
                         (self.settings.dark_theme, &mut self.settings.dark_theme_file)
                     } else {
@@ -7453,7 +7460,13 @@ impl XcmdApp {
                     };
                     *file = None;
                     self.settings.save();
-                    self.toast(format!("{} is no longer a theme; using {} instead", chosen.name, id.label()));
+                    if let Some(moved) = other_kind {
+                        let (was, now) = if dark { ("dark", "light") } else { ("light", "dark") };
+                        self.toast(format!("{} is now your {now} theme; {} is your {was} theme again", moved.name, id.label()));
+                        switched = Some(moved);
+                    } else {
+                        self.toast(format!("{} is no longer a theme; using {} instead", chosen.name, id.label()));
+                    }
                     ThemeChoice::builtin(id)
                 }
             };
@@ -7463,6 +7476,20 @@ impl XcmdApp {
                 self.light_theme = next;
             }
             repaint = true;
+        }
+        if let Some(moved) = switched {
+            let name = match &moved.source {
+                ThemeSource::File(path) => path.file_name().map(std::path::PathBuf::from),
+                ThemeSource::BuiltIn(_) => None,
+            };
+            if moved.palette.dark {
+                self.settings.dark_theme_file = name;
+                self.dark_theme = moved;
+            } else {
+                self.settings.light_theme_file = name;
+                self.light_theme = moved;
+            }
+            self.settings.save();
         }
         self.custom_themes = customs;
         if repaint {
@@ -7496,19 +7523,18 @@ impl XcmdApp {
         }
         self.refresh_themes(ctx, true);
         self.select_theme(ctx, copy.clone());
-        self.open_theme_editor(ctx, &copy);
+        self.open_theme_editor(ctx, &copy, true);
     }
 
     /// Asks before deleting the theme file `path`, as Delete asks about a
-    /// file: to the trash (if its volume has one), or for good when
-    /// `permanent`.
-    fn ask_delete_theme(&mut self, ctx: &egui::Context, path: std::path::PathBuf, permanent: bool) {
+    /// file: to the trash, or for good only if its volume has none.
+    fn ask_delete_theme(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
         if let Some(d) = &self.theme_deletion {
             if d.path == path {
                 return d.win.focus(ctx);
             }
         }
-        let trash = !permanent && xcmd_plugin_local::trash::available(&path);
+        let trash = xcmd_plugin_local::trash::available(&path);
         let win = self.new_window(ctx, "Delete theme".to_owned());
         self.theme_deletion = Some(ThemeDeletion { path, trash, win, focus: true, has_focus: false });
     }
@@ -7661,15 +7687,16 @@ impl XcmdApp {
 
     /// Opens the theme editor on `choice` (a theme file), or brings it to
     /// the front if it is already editing that file.
-    fn open_theme_editor(&mut self, ctx: &egui::Context, choice: &ThemeChoice) {
+    /// `new`: it was just made (the window says "New theme").
+    fn open_theme_editor(&mut self, ctx: &egui::Context, choice: &ThemeChoice, new: bool) {
         let ThemeSource::File(path) = &choice.source else { return };
         if let Some(editor) = &self.theme_editor {
             if &editor.e.path == path {
                 return editor.win.focus(ctx);
             }
         }
-        // Its kind in the title: the editor itself shows the theme.
-        let title = format!("Edit {} theme", choice.kind().to_lowercase());
+        // Not its kind: Based on in the editor can change that.
+        let title = if new { "New theme" } else { "Edit theme" }.to_owned();
         let win = DialogWindow::new(ctx, u64::MAX - 1, title).resizable(crate::theme_editor::SIZE, crate::theme_editor::MIN_SIZE);
         self.theme_editor = ThemeEditor::new(win, choice);
     }
@@ -9603,10 +9630,12 @@ mod key_tests {
         assert!(app.custom_themes.iter().any(|c| c.name == "Graphite copy"));
         assert_eq!(app.theme_editor.as_ref().map(|e| e.e.path.clone()), Some(copy.clone()));
 
-        // Shift+Delete asks, then deletes it for good: its editor closes, and
-        // the built-in theme takes over.
-        app.ask_delete_theme(&ctx, copy.clone(), true);
-        assert!(app.theme_deletion.as_ref().is_some_and(|d| d.path == copy && !d.trash), "asked, for good");
+        // Delete asks (to the trash, where there is one); deleted, its
+        // editor closes and the built-in theme takes over. (For good here,
+        // to keep the test out of the trash.)
+        app.ask_delete_theme(&ctx, copy.clone());
+        let trash = xcmd_plugin_local::trash::available(&copy);
+        assert!(app.theme_deletion.as_ref().is_some_and(|d| d.path == copy && d.trash == trash), "asked");
         app.theme_deletion = None;
         app.delete_theme(&ctx, &copy, true);
         assert!(!copy.exists());

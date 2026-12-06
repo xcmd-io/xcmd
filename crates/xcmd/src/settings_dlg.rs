@@ -179,12 +179,12 @@ pub enum SettingsAction {
     SelectTheme(ThemeChoice),
     /// Show the themes folder in the active panel (made if needed).
     OpenThemesFolder,
-    /// A new dark (true) or light theme: a copy of the current one of that
-    /// kind in the themes folder, chosen and opened in the theme editor.
-    NewTheme(bool),
-    /// Delete this theme file (asking first): to the trash, or for good
-    /// when `true` (Shift+Delete).
-    DeleteTheme(PathBuf, bool),
+    /// A new theme: a copy of the one the app shows now, in the themes
+    /// folder, chosen and opened in the theme editor (where Based on can
+    /// make it light or dark).
+    NewTheme,
+    /// Move this theme file to the trash (asking first).
+    DeleteTheme(PathBuf),
     /// Edit this theme (a file) in the theme editor.
     EditTheme(ThemeChoice),
     /// Show this theme file in the active panel.
@@ -594,33 +594,29 @@ fn theme_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, first: bool, 
     let current_light = lights.iter().position(|c| c.source == v.light_theme.source);
     let current_dark = darks.iter().position(|c| c.source == v.dark_theme.source);
     let (mode_cursor, choose_mode) = group_keys(ui, ids[0], modes.len(), current_mode, false);
-    // The Light and Dark groups end with "New theme" (the "+" after the themes).
-    let (light_cursor, choose_light) = group_keys(ui, ids[1], lights.len() + 1, current_light.unwrap_or(0), true);
-    let (dark_cursor, choose_dark) = group_keys(ui, ids[2], darks.len() + 1, current_dark.unwrap_or(0), true);
+    let (light_cursor, choose_light) = group_keys(ui, ids[1], lights.len(), current_light.unwrap_or(0), true);
+    let (dark_cursor, choose_dark) = group_keys(ui, ids[2], darks.len(), current_dark.unwrap_or(0), true);
     if choose_mode && mode_cursor != current_mode {
         actions.push(SettingsAction::Run(CommandId::SetTheme(modes[mode_cursor])));
     }
-    for (choose, cursor, choices, current, dark) in
-        [(choose_light, light_cursor, &lights, current_light, false), (choose_dark, dark_cursor, &darks, current_dark, true)]
+    for (choose, cursor, choices, current) in
+        [(choose_light, light_cursor, &lights, current_light), (choose_dark, dark_cursor, &darks, current_dark)]
     {
-        if !choose {
-            continue;
-        }
-        if cursor == choices.len() {
-            actions.push(SettingsAction::NewTheme(dark));
-        } else if current != Some(cursor) {
-            actions.push(SettingsAction::SelectTheme(choices[cursor].clone()));
+        if choose && current != Some(cursor) {
+            if let Some(choice) = choices.get(cursor) {
+                actions.push(SettingsAction::SelectTheme(choice.clone()));
+            }
         }
     }
 
     // On your own theme under the keyboard's cursor: F4 edits it, Delete
-    // moves it to the trash, Shift+Delete deletes it for good.
+    // (or Shift+Delete, as for files) moves it to the trash.
     for (k, cursor, choices) in [(1, light_cursor, &lights), (2, dark_cursor, &darks)] {
         let Some(choice) = choices.get(cursor).filter(|c| focused[k] && matches!(c.source, ThemeSource::File(_))) else {
             continue;
         };
         let ThemeSource::File(path) = &choice.source else { continue };
-        let (edit, delete, for_good) = ui.input_mut(|i| {
+        let (edit, delete, shift_delete) = ui.input_mut(|i| {
             // On Windows, egui gets Shift+Delete as Cut (the old shortcut
             // for it), as the panels allow for too.
             let cut = i.modifiers.shift
@@ -638,8 +634,8 @@ fn theme_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, first: bool, 
         if edit {
             actions.push(SettingsAction::EditTheme(choice.clone()));
         }
-        if delete || for_good {
-            actions.push(SettingsAction::DeleteTheme(path.clone(), for_good));
+        if delete || shift_delete {
+            actions.push(SettingsAction::DeleteTheme(path.clone()));
         }
     }
 
@@ -670,7 +666,8 @@ fn theme_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, first: bool, 
                         // The mode group's Tab stop, first of the setting's.
                         group_focus(ui, ids[0], radio.rect, "Mode", false, false);
                         // Its one preview, and in the room it leaves the themes
-                        // folder, which takes theme files dropped on the window.
+                        // folder, which takes theme files dropped on the window,
+                        // and a new theme.
                         ui.add_space(STRIP_PAD);
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = TILE_GAP;
@@ -689,6 +686,12 @@ fn theme_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, first: bool, 
                             if open.clicked() {
                                 actions.push(SettingsAction::OpenThemesFolder);
                             }
+                            let new = new_tile(ui, theme).on_hover_text(
+                                "A copy of the theme shown now, to change in the theme editor; light or dark is its Based on there",
+                            );
+                            if new.clicked() {
+                                actions.push(SettingsAction::NewTheme);
+                            }
                         });
                     }
                     ThemeMode::Light | ThemeMode::Dark => {
@@ -697,7 +700,7 @@ fn theme_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, first: bool, 
                         let (choices, current, cursor) =
                             if dark { (&darks, current_dark, dark_cursor) } else { (&lights, current_light, light_cursor) };
                         let cursor = focused[k].then_some(cursor);
-                        let (clicked, rect) = theme_row(ui, theme, choices, current, cursor, ids[k], dark, actions);
+                        let (clicked, rect) = theme_row(ui, theme, choices, current, cursor, ids[k], actions);
                         group_focus(ui, ids[k], rect, if dark { "Dark theme" } else { "Light theme" }, clicked, true);
                     }
                 }
@@ -789,7 +792,6 @@ fn theme_row(
     current: Option<usize>,
     cursor: Option<usize>,
     group: Id,
-    dark: bool,
     actions: &mut Vec<SettingsAction>,
 ) -> (bool, Rect) {
     let mut clicked = false;
@@ -835,22 +837,12 @@ fn theme_row(
                                 if edit_badge(ui, theme, resp.id, mini, &choice.name).clicked() {
                                     actions.push(SettingsAction::EditTheme(choice.clone()));
                                 }
+                                // The ×, while the pointer or the keyboard is on it.
+                                let shown = ui.rect_contains_pointer(mini) || cursor == Some(i);
+                                if shown && delete_badge(ui, theme, resp.id, mini, &choice.name).clicked() {
+                                    actions.push(SettingsAction::DeleteTheme(path.clone()));
+                                }
                             }
-                        }
-                        // "+": a new theme of this kind.
-                        let n = choices.len();
-                        let (rect, resp) = ui.allocate_exact_size(vec2(TILE_W, TILE_H), Sense::CLICK);
-                        new_tile(ui, theme, &resp, rect, cursor == Some(n));
-                        let kind = if dark { "dark" } else { "light" };
-                        ui.ctx().accesskit_node_builder(resp.id, |b| {
-                            b.set_role(accesskit::Role::Button);
-                            b.set_label(format!("New {kind} theme"));
-                            b.add_action(accesskit::Action::Click);
-                        });
-                        let resp = resp.on_hover_text(format!("A copy of your {kind} theme, to change in the theme editor"));
-                        if resp.clicked() {
-                            clicked = true;
-                            actions.push(SettingsAction::NewTheme(dark));
                         }
                     });
                 })
@@ -869,7 +861,7 @@ fn theme_menu(ui: &mut Ui, choice: &ThemeChoice, path: &std::path::Path, actions
         ui.close();
     }
     if ui.button("Delete").clicked() {
-        actions.push(SettingsAction::DeleteTheme(path.to_owned(), false));
+        actions.push(SettingsAction::DeleteTheme(path.to_owned()));
         ui.close();
     }
 }
@@ -1055,9 +1047,10 @@ fn edit_badge(ui: &Ui, theme: &Theme, tile: Id, mini: Rect, name: &str) -> Respo
     resp
 }
 
-/// The "+" after a row's themes: a dashed outline with a plus, "New theme"
-/// below.
-fn new_tile(ui: &Ui, theme: &Theme, resp: &Response, rect: Rect, cursor: bool) {
+/// "New theme", after the themes folder: a dashed outline with a plus,
+/// the size of a preview, "New theme" below.
+fn new_tile(ui: &mut Ui, theme: &Theme) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(TILE_W, TILE_H), Sense::click());
     let mini = Rect::from_min_size(rect.min, vec2(TILE_W, TILE_MINI_H));
     let hot = resp.hovered();
     let color = if hot { theme.text } else { theme.muted };
@@ -1074,13 +1067,48 @@ fn new_tile(ui: &Ui, theme: &Theme, resp: &Response, rect: Rect, cursor: bool) {
     p.line_segment([c - vec2(7.0, 0.0), c + vec2(7.0, 0.0)], stroke);
     p.line_segment([c - vec2(0.0, 7.0), c + vec2(0.0, 7.0)], stroke);
     tile_name(ui, rect, mini, "New theme", color);
-    if cursor {
+    if resp.has_focus() {
         p.rect_stroke(mini.expand(3.5), 8.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
     }
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(accesskit::Role::Button);
+        b.set_label("New theme");
+        b.add_action(accesskit::Action::Click);
+    });
+    resp
+}
+
+/// The × in the top-right corner of one of your own themes' miniature: a
+/// click asks to move it to the trash (over the preview, so the preview
+/// isn't chosen by that click).
+fn delete_badge(ui: &Ui, theme: &Theme, tile: Id, mini: Rect, name: &str) -> Response {
+    let c = pos2(mini.right() - 10.0, mini.top() + 10.0);
+    let rect = Rect::from_center_size(c, vec2(18.0, 18.0));
+    let resp = ui.interact(rect, tile.with("delete"), Sense::CLICK).on_hover_text("Delete");
+    let hot = resp.hovered();
+    let p = ui.painter();
+    let (fill, edge, ink) = if hot {
+        (theme.error, theme.error, theme.raised)
+    } else {
+        (theme.raised, theme.border, theme.muted)
+    };
+    p.circle(c, 8.0, fill, Stroke::new(1.0_f32, edge));
+    let s = Stroke::new(1.6_f32, ink);
+    p.line_segment([c + vec2(-3.0, -3.0), c + vec2(3.0, 3.0)], s);
+    p.line_segment([c + vec2(-3.0, 3.0), c + vec2(3.0, -3.0)], s);
+    if hot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(accesskit::Role::Button);
+        b.set_label(format!("Delete {name}"));
+        b.add_action(accesskit::Action::Click);
+    });
+    resp
 }
 
 /// What a preview has around its miniature: its outline (the accent, and a
-/// check, when `on`), its name below, the pointer, and the focus ring when
+/// check in the top-left corner, when `on`), its name below, the pointer, and the focus ring when
 /// `cursor`.
 #[allow(clippy::too_many_arguments)]
 fn finish_tile(ui: &Ui, theme: &Theme, resp: &Response, rect: Rect, mini: Rect, name: &str, on: bool, cursor: bool) -> bool {
@@ -1094,7 +1122,7 @@ fn finish_tile(ui: &Ui, theme: &Theme, resp: &Response, rect: Rect, mini: Rect, 
     };
     p.rect_stroke(mini, 6.0, Stroke::new(width, ring), egui::StrokeKind::Outside);
     if on {
-        let c = pos2(mini.right() - 9.0, mini.top() + 9.0);
+        let c = pos2(mini.left() + 9.0, mini.top() + 9.0);
         p.circle(c, 7.0, theme.accent, Stroke::new(1.5_f32, theme.raised));
         let ink = Stroke::new(1.6_f32, theme.raised);
         p.line_segment([c + vec2(-3.2, 0.2), c + vec2(-0.9, 2.5)], ink);
