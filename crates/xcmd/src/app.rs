@@ -9401,7 +9401,9 @@ mod key_tests {
                 });
                 let target = output.shapes.iter().find_map(|s| match &s.shape {
                     egui::Shape::Text(t) if t.galley.text() == label => {
-                        Some((t.pos + t.galley.size() / 2.0, s.clip_rect))
+                        // The galley's own rect: right-aligned text (the
+                        // steppers' numbers) starts left of its origin.
+                        Some((t.pos + t.galley.rect.center().to_vec2(), s.clip_rect))
                     }
                     _ => None,
                 });
