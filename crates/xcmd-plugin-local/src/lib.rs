@@ -232,6 +232,7 @@ fn spawn_job(jobs: &Jobs, id: u64, f: impl FnOnce(&AtomicBool) + Send + 'static)
 
 pub fn info() -> PluginInfo {
     PluginInfo {
+        root_columns: roots::columns(),
         name: "Local files".into(),
         version: Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into()),
         protocol: PROTOCOL_VERSION,
@@ -267,14 +268,17 @@ pub fn name_rules() -> NameRules {
     }
 }
 
-/// Name, Ext, Version (only for executables, read on demand), Size, Modified.
+/// Name, Ext, Version (only for executables, read on demand; hidden at
+/// first), Size, Modified.
 /// Items carry the inline ones positionally: `[size, modified]`.
 pub fn columns() -> Vec<ColumnDef> {
     vec![
         ColumnDef::new("name", "Name", ColumnType::Name),
         ColumnDef { width: Some(56.0), ..ColumnDef::new("ext", "Ext", ColumnType::Ext) },
+        // Hidden until the user shows it: most folders have no executables.
         ColumnDef {
             width: Some(96.0),
+            visible: false,
             lazy: true,
             exts: VERSION_EXTS.iter().map(|s| s.to_string()).collect(),
             ..ColumnDef::new("version", "Version", ColumnType::Version)
@@ -374,8 +378,8 @@ fn list(id: u64, path: &str, base: Option<&str>, cancel: &AtomicBool) {
     {
         if dir.is_empty() {
             let mut b = Batcher::new(id);
-            for d in windows::drives() {
-                b.push(Entry { name: d, kind: Kind::Dir, hidden: false, link: false, values: Vec::new() });
+            for (name, values) in roots::drives() {
+                b.push(Entry { name, kind: Kind::Dir, hidden: false, link: false, values });
             }
             b.flush();
             send(&Response::Done { id, path: Some(String::new()), parent: None, name: None });
@@ -479,6 +483,21 @@ fn error_response(id: u64, e: &io::Error) -> Response {
 }
 
 fn details(id: u64, dir: &str, names: &[String], columns: &[String], cancel: &AtomicBool) {
+    // The drives' Label, Size and Free.
+    #[cfg(windows)]
+    if dir.is_empty() {
+        roots::drive_details(names, columns, |item| {
+            if !cancel.load(Ordering::Relaxed) {
+                send(&Response::Details { id, items: vec![item] });
+            }
+        });
+        if cancel.load(Ordering::Relaxed) {
+            send(&Response::error(id, code::CANCELLED, "Cancelled"));
+        } else {
+            send(&Response::Done { id, path: None, parent: None, name: None });
+        }
+        return;
+    }
     let want_version = columns.iter().any(|f| f == "version");
     let mut items = Vec::new();
     let mut last = Instant::now();

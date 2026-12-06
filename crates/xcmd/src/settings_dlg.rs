@@ -89,8 +89,13 @@ pub struct ColumnsView {
     pub plugin: String,
     /// Its named column sets, as menus list them.
     pub sets: Vec<String>,
-    /// The set shown (None: the default set).
+    /// The set shown (None: the default set), unless `top`.
     pub set: Option<String>,
+    /// The plugin's top level has columns of its own ("Top level", offered
+    /// after its sets).
+    pub has_top: bool,
+    /// Those are shown, not the set's.
+    pub top: bool,
     /// Its columns in that set, in display order: key, label, shown, can be
     /// hidden. None while they aren't known (the plugin isn't running).
     pub columns: Option<Vec<(String, String, bool, bool)>>,
@@ -105,6 +110,8 @@ pub enum ColumnsAction {
     Plugin(String),
     /// Show this column set (None: the default set).
     Set(Option<String>),
+    /// Show the columns of the plugin's top level.
+    Top,
     /// Show the column with this key if hidden, hide it if shown.
     Toggle(String),
     /// Move the column with this key by this many places.
@@ -987,7 +994,8 @@ fn columns_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, 
     let c = &v.columns;
     let act = |actions: &mut Vec<SettingsAction>, a: ColumnsAction| actions.push(SettingsAction::Columns(a));
     let about = "Which columns each plugin's tabs show, in each of its column sets. Tabs pick a set in \
-        the column header's right-click menu. In the panel, drag a column's header to move it and the gap \
+        the column header's right-click menu. Top level: the columns of a plugin's drives or connections, \
+        the same in every tab. In the panel, drag a column's header to move it and the gap \
         beside the header to resize it.";
     row(ui, theme, first, e.title, about, 74.0, |ui| {
         let reset = ui.add_enabled(c.customized, egui::Button::new("Reset").min_size(vec2(70.0, 26.0)));
@@ -1024,12 +1032,20 @@ fn columns_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, 
         ui.set_min_height(34.0);
         ui.spacing_mut().item_spacing.x = 8.0;
         picker_label(ui, "Column set");
-        let shown = c.set.as_deref().unwrap_or("Default");
+        let shown = if c.top { "Top level" } else { c.set.as_deref().unwrap_or("Default") };
         let known = c.columns.is_some();
         ui.add_enabled_ui(known, |ui| {
             let combo = egui::ComboBox::from_id_salt("xcmd-settings-column-set").selected_text(shown).width(220.0).show_ui(ui, |ui| {
+                // Not a set: the drives' or connections' columns, which
+                // every tab shows there. First, apart from the sets.
+                if c.has_top {
+                    if ui.selectable_label(c.top, "Top level").clicked() && !c.top {
+                        act(actions, ColumnsAction::Top);
+                    }
+                    ui.separator();
+                }
                 for name in std::iter::once(None).chain(c.sets.iter().map(Some)) {
-                    let current = c.set.as_ref() == name;
+                    let current = !c.top && c.set.as_ref() == name;
                     if ui.selectable_label(current, name.map_or("Default", String::as_str)).clicked() && !current {
                         act(actions, ColumnsAction::Set(name.cloned()));
                     }
@@ -1037,9 +1053,9 @@ fn columns_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, 
             });
             ctx_name(ui, &combo.response, &format!("Column set, {shown}"));
         });
-        let named = c.set.is_some();
+        let named = c.set.is_some() && !c.top;
         for (text, name, a, enabled) in [
-            ("New…", "New column set", ColumnsAction::NewSet, known),
+            ("New…", "New column set", ColumnsAction::NewSet, known && !c.top),
             ("Rename…", "Rename the column set", ColumnsAction::RenameSet, known && named),
             ("Delete", "Delete the column set", ColumnsAction::DeleteSet, known && named),
         ] {

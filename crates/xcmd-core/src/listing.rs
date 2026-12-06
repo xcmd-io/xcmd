@@ -30,6 +30,7 @@ pub struct Columns {
 impl Columns {
     pub fn new(defs: Vec<ColumnDef>) -> Self {
         let info = PluginInfo {
+            root_columns: Vec::new(),
             name: String::new(),
             version: None,
             protocol: 0,
@@ -76,10 +77,11 @@ impl Columns {
     /// The value of column `col` for a row: from the item, from `details`
     /// (lazy columns), or `None` for derived columns (name, ext).
     /// A folder's Size is its added-up size, once known (see
-    /// [`Row::folder_size`]).
+    /// [`Row::folder_size`]): in the first Size column only (a drive's Free
+    /// is no size of what it holds).
     pub fn value<'a>(&self, row: &'a Row, col: usize) -> Option<&'a Value> {
         let def = &self.defs[col];
-        if def.kind == ColumnType::Size && row.entry.is_dir() {
+        if def.kind == ColumnType::Size && row.entry.is_dir() && self.of_type(ColumnType::Size) == Some(col) {
             if let Some(f) = &row.folder_size {
                 return Some(&f.bytes);
             }

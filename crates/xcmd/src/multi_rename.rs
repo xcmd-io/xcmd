@@ -1323,6 +1323,7 @@ mod tests {
 
     fn info() -> PluginInfo {
         PluginInfo {
+            root_columns: Vec::new(),
             name: "Test".into(),
             version: None,
             protocol: 1,

@@ -263,21 +263,37 @@ pub const MAX_SET_NAME: usize = 40;
 
 /// A plugin's column sets: the default one, which a tab shows unless it
 /// picks another, and named ones. A name is never empty or "Default" (in
-/// any letter case), and no two differ only in letter case.
+/// any letter case), nor "Top level", and no two differ only in letter case.
+///
+/// Besides them, `top`: the columns of the plugin's top level, if it
+/// declares its own (drives, connections). Every tab there shows them,
+/// whatever set it picked; they have no sets.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ColumnSets {
     pub default: ColumnPrefs,
     named: BTreeMap<String, ColumnPrefs>,
+    pub top: ColumnPrefs,
 }
 
 impl ColumnSets {
     pub fn with_default(default: ColumnPrefs) -> Self {
-        ColumnSets { default, named: BTreeMap::new() }
+        ColumnSets { default, named: BTreeMap::new(), top: ColumnPrefs::default() }
     }
 
     /// Nothing set: the plugin's own columns, and no named sets.
     pub fn is_empty(&self) -> bool {
-        self.default.is_empty() && self.named.is_empty()
+        self.default.is_empty() && self.named.is_empty() && self.top.is_empty()
+    }
+
+    /// The columns a tab asking for set `name` shows: at the top level
+    /// (`top`), the top level's, whatever the set.
+    pub fn prefs_at(&self, name: Option<&str>, top: bool) -> &ColumnPrefs {
+        if top { &self.top } else { self.prefs(name) }
+    }
+
+    /// The same, to change it.
+    pub fn prefs_at_mut(&mut self, name: Option<&str>, top: bool) -> &mut ColumnPrefs {
+        if top { &mut self.top } else { self.prefs_mut(name) }
     }
 
     /// The named sets, by name (in no particular order).
@@ -322,6 +338,9 @@ impl ColumnSets {
         }
         if name.eq_ignore_ascii_case("default") {
             return Err("“Default” is the plugin's own set".into());
+        }
+        if name.eq_ignore_ascii_case("top level") {
+            return Err("“Top level” is the columns of the plugin's top level".into());
         }
         if name.chars().any(char::is_control) {
             return Err("A name can't contain control characters".into());
@@ -550,6 +569,7 @@ mod tests {
         // Names: not empty, not Default, not twice (in any case), not too long.
         assert!(sets.check_name("  ", None).is_err());
         assert!(sets.check_name("DEFAULT", None).is_err());
+        assert!(sets.check_name("Top Level", None).is_err());
         assert!(sets.check_name("COMPACT", None).unwrap_err().contains("compact"));
         assert!(sets.check_name("a\tb", None).is_err());
         assert!(sets.check_name(&"x".repeat(MAX_SET_NAME + 1), None).is_err());
@@ -577,5 +597,19 @@ mod tests {
         assert!(!sets.insert_named(" spaced ", ColumnPrefs::default()));
         assert!(!sets.insert_named("default", ColumnPrefs::default()));
         assert_eq!(sets.names(), ["dlls"]);
+    }
+
+    #[test]
+    fn top_level_columns_have_no_sets() {
+        let mut sets = ColumnSets::with_default(ColumnPrefs::parse("name -ext"));
+        sets.create("Compact", None).unwrap();
+        *sets.prefs_at_mut(None, true) = ColumnPrefs::parse("name -free");
+        // Whatever set a tab picked, the top level shows its own.
+        assert_eq!(sets.prefs_at(Some("Compact"), true).to_setting(), "name -free");
+        assert_eq!(sets.prefs_at(Some("Compact"), false).to_setting(), "name -ext");
+        // Only they set: not nothing.
+        let mut only = ColumnSets::default();
+        only.top = ColumnPrefs::parse("free name");
+        assert!(!only.is_empty());
     }
 }

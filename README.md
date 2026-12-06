@@ -903,7 +903,11 @@ Plugins decide which columns a panel has. They declare them, with a key,
 label and type, in their `hello` reply, and send raw values that xcmd
 formats by type: sizes as "1.2 MB", dates in local time, versions sorted
 part by part. The local plugin's columns are Name, Ext, Version (for
-executables, read only for rows on screen), Size and Modified. Names are
+executables, read only for rows on screen; hidden until you show it), Size
+and Modified. A plugin's
+top level can have columns of its own: the drives list Label, Type, Size and
+Free (on Windows), SFTP's connections Address and Server key (trusted yet or
+not), S3's profiles Region and Endpoint. Names are
 shown without their extension while the Ext column is visible; folders and
 dot-files are never split. Click a column header to sort by it, or use the
 palette's "Sort by …" commands. When a panel is too narrow, columns are
@@ -926,8 +930,10 @@ You choose which columns are shown, in what order and how wide:
 * **Settings → Panels → Columns** sets up the columns of any plugin, in any
   of its column sets: pick the plugin and the set, then show, hide and move
   columns with a switch and buttons for each (for the keyboard and screen
-  readers too). Every installed plugin is listed, and ZIP's columns can be
-  set up with no archive open. A plugin that didn't start, or that isn't
+  readers too). For a plugin whose top level has columns of its own
+  (drives, connections), the set picker offers **Top level** first, above
+  the sets. Every installed plugin is listed, and ZIP's columns can be set
+  up with no archive open. A plugin that didn't start, or that isn't
   installed but has column settings saved, is listed dimmed: its columns
   are known once it runs. "Column settings…" in the
   header's right-click menu opens it at that tab's plugin and set. "Reset
@@ -956,8 +962,15 @@ two sets. Sets belong to the plugin, and all ZIP archives share theirs. A
 tab that goes into a plugin without a set by its set's name shows that
 plugin's default set, and its own set again once it is back.
 
+A plugin's top level, where it has columns of its own (the drives, SFTP's
+connections, S3's profiles), has no sets: every tab shows the same columns
+there, whatever its set, and its own set again in any folder. Changing
+columns there changes those; "Top level" in Settings → Panels → Columns
+sets them up too, and can't be the name of a set.
+
 Column settings are saved in `settings.toml`: per plugin, the default set
-as `columns` and named sets under `column_sets`, keys in display order, `-`
+as `columns`, named sets under `column_sets` and the top level's columns as
+`top_columns`, keys in display order, `-`
 for hidden and `:width` for a width you set; each tab's set with the tab:
 
 ```toml

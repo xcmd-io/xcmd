@@ -180,19 +180,49 @@ fn sdk_error<E: ProvideErrorMetadata + fmt::Display + fmt::Debug>(error: SdkErro
 
 pub type Clients = Arc<Mutex<HashMap<String, Arc<OnceCell<Client>>>>>;
 
-#[allow(deprecated)]
 async fn profiles() -> Result<Vec<String>, Failure> {
-    let profiles = aws_config::profile::parser::load(
+    let mut names: Vec<_> = profile_set().await?.profiles().map(str::to_owned).collect();
+    names.sort();
+    Ok(names)
+}
+
+#[allow(deprecated)]
+async fn profile_set() -> Result<aws_config::profile::ProfileSet, Failure> {
+    aws_config::profile::parser::load(
         &aws_types::os_shim_internal::Fs::real(),
         &aws_types::os_shim_internal::Env::real(),
         &aws_config::profile::profile_file::ProfileFiles::default(),
         None,
     )
     .await
-    .map_err(|error| Failure::other(format!("Cannot load AWS profiles: {error}")))?;
-    let mut names: Vec<_> = profiles.profiles().map(str::to_owned).collect();
+    .map_err(|error| Failure::other(format!("Cannot load AWS profiles: {error}")))
+}
+
+/// The top level's rows: each profile with its Region and Endpoint, as the
+/// client will use them (the environment wins over the profile).
+#[allow(deprecated)]
+async fn profile_rows() -> Result<Vec<Entry>, Failure> {
+    let set = profile_set().await?;
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let mut names: Vec<_> = set.profiles().map(str::to_owned).collect();
     names.sort();
-    Ok(names)
+    Ok(names
+        .into_iter()
+        .map(|name| {
+            let profile = set.get_profile(&name);
+            let get = |key: &str| profile.and_then(|p| p.get(key)).map(str::to_owned);
+            let region = env("AWS_REGION").or_else(|| env("AWS_DEFAULT_REGION")).or_else(|| get("region"));
+            let endpoint = env("XCMD_S3_ENDPOINT")
+                .or_else(|| env("AWS_ENDPOINT_URL_S3"))
+                .or_else(|| env("AWS_ENDPOINT_URL"))
+                .or_else(|| get("endpoint_url"));
+            let text = |v: Option<String>| v.map_or(Value::Null, Value::Text);
+            Entry {
+                values: vec![text(region), text(endpoint)],
+                ..directory(paths::profile_component(&name))
+            }
+        })
+        .collect())
 }
 
 async fn client(clients: &Clients, path: &str) -> Result<Client, Failure> {
@@ -397,11 +427,7 @@ async fn list(
         parent: parent.clone(),
     });
     if path.is_empty() {
-        let items = profiles()
-            .await?
-            .into_iter()
-            .map(|name| directory(paths::profile_component(&name)))
-            .collect();
+        let items = profile_rows().await?;
         send(Response::Items { id, items });
         done(id, Some(path), parent, None);
         return Ok(());

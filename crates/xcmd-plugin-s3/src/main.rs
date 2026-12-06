@@ -51,6 +51,12 @@ fn send(response: Response) {
 
 fn info() -> PluginInfo {
     PluginInfo {
+        // The AWS profiles: where each one's buckets are.
+        root_columns: vec![
+            ColumnDef::new("name", "Name", ColumnType::Name),
+            ColumnDef { width: Some(110.0), ..ColumnDef::new("region", "Region", ColumnType::Text) },
+            ColumnDef { width: Some(220.0), ..ColumnDef::new("endpoint", "Endpoint", ColumnType::Text) },
+        ],
         name: "Amazon S3".into(),
         version: Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into()),
         protocol: PROTOCOL_VERSION,

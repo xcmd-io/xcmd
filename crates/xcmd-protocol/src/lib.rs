@@ -502,6 +502,9 @@ pub struct ColumnDef {
     pub lazy: bool,
     /// For lazy columns: lower-case file extensions it applies to; empty = all files.
     pub exts: Vec<String>,
+    /// For lazy columns: folders have it too (asked for with `details`, as
+    /// files are). `exts` is for files only.
+    pub folders: bool,
 }
 
 impl ColumnDef {
@@ -515,12 +518,19 @@ impl ColumnDef {
             sortable: true,
             lazy: false,
             exts: Vec::new(),
+            folders: false,
         }
     }
 
     /// Sent with every item (in `Entry::values`).
     pub fn is_inline(&self) -> bool {
         !self.lazy && !self.kind.is_derived()
+    }
+
+    /// For lazy columns: does the column apply to this item: a folder if
+    /// it says so, a file by its extension.
+    pub fn applies_to_item(&self, name: &str, is_dir: bool) -> bool {
+        if is_dir { self.folders } else { self.applies_to(name) }
     }
 
     /// For lazy columns: does the column apply to this file name?
@@ -557,6 +567,9 @@ impl ColumnDef {
         if !self.exts.is_empty() {
             o.str_array("exts", &self.exts);
         }
+        if self.folders {
+            o.raw("folders", "true");
+        }
         *out = o.finish();
     }
 
@@ -575,6 +588,7 @@ impl ColumnDef {
             sortable: flag("sortable", true),
             lazy: flag("lazy", false),
             exts: str_array(f.get("exts")),
+            folders: flag("folders", false),
             key,
             label,
         })
@@ -821,6 +835,10 @@ pub struct PluginInfo {
     pub root_icon: Option<String>,
     /// The columns, in display order.
     pub columns: Vec<ColumnDef>,
+    /// The columns of its top level (`""`: saved connections, profiles,
+    /// drives), if they aren't `columns` (empty: they are). Their values are
+    /// sent with the top level's items as `columns`' are with a folder's.
+    pub root_columns: Vec<ColumnDef>,
     /// Optional operations the plugin implements (see [`op`]); empty for a
     /// read-only plugin.
     pub ops: Vec<String>,
@@ -841,6 +859,12 @@ impl PluginInfo {
     }
 
     /// Index into `Entry::values` for each column (None for derived and lazy ones).
+    /// The columns of folder `path`: its top level's (`""`), if it has its
+    /// own, else `columns`.
+    pub fn columns_of(&self, path: &str) -> &[ColumnDef] {
+        if path.is_empty() && !self.root_columns.is_empty() { &self.root_columns } else { &self.columns }
+    }
+
     pub fn value_slots(&self) -> Vec<Option<usize>> {
         let mut next = 0;
         self.columns
@@ -1738,6 +1762,17 @@ impl Response {
                     c.write_json(out);
                 }
                 out.push(']');
+                if !info.root_columns.is_empty() {
+                    let out = o.key("root_columns");
+                    out.push('[');
+                    for (i, c) in info.root_columns.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        c.write_json(out);
+                    }
+                    out.push(']');
+                }
             }
             Response::Location { path, parent, .. } => {
                 o.str("type", "location");
@@ -1990,6 +2025,13 @@ impl Response {
                     },
                     columns: v
                         .get("columns")
+                        .and_then(Json::as_array)
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(ColumnDef::from_json)
+                        .collect(),
+                    root_columns: v
+                        .get("root_columns")
                         .and_then(Json::as_array)
                         .unwrap_or_default()
                         .iter()
@@ -2427,6 +2469,10 @@ mod tests {
             Response::Hello {
                 id: 0,
                 info: Box::new(PluginInfo {
+                    root_columns: vec![
+                        ColumnDef::new("name", "Name", ColumnType::Name),
+                        ColumnDef { width: Some(80.0), lazy: true, folders: true, ..ColumnDef::new("free", "Free", ColumnType::Size) },
+                    ],
                     name: "Local".into(),
                     version: Some("1.4.2".into()),
                     protocol: 1,
@@ -2557,6 +2603,20 @@ mod tests {
         let Response::Hello { info, .. } = Response::from_line(line).unwrap() else { panic!() };
         assert!(info.supports(op::MKDIR) && !info.supports(op::RENAME));
         assert_eq!(info.names, NameRules { case_sensitive: false, ..NameRules::basic("/") });
+    }
+
+    #[test]
+    fn root_columns_are_the_top_levels_only() {
+        let line = r#"{"id":0,"type":"hello","sep":"/","columns":[{"key":"name","type":"name"},{"key":"size","type":"size"}],"root_columns":[{"key":"name","type":"name"},{"key":"address"}]}"#;
+        let Response::Hello { info, .. } = Response::from_line(line).unwrap() else { panic!() };
+        let keys = |c: &[ColumnDef]| c.iter().map(|c| c.key.clone()).collect::<Vec<_>>();
+        assert_eq!(keys(info.columns_of("")), ["name", "address"]);
+        assert_eq!(keys(info.columns_of("/srv")), ["name", "size"]);
+        // None declared: the top level shows the folders' columns.
+        let line = r#"{"id":0,"type":"hello","sep":"/","columns":[{"key":"name","type":"name"}]}"#;
+        let Response::Hello { info, .. } = Response::from_line(line).unwrap() else { panic!() };
+        assert!(info.root_columns.is_empty());
+        assert_eq!(keys(info.columns_of("")), ["name"]);
     }
 
     #[test]
@@ -2709,6 +2769,7 @@ mod tests {
     #[test]
     fn value_slots_skip_derived_and_lazy_columns() {
         let info = PluginInfo {
+            root_columns: Vec::new(),
             name: "p".into(),
             version: None,
             protocol: 1,
@@ -2739,5 +2800,8 @@ mod tests {
         assert!(!f.applies_to("dll"));
         assert!(!f.applies_to(".dll"));
         assert!(!f.applies_to("a.txt"));
+        assert!(!f.applies_to_item("x.dll", true), "folders: only if it says so");
+        let g = ColumnDef { folders: true, ..f };
+        assert!(g.applies_to_item("C:\\", true) && g.applies_to_item("a.exe", false));
     }
 }

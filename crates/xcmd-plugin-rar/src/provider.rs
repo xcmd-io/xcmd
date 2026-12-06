@@ -13,6 +13,7 @@ use crate::{Archive, Entry};
 
 pub fn info() -> PluginInfo {
     PluginInfo {
+        root_columns: Vec::new(),
         name: "RAR archive".into(),
         version: Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into()),
         protocol: PROTOCOL_VERSION,

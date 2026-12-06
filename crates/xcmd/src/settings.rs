@@ -287,8 +287,8 @@ impl Settings {
         Ok(settings)
     }
 
-    /// `[plugin.<id>]`: `columns`, the default set, and `column_sets`, the
-    /// named ones (name = columns).
+    /// `[plugin.<id>]`: `columns`, the default set, `column_sets`, the
+    /// named ones (name = columns), and `top_columns`, those of its top level.
     fn read_columns(table: &toml::Table) -> io::Result<BTreeMap<String, ColumnSets>> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid plugin configuration: expected tables and column strings");
         let mut columns = BTreeMap::new();
@@ -298,6 +298,9 @@ impl Settings {
             let mut sets = ColumnSets::default();
             if let Some(value) = config.get("columns") {
                 sets.default = ColumnPrefs::parse(value.as_str().ok_or_else(invalid)?);
+            }
+            if let Some(value) = config.get("top_columns") {
+                sets.top = ColumnPrefs::parse(value.as_str().ok_or_else(invalid)?);
             }
             if let Some(value) = config.get("column_sets") {
                 for (name, value) in value.as_table().ok_or_else(invalid)? {
@@ -321,12 +324,16 @@ impl Settings {
             let config = value.as_table_mut().expect("validated plugin configuration");
             config.remove("columns");
             config.remove("column_sets");
+            config.remove("top_columns");
         }
         for (id, sets) in self.columns.iter().filter(|(id, sets)| !id.is_empty() && !sets.is_empty()) {
             let config = plugins.entry(id.clone()).or_insert_with(|| toml::Value::Table(toml::Table::new()))
                 .as_table_mut().expect("validated plugin configuration");
             if !sets.default.is_empty() {
                 config.insert("columns".into(), sets.default.to_setting().into());
+            }
+            if !sets.top.is_empty() {
+                config.insert("top_columns".into(), sets.top.to_setting().into());
             }
             let named: toml::Table = sets.named().map(|(name, prefs)| (name.to_owned(), prefs.to_setting().into())).collect();
             if !named.is_empty() {
@@ -853,6 +860,29 @@ mod tests {
         std::fs::write(&path, existing).unwrap();
         assert_eq!(Settings::load_at(&path).unwrap(), Settings::default());
         assert_eq!(std::fs::read_to_string(path).unwrap(), existing);
+    }
+
+    #[test]
+    fn top_level_columns_are_saved_apart() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("settings.toml");
+        let mut settings = Settings::default();
+        let mut sets = ColumnSets::with_default(ColumnPrefs::parse("name -ext"));
+        sets.top = ColumnPrefs::parse("name -address server_key");
+        settings.columns.insert("sftp".into(), sets);
+        settings.save_at(&path).unwrap();
+        let saved = xcmd_core::config::load_from(&path).unwrap();
+        assert_eq!(saved["plugin"]["sftp"]["columns"].as_str(), Some("name -ext"));
+        assert_eq!(saved["plugin"]["sftp"]["top_columns"].as_str(), Some("name -address server_key"));
+        let loaded = Settings::load_at(&path).unwrap();
+        assert_eq!(loaded.columns["sftp"].top, ColumnPrefs::parse("name -address server_key"));
+        // Only the top level's set: still saved.
+        let mut settings = Settings::default();
+        let mut sets = ColumnSets::default();
+        sets.top = ColumnPrefs::parse("free name");
+        settings.columns.insert("local".into(), sets);
+        settings.save_at(&path).unwrap();
+        assert_eq!(Settings::load_at(&path).unwrap().columns["local"].top, ColumnPrefs::parse("free name"));
     }
 
     #[test]

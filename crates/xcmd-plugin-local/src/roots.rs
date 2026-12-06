@@ -6,7 +6,9 @@
 //! be known at once (the kind of drive), then again with volume labels,
 //! which can take a moment to read.
 
-use xcmd_protocol::Response;
+use xcmd_protocol::{ColumnDef, ColumnType, Response};
+#[cfg(windows)]
+use xcmd_protocol::{DetailItem, Value};
 
 use crate::send;
 
@@ -22,6 +24,69 @@ pub fn run(id: u64) {
         send(&Response::Roots { id, group: GROUP.into(), path, items: full, actions: Vec::new() });
     }
     send(&Response::Done { id, path: None, parent: None, name: None });
+}
+
+/// The columns of the top level (`""`), which on Windows lists the drives.
+/// Only Type is sent with them: it needs no access to the drive. Label and
+/// space are lazy, read for the drives on screen (a network drive that is
+/// gone can take a while to answer).
+pub fn columns() -> Vec<ColumnDef> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let sized = |w: f32, c: ColumnDef| ColumnDef { width: Some(w), ..c };
+    let lazy = |c: ColumnDef| ColumnDef { lazy: true, folders: true, ..c };
+    vec![
+        ColumnDef::new("name", "Name", ColumnType::Name),
+        sized(140.0, lazy(ColumnDef::new("label", "Label", ColumnType::Text))),
+        sized(110.0, ColumnDef::new("type", "Type", ColumnType::Text)),
+        sized(80.0, lazy(ColumnDef::new("total", "Size", ColumnType::Size))),
+        sized(80.0, lazy(ColumnDef::new("free", "Free", ColumnType::Size))),
+    ]
+}
+
+/// The drives as the top level lists them, each with its inline value
+/// (Type).
+#[cfg(windows)]
+pub fn drives() -> Vec<(String, Vec<Value>)> {
+    imp::quick().into_iter().map(|r| (r.path, vec![Value::Text(imp::kind_name(r.kind.as_deref()).into())])).collect()
+}
+
+/// The lazy columns (`keys`) of drives `names`, each drive read on a thread
+/// of its own and given to `each` as soon as it's read, so a slow drive
+/// holds back no other.
+#[cfg(windows)]
+pub fn drive_details(names: &[String], keys: &[String], mut each: impl FnMut(DetailItem)) {
+    let kinds: std::collections::HashMap<String, Option<String>> =
+        imp::quick().into_iter().map(|r| (r.path, r.kind)).collect();
+    let want = |k: &str| keys.iter().any(|w| w == k);
+    let (label, space) = (want("label"), want("total") || want("free"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    for name in names {
+        let (tx, name) = (tx.clone(), name.clone());
+        let kind = kinds.get(&name).cloned().flatten();
+        std::thread::spawn(move || {
+            let d = imp::detail(&name, kind.as_deref(), label, space);
+            let _ = tx.send((name, d));
+        });
+    }
+    drop(tx);
+    for (name, d) in rx {
+        let size = |v: Option<u64>| v.map_or(Value::Null, |n| Value::Int(n as i64));
+        let mut values = Vec::new();
+        // Every key asked for is answered (null if unknown), so it isn't
+        // asked for again.
+        for key in keys {
+            let v = match key.as_str() {
+                "label" => d.label.clone().filter(|s| !s.is_empty()).map_or(Value::Null, Value::Text),
+                "total" => size(d.total),
+                "free" => size(d.free),
+                _ => Value::Null,
+            };
+            values.push((key.clone(), v));
+        }
+        each(DetailItem { name, values });
+    }
 }
 
 #[cfg(windows)]
@@ -50,6 +115,7 @@ mod imp {
             fs_name_len: u32,
         ) -> i32;
         fn SetThreadErrorMode(mode: u32, old: *mut u32) -> i32;
+        fn GetDiskFreeSpaceExW(dir: *const u16, free_to_caller: *mut u64, total: *mut u64, total_free: *mut u64) -> i32;
     }
 
     #[link(name = "mpr")]
@@ -103,6 +169,47 @@ mod imp {
             }
         }
         roots
+    }
+
+    /// A kind of drive as Explorer names it.
+    pub fn kind_name(kind: Option<&str>) -> &'static str {
+        match kind {
+            Some(root::REMOVABLE) => "Removable Disk",
+            Some(root::NETWORK) => "Network Drive",
+            Some(root::OPTICAL) => "CD Drive",
+            _ => "Local Disk",
+        }
+    }
+
+    #[derive(Default)]
+    pub struct Details {
+        pub label: Option<String>,
+        pub free: Option<u64>,
+        pub total: Option<u64>,
+    }
+
+    /// Drive `path`'s label and space (only what's asked for). CD drives
+    /// are left alone: reading them can spin up the disc.
+    pub fn detail(path: &str, kind: Option<&str>, label: bool, space: bool) -> Details {
+        if kind == Some(root::OPTICAL) {
+            return Details::default();
+        }
+        // SAFETY: only changes how this thread reports critical errors.
+        unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, null_mut()) };
+        let label = label.then(|| match kind {
+            Some(root::NETWORK) => share(path.trim_end_matches('\\')),
+            _ => volume_label(path),
+        }).flatten();
+        let space = space.then(|| disk_space(path)).flatten();
+        Details { label, free: space.map(|s| s.0), total: space.map(|s| s.1) }
+    }
+
+    /// Free bytes (for this user) and the size of the drive.
+    fn disk_space(path: &str) -> Option<(u64, u64)> {
+        let (mut free, mut total) = (0u64, 0u64);
+        // SAFETY: the outputs are valid; the last may be null.
+        let ok = unsafe { GetDiskFreeSpaceExW(wide(path).as_ptr(), &mut free, &mut total, null_mut()) };
+        (ok != 0).then_some((free, total))
     }
 
     fn volume_label(path: &str) -> Option<String> {

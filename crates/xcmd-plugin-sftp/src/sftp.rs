@@ -27,6 +27,13 @@ type Writes = Mutex<HashMap<u64, StagedWrite>>;
 
 pub fn info() -> PluginInfo {
     PluginInfo {
+        // The saved connections: where each goes, and whether its server's
+        // key is trusted yet (it's asked on the first connection).
+        root_columns: vec![
+            ColumnDef::new("name", "Name", ColumnType::Name),
+            ColumnDef { width: Some(220.0), ..ColumnDef::new("address", "Address", ColumnType::Text) },
+            ColumnDef { width: Some(110.0), ..ColumnDef::new("server_key", "Server key", ColumnType::Text) },
+        ],
         name: "SFTP".into(),
         version: Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into()),
         protocol: PROTOCOL_VERSION,
@@ -844,14 +851,18 @@ pub async fn handle(
                 path: String::new(),
                 key: None,
             });
+            let saved = connections::load()?;
             let entries = connections::names()?
                 .into_iter()
-                .map(|name| Entry {
-                    name,
-                    kind: Kind::Dir,
-                    hidden: false,
-                    link: false,
-                    values: Vec::new(),
+                .map(|name| {
+                    // The top level's columns: Address, Server key.
+                    let values = saved.get(&name).map_or_else(Vec::new, |c| {
+                        vec![
+                            Value::Text(format!("{}@{}:{}", c.username, c.host, c.port)),
+                            Value::Text(if c.host_key.is_some() { "Trusted" } else { "Not yet" }.into()),
+                        ]
+                    });
+                    Entry { name, kind: Kind::Dir, hidden: false, link: false, values }
                 })
                 .collect();
             send(Response::Items { id, items: entries });

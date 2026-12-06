@@ -372,7 +372,7 @@ pub fn preview(rows: &[Row], o: &Options, folder: &Folder<'_>, value: &Lookup<'_
             let v = match def.kind {
                 ColumnType::Name => Value::Text(split_ext(&r.name, r.is_dir).0.to_owned()),
                 ColumnType::Ext => Value::Text(split_ext(&r.name, r.is_dir).1.to_owned()),
-                _ if def.lazy && (r.is_dir || !def.applies_to(&r.name)) => Value::Null,
+                _ if def.lazy && !def.applies_to_item(&r.name, r.is_dir) => Value::Null,
                 _ => value(i, def)?,
             };
             Some(format_value(def, &v, fmt))
@@ -384,7 +384,7 @@ pub fn preview(rows: &[Row], o: &Options, folder: &Folder<'_>, value: &Lookup<'_
         };
         for (key, _) in name_t.columns().chain(ext_t.columns()) {
             if let Some(def) = folder.columns.iter().find(|c| c.key == key && !c.kind.is_derived()) {
-                let null = if def.lazy && (r.is_dir || !def.applies_to(&r.name)) { true } else { value(i, def).is_some_and(|v| v.is_null()) };
+                let null = if def.lazy && !def.applies_to_item(&r.name, r.is_dir) { true } else { value(i, def).is_some_and(|v| v.is_null()) };
                 if null {
                     *missing.entry(def.label.as_str()).or_default() += 1;
                 }

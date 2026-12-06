@@ -71,7 +71,7 @@ The plugin may send `progress` while initializing before its response:
  "columns":[
    {"key":"name","label":"Name","type":"name"},
    {"key":"ext","label":"Ext","type":"ext","width":56},
-   {"key":"version","label":"Version","type":"version","width":96,"lazy":true,"exts":["dll","exe","sys"]},
+   {"key":"version","label":"Version","type":"version","width":96,"visible":false,"lazy":true,"exts":["dll","exe","sys"]},
    {"key":"size","label":"Size","type":"size","width":72},
    {"key":"modified","label":"Modified","type":"datetime","width":118}]}
 ```
@@ -86,6 +86,7 @@ The plugin may send `progress` while initializing before its response:
 | root_name | Optional label for the empty root's tab and panel title; defaults to `Drives` for local plugins and the plugin's name otherwise. Use the same name as the `roots` group. |
 | root_icon | Optional icon for the empty root's tab and places heading: `drive`, `bucket`, or `terminal`. Unknown or omitted icons use `drive`. |
 | columns  | The columns, in display order (see below)                      |
+| root_columns | Optional columns of the top level (`""`: drives, saved connections, profiles) when they differ from `columns`; same form. Omitted or empty: the top level shows `columns` |
 | ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for revision-conditional writes, `write_compare` for byte-conditional writes, `container_rewrite` for rewriting a mounted container, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `renames` for renaming many items in one request, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots`, `reorder` if it keeps the order the user gives its top level's items, `shell`, `size`, `size_subfolders` if `size` can also report subfolders' totals, and `mtime` for setting modification times |
 | names    | Which names it accepts for new and renamed items (see below)    |
 | local    | `true`: its paths are paths in this computer's file system (default `false`). xcmd then opens and edits files in place, with the system's default app or the editor, and lets items be dragged into other programs. Files of other plugins are opened and edited in temporary copies (see [How xcmd uses the protocol](#how-xcmd-uses-the-protocol)) |
@@ -187,6 +188,7 @@ same: sizes as "1.2 MB", dates in local time.
 | sortable | Can be sorted by                                                | true    |
 | lazy     | Expensive: not sent with items, fetched with `details` for rows on screen | false |
 | exts     | For lazy columns: only files with these (lower-case) extensions | all     |
+| folders  | For lazy columns: folders have it too (`exts` is for files only) | false   |
 
 | type       | value sent                       | shown as / behaviour                          |
 |------------|----------------------------------|-----------------------------------------------|
@@ -197,6 +199,18 @@ same: sizes as "1.2 MB", dates in local time.
 | `size`     | bytes                            | "1.2 MB", right-aligned; summed in the panel footer |
 | `datetime` | seconds since the Unix epoch     | local date and time                           |
 | `version`  | string                           | sorted part by part (`9.1` < `10.0.2`)        |
+
+**The top level can have columns of its own** (`root_columns`): what is
+worth showing about drives, connections or profiles is rarely what is worth
+showing about files. The items `list` sends for `""` then carry the values of
+`root_columns`' inline columns, as a folder's carry those of `columns`. The
+user sets them up apart from the folders' columns, and they have no column
+sets. If the top level has `size` columns, folder sizes added up by xcmd
+show in the first. Keep what needs a slow look (a drive's label and space)
+lazy, so the list shows at once; the top level's items are folders, so such
+columns need `"folders":true`. Examples: the local plugin on Windows declares
+Name, Label, Type, Size and Free for its drives, with only Type inline; SFTP,
+Name, Address and Server key; S3, Name, Region and Endpoint.
 
 Unknown types are shown as text. When a panel is too narrow, columns are
 dropped from the end of the list (in the user's order); the name column
@@ -234,7 +248,7 @@ Item members (short names keep large listings small):
 
 The inline columns are those that are neither derived (`name`, `ext`) nor
 `lazy`, in their declared order. For the local plugin that's `[size,
-modified]`. Missing or trailing values may be omitted and are read as
+modified]` (and at its top level on Windows, `[type]`). Missing or trailing values may be omitted and are read as
 `null`; a `null` cell is shown empty.
 
 `parent` is `null` when `path` is the top. If the path can't be normalized
@@ -311,8 +325,10 @@ the saved connections themselves, with paths such as `/My server`.
 Each action is `{"id":"new-connection","title":"New connection…"}`: `id` is
 what the plugin knows it by (required), `title` what the menu shows (the
 `id` if omitted; end it with … if it asks for more). A node with actions
-but no places can still be expanded, to them. The SFTP plugin offers *New
-connection…*; the local and S3 plugins offer none.
+but no places can still be expanded, to them. Order them by use: the first
+is also what F7 does at the plugin's top level (see
+[`root_action`](#root_action--an-action-from-the-drive-menu)). The SFTP
+plugin offers *New connection…*; the local and S3 plugins offer none.
 
 The local plugin's places: on Windows the drives (heading "Drives"), with
 their kind at once and their volume labels (for network drives the share)
@@ -332,6 +348,16 @@ with `done`, whose `path` is a place to show, if the action made one (xcmd
 shows it in the tab the menu was for, or a new tab from ▾), or with
 `error`: `cancelled` when the user cancelled its form (shown nowhere),
 `unsupported` for an action it doesn't know.
+
+F7 (New folder) at the top level (`""`) of a plugin that isn't `local`
+sends `root_action` with the first action its last `roots` listed: there it
+adds to the plugin's list, as SFTP's *New connection…* does. To know the
+actions beforehand, xcmd sends `roots` when a tab shows that top level,
+unless the drive menu has already asked.
+The place `done` names is then not opened: the list is read again, with the
+new item under the cursor (its last path component, as `/web` gives `web`).
+A plugin without actions gets `mkdir` there as anywhere else, if it
+supports it.
 
 ```json
 {"id":12,"type":"form","q":1,"title":"New SFTP connection","message":"…",
@@ -949,7 +975,9 @@ optional and lets xcmd react to the kind of failure:
   answers arrive. The place the panel is in (the one whose path is the
   longest start of the panel's) is lit first, in its node, the only one
   expanded. Choosing one of a node's actions sends `root_action`; its forms
-  show as any request's, and the place its `done` names is shown.
+  show as any request's, and the place its `done` names is shown. F7 at a
+  non-`local` plugin's top level sends its first action too, and then reads
+  the list again with the new item under the cursor.
 * Opening a file (`Enter`, double-click) or editing it (`F4`) sends nothing
   to a `local` plugin: xcmd hands the file's path to the system, which opens
   it with its default app, or to the editor. A file of another plugin is
@@ -968,7 +996,8 @@ optional and lets xcmd react to the kind of failure:
   file only if there is none (`exists` is fine: that file is edited), then
   reads and edits it as above.
 * After rows are drawn, xcmd sends `details` for visible files that match a
-  lazy column's `exts` and have no value yet. Values stay cached with the row
+  lazy column's `exts`, and visible folders if a lazy column has `folders`,
+  that have no value yet. Values stay cached with the row
   until its inline values change.
 * When a panel is sorted by a lazy column, xcmd requests that column for every
   matching file, not just visible ones: on-screen rows first, then the rest in
