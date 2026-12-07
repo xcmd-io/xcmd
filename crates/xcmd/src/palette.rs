@@ -329,7 +329,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::OpenSettings, title: "Settings…", keys: "Ctrl+," },
     Command { id: CommandId::DownloadUpdate, title: "Download update", keys: "" },
     Command { id: CommandId::InstallUpdate, title: "Install update and restart", keys: "" },
-    Command { id: CommandId::ToggleAutoRestartUpdates, title: "Toggle automatic restart after update downloads", keys: "" },
+    Command { id: CommandId::ToggleAutoRestartUpdates, title: "Automatically install updates (on or off)", keys: "" },
     Command { id: CommandId::ShowShortcuts, title: "Keyboard shortcuts", keys: "" },
     Command { id: CommandId::ColumnSettings, title: "Column settings…", keys: "" },
     Command { id: CommandId::ResetColumns, title: "Reset columns", keys: "" },
@@ -659,7 +659,7 @@ mod tests {
         for (query, expected) in [
             ("download update", CommandId::DownloadUpdate),
             ("install update", CommandId::InstallUpdate),
-            ("automatic restart", CommandId::ToggleAutoRestartUpdates),
+            ("automatically install", CommandId::ToggleAutoRestartUpdates),
         ] {
             let mut palette = Palette::new();
             palette.open_commands();

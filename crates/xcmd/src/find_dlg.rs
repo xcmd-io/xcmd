@@ -1234,6 +1234,29 @@ fn list_row(ui: &mut Ui, theme: &Theme, text: &str, chosen: bool, icon: Option<c
     });
     if elided { resp.on_hover_text(text) } else { resp }
 }
+/// Where a command's text starts in a dropdown's list: after its +.
+const COMMAND_TEXT_X: f32 = LIST_TEXT_X + 21.0;
+
+/// A command in a dropdown's list (see [`DropItem::Command`]): a + (as the
+/// drive menu draws it), then its text.
+fn command_row(ui: &mut Ui, theme: &Theme, text: &str, lit: bool, width: f32) -> egui::Response {
+    let (row, resp) = ui.allocate_exact_size(vec2(width, LIST_ROW_H), Sense::click());
+    let p = ui.painter();
+    if lit || resp.hovered() {
+        p.rect_filled(row, 4.0, if lit { theme.selection } else { theme.hover });
+    }
+    crate::drives::plus_mark(p, pos2(row.left() + LIST_TEXT_X + 5.0, row.center().y), theme);
+    let galley = crate::panel::elide_end(ui, text, FontId::proportional(FONT), theme.text, (width - COMMAND_TEXT_X - 8.0).max(0.0));
+    let elided = galley.elided;
+    ui.painter().galley(pos2(row.left() + COMMAND_TEXT_X, row.center().y - galley.size().y / 2.0), galley, theme.text);
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(egui::accesskit::Role::ListBoxOption);
+        b.set_label(text);
+        b.add_action(egui::accesskit::Action::Click);
+    });
+    if elided { resp.on_hover_text(text) } else { resp }
+}
+
 /// Room between a field's border and its text.
 pub(crate) const FIELD_PAD: f32 = 9.0;
 /// Width of the labels before Size and Modified.
@@ -1388,7 +1411,7 @@ fn number_with_unit<T: Copy + PartialEq>(
     field_frame(ui, rect, theme, focused);
     let split = rect.right() - unit_w;
     let r = text_aligned(ui, theme, id, rect, text, rect.left() + FIELD_PAD, split - 6.0, hint, theme.text, true, true);
-    let u = dropdown_at(ui, theme, unit_id, Rect::from_min_max(pos2(split, rect.top()), rect.max), unit, options, false, None);
+    let u = dropdown_at(ui, theme, unit_id, Rect::from_min_max(pos2(split, rect.top()), rect.max), unit, &as_items(options), false, None).0;
     (r, u)
 }
 
@@ -1396,7 +1419,40 @@ fn number_with_unit<T: Copy + PartialEq>(
 /// sort triangle (see [`dropdown_at`]).
 pub(crate) fn dropdown<T: Copy + PartialEq>(ui: &mut Ui, theme: &Theme, id: Id, value: &mut T, options: &[(T, &str)], width: f32) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::hover());
-    dropdown_at(ui, theme, id, rect, value, options, true, None)
+    dropdown_at(ui, theme, id, rect, value, &as_items(options), true, None).0
+}
+
+/// An entry of a dropdown's list (see [`dropdown_items`]).
+#[derive(Clone, Copy)]
+pub(crate) enum DropItem<'a, T> {
+    /// An option: picked, it is the dropdown's value.
+    Option(T, &'a str),
+    /// A command that adds something ("New column set…"), with a + before
+    /// it as the drive menu's "Add bookmark…" has: done when clicked, or with Enter
+    /// or Space while the open list's cursor is on it. ↑ ↓ on the closed
+    /// dropdown go past it, so they never do it.
+    Command(&'a str),
+    /// A line between groups of entries.
+    Separator,
+}
+
+/// Options as a dropdown's entries.
+fn as_items<'a, T: Copy>(options: &[(T, &'a str)]) -> Vec<DropItem<'a, T>> {
+    options.iter().map(|&(v, l)| DropItem::Option(v, l)).collect()
+}
+
+/// A dropdown `width` wide whose list can also have commands and lines
+/// (`items`). The command done, if one was: which (0: the first command).
+pub(crate) fn dropdown_items<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    theme: &Theme,
+    id: Id,
+    value: &mut T,
+    items: &[DropItem<'_, T>],
+    width: f32,
+) -> (egui::Response, Option<usize>) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::hover());
+    dropdown_at(ui, theme, id, rect, value, items, true, None)
 }
 
 /// The same with the chosen option's root icon (`icon`) inside the box
@@ -1414,13 +1470,14 @@ pub(crate) fn icon_dropdown<T: Copy + PartialEq>(
     height: f32,
 ) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    dropdown_at(ui, theme, id, rect, value, options, true, Some(icon))
+    dropdown_at(ui, theme, id, rect, value, &as_items(options), true, Some(icon)).0
 }
 
 /// A dropdown at `rect`: a click, Enter or Space opens the list of
-/// `options` under it; ↑ / ↓ go to the one before or after. `framed`:
-/// with a field's box; otherwise it is the end of a field (a unit), set
-/// off by a line.
+/// `items` under it; ↑ / ↓ go to the option before or after (with the
+/// list open, also to its commands). `framed`: with a field's box;
+/// otherwise it is the end of a field (a unit), set off by a line. The
+/// command done, if one was (0: the first command).
 #[allow(clippy::too_many_arguments)]
 fn dropdown_at<T: Copy + PartialEq>(
     ui: &mut Ui,
@@ -1428,31 +1485,56 @@ fn dropdown_at<T: Copy + PartialEq>(
     id: Id,
     rect: Rect,
     value: &mut T,
-    options: &[(T, &str)],
+    items: &[DropItem<'_, T>],
     framed: bool,
     icon: Option<&dyn Fn(T) -> crate::tabs::RootIcon>,
-) -> egui::Response {
+) -> (egui::Response, Option<usize>) {
     let r = ui.interact(rect, id.with("button"), Sense::CLICK.union(Sense::FOCUSABLE));
     let mut open = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    // With the list open, the command its cursor is on (an index into
+    // `items`); on an option, it is the value instead.
+    let cursor_id = id.with("cursor");
+    let mut cursor = if open { ui.ctx().data(|d| d.get_temp::<usize>(cursor_id)) } else { None };
+    let mut command = None;
     let focused = r.has_focus();
     if focused {
         let filter = egui::EventFilter { tab: false, horizontal_arrows: false, vertical_arrows: true, escape: false };
         ui.memory_mut(|m| m.set_focus_lock_filter(r.id, filter));
     }
+    let options: Vec<(T, &str)> = items.iter().filter_map(|item| if let DropItem::Option(v, l) = *item { Some((v, l)) } else { None }).collect();
     let current = options.iter().position(|(v, _)| v == value).unwrap_or(0);
     if r.clicked() {
         // Opened with the mouse: the keyboard comes along, for ↑ ↓.
         r.request_focus();
     }
-    if r.clicked() || (focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::NONE, Key::Space))) {
+    let pressed = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::NONE, Key::Space));
+    if pressed && open {
+        command = cursor;
+    }
+    if r.clicked() || pressed {
         open = !open;
+        cursor = None;
     }
     // Open or not: with the list open, the one chosen is lit in it.
-    if focused {
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+    if focused && !options.is_empty() {
+        let down = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
+        let up = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
+        if open && (down || up) {
+            // Through the options and commands, as the list shows them.
+            let at = cursor.or_else(|| items.iter().position(|item| matches!(item, DropItem::Option(v, _) if v == value))).unwrap_or(0);
+            let stop = |i: &usize| !matches!(items[*i], DropItem::Separator);
+            let next = if down { (at + 1..items.len()).find(stop) } else { (0..at).rev().find(stop) };
+            match next.map(|i| (i, items[i])) {
+                Some((_, DropItem::Option(v, _))) => {
+                    *value = v;
+                    cursor = None;
+                }
+                Some((i, DropItem::Command(_))) => cursor = Some(i),
+                _ => {}
+            }
+        } else if down {
             *value = options[(current + 1).min(options.len() - 1)].0;
-        }
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+        } else if up {
             *value = options[current.saturating_sub(1)].0;
         }
     }
@@ -1506,14 +1588,32 @@ fn dropdown_at<T: Copy + PartialEq>(
                     // or the widest text's.
                     let font = FontId::proportional(FONT);
                     let text_x = if icon.is_some() { LIST_ICON_TEXT_X } else { LIST_TEXT_X };
-                    let widest = options
+                    let widest = items
                         .iter()
-                        .map(|(_, l)| ui.fonts_mut(|f| f.layout_no_wrap((*l).to_owned(), font.clone(), theme.text).size().x))
+                        .filter_map(|item| match *item {
+                            DropItem::Option(_, l) => Some((l, 0.0)),
+                            DropItem::Command(l) => Some((l, COMMAND_TEXT_X - LIST_TEXT_X)),
+                            DropItem::Separator => None,
+                        })
+                        .map(|(l, extra)| extra + ui.fonts_mut(|f| f.layout_no_wrap(l.to_owned(), font.clone(), theme.text).size().x))
                         .fold(0.0_f32, f32::max);
                     let width = (rect.width() - 12.0).max(widest + text_x + 12.0).max(60.0);
-                    for (v, l) in options {
-                        if list_row(ui, theme, l, v == value, icon.map(|icon| icon(*v)), width).clicked() {
-                            picked = Some(*v);
+                    for (i, item) in items.iter().enumerate() {
+                        match *item {
+                            DropItem::Option(v, l) => {
+                                if list_row(ui, theme, l, v == *value && cursor.is_none(), icon.map(|icon| icon(v)), width).clicked() {
+                                    picked = Some(v);
+                                }
+                            }
+                            DropItem::Command(l) => {
+                                if command_row(ui, theme, l, cursor == Some(i), width).clicked() {
+                                    command = Some(i);
+                                }
+                            }
+                            DropItem::Separator => {
+                                let (line, _) = ui.allocate_exact_size(vec2(width, 9.0), Sense::hover());
+                                ui.painter().hline(line.left() + 6.0..=line.right() - 6.0, line.center().y, Stroke::new(1.0_f32, theme.border));
+                            }
                         }
                     }
                 });
@@ -1522,12 +1622,24 @@ fn dropdown_at<T: Copy + PartialEq>(
         if let Some(v) = picked {
             *value = v;
             open = false;
+        } else if command.is_some() {
+            open = false;
         } else if ui.input(|i| i.pointer.any_click()) && !area.response.contains_pointer() && !r.clicked() {
             open = false;
         }
     }
-    ui.ctx().data_mut(|d| d.insert_temp(id, open));
-    r
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(id, open);
+        match cursor.filter(|_| open) {
+            Some(i) => {
+                d.insert_temp(cursor_id, i);
+            }
+            None => d.remove::<usize>(cursor_id),
+        }
+    });
+    // Which command: counted among the commands only.
+    let command = command.map(|i| items[..i].iter().filter(|item| matches!(item, DropItem::Command(_))).count());
+    (r, command)
 }
 
 /// Where the popup list `id` of a field at `anchor` opens: under it, or

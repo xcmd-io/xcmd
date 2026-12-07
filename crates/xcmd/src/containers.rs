@@ -77,8 +77,41 @@ fn providers(cancelled: &AtomicBool) -> io::Result<(Vec<Provider>, Vec<(String, 
         )).collect()
     };
     commands.extend(standalone_providers(directory)?);
+    // Not the ones turned off in Settings → Plugins.
+    let off = disabled();
+    commands.retain(|(key, ..)| !off.contains(key));
     commands.sort_by(|a, b| a.0.cmp(&b.0));
     discover(commands, cancelled)
+}
+
+/// The archive plugins xcmd comes with, by key.
+pub const BUNDLED: [&str; 6] = ["7z", "gz", "rar", "tar", "xz", "zip"];
+
+static DISABLED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The plugins turned off in Settings → Plugins (by key): never asked,
+/// started, or offered for archives.
+pub fn set_disabled(keys: &[String]) {
+    if let Ok(mut off) = DISABLED.lock() {
+        *off = keys.to_vec();
+    }
+}
+
+fn disabled() -> Vec<String> {
+    DISABLED.lock().map(|off| off.clone()).unwrap_or_default()
+}
+
+/// A bundled archive plugin's name, for one that isn't asked (turned off).
+pub fn bundled_name(key: &str) -> String {
+    match key {
+        "7z" => "7z archive".into(),
+        "gz" => "Gzip stream".into(),
+        "rar" => "RAR archive".into(),
+        "tar" => "TAR archive".into(),
+        "xz" => "XZ stream".into(),
+        "zip" => "ZIP archive".into(),
+        other => other.to_owned(),
+    }
 }
 
 /// Finds standalone container-capable plugins and the bundled ZIP provider.
@@ -88,6 +121,8 @@ pub fn find(name: &str, prefix: &[u8], cancelled: &AtomicBool) -> io::Result<(St
         if error.kind() == io::ErrorKind::Unsupported && !failures.is_empty() {
             let messages: Vec<&str> = failures.iter().map(|(_, m)| m.as_str()).collect();
             io::Error::new(error.kind(), format!("{error}; {}", messages.join("; ")))
+        } else if error.kind() == io::ErrorKind::Unsupported && !disabled().is_empty() {
+            io::Error::new(error.kind(), format!("{error} (some archive plugins are disabled in Settings → Plugins)"))
         } else {
             error
         }

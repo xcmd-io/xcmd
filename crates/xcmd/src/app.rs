@@ -312,6 +312,8 @@ enum PromptFor {
     RemoveBookmarks { names: Vec<String> },
     /// Yes to deleting column set `name` of plugin `key`.
     DeleteColumnSet { key: String, name: String },
+    /// Yes to restarting to update with work still running.
+    RestartToUpdate,
 }
 
 impl PromptFor {
@@ -321,7 +323,7 @@ impl PromptFor {
             PromptFor::NewFolder { uid, .. } | PromptFor::Rename { uid, .. } | PromptFor::Select { uid, .. }
             | PromptFor::NewFile { uid, .. } => Some(*uid),
             PromptFor::ColumnSet { tab, .. } => *tab,
-            PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } => None,
+            PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } | PromptFor::RestartToUpdate => None,
         }
     }
 }
@@ -798,8 +800,13 @@ pub struct XcmdApp {
     font_error: Option<String>,
     settings: Settings,
     updater: crate::updater::Updater,
+    /// What the update's helper said after the restart, until shown.
     update_result: Option<String>,
+    /// The update failed: why, the backups' folder if any, and its window.
+    update_failure: Option<(String, Option<std::path::PathBuf>, DialogWindow)>,
     toast: Option<(String, Instant)>,
+    /// The toast stays longer (Updated to …).
+    toast_long: bool,
     /// Latest message for screen readers (exposed as a polite live region).
     announcement: String,
     restorer: Restorer,
@@ -913,8 +920,10 @@ impl XcmdApp {
             },
             None => (None, None),
         };
-        let (s3, s3_error) = spawn("s3");
-        let (sftp, sftp_error) = spawn("sftp");
+        // Not the ones turned off in Settings → Plugins.
+        let off = |id: &str| settings.disabled_plugins.iter().any(|k| k == id);
+        let (s3, s3_error) = if off("s3") { (None, None) } else { spawn("s3") };
+        let (sftp, sftp_error) = if off("sftp") { (None, None) } else { spawn("sftp") };
         let mut app = Self::with_hosts(&cc.egui_ctx, settings, restorer, [local, s3, None, sftp], [local_error, s3_error, None, sftp_error]);
         app.updater = crate::updater::Updater::new();
         app
@@ -929,6 +938,7 @@ impl XcmdApp {
     ) -> Self {
         let mut hosts: Vec<_> = hosts.into_iter().collect();
         let mut plugin_errors: Vec<_> = plugin_errors.into_iter().collect();
+        crate::containers::set_disabled(&settings.disabled_plugins);
         hosts.resize_with(5, || None);
         plugin_errors.resize_with(5, || None);
         let mut fonts = crate::fonts::install(ctx);
@@ -997,7 +1007,13 @@ impl XcmdApp {
                     let plugin_index = plugin_keys.iter().position(|key| *key == plugin).unwrap_or(UNKNOWN);
                     let info = info_of(plugin_index);
                     let error = plugin_errors[plugin_index].clone().or_else(|| {
-                        info.is_none().then(|| format!("{plugin} plugin is not available"))
+                        info.is_none().then(|| {
+                            if settings.disabled_plugins.contains(&plugin) {
+                                format!("The {plugin} plugin is disabled in Settings → Plugins")
+                            } else {
+                                format!("{plugin} plugin is not available")
+                            }
+                        })
                     });
                     let listing = match &error {
                         Some(m) => Listing::failed(path, m.clone()),
@@ -1114,6 +1130,8 @@ impl XcmdApp {
             settings,
             updater: crate::updater::Updater::disabled(),
             update_result: None,
+            update_failure: None,
+            toast_long: false,
             toast: None,
             announcement: String::new(),
             restorer,
@@ -1350,6 +1368,9 @@ impl XcmdApp {
         if !matches!(plugin, LOCAL | S3 | SFTP) || self.hosts[plugin].is_some() {
             return;
         }
+        if self.settings.disabled_plugins.contains(&self.plugin_keys[plugin]) {
+            return;
+        }
         let key = self.plugin_keys[plugin].clone();
         let name = self.plugin_name(&key);
         let command = if plugin == LOCAL { local_plugin_command() } else { standalone_plugin_command(&key) };
@@ -1392,6 +1413,131 @@ impl XcmdApp {
         self.toast(format!("The {name} plugin started again"));
     }
 
+    /// The status bar's update button, when there is something to do about
+    /// an update (see `status::UpdateState`).
+    fn update_badge(&self) -> Option<crate::status::UpdateBadge> {
+        use crate::status::{UpdateBadge, UpdateState};
+        let u = &self.updater;
+        if !u.enabled() {
+            return None;
+        }
+        // Restart chosen: so until the window is gone (the download is
+        // handed over, so it no longer counts as downloaded).
+        let state = if u.installing {
+            UpdateState::Restarting
+        } else if let Some(d) = u.download_task() {
+            if d.verifying {
+                UpdateState::Verifying
+            } else {
+                UpdateState::Downloading(d.total.map(|total| d.received as f32 / total.max(1) as f32))
+            }
+        } else if u.downloaded() {
+            UpdateState::Ready
+        } else if let Some(why) = &u.failure {
+            UpdateState::Failed(why.clone())
+        } else if u.available() && !u.checking() {
+            UpdateState::Available
+        } else {
+            return None;
+        };
+        Some(UpdateBadge { state, version: u.release_version().unwrap_or_else(|| "the update".into()) })
+    }
+
+    /// Restart (to update): installs the downloaded update and restarts, after
+    /// asking when work would be cut short (a copy, a search, an edit
+    /// being saved back…).
+    fn ask_restart_to_update(&mut self, ctx: &egui::Context) {
+        if !self.updater.downloaded() {
+            return self.toast("No update has been downloaded yet");
+        }
+        let running: Vec<String> = self
+            .tasks()
+            .into_iter()
+            .filter(|t| !matches!(t.id, TaskId::List(_) | TaskId::Details(_) | TaskId::Update))
+            .map(|t| t.title)
+            .collect();
+        let editing = self.theme_editor.is_some();
+        if running.is_empty() && !editing {
+            return self.updater.restart_and_close(ctx);
+        }
+        if self.focus_prompt(ctx, |w| matches!(w, PromptFor::RestartToUpdate)) {
+            return;
+        }
+        let mut what: Vec<String> = running;
+        if editing {
+            what.push("The theme editor is open".into());
+        }
+        let note = format!("{}. Restarting now stops it; tabs and windows come back.", what.join(", "));
+        let version = self.updater.release_version().unwrap_or_else(|| "the update".into());
+        let prompt = Prompt::new(
+            PromptText {
+                title: "Restart to update".into(),
+                context_label: "Installs",
+                context: format!("Cross Commander {version}"),
+                context_is_dir: false,
+                label: "",
+                action: "Restart",
+                busy_action: "Restarting…",
+            },
+            String::new(),
+        )
+        .confirm("Restart xcmd now, with work still running?".to_owned(), None, note);
+        self.open_prompt_for(ctx, PromptFor::RestartToUpdate, UNKNOWN, "/".into(), prompt);
+    }
+
+    /// Turns plugin `key` on or off (Settings → Plugins), at once: SFTP's or
+    /// S3's program is started or stopped (its tabs read again, or saying
+    /// it is off); an archive plugin's archives are opened again, or not.
+    /// Local files is always on.
+    fn set_plugin_enabled(&mut self, key: &str, on: bool) {
+        if key == "local" {
+            return;
+        }
+        let off = &mut self.settings.disabled_plugins;
+        let was_on = !off.iter().any(|k| k == key);
+        if on == was_on {
+            return;
+        }
+        if on {
+            off.retain(|k| k != key);
+        } else {
+            off.push(key.to_owned());
+        }
+        self.settings.save();
+        crate::containers::set_disabled(&self.settings.disabled_plugins);
+        crate::containers::inspect_again();
+        let name = self.plugin_name(key);
+        let Some(plugin) = [S3, SFTP].into_iter().find(|&p| self.plugin_keys[p] == key) else {
+            return self.toast(format!("{name} {}", if on { "enabled" } else { "disabled" }));
+        };
+        if on {
+            self.plugin_errors[plugin] = None;
+            self.restart_plugin(plugin);
+            return;
+        }
+        // Off: stopped as if it had exited, its tabs saying so.
+        if let Some(host) = self.hosts[plugin].take() {
+            let message = format!("The {name} plugin is disabled in Settings → Plugins");
+            self.plugin_terminals.retain(|(owner, _), _| *owner != plugin);
+            self.terminal_windows.retain(|w| w.plugin != Some(plugin));
+            self.plugin_terminal_errors.retain(|(owner, _), _| *owner != plugin);
+            self.plugin_forms.retain(|f| !Arc::ptr_eq(&f.host, &host));
+            let ids: Vec<_> = self.request_plugins.iter()
+                .filter_map(|(&id, &p)| (p == plugin && self.pending.contains_key(&id)).then_some(id))
+                .collect();
+            for id in ids {
+                self.handle_response(Response::Error { id, message: message.clone(), code: None });
+            }
+            for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()).filter(|p| p.plugin == plugin) {
+                p.listing = Listing::failed(p.listing.path.clone(), message.clone());
+                p.needs_load = false;
+            }
+        }
+        self.plugin_errors[plugin] = None;
+        self.drives.forget(plugin);
+        self.toast(format!("{name} disabled"));
+    }
+
     /// Applies a change made in the Columns setting.
     fn settings_columns_action(&mut self, ctx: &egui::Context, action: ColumnsAction) {
         let (key, set) = self.settings_columns_target();
@@ -1409,7 +1555,7 @@ impl XcmdApp {
                 self.settings_columns = Some((key, set));
                 self.settings_top = true;
             }
-            ColumnsAction::NewSet | ColumnsAction::RenameSet | ColumnsAction::DeleteSet if top => {
+            ColumnsAction::RenameSet | ColumnsAction::DeleteSet if top => {
                 self.toast("The top level has no column sets");
             }
             ColumnsAction::Toggle(col) => {
@@ -1576,7 +1722,10 @@ impl XcmdApp {
         // A plugin: its icon, as in the Plugin menu.
         .plugin_context(self.plugin_icon(&key));
         let plugin = (0..self.hosts.len().min(self.plugin_keys.len())).find(|&j| self.plugin_keys[j] == key).unwrap_or(UNKNOWN);
-        let what = PromptFor::ColumnSet { tab: None, key, rename: if rename { set.clone() } else { None }, from: set };
+        // A new set: a copy of the one shown; with the top level's columns
+        // shown (which aren't a set), of the default set.
+        let from = if self.settings_columns_on_top() { None } else { set.clone() };
+        let what = PromptFor::ColumnSet { tab: None, key, rename: if rename { set } else { None }, from };
         self.open_prompt_for(ctx, what, plugin, "/".into(), prompt);
     }
 
@@ -1751,6 +1900,58 @@ impl XcmdApp {
         let msg = msg.into();
         self.announce(msg.clone());
         self.toast = Some((msg, Instant::now()));
+        self.toast_long = false;
+    }
+
+    /// A toast that stays longer than the usual few seconds.
+    fn long_toast(&mut self, msg: impl Into<String>) {
+        self.toast(msg);
+        self.toast_long = true;
+    }
+
+    /// After the restart: an update that went in is said in the status bar
+    /// (with the version now running); one that failed, in a dialog, with
+    /// the backups' folder if there is one.
+    fn show_update_result(&mut self, ctx: &egui::Context, theme: &Theme) {
+        if let Some(message) = self.update_result.take() {
+            if message.starts_with("Update installed successfully") {
+                self.long_toast(format!("Updated to {}", crate::settings_dlg::version()));
+            } else {
+                let why = message.strip_prefix("Update failed: ").unwrap_or(&message).to_owned();
+                let backups = why
+                    .rsplit_once("Backups remain in ")
+                    .map(|(_, dir)| std::path::PathBuf::from(dir.trim().trim_end_matches('.')))
+                    .filter(|dir| dir.is_dir());
+                let win = self.new_window(ctx, "Update failed".to_owned());
+                self.update_failure = Some((why, backups, win));
+            }
+        }
+        let Some((why, backups, win)) = &mut self.update_failure else { return };
+        let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
+        let mut show = None;
+        let shown = win.show(ctx, &env, |ui, own_window| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+            crate::dialog::heading(ui, theme, "The update couldn't be installed");
+            ui.add(egui::Label::new(egui::RichText::new(why.as_str()).size(13.0).color(theme.text)).wrap().selectable(true));
+            if let Some(dir) = backups.as_ref() {
+                ui.add_space(12.0);
+                crate::dialog::caption(ui, theme, "Your previous files are in");
+                crate::dialog::context_box(ui, theme, &dir.display().to_string(), true);
+                ui.add_space(6.0);
+                if crate::dialog::plain_button(ui, theme, "Show", true, 28.0).clicked() {
+                    show = Some(dir.clone());
+                }
+            }
+            ui.add_space(16.0);
+            crate::dialog::footer(ui, theme, own_window, &[crate::dialog::Button::primary("OK")])[0].clicked()
+        });
+        let done = shown.close_requested || shown.inner.unwrap_or(false);
+        if let Some(dir) = show {
+            self.show_local(ctx, &dir, None);
+        }
+        if done {
+            self.update_failure = None;
+        }
     }
 
     /// Tells screen-reader users about something they cannot see change.
@@ -5116,7 +5317,7 @@ impl XcmdApp {
                 PromptFor::ColumnSet { rename: Some(old), .. } => sets
                     .check_name(t, Some(old.as_str()))
                     .map(|_| Some("Every tab showing it keeps showing it".to_owned())),
-                PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } => Ok(None),
+                PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } | PromptFor::RestartToUpdate => Ok(None),
                 PromptFor::NewFolder { .. } => rules.components(t, sep).map(|parts| folder_preview(&parts)),
                 PromptFor::NewFile { dir, .. } => {
                     rules.check(t)?;
@@ -5172,6 +5373,10 @@ impl XcmdApp {
                     self.prompts.remove(k);
                     self.announce("Cancelled");
                 }
+                PromptOutcome::Submit(_) if matches!(self.prompts[k].what, PromptFor::RestartToUpdate) => {
+                    self.prompts.remove(k);
+                    self.updater.restart_and_close(ctx);
+                }
                 PromptOutcome::Submit(text) => self.submit_prompt(k, text),
             }
         }
@@ -5225,7 +5430,7 @@ impl XcmdApp {
                     Pending::Rename { uid: *uid, dir: dir.clone(), old: old.clone() },
                 )),
                 PromptFor::Select { .. } | PromptFor::NewFile { .. } | PromptFor::ColumnSet { .. }
-                | PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } => None,
+                | PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } | PromptFor::RestartToUpdate => None,
             }
         });
         if let Some((plugin, edit, name, pending)) = archive {
@@ -5249,7 +5454,7 @@ impl XcmdApp {
         match &open.what {
             // Handled above (without the plugin).
             PromptFor::Select { .. } | PromptFor::NewFile { .. } | PromptFor::ColumnSet { .. }
-            | PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } => {}
+            | PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } | PromptFor::RestartToUpdate => {}
             PromptFor::Rename { uid, dir, old, .. } => {
                 let id = host.next_id();
                 match host.send(&Request::Rename { id, path: dir.clone(), name: old.clone(), to: text }) {
@@ -6688,28 +6893,25 @@ impl XcmdApp {
             }
             CommandId::SetTheme(mode) => self.set_theme(ctx, mode),
             CommandId::DownloadUpdate => {
-                self.open_settings(ctx, Some(Section::Updates));
+                // Its progress shows in the status bar's update button.
                 if self.updater.busy {
                     self.toast("An update check or download is already in progress");
                 } else if self.updater.downloaded() {
-                    self.toast("Update already downloaded. Choose Install update and restart.");
+                    self.toast("The update is downloaded: Restart in the status bar installs it");
                 } else if !self.updater.available() {
-                    self.toast("No update available. Choose Check now in Settings > Updates.");
+                    self.toast("No update available. Check now is in Settings > About.");
                 } else {
                     self.updater.download(ctx);
                 }
             }
-            CommandId::InstallUpdate => {
-                self.open_settings(ctx, Some(Section::Updates));
-                self.updater.restart_and_close(ctx);
-            }
+            CommandId::InstallUpdate => self.ask_restart_to_update(ctx),
             CommandId::ToggleAutoRestartUpdates => {
                 self.settings.auto_restart_updates = !self.settings.auto_restart_updates;
                 self.settings.save();
                 self.toast(if self.settings.auto_restart_updates {
-                    "Automatic restart after update downloads enabled"
+                    "Installing updates automatically enabled"
                 } else {
-                    "Automatic restart after update downloads disabled"
+                    "Installing updates automatically disabled"
                 });
             }
             CommandId::ZoomIn => egui::gui_zoom::zoom_in(ctx),
@@ -7265,6 +7467,11 @@ impl XcmdApp {
     /// second after the last change (moving/resizing sends many updates),
     /// or immediately when the window is closing.
     fn track_window(&mut self, ctx: &egui::Context) {
+        // Closing with an update downloaded: it is installed once xcmd has
+        // exited, so the download isn't lost (Restart only does it sooner).
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.updater.install_on_exit();
+        }
         self.restorer.update(ctx);
         if !self.restorer.is_done() {
             return; // don't overwrite the saved geometry with a transient one
@@ -7273,6 +7480,7 @@ impl XcmdApp {
             let v = i.viewport();
             (v.maximized, v.minimized, v.close_requested())
         });
+
         let mut changed = false;
         if let (Some(m), false) = (maximized, minimized == Some(true)) {
             if m != self.settings.maximized {
@@ -7395,7 +7603,9 @@ impl XcmdApp {
         let plugins = [LOCAL, SFTP, S3].into_iter().map(|index| {
             let key = self.plugin_keys[index].clone();
             let host = self.hosts[index].as_ref();
+            let off = self.settings.disabled_plugins.contains(&key);
             let status = match (host, &self.plugin_errors[index]) {
+                _ if off => crate::settings_dlg::PluginStatus::Disabled,
                 (_, Some(error)) => crate::settings_dlg::PluginStatus::Failed(error.clone()),
                 (Some(_), None) => crate::settings_dlg::PluginStatus::Ready,
                 (None, None) => crate::settings_dlg::PluginStatus::NotInstalled(format!(
@@ -7409,6 +7619,7 @@ impl XcmdApp {
                 version: host.and_then(|h| h.info.version.clone()),
                 read_only: host.is_some_and(|h| !h.info.ops.iter().any(|o| crate::containers::changes(o))),
                 status,
+                switch: (key != "local").then(|| key.clone()),
                 restart: Some(key),
             }
         }).collect();
@@ -7456,6 +7667,7 @@ impl XcmdApp {
             show_hidden: self.show_hidden,
             show_terminal: self.settings.show_terminal,
             auto_restart_updates: self.settings.auto_restart_updates,
+            disabled_plugins: &self.settings.disabled_plugins,
             zoom: ctx.zoom_factor(),
             config_file: crate::settings::config_file(),
             editor: &self.settings.editor,
@@ -7482,6 +7694,7 @@ impl XcmdApp {
                     Ok(dir) => self.show_local(ctx, &dir, None),
                     Err(e) => self.toast(format!("Cannot make the themes folder: {e}")),
                 },
+                SettingsAction::SetPluginEnabled(key, on) => self.set_plugin_enabled(&key, on),
                 SettingsAction::RestartPlugin(key) => {
                     if let Some(plugin) = self.plugin_keys.iter().position(|k| *k == key) {
                         self.restart_plugin(plugin);
@@ -7511,6 +7724,10 @@ impl XcmdApp {
                 }
                 SettingsAction::UpdateChannel(channel) => self.updater.select(channel, ctx),
                 SettingsAction::UpdateCheck => self.updater.start_check(ctx),
+                SettingsAction::CopyVersion => {
+                    ctx.copy_text(crate::settings_dlg::version_info(self.updater.channel_label()));
+                    self.toast("Version info copied");
+                }
                 SettingsAction::UpdateCancel => self.cancel_task(TaskId::Update),
                 SettingsAction::UpdateReplaceUnknown(replace) => self.updater.replace_unknown = replace,
             }
@@ -7863,19 +8080,31 @@ impl XcmdApp {
             Some((message.as_str(), theme.text))
         } else if let Some((message, _)) = &self.toast {
             Some((message.as_str(), theme.text))
-        } else if self.updater.available() {
-            Some(("Update available — open Settings > Updates", theme.text))
         } else {
             None
         };
         let view = StatusView {
             tasks: &tasks,
             message,
+            update: self.update_badge(),
         };
         let actions = self.status.show(ui, &theme, &view);
         for a in actions {
             match a {
                 StatusAction::Run(cmd) => self.run(ctx, cmd),
+                StatusAction::Update(click) => {
+                    use crate::status::UpdateClick;
+                    match click {
+                        UpdateClick::Download => self.run(ctx, CommandId::DownloadUpdate),
+                        UpdateClick::Cancel => self.cancel_task(TaskId::Update),
+                        UpdateClick::Restart => self.run(ctx, CommandId::InstallUpdate),
+                        // As far as it got: install again if downloaded, else download again.
+                        UpdateClick::TryAgain if self.updater.downloaded() => self.run(ctx, CommandId::InstallUpdate),
+                        UpdateClick::TryAgain => self.run(ctx, CommandId::DownloadUpdate),
+                        UpdateClick::Details => self.open_settings(ctx, Some(Section::About)),
+                    }
+                    ctx.request_repaint();
+                }
                 StatusAction::Cancel(id) => { self.cancel_task(id); ctx.request_repaint(); }
                 StatusAction::CancelAll => { self.cancel_all_tasks(); ctx.request_repaint(); }
                 StatusAction::Announce(msg) => self.announce(msg),
@@ -8131,13 +8360,9 @@ impl eframe::App for XcmdApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
         self.updater.poll(ctx, self.settings.auto_restart_updates);
-        if let Some(message) = &self.update_result {
-            let mut dismiss = false;
-            egui::Window::new("xcmd update").collapsible(false).resizable(true).show(ctx, |ui| {
-                ui.label(message);
-                if ui.button("OK").clicked() { dismiss = true; }
-            });
-            if dismiss { self.update_result = None; }
+        {
+            let theme = self.theme.clone();
+            self.show_update_result(ctx, &theme);
         }
         if self.main_window.is_none() {
             self.main_window = owner::native_handle(frame);
@@ -8171,7 +8396,8 @@ impl eframe::App for XcmdApp {
         }
         self.sync_compare();
         if let Some((_, at)) = &self.toast {
-            let left = Duration::from_secs(4).saturating_sub(at.elapsed());
+            let stays = if self.toast_long { 10 } else { 4 };
+            let left = Duration::from_secs(stays).saturating_sub(at.elapsed());
             if left.is_zero() {
                 self.toast = None;
             } else {
@@ -8372,7 +8598,12 @@ impl eframe::App for XcmdApp {
                     let hover = self.mouse_mode;
                     // A tab of a plugin that failed offers to start it again.
                     for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
-                        p.restartable = matches!(p.plugin, LOCAL | S3 | SFTP) && self.plugin_errors[p.plugin].is_some();
+                        let off = self.settings.disabled_plugins.iter().any(|k| *k == self.plugin_keys[p.plugin]);
+                        p.restartable = match p.plugin {
+                            S3 | SFTP if off => Some("Enable the plugin"),
+                            LOCAL | S3 | SFTP if self.plugin_errors[p.plugin].is_some() => Some("Restart the plugin"),
+                            _ => None,
+                        };
                     }
                     let sides = &mut self.sides;
                     let mounting = &self.mounting;
@@ -8669,7 +8900,12 @@ impl eframe::App for XcmdApp {
                 PanelAction::RestartPlugin => {
                     self.active = i;
                     let plugin = self.panel(i).plugin;
-                    self.restart_plugin(plugin);
+                    let key = self.plugin_keys[plugin].clone();
+                    if self.settings.disabled_plugins.contains(&key) {
+                        self.set_plugin_enabled(&key, true);
+                    } else {
+                        self.restart_plugin(plugin);
+                    }
                 }
             }
         }
@@ -9869,7 +10105,7 @@ mod key_tests {
             [None, None, None], [None, None, None],
         );
         app.run(&ctx, CommandId::DownloadUpdate);
-        assert!(app.settings_win.is_some());
+        assert!(app.settings_win.is_none(), "its progress shows in the status bar");
         assert!(app.toast.as_ref().unwrap().0.contains("No update available"));
         assert!(!app.updater.busy);
         app.updater.busy = true;
@@ -9877,7 +10113,8 @@ mod key_tests {
         assert!(app.toast.as_ref().unwrap().0.contains("already in progress"));
         app.updater.busy = false;
         app.run(&ctx, CommandId::InstallUpdate);
-        assert_eq!(app.updater.status, "Cannot install update: No update has been downloaded");
+        assert!(app.toast.as_ref().unwrap().0.contains("No update has been downloaded"));
+        assert!(app.update_badge().is_none(), "disabled here: no update button");
         for enabled in [true, false] {
             app.run(&ctx, CommandId::ToggleAutoRestartUpdates);
             assert_eq!(app.settings.auto_restart_updates, enabled);
@@ -10892,6 +11129,64 @@ mod key_tests {
         assert_eq!(app.settings.columns["local"].names(), ["dlls"], "the default set can't be deleted");
         app.update_column_set_menus();
         assert_eq!(app.panel(0).column_sets, ColumnSetMenu { names: vec!["dlls".into()], shown: None });
+    }
+
+    #[test]
+    fn the_update_s_result_is_shown_after_the_restart() {
+        let ctx = egui::Context::default();
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), [None, None, None], [None, None, None]);
+        let theme = app.theme.clone();
+        // In: said in the status bar, with the version, for longer.
+        app.report_update("Update installed successfully.".into());
+        app.show_update_result(&ctx, &theme);
+        assert!(app.toast.as_ref().is_some_and(|t| t.0.starts_with("Updated to ")) && app.toast_long);
+        assert!(app.update_failure.is_none());
+        // Failed, with the backups kept aside: a dialog, with their folder.
+        let backups = tempfile::tempdir().unwrap();
+        app.report_update(format!("Update failed: Cannot install xcmd.exe: denied. Rollback failed: x. Backups remain in {}", backups.path().display()));
+        ctx.run_ui(Default::default(), |_| app.show_update_result(&ctx, &theme)).drop_without_applying_deltas();
+        let (why, dir, _) = app.update_failure.as_ref().expect("a dialog");
+        assert!(why.starts_with("Cannot install xcmd.exe"));
+        assert_eq!(dir.as_deref(), Some(backups.path()));
+    }
+
+    #[test]
+    fn plugins_can_be_turned_off_and_on() {
+        // Saves the settings: in a config folder of its own.
+        const CHILD: &str = "XCMD_TEST_PLUGINS_OFF_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let config = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "app::key_tests::plugins_can_be_turned_off_and_on", "--nocapture"])
+                .env(CHILD, "1")
+                .env("APPDATA", config.path())
+                .env("XDG_CONFIG_HOME", config.path())
+                .env("HOME", config.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), None, None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None, None]);
+        finish_requests(&mut app);
+        app.set_plugin_enabled("local", false);
+        assert!(app.settings.disabled_plugins.is_empty(), "Local files is always on");
+        app.set_plugin_enabled("rar", false);
+        app.set_plugin_enabled("sftp", false);
+        assert_eq!(app.settings.disabled_plugins, ["rar", "sftp"]);
+        assert_eq!(Settings::load().disabled_plugins, ["rar", "sftp"], "saved");
+        // Off: a tab of it offers to turn it on, not to restart it.
+        app.restart_plugin(SFTP);
+        assert!(app.plugin_errors[SFTP].is_none(), "not started while off");
+        app.set_plugin_enabled("sftp", true);
+        assert_eq!(app.settings.disabled_plugins, ["rar"]);
+        // On again: started (here its program isn't next to the test).
+        assert!(app.plugin_errors[SFTP].as_deref().is_some_and(|e| e.contains("isn't installed")));
+        app.set_plugin_enabled("rar", true);
+        assert!(app.settings.disabled_plugins.is_empty());
+        crate::containers::set_disabled(&[]);
     }
 
     #[test]

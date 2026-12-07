@@ -42,19 +42,17 @@ pub enum Section {
     Panels,
     Keyboard,
     Plugins,
-    Updates,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 8] = [
+    pub const ALL: [Section; 7] = [
         Section::General,
         Section::Appearance,
         Section::Text,
         Section::Panels,
         Section::Keyboard,
         Section::Plugins,
-        Section::Updates,
         Section::About,
     ];
 
@@ -66,7 +64,6 @@ impl Section {
             Section::Panels => "Panels",
             Section::Keyboard => "Keyboard",
             Section::Plugins => "Plugins",
-            Section::Updates => "Updates",
             Section::About => "About",
         }
     }
@@ -82,7 +79,6 @@ impl Section {
                 }
             }
             Section::Plugins => "Plugins give the panels their files: each one is a program of its own.",
-            Section::Updates => "Which version this is, and getting new ones.",
             Section::About => "",
         }
     }
@@ -100,6 +96,8 @@ pub struct PluginView {
     /// When it failed: Restart (the plugin's key) for one xcmd starts
     /// itself; else Check again (an archive plugin).
     pub restart: Option<String>,
+    /// Its key, for its switch; `None`: always on (Local files).
+    pub switch: Option<String>,
 }
 
 /// Whether a plugin can be used.
@@ -111,6 +109,8 @@ pub enum PluginStatus {
     Failed(String),
     /// Not known yet (the archive plugins are being asked).
     Checking,
+    /// Turned off here.
+    Disabled,
 }
 
 /// What the Columns setting shows: one plugin's columns, in one of its
@@ -126,7 +126,7 @@ pub struct ColumnsView {
     /// The set shown (None: the default set), unless `top`.
     pub set: Option<String>,
     /// The plugin's top level has columns of its own ("Top level", offered
-    /// after its sets).
+    /// first in the menu, before its sets).
     pub has_top: bool,
     /// Those are shown, not the set's.
     pub top: bool,
@@ -182,6 +182,8 @@ pub struct SettingsView<'a> {
     pub show_hidden: bool,
     pub show_terminal: bool,
     pub auto_restart_updates: bool,
+    /// Plugins turned off (by key).
+    pub disabled_plugins: &'a [String],
     pub zoom: f32,
     pub config_file: Option<PathBuf>,
     /// The Editor setting (F4).
@@ -205,6 +207,8 @@ pub enum SettingsAction {
     EditTheme(ThemeChoice),
     /// Show this file in the active panel: its folder, the cursor on it.
     ShowFile(PathBuf),
+    /// Turn this plugin (by key) on or off.
+    SetPluginEnabled(String, bool),
     /// Start this plugin (by key) again: it failed.
     RestartPlugin(String),
     /// Show the themes folder in the active panel (made if needed).
@@ -225,6 +229,8 @@ pub enum SettingsAction {
     /// Stop the update download in progress.
     UpdateCancel,
     UpdateReplaceUnknown(bool),
+    /// Copy the version, system and architecture, for a bug report.
+    CopyVersion,
 }
 
 /// One thing the search can find.
@@ -242,9 +248,9 @@ enum Item {
     /// Index into `COMMANDS`.
     Shortcut(usize),
     Plugin,
-    Version,
-    AutoRestartUpdates,
     About,
+    Updates,
+    Links,
 }
 
 struct Entry {
@@ -317,22 +323,22 @@ fn entries() -> Vec<Entry> {
         words: "local file system s3 cloud plugin columns protocol",
     });
     v.push(Entry {
-        item: Item::Version,
-        section: Section::Updates,
-        title: "Version",
-        words: "update check release new",
-    });
-    v.push(Entry {
-        item: Item::AutoRestartUpdates,
-        section: Section::Updates,
-        title: "Automatically restart after downloading an update",
-        words: "automatic install updates restart",
-    });
-    v.push(Entry {
         item: Item::About,
         section: Section::About,
         title: "Cross Commander",
-        words: "about licence license version",
+        words: "about version copy bug report",
+    });
+    v.push(Entry {
+        item: Item::Updates,
+        section: Section::About,
+        title: "Updates",
+        words: "update check release prerelease channel new version download install automatic automatically restart",
+    });
+    v.push(Entry {
+        item: Item::Links,
+        section: Section::About,
+        title: "Website and licenses",
+        words: "website github licence license third-party open source",
     });
     v
 }
@@ -1283,6 +1289,21 @@ fn row(
     control_w: f32,
     control: impl FnOnce(&mut Ui),
 ) {
+    row_colored(ui, theme, first, title, about, theme.muted, control_w, control);
+}
+
+/// [`row`] with its description in `about_color` (an error's, say).
+#[allow(clippy::too_many_arguments)]
+fn row_colored(
+    ui: &mut Ui,
+    theme: &Theme,
+    first: bool,
+    title: &str,
+    about: &str,
+    about_color: Color32,
+    control_w: f32,
+    control: impl FnOnce(&mut Ui),
+) {
     if !first {
         let y = ui.cursor().top();
         ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0_f32, theme.border));
@@ -1295,7 +1316,22 @@ fn row(
     let measured: Option<f32> = ui.data(|d| d.get_temp(measured_id));
     let control_w = if control_w > 0.0 { measured.unwrap_or(control_w) } else { 0.0 };
     let gap = 16.0;
-    let text_w = (w - control_w - gap).max(160.0);
+    // Too narrow for the text beside the control: the control goes under
+    // the text instead of past the window's edge.
+    if control_w > 0.0 && w - control_w - gap < 160.0 {
+        ui.label(RichText::new(title).size(13.5).color(theme.text));
+        if !about.is_empty() {
+            ui.add_space(1.0);
+            ui.add(egui::Label::new(RichText::new(about).size(12.0).color(about_color)).wrap());
+        }
+        ui.add_space(8.0);
+        // Not measured here: the width it takes beside the text is what
+        // decides when it fits there again.
+        ui.allocate_ui_with_layout(vec2(w, 30.0), Layout::left_to_right(Align::Center), control);
+        ui.add_space(12.0);
+        return;
+    }
+    let text_w = w - control_w - gap;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.vertical(|ui| {
@@ -1303,7 +1339,7 @@ fn row(
             ui.label(RichText::new(title).size(13.5).color(theme.text));
             if !about.is_empty() {
                 ui.add_space(1.0);
-                ui.add(egui::Label::new(RichText::new(about).size(12.0).color(theme.muted)).wrap());
+                ui.add(egui::Label::new(RichText::new(about).size(12.0).color(about_color)).wrap());
             }
         });
         if control_w > 0.0 {
@@ -1428,7 +1464,10 @@ fn item(
             let mut size = v.file_font_size;
             stacked_row(ui, theme, first, e.title, "Only the file lists, on top of the zoom.", |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                font_picker(ui, theme, v, &mut family, actions);
+                // The menu gives way where the line is narrow: the size
+                // stepper (about 150) and ↺ keep their room.
+                let picker_w = (ui.available_width() - 150.0 - 8.0 - 8.0 - 22.0).clamp(120.0, FONT_PICKER_W);
+                font_picker(ui, theme, v, &mut family, picker_w, actions);
                 let range = crate::fonts::MIN_FILE_SIZE..=crate::fonts::MAX_FILE_SIZE;
                 if let Some(new) = stepper(ui, theme, "xcmd-file-font-size", size, 0.5, range, " pt", 1, "File-list font size", &[]) {
                     size = new;
@@ -1514,77 +1553,10 @@ fn item(
             for plugin in &v.plugins {
                 plugin_card(ui, theme, plugin, actions);
             }
-            for plugin in archive_plugins(ui) {
+            for plugin in archive_plugins(ui, v.disabled_plugins) {
                 plugin_card(ui, theme, &plugin, actions);
             }
         }
-        Item::Version => {
-            let version = format!("Cross Commander {}", option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")));
-            row(
-                ui,
-                theme,
-                first,
-                &version,
-                "Checks at startup and every 24 hours. Downloads require your approval.",
-                0.0,
-                |_| {},
-            );
-            ui.horizontal(|ui| {
-                ui.label("Channel:");
-                for channel in [crate::updater::Channel::Release, crate::updater::Channel::Prerelease] {
-                    if ui.add_enabled(!v.update.busy, egui::Button::selectable(v.update.channel == channel, channel.label())).clicked() {
-                        actions.push(SettingsAction::UpdateChannel(channel));
-                    }
-                }
-                if ui.add_enabled(!v.update.busy, egui::Button::new("Check now")).clicked() {
-                    actions.push(SettingsAction::UpdateCheck);
-                }
-            });
-            ui.add_space(8.0);
-            ui.label(RichText::new(&v.update.status).color(theme.text));
-            if let Some(d) = v.update.download_task() {
-                ui.horizontal(|ui| {
-                    let done = match (d.verifying, d.total) {
-                        (true, _) => "Verifying".to_owned(),
-                        (false, Some(total)) => format!("{} of {}", crate::fmt::size(d.received), crate::fmt::size(total)),
-                        (false, None) => crate::fmt::size(d.received),
-                    };
-                    ui.label(RichText::new(done).color(theme.muted));
-                    if ui.button("Cancel download").clicked() {
-                        actions.push(SettingsAction::UpdateCancel);
-                    }
-                });
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
-            }
-            if v.update.available() && !v.update.downloaded() {
-                if ui.add_enabled(!v.update.busy, egui::Button::new("Download update")).clicked() {
-                    actions.push(SettingsAction::Run(CommandId::DownloadUpdate));
-                }
-            }
-            if v.update.downloaded() {
-                if !v.update.conflicts.is_empty() {
-                    ui.add(egui::Label::new("These existing plugins are not recognized as bundled files and will be kept unless you choose to replace them:").wrap());
-                    ui.label(v.update.conflicts.join(", "));
-                    let mut replace = v.update.replace_unknown;
-                    if ui.checkbox(&mut replace, "Replace these unrecognized plugins").changed() {
-                        actions.push(SettingsAction::UpdateReplaceUnknown(replace));
-                    }
-                }
-                if ui.button("Install and restart").clicked() {
-                    actions.push(SettingsAction::Run(CommandId::InstallUpdate));
-                }
-            }
-        }
-        Item::AutoRestartUpdates => row(
-            ui, theme, first, e.title,
-            "After a download is verified, install the update and restart xcmd automatically. Off by default.",
-            40.0,
-            |ui| {
-                if switch(ui, theme, v.auto_restart_updates, e.title).clicked() {
-                    actions.push(SettingsAction::Run(CommandId::ToggleAutoRestartUpdates));
-                }
-            },
-        ),
         Item::About => {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -1594,21 +1566,274 @@ fn item(
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
                     ui.label(RichText::new("Cross Commander").size(22.0).strong().color(theme.text));
-                    ui.label(RichText::new(format!("Version {}", option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")))).color(theme.muted));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        // Selectable, to copy by hand; or all of it, with the copy icon.
+                        ui.add(egui::Label::new(RichText::new(format!("Version {}", shown_version())).color(theme.muted)).selectable(true));
+                        if copy_button(ui, theme, "Copy version info").clicked() {
+                            actions.push(SettingsAction::CopyVersion);
+                        }
+                    });
                 });
             });
             ui.add_space(14.0);
             ui.add(
                 egui::Label::new(
-                    RichText::new("A modern, cross-platform, open-source dual-pane file manager.")
-                        .size(13.5)
-                        .color(theme.text),
+                    RichText::new("A modern, cross-platform, open-source dual-pane file manager.").size(13.5).color(theme.text),
                 )
                 .wrap(),
             );
-            ui.add_space(6.0);
-            ui.label(RichText::new(format!("License: {}", env!("CARGO_PKG_LICENSE"))).color(theme.muted));
+            ui.add_space(12.0);
         }
+        Item::Updates => updates_setting(ui, theme, v, first, actions),
+        Item::Links => {
+            if !first {
+                let y = ui.cursor().top();
+                ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0_f32, theme.border));
+            }
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.hyperlink_to("Website", "https://xcmd.io");
+                ui.label(RichText::new("·").color(theme.faint));
+                // The files every release has next to xcmd; else the project's.
+                let beside = |name: &str| {
+                    std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join(name))).filter(|p| p.is_file())
+                };
+                let license = format!("License ({})", env!("CARGO_PKG_LICENSE"));
+                match beside("LICENSE") {
+                    Some(file) => {
+                        if ui.link(license).on_hover_text("Show in the active panel").clicked() {
+                            actions.push(SettingsAction::ShowFile(file));
+                        }
+                    }
+                    None => {
+                        ui.hyperlink_to(license, "https://github.com/xcmd-io/xcmd/blob/main/LICENSE");
+                    }
+                }
+                if let Some(file) = beside("THIRD-PARTY-LICENSES.txt") {
+                    ui.label(RichText::new("·").color(theme.faint));
+                    if ui.link("Third-party licenses").on_hover_text("Show in the active panel").clicked() {
+                        actions.push(SettingsAction::ShowFile(file));
+                    }
+                }
+            });
+            ui.add_space(12.0);
+        }
+    }
+}
+
+/// xcmd's version, as releases name it.
+pub(crate) fn version() -> &'static str {
+    option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+/// The version as About shows it: a build of one's own (no version from
+/// CI) says so, as it always finds an update.
+pub(crate) fn shown_version() -> String {
+    match option_env!("XCMD_BUILD_VERSION") {
+        Some(version) => version.to_owned(),
+        None => format!("{} (local build)", env!("CARGO_PKG_VERSION")),
+    }
+}
+
+/// What Copy version info copies: the version, channel, system and
+/// architecture.
+pub(crate) fn version_info(channel: &str) -> String {
+    format!("Cross Commander {} ({channel}), {} {}", shown_version(), std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// A borderless copy icon (two overlapping pages), 22 points square: a fill
+/// under the pointer; `tip` on hover and for screen readers.
+fn copy_button(ui: &mut Ui, theme: &Theme, tip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+    let hot = resp.hovered();
+    let p = ui.painter();
+    if hot {
+        p.rect_filled(rect, 5.0, theme.hover);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let ink = Stroke::new(1.3_f32, if hot { theme.text } else { theme.muted });
+    let c = rect.center();
+    // The front page whole, the one behind only where it shows.
+    let back = Rect::from_min_size(c + vec2(-5.0, -5.5), vec2(8.0, 9.0));
+    let front = back.translate(vec2(3.0, 3.0));
+    p.add(egui::Shape::line(
+        vec![
+            pos2(front.left(), back.bottom()),
+            back.left_bottom(),
+            back.left_top(),
+            back.right_top(),
+            pos2(back.right(), front.top()),
+        ],
+        ink,
+    ));
+    p.rect_stroke(front, 1.5, ink, egui::StrokeKind::Middle);
+    focus_ring(ui, &resp, theme);
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(accesskit::Role::Button);
+        b.set_label(tip);
+        b.add_action(accesskit::Action::Click);
+    });
+    resp.on_hover_text(tip)
+}
+
+/// About's updates, as settings rows: the **Channel**; **Updates**, what
+/// there is (and when it last checked) with the one action that fits at
+/// the row's end (Check now, Download, a bar and Cancel, Restart, Try
+/// again); then automatic installing.
+fn updates_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, first: bool, actions: &mut Vec<SettingsAction>) {
+    let u = v.update;
+    if !u.enabled() {
+        row(ui, theme, first, "Updates", &u.status, 0.0, |_| {});
+        return;
+    }
+    row(
+        ui,
+        theme,
+        first,
+        "Channel",
+        "Release: tested versions. Prerelease: every build, sooner.",
+        2.0 * 92.0,
+        |ui| {
+            let release = u.channel == crate::updater::Channel::Release;
+            ui.add_enabled_ui(!u.busy, |ui| {
+                if let Some(first) = crate::theme_editor::segmented(ui, theme, release, ["Release", "Prerelease"], 92.0) {
+                    let channel = if first { crate::updater::Channel::Release } else { crate::updater::Channel::Prerelease };
+                    actions.push(SettingsAction::UpdateChannel(channel));
+                }
+            });
+        },
+    );
+
+    // What there is, and what to do about it.
+    let version = u.release_version().unwrap_or_default();
+    let checked = u.last_checked().map(|when| format!(" Last checked {}.", ago(when))).unwrap_or_default();
+    if let Some(d) = u.download_task() {
+        let about = match (d.verifying, d.total) {
+            (true, _) => format!("Verifying version {version}…"),
+            (false, Some(total)) => format!("Downloading version {version}: {} of {}", crate::fmt::size(d.received), crate::fmt::size(total)),
+            (false, None) => format!("Downloading version {version}: {}", crate::fmt::size(d.received)),
+        };
+        let done = if d.verifying { Some(1.0) } else { d.total.map(|t| d.received as f32 / t.max(1) as f32) };
+        row(ui, theme, false, "Updates", &about, 220.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let (bar, _) = ui.allocate_exact_size(vec2(120.0, 6.0), Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(bar, 3.0, theme.border);
+            let to = done.unwrap_or(0.0).clamp(0.0, 1.0);
+            p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * to, bar.height())), 3.0, theme.accent);
+            if crate::dialog::plain_button(ui, theme, "Cancel", !d.verifying, FIELD_H).clicked() {
+                actions.push(SettingsAction::UpdateCancel);
+            }
+        });
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    } else if u.downloaded() {
+        let about = format!("Version {version} is downloaded and verified. It is installed when xcmd closes, or now with Restart.");
+        row(ui, theme, false, "Updates", &about, 90.0, |ui| {
+            if primary_button(ui, theme, "Restart").on_hover_text("Install it and restart xcmd").clicked() {
+                actions.push(SettingsAction::Run(CommandId::InstallUpdate));
+            }
+        });
+    } else if let Some(why) = &u.failure {
+        row_colored(ui, theme, false, "Updates", why, theme.error, 90.0, |ui| {
+            if crate::dialog::plain_button(ui, theme, "Try again", true, FIELD_H).clicked() {
+                actions.push(SettingsAction::Run(CommandId::DownloadUpdate));
+            }
+        });
+    } else if u.checking() {
+        row(ui, theme, false, "Updates", "Checking for updates…", 0.0, |_| {});
+    } else if u.available() {
+        let about = format!("Version {version} is available.{checked}");
+        row(ui, theme, false, "Updates", &about, 90.0, |ui| {
+            // As the status bar's button says it: the same action.
+            if primary_button(ui, theme, "Update").on_hover_text(format!("Download version {version}, then Restart installs it")).clicked() {
+                actions.push(SettingsAction::Run(CommandId::DownloadUpdate));
+            }
+        });
+    } else {
+        // Up to date, or the last check failed: its words.
+        let failed = u.status.contains("failed") || u.status.starts_with("Cannot");
+        let none_yet = u.status.starts_with(crate::updater::NO_RELEASES);
+        let (about, color) = if failed {
+            (u.status.clone(), theme.error)
+        } else if none_yet {
+            // Nothing to be behind of: said as it is, not as an error.
+            (format!("{}{checked}", u.status), theme.muted)
+        } else {
+            (format!("Up to date.{checked}"), theme.muted)
+        };
+        row_colored(ui, theme, false, "Updates", &about, color, 100.0, |ui| {
+            if crate::dialog::plain_button(ui, theme, "Check now", true, FIELD_H).clicked() {
+                actions.push(SettingsAction::UpdateCheck);
+            }
+        });
+    }
+
+    // Plugins here that the update didn't bring: kept, unless replaced.
+    if u.downloaded() && !u.conflicts.is_empty() {
+        egui::Frame::NONE.fill(theme.hover).corner_radius(8).inner_margin(Margin::same(10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let n = u.conflicts.len();
+            let text = format!(
+                "{} here {} installed with xcmd: {}. Updating keeps {}.",
+                crate::fmt::plural(n, "plugin", "plugins"),
+                if n == 1 { "wasn't" } else { "weren't" },
+                u.conflicts.join(", "),
+                if n == 1 { "it" } else { "them" },
+            );
+            ui.add(egui::Label::new(RichText::new(text).size(12.5).color(theme.text)).wrap());
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if switch(ui, theme, u.replace_unknown, "Replace them too").clicked() {
+                    actions.push(SettingsAction::UpdateReplaceUnknown(!u.replace_unknown));
+                }
+                ui.label(RichText::new("Replace them too").size(13.0).color(theme.text));
+            });
+        });
+        ui.add_space(12.0);
+    }
+
+    row(
+        ui,
+        theme,
+        false,
+        "Install updates automatically",
+        "Once a download is verified, xcmd installs it and restarts.",
+        40.0,
+        |ui| {
+            if switch(ui, theme, v.auto_restart_updates, "Install updates automatically").clicked() {
+                actions.push(SettingsAction::Run(CommandId::ToggleAutoRestartUpdates));
+            }
+        },
+    );
+}
+
+/// A filled button in the accent, as the dialogs' main action.
+fn primary_button(ui: &mut Ui, theme: &Theme, label: &str) -> Response {
+    let state = crate::dialog::pointer_state(ui, ui.next_auto_id());
+    let on_fill = if theme.dark { Color32::from_rgb(0x0b, 0x12, 0x20) } else { Color32::WHITE };
+    // As the dialogs' primary buttons.
+    let b = egui::Button::new(RichText::new(label).color(on_fill).strong())
+        .fill(crate::dialog::filled(theme, theme.accent, state))
+        .stroke(Stroke::NONE)
+        .corner_radius(6)
+        .min_size(vec2(64.0, FIELD_H));
+    let r = ui.add(b);
+    focus_ring(ui, &r, theme);
+    r
+}
+
+/// How long ago `secs` (since 1970) was: "just now", "10 minutes ago"…
+fn ago(secs: u64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let d = now.saturating_sub(secs);
+    match d {
+        0..60 => "just now".to_owned(),
+        60..3600 => format!("{} ago", crate::fmt::plural((d / 60) as usize, "minute", "minutes")),
+        3600..86400 => format!("{} ago", crate::fmt::plural((d / 3600) as usize, "hour", "hours")),
+        _ => format!("{} ago", crate::fmt::plural((d / 86400) as usize, "day", "days")),
     }
 }
 
@@ -1617,6 +1842,9 @@ fn item(
 fn columns_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, first: bool, actions: &mut Vec<SettingsAction>) {
     let c = &v.columns;
     let act = |actions: &mut Vec<SettingsAction>, a: ColumnsAction| actions.push(SettingsAction::Columns(a));
+    // The page's width before anything here: egui widens a column's room
+    // when a line in it runs over, and the box below goes by this instead.
+    let page_w = ui.max_rect().width();
     let about = "Which columns each plugin's tabs show. A tab picks its column set in the column header's right-click menu.";
     row(ui, theme, first, e.title, about, 0.0, |_| {});
     let picker_label = |ui: &mut Ui, text: &str| {
@@ -1633,7 +1861,9 @@ fn columns_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, 
         // Each with its icon, as the drive menu and the bookmark form show them.
         let icon_of = |i: usize| c.plugins.get(i).map_or(crate::tabs::RootIcon::Drive, |p| p.3);
         let id = ui.make_persistent_id("xcmd-settings-column-plugin");
-        let r = crate::find_dlg::icon_dropdown(ui, theme, id, &mut pick, &names, &icon_of, 220.0, FIELD_H);
+        // After the label: the room left on the line.
+        let menu_w = ui.available_width().clamp(140.0, 220.0);
+        let r = crate::find_dlg::icon_dropdown(ui, theme, id, &mut pick, &names, &icon_of, menu_w, FIELD_H);
         let name = names.get(current).map_or("", |(_, n)| *n);
         ui.ctx().accesskit_node_builder(r.id, |b| b.set_label(format!("Plugin, {name}")));
         if pick != current {
@@ -1655,47 +1885,22 @@ fn columns_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, 
         ui.add_space(12.0);
         return;
     };
-    // Which set (or the top level), making, renaming and deleting sets, and
-    // the set's columns back to the plugin's own.
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        picker_label(ui, "Column set");
-        // 0: the top level (if it has one), then the default set, then the
-        // named ones.
-        let top_n = usize::from(c.has_top);
-        let mut options: Vec<(usize, &str)> = Vec::new();
-        if c.has_top {
-            options.push((0, "Top level"));
-        }
-        options.push((top_n, "Default"));
-        options.extend(c.sets.iter().enumerate().map(|(i, s)| (top_n + 1 + i, s.as_str())));
-        let current = if c.top {
-            0
-        } else {
-            c.set.as_ref().and_then(|s| c.sets.iter().position(|n| n == s)).map_or(top_n, |i| top_n + 1 + i)
-        };
-        let mut pick = current;
-        let r = crate::find_dlg::dropdown(ui, theme, ui.make_persistent_id("xcmd-settings-column-set"), &mut pick, &options, 220.0);
-        let shown = options.iter().find(|(i, _)| *i == current).map_or("", |(_, n)| *n);
-        ui.ctx().accesskit_node_builder(r.id, |b| b.set_label(format!("Column set, {shown}")));
-        if pick != current {
-            if c.has_top && pick == 0 {
-                act(actions, ColumnsAction::Top);
-            } else if pick == top_n {
-                act(actions, ColumnsAction::Set(None));
-            } else if let Some(name) = c.sets.get(pick - top_n - 1) {
-                act(actions, ColumnsAction::Set(Some(name.clone())));
-            }
-        }
+    // Which set (or the top level), and making one, in the menu; renaming
+    // and deleting it, and its columns back to the plugin's own, after it.
+    // As wide as the Plugin menu above it. Where the buttons don't fit on
+    // its line, they go on the next, under the menu.
+    let menu_w = (ui.available_width() - 92.0).clamp(140.0, 220.0);
+    let one_line = ui.available_width() >= 92.0 + menu_w + 8.0 + 200.0;
+    let buttons = |ui: &mut Ui, actions: &mut Vec<SettingsAction>| {
         let named = c.set.is_some() && !c.top;
-        for (text, name, a, enabled) in [
-            ("New…", "New column set", ColumnsAction::NewSet, !c.top),
-            ("Rename…", "Rename the column set", ColumnsAction::RenameSet, named),
-            ("Delete", "Delete the column set", ColumnsAction::DeleteSet, named),
+        let why = if c.top { "The top level has no column sets" } else { "The default column set can't be renamed or deleted" };
+        for (text, name, a) in [
+            ("Rename…", "Rename the column set", ColumnsAction::RenameSet),
+            ("Delete", "Delete the column set", ColumnsAction::DeleteSet),
         ] {
-            let b = crate::dialog::plain_button(ui, theme, text, enabled, FIELD_H);
+            let b = crate::dialog::plain_button(ui, theme, text, named, FIELD_H);
             ctx_name(ui, &b, name);
-            if b.clicked() {
+            if b.on_disabled_hover_text(why).clicked() {
                 act(actions, a);
             }
         }
@@ -1704,23 +1909,60 @@ fn columns_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, 
         if crate::dialog::reset_button(ui, theme, id, c.customized, "Reset the columns", tip) {
             act(actions, ColumnsAction::Reset);
         }
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        picker_label(ui, "Column set");
+        // Top level (if it has columns of its own), a line, Default, the
+        // named sets, New column set….
+        use crate::find_dlg::DropItem;
+        const TOP: usize = usize::MAX;
+        let mut items = Vec::new();
+        if c.has_top {
+            items.push(DropItem::Option(TOP, "Top level"));
+            items.push(DropItem::Separator);
+        }
+        items.push(DropItem::Option(0, "Default"));
+        items.extend(c.sets.iter().enumerate().map(|(i, s)| DropItem::Option(i + 1, s.as_str())));
+        items.push(DropItem::Command("New column set…"));
+        let current = if c.top {
+            TOP
+        } else {
+            c.set.as_ref().and_then(|s| c.sets.iter().position(|n| n == s)).map_or(0, |i| i + 1)
+        };
+        let mut pick = current;
+        let (r, command) = crate::find_dlg::dropdown_items(ui, theme, ui.make_persistent_id("xcmd-settings-column-set"), &mut pick, &items, menu_w);
+        let shown = if c.top { "Top level" } else { c.set.as_deref().unwrap_or("Default") };
+        ui.ctx().accesskit_node_builder(r.id, |b| b.set_label(format!("Column set, {shown}")));
+        if command.is_some() {
+            act(actions, ColumnsAction::NewSet);
+        } else if pick != current {
+            if pick == TOP {
+                act(actions, ColumnsAction::Top);
+            } else if pick == 0 {
+                act(actions, ColumnsAction::Set(None));
+            } else if let Some(name) = c.sets.get(pick - 1) {
+                act(actions, ColumnsAction::Set(Some(name.clone())));
+            }
+        }
+        if one_line {
+            buttons(ui, actions);
+        }
     });
-    if c.top {
-        ui.add_space(4.0);
+    if !one_line {
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.add_space(92.0); // under the menu
-            ui.add(
-                egui::Label::new(
-                    RichText::new("The columns of the plugin's drives or connections, the same in every tab.")
-                        .size(12.5)
-                        .color(theme.muted),
-                )
-                .wrap(),
-            );
+            ui.spacing_mut().item_spacing.x = 8.0;
+            // Under the menu, where there's room for them all there (with
+            // ↺'s); else from the left edge, so they don't run over it.
+            if ui.available_width() >= 92.0 + 200.0 {
+                ui.add_space(92.0);
+            }
+            buttons(ui, actions);
         });
     }
     ui.add_space(10.0);
-    column_list(ui, theme, columns, actions);
+    column_list(ui, theme, columns, page_w, actions);
     ui.add_space(6.0);
     ui.add(
         egui::Label::new(
@@ -1761,7 +2003,7 @@ const COLUMN_ROW_H: f32 = 32.0;
 /// its cursor between the rows, Space or Enter shows or hides that column,
 /// and Alt+↑ / Alt+↓ move it, the cursor going along. A click on a row
 /// gives the list the keyboard, on that row.
-fn column_list(ui: &mut Ui, theme: &Theme, columns: &[(String, String, bool, bool)], actions: &mut Vec<SettingsAction>) {
+fn column_list(ui: &mut Ui, theme: &Theme, columns: &[(String, String, bool, bool)], page_w: f32, actions: &mut Vec<SettingsAction>) {
     let act = |actions: &mut Vec<SettingsAction>, a: ColumnsAction| actions.push(SettingsAction::Columns(a));
     let n = columns.len();
     if n == 0 {
@@ -1811,13 +2053,16 @@ fn column_list(ui: &mut Ui, theme: &Theme, columns: &[(String, String, bool, boo
     let mut start: Option<(usize, f32)> = None; // a row's drag began (its top)
     let mut drop_to: Option<usize> = None;
 
+    // As wide as the lines between the settings (`page_w`), not whatever
+    // room a line above that ran over may have left.
+    let outer_w = page_w;
     let frame = egui::Frame::NONE
         .fill(theme.panel)
         .stroke(Stroke::new(1.0_f32, theme.border))
         .corner_radius(6)
         .inner_margin(Margin::symmetric(6, 4))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            ui.set_width((outer_w - 12.0).max(0.0));
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             // The rows' places; while one is dragged they are drawn shifted
             // from them, and it follows the pointer.
@@ -1960,7 +2205,7 @@ fn column_row(
         }
         r
     } else {
-        locked_switch_sensing(ui, theme, &format!("{label} column, always shown"), Sense::hover())
+        locked_switch_sensing(ui, theme, &format!("{label} column, always shown"), "Always shown", Sense::hover())
     };
     ui.label(RichText::new(label).size(13.0).color(if *shown { theme.text } else { theme.muted }));
 
@@ -1982,9 +2227,9 @@ fn column_row(
     (row, clicked)
 }
 
-/// A switch that is on and can't be turned off (a column always shown):
-/// dimmed, "Always shown" on hover; `sense` as `switch_sensing`'s.
-fn locked_switch_sensing(ui: &mut Ui, theme: &Theme, name: &str, sense: Sense) -> Response {
+/// A switch that is on and can't be turned off (a column always shown,
+/// Local files): dimmed, `tip` on hover; `sense` as `switch_sensing`'s.
+fn locked_switch_sensing(ui: &mut Ui, theme: &Theme, name: &str, tip: &str, sense: Sense) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 22.0), sense);
     let p = ui.painter();
     p.rect_filled(rect, 11.0, theme.accent.gamma_multiply(0.35));
@@ -1998,7 +2243,7 @@ fn locked_switch_sensing(ui: &mut Ui, theme: &Theme, name: &str, sense: Sense) -
         b.set_toggled(accesskit::Toggled::True);
         b.set_disabled();
     });
-    resp.on_hover_text("Always shown")
+    resp.on_hover_text(tip)
 }
 
 /// A borderless ↑ or ↓ (`up`) at `rect` (22 points square) at a column's
@@ -2050,7 +2295,7 @@ const FONT_PICKER_W: f32 = 240.0;
 /// with a field to search them and a switch for fixed-width ones only. The
 /// one under the pointer is previewed (see [`font_preview`]); a click, or
 /// Enter for the first match, chooses it.
-fn font_picker(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, family: &mut String, actions: &mut Vec<SettingsAction>) {
+fn font_picker(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, family: &mut String, width: f32, actions: &mut Vec<SettingsAction>) {
     let id = ui.make_persistent_id("xcmd-file-font-picker");
     let (filter_id, mono_id, open_id, sent_id) = (id.with("filter"), id.with("mono"), id.with("open"), id.with("sent"));
     let mut filter: String = ui.data(|d| d.get_temp(filter_id)).unwrap_or_default();
@@ -2060,7 +2305,7 @@ fn font_picker(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, family: &mut St
     let shown = if family.is_empty() { "System default".to_owned() } else { family.clone() };
     // A field-like button, as Find's dropdowns are (and as tall as the
     // fields beside it); its menu under it.
-    let (rect, button) = ui.allocate_exact_size(vec2(FONT_PICKER_W, FIELD_H), Sense::click());
+    let (rect, button) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::click());
     let open_now = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&button));
     {
         let p = ui.painter();
@@ -2089,9 +2334,10 @@ fn font_picker(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, family: &mut St
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         // Right under the box and exactly as wide, like a combo box's list.
         .align(egui::RectAlign::BOTTOM_START)
-        .width(FONT_PICKER_W)
+        // As wide as the box, but never too narrow for the search field.
+        .width(width.max(220.0))
         .show(|ui| {
-            ui.set_min_width(FONT_PICKER_W);
+            ui.set_min_width(width.max(220.0));
             let field = crate::dialog::boxed_edit(
                 ui,
                 theme,
@@ -2340,7 +2586,9 @@ fn font_preview(ui: &mut Ui, theme: &Theme, font: &FontId) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h * rows.len() as f32 + 8.0), Sense::hover());
     let p = ui.painter_at(rect);
     p.rect(rect, 6.0, theme.panel, Stroke::new(1.0_f32, theme.border), egui::StrokeKind::Inside);
-    let dates_w = ui.fonts_mut(|f| f.layout_no_wrap("2026-12-03 09:14".to_owned(), font.clone(), theme.muted).size().x);
+    let width_of = |text: &str| ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font.clone(), theme.muted).size().x);
+    let dates_w = width_of("2026-12-03 09:14");
+    let sizes_w = width_of("1.2 MB");
     for (i, (name, is_dir, size, date)) in rows.into_iter().enumerate() {
         let row = Rect::from_min_size(pos2(rect.left() + 4.0, rect.top() + 4.0 + i as f32 * row_h), vec2(rect.width() - 8.0, row_h));
         let cursor = i == 1;
@@ -2350,9 +2598,14 @@ fn font_preview(ui: &mut Ui, theme: &Theme, font: &FontId) {
         let y = row.center().y;
         crate::panel::item_icon(&p, pos2(row.left() + 12.0, y), theme, name, is_dir);
         let ink = if cursor { theme.selected_text } else { theme.text };
-        p.text(pos2(row.left() + 26.0, y), Align2::LEFT_CENTER, name, font.clone(), ink);
+        // The name ends in "…" before the size, as the panels cut a name
+        // too long for its column.
+        let size_right = row.right() - 8.0 - dates_w - 24.0;
+        let room = (size_right - sizes_w - 16.0 - (row.left() + 26.0)).max(0.0);
+        let galley = crate::panel::elide_end(ui, name, font.clone(), ink, room);
+        p.galley(pos2(row.left() + 26.0, y - galley.size().y / 2.0), galley, ink);
         p.text(pos2(row.right() - 8.0, y), Align2::RIGHT_CENTER, date, font.clone(), theme.muted);
-        p.text(pos2(row.right() - 8.0 - dates_w - 24.0, y), Align2::RIGHT_CENTER, size, font.clone(), theme.muted);
+        p.text(pos2(size_right, y), Align2::RIGHT_CENTER, size, font.clone(), theme.muted);
     }
     ui.ctx().accesskit_node_builder(resp.id, |b| {
         b.set_role(accesskit::Role::Image);
@@ -2365,6 +2618,10 @@ fn ctx_name(ui: &Ui, r: &Response, name: &str) {
     ui.ctx().accesskit_node_builder(r.id, |b| b.set_label(name));
 }
 
+/// Where a plugin card's name starts (after its switch and icon): its
+/// second line lines up there.
+const NAME_X: f32 = 40.0 + 8.0 + 4.0 + 18.0 + 8.0;
+
 fn plugin_card(ui: &mut Ui, theme: &Theme, p: &PluginView, actions: &mut Vec<SettingsAction>) {
     egui::Frame::NONE
         .fill(theme.panel)
@@ -2375,9 +2632,26 @@ fn plugin_card(ui: &mut Ui, theme: &Theme, p: &PluginView, actions: &mut Vec<Set
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
+                // First its switch, as Columns lists its columns; Local
+                // files' is locked on.
+                let on = !matches!(p.status, PluginStatus::Disabled);
+                match &p.switch {
+                    Some(key) => {
+                        if switch(ui, theme, on, &format!("{} plugin", p.name)).clicked() {
+                            actions.push(SettingsAction::SetPluginEnabled(key.clone(), !on));
+                        }
+                    }
+                    // While the archive plugins are being asked: nothing to switch yet.
+                    None if matches!(p.status, PluginStatus::Checking) => ui.add_space(40.0),
+                    None => {
+                        locked_switch_sensing(ui, theme, &format!("{} plugin, always on", p.name), "Always on", Sense::hover());
+                    }
+                }
+                ui.add_space(4.0);
                 let (icon, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                crate::tabs::root_icon(ui.painter(), icon.center(), theme.file_icon, p.icon);
-                ui.label(RichText::new(&p.name).size(13.5).color(theme.text));
+                let ink = if on { theme.file_icon } else { theme.disabled };
+                crate::tabs::root_icon(ui.painter(), icon.center(), ink, p.icon);
+                ui.label(RichText::new(&p.name).size(13.5).color(if on { theme.text } else { theme.muted }));
                 if let Some(version) = &p.version {
                     ui.label(RichText::new(version).size(12.5).color(theme.muted));
                 }
@@ -2391,6 +2665,7 @@ fn plugin_card(ui: &mut Ui, theme: &Theme, p: &PluginView, actions: &mut Vec<Set
                         PluginStatus::NotInstalled(_) => ("Not installed", theme.muted),
                         PluginStatus::Failed(_) => ("Failed", theme.error),
                         PluginStatus::Checking => ("Checking…", theme.muted),
+                        PluginStatus::Disabled => ("Disabled", theme.muted),
                     };
                     ui.label(RichText::new(text).size(12.5).color(color));
                     if matches!(p.status, PluginStatus::Ready) {
@@ -2407,7 +2682,7 @@ fn plugin_card(ui: &mut Ui, theme: &Theme, p: &PluginView, actions: &mut Vec<Set
             };
             if let Some((text, color)) = note {
                 ui.horizontal(|ui| {
-                    ui.add_space(26.0); // under the name
+                    ui.add_space(NAME_X); // under the name
                     ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).wrap());
                 });
             }
@@ -2415,7 +2690,7 @@ fn plugin_card(ui: &mut Ui, theme: &Theme, p: &PluginView, actions: &mut Vec<Set
             if matches!(p.status, PluginStatus::Failed(_)) {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.add_space(26.0);
+                    ui.add_space(NAME_X);
                     let label = if p.restart.is_some() { "Restart" } else { "Check again" };
                     let b = crate::dialog::plain_button(ui, theme, label, true, FIELD_H);
                     ctx_name(ui, &b, &format!("{label} {}", p.name));
@@ -2433,7 +2708,18 @@ fn plugin_card(ui: &mut Ui, theme: &Theme, p: &PluginView, actions: &mut Vec<Set
 
 /// The archive plugins, as Settings lists them: asked once what they are
 /// (see `containers::inspected`); one "Checking…" card until they answer.
-fn archive_plugins(ui: &Ui) -> Vec<PluginView> {
+fn archive_plugins(ui: &Ui, disabled: &[String]) -> Vec<PluginView> {
+    // Turned off: not asked; listed by their own names, off.
+    let off = crate::containers::BUNDLED.iter().filter(|k| disabled.iter().any(|d| d == *k)).map(|k| PluginView {
+        name: crate::containers::bundled_name(k),
+        icon: crate::tabs::RootIcon::Archive,
+        version: None,
+        read_only: false,
+        status: PluginStatus::Disabled,
+        restart: None,
+        switch: Some((*k).to_owned()),
+    });
+    let off: Vec<PluginView> = off.collect();
     let Some(found) = crate::containers::inspected() else {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         return vec![PluginView {
@@ -2443,7 +2729,11 @@ fn archive_plugins(ui: &Ui) -> Vec<PluginView> {
             read_only: false,
             status: PluginStatus::Checking,
             restart: None,
-        }];
+            switch: None,
+        }]
+        .into_iter()
+        .chain(off)
+        .collect();
     };
     found
         .iter()
@@ -2455,6 +2745,7 @@ fn archive_plugins(ui: &Ui) -> Vec<PluginView> {
                 read_only: about.read_only,
                 status: PluginStatus::Ready,
                 restart: None,
+                switch: Some(p.key.clone()),
             },
             Err(why) => PluginView {
                 name: p.key.to_uppercase(),
@@ -2463,8 +2754,10 @@ fn archive_plugins(ui: &Ui) -> Vec<PluginView> {
                 read_only: false,
                 status: PluginStatus::Failed(why.clone()),
                 restart: None,
+                switch: Some(p.key.clone()),
             },
         })
+        .chain(off)
         .collect()
 }
 

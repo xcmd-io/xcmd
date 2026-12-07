@@ -56,8 +56,9 @@ fn main() -> Result<(), eframe::Error> {
     // `xcmd-plugin-local` executable is not installed next to it.
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if args.get(1).is_some_and(|arg| arg == "--xcmd-update-helper") {
+        let relaunch = args.get(4).is_none_or(|arg| arg != updater::NO_RELAUNCH);
         let result = match (&args.get(2), &args.get(3), args.len()) {
-            (Some(stage), Some(exe), 4) => updater::helper(std::path::Path::new(stage), std::path::Path::new(exe)),
+            (Some(stage), Some(exe), 4 | 5) => updater::helper(std::path::Path::new(stage), std::path::Path::new(exe), relaunch),
             _ => Err("Invalid update helper arguments".into()),
         };
         if let Err(message) = result {
@@ -104,6 +105,12 @@ fn main() -> Result<(), eframe::Error> {
     if update_message.is_some() {
         if let Some(stage) = args.get(3) { updater::clean_after_restart(stage.into()); }
     }
+    // An update installed when xcmd was last closed: said the same way.
+    let update_message = update_message.or_else(|| {
+        let (message, stage) = updater::take_quiet_result()?;
+        if let Some(stage) = stage { updater::clean_after_restart(stage); }
+        Some(message)
+    });
     let settings = settings::Settings::load();
     // Saved geometry, checked against the monitors connected now.
     let geometry = placement::restored(settings.window);

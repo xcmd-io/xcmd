@@ -430,7 +430,7 @@ impl Editor {
             });
         });
         ui.add_space(18.0);
-        if let Some(simple) = segmented(ui, theme, self.simple, ["Simple", "All colors"]) {
+        if let Some(simple) = segmented(ui, theme, self.simple, ["Simple", "All colors"], 120.0) {
             self.simple = simple;
         }
     }
@@ -704,10 +704,9 @@ fn field_row<R>(ui: &mut Ui, theme: &Theme, text: &str, label_w: f32, add: impl 
     add(&mut child)
 }
 
-/// Two choices as one control, the first chosen when `first`. Returns the
-/// one clicked: true for the first.
-fn segmented(ui: &mut Ui, theme: &Theme, first: bool, labels: [&str; 2]) -> Option<bool> {
-    let half = 120.0;
+/// Two choices as one control, the first chosen when `first`, each `half`
+/// wide. Returns the one clicked: true for the first.
+pub(crate) fn segmented(ui: &mut Ui, theme: &Theme, first: bool, labels: [&str; 2], half: f32) -> Option<bool> {
     let (rect, _) = ui.allocate_exact_size(vec2(2.0 * half, 30.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, 6.0, theme.panel);
     let mut out = None;

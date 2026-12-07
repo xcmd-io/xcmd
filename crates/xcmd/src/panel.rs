@@ -254,9 +254,10 @@ pub struct Panel {
     pub uid: u64,
     /// Restored at start-up but not shown yet: read the folder on first view.
     pub needs_load: bool,
-    /// Its plugin failed and can be started again: the list offers Restart
-    /// under its error (the app sets it before each frame).
-    pub restartable: bool,
+    /// Its plugin failed or is turned off and can be started: the list
+    /// offers this button under its error ("Restart the plugin", "Enable
+    /// the plugin"); the app sets it before each frame.
+    pub restartable: Option<&'static str>,
     /// Index of the plugin providing this panel's content.
     pub plugin: usize,
     /// Persistent plugin identifier, including when that plugin is unavailable.
@@ -381,7 +382,7 @@ impl Panel {
             cursor: 0,
             pending_select: None,
             list_req: None,
-            restartable: false,
+            restartable: None,
             details_requested: HashSet::new(),
             details_paused: false,
             visible: 0..0,
@@ -1384,8 +1385,8 @@ impl Panel {
             if self.results.as_ref().is_some_and(|r| r.expired) {
                 search_again = Some(Rect::from_center_size(pos2(list_rect.center().x, y + 32.0), vec2(170.0, 28.0)));
             }
-            if self.restartable && matches!(self.listing.state, LoadState::Failed(_)) {
-                restart = Some(Rect::from_center_size(pos2(list_rect.center().x, y + 32.0), vec2(150.0, 28.0)));
+            if let Some(label) = self.restartable.filter(|_| matches!(self.listing.state, LoadState::Failed(_))) {
+                restart = Some((Rect::from_center_size(pos2(list_rect.center().x, y + 32.0), vec2(150.0, 28.0)), label));
             }
         }
 
@@ -1466,8 +1467,8 @@ impl Panel {
                 actions.push(PanelAction::SearchAgain);
             }
         }
-        if let Some(at) = restart {
-            let button = egui::Button::new(egui::RichText::new("Restart the plugin").color(theme.text))
+        if let Some((at, label)) = restart {
+            let button = egui::Button::new(egui::RichText::new(label).color(theme.text))
                 .fill(theme.raised)
                 .stroke(Stroke::new(1.0_f32, theme.border))
                 .corner_radius(5);

@@ -290,6 +290,11 @@ impl DriveMenu {
         }
     }
 
+    /// Plugin `plugin` is gone from the menu (turned off).
+    pub fn forget(&mut self, plugin: usize) {
+        self.groups.retain(|g| g.plugin != plugin);
+    }
+
     pub fn failed(&mut self, plugin: usize, message: String) {
         if let Some(g) = self.groups.iter_mut().find(|g| g.plugin == plugin) {
             g.state = State::Failed(message);
@@ -971,6 +976,14 @@ fn node_row(ui: &egui::Ui, theme: &Theme, rect: Rect, text: &str, label: Option<
     elided
 }
 
+/// The + of an action that adds something ("Add bookmark…", "New column
+/// set…"), centered at `c`.
+pub(crate) fn plus_mark(p: &egui::Painter, c: egui::Pos2, theme: &Theme) {
+    let stroke = Stroke::new(1.4_f32, theme.muted);
+    p.line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], stroke);
+    p.line_segment([c - vec2(0.0, 5.0), c + vec2(0.0, 5.0)], stroke);
+}
+
 /// "Add bookmark…" (or, `remove`, a removal): a + or − where
 /// places have their folder icon.
 fn action_row(ui: &egui::Ui, theme: &Theme, rect: Rect, text: &str, remove: bool, lit: bool, focused: bool) {
@@ -982,10 +995,10 @@ fn action_row(ui: &egui::Ui, theme: &Theme, rect: Rect, text: &str, remove: bool
         p.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
     }
     let c = pos2(rect.left() + 18.0, rect.center().y);
-    let stroke = Stroke::new(1.4_f32, theme.muted);
-    p.line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], stroke);
-    if !remove {
-        p.line_segment([c - vec2(0.0, 5.0), c + vec2(0.0, 5.0)], stroke);
+    if remove {
+        p.line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], Stroke::new(1.4_f32, theme.muted));
+    } else {
+        plus_mark(p, c, theme);
     }
     let x = rect.left() + 34.0;
     let g = crate::panel::elide_end(ui, text, FontId::proportional(FONT), theme.text, (rect.right() - 10.0 - x).max(0.0));

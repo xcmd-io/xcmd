@@ -24,6 +24,9 @@ pub struct Settings {
     pub show_hidden: bool,
     pub show_terminal: bool,
     pub auto_restart_updates: bool,
+    /// Plugins turned off in Settings → Plugins, by key ("sftp", "rar"):
+    /// not started, their archives not opened.
+    pub disabled_plugins: Vec<String>,
     /// The terminal's height below the panels, in rows (1: one line).
     pub terminal_lines: u16,
     /// UI scale (Ctrl+Plus / Ctrl+Minus / Ctrl+0), 1.0 = 100 %.
@@ -208,6 +211,7 @@ impl Default for Settings {
             show_hidden: false,
             show_terminal: true,
             auto_restart_updates: false,
+            disabled_plugins: Vec::new(),
             terminal_lines: 1,
             zoom: 1.0,
             window: None,
@@ -376,6 +380,9 @@ impl Settings {
         if let Some(values) = app.get("bookmarks").and_then(toml::Value::as_array) {
             s.bookmarks = values.iter().filter_map(toml::Value::as_table).filter_map(Bookmark::from_table).collect();
         }
+        if let Some(values) = app.get("disabled_plugins").and_then(toml::Value::as_array) {
+            s.disabled_plugins = values.iter().filter_map(toml::Value::as_str).filter(|k| *k != "local").map(str::to_owned).collect();
+        }
         if let Some(values) = app.get("find_names").and_then(toml::Value::as_array) {
             s.find_names = values.iter().filter_map(toml::Value::as_str).filter(|n| !n.is_empty()).map(str::to_owned).collect();
             s.find_names.truncate(crate::find_dlg::HISTORY);
@@ -441,6 +448,12 @@ impl Settings {
         if !self.bookmarks.is_empty() {
             let bookmarks = self.bookmarks.iter().map(|b| toml::Value::Table(b.to_table())).collect();
             app.insert("bookmarks".into(), toml::Value::Array(bookmarks));
+        }
+        if self.disabled_plugins.is_empty() {
+            app.remove("disabled_plugins");
+        } else {
+            let keys = self.disabled_plugins.iter().map(|k| toml::Value::from(k.as_str())).collect();
+            app.insert("disabled_plugins".into(), toml::Value::Array(keys));
         }
         if !self.find_names.is_empty() {
             let names = self.find_names.iter().map(|n| toml::Value::from(n.as_str())).collect();
@@ -742,6 +755,8 @@ mod tests {
             show_hidden: true,
             show_terminal: false,
             auto_restart_updates: false,
+            // The old settings.ini had none; their TOML is tested below.
+            disabled_plugins: Vec::new(),
             terminal_lines: 6,
             zoom: 1.25,
             window,
@@ -776,6 +791,14 @@ mod tests {
         s.update_columns(&mut table).unwrap();
         assert_eq!(Settings::from_config(&table).unwrap(), s);
         assert!(!table["app"].as_table().unwrap().contains_key("columns"));
+        assert!(!table["app"].as_table().unwrap().contains_key("disabled_plugins"), "none off: not written");
+        // Disabled plugins: kept by key; Local files can't be one.
+        let off = Settings { disabled_plugins: vec!["rar".into(), "sftp".into()], ..s.clone() };
+        let mut table = toml::Table::new();
+        table.insert("app".into(), off.to_table().into());
+        assert_eq!(Settings::from_config(&table).unwrap().disabled_plugins, ["rar", "sftp"]);
+        table["app"].as_table_mut().unwrap().insert("disabled_plugins".into(), toml::Value::Array(vec!["local".into()]));
+        assert!(Settings::from_config(&table).unwrap().disabled_plugins.is_empty());
         let messy = "garbage\n theme =  DARK \n; comment\nshow_hidden=no\nfuture_key = 1\nzoom = 99\n";
         assert_eq!(
             Settings::parse(messy),

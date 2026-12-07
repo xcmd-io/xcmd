@@ -75,6 +75,39 @@ pub struct StatusView<'a> {
     pub tasks: &'a [TaskInfo],
     /// Error or toast to show, with its color.
     pub message: Option<(&'a str, Color32)>,
+    /// The update button, when there is something to do about an update.
+    pub update: Option<UpdateBadge>,
+}
+
+/// The update button: what it says, and the version it is about.
+pub struct UpdateBadge {
+    pub state: UpdateState,
+    pub version: String,
+}
+
+/// Where an update is (see [`UpdateBadge`]).
+pub enum UpdateState {
+    /// One can be downloaded: "Update".
+    Available,
+    /// Downloading: how far (0–1), if its size is known.
+    Downloading(Option<f32>),
+    Verifying,
+    /// Downloaded and verified: "Restart" (to install it).
+    Ready,
+    /// Restart was chosen: xcmd is closing to be updated.
+    Restarting,
+    /// The download or install failed: why.
+    Failed(String),
+}
+
+/// What a click on the update button asks for.
+pub enum UpdateClick {
+    Download,
+    Cancel,
+    Restart,
+    TryAgain,
+    /// Settings → About, where updates are.
+    Details,
 }
 
 /// The gear menu: what it lists, in order.
@@ -86,6 +119,7 @@ const MENU: &[(CommandId, &str, &str)] = &[
 
 pub enum StatusAction {
     Run(CommandId),
+    Update(UpdateClick),
     Cancel(TaskId),
     CancelAll,
     Announce(String),
@@ -178,6 +212,13 @@ impl StatusBar {
                         resp.on_hover_text("Settings and commands");
                     }
                     menu_btn = rect;
+                    // The update button, right after the gear.
+                    if let Some(update) = &v.update {
+                        ui.add_space(2.0);
+                        if let Some(click) = update_button(ui, theme, update) {
+                            actions.push(StatusAction::Update(click));
+                        }
+                    }
                     ui.add_space(8.0);
 
                     // Background tasks (rightmost), measured first so the
@@ -447,6 +488,164 @@ fn elapsed_text(d: Duration) -> String {
 }
 
 /// A flat button in the bar; the caller paints its content.
+/// The update button: its label follows the update (Update, Updating 42 %
+/// filling from the left, Verifying…, Restart, Update failed).
+/// Update and Restart act at a click; Updating and Update failed open a
+/// menu (Cancel; why, Try again); a right-click has Details….
+fn update_button(ui: &mut Ui, theme: &Theme, update: &UpdateBadge) -> Option<UpdateClick> {
+    let label = match &update.state {
+        UpdateState::Available => "Update".to_owned(),
+        UpdateState::Downloading(Some(done)) => format!("Updating {} %", (done * 100.0).floor() as u32),
+        UpdateState::Downloading(None) => "Updating…".to_owned(),
+        UpdateState::Verifying => "Verifying…".to_owned(),
+        UpdateState::Ready => "Restart".to_owned(),
+        UpdateState::Restarting => "Restarting…".to_owned(),
+        UpdateState::Failed(_) => "Update failed".to_owned(),
+    };
+    let font = FontId::proportional(12.0);
+    // One width for every state (the widest label's), so the button doesn't
+    // grow and shrink as the update goes on, nor the message after it move.
+    let text_w = ["Updating 100 %", "Update failed", "Restarting…"]
+        .iter()
+        .map(|l| ui.fonts_mut(|f| f.layout_no_wrap((*l).to_owned(), font.clone(), theme.text)).size().x)
+        .fold(0.0_f32, f32::max);
+    // Room for its icon before the text: as wide as the icons are drawn
+    // (about 11 points), so the two together center as they look.
+    const ICON_W: f32 = 11.0;
+    const GAP: f32 = 5.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(ICON_W + GAP + text_w + 16.0, BUTTON_H), CLICK);
+    let p = ui.painter_at(rect);
+    let hot = resp.hovered();
+    let text_color = match &update.state {
+        // Outlined in the accent in every state from Update to Restart (red
+        // only when it failed): none of it is urgent; the icon tells them
+        // apart.
+        // No fill until hovered, as the bar's other buttons.
+        UpdateState::Available | UpdateState::Ready => {
+            p.rect(rect, 5.0, if hot { theme.hover } else { Color32::TRANSPARENT }, Stroke::new(1.0_f32, theme.accent), egui::StrokeKind::Inside);
+            theme.accent
+        }
+        UpdateState::Downloading(done) => {
+            p.rect(rect, 5.0, if hot { theme.hover } else { Color32::TRANSPARENT }, Stroke::new(1.0_f32, theme.accent), egui::StrokeKind::Inside);
+            // How far: a fill from the left; unknown, a band going across.
+            let t = ui.input(|i| i.time) as f32;
+            let (from, to) = match done {
+                Some(done) => (0.0, done.clamp(0.0, 1.0)),
+                None => {
+                    let x = (t * 0.6).fract();
+                    (x * 0.75, x * 0.75 + 0.25)
+                }
+            };
+            let fill = Rect::from_min_max(
+                pos2(rect.left() + rect.width() * from, rect.top()),
+                pos2(rect.left() + rect.width() * to, rect.bottom()),
+            );
+            p.with_clip_rect(fill).rect_filled(rect, 5.0, theme.accent.gamma_multiply(0.35));
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            theme.text
+        }
+        UpdateState::Verifying | UpdateState::Restarting => {
+            p.rect(rect, 5.0, theme.accent.gamma_multiply(0.35), Stroke::new(1.0_f32, theme.accent), egui::StrokeKind::Inside);
+            theme.text
+        }
+        UpdateState::Failed(_) => {
+            p.rect(rect, 5.0, if hot { theme.hover } else { Color32::TRANSPARENT }, Stroke::new(1.0_f32, theme.error), egui::StrokeKind::Inside);
+            theme.error
+        }
+    };
+    // The icon and the text together, centered: a short label doesn't
+    // leave the icon alone at the edge.
+    // An icon only where there is something to click for: Update, Restart,
+    // Update failed; while it downloads, the label and the fill say it all.
+    let iconed = matches!(update.state, UpdateState::Available | UpdateState::Ready | UpdateState::Failed(_));
+    let label_w = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), text_color)).size().x;
+    let icon_room = if iconed { ICON_W + GAP } else { 0.0 };
+    let left = rect.center().x - (icon_room + label_w) / 2.0;
+    let icon_c = pos2(left + ICON_W / 2.0, rect.center().y);
+    let ink = Stroke::new(1.4_f32, text_color);
+    match &update.state {
+        UpdateState::Downloading(_) | UpdateState::Verifying | UpdateState::Restarting => {}
+        // A down arrow: getting it.
+        UpdateState::Available => {
+            p.line_segment([icon_c + vec2(0.0, -5.0), icon_c + vec2(0.0, 3.0)], ink);
+            p.line_segment([icon_c + vec2(-3.5, 0.0), icon_c + vec2(0.0, 3.5)], ink);
+            p.line_segment([icon_c + vec2(3.5, 0.0), icon_c + vec2(0.0, 3.5)], ink);
+            p.line_segment([icon_c + vec2(-4.5, 5.5), icon_c + vec2(4.5, 5.5)], ink);
+        }
+        // The power symbol: restart.
+        UpdateState::Ready => {
+            let r = 4.8;
+            let at = |deg: f32| {
+                let a = deg.to_radians();
+                icon_c + vec2(a.cos(), a.sin()) * r
+            };
+            // An open ring, its gap at the top, and the stroke through it.
+            let arc: Vec<Pos2> = (0..=20).map(|i| at(-55.0 + i as f32 * 14.5)).collect();
+            p.add(egui::Shape::line(arc, ink));
+            p.line_segment([icon_c + vec2(0.0, -6.0), icon_c + vec2(0.0, -0.5)], ink);
+        }
+        // An exclamation mark: it failed.
+        UpdateState::Failed(_) => {
+            p.line_segment([icon_c + vec2(0.0, -5.0), icon_c + vec2(0.0, 1.5)], Stroke::new(1.8_f32, text_color));
+            p.circle_filled(icon_c + vec2(0.0, 4.5), 1.1, text_color);
+        }
+    }
+    p.text(pos2(left + icon_room, rect.center().y), Align2::LEFT_CENTER, &label, font, text_color);
+    if hot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let tip = match &update.state {
+        UpdateState::Available => format!("Download and install {}", update.version),
+        UpdateState::Downloading(_) => format!("Downloading {} (click to cancel)", update.version),
+        UpdateState::Verifying => format!("Verifying {}", update.version),
+        UpdateState::Restarting => format!("Restarting to install {}", update.version),
+        UpdateState::Ready => format!("Restart xcmd to install {} now (or it is installed when xcmd closes)", update.version),
+        UpdateState::Failed(why) => why.clone(),
+    };
+    name_button(ui.ctx(), &resp, rect, &format!("{label}: {tip}"), false);
+    let mut click = None;
+    let menu = matches!(update.state, UpdateState::Downloading(_) | UpdateState::Failed(_));
+    if resp.clicked() {
+        click = match update.state {
+            UpdateState::Available => Some(UpdateClick::Download),
+            UpdateState::Ready => Some(UpdateClick::Restart),
+            _ => None,
+        };
+    }
+    if menu {
+        egui::Popup::menu(&resp).show(|ui| {
+            match &update.state {
+                UpdateState::Failed(why) => {
+                    ui.add(egui::Label::new(RichText::new(why).size(12.5).color(theme.error)).wrap());
+                    ui.separator();
+                    if ui.button("Try again").clicked() {
+                        click = Some(UpdateClick::TryAgain);
+                        ui.close();
+                    }
+                }
+                _ => {
+                    if ui.button("Cancel").clicked() {
+                        click = Some(UpdateClick::Cancel);
+                        ui.close();
+                    }
+                }
+            }
+            if ui.button("Details…").clicked() {
+                click = Some(UpdateClick::Details);
+                ui.close();
+            }
+        });
+    }
+    let resp = resp.on_hover_text(tip);
+    resp.context_menu(|ui| {
+        if ui.button("Details…").clicked() {
+            click = Some(UpdateClick::Details);
+            ui.close();
+        }
+    });
+    click
+}
+
 fn bar_button(ui: &mut Ui, width: f32, open: bool, theme: &Theme) -> (Rect, egui::Response) {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, BUTTON_H), CLICK);
     let painter = ui.painter_at(rect);

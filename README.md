@@ -1266,23 +1266,31 @@ cannot be loaded at startup, xcmd reports the error and uses the last built-in
 choice for that mode without discarding the setting. Choosing a built-in theme
 clears the corresponding file setting.
 
-In Settings → **Updates**, **Automatically restart after downloading an update**
-installs and restarts xcmd as soon as a download has been verified. It is off
-by default; downloads still require your approval. When off, choose
-**Install and restart** after downloading. The preference is saved as
-`auto_restart_updates` in `[app]`. Automatic installation uses the same checks
-as manual installation and keeps unrecognized plugins unless you choose to
-replace them.
+Settings → **About** shows the version (**Copy version info** copies it,
+with the system, for a bug report) and **Updates**: whether xcmd is up to
+date and when it last checked, with the one action that fits (**Check now**,
+**Update**, **Cancel**, **Restart**, **Try again**), the
+**Channel** (Release or Prerelease), and **Install updates automatically**,
+which installs and restarts xcmd as soon as a download has been verified. It
+is off by default and saved as `auto_restart_updates` in `[app]`; downloads
+still require your approval. Plugins next to xcmd that weren't installed with
+it are kept unless you choose **Replace them too**. Links at the bottom go to
+the website, the license and the third-party licenses.
 
-The command palette also provides **Download update**, **Install update and
-restart**, and **Toggle automatic restart after update downloads**. Downloading
-or installing from the palette opens Settings → **Updates** to show progress
-or explain why the action is unavailable.
-
-While an update downloads, Settings → **Updates** and the background tasks in
-the status bar show its progress, and either can cancel it. Cancelling deletes
-what was downloaded so far; **Download update** starts again from the
-beginning.
+When there is something to do about an update, a button in the status bar
+says so, and shows the progress in itself: **Update** downloads it,
+**Updating 42 %** fills as it downloads (click for **Cancel**), **Verifying…**,
+then **Restart** installs it and restarts xcmd now. A downloaded update is also
+installed when you close xcmd, so it's never lost: the next start is the new
+version. **Update failed** gives
+the reason and **Try again**. Right-click it for **Details…** (Settings →
+About). If a copy, a search or other work is still running, or the theme
+editor is open, Restart asks first; tabs and windows come back after
+the restart. Back up, the status bar says **Updated to** and the version for a
+few seconds. If the update couldn't be installed, a dialog says why and, if
+your previous files were kept aside, where (with **Show**). The palette's **Download update**, **Install update and restart**
+and **Automatically install updates (on or off)** do the same. Cancelling a
+download deletes what was downloaded so far.
 
 If the saved window position can't be used, because its monitor was
 unplugged or the resolution dropped, Windows centers the window on the
@@ -1448,7 +1456,11 @@ Settings → **Plugins** lists every plugin with its icon, name and version:
 Local files, SFTP, Amazon S3, and the archive plugins (asked when the section
 is first shown). Each is **Ready**, **Not installed** (with the file to put
 next to xcmd) or **Failed** (with why); one that can't change anything says
-**Read only**. A failed plugin has **Restart** (Local files, SFTP, S3): it is
+**Read only**. Each one's switch, before its icon, enables or disables it at once
+(saved as `disabled_plugins` in `[app]`): a disabled SFTP or S3 isn't started,
+leaves the drive menu, and its tabs say so, with **Enable the plugin**; a
+disabled archive plugin no longer opens its archives as folders, nor makes
+them in Pack. Local files is always on. A failed plugin has **Restart** (Local files, SFTP, S3): it is
 started again, its tabs are read again, and the drive menu asks it for its
 places when next opened. Tabs of a failed plugin offer **Restart the plugin**
 under their error too. A failed archive plugin has **Check again**, and is

@@ -889,7 +889,7 @@ mod tests {
         };
         let mut status = crate::status::StatusBar::new();
         let mut output = ctx.run_ui(input, |ui| {
-            let view = crate::status::StatusView { tasks: &[], message: None };
+            let view = crate::status::StatusView { tasks: &[], message: None, update: None };
             status.show(ui, &Theme::light(), &view);
             assert!((ui.available_rect_before_wrap().bottom() - (400.0 - crate::status::BAR_H)).abs() < 0.01);
             tab_bar(ui, 0, &tabs, 0, true, true, false, &Theme::light());

@@ -154,8 +154,19 @@ fn request(url: &str) -> Result<ureq::Response, String> {
         .set("User-Agent", "xcmd-updater")
         .set("Accept", "application/vnd.github+json")
         .call()
-        .map_err(|e| format!("Request failed: {e}"))
+        .map_err(|e| match e {
+            // Said without the address: what went wrong, not where.
+            ureq::Error::Status(NOT_FOUND, _) => NO_RELEASES.to_owned(),
+            ureq::Error::Status(code, _) => format!("GitHub answered with error {code}"),
+            ureq::Error::Transport(t) => format!("couldn't reach GitHub ({})", t.kind()),
+        })
 }
+
+const NOT_FOUND: u16 = 404;
+
+/// What a check says when the channel has nothing published yet (no
+/// release made, only prereleases): not a failure.
+pub const NO_RELEASES: &str = "Nothing has been published on this channel yet";
 
 fn check(channel: Channel) -> Result<Release, String> {
     let endpoint = match channel {
@@ -353,6 +364,11 @@ pub struct Updater {
     pub busy: bool,
     pub conflicts: Vec<String>,
     pub replace_unknown: bool,
+    /// Why the last download or install failed (the status bar's button
+    /// says so); cleared when one starts again.
+    pub failure: Option<String>,
+    /// The update was handed to the helper: xcmd is closing to be updated.
+    pub installing: bool,
     release: Option<Release>,
     prepared: Option<Prepared>,
     tx: Sender<Event>,
@@ -375,6 +391,8 @@ impl Updater {
             busy: false,
             conflicts: Vec::new(),
             replace_unknown: false,
+            failure: None,
+            installing: false,
             release: None,
             prepared: None,
             tx,
@@ -467,6 +485,38 @@ impl Updater {
     pub fn available(&self) -> bool {
         self.release.is_some()
     }
+
+    /// It can check for updates here (else `status` says why not).
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Checking, with no download running.
+    pub fn checking(&self) -> bool {
+        self.busy && self.download.is_none()
+    }
+
+    /// The version of the update available, from its file's name
+    /// (`xcmd-<version>-<target>.zip`), else that name.
+    pub fn release_version(&self) -> Option<String> {
+        let name = &self.release.as_ref()?.name;
+        let rest = name.strip_prefix("xcmd-").unwrap_or(name);
+        let version = match target() {
+            Ok(target) => rest.split(&format!("-{target}")).next().unwrap_or(rest),
+            Err(_) => rest,
+        };
+        Some(version.to_owned())
+    }
+
+    /// When it last checked, in seconds since 1970.
+    pub fn last_checked(&self) -> Option<u64> {
+        self.config.get("checked").and_then(toml::Value::as_integer).and_then(|n| u64::try_from(n).ok()).filter(|&n| n > 0)
+    }
+
+    /// The channel's name as the settings show it.
+    pub fn channel_label(&self) -> &'static str {
+        self.channel.label()
+    }
     pub fn downloaded(&self) -> bool {
         self.prepared.is_some()
     }
@@ -554,6 +604,7 @@ impl Updater {
         self.download =
             Some(Download { id: self.downloads, name, started: Instant::now(), progress: progress.clone() });
         self.busy = true;
+        self.failure = None;
         self.status = "Downloading and verifying the update…".into();
         (self.downloads, progress)
     }
@@ -610,6 +661,10 @@ impl Updater {
                                 Err(e) => self.status = e,
                             }
                         }
+                        Err(error) if error == NO_RELEASES => {
+                            self.release = None;
+                            self.status = format!("{NO_RELEASES}.");
+                        }
                         Err(error) => self.status = format!("Update check failed: {error}"),
                     }
                     if let Err(error) = config_write(&self.exe, &self.config, Some(channel)) {
@@ -624,7 +679,8 @@ impl Updater {
                     downloaded = true;
                 }
                 Event::Downloaded(_, Err(error)) => {
-                    self.status = format!("Update download failed: {error}")
+                    self.status = format!("Update download failed: {error}");
+                    self.failure = Some(self.status.clone());
                 }
             }
         }
@@ -648,11 +704,32 @@ impl Updater {
     pub fn restart_and_close(&mut self, ctx: &egui::Context) {
         match self.restart() {
             Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            Err(error) => self.status = format!("Cannot install update: {error}"),
+            Err(error) => {
+                self.status = format!("Cannot install update: {error}");
+                self.failure = Some(self.status.clone());
+            }
         }
     }
 
     pub fn restart(&mut self) -> Result<(), String> {
+        self.install(true)
+    }
+
+    /// xcmd is closing with an update downloaded: it is installed once xcmd
+    /// has exited, without starting it again; the next start says how it
+    /// went (see [`take_quiet_result`]). Nothing if none is downloaded.
+    pub fn install_on_exit(&mut self) {
+        if self.prepared.is_none() {
+            return;
+        }
+        if let Err(error) = self.install(false) {
+            eprintln!("xcmd: cannot install the update on exit: {error}");
+        }
+    }
+
+    /// Hands the downloaded update to the helper, which installs it once xcmd
+    /// has exited, and starts xcmd again if `relaunch`.
+    fn install(&mut self, relaunch: bool) -> Result<(), String> {
         let prepared = self
             .prepared
             .as_ref()
@@ -734,10 +811,12 @@ impl Updater {
         if hash_file(&helper).map_err(|e| e.to_string())? != self.exe_hash {
             return Err("The running executable changed; restart xcmd before updating".into());
         }
-        let mut child = Command::new(helper)
-            .arg("--xcmd-update-helper")
-            .arg(prepared.dir.path())
-            .arg(&self.exe)
+        let mut command = Command::new(helper);
+        command.arg("--xcmd-update-helper").arg(prepared.dir.path()).arg(&self.exe);
+        if !relaunch {
+            command.arg(NO_RELAUNCH);
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .spawn()
             .map_err(|e| format!("Cannot start update helper: {e}"))?;
@@ -747,6 +826,7 @@ impl Updater {
         }
         let prepared = self.prepared.take().ok_or("Update was lost")?;
         let _stage = prepared.dir.keep();
+        self.installing = true;
         Ok(())
     }
 }
@@ -831,7 +911,8 @@ fn prepare(exe: &Path, exe_hash: &str, release: Release, progress: &Progress) ->
         .prefix(".xcmd-update-")
         .tempdir_in(parent)
         .map_err(|e| format!("Cannot stage update in {}: {e}", parent.display()))?;
-    let response = request(&release.url)?;
+    let response = request(&release.url)
+        .map_err(|e| if e == NO_RELEASES { "The update's file is no longer on GitHub".to_owned() } else { e })?;
     if let Some(len) = response.header("Content-Length").and_then(|v| v.trim().parse::<u64>().ok()) {
         progress.total.store(len, Ordering::Relaxed);
     }
@@ -1158,8 +1239,33 @@ fn replace_files(stage: &Path, entries: &[PlanEntry]) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs in a copy of the old executable; stdin closes when the original app exits.
-pub fn helper(stage: &Path, exe: &Path) -> Result<(), String> {
+/// The helper's last argument when xcmd closed with an update downloaded:
+/// install, but don't start xcmd again.
+pub const NO_RELAUNCH: &str = "--no-relaunch";
+
+/// Where the helper leaves how a quiet install went (installed on exit),
+/// next to xcmd: its message, then the staging folder to clean up.
+fn quiet_result_file(exe: &Path) -> Option<PathBuf> {
+    Some(exe.parent()?.join(".xcmd-update-result"))
+}
+
+/// At startup: how an update installed when xcmd last closed went, if one
+/// was, as `--xcmd-update-result` gives it (the message, and the staging
+/// folder to clean up); the note is removed.
+pub fn take_quiet_result() -> Option<(String, Option<PathBuf>)> {
+    let file = quiet_result_file(&std::env::current_exe().ok()?)?;
+    let text = fs::read_to_string(&file).ok()?;
+    let _ = fs::remove_file(&file);
+    let mut lines = text.lines();
+    let message = lines.next()?.to_owned();
+    let stage = lines.next().filter(|l| !l.is_empty()).map(PathBuf::from);
+    Some((message, stage))
+}
+
+/// Runs in a copy of the old executable; stdin closes when the original app
+/// exits. Then starts xcmd again, unless `relaunch` is false (xcmd was
+/// closed): then it leaves how it went for the next start.
+pub fn helper(stage: &Path, exe: &Path, relaunch: bool) -> Result<(), String> {
     io::stdin()
         .read_to_end(&mut Vec::new())
         .map_err(|e| format!("Cannot wait for xcmd to exit: {e}"))?;
@@ -1169,6 +1275,11 @@ pub fn helper(stage: &Path, exe: &Path) -> Result<(), String> {
         Ok(()) => "Update installed successfully.".to_owned(),
         Err(error) => format!("Update failed: {error}"),
     };
+    if !relaunch {
+        let note = quiet_result_file(exe).ok_or("Invalid executable path")?;
+        let stage = if success { stage.display().to_string() } else { String::new() };
+        return fs::write(&note, format!("{message}\n{stage}\n")).map_err(|e| format!("{message} Cannot note it: {e}"));
+    }
     let mut command = Command::new(exe);
     command.arg("--xcmd-update-result").arg(&message);
     if success {
@@ -1220,6 +1331,17 @@ pub fn clean_after_restart(stage: PathBuf) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_update_installed_on_exit_is_reported_at_the_next_start() {
+        let note = super::quiet_result_file(&std::env::current_exe().unwrap()).unwrap();
+        std::fs::write(&note, "Update installed successfully.\n/x/.xcmd-update-1\n").unwrap();
+        let (message, stage) = super::take_quiet_result().expect("noted");
+        assert_eq!(message, "Update installed successfully.");
+        assert_eq!(stage, Some(std::path::PathBuf::from("/x/.xcmd-update-1")));
+        assert!(!note.exists(), "said once");
+        assert!(super::take_quiet_result().is_none());
+    }
+
     use super::*;
 
     fn metadata(channel: Channel, version: &str) -> String {
@@ -1514,7 +1636,7 @@ mod tests {
             std::env::var_os("XCMD_TEST_UPDATE_STAGE"),
             std::env::var_os("XCMD_TEST_UPDATE_EXE"),
         ) {
-            helper(Path::new(&stage), Path::new(&exe)).unwrap();
+            helper(Path::new(&stage), Path::new(&exe), true).unwrap();
         }
     }
 
