@@ -1,5 +1,4 @@
-//! Application settings in the shared `settings.toml`. Legacy `settings.ini`
-//! is migrated on first load, and retained as a backup.
+//! Application settings in the shared `settings.toml`.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -258,24 +257,6 @@ impl Settings {
     }
 
     fn load_at(path: &Path) -> io::Result<Settings> {
-        if !path.try_exists()? {
-            let legacy_path = path.with_file_name("settings.ini");
-            match std::fs::read_to_string(legacy_path) {
-                Ok(text) => {
-                    let legacy = Self::parse(&text);
-                    xcmd_core::config::update_at(path, |table| {
-                        // Another process may have created TOML while we read the INI.
-                        if !path.try_exists()? {
-                            table.insert("app".into(), toml::Value::Table(legacy.to_table()));
-                            legacy.update_columns(table)?;
-                        }
-                        Ok(())
-                    })?;
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
         let table = xcmd_core::config::load_from(path)?;
         Self::from_config(&table)
     }
@@ -484,113 +465,6 @@ impl Settings {
         }
         app
     }
-
-    fn parse(text: &str) -> Settings {
-        let mut s = Settings::default();
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                continue;
-            }
-            let Some((key, value)) = line.split_once('=') else { continue };
-            let value = value.trim();
-            match key.trim() {
-                "theme" => s.theme = ThemeMode::parse(value).unwrap_or(s.theme),
-                "show_hidden" => s.show_hidden = matches!(value, "true" | "1" | "yes"),
-                "show_terminal" => s.show_terminal = matches!(value, "true" | "1" | "yes"),
-                "terminal_lines" => {
-                    if let Ok(n) = value.parse::<i64>() {
-                        s.terminal_lines = n.clamp(1, MAX_TERMINAL_LINES as i64) as u16;
-                    }
-                }
-                "window" => s.window = WindowGeometry::parse(value),
-                "maximized" => s.maximized = matches!(value, "true" | "1" | "yes"),
-                "editor" => s.editor = value.to_owned(),
-                // One line per tab, in order, each optionally followed by
-                // its sort order.
-                "left_tab" => s.tabs[0].push(SavedTab::new(value, Sort::default())),
-                "right_tab" => s.tabs[1].push(SavedTab::new(value, Sort::default())),
-                "left_tab_plugin" | "right_tab_plugin" => {
-                    let side = usize::from(key.trim() == "right_tab_plugin");
-                    if let Some(tab) = s.tabs[side].last_mut() {
-                        tab.plugin = value.to_owned();
-                    }
-                }
-                "left_tab_sort" | "right_tab_sort" => {
-                    let side = usize::from(key.trim() == "right_tab_sort");
-                    if let (Some(tab), Some(sort)) = (s.tabs[side].last_mut(), parse_sort(value)) {
-                        tab.sort = sort;
-                    }
-                }
-                "left_current_tab" => s.current_tab[0] = value.parse().unwrap_or(0),
-                "right_current_tab" => s.current_tab[1] = value.parse().unwrap_or(0),
-                "active_panel" => s.active_panel = usize::from(value == "right"),
-                "split" => {
-                    if let Ok(v) = value.parse::<f32>() {
-                        if v.is_finite() {
-                            s.split = v.clamp(MIN_SPLIT, MAX_SPLIT);
-                        }
-                    }
-                }
-                k if k.starts_with("columns_") => {
-                    let id = &k["columns_".len()..];
-                    let prefs = ColumnPrefs::parse(value);
-                    if !id.is_empty() && !prefs.is_empty() {
-                        s.columns.insert(id.to_owned(), ColumnSets::with_default(prefs));
-                    }
-                }
-                "zoom" => {
-                    if let Ok(z) = value.parse::<f32>() {
-                        if z.is_finite() {
-                            s.zoom = z.clamp(MIN_ZOOM, MAX_ZOOM);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        s
-    }
-
-    #[cfg(test)]
-    fn to_text(&self) -> String {
-        let mut s = format!(
-            "# Cross Commander settings\n# theme = system | light | dark\ntheme = {}\nshow_hidden = {}\nshow_terminal = {}\nterminal_lines = {}\nzoom = {:.2}\n",
-            self.theme.as_str(),
-            self.show_hidden,
-            self.show_terminal,
-            self.terminal_lines,
-            self.zoom
-        );
-        if let Some(w) = &self.window {
-            s.push_str("# window = x,y,width,height,inner width,inner height,scale (physical pixels)\n");
-            s.push_str(&format!("window = {}\n", w.to_setting()));
-        }
-        s.push_str(&format!("maximized = {}\n", self.maximized));
-        if !self.editor.is_empty() {
-            s.push_str(&format!("editor = {}\n", self.editor));
-        }
-        s.push_str("# tabs: one line per tab, in order; each tab's sort order (column asc|desc) below it\n");
-        for (side, key) in [(0, "left"), (1, "right")] {
-            for t in &self.tabs[side] {
-                s.push_str(&format!("{key}_tab = {}\n", t.path));
-                s.push_str(&format!("{key}_tab_plugin = {}\n", t.plugin));
-                s.push_str(&format!("{key}_tab_sort = {}\n", sort_to_setting(&t.sort)));
-            }
-            s.push_str(&format!("{key}_current_tab = {}\n", self.current_tab[side]));
-        }
-        s.push_str(&format!("active_panel = {}\n", if self.active_panel == 1 { "right" } else { "left" }));
-        s.push_str("# split = left panel's share of the width (0.5 = equal)\n");
-        s.push_str(&format!("split = {:.4}\n", self.split));
-        let columns: Vec<_> = self.columns.iter().filter(|(_, sets)| !sets.default.is_empty()).collect();
-        if !columns.is_empty() {
-            s.push_str("# columns_<plugin> = column keys in display order; -key = hidden; key:width = width set by you\n");
-        }
-        for (id, sets) in columns {
-            s.push_str(&format!("columns_{id} = {}\n", sets.default.to_setting()));
-        }
-        s
-    }
 }
 
 /// Where the settings are stored (shown in the settings popup).
@@ -755,7 +629,7 @@ mod tests {
             show_hidden: true,
             show_terminal: false,
             auto_restart_updates: false,
-            // The old settings.ini had none; their TOML is tested below.
+            // Tested below.
             disabled_plugins: Vec::new(),
             terminal_lines: 6,
             zoom: 1.25,
@@ -778,14 +652,13 @@ mod tests {
             ]
             .into(),
             editor: r#""C:\Program Files\Notepad++\notepad++.exe" -multiInst %f"#.into(),
-            // The old settings.ini had none; their TOML is tested below.
+            // Their own tests.
             bookmarks: Vec::new(),
             find_names: Vec::new(),
             diff_options: Default::default(),
             multi_rename: None,
             multi_rename_presets: Vec::new(),
         };
-        assert_eq!(Settings::parse(&s.to_text()), s);
         let mut table = toml::Table::new();
         table.insert("app".into(), s.to_table().into());
         s.update_columns(&mut table).unwrap();
@@ -799,77 +672,34 @@ mod tests {
         assert_eq!(Settings::from_config(&table).unwrap().disabled_plugins, ["rar", "sftp"]);
         table["app"].as_table_mut().unwrap().insert("disabled_plugins".into(), toml::Value::Array(vec!["local".into()]));
         assert!(Settings::from_config(&table).unwrap().disabled_plugins.is_empty());
-        let messy = "garbage\n theme =  DARK \n; comment\nshow_hidden=no\nfuture_key = 1\nzoom = 99\n";
+        // Wrong types, unknown keys and out-of-range values fall back or clamp.
+        let app = |text: &str| Settings::from_config(&toml::from_str::<toml::Table>(&format!("[app]\n{text}")).unwrap()).unwrap();
         assert_eq!(
-            Settings::parse(messy),
-            Settings { theme: ThemeMode::Dark, show_hidden: false, zoom: MAX_ZOOM, ..Settings::default() }
+            app("theme = 'dark'\nshow_hidden = 'no'\nfuture_key = 1\nzoom = 99"),
+            Settings { theme: ThemeMode::Dark, zoom: MAX_ZOOM, ..Settings::default() }
         );
-        assert_eq!(Settings::parse("window = 1,2,nonsense").window, None);
-        assert_eq!(Settings::parse("zoom = NaN").zoom, 1.0);
-        assert_eq!(Settings::parse("split = 2").split, MAX_SPLIT);
-        assert_eq!(Settings::parse("split = inf").split, DEFAULT_SPLIT);
-        assert_eq!(Settings::parse("terminal_lines = 0").terminal_lines, 1);
-        assert_eq!(Settings::parse("terminal_lines = 99999").terminal_lines, MAX_TERMINAL_LINES);
-        assert_eq!(Settings::parse("terminal_lines = many").terminal_lines, 1);
-        assert_eq!(Settings::parse("theme = purple"), Settings::default());
-        // Empty column lines, and lines for no plugin, are no settings.
-        assert_eq!(Settings::parse("columns_local =\ncolumns_ = name\n"), Settings::default());
+        assert_eq!(app("window = '1,2,nonsense'").window, None);
+        assert_eq!(app("zoom = nan").zoom, 1.0);
+        assert_eq!(app("split = 2").split, MAX_SPLIT);
+        assert_eq!(app("split = inf").split, DEFAULT_SPLIT);
+        assert_eq!(app("terminal_lines = 0").terminal_lines, 1);
+        assert_eq!(app("terminal_lines = 99999").terminal_lines, MAX_TERMINAL_LINES);
+        assert_eq!(app("terminal_lines = 'many'").terminal_lines, Settings::default().terminal_lines);
+        assert_eq!(app("theme = 'purple'"), Settings::default());
     }
 
     #[test]
-    fn tab_sort_orders() {
-        let s = Settings::parse(
-            "left_tab_sort = size desc\nleft_tab = /a\nleft_tab = /b\nleft_tab_sort = ext desc\n\
-             right_tab = /c\nright_tab_sort = size sideways\nright_tab = /d\nright_tab_sort = version\n",
-        );
+    fn tabs_tolerate_missing_or_malformed_fields() {
+        let table: toml::Table = toml::from_str(
+            "[app]\nleft_tabs = [{ sort = 'ext desc' }, { path = '/a', sort = 'size sideways' }, { path = '/b', sort = 'version' }]\n\
+             right_tabs = [{ path = '/c', plugin = 's3', sort = 'size desc' }, 'nonsense']\n",
+        ).unwrap();
+        let s = Settings::from_config(&table).unwrap();
         let sort = |c: &str, d: bool| Sort { column: c.into(), descending: d };
-        // A sort line before any tab is ignored; one belongs to the tab above it.
-        assert_eq!(s.tabs[0], [SavedTab::new("/a", Sort::default()), SavedTab::new("/b", sort("ext", true))]);
-        // Malformed: default; direction left out: ascending.
-        assert_eq!(s.tabs[1], [SavedTab::new("/c", Sort::default()), SavedTab::new("/d", sort("version", false))]);
-        // Files from before sort orders were saved still load.
-        assert_eq!(Settings::parse("left_tab = /x\n").tabs[0], [SavedTab::new("/x", Sort::default())]);
-    }
-
-    #[test]
-    fn saves_plugin_for_each_tab_and_defaults_old_tabs_to_local() {
-        let mut settings = Settings::parse("left_tab = /bucket/prefix\nleft_tab_plugin = s3\nright_tab = /home/me\n");
-        assert_eq!(settings.tabs[0][0].plugin, "s3");
-        assert_eq!(settings.tabs[1][0].plugin, "local");
-        settings.tabs[1].push(SavedTab::new("/another", Sort::default()).with_plugin("s3"));
-        assert_eq!(Settings::parse(&settings.to_text()).tabs, settings.tabs);
-    }
-
-    #[test]
-    fn migration_keeps_ini_and_merges_plugin_columns() {
-        let dir = tempfile::tempdir_in(".").unwrap();
-        let path = dir.path().join("settings.toml");
-        let ini = dir.path().join("settings.ini");
-        let legacy = "theme = dark\nshow_hidden = yes\nshow_terminal = no\nzoom = 99\n\
-            window = 10,20,1216,799,1200,760,1.5\nmaximized = 1\n\
-            left_tab = C:\\Users\\me\nleft_tab_plugin = sftp\nleft_tab_sort = size desc\n\
-            right_tab = /home/me\nright_tab_sort = modified asc\nleft_current_tab = 2\n\
-            right_current_tab = 1\nactive_panel = right\nsplit = 0.3\ncolumns_sftp = name size:84 -ext\n";
-        std::fs::write(&ini, legacy).unwrap();
-        let expected = Settings::parse(legacy);
-        assert_eq!(Settings::load_at(&path).unwrap(), expected);
-        assert_eq!(std::fs::read_to_string(&ini).unwrap(), legacy);
-        let migrated = xcmd_core::config::load_from(&path).unwrap();
-        assert_eq!(migrated["plugin"]["sftp"]["columns"].as_str(), Some("name size:84 -ext"));
-        assert!(!migrated["app"].as_table().unwrap().contains_key("columns"));
-        xcmd_core::config::update_at(&path, |table| {
-            table["plugin"]["sftp"].as_table_mut().unwrap().insert(
-                "connections".into(), toml::from_str::<toml::Table>("[server]\nhost = 'example'\n").unwrap().into()
-            );
-            Ok(())
-        }).unwrap();
-        let mut changed = expected.clone();
-        changed.theme = ThemeMode::Light;
-        changed.save_at(&path).unwrap();
-        assert_eq!(Settings::load_at(&path).unwrap(), changed);
-        assert_eq!(xcmd_core::config::load_from(&path).unwrap()["plugin"]["sftp"]["connections"]["server"]["host"].as_str(), Some("example"));
-        std::fs::write(&ini, "theme = dark\n").unwrap();
-        assert_eq!(Settings::load_at(&path).unwrap(), changed);
+        // No path: no tab. Malformed sort: default; direction left out: ascending. No plugin: Local files.
+        assert_eq!(s.tabs[0], [SavedTab::new("/a", Sort::default()), SavedTab::new("/b", sort("version", false))]);
+        assert_eq!(s.tabs[0][0].plugin, "local");
+        assert_eq!(s.tabs[1], [SavedTab::new("/c", sort("size", true)).with_plugin("s3")]);
     }
 
     #[test]
@@ -888,10 +718,9 @@ mod tests {
     }
 
     #[test]
-    fn existing_plugin_configuration_prevents_ini_migration() {
+    fn plugin_configuration_alone_loads_default_settings_and_is_left_alone() {
         let dir = tempfile::tempdir_in(".").unwrap();
         let path = dir.path().join("settings.toml");
-        std::fs::write(dir.path().join("settings.ini"), "theme = dark\n").unwrap();
         let existing = "[plugin.sftp]\nhost = 'example'\n";
         std::fs::write(&path, existing).unwrap();
         assert_eq!(Settings::load_at(&path).unwrap(), Settings::default());

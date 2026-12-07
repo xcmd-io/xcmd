@@ -931,7 +931,7 @@ impl XcmdApp {
 
     fn with_hosts<const N: usize>(
         ctx: &egui::Context,
-        mut settings: Settings,
+        settings: Settings,
         restorer: Restorer,
         hosts: [Option<PluginHost>; N],
         plugin_errors: [Option<String>; N],
@@ -950,25 +950,7 @@ impl XcmdApp {
                 egui::FontId::proportional(crate::fonts::DEFAULT_FILE_SIZE)
             });
         // Your themes are in the themes folder, named in the settings by
-        // their file names. A full path (earlier versions) is moved in once.
-        let mut moved_in = Vec::new();
-        let mut settings_changed = false;
-        for file in [&mut settings.dark_theme_file, &mut settings.light_theme_file] {
-            match file.as_deref().and_then(crate::themes_dir::move_in) {
-                Some(Ok(moved)) => {
-                    if moved.copied {
-                        moved_in.push(moved.setting.display().to_string());
-                    }
-                    *file = Some(moved.setting);
-                    settings_changed = true;
-                }
-                Some(Err(error)) => eprintln!("xcmd: cannot move a theme into the themes folder: {error}"),
-                None => {}
-            }
-        }
-        if settings_changed {
-            settings.save();
-        }
+        // their file names.
         let mut theme_errors = Vec::new();
         let [dark_theme, light_theme] = [
             (settings.dark_theme, settings.dark_theme_file.as_deref().map(crate::themes_dir::resolve)),
@@ -1168,8 +1150,6 @@ impl XcmdApp {
         }
         if let Some(error) = app.theme_error.clone() {
             app.toast(error);
-        } else if !moved_in.is_empty() {
-            app.toast(format!("Copied your theme into the themes folder: {}", moved_in.join(", ")));
         }
         if let Some(error) = app.font_error.clone() {
             app.toast(error);
@@ -10017,24 +9997,6 @@ mod key_tests {
         assert!(app.theme_editor.is_none());
         assert!(Settings::load().dark_theme_file.is_none());
         assert!(!app.custom_themes.iter().any(|c| c.name == "Graphite copy"));
-
-        // A theme file elsewhere, named by full path in older settings: copied
-        // into the folder once (named after its theme), and the setting
-        // becomes its file name; the original stays.
-        let elsewhere = tempfile::tempdir().unwrap();
-        let old = elsewhere.path().join("my-sea.toml");
-        std::fs::write(&old, "name = 'Sea'\ndark = true\n[colors]\nbg = '#0a1a2a'\n").unwrap();
-        let older = Settings { theme: ThemeMode::Dark, dark_theme_file: Some(old.clone()), ..Settings::load() };
-        let moved = XcmdApp::with_hosts(&ctx, older, Restorer::new(None, false), [None, None, None], [None, None, None]);
-        assert_eq!(moved.theme.bg, egui::Color32::from_rgb(0x0a, 0x1a, 0x2a));
-        assert!(dir.join("Sea.toml").is_file(), "copied in, named after its theme");
-        assert!(old.is_file(), "the original stays");
-        assert_eq!(Settings::load().dark_theme_file.as_deref(), Some(std::path::Path::new("Sea.toml")));
-        assert!(moved.toast.as_ref().is_some_and(|t| t.0.contains("Sea.toml")));
-        drop(moved);
-        std::fs::remove_file(dir.join("Sea.toml")).unwrap();
-        app.settings.save(); // the test's own app's settings again
-        app.refresh_themes(&ctx, true);
 
         // Closing keeps what was chosen.
         click(&mut app, &ctx, "Graphite");

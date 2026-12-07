@@ -129,44 +129,9 @@ pub fn copy_name<'a>(name: &str, taken: impl Iterator<Item = &'a str> + Clone) -
 }
 
 /// A chosen theme's file as `settings.toml` names it (a file name in the
-/// folder) as a path to load. A full path is the setting of an earlier
-/// version, kept as it is if moving it in (see [`move_in`]) failed.
+/// folder) as a path to load.
 pub fn resolve(file: &Path) -> PathBuf {
-    if file.is_absolute() {
-        return file.to_owned();
-    }
     dir().map_or_else(|| file.to_owned(), |d| d.join(file))
-}
-
-/// What became of a full path in `settings.toml` (earlier versions kept
-/// one): the file name the setting is now, and whether the file was copied
-/// into the folder.
-pub struct MovedIn {
-    pub setting: PathBuf,
-    pub copied: bool,
-}
-
-/// An earlier version's setting `file`, a full path: one in the folder is
-/// just its name; one elsewhere is copied into the folder, named after its
-/// theme (the original stays). None for a setting that is a file name
-/// already; an error if the file can't be read or copied.
-pub fn move_in(file: &Path) -> Option<Result<MovedIn, String>> {
-    if !file.is_absolute() {
-        return None;
-    }
-    let dir = dir()?;
-    if file.parent() == Some(dir.as_path()) {
-        return Some(Ok(MovedIn { setting: file.file_name()?.into(), copied: false }));
-    }
-    let moved = || -> Result<MovedIn, String> {
-        let choice = ThemeChoice::load(file)?;
-        ensure_at(&dir).map_err(|e| e.to_string())?;
-        let target = free_path(&dir, &choice.name);
-        std::fs::copy(file, &target).map_err(|e| format!("{}: {e}", file.display()))?;
-        let setting = target.file_name().map(PathBuf::from).ok_or("no file name")?;
-        Ok(MovedIn { setting, copied: true })
-    };
-    Some(moved())
 }
 
 /// The folder's themes, as last read.

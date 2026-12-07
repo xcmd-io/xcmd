@@ -31,7 +31,7 @@ impl ThemeMode {
 
     pub fn parse(s: &str) -> Option<ThemeMode> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "system" | "auto" => Some(ThemeMode::System),
+            "system" => Some(ThemeMode::System),
             "light" => Some(ThemeMode::Light),
             "dark" => Some(ThemeMode::Dark),
             _ => None,

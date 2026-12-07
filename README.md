@@ -1172,9 +1172,8 @@ it opens its folder in the active panel with the cursor on the file.
 Application settings live in `[app]`; plugin-owned configuration lives in
 `[plugin.<plugin-id>]`, including each plugin's column preferences alongside
 its other configuration. Saving application settings preserves plugin
-configuration. Updates are locked and written atomically. An existing
-`settings.ini` is imported when no TOML file exists, and left untouched as a
-backup. Malformed TOML is reported and is not overwritten.
+configuration. Updates are locked and written atomically. Malformed TOML is
+reported and is not overwritten.
 
 **Your own themes** live in a `themes` folder next to `settings.toml`. Every
 `.toml` file there is a theme and shows under Light or Dark. The folder doesn't
