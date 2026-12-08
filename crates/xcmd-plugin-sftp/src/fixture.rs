@@ -76,6 +76,12 @@ struct Fixture {
     shell_started: Arc<tokio::sync::Notify>,
     users: Arc<Mutex<Vec<String>>>,
     native_auth: Arc<AtomicBool>,
+    /// Public keys `publickey` accepts.
+    keys: Arc<Mutex<Vec<russh::keys::PublicKey>>>,
+    /// Signatures checked, with their algorithm (`ssh-ed25519`, `rsa-sha2-512`…).
+    signatures: Arc<Mutex<Vec<String>>>,
+    /// An accepted key is only half: a password must follow.
+    key_then_password: Arc<AtomicBool>,
 }
 
 impl russh::server::Server for Fixture {
@@ -102,6 +108,36 @@ impl russh::server::Handler for Ssh {
             Auth::Accept
         } else {
             Auth::reject()
+        })
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: russh::server::VerifiedPublicKey<'_>,
+    ) -> std::result::Result<Auth, Self::Error> {
+        self.fixture.users.lock().unwrap().push(user.into());
+        self.fixture
+            .signatures
+            .lock()
+            .unwrap()
+            .push(key.algorithm.as_str().to_owned());
+        let known = self
+            .fixture
+            .keys
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|k| k.key_data() == key.public_key.key_data());
+        Ok(if !known {
+            Auth::reject()
+        } else if self.fixture.key_then_password.load(Ordering::Relaxed) {
+            Auth::Reject {
+                proceed_with_methods: Some([russh::MethodKind::Password].as_slice().into()),
+                partial_success: true,
+            }
+        } else {
+            Auth::Accept
         })
     }
 
@@ -616,6 +652,8 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             port,
             username: "fixture".into(),
             host_key: None,
+            identity_file: None,
+            agent: None,
         };
         let (_create_cancel, create_cancelled) = tokio::sync::watch::channel(false);
         let (create_answers, create_receiver) = mpsc::unbounded_channel();
@@ -1335,5 +1373,275 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
         }
         server_task.abort();
         let _ = server_task.await;
+    });
+}
+
+/// A job whose forms get `answers` (choice, then field values) in order.
+fn answering(answers: &[(&str, &[(&str, &str)])]) -> Job {
+    let (cancel, cancelled) = tokio::sync::watch::channel(false);
+    std::mem::forget(cancel);
+    let (sender, receiver) = mpsc::unbounded_channel();
+    for (i, (choice, values)) in answers.iter().enumerate() {
+        sender
+            .send(crate::Answer {
+                q: i as u64 + 1,
+                choice: (*choice).into(),
+                values: values.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
+            })
+            .unwrap();
+    }
+    drop(sender); // An unexpected form then ends as cancelled.
+    Job {
+        id: 7,
+        cancelled,
+        commands: None,
+        answers: receiver,
+        q: 0,
+    }
+}
+
+/// Starts the fixture server taking `methods`; returns its port.
+async fn serve(fixture: &Fixture, host: russh::keys::PrivateKey, methods: &[russh::MethodKind]) -> u16 {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut server = fixture.clone();
+    let config = Arc::new(russh::server::Config {
+        keys: vec![host],
+        methods: methods.into(),
+        auth_rejection_time: Duration::ZERO,
+        ..Default::default()
+    });
+    tokio::spawn(async move { server.run_on_socket(config, &listener).await.unwrap() });
+    port
+}
+
+fn write_key(path: &std::path::Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+#[test]
+fn live_key_and_agent_authentication() {
+    const TEST: &str = "sftp::fixture::live_key_and_agent_authentication";
+    if std::env::var_os("XCMD_SFTP_FIXTURE_CHILD").is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env("XCMD_SFTP_FIXTURE_CHILD", "1")
+            .env("APPDATA", directory.path())
+            .env("HOME", directory.path())
+            .env("USERPROFILE", directory.path())
+            .env("XDG_CONFIG_HOME", directory.path())
+            .env_remove("SSH_AUTH_SOCK")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("KEY_AUTH_TESTS_DONE"), "{stdout}");
+        // Passphrases are never shown.
+        assert!(!stdout.contains("correct horse"));
+        return;
+    }
+    use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PrivateKey};
+    use russh::MethodKind::{Password, PublicKey as Key};
+    keyring::set_default_credential_builder(Box::new(TestCredentials::default()));
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    let rng = &mut rand::rng();
+    let openssh = |key: &PrivateKey| key.to_openssh(russh::keys::ssh_key::LineEnding::LF).unwrap().to_string();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        // The agent: a socket on Unix, and on Windows a pipe nobody serves,
+        // so the user's own agent is never asked.
+        #[cfg(unix)]
+        let agent_path = home.join("agent.sock").to_string_lossy().into_owned();
+        #[cfg(not(unix))]
+        let agent_path = r"\\.\pipe\xcmd-sftp-test-no-agent".to_owned();
+        let configured = agent_path.clone();
+        xcmd_core::config::update(move |config| {
+            let mut sftp = toml::Table::new();
+            sftp.insert("agent_path".into(), toml::Value::String(configured));
+            let mut plugin = toml::Table::new();
+            plugin.insert("sftp".into(), toml::Value::Table(sftp));
+            config.insert("plugin".into(), toml::Value::Table(plugin));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(connections::agent_path().unwrap().as_deref(), Some(agent_path.as_str()));
+
+        let host = PrivateKey::random(rng, Algorithm::Ed25519).unwrap();
+        let host_key = host.public_key().fingerprint(HashAlg::Sha256).to_string();
+        let fixture = Fixture::default();
+        fixture.files.lock().unwrap().insert("/".into(), None);
+        let both = serve(&fixture, host.clone(), &[Key, Password]).await;
+        let keys_only = serve(&fixture, host, &[Key]).await;
+        let at = |port: u16| Connection {
+            host: "127.0.0.1".into(),
+            port,
+            username: "fixture".into(),
+            host_key: Some(host_key.clone()),
+            identity_file: None,
+            agent: Some(false),
+        };
+        let accept = |keys: &[&PrivateKey]| {
+            *fixture.keys.lock().unwrap() = keys.iter().map(|k| k.public_key().clone()).collect();
+            fixture.signatures.lock().unwrap().clear();
+        };
+        let signatures = || fixture.signatures.lock().unwrap().clone();
+
+        // A default key without a passphrase: no forms at all.
+        let ed25519 = PrivateKey::random(rng, Algorithm::Ed25519).unwrap();
+        write_key(&home.join(".ssh/id_ed25519"), &openssh(&ed25519));
+        accept(&[&ed25519]);
+        let mut job = answering(&[]);
+        connect("c", &at(both), &mut job).await.unwrap();
+        assert_eq!(job.q, 0);
+        assert_eq!(signatures(), ["ssh-ed25519"]);
+        assert_eq!(fixture.passwords.load(Ordering::Relaxed), 0);
+
+        // Key, then password (`AuthenticationMethods publickey,password`).
+        fixture.key_then_password.store(true, Ordering::Relaxed);
+        let mut job = answering(&[("connect", &[("password", "fixture-password")])]);
+        connect("c", &at(both), &mut job).await.unwrap();
+        assert_eq!(job.q, 1, "the password form after the key");
+        assert_eq!(fixture.passwords.load(Ordering::Relaxed), 1);
+        fixture.key_then_password.store(false, Ordering::Relaxed);
+
+        // Nothing accepted: the message says what was tried.
+        accept(&[]);
+        let error = connect("c", &at(keys_only), &mut answering(&[])).await.err().unwrap();
+        assert_eq!(error.code, code::ACCESS_DENIED);
+        assert!(error.message.contains("Tried: ~/.ssh/id_ed25519."), "{}", error.message);
+        assert!(error.message.contains("The server accepts: publickey."), "{}", error.message);
+
+        // A key others can read isn't used (as OpenSSH does).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = home.join(".ssh/id_ed25519");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            accept(&[&ed25519]);
+            let error = connect("c", &at(keys_only), &mut answering(&[])).await.err().unwrap();
+            assert!(error.message.contains("others can read it"), "{}", error.message);
+            assert!(signatures().is_empty());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // A named key with a passphrase: a wrong one asks again; Unlock and
+        // save remembers it; only that key is offered.
+        let ecdsa = PrivateKey::random(rng, Algorithm::Ecdsa { curve: EcdsaCurve::NistP256 }).unwrap();
+        let locked = ecdsa.encrypt(rng, "correct horse").unwrap();
+        write_key(&home.join("keys/work"), &openssh(&locked));
+        accept(&[&ecdsa]);
+        let work = Connection { identity_file: Some("~/keys/work".into()), ..at(keys_only) };
+        let mut job = answering(&[
+            ("unlock", &[("passphrase", "wrong")]),
+            ("save", &[("passphrase", "correct horse")]),
+        ]);
+        connect("c", &work, &mut job).await.unwrap();
+        assert_eq!(job.q, 2);
+        assert_eq!(signatures(), ["ecdsa-sha2-nistp256"], "the default key isn't offered");
+        // Unlocked for the plugin's life…
+        let mut job = answering(&[]);
+        connect("c", &work, &mut job).await.unwrap();
+        assert_eq!(job.q, 0);
+        // …and saved for the next one.
+        crate::auth::forget_unlocked_keys();
+        let mut job = answering(&[]);
+        connect("c", &work, &mut job).await.unwrap();
+        assert_eq!(job.q, 0);
+        // Cancelling the passphrase form cancels connecting.
+        crate::auth::forget_unlocked_keys();
+        let other = PrivateKey::random(rng, Algorithm::Ed25519).unwrap().encrypt(rng, "x").unwrap();
+        write_key(&home.join("keys/other"), &openssh(&other));
+        let error = connect(
+            "c",
+            &Connection { identity_file: Some(home.join("keys/other").to_string_lossy().into_owned()), ..at(keys_only) },
+            &mut answering(&[("cancel", &[])]),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.code, code::CANCELLED);
+
+        // RSA signs with SHA-2. A relative path is in ~/.ssh.
+        let rsa = PrivateKey::random(rng, Algorithm::Rsa { hash: None }).unwrap();
+        write_key(&home.join(".ssh/deploy"), &openssh(&rsa));
+        accept(&[&rsa]);
+        connect("c", &Connection { identity_file: Some("deploy".into()), ..at(keys_only) }, &mut answering(&[]))
+            .await
+            .unwrap();
+        assert!(signatures()[0].starts_with("rsa-sha2-"), "{:?}", signatures());
+
+        // PuTTY keys, version 3 and 2, with passphrases (examples from the
+        // ssh-key crate; the passphrase is "123").
+        for (name, text) in [
+            ("ed25519.ppk", include_str!("testdata/id_ed25519_enc.ppk")),
+            ("rsa.ppk", include_str!("testdata/id_rsa_3072_enc.ppk2")),
+        ] {
+            let key = PrivateKey::from_ppk(text, Some("123".into())).unwrap();
+            write_key(&home.join("keys").join(name), text);
+            accept(&[&key]);
+            let mut job = answering(&[("unlock", &[("passphrase", "123")])]);
+            let putty = Connection { identity_file: Some(format!("~/keys/{name}")), ..at(keys_only) };
+            connect("c", &putty, &mut job).await.unwrap();
+            assert_eq!(job.q, 1, "{name}");
+        }
+
+        // The agent (Unix): its keys first, then the files.
+        #[cfg(unix)]
+        {
+            let listener = tokio::net::UnixListener::bind(&agent_path).unwrap();
+            let incoming = futures::stream::unfold(listener, |listener| async move {
+                Some((listener.accept().await.map(|(stream, _)| stream), listener))
+            });
+            tokio::spawn(russh::keys::agent::server::serve(Box::pin(incoming), ()));
+            let mut client = russh::keys::agent::client::AgentClient::connect_uds(&agent_path).await.unwrap();
+            let first = PrivateKey::random(rng, Algorithm::Ed25519).unwrap();
+            let second = PrivateKey::random(rng, Algorithm::Ed25519).unwrap();
+            client.add_identity(&first, &[]).await.unwrap();
+            client.add_identity(&second, &[]).await.unwrap();
+            let agent = Connection { agent: None, ..at(keys_only) };
+
+            accept(&[&second]);
+            let mut job = answering(&[]);
+            connect("c", &agent, &mut job).await.unwrap();
+            assert_eq!(job.q, 0);
+            assert_eq!(signatures().len(), 2, "both agent keys, in the agent's order");
+
+            // Nothing accepted: the agent's keys, then the default file.
+            accept(&[]);
+            let error = connect("c", &agent, &mut answering(&[])).await.err().unwrap();
+            assert!(
+                error.message.contains("Tried: 2 keys from the SSH agent, ~/.ssh/id_ed25519."),
+                "{}",
+                error.message
+            );
+
+            // A named key the agent holds: only the agent's copy, and no
+            // passphrase form even though the file has one.
+            write_key(&home.join("keys/held"), &openssh(&second.encrypt(rng, "never asked").unwrap()));
+            accept(&[&second]);
+            let mut job = answering(&[]);
+            connect("c", &Connection { identity_file: Some("~/keys/held".into()), ..agent.clone() }, &mut job)
+                .await
+                .unwrap();
+            assert_eq!(job.q, 0);
+            assert_eq!(signatures().len(), 1, "the other agent key isn't offered");
+
+            // agent = false: never asked.
+            accept(&[&second]);
+            let error = connect("c", &at(keys_only), &mut answering(&[])).await.err().unwrap();
+            assert!(!error.message.contains("agent"), "{}", error.message);
+        }
+        println!("KEY_AUTH_TESTS_DONE");
     });
 }

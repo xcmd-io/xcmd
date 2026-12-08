@@ -1529,8 +1529,9 @@ cargo run --release
 Restart xcmd, open **Alt+F1** or **Alt+F2**, and choose the **SFTP** node's
 name to manage connections, or a saved connection in it to connect
 directly. To add one, choose **New connection…** at the end of the SFTP
-node: a form asks for its name, hostname, port (22 by default) and
-username, and the new connection opens once it is saved. The plugin's root
+node: a form asks for its name, hostname, port (22 by default), username
+and, optionally, a private key file, and the new connection opens once it
+is saved. The plugin's root
 lists saved connections as directories; there **F7** shows the same form,
 and puts the cursor on the new connection once it is saved.
 The connections are in your own order, there and in the drive menu:
@@ -1547,7 +1548,50 @@ somewhere else.
 On first connection, the plugin asks you to verify the server's SHA-256 SSH
 host-key fingerprint. Verify it independently before trusting it. The key is
 pinned in the connection configuration; a changed key is rejected before
-credentials are sent. Passwords are requested only if the server requires
+credentials are sent.
+
+The plugin logs in as `ssh` does: with your SSH agent's keys and your key
+files first, then with a password if the server still wants one. If
+`ssh user@host` works for you without a password, the connection usually
+does too, with no setup:
+
+* **The SSH agent.** On Linux, BSD and macOS, the agent named by
+  `SSH_AUTH_SOCK` (OpenSSH's agent, gpg-agent, GNOME Keyring, 1Password,
+  KeePassXC, Secretive, macOS's own). On Windows, `SSH_AUTH_SOCK` if it
+  names a pipe, then the OpenSSH Authentication Agent service
+  (`\\.\pipe\openssh-ssh-agent`, also used by 1Password and Bitwarden),
+  then Pageant (PuTTY, KeeAgent, gpg4win). At most 5 of the agent's keys
+  are offered. The private keys stay in the agent, and the agent is never
+  forwarded to the server. An agent that isn't running is skipped quietly.
+* **Key files.** `~/.ssh/id_ed25519`, `id_ecdsa` and `id_rsa`, those that
+  exist, in that order. OpenSSH, PEM/PKCS#8 and PuTTY `.ppk` (versions 2
+  and 3) files are read; Ed25519, ECDSA and RSA keys work. RSA keys sign
+  with SHA-2 only. On Linux, BSD and macOS, a key file that others can
+  read is skipped, as `ssh` does (`chmod 600` it).
+* **A key with a passphrase** asks for it in an **Unlock SSH key** form.
+  **Unlock** keeps the key unlocked until xcmd exits; **Unlock and save**
+  also saves the passphrase in the OS credential store (service
+  `xcmd.sftp.key`, named by the key's SHA-256 fingerprint), so one saved
+  passphrase serves every connection that uses the key. A saved passphrase
+  is kept when connections are removed; delete it in Credential Manager,
+  Keychain or your Secret Service if you no longer want it. A key the agent
+  holds is never asked about.
+* **A key of its own.** Set **Private key file** when creating the
+  connection, or `identity_file` in its configuration (`~` is your home
+  folder; a relative path is in `~/.ssh`). Then only that key is offered,
+  from the agent if it holds it, otherwise from the file, like OpenSSH's
+  `IdentitiesOnly`. That keeps a full agent from using up the server's
+  allowed attempts. `agent = false` never asks the agent for that
+  connection, for example when your agent asks you to confirm every use.
+* Servers that want two methods (a key and then a password or a one-time
+  code) are supported. When nothing works, the error lists what was tried
+  and what the server accepts.
+
+The connections list shows what each one logs in with in its **Login**
+column: `Agent and keys`, `Keys` (with `agent = false`), or the name of its
+key file.
+
+Passwords are requested only if the server requires
 password authentication, and saved after successful authentication in
 Windows Credential Manager, macOS Keychain, or the desktop Secret Service
 on Linux/BSD. If saving fails after authentication succeeds, the plugin
@@ -1556,8 +1600,7 @@ authenticated connection usable, but you may need to enter the password
 again when reconnecting. The error is reported, never silently ignored or
 replaced with plaintext storage. Keyboard-interactive authentication also supports
 server-provided forms (including OTP challenges); only an unambiguous
-password challenge is persisted. SSH agent/private-key authentication is
-not yet supported.
+password challenge is persisted.
 
 Connection details are owned by the plugin:
 
@@ -1570,9 +1613,20 @@ host = "sftp.example.com"
 port = 22
 username = "alice"
 # host_key is added after you approve the server's fingerprint.
+# Optional: log in with this key only, and/or never ask the agent.
+identity_file = "~/.ssh/id_ed25519_work"
+agent = false
 ```
 
-No passwords are written to TOML. Renaming a connection keeps its password;
+If your agent is somewhere else, say where (a Unix socket, a Windows pipe,
+or `pageant`):
+
+```toml
+[plugin.sftp]
+agent_path = '\\.\pipe\my-agent'
+```
+
+No passwords or passphrases are written to TOML. Renaming a connection keeps its password;
 removing the last bookmark for an account removes its saved password.
 The app only displays generic plugin forms and has no SFTP-specific
 configuration or authentication UI. These forms use the same styling as

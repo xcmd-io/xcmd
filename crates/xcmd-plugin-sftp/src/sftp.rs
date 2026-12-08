@@ -22,7 +22,7 @@ use crate::connections::{self, Connection};
 const NEW_CONNECTION: &str = "new-connection";
 use crate::{send, Failure, Job, Result};
 
-const TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 type Writes = Mutex<HashMap<u64, StagedWrite>>;
 
 pub fn info() -> PluginInfo {
@@ -31,8 +31,9 @@ pub fn info() -> PluginInfo {
         // key is trusted yet (it's asked on the first connection).
         root_columns: vec![
             ColumnDef::new("name", "Name", ColumnType::Name),
-            ColumnDef { width: Some(220.0), ..ColumnDef::new("address", "Address", ColumnType::Text) },
-            ColumnDef { width: Some(110.0), ..ColumnDef::new("server_key", "Server key", ColumnType::Text) },
+            ColumnDef { width: Some(160.0), ..ColumnDef::new("address", "Address", ColumnType::Text) },
+            ColumnDef { width: Some(76.0), ..ColumnDef::new("server_key", "Server key", ColumnType::Text) },
+            ColumnDef { width: Some(104.0), ..ColumnDef::new("login", "Login", ColumnType::Text) },
         ],
         name: "SFTP".into(),
         version: Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into()),
@@ -83,7 +84,7 @@ impl From<russh_sftp::client::error::Error> for Failure {
     }
 }
 
-async fn network<T>(
+pub(crate) async fn network<T>(
     future: impl std::future::Future<Output = std::result::Result<T, russh::Error>>,
 ) -> Result<T> {
     tokio::time::timeout(TIMEOUT, future)
@@ -230,7 +231,7 @@ async fn connect(name: &str, connection: &Connection, job: &mut Job) -> Result<S
             _ = tokio::time::sleep_until(deadline) => return Err(Failure::new("connection", "SSH handshake timed out")),
         }
     };
-    authenticate(&mut ssh, &trusted, job).await?;
+    crate::auth::authenticate(&mut ssh, &trusted, job).await?;
     job.check()?;
     let channel = network(ssh.channel_open_session()).await?;
     network(channel.request_subsystem(true, "sftp")).await?;
@@ -241,167 +242,6 @@ async fn connect(name: &str, connection: &Connection, job: &mut Job) -> Result<S
         sftp,
         connection: trusted,
     })
-}
-
-async fn authenticate(
-    ssh: &mut client::Handle<ServerKey>,
-    connection: &Connection,
-    job: &mut Job,
-) -> Result<()> {
-    let mut methods = match network(ssh.authenticate_none(&connection.username)).await? {
-        client::AuthResult::Success => return Ok(()),
-        client::AuthResult::Failure {
-            remaining_methods, ..
-        } => remaining_methods,
-    };
-    let mut pending_password = None;
-    if methods.contains(&russh::MethodKind::Password) {
-        let cached = connections::password(connection).await?;
-        let had_cached = cached.is_some();
-        let mut password = match cached {
-            Some(password) => password,
-            None => {
-                connections::ask_password(connection, "Enter the account password.", job).await?
-            }
-        };
-        let mut result =
-            network(ssh.authenticate_password(&connection.username, password.as_str())).await?;
-        if matches!(
-            result,
-            client::AuthResult::Failure {
-                partial_success: false,
-                ..
-            }
-        ) {
-            password = connections::ask_password(
-                connection,
-                if had_cached {
-                    "The saved password was rejected. Enter a new password."
-                } else {
-                    "Authentication failed. Enter the password again."
-                },
-                job,
-            )
-            .await?;
-            result =
-                network(ssh.authenticate_password(&connection.username, password.as_str())).await?;
-        }
-        match result {
-            client::AuthResult::Success => {
-                connections::save_password_or_confirm(connection, &password, job).await?;
-                return Ok(());
-            }
-            client::AuthResult::Failure {
-                partial_success: true,
-                remaining_methods,
-            } => {
-                methods = remaining_methods;
-                pending_password = Some(password);
-            }
-            client::AuthResult::Failure { .. } => {
-                return Err(Failure::new(
-                    code::ACCESS_DENIED,
-                    "SFTP authentication failed",
-                ));
-            }
-        }
-    }
-    if !methods.contains(&russh::MethodKind::KeyboardInteractive) {
-        return Err(Failure::new(
-            code::UNSUPPORTED,
-            "This server requires an authentication method other than password or keyboard-interactive",
-        ));
-    }
-    let mut response =
-        network(ssh.authenticate_keyboard_interactive_start(&connection.username, None)).await?;
-    let mut retried = false;
-    loop {
-        job.check()?;
-        match response {
-            client::KeyboardInteractiveAuthResponse::Success => {
-                if let Some(password) = pending_password {
-                    connections::save_password_or_confirm(connection, &password, job).await?;
-                }
-                return Ok(());
-            }
-            client::KeyboardInteractiveAuthResponse::Failure { .. } if !retried => {
-                retried = true;
-                response = network(
-                    ssh.authenticate_keyboard_interactive_start(&connection.username, None),
-                )
-                .await?;
-            }
-            client::KeyboardInteractiveAuthResponse::Failure { .. } => {
-                return Err(Failure::new(
-                    code::ACCESS_DENIED,
-                    "SFTP authentication failed",
-                ));
-            }
-            client::KeyboardInteractiveAuthResponse::InfoRequest {
-                name,
-                instructions,
-                prompts,
-            } => {
-                // Only an unambiguous password challenge is persisted/reused;
-                // OTPs and other secret responses must never become a password.
-                let password_prompt = prompts.len() == 1
-                    && !prompts[0].echo
-                    && prompts[0]
-                        .prompt
-                        .trim()
-                        .to_ascii_lowercase()
-                        .trim_end_matches(':')
-                        == "password";
-                let cached = if password_prompt && !retried {
-                    connections::password(connection).await?
-                } else {
-                    None
-                };
-                let answers = if let Some(password) = cached {
-                    vec![password.to_string()]
-                } else if prompts.is_empty() {
-                    Vec::new()
-                } else {
-                    let fields = prompts
-                        .iter()
-                        .enumerate()
-                        .map(|(i, p)| crate::FormField {
-                            key: i.to_string(),
-                            label: p.prompt.clone(),
-                            value: String::new(),
-                            secret: !p.echo,
-                            required: false,
-                        })
-                        .collect();
-                    let mut answer = job
-                        .form(
-                            "SFTP authentication",
-                            format!("{}\n{name}\n{instructions}", connection.credential_id()),
-                            fields,
-                            vec![Choice::new("respond", "Continue")],
-                        )
-                        .await?;
-                    if answer.choice != "respond" {
-                        return Err(Failure::new(code::CANCELLED, "Cancelled"));
-                    }
-                    (0..prompts.len())
-                        .map(|i| {
-                            answer.values.remove(&i.to_string()).ok_or_else(|| {
-                                Failure::new(
-                                    code::INVALID_NAME,
-                                    "Authentication response is missing",
-                                )
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?
-                };
-                if password_prompt {
-                    pending_password = Some(zeroize::Zeroizing::new(answers[0].clone()));
-                }
-                response = network(ssh.authenticate_keyboard_interactive_respond(answers)).await?;
-            }
-        }
-    }
 }
 
 fn normalize(path: &str, base: Option<&str>) -> Result<String> {
@@ -855,11 +695,12 @@ pub async fn handle(
             let entries = connections::names()?
                 .into_iter()
                 .map(|name| {
-                    // The top level's columns: Address, Server key.
+                    // The top level's columns: Address, Server key, Login.
                     let values = saved.get(&name).map_or_else(Vec::new, |c| {
                         vec![
                             Value::Text(format!("{}@{}:{}", c.username, c.host, c.port)),
                             Value::Text(if c.host_key.is_some() { "Trusted" } else { "Not yet" }.into()),
+                            Value::Text(c.login()),
                         ]
                     });
                     Entry { name, kind: Kind::Dir, hidden: false, link: false, values }

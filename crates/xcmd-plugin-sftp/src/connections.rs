@@ -5,7 +5,7 @@ use zeroize::Zeroizing;
 
 use crate::{code, Choice, Failure, FormField, Job, Result};
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Connection {
     pub host: String,
@@ -13,6 +13,13 @@ pub struct Connection {
     pub username: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_key: Option<String>,
+    /// The one private key to log in with (`~` = home, relative = in
+    /// `~/.ssh`). Unset: the agent's keys and the usual ones in `~/.ssh`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_file: Option<String>,
+    /// `false`: never ask the SSH agent. Unset means true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<bool>,
 }
 
 impl Connection {
@@ -31,7 +38,35 @@ impl Connection {
                 "Enter a hostname, a port from 1 to 65535, and a username",
             ));
         }
+        if self
+            .identity_file
+            .as_deref()
+            .is_some_and(|f| f.trim().is_empty() || f.chars().any(char::is_control))
+        {
+            return Err(Failure::new(
+                code::INVALID_NAME,
+                "The private key file must be a path, or left empty",
+            ));
+        }
         Ok(())
+    }
+
+    pub fn uses_agent(&self) -> bool {
+        self.agent != Some(false)
+    }
+
+    /// The Login column: what the connection is set to log in with.
+    pub fn login(&self) -> String {
+        match (&self.identity_file, self.uses_agent()) {
+            (Some(file), _) => file
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|n| !n.is_empty())
+                .unwrap_or(file)
+                .to_owned(),
+            (None, true) => "Agent and keys".into(),
+            (None, false) => "Keys".into(),
+        }
     }
 
     pub fn credential_id(&self) -> String {
@@ -78,6 +113,20 @@ pub fn load() -> Result<BTreeMap<String, Connection>> {
 pub fn names() -> Result<Vec<String>> {
     let names = load()?.into_keys().collect();
     Ok(ordered(names, &saved_order()?))
+}
+
+/// `[plugin.sftp] agent_path`: where the SSH agent is, when it isn't
+/// where it usually is (a Unix socket, a Windows pipe, or `pageant`).
+pub fn agent_path() -> Result<Option<String>> {
+    let config = xcmd_core::config::load()?;
+    Ok(config
+        .get("plugin")
+        .and_then(|p| p.get("sftp"))
+        .and_then(|s| s.get("agent_path"))
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned))
 }
 
 fn saved_order() -> Result<Vec<String>> {
@@ -284,8 +333,10 @@ async fn ask_new(name: Option<&str>, job: &mut Job) -> Result<String> {
         ("host".into(), String::new()),
         ("port".into(), "22".into()),
         ("username".into(), String::new()),
+        ("identity_file".into(), String::new()),
     ]);
-    let note = "The password is requested when connecting, and saved only in the OS credential store.";
+    let note = "Leave the private key empty to use your SSH agent and the usual keys in ~/.ssh. \
+A password is requested only if the server needs one, and saved only in the OS credential store.";
     let mut message = match name {
         Some(name) => format!("Connection: {name}\n{note}"),
         None => note.to_owned(),
@@ -298,13 +349,17 @@ async fn ask_new(name: Option<&str>, job: &mut Job) -> Result<String> {
         fields.push(field("host", "Hostname", &values["host"]));
         fields.push(field("port", "Port", &values["port"]));
         fields.push(field("username", "Username", &values["username"]));
+        fields.push(FormField {
+            required: false,
+            ..field("identity_file", "Private key file", &values["identity_file"])
+        });
         let answer = job
             .form("New SFTP connection", message.clone(), fields, vec![Choice::new("save", "Save")])
             .await?;
         if answer.choice != "save" {
             return Err(Failure::new(code::CANCELLED, "Cancelled"));
         }
-        values = ["name", "host", "port", "username"]
+        values = ["name", "host", "port", "username", "identity_file"]
             .into_iter()
             .map(|key| (key.to_owned(), answer.values.get(key).cloned().unwrap_or_default().trim().to_owned()))
             .collect();
@@ -325,6 +380,8 @@ async fn ask_new(name: Option<&str>, job: &mut Job) -> Result<String> {
             port: values["port"].parse().unwrap_or(0),
             username: values["username"].clone(),
             host_key: None,
+            identity_file: Some(values["identity_file"].clone()).filter(|f| !f.is_empty()),
+            agent: None,
         };
         match connection.validate() {
             Ok(()) => {
@@ -445,6 +502,64 @@ pub async fn save_password_or_confirm(
     Ok(())
 }
 
+/// A key's passphrase is the key's, not an account's: one entry per key,
+/// named by its public key's SHA-256 fingerprint (or, for a key whose
+/// public half can't be read without the passphrase, by its path).
+fn key_entry(key_id: &str) -> Result<keyring::Entry> {
+    keyring::Entry::new("xcmd.sftp.key", key_id)
+        .map_err(|error| credential_error("Cannot access the OS credential store", error))
+}
+
+pub async fn key_passphrase(key_id: &str) -> Result<Option<Zeroizing<String>>> {
+    let key_id = key_id.to_owned();
+    credential(move || match key_entry(&key_id)?.get_password() {
+        Ok(passphrase) => Ok(Some(Zeroizing::new(passphrase))),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(credential_error(
+            "Cannot read the SSH key's passphrase from the OS credential store",
+            error,
+        )),
+    })
+    .await
+}
+
+/// Saves a passphrase that just unlocked its key. If the credential store
+/// refuses, asks whether to go on without saving, as for passwords.
+pub async fn save_key_passphrase_or_confirm(
+    key_id: &str,
+    passphrase: &str,
+    job: &mut Job,
+) -> Result<()> {
+    let id = key_id.to_owned();
+    let secret = Zeroizing::new(passphrase.to_owned());
+    let saved = credential(move || {
+        key_entry(&id)?.set_password(&secret).map_err(|error| {
+            credential_error(
+                "The key is unlocked, but the OS credential store could not save its passphrase",
+                error,
+            )
+        })
+    })
+    .await;
+    if let Err(error) = saved {
+        let answer = job
+            .form(
+                "Passphrase could not be saved",
+                format!(
+                    "{key_id}\n{}\n\nContinue with the unlocked key without saving the passphrase? You will be asked for it again after xcmd restarts. No passphrase will be written to a file.",
+                    error.message,
+                ),
+                Vec::new(),
+                vec![Choice::new("continue", "Continue without saving")],
+            )
+            .await?;
+        if answer.choice != "continue" {
+            return Err(Failure::new(code::CANCELLED, "Cancelled"));
+        }
+    }
+    Ok(())
+}
+
 fn forget_password(connection: &Connection) -> Result<()> {
     match entry(connection)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
@@ -467,12 +582,46 @@ mod tests {
     }
 
     #[test]
+    fn login_column_and_key_settings() {
+        let connection = Connection {
+            host: "h".into(),
+            port: 22,
+            username: "u".into(),
+            ..Default::default()
+        };
+        assert_eq!(connection.login(), "Agent and keys");
+        assert!(connection.uses_agent());
+        let keys = Connection { agent: Some(false), ..connection.clone() };
+        assert_eq!(keys.login(), "Keys");
+        assert!(!keys.uses_agent());
+        for (file, shown) in [
+            ("~/.ssh/id_ed25519_work", "id_ed25519_work"),
+            (r"C:\Keys\deploy.ppk", "deploy.ppk"),
+            ("deploy", "deploy"),
+        ] {
+            let named = Connection { identity_file: Some(file.into()), ..connection.clone() };
+            assert_eq!(named.login(), shown);
+            assert!(named.validate().is_ok());
+        }
+        assert!(Connection { identity_file: Some(" ".into()), ..connection.clone() }.validate().is_err());
+        assert!(Connection { identity_file: Some("a\nb".into()), ..connection.clone() }.validate().is_err());
+        // Unset settings aren't written, so existing configurations stay as
+        // they are; set ones round-trip.
+        let text = toml::to_string(&connection).unwrap();
+        assert!(!text.contains("identity_file") && !text.contains("agent"));
+        let named = Connection { identity_file: Some("~/k".into()), agent: Some(false), ..connection };
+        assert_eq!(toml::from_str::<Connection>(&toml::to_string(&named).unwrap()).unwrap(), named);
+    }
+
+    #[test]
     fn validates_connections_and_never_serializes_passwords() {
         let connection = Connection {
             host: "localhost".into(),
             port: 22,
             username: "user".into(),
             host_key: None,
+            identity_file: None,
+            agent: None,
         };
         assert!(connection.validate().is_ok());
         assert!(Connection {
@@ -511,6 +660,8 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
             host_key: None,
+            identity_file: None,
+            agent: None,
         };
         struct Cleanup(keyring::Entry);
         impl Drop for Cleanup {

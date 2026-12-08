@@ -10,7 +10,7 @@ rust-version.workspace = true
 [dependencies]
 xcmd-core = { path = "../xcmd-core" }
 xcmd-protocol = { path = "../xcmd-protocol" }
-russh = { version = "0.65", default-features = false, features = ["ring"] }
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
 russh-sftp = "4"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "io-util", "time", "net"] }
 serde = { version = "1", features = ["derive"] }
@@ -22,6 +22,7 @@ zeroize = "1"
 
 [dev-dependencies]
 rand = "0.10"
+futures = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }

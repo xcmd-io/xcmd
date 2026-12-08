@@ -1,3 +1,5 @@
+mod agent;
+mod auth;
 mod connections;
 mod sftp;
 
