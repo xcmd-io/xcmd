@@ -272,6 +272,33 @@ fn rewrite_preserves_unchanged_files() {
 }
 
 #[test]
+fn new_entries_keep_their_modification_times() {
+    let snapshot = archive(false);
+    let archive = xcmd_plugin_7z::open(snapshot.reopen().unwrap()).unwrap();
+    let mut plan = archive.edit();
+    let meta = |mtime| xcmd_protocol::EntryMeta { mtime: Some(mtime), ..Default::default() };
+    plan.add_directory_with("dated", meta(1_500_000_000)).unwrap();
+    plan.add_file_with("dated/new", 1, meta(1_600_000_000)).unwrap();
+    plan.add_file("undated", 1).unwrap();
+    let mut output = tempfile::tempfile().unwrap();
+    archive
+        .rewrite(&plan, &mut output, &mut |_, sink| sink.write_all(b"new"))
+        .unwrap();
+    output.seek(SeekFrom::Start(0)).unwrap();
+    let reader = ArchiveReader::new(output, Password::empty()).unwrap();
+    let modified = |name: &str| {
+        let entry = reader.archive().files.iter().find(|e| e.name == name).unwrap();
+        entry.has_last_modified_date.then(|| {
+            let time: std::time::SystemTime = entry.last_modified_date.into();
+            time.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+        })
+    };
+    assert_eq!(modified("dated"), Some(1_500_000_000));
+    assert_eq!(modified("dated/new"), Some(1_600_000_000));
+    assert_eq!(modified("undated"), None);
+}
+
+#[test]
 fn corrupt_entry_is_rejected() {
     let mut file = tempfile::tempfile().unwrap();
     {

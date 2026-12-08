@@ -502,17 +502,21 @@ impl Archive {
                         .set_dos_attributes_by_id(id, member.meta.file_attr)
                         .map_err(convert)?;
                 }
-            } else if item.directory {
-                builder.add_directory(name, None, None).map_err(convert)?;
             } else {
-                builder
-                    .add_source(
-                        name,
-                        source.ok_or_else(|| invalid("Missing RAR input"))?,
-                        None,
-                        None,
-                    )
-                    .map_err(convert)?;
+                // New entries keep their source's modification time.
+                let mtime = item.meta.mtime.map(rars::Timestamp::from_unix_seconds);
+                if item.directory {
+                    builder.add_directory(name, mtime, None).map_err(convert)?;
+                } else {
+                    builder
+                        .add_source(
+                            name,
+                            source.ok_or_else(|| invalid("Missing RAR input"))?,
+                            mtime,
+                            None,
+                        )
+                        .map_err(convert)?;
+                }
             }
         }
         let mut result = tempfile::tempfile()?;

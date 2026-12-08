@@ -129,6 +129,27 @@ fn rewrite_can_be_read_by_an_external_tool() {
 }
 
 #[test]
+fn new_entries_keep_their_modification_times() {
+    let snapshot = generated();
+    let archive = xcmd_plugin_rar::open(snapshot.reopen().unwrap()).unwrap();
+    let mut plan = archive.edit();
+    let meta = |mtime| xcmd_protocol::EntryMeta { mtime: Some(mtime), ..Default::default() };
+    plan.add_directory_with("dated", meta(1_500_000_000)).unwrap();
+    plan.add_file_with("dated/new", 1, meta(1_600_000_000)).unwrap();
+    let mut result = tempfile::tempfile().unwrap();
+    archive
+        .rewrite(&plan, &mut result, &mut |_, sink| sink.write_all(b"new"))
+        .unwrap();
+    let parsed = rars::ArchiveReader::read_reader(result).unwrap();
+    let modified = |name: &[u8]| {
+        let member = parsed.members().find(|m| m.meta.name == name).unwrap();
+        member.times().unwrap().modified
+    };
+    assert_eq!(modified(b"dated"), Some(rars::Timestamp::from_unix_seconds(1_500_000_000)));
+    assert_eq!(modified(b"dated/new"), Some(rars::Timestamp::from_unix_seconds(1_600_000_000)));
+}
+
+#[test]
 fn safe_rewrite_preserves_metadata_and_contents() {
     let snapshot = generated();
     let original = std::fs::read(snapshot.path()).unwrap();

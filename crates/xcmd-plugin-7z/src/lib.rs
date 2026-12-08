@@ -431,6 +431,13 @@ impl Archive {
             };
             entry.name = planned.path.clone();
             entry.is_directory = planned.directory;
+            if original.is_none() {
+                // New entries keep their source's modification time.
+                if let Some(time) = planned.meta.mtime.and_then(nt_time) {
+                    entry.last_modified_date = time;
+                    entry.has_last_modified_date = true;
+                }
+            }
             if planned.directory {
                 writer
                     .push_archive_entry(entry, None::<&[u8]>)
@@ -461,6 +468,15 @@ impl Archive {
         writer.finish().map_err(restore_interrupt)?;
         Ok(())
     }
+}
+
+/// Unix seconds as a 7z (Windows FILETIME) time; `None` before 1601.
+fn nt_time(unix_seconds: i64) -> Option<sevenz_rust2::NtTime> {
+    const SECONDS_FROM_1601_TO_1970: i64 = 11_644_473_600;
+    let ticks = unix_seconds
+        .checked_add(SECONDS_FROM_1601_TO_1970)?
+        .checked_mul(10_000_000)?;
+    u64::try_from(ticks).ok().map(sevenz_rust2::NtTime::new)
 }
 
 struct CheckedTemp<'a> {
