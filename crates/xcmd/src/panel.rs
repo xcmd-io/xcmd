@@ -3185,7 +3185,7 @@ fn zip_icon(p: &Painter, c: Pos2, color: Color32) {
 }
 
 /// Rounding of the panel's corners.
-const PANEL_ROUND: f32 = 8.0;
+pub(crate) const PANEL_ROUND: f32 = 8.0;
 
 /// Points on a circular arc from `from` to `to` degrees (0 = right, 90 =
 /// down, as on screen), for building outlines.

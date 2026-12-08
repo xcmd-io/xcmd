@@ -22,6 +22,7 @@ pub struct Settings {
     pub file_font_size: f32,
     pub show_hidden: bool,
     pub show_terminal: bool,
+    pub interactive_terminal: bool,
     pub auto_restart_updates: bool,
     /// Plugins turned off in Settings → Plugins, by key ("sftp", "rar"):
     /// not started, their archives not opened.
@@ -209,6 +210,7 @@ impl Default for Settings {
             file_font_size: crate::fonts::DEFAULT_FILE_SIZE,
             show_hidden: false,
             show_terminal: true,
+            interactive_terminal: false,
             auto_restart_updates: false,
             disabled_plugins: Vec::new(),
             terminal_lines: 1,
@@ -346,6 +348,7 @@ impl Settings {
         if let Some(v) = flag("diff_ignore_whitespace") { s.diff_options.ignore_whitespace = v; }
         if let Some(v) = flag("diff_ignore_case") { s.diff_options.ignore_case = v; }
         if let Some(v) = app.get("show_terminal").and_then(toml::Value::as_bool) { s.show_terminal = v; }
+        if let Some(v) = app.get("interactive_terminal").and_then(toml::Value::as_bool) { s.interactive_terminal = v; }
         if let Some(v) = app.get("auto_restart_updates").and_then(toml::Value::as_bool) { s.auto_restart_updates = v; }
         if let Some(v) = app.get("terminal_lines").and_then(toml::Value::as_integer) {
             s.terminal_lines = v.clamp(1, MAX_TERMINAL_LINES as i64) as u16;
@@ -417,6 +420,7 @@ impl Settings {
         app.insert("diff_ignore_whitespace".into(), self.diff_options.ignore_whitespace.into());
         app.insert("diff_ignore_case".into(), self.diff_options.ignore_case.into());
         app.insert("show_terminal".into(), self.show_terminal.into());
+        app.insert("interactive_terminal".into(), self.interactive_terminal.into());
         app.insert("auto_restart_updates".into(), self.auto_restart_updates.into());
         app.insert("terminal_lines".into(), i64::from(self.terminal_lines).into());
         app.insert("zoom".into(), (self.zoom as f64).into());
@@ -628,6 +632,7 @@ mod tests {
             file_font_size: crate::fonts::DEFAULT_FILE_SIZE,
             show_hidden: true,
             show_terminal: false,
+            interactive_terminal: true,
             auto_restart_updates: false,
             // Tested below.
             disabled_plugins: Vec::new(),
@@ -685,6 +690,9 @@ mod tests {
         assert_eq!(app("terminal_lines = 0").terminal_lines, 1);
         assert_eq!(app("terminal_lines = 99999").terminal_lines, MAX_TERMINAL_LINES);
         assert_eq!(app("terminal_lines = 'many'").terminal_lines, Settings::default().terminal_lines);
+        assert!(!app("").interactive_terminal);
+        assert!(app("interactive_terminal = true").interactive_terminal);
+        assert!(!app("interactive_terminal = 'yes'").interactive_terminal);
         assert_eq!(app("theme = 'purple'"), Settings::default());
     }
 

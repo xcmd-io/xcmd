@@ -31,40 +31,38 @@ The same icons are used for local and remote files, including Find files results
 
 ## Terminal
 
-The terminal line is below the panels; click it to type, or press `Ctrl+O`
-to expand it over the panels and press `Ctrl+O` again to restore them. The
-line can be shown or hidden with `` Ctrl+` ``, in Settings, or from the command
-palette. Shown, the terminal takes the keyboard; while it is shown but the
-list has the keyboard, `` Ctrl+` `` moves the keyboard to the terminal, and
-pressed there it hides the terminal. `Esc` in the terminal goes to the shell
-(clearing the line being typed) and gives the keyboard back to the list;
-while a full-screen program such as `vim` or `less` runs, `Esc` is only
-its own and the terminal keeps the keyboard. Unless **Capture keyboard** is on,
-clicking anywhere in a file panel gives it the keyboard back, even when it is
-already the active panel, so Up/Down move the file cursor instead of shell history.
-While the terminal is shown,
-typing in the list goes into the terminal instead of starting a quick
-search (`+`, `-`, `*` and `Space` keep their usual jobs). `` Ctrl+` `` also
-hides the expanded terminal. The expanded terminal keeps the tabs visible, the cursor line at the bottom, and reveals
-the screen above it; use the mouse wheel to browse the buffer.
+The terminal line is below the panels. By default it is a separate command
+input, with the active folder on the left: editing does not send anything to
+the shell. Press `Enter` to run a command. The shell starts on demand and is
+kept for later commands, so its variables persist. Just before each command,
+its directory is changed to the folder shown in the panel. A `cd` command
+navigates the originating panel if it is still in the same folder. A command
+submitted while another is running waits for the next prompt; at most one
+command can wait. Open the shell with `Ctrl+O` to see output or interact with
+a running program; press `Ctrl+O` again to return to the panels.
 
-Drag the gap between the panels and the terminal to make the terminal
-taller or shorter, a whole row at a time; drag it up below the tabs
-to expand the terminal. Press `Ctrl+O` to bring the panels back, or drag
-the expanded terminal's top edge, just below the tabs, down to the height
-you want. Double-click the gap, or the expanded terminal's top edge, to go
-back to one line. The height is
-remembered. A taller terminal shows that many rows, which is then also the
-shell's size, so full-screen programs fit it.
+Turn on **Interactive terminal line** in Settings to type directly into the
+shell instead. The shell starts when the line is shown, and its output appears
+there as before. Drag the gap above it to resize it by whole rows or expand
+it. A long command can temporarily grow the line while it is typed.
 
-A command that doesn't fit while you type it (a long one that wraps, or one
-of several lines) makes the terminal taller for the moment, as far as the
-panels keep their minimum, so all of it shows; it goes back to its size when
-you press Enter. This needs the shell to report its prompts, as it does for
-following folders.
+Show or hide the line with `` Ctrl+` ``, in Settings, or from the command
+palette. While shown, typing in the list goes into the command input instead
+of starting a quick search (`+`, `-`, `*` and `Space` keep their usual jobs).
+Click a panel to give its list the keyboard. In buffered mode `Esc` also
+returns the keyboard to the list without discarding the input; in interactive
+mode it goes to the shell and returns focus to the list, except in a
+full-screen program. When the list has focus, `` Ctrl+` `` focuses the
+command line; pressed there it hides it. `` Ctrl+` `` also hides the expanded
+terminal.
 
-The buttons at the terminal's top right close it, like `` Ctrl+` ``, and open it
-in a window of its own. Its shell goes with it: from then on it is a
+The expanded terminal keeps the tabs visible and shows shell output above the
+cursor; use the mouse wheel to browse its buffer. Drag its top edge down to
+restore the panels, or double-click it to return to one line.
+
+In the interactive line or expanded terminal, buttons at the top right close
+it, like `` Ctrl+` ``, and open it in a window of its own. Its shell goes with
+it: from then on it is a
 separate terminal, no longer following the panels' tabs and folders, and
 the window's keys go to it while that is the active window. The terminal
 below the panels is closed then; `` Ctrl+` `` opens a new one, which follows the
@@ -94,10 +92,11 @@ Drag with the mouse to select terminal text, including scrollback. Press
 Copying clears the selection; `Ctrl+C` without a selection still interrupts
 the running command.
 
-The terminal follows the active folder, and changing directory in the
-shell navigates the active panel. A panel change waits for a shell prompt if a
-command is running or there is unfinished input. Synchronization resumes when
-an interactive program such as Midnight Commander exits back to the prompt.
+In interactive mode the shell follows the active folder, and changing
+directory in the shell navigates the active panel. A panel change waits for a
+shell prompt if a command is running or there is unfinished input.
+Synchronization resumes when an interactive program such as Midnight
+Commander exits back to the prompt.
 Local and SSH shells keep
 their buffers when switching panels or connections. Terminal input is disabled
 at the local drives root, the SFTP connections root, and S3 or ZIP locations.

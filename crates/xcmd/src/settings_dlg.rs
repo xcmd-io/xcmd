@@ -181,6 +181,7 @@ pub struct SettingsView<'a> {
     pub font_error: Option<&'a str>,
     pub show_hidden: bool,
     pub show_terminal: bool,
+    pub interactive_terminal: bool,
     pub auto_restart_updates: bool,
     /// Plugins turned off (by key).
     pub disabled_plugins: &'a [String],
@@ -224,6 +225,7 @@ pub enum SettingsAction {
     Columns(ColumnsAction),
     /// The Editor setting was changed to this.
     SetEditor(String),
+    SetInteractiveTerminal(bool),
     UpdateChannel(crate::updater::Channel),
     UpdateCheck,
     /// Stop the update download in progress.
@@ -244,6 +246,7 @@ enum Item {
     Zoom,
     Hidden,
     Terminal,
+    InteractiveTerminal,
     Columns,
     /// Index into `COMMANDS`.
     Shortcut(usize),
@@ -301,6 +304,7 @@ fn entries() -> Vec<Entry> {
         },
         Entry { item: Item::Hidden, section: Section::Panels, title: "Show hidden files", words: "dot files system" },
         Entry { item: Item::Terminal, section: Section::Panels, title: "Show terminal line", words: "shell console command prompt" },
+        Entry { item: Item::InteractiveTerminal, section: Section::Panels, title: "Interactive terminal line", words: "shell command input buffered non-interactive" },
         Entry {
             item: Item::Columns,
             section: Section::Panels,
@@ -1544,6 +1548,14 @@ fn item(
             |ui| {
                 if switch(ui, theme, v.show_terminal, e.title).clicked() {
                     actions.push(SettingsAction::Run(CommandId::ToggleTerminal));
+                }
+            },
+        ),
+        Item::InteractiveTerminal => row(
+            ui, theme, first, e.title, "Type directly into the shell. Off: edit commands in a separate input and send them with Enter.", 40.0,
+            |ui| {
+                if switch(ui, theme, v.interactive_terminal, e.title).clicked() {
+                    actions.push(SettingsAction::SetInteractiveTerminal(!v.interactive_terminal));
                 }
             },
         ),

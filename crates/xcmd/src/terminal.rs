@@ -24,6 +24,12 @@ struct PluginPty {
     data_seen: bool,
 }
 
+struct BufferedCommand {
+    text: String,
+    path: String,
+    tab: u64,
+}
+
 #[derive(Debug)]
 struct Config;
 
@@ -345,9 +351,13 @@ pub struct LocalTerminal {
     cols: u16,
     ready: bool,
     dirty: bool,
+    closed: bool,
     pub cwd: Option<String>,
     pub pending: Option<String>,
     pub desired: Option<String>,
+    buffered: Option<BufferedCommand>,
+    buffered_running: Option<(u64, String)>,
+    buffered_completed: Option<(u64, String, String)>,
     sent: Option<String>,
     pub error: Option<String>,
     scroll: isize,
@@ -459,9 +469,13 @@ impl LocalTerminal {
             cols: 80,
             ready: false,
             dirty: false,
+            closed: false,
             cwd: None,
             pending: None,
             desired: Some(path.into()),
+            buffered: None,
+            buffered_running: None,
+            buffered_completed: None,
             sent: None,
             error: None,
             capture: Capture::default(),
@@ -608,9 +622,13 @@ impl LocalTerminal {
             cols: 80,
             ready: false,
             dirty: false,
+            closed: false,
             cwd: None,
             pending: None,
             desired: None,
+            buffered: None,
+            buffered_running: None,
+            buffered_completed: None,
             sent: None,
             error: None,
             capture: Capture::default(),
@@ -646,6 +664,7 @@ impl LocalTerminal {
                 Err(mpsc::RecvTimeoutError::Timeout) => break,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     plugin.finished = true;
+                    self.closed = true;
                     self.error = Some("Plugin shell connection closed".into());
                     break;
                 }
@@ -664,6 +683,7 @@ impl LocalTerminal {
                         _ => {
                             plugin.host.cancel(plugin.id);
                             plugin.finished = true;
+                            self.closed = true;
                             self.error = Some("Plugin sent invalid terminal output".into());
                         }
                     }
@@ -675,15 +695,18 @@ impl LocalTerminal {
                 }
                 Response::Done { .. } => {
                     plugin.finished = true;
+                    self.closed = true;
                     self.error = Some("Terminal shell exited".into());
                 }
                 Response::Error { message, .. } => {
                     plugin.finished = true;
+                    self.closed = true;
                     self.error = Some(message);
                 }
                 _ => {
                     plugin.host.cancel(plugin.id);
                     plugin.finished = true;
+                    self.closed = true;
                     self.error = Some("Plugin sent an unexpected shell response".into());
                 }
             }
@@ -706,9 +729,18 @@ impl LocalTerminal {
                     }
                     self.terminal.advance_bytes(bytes);
                 }
-                Output::End(Ok(())) => self.error = Some("Terminal shell exited".into()),
-                Output::End(Err(e)) => self.error = Some(format!("Terminal read failed: {e}")),
-                Output::WriteError(e) => self.error = Some(format!("Terminal write failed: {e}")),
+                Output::End(Ok(())) => {
+                    self.closed = true;
+                    self.error = Some("Terminal shell exited".into());
+                }
+                Output::End(Err(e)) => {
+                    self.closed = true;
+                    self.error = Some(format!("Terminal read failed: {e}"));
+                }
+                Output::WriteError(e) => {
+                    self.closed = true;
+                    self.error = Some(format!("Terminal write failed: {e}"));
+                }
             }
         }
         while let Ok(alert) = self.alerts.try_recv() {
@@ -716,6 +748,11 @@ impl LocalTerminal {
                 if self.plugin.is_none() && name == self.marker {
                     if let Some(path) = self.prompt(value) {
                         changed = Some(path);
+                    }
+                    if self.closed && self.buffered.take().is_some() {
+                        self.pending = None;
+                        let error = self.error.get_or_insert_with(|| "Terminal shell exited".into());
+                        error.push_str("; command was not run");
                     }
                 } else if self.shell == Shell::PowerShell
                     && name == format!("{}_CD", self.marker)
@@ -814,11 +851,66 @@ impl LocalTerminal {
             if self.pending.as_ref() == Some(sent) {
                 self.pending = None;
                 if !self.same_directory(sent, &path) {
-                    self.error = Some(format!("Shell could not change directory to {sent}"));
+                    let suffix = if self.buffered.take().is_some() { "; command was not run" } else { "" };
+                    self.error = Some(format!("Shell could not change directory to {sent}{suffix}"));
                 }
             }
         }
+        if sent.is_none() {
+            if let Some((tab, original)) = self.buffered_running.take() {
+                self.buffered_completed = Some((tab, original, path.clone()));
+            }
+        }
         sent.is_none().then_some(path)
+    }
+
+    pub fn queue_command(&mut self, path: String, tab: u64, text: String) -> Result<(), String> {
+        if self.buffered.is_some() {
+            return Err("A command is already waiting for the shell".into());
+        }
+        if self.dirty {
+            return Err("Finish or clear the unfinished shell input before submitting a command".into());
+        }
+        if self.closed || self.plugin.as_ref().is_some_and(|plugin| plugin.finished) {
+            return Err("Terminal shell has exited; restart the terminal".into());
+        }
+        self.pending = Some(path.clone());
+        self.buffered = Some(BufferedCommand { text, path, tab });
+        Ok(())
+    }
+
+    pub fn has_buffered_command(&self) -> bool {
+        self.buffered.is_some()
+    }
+
+    pub fn buffered_command_active(&self) -> bool {
+        self.buffered.is_some() || self.buffered_running.is_some() || self.buffered_completed.is_some()
+    }
+
+    pub fn cancel_buffered_command(&mut self) -> bool {
+        self.buffered.take().is_some()
+    }
+
+    pub fn take_buffered_completion(&mut self) -> Option<(u64, String, String)> {
+        self.buffered_completed.take()
+    }
+
+    pub fn run_buffered_command(&mut self) -> Result<(), String> {
+        if !self.ready || self.dirty || self.pending.is_some() || self.sent.is_some() {
+            return Ok(());
+        }
+        let Some(command) = self.buffered.take() else { return Ok(()) };
+        if !self.cwd.as_deref().is_some_and(|cwd| self.same_directory(cwd, &command.path)) {
+            return Err("Shell directory changed unexpectedly; command was not run".into());
+        }
+        self.input(&[
+            egui::Event::Paste(command.text),
+            egui::Event::Key {
+                key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+            },
+        ])?;
+        self.buffered_running = Some((command.tab, command.path));
+        Ok(())
     }
 
     pub fn sync(&mut self) -> Result<(), String> {
@@ -2699,6 +2791,91 @@ mod tests {
             "Timed out waiting for shell; cwd={:?}, ready={}, screen={text:?}",
             terminal.cwd, terminal.ready
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn buffered_commands_sync_directory_and_keep_shell_state() {
+        let base = tempfile::tempdir().unwrap();
+        let first = base.path().join("first folder");
+        let second = base.path().join("second folder");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let mut term = LocalTerminal::spawn_shell(
+            base.path().to_str().unwrap(), egui::Context::default(), "powershell.exe".into(),
+        ).unwrap();
+        let run = |term: &mut LocalTerminal, path: &Path, text: &str| {
+            term.queue_command(path.to_str().unwrap().to_owned(), 42, text.to_owned()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline {
+                term.poll();
+                term.sync().unwrap();
+                term.run_buffered_command().unwrap();
+                if let Some(done) = term.take_buffered_completion() { return done; }
+                if let Some(error) = &term.error { panic!("{error}"); }
+                thread::sleep(Duration::from_millis(20));
+            }
+            panic!("Timed out waiting for buffered command");
+        };
+        let first_done = run(&mut term, &first, "$global:XcmdTestValue = 'preserved'; Set-Content result.txt $PWD.Path");
+        assert_eq!(first_done.0, 42);
+        assert!(same_path(first_done.2.as_str(), first.to_str().unwrap()));
+        assert!(same_path(std::fs::read_to_string(first.join("result.txt")).unwrap().trim(), first.to_str().unwrap()));
+        let second_done = run(&mut term, &second, "Set-Content result.txt $global:XcmdTestValue");
+        assert!(same_path(&second_done.2, second.to_str().unwrap()));
+        assert_eq!(std::fs::read_to_string(second.join("result.txt")).unwrap().trim(), "preserved");
+        let cd_done = run(&mut term, &second, "Set-Location ..");
+        assert!(same_path(&cd_done.2, base.path().to_str().unwrap()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn buffered_command_is_not_run_if_directory_sync_fails() {
+        let base = tempfile::tempdir().unwrap();
+        let missing = base.path().join("missing");
+        let mut term = LocalTerminal::spawn_shell(
+            base.path().to_str().unwrap(), egui::Context::default(), "powershell.exe".into(),
+        ).unwrap();
+        term.queue_command(missing.to_string_lossy().into_owned(), 1, "Set-Content should-not-exist.txt bad".into()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            term.poll();
+            term.sync().unwrap();
+            term.run_buffered_command().unwrap();
+            if term.error.is_some() { break; }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(term.error.as_deref().is_some_and(|error| error.contains("command was not run")), "{:?}", term.error);
+        assert!(!base.path().join("should-not-exist.txt").exists());
+        assert!(!term.buffered_command_active());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn buffered_command_waits_for_a_running_command() {
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().to_str().unwrap().to_owned();
+        let mut term = LocalTerminal::spawn_shell(&path, egui::Context::default(), "powershell.exe".into()).unwrap();
+        wait_for(&mut term, |term| term.ready);
+        term.queue_command(path.clone(), 1, "Start-Sleep -Milliseconds 500; $global:XcmdQueue = 'done'".into()).unwrap();
+        term.sync().unwrap();
+        term.run_buffered_command().unwrap();
+        term.queue_command(path.clone(), 1, "Set-Content queued.txt $global:XcmdQueue".into()).unwrap();
+        assert!(term.queue_command(path, 1, "echo extra".into()).is_err());
+        assert!(!base.path().join("queued.txt").exists());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut completed = 0;
+        while Instant::now() < deadline {
+            term.poll();
+            term.sync().unwrap();
+            term.run_buffered_command().unwrap();
+            if term.take_buffered_completion().is_some() { completed += 1; }
+            if completed == 2 { break; }
+            if let Some(error) = &term.error { panic!("{error}"); }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(completed, 2);
+        assert_eq!(std::fs::read_to_string(base.path().join("queued.txt")).unwrap().trim(), "done");
     }
 
     #[cfg(windows)]

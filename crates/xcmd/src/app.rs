@@ -859,6 +859,7 @@ pub struct XcmdApp {
     plugin_terminal_errors: HashMap<(usize, String), String>,
     terminal_expanded: bool,
     terminal_focus: bool,
+    terminal_command: String,
     terminal_panel: Option<(u64, String)>,
     terminal_start_error: Option<String>,
     /// Terminals popped out into windows of their own.
@@ -1137,6 +1138,7 @@ impl XcmdApp {
             plugin_terminal_errors: HashMap::new(),
             terminal_expanded: false,
             terminal_focus: false,
+            terminal_command: String::new(),
             terminal_panel: None,
             terminal_start_error: None,
             terminal_windows: Vec::new(),
@@ -2988,7 +2990,7 @@ impl XcmdApp {
         if let Some(key) = &key {
             let path = self.panel(self.active).listing.path.clone();
             if !self.plugin_terminals.contains_key(key) && !self.plugin_terminal_errors.contains_key(key)
-                && (self.settings.show_terminal || self.terminal_expanded)
+                && ((self.settings.interactive_terminal && self.settings.show_terminal) || self.terminal_expanded)
             {
                 let host = self.hosts[key.0].as_ref().expect("selected plugin shell host").clone();
                 match crate::terminal::LocalTerminal::spawn_plugin(host, &path, ctx.clone()) {
@@ -2999,30 +3001,51 @@ impl XcmdApp {
                     }
                 }
             }
-            if let Some(terminal) = self.plugin_terminals.get_mut(key) {
-                if terminal.desired.as_deref() != Some(&path) {
-                    terminal.desired = Some(path.clone());
-                    terminal.pending = Some(path);
+            if self.settings.interactive_terminal {
+                if let Some(terminal) = self.plugin_terminals.get_mut(key) {
+                    if terminal.desired.as_deref() != Some(&path) && !terminal.has_buffered_command() {
+                        terminal.desired = Some(path.clone());
+                        terminal.pending = Some(path);
+                    }
                 }
             }
         }
         let mut changed = None;
         let mut errors = Vec::new();
+        let mut completed = Vec::new();
         for (terminal_key, terminal) in &mut self.plugin_terminals {
             let path = terminal.poll();
             if Some(terminal_key) == key.as_ref() {
-                changed = path.filter(|_| terminal.pending.is_none());
-                if let Err(error) = terminal.sync() {
-                    terminal.pending = None;
-                    errors.push(error);
+                if self.settings.interactive_terminal || self.terminal_expanded {
+                    changed = path.filter(|_| terminal.pending.is_none() && !terminal.buffered_command_active());
                 }
             }
+            if Some(terminal_key) == key.as_ref() || terminal.has_buffered_command() {
+                if let Err(error) = terminal.sync() {
+                    terminal.pending = None;
+                    let suffix = if terminal.cancel_buffered_command() { "; command was not run" } else { "" };
+                    errors.push(format!("{error}{suffix}"));
+                }
+            }
+            if let Err(error) = terminal.run_buffered_command() { errors.push(error); }
+            if let Some(done) = terminal.take_buffered_completion() { completed.push((terminal_key.0, done)); }
             if let Some(error) = terminal.error.take() { errors.push(error); }
         }
         if let Some(path) = changed {
             if self.panel(self.active).listing.path != path { self.navigate(self.active, path, None); }
         }
+        for (plugin, done) in completed { self.buffered_command_completed(plugin, done); }
         for error in errors { self.toast(error); }
+    }
+
+    fn buffered_command_completed(&mut self, plugin: usize, (tab, original, path): (u64, String, String)) {
+        for side in 0..2 {
+            let panel = self.panel(side);
+            if panel.uid == tab && panel.plugin == plugin && panel.listing.path == original && path != original {
+                self.navigate(side, path, None);
+                break;
+            }
+        }
     }
 
     fn update_local_terminal(&mut self, ctx: &egui::Context) {
@@ -3032,7 +3055,7 @@ impl XcmdApp {
             self.terminal_panel = None;
         }
         if enabled && self.terminal.is_none() && self.terminal_start_error.is_none()
-            && (self.settings.show_terminal || self.terminal_expanded)
+            && ((self.settings.interactive_terminal && self.settings.show_terminal) || self.terminal_expanded)
         {
             let path = self.panel(self.active).listing.path.clone();
             match crate::terminal::LocalTerminal::spawn(&path, ctx.clone()) {
@@ -3049,19 +3072,23 @@ impl XcmdApp {
         let missing = self.panel(self.active).listing.missing;
         if current != self.terminal_panel && !missing {
             self.terminal_panel = current.clone();
-            if let (Some((_, path)), Some(terminal)) = (&current, &mut self.terminal) {
-                terminal.pending = Some(path.clone());
+            if let (true, Some((_, path)), Some(terminal)) = (self.settings.interactive_terminal, &current, &mut self.terminal) {
+                if !terminal.has_buffered_command() { terminal.pending = Some(path.clone()); }
             }
         }
         let Some(terminal) = &mut self.terminal else { return };
         let changed = terminal.poll();
-        let path = changed.filter(|_| enabled && terminal.pending.is_none());
-        if enabled {
+        let path = changed.filter(|_| enabled && terminal.pending.is_none() && !terminal.buffered_command_active()
+            && (self.settings.interactive_terminal || self.terminal_expanded));
+        if enabled || terminal.has_buffered_command() {
             if let Err(error) = terminal.sync() {
-                terminal.error = Some(error);
                 terminal.pending = None;
+                let suffix = if terminal.cancel_buffered_command() { "; command was not run" } else { "" };
+                terminal.error = Some(format!("{error}{suffix}"));
             }
         }
+        if let Err(error) = terminal.run_buffered_command() { terminal.error = Some(error); }
+        let completed = terminal.take_buffered_completion();
         let error = terminal.error.take();
         if let Some(path) = path {
             if self.panel(self.active).listing.path != path && !missing {
@@ -3069,9 +3096,99 @@ impl XcmdApp {
                 self.navigate(self.active, path, None);
             }
         }
+        if let Some(done) = completed { self.buffered_command_completed(LOCAL, done); }
         if let Some(error) = error {
             self.toast(error);
         }
+    }
+
+    fn submit_terminal_command(&mut self, ctx: &egui::Context) {
+        if self.terminal_command.trim().is_empty() { return; }
+        if self.panel(self.active).listing.missing {
+            self.toast("Cannot run a command in a missing folder");
+            return;
+        }
+        let panel = self.panel(self.active);
+        let path = panel.listing.path.clone();
+        let tab = panel.uid;
+        let result = if self.local_terminal_enabled() {
+            if self.terminal.is_none() {
+                match crate::terminal::LocalTerminal::spawn(&path, ctx.clone()) {
+                    Ok(terminal) => {
+                        self.terminal = Some(terminal);
+                        self.terminal_start_error = None;
+                    }
+                    Err(error) => {
+                        self.toast(error);
+                        return;
+                    }
+                }
+            }
+            self.terminal.as_mut().expect("started local terminal").queue_command(path, tab, self.terminal_command.clone())
+        } else if let Some(key) = self.plugin_terminal_key() {
+            if !self.plugin_terminals.contains_key(&key) {
+                let host = self.hosts[key.0].as_ref().expect("selected plugin shell host").clone();
+                match crate::terminal::LocalTerminal::spawn_plugin(host, &path, ctx.clone()) {
+                    Ok(terminal) => {
+                        self.plugin_terminals.insert(key.clone(), terminal);
+                        self.plugin_terminal_errors.remove(&key);
+                    }
+                    Err(error) => {
+                        self.toast(error);
+                        return;
+                    }
+                }
+            }
+            self.plugin_terminals.get_mut(&key).expect("started plugin terminal")
+                .queue_command(path, tab, self.terminal_command.clone())
+        } else {
+            Err("Terminal unavailable for this location".into())
+        };
+        match result {
+            Ok(()) => {
+                self.terminal_command.clear();
+                ctx.request_repaint();
+            }
+            Err(error) => self.toast(error),
+        }
+    }
+
+    fn show_terminal_command_line(&mut self, ui: &mut egui::Ui, theme: &Theme) -> Option<TerminalAction> {
+        let height = crate::terminal::line_height(ui);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        let painter = ui.painter();
+        crate::panel::outline(painter, rect, None, theme.panel,
+            Stroke::new(1.0, if self.terminal_focus { theme.border_active } else { theme.border }));
+        let path = self.panel(self.active).display_path();
+        let font = egui::FontId::monospace(14.0);
+        let width = ui.fonts_mut(|f| f.layout_no_wrap(path.clone(), font.clone(), theme.muted).size().x);
+        let path_width = (width + 20.0).min((rect.width() * 0.45).max(1.0));
+        let path_rect = Rect::from_min_max(rect.min + vec2(1.0, 1.0), pos2(rect.left() + path_width, rect.bottom() - 1.0));
+        let round = crate::panel::PANEL_ROUND - 1.0;
+        painter.rect_filled(path_rect, egui::epaint::CornerRadiusF32 { nw: round, ne: 0.0, sw: round, se: 0.0 }, theme.bg);
+        let galley = crate::panel::elide_start(ui, &path, font.clone(), theme.muted, (path_width - 16.0).max(0.0));
+        let cut = galley.elided || galley.text() != path;
+        painter.galley(pos2(path_rect.left() + 8.0, rect.center().y - galley.size().y / 2.0 + 2.0), galley, theme.muted);
+        let path_response = ui.interact(path_rect, ui.make_persistent_id("terminal-command-path"), Sense::hover());
+        if cut {
+            path_response.on_hover_text(path);
+        }
+        let right = (rect.right() - TERMINAL_BUTTON - 12.0).max(path_rect.right());
+        let input_rect = Rect::from_min_max(pos2(path_rect.right() + 4.0, rect.top() + 3.0), pos2(right.max(path_rect.right() + 4.0), rect.bottom() - 3.0));
+        let id = egui::Id::unique("terminal-command-input");
+        let enabled = self.terminal_enabled() && !self.panel(self.active).listing.missing;
+        if self.terminal_focus && enabled { ui.memory_mut(|m| m.request_focus(id)); }
+        let response = ui.put(input_rect, egui::TextEdit::singleline(&mut self.terminal_command)
+            .id(id).font(font).text_color(theme.text).align(egui::Align2::LEFT_CENTER).frame(egui::Frame::NONE).interactive(enabled)
+            .hint_text(if enabled { "" } else { "Terminal unavailable for this location" }));
+        if response.clicked() { self.terminal_focus = true; }
+        if !self.terminal_focus && response.has_focus() { ui.memory_mut(|m| m.surrender_focus(id)); }
+        if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            self.terminal_focus = enabled;
+            self.submit_terminal_command(ui.ctx());
+            if enabled { response.request_focus(); }
+        }
+        terminal_buttons(ui, rect, &[TerminalAction::Close], (false, false), theme)
     }
 
     /// Draws the terminal `lines` rows high (None: filling the space), with
@@ -3079,6 +3196,9 @@ impl XcmdApp {
     /// `grow`: show at least this many rows, for a command that doesn't fit
     /// (the shell's size stays as `lines` makes it).
     fn show_terminal(&mut self, ui: &mut egui::Ui, lines: Option<u16>, grow: u16, theme: &Theme, attached: Option<(f32, f32)>) -> Option<TerminalAction> {
+        if !self.settings.interactive_terminal && lines.is_some() && !self.terminal_expanded {
+            return self.show_terminal_command_line(ui, theme);
+        }
         let enabled = self.terminal_enabled();
         let focused = self.terminal_focus || self.active_terminal().is_some_and(|t| t.capture.keyboard);
         let mut frame = None;
@@ -7032,7 +7152,9 @@ impl XcmdApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if self.settings.show_terminal && self.terminal_enabled() {
+        if self.settings.show_terminal && self.terminal_enabled()
+            && (self.settings.interactive_terminal || self.terminal_expanded)
+        {
             let mut captured = false;
             let mut released = false;
             let mut error = None;
@@ -7126,7 +7248,8 @@ impl XcmdApp {
         // in the list, and an open search box keeps its typing.)
         let mut typed_from = 0;
         if self.settings.show_terminal && !self.terminal_expanded && !self.terminal_focus && !self.viewer_focus
-            && self.panel(self.active).search.is_none() && self.terminal_enabled() && self.active_terminal().is_some()
+            && self.panel(self.active).search.is_none() && self.terminal_enabled()
+            && (!self.settings.interactive_terminal || self.active_terminal().is_some())
         {
             let after_alt_key = self.after_alt_key;
             if let Some(at) = ctx.input(|i| first_typed(&i.events, i.modifiers, after_alt_key)) {
@@ -7136,6 +7259,13 @@ impl XcmdApp {
             }
         }
         if self.terminal_focus && self.terminal_enabled() {
+            if !self.settings.interactive_terminal && !self.terminal_expanded {
+                if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                    self.terminal_focus = false;
+                    ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("terminal-command-input")));
+                }
+                return;
+            }
             let events = ctx.input_mut(|input| {
                 let mut events = Vec::new();
                 let mut index = 0;
@@ -7646,6 +7776,7 @@ impl XcmdApp {
             font_error: self.font_error.as_deref(),
             show_hidden: self.show_hidden,
             show_terminal: self.settings.show_terminal,
+            interactive_terminal: self.settings.interactive_terminal,
             auto_restart_updates: self.settings.auto_restart_updates,
             disabled_plugins: &self.settings.disabled_plugins,
             zoom: ctx.zoom_factor(),
@@ -7701,6 +7832,16 @@ impl XcmdApp {
                 SettingsAction::SetEditor(editor) => {
                     self.settings.editor = editor;
                     self.mark_settings_dirty();
+                }
+                SettingsAction::SetInteractiveTerminal(interactive) => {
+                    self.settings.interactive_terminal = interactive;
+                    self.settings.save();
+                    self.terminal_panel = None;
+                    for terminal in self.plugin_terminals.values_mut() { terminal.desired = None; }
+                    if let Some(terminal) = self.active_terminal() {
+                        terminal.capture.keyboard = false;
+                        terminal.capture.mouse = false;
+                    }
                 }
                 SettingsAction::UpdateChannel(channel) => self.updater.select(channel, ctx),
                 SettingsAction::UpdateCheck => self.updater.start_check(ctx),
@@ -8469,10 +8610,10 @@ impl eframe::App for XcmdApp {
             if fits > 1 && crate::terminal::height_for_lines(ui, fits) > room {
                 fits -= 1;
             }
-            let lines = self.settings.terminal_lines.min(fits).max(1);
+            let lines = if self.settings.interactive_terminal { self.settings.terminal_lines.min(fits).max(1) } else { 1 };
             // A command being typed that doesn't fit: shown whole for now,
             // as far as there is room; back to the set size on Enter.
-            let grow = if self.terminal_enabled() { self.active_terminal().map_or(1, |t| t.command_rows()) } else { 1 };
+            let grow = if self.settings.interactive_terminal && self.terminal_enabled() { self.active_terminal().map_or(1, |t| t.command_rows()) } else { 1 };
             let grow = grow.min(fits).max(1);
             // Exactly the terminal's height and the margins (2 + 2).
             let height = crate::terminal::height_for_lines(ui, lines.max(grow)) + 4.0;
@@ -8481,7 +8622,9 @@ impl eframe::App for XcmdApp {
                 .show(ui, |ui| self.show_terminal(ui, Some(lines), grow, &theme, None));
             terminal_action = shown.inner;
             let top = shown.response.rect.top();
-            terminal_grip = Some(Rect::from_min_max(pos2(region.left(), top - 4.0), pos2(region.right(), top + 4.0)));
+            if self.settings.interactive_terminal {
+                terminal_grip = Some(Rect::from_min_max(pos2(region.left(), top - 4.0), pos2(region.right(), top + 4.0)));
+            }
         }
         if self.terminal_expanded {
             // The expanded terminal's top edge, under the tabs (the central
@@ -9441,6 +9584,7 @@ mod key_tests {
         let hosts = [Some(fixture_host("local")), Some(fixture_host("shell-fixture")), None];
         let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
         app.settings.show_terminal = true;
+        app.settings.interactive_terminal = true;
         fn wait(app: &mut XcmdApp, ctx: &egui::Context, key: &str, path: &str) {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
@@ -9510,6 +9654,38 @@ mod key_tests {
         }
         assert!(app.hosts[S3].is_none());
         assert!(app.plugin_terminals.is_empty(), "Shells must not outlive their plugin instance");
+    }
+
+    #[test]
+    fn buffered_remote_commands_start_on_demand_and_sync_before_each_command() {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), Some(fixture_host("shell-fixture")), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        let key = (S3, "opaque:first".to_owned());
+        let wait = |app: &mut XcmdApp, ready: &dyn Fn(&XcmdApp) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                app.process_events();
+                app.update_terminal(&ctx);
+                if ready(app) { return; }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("Timed out waiting for remote buffered command");
+        };
+        app.navigate_plugin(0, 0, S3, "/first/start".into(), None, None);
+        wait(&mut app, &|app| app.plugin_terminal_key().as_ref() == Some(&key));
+        assert!(app.plugin_terminals.is_empty());
+        app.terminal_command = "echo first".into();
+        app.submit_terminal_command(&ctx);
+        wait(&mut app, &|app| app.plugin_terminals.get(&key)
+            .is_some_and(|t| !t.buffered_command_active() && t.cwd.as_deref() == Some("/first/start")));
+        app.navigate(0, "/first/next".into(), None);
+        wait(&mut app, &|app| app.panel(0).listing.path == "/first/next" && app.plugin_terminal_key().as_ref() == Some(&key));
+        assert_eq!(app.plugin_terminals[&key].cwd.as_deref(), Some("/first/start"), "navigation alone must not change the shell directory");
+        app.terminal_command = "echo second".into();
+        app.submit_terminal_command(&ctx);
+        wait(&mut app, &|app| app.plugin_terminals.get(&key)
+            .is_some_and(|t| !t.buffered_command_active() && t.cwd.as_deref() == Some("/first/next")));
     }
 
     #[test]
@@ -10154,6 +10330,109 @@ mod key_tests {
 
     #[cfg(windows)]
     #[test]
+    fn buffered_terminal_edits_before_starting_the_shell() {
+        let ctx = egui::Context::default();
+        let mut app = XcmdApp::with_hosts(
+            &ctx, Settings::default(), Restorer::new(None, false),
+            [Some(fixture_host("local")), None, None], [None, None, None],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        app.panel_mut(0).listing.path = dir.path().to_str().unwrap().to_owned();
+        let frame = |app: &mut XcmdApp, events| {
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 120.0))),
+                events, ..Default::default()
+            }, |ui| {
+                app.handle_keys(&ctx);
+                app.show_terminal(ui, Some(1), 1, &Theme::dark(), None);
+            }).drop_without_applying_deltas();
+        };
+        frame(&mut app, vec![]);
+        app.update_terminal(&ctx);
+        assert!(app.terminal.is_none(), "showing the input must not start a shell");
+        frame(&mut app, vec![egui::Event::Text("echo buffered".into())]);
+        assert_eq!(app.terminal_command, "echo buffered");
+        assert!(app.terminal_focus, "typing in the list focuses the command input");
+        assert!(app.terminal.is_none(), "typing must not start a shell");
+        frame(&mut app, vec![egui::Event::Key {
+            key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+        }]);
+        assert!(app.terminal.is_some(), "Enter starts the shell");
+        assert!(app.terminal_command.is_empty());
+        assert!(!app.terminal_expanded);
+    }
+
+    #[test]
+    fn buffered_terminal_path_respects_rounded_border_and_alignment() {
+        let ctx = egui::Context::default();
+        let mut app = XcmdApp::with_hosts(
+            &ctx, Settings::default(), Restorer::new(None, false),
+            [Some(fixture_host("local")), None, None], [None, None, None],
+        );
+        let path = "/example/folder";
+        app.panel_mut(0).listing.path = path.into();
+        let theme = Theme::light();
+        let output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 120.0))),
+            ..Default::default()
+        }, |ui| { app.show_terminal_command_line(ui, &theme); });
+        let background = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(shape) if shape.fill == theme.bg && shape.corner_radius.nw > 0 => Some(shape.clone()),
+            _ => None,
+        });
+        let border = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(shape) if shape.stroke.color == theme.border && shape.corner_radius.nw > 0 => Some(shape.clone()),
+            _ => None,
+        });
+        let text = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == path => Some((text.pos.y, text.galley.size().y)),
+            _ => None,
+        });
+        output.drop_without_applying_deltas();
+        let background = background.expect("path background");
+        let border = border.expect("terminal border");
+        let (text_y, text_height) = text.expect("path text");
+        assert_eq!(background.corner_radius.nw, border.corner_radius.nw - 1);
+        assert_eq!(background.corner_radius.sw, border.corner_radius.sw - 1);
+        assert_eq!(background.corner_radius.ne, 0);
+        assert!(background.rect.left() > border.rect.left() && background.rect.top() > border.rect.top());
+        assert!(background.rect.bottom() < border.rect.bottom());
+        assert!(text_y + text_height / 2.0 > border.rect.center().y + 1.0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn buffered_cd_navigates_only_the_originating_unchanged_panel() {
+        let ctx = egui::Context::default();
+        let mut app = XcmdApp::with_hosts(
+            &ctx, Settings::default(), Restorer::new(None, false),
+            [Some(fixture_host("local")), None, None], [None, None, None],
+        );
+        finish_requests(&mut app);
+        let base = tempfile::tempdir().unwrap();
+        let child = base.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        let base_path = base.path().to_str().unwrap().to_owned();
+        app.panel_mut(0).listing.path = base_path.clone();
+        app.terminal_command = "Set-Location -LiteralPath 'child'".into();
+        app.submit_terminal_command(&ctx);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            app.update_terminal(&ctx);
+            app.process_events();
+            if app.panel(0).listing.path == child.to_str().unwrap() { break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(app.panel(0).listing.path, child.to_str().unwrap());
+
+        let tab = app.panel(0).uid;
+        app.panel_mut(0).listing.path = base_path.clone();
+        app.buffered_command_completed(LOCAL, (tab, child.to_str().unwrap().into(), child.join("other").to_string_lossy().into_owned()));
+        assert_eq!(app.panel(0).listing.path, base_path, "a later panel navigation must not be overwritten");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn terminal_capture_buttons_and_keyboard_escape() {
         let ctx = egui::Context::default();
         let mut app = XcmdApp::with_hosts(
@@ -10163,6 +10442,7 @@ mod key_tests {
         let dir = tempfile::tempdir().unwrap();
         app.panel_mut(0).listing.path = dir.path().to_str().unwrap().to_owned();
         app.settings.show_terminal = true;
+        app.settings.interactive_terminal = true;
         app.terminal = Some(crate::terminal::LocalTerminal::spawn_shell(
             dir.path().to_str().unwrap(), ctx.clone(), "powershell.exe".into(),
         ).unwrap());
