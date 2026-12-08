@@ -168,6 +168,10 @@ const NOT_FOUND: u16 = 404;
 /// release made, only prereleases): not a failure.
 pub const NO_RELEASES: &str = "Nothing has been published on this channel yet";
 
+/// What a download says when the release it was checked against has since
+/// been replaced on GitHub: the cached release is stale.
+const GONE: &str = "The update's file is no longer on GitHub";
+
 fn check(channel: Channel) -> Result<Release, String> {
     let endpoint = match channel {
         Channel::Release => "https://api.github.com/repos/xcmd-io/xcmd/releases/latest",
@@ -482,6 +486,17 @@ impl Updater {
         }
     }
 
+    /// The cached release's file was replaced by a newer build: forget it
+    /// so `poll` checks again at once (the check saves what it finds),
+    /// rather than retrying a file that will never come back.
+    fn forget_release(&mut self) {
+        self.release = None;
+        self.failure = None;
+        self.config.remove("release");
+        self.config.remove("checked");
+        self.status = "The update was replaced by a newer one; checking again…".into();
+    }
+
     pub fn available(&self) -> bool {
         self.release.is_some()
     }
@@ -678,6 +693,7 @@ impl Updater {
                     self.prepared = Some(prepared);
                     downloaded = true;
                 }
+                Event::Downloaded(_, Err(error)) if error == GONE => self.forget_release(),
                 Event::Downloaded(_, Err(error)) => {
                     self.status = format!("Update download failed: {error}");
                     self.failure = Some(self.status.clone());
@@ -912,7 +928,7 @@ fn prepare(exe: &Path, exe_hash: &str, release: Release, progress: &Progress) ->
         .tempdir_in(parent)
         .map_err(|e| format!("Cannot stage update in {}: {e}", parent.display()))?;
     let response = request(&release.url)
-        .map_err(|e| if e == NO_RELEASES { "The update's file is no longer on GitHub".to_owned() } else { e })?;
+        .map_err(|e| if e == NO_RELEASES { GONE.to_owned() } else { e })?;
     if let Some(len) = response.header("Content-Length").and_then(|v| v.trim().parse::<u64>().ok()) {
         progress.total.store(len, Ordering::Relaxed);
     }
@@ -1502,6 +1518,24 @@ mod tests {
         output.drop_without_applying_deltas();
         assert!(!updater.downloaded());
         assert_eq!(updater.status, "Update download failed: digest mismatch");
+    }
+
+    #[test]
+    fn a_replaced_update_file_is_forgotten_and_checked_again() {
+        let mut updater = Updater::disabled();
+        updater.config.insert("checked".into(), (now() as i64).into());
+        updater.config.insert("release".into(), "{}".into());
+        updater.release = Some(Release {
+            channel: Channel::Prerelease,
+            name: "xcmd-1.2.0-x.zip".into(),
+            digest: "0".repeat(64),
+            url: String::new(),
+        });
+        updater.forget_release();
+        assert!(!updater.available());
+        assert!(updater.failure.is_none());
+        assert!(updater.config.get("release").is_none());
+        assert_eq!(check_wait(updater.last_checked().unwrap_or(0), now()), 0);
     }
 
     #[test]
