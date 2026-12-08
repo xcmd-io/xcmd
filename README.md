@@ -22,6 +22,13 @@ show or hide hidden files, light and dark themes. Now also: create folders,
 rename and delete items, select several items, copy and move, open files,
 search and filter, find files.
 
+File icons use pictograms and type-associated colors for common document,
+image, media, archive, executable, source-code and configuration formats.
+Some formats, including Word, Excel, Rust, C/C++ and Python, have their own
+symbols; related formats can share an icon. Colors adjust for the theme.
+Other files use a generic icon; folders and ZIP archives keep their own icons.
+The same icons are used for local and remote files, including Find files results.
+
 ## Terminal
 
 The terminal line is below the panels; click it to type, or press `Ctrl+O`

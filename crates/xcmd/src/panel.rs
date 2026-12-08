@@ -2907,10 +2907,257 @@ pub fn folder_icon(p: &Painter, c: Pos2, color: Color32, edge: Option<Color32>) 
 pub(crate) fn item_icon(p: &Painter, c: Pos2, theme: &Theme, name: &str, is_dir: bool) {
     if is_dir {
         folder_icon(p, c, theme.folder, theme.folder_edge);
-    } else if crate::app::is_zip_file(name) {
+    } else if crate::app::is_zip_file(name.rsplit(['/', '\\']).next().unwrap_or(name)) {
         zip_icon(p, c, theme.accent);
+    } else if let Some(icon) = file_type_icon(name) {
+        type_icon(p, c, theme, icon, file_type_color(name, theme));
     } else {
         file_icon(p, c, theme.file_icon);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileTypeIcon {
+    Archive, Text, Word, Pdf, Spreadsheet, Excel, Presentation, Image, VectorImage, Audio, Video,
+    Code, Rust, C, Cpp, Python, Data, Settings, Terminal, Application, Database,
+}
+
+fn file_type_icon(name: &str) -> Option<FileTypeIcon> {
+    use FileTypeIcon::*;
+    let (_, ext) = split_ext(name, false);
+    let ext = ext.to_ascii_lowercase();
+    match ext.as_str() {
+        "7z" | "bz2" | "gz" | "rar" | "tar" | "tgz" | "txz" | "xz" => Some(Archive),
+        "doc" | "docx" => Some(Word),
+        "epub" | "md" | "odt" | "rtf" | "txt" => Some(Text),
+        "pdf" => Some(Pdf),
+        "xls" | "xlsx" => Some(Excel),
+        "csv" | "ods" => Some(Spreadsheet),
+        "odp" | "ppt" | "pptx" => Some(Presentation),
+        "avif" | "bmp" | "gif" | "ico" | "jpeg" | "jpg" | "png" | "tif" | "tiff" | "webp" => Some(Image),
+        "svg" => Some(VectorImage),
+        "aac" | "flac" | "m4a" | "mp3" | "ogg" | "opus" | "wav" => Some(Audio),
+        "avi" | "m4v" | "mkv" | "mov" | "mp4" | "webm" => Some(Video),
+        "rs" => Some(Rust),
+        "c" | "h" => Some(C),
+        "cc" | "cpp" | "hpp" => Some(Cpp),
+        "py" => Some(Python),
+        "cs" | "css" | "go" | "html" | "java" | "js" | "jsx" | "kt" |
+        "php" | "rb" | "smithy" | "swift" | "ts" | "tsx" => Some(Code),
+        "json" | "xml" | "yaml" | "yml" => Some(Data),
+        "ini" | "lock" | "toml" => Some(Settings),
+        "bat" | "cmd" | "ps1" | "sh" => Some(Terminal),
+        "com" | "dll" | "exe" | "msi" => Some(Application),
+        "db" | "sqlite" | "sqlite3" | "sql" => Some(Database),
+        _ => None,
+    }
+}
+
+fn file_type_color(name: &str, theme: &Theme) -> Color32 {
+    let (_, ext) = split_ext(name, false);
+    let color = match ext.to_ascii_lowercase().as_str() {
+        "doc" | "docx" => (43, 87, 154),
+        "xls" | "xlsx" => (33, 115, 70),
+        "ppt" | "pptx" => (196, 62, 28),
+        "pdf" => (204, 42, 42),
+        "odt" => (46, 118, 167), "ods" => (60, 139, 86), "odp" => (205, 112, 38),
+        "txt" => (104, 119, 132), "md" => (65, 110, 169), "rtf" => (86, 139, 140), "epub" => (153, 94, 146),
+        "csv" => (65, 142, 113),
+        "png" => (144, 82, 176), "jpg" | "jpeg" => (48, 132, 113), "gif" => (191, 83, 132),
+        "svg" => (201, 140, 27), "webp" => (39, 139, 161), "bmp" => (91, 123, 170),
+        "ico" => (103, 105, 179), "avif" => (169, 91, 137), "tif" | "tiff" => (110, 138, 72),
+        "mp3" => (176, 76, 148), "wav" => (73, 125, 186), "flac" => (118, 100, 177),
+        "ogg" | "opus" => (170, 105, 67), "aac" | "m4a" => (181, 79, 111),
+        "mp4" | "m4v" => (196, 90, 77), "mkv" => (124, 91, 173), "mov" => (61, 127, 176),
+        "avi" => (100, 145, 86), "webm" => (78, 141, 130),
+        "rs" => (183, 83, 35), "c" | "h" => (77, 120, 170), "cc" | "cpp" | "hpp" => (0, 89, 156),
+        "cs" => (126, 67, 161), "py" => (55, 116, 167), "js" | "jsx" => (183, 143, 24),
+        "ts" | "tsx" => (49, 120, 198), "go" => (0, 144, 169), "java" => (191, 88, 52),
+        "html" => (209, 99, 43), "css" => (51, 117, 190), "kt" => (151, 91, 186),
+        "php" => (109, 111, 176), "rb" => (190, 53, 53), "swift" => (225, 107, 46),
+        "smithy" => (172, 111, 43),
+        "json" => (172, 137, 39), "xml" => (204, 116, 43), "yaml" | "yml" => (175, 76, 89),
+        "toml" => (150, 100, 75), "ini" => (104, 126, 146), "lock" => (147, 120, 65),
+        "sh" | "bat" | "cmd" => (91, 143, 86), "ps1" => (54, 105, 173),
+        "exe" | "com" | "msi" => (83, 111, 177), "dll" => (123, 104, 164),
+        "db" | "sqlite" | "sqlite3" | "sql" => (49, 127, 158),
+        "7z" => (125, 91, 153), "rar" => (159, 99, 151), "tar" => (165, 118, 69),
+        "gz" | "tgz" => (180, 119, 55), "xz" | "txz" => (91, 130, 157), "bz2" => (133, 134, 72),
+        _ => return theme.file_icon,
+    };
+    icon_contrast_color(Color32::from_rgb(color.0, color.1, color.2), theme)
+}
+
+fn icon_contrast_color(color: Color32, theme: &Theme) -> Color32 {
+    use std::{cell::RefCell, collections::HashMap};
+    use crate::theme::{contrast, fix_contrast, over};
+
+    type Cache = Option<([Color32; 4], HashMap<Color32, Color32>)>;
+    // Contrast adjustment is expensive; reuse it while the theme surfaces are unchanged.
+    thread_local! {
+        static CACHE: RefCell<Cache> = const { RefCell::new(None) };
+    }
+    let surfaces = [theme.panel, over(theme.selection, theme.panel), over(theme.selection_inactive, theme.panel), theme.file_icon];
+    CACHE.with_borrow_mut(|cache| {
+        let (cached_surfaces, colors) = cache.get_or_insert_with(|| (surfaces, HashMap::new()));
+        if *cached_surfaces != surfaces {
+            *cached_surfaces = surfaces;
+            colors.clear();
+        }
+        *colors.entry(color).or_insert_with(|| {
+            let mut adjusted = color;
+            for _ in 0..2 {
+                for &surface in &surfaces[..3] {
+                    adjusted = fix_contrast(adjusted, surface, 3.1);
+                }
+            }
+            if surfaces[..3].iter().all(|&surface| contrast(adjusted, surface) >= 3.0) {
+                adjusted
+            } else {
+                theme.file_icon
+            }
+        })
+    })
+}
+
+fn type_icon(p: &Painter, c: Pos2, theme: &Theme, icon: FileTypeIcon, color: Color32) {
+    use FileTypeIcon::*;
+    let ink = Stroke::new(1.3, theme.file_icon);
+    let accent = Stroke::new(1.3, color);
+    let line = |points: &[(f32, f32)], stroke| {
+        p.add(Shape::line(points.iter().map(|&(x, y)| c + vec2(x, y)).collect(), stroke));
+    };
+    let box_at = |size| Rect::from_center_size(c, size);
+    match icon {
+        Archive => zip_icon(p, c, color),
+        Text | Word | Pdf => {
+            line(&[(-5.0, -6.5), (2.0, -6.5), (5.0, -3.5), (5.0, 6.5), (-5.0, 6.5), (-5.0, -6.5)], ink);
+            line(&[(2.0, -6.5), (2.0, -3.5), (5.0, -3.5)], ink);
+            if icon == Word {
+                line(&[(-3.0, -1.5), (-2.0, 3.5), (-0.5, 0.0), (1.0, 3.5), (2.5, -1.5)], accent);
+            } else if icon == Pdf {
+                line(&[(-3.0, 3.5), (-1.0, 1.0), (0.5, -2.0), (1.5, 1.0), (3.0, 3.5), (-3.0, 3.5)], accent);
+            } else {
+                for y in [-1.0, 1.5, 4.0] {
+                    p.line_segment([c + vec2(-3.0, y), c + vec2(2.5, y)], accent);
+                }
+            }
+        }
+        Spreadsheet | Excel => {
+            p.rect_stroke(box_at(vec2(12.0, 13.0)), 1.0, ink, egui::StrokeKind::Middle);
+            if icon == Excel {
+                p.line_segment([c + vec2(0.0, -6.0), c + vec2(0.0, 6.0)], accent);
+                for y in [-2.0, 2.0] {
+                    p.line_segment([c + vec2(0.0, y), c + vec2(5.5, y)], accent);
+                }
+                p.line_segment([c + vec2(-5.0, -3.0), c + vec2(-1.0, 3.0)], accent);
+                p.line_segment([c + vec2(-1.0, -3.0), c + vec2(-5.0, 3.0)], accent);
+            } else {
+                for x in [-2.0, 2.0] {
+                    p.line_segment([c + vec2(x, -6.0), c + vec2(x, 6.0)], accent);
+                }
+                for y in [-2.0, 2.0] {
+                    p.line_segment([c + vec2(-5.5, y), c + vec2(5.5, y)], accent);
+                }
+            }
+        }
+        Presentation => {
+            p.rect_stroke(Rect::from_center_size(c + vec2(0.0, -1.5), vec2(13.0, 9.0)), 1.0, ink, egui::StrokeKind::Middle);
+            line(&[(-3.5, 1.0), (-1.0, -2.0), (1.0, -0.5), (3.5, -4.0)], accent);
+            line(&[(0.0, 3.0), (0.0, 5.5), (-3.0, 6.5)], ink);
+            p.line_segment([c + vec2(0.0, 5.5), c + vec2(3.0, 6.5)], ink);
+        }
+        Image => {
+            p.rect_stroke(box_at(vec2(13.0, 11.0)), 1.5, ink, egui::StrokeKind::Middle);
+            p.circle_filled(c + vec2(3.0, -2.5), 1.2, color);
+            line(&[(-5.5, 4.5), (-2.0, 0.0), (0.0, 2.0), (1.5, 0.5), (5.5, 4.5)], accent);
+        }
+        VectorImage => {
+            line(&[(-5.0, 4.0), (-3.0, -3.0), (3.0, -3.0), (5.0, 4.0)], accent);
+            for (x, y) in [(-5.0, 4.0), (-3.0, -3.0), (3.0, -3.0), (5.0, 4.0)] {
+                p.circle_stroke(c + vec2(x, y), 1.5, ink);
+            }
+        }
+        Audio => {
+            line(&[(-1.5, 3.5), (-1.5, -4.5), (4.0, -6.0), (4.0, 1.5)], ink);
+            p.line_segment([c + vec2(-1.5, -2.0), c + vec2(4.0, -3.5)], accent);
+            p.circle_filled(c + vec2(-3.0, 4.0), 2.0, color);
+            p.circle_filled(c + vec2(2.5, 2.0), 2.0, color);
+        }
+        Video => {
+            p.rect_stroke(box_at(vec2(13.0, 11.0)), 1.5, ink, egui::StrokeKind::Middle);
+            p.add(Shape::convex_polygon(
+                vec![c + vec2(-2.0, -3.5), c + vec2(4.0, 0.0), c + vec2(-2.0, 3.5)],
+                color, Stroke::NONE,
+            ));
+        }
+        Code => {
+            line(&[(-3.0, -4.0), (-6.0, 0.0), (-3.0, 4.0)], ink);
+            line(&[(3.0, -4.0), (6.0, 0.0), (3.0, 4.0)], ink);
+            p.line_segment([c + vec2(1.5, -6.0), c + vec2(-1.5, 6.0)], accent);
+        }
+        Rust => {
+            let points = (0..24).map(|i| {
+                let angle = i as f32 * std::f32::consts::TAU / 24.0;
+                let radius = if i % 3 == 0 { 6.5 } else { 5.2 };
+                c + vec2(angle.cos(), angle.sin()) * radius
+            }).collect();
+            p.add(Shape::closed_line(points, accent));
+            line(&[(-2.0, 3.0), (-2.0, -3.0), (1.0, -3.0), (2.0, -2.0), (2.0, -0.5), (-2.0, -0.5)], ink);
+            p.line_segment([c + vec2(0.0, -0.5), c + vec2(2.5, 3.0)], ink);
+        }
+        C | Cpp => {
+            line(&[(-3.0, -6.0), (3.0, -6.0), (6.0, 0.0), (3.0, 6.0), (-3.0, 6.0), (-6.0, 0.0), (-3.0, -6.0)], accent);
+            line(&[(0.0, -3.0), (-2.0, -3.0), (-3.5, -1.5), (-3.5, 1.5), (-2.0, 3.0), (0.0, 3.0)], ink);
+            if icon == Cpp {
+                for x in [1.5, 4.0] {
+                    p.line_segment([c + vec2(x - 0.8, 0.0), c + vec2(x + 0.8, 0.0)], ink);
+                    p.line_segment([c + vec2(x, -0.8), c + vec2(x, 0.8)], ink);
+                }
+            }
+        }
+        Python => {
+            let yellow = Stroke::new(1.8, icon_contrast_color(Color32::from_rgb(210, 164, 40), theme));
+            let blue = Stroke::new(1.8, color);
+            line(&[(4.0, -4.5), (1.5, -5.5), (-2.5, -5.5), (-3.5, -4.0), (-3.5, -1.0), (2.0, -1.0), (3.5, 0.0)], blue);
+            line(&[(-4.0, 4.5), (-1.5, 5.5), (2.5, 5.5), (3.5, 4.0), (3.5, 1.0), (-2.0, 1.0), (-3.5, 0.0)], yellow);
+        }
+        Data => {
+            line(&[(-3.5, -6.0), (-5.0, -6.0), (-5.0, -2.0), (-6.5, 0.0), (-5.0, 2.0), (-5.0, 6.0), (-3.5, 6.0)], ink);
+            line(&[(3.5, -6.0), (5.0, -6.0), (5.0, -2.0), (6.5, 0.0), (5.0, 2.0), (5.0, 6.0), (3.5, 6.0)], ink);
+            for y in [-3.0, 0.0, 3.0] {
+                p.circle_filled(c + vec2(0.0, y), 1.0, color);
+            }
+        }
+        Settings => {
+            p.circle_stroke(c, 4.1, accent);
+            p.circle_stroke(c, 1.5, ink);
+            for i in 0..8 {
+                let angle = i as f32 * std::f32::consts::TAU / 8.0;
+                let direction = vec2(angle.cos(), angle.sin());
+                p.line_segment([c + direction * 4.2, c + direction * 6.3], accent);
+            }
+        }
+        Terminal => {
+            p.rect_stroke(box_at(vec2(13.0, 11.0)), 1.5, ink, egui::StrokeKind::Middle);
+            line(&[(-4.0, -2.5), (-1.0, 0.0), (-4.0, 2.5)], accent);
+            p.line_segment([c + vec2(0.5, 3.0), c + vec2(4.5, 3.0)], accent);
+        }
+        Application => {
+            p.rect_stroke(box_at(vec2(13.0, 11.0)), 1.5, ink, egui::StrokeKind::Middle);
+            p.line_segment([c + vec2(-6.0, -2.5), c + vec2(6.0, -2.5)], ink);
+            p.add(Shape::convex_polygon(
+                vec![c + vec2(-1.5, -1.0), c + vec2(3.0, 1.5), c + vec2(-1.5, 4.0)],
+                color, Stroke::NONE,
+            ));
+        }
+        Database => {
+            p.add(Shape::ellipse_stroke(c + vec2(0.0, -4.0), vec2(5.5, 2.5), ink));
+            p.line_segment([c + vec2(-5.5, -4.0), c + vec2(-5.5, 4.0)], ink);
+            p.line_segment([c + vec2(5.5, -4.0), c + vec2(5.5, 4.0)], ink);
+            line(&[(-5.5, 0.0), (-4.0, 1.5), (0.0, 2.0), (4.0, 1.5), (5.5, 0.0)], accent);
+            line(&[(-5.5, 4.0), (-4.0, 5.5), (0.0, 6.0), (4.0, 5.5), (5.5, 4.0)], ink);
+        }
     }
 }
 
@@ -3284,6 +3531,148 @@ mod tests {
             assert_eq!(has_zip_icon, name == "archive.ZIP", "{name}");
         }
         output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn file_type_icons_recognize_extensions_in_names_and_paths() {
+        use FileTypeIcon::*;
+        for (name, expected) in [
+            ("photo.JPG", Some(Image)),
+            ("src.d\\main.rs", Some(Rust)),
+            ("/src.d/main.smithy", Some(Code)),
+            ("report.pdf", Some(Pdf)),
+            ("song.mp3", Some(Audio)),
+            ("archive.tar.gz", Some(Archive)),
+            (".config.toml", Some(Settings)),
+            ("drawing.svg", Some(VectorImage)),
+            ("sheet.xlsx", Some(Excel)),
+            ("letter.DOCX", Some(Word)),
+            ("main.CPP", Some(Cpp)),
+            ("program.c", Some(C)),
+            ("script.py", Some(Python)),
+            ("clip.mp4", Some(Video)),
+            ("/folder.txt/.pdf", None),
+            ("README", None),
+            ("report.pdf.bak", None),
+            ("report.", None),
+        ] {
+            assert_eq!(file_type_icon(name), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn file_type_colors_distinguish_formats_and_remain_readable() {
+        use crate::theme::{contrast, over, ThemeId};
+
+        for id in ThemeId::ALL {
+            let theme = id.palette();
+            let surfaces = [theme.panel, over(theme.selection, theme.panel), over(theme.selection_inactive, theme.panel)];
+            for name in [
+                "letter.docx", "table.xlsx", "slides.pptx", "photo.png", "photo.jpg", "song.mp3", "song.wav",
+                "main.rs", "main.cpp", "script.py", "script.js", "script.ts", "config.toml", "data.json",
+            ] {
+                let color = file_type_color(name, &theme);
+                for surface in surfaces {
+                    assert!(contrast(color, surface) >= 3.0, "{id:?} {name}: {color:?} on {surface:?}");
+                }
+            }
+            for (a, b) in [("photo.png", "photo.jpg"), ("song.mp3", "song.wav"), ("script.js", "script.ts"), ("letter.docx", "table.xlsx")] {
+                assert_ne!(file_type_color(a, &theme), file_type_color(b, &theme), "{id:?}: {a}, {b}");
+            }
+            let word = file_type_color("letter.docx", &theme);
+            let excel = file_type_color("table.xlsx", &theme);
+            assert!(word.b() > word.r() && word.b() > word.g(), "{id:?}: Word should be blue");
+            assert!(excel.g() > excel.r() && excel.g() > excel.b(), "{id:?}: Excel should be green");
+            assert_eq!(file_type_color("LETTER.DOCX", &theme), file_type_color("letter.docx", &theme));
+        }
+    }
+
+    #[test]
+    fn familiar_formats_have_distinct_shapes_not_just_colors() {
+        let theme = Theme::light();
+        let ctx = egui::Context::default();
+        for (first, second) in [
+            (FileTypeIcon::Word, FileTypeIcon::Text),
+            (FileTypeIcon::Excel, FileTypeIcon::Spreadsheet),
+            (FileTypeIcon::Rust, FileTypeIcon::Code),
+            (FileTypeIcon::Cpp, FileTypeIcon::C),
+            (FileTypeIcon::Python, FileTypeIcon::Code),
+        ] {
+            let render = |icon| {
+                let output = ctx.run_ui(Default::default(), |ui| {
+                    type_icon(ui.painter(), pos2(100.0, 100.0), &theme, icon, theme.file_icon);
+                });
+                let shapes: Vec<_> = output.shapes.iter().map(|clipped| clipped.shape.clone()).collect();
+                output.drop_without_applying_deltas();
+                shapes
+            };
+            assert_ne!(render(first), render(second), "{first:?} and {second:?}");
+        }
+    }
+
+    #[test]
+    fn file_type_icons_are_graphical_and_visibly_distinct() {
+        for theme in [Theme::light(), Theme::dark()] {
+            let ctx = egui::Context::default();
+            let mut icons = Vec::new();
+            for name in [
+                "archive.rar", "notes.txt", "report.pdf", "sheet.xlsx", "slides.pptx", "photo.jpg", "photo.png", "drawing.svg",
+                "song.mp3", "song.wav", "clip.mp4", "main.rs", "script.js", "script.ts", "data.json", "settings.toml",
+                "script.sh", "app.exe", "data.db", "unknown.xyz",
+            ] {
+                let output = ctx.run_ui(Default::default(), |ui| {
+                    item_icon(ui.painter(), pos2(100.0, 100.0), &theme, name, false);
+                });
+                let shapes: Vec<_> = output.shapes.iter().map(|clipped| clipped.shape.clone()).collect();
+                output.drop_without_applying_deltas();
+                assert!(!shapes.iter().any(|shape| matches!(shape, Shape::Text(_))), "{name}");
+                assert!(icons.iter().all(|other| other != &shapes), "{name} has a duplicate icon");
+                icons.push(shapes);
+            }
+        }
+    }
+
+    #[test]
+    fn file_type_icons_are_drawn_with_separate_extension_column() {
+        let columns = Arc::new(Columns::new(vec![
+            ColumnDef::new("name", "Name", ColumnType::Name),
+            ColumnDef::new("ext", "Ext", ColumnType::Ext),
+        ]));
+        let mut listing = Listing::new("/x".to_owned(), None, Sort::default(), true, columns);
+        listing.apply_items(
+            [("photo.JPG", Kind::File), ("report.pdf", Kind::File), ("folder.pdf", Kind::Dir), ("unknown.xyz", Kind::File)]
+                .into_iter()
+                .map(|(name, kind)| Entry { name: name.into(), kind, hidden: false, link: false, values: Vec::new() })
+                .collect(),
+        );
+        listing.finish(None);
+        listing.refresh_view();
+        let mut panel = Panel::new(1, listing, "/".to_owned());
+        let ctx = egui::Context::default();
+        let mut rows = Vec::new();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                panel.show(ui, 0, None, None, true, true, false, &Theme::light());
+                for name in ["photo.JPG", "report.pdf", "folder.pdf", "unknown.xyz"] {
+                    rows.push((name, ctx.read_response(Id::unique(("xcmd-row", 0_usize, 1_u64, name))).unwrap().rect));
+                }
+            },
+        );
+        let results: Vec<_> = rows.into_iter().map(|(name, row)| {
+            let has_image_sun = output.shapes.iter().any(|clipped| match &clipped.shape {
+                Shape::Circle(circle) => row.contains(circle.center) && circle.center.x < row.left() + 25.0 && circle.radius == 1.2,
+                _ => false,
+            });
+            (name, has_image_sun)
+        }).collect();
+        output.drop_without_applying_deltas();
+        for (name, has_image_sun) in results {
+            assert_eq!(has_image_sun, name == "photo.JPG", "{name}");
+        }
     }
 
     #[test]
