@@ -1152,6 +1152,20 @@ mode's radio buttons; in a row of themes, **Left** and **Right** move along it,
 and **Up** and **Down** go to whatever is above or below. **Home** and **End** go
 to a group's ends, and **Enter** or **Space** choose.
 
+Under the themes, the **More contrast** switch shows every theme, built-in
+or your own, in a more-contrast variant worked out from it: text, selected
+text, errors and the accent reach 7:1 (WCAG AAA) on the background, the
+panel and the selection, and muted text 6:1; borders reach 3:1, the active
+panel's border, icons and the compare colors 4.5:1, and disabled controls
+3:1; the selection is opaque and a little stronger, tints are half as strong
+again, and focus rings are wider. Each color only gets lighter or darker,
+keeping its hue, so a theme still looks like itself; the previews show the
+variant while it is on. The switch turns it on always (`more_contrast =
+true` in `settings.toml`); on macOS and Linux it is also on while the system
+asks for it (**Increase contrast**, or the desktop's high-contrast setting),
+and then the switch shows on, dimmed, and says why. (On Windows, a Windows
+contrast theme takes the place of all themes instead.)
+
 Settings → **Text** has **Zoom**, which sizes everything: the panels, menus and dialogs.
 It is one box: **−**, the percentage (type it, or press **Up** and **Down**
 in it), **% ▾** for common ones (80 % to 200 %), and **+** (10 % steps);
@@ -1347,10 +1361,35 @@ than the monitor.
   the palette), in whichever window has the keyboard. Dialogs (Settings, Copy, Rename…) grow
   and shrink with it around their center, within the screen; the main window and the viewer
   keep their size, and their contents adapt. The zoom level is saved in `settings.toml`.
+* **Windows contrast themes (High Contrast):** while one is on, xcmd paints
+  only with its colors, in place of the chosen theme (Settings › Appearance
+  says so). Selections, the cursor and hover show as outlines in the
+  highlight and link colors, so text keeps the contrast theme's text color;
+  filled buttons and switches use the highlight; tints, syntax colors and
+  see-through shades are left out. Turning one on or off, or changing its
+  colors, applies at once.
+* **More contrast:** Settings › Appearance › **More contrast** shows every
+  theme in a more-contrast variant (text 7:1, muted text 6:1, borders 3:1,
+  wider focus rings; see Themes and settings). It is also on while macOS's
+  **Increase contrast** is (System Settings › Accessibility › Display, read
+  again when xcmd gets the focus back), or the Linux desktop portal's
+  `contrast` setting (changes apply at once).
+* **Reduce motion:** when the system asks for less motion, nothing slides
+  or eases: tabs, column headers, Settings rows, switches, scrolling and
+  the viewer's scrollbar jump to where they go, spinners hold still, and
+  the update button shows a still band. xcmd reads:
+  * Windows: **Animation effects** off (Settings › Accessibility › Visual
+    effects); changes apply at once.
+  * macOS: **Reduce motion** (System Settings › Accessibility › Display);
+    read again when xcmd gets the focus back.
+  * Linux: the desktop portal's `reduced-motion` setting (GNOME's Reduced
+    animation, or whatever the desktop maps to it), or GNOME's older
+    Animations switch with portals before 1.21; changes apply at once.
 
-Known gaps: Windows High Contrast colors aren't picked up yet, and
-animations (loading spinner, tab-strip scrolling) ignore the OS "reduce
-motion" setting.
+  The cursor's blinking follows its own system setting, as before.
+
+Known gap: the terminal keeps its programs' colors under a Windows
+contrast theme and in the more-contrast variant.
 
 ## Build and run
 

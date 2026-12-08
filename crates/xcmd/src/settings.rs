@@ -14,6 +14,9 @@ use crate::theme::{ThemeId, ThemeMode};
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub theme: ThemeMode,
+    /// The themes' more-contrast variant always (else only while the
+    /// system asks for it).
+    pub more_contrast: bool,
     pub dark_theme: ThemeId,
     pub light_theme: ThemeId,
     pub dark_theme_file: Option<PathBuf>,
@@ -202,6 +205,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             theme: ThemeMode::System,
+            more_contrast: false,
             dark_theme: ThemeId::Midnight,
             light_theme: ThemeId::Daylight,
             dark_theme_file: None,
@@ -337,6 +341,7 @@ impl Settings {
         let mut s = Settings::default();
         let string = |key: &str| app.get(key).and_then(toml::Value::as_str);
         if let Some(theme) = string("theme").and_then(ThemeMode::parse) { s.theme = theme; }
+        if let Some(v) = app.get("more_contrast").and_then(toml::Value::as_bool) { s.more_contrast = v; }
         if let Some(id) = string("dark_theme").and_then(ThemeId::parse).filter(|id| id.is_dark()) { s.dark_theme = id; }
         if let Some(id) = string("light_theme").and_then(ThemeId::parse).filter(|id| !id.is_dark()) { s.light_theme = id; }
         s.dark_theme_file = string("dark_theme_file").filter(|s| !s.is_empty()).map(PathBuf::from);
@@ -409,6 +414,7 @@ impl Settings {
     fn to_table(&self) -> toml::Table {
         let mut app = toml::Table::new();
         app.insert("theme".into(), self.theme.as_str().into());
+        app.insert("more_contrast".into(), self.more_contrast.into());
         app.insert("dark_theme".into(), self.dark_theme.as_str().into());
         app.insert("light_theme".into(), self.light_theme.as_str().into());
         if let Some(path) = &self.dark_theme_file { app.insert("dark_theme_file".into(), path.to_string_lossy().into_owned().into()); }
@@ -624,6 +630,7 @@ mod tests {
         assert!(window.is_some());
         let s = Settings {
             theme: ThemeMode::Light,
+            more_contrast: true,
             dark_theme: ThemeId::Midnight,
             light_theme: ThemeId::Daylight,
             dark_theme_file: None,

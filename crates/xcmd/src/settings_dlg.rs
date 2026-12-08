@@ -161,6 +161,8 @@ pub enum ColumnsAction {
 /// What the window shows, from the app.
 pub struct SettingsView<'a> {
     pub theme_mode: ThemeMode,
+    /// The More contrast setting (the variant always).
+    pub more_contrast: bool,
     pub dark_theme: &'a ThemeChoice,
     pub light_theme: &'a ThemeChoice,
     pub custom_themes: &'a [ThemeChoice],
@@ -198,6 +200,8 @@ pub enum SettingsAction {
     Run(CommandId),
     /// Make this the theme of its kind (the mode stays).
     SelectTheme(ThemeChoice),
+    /// The More contrast setting was changed to this.
+    SetMoreContrast(bool),
     /// A new theme: a copy of the one the app shows now, in the themes
     /// folder, chosen and opened in the theme editor (where Based on can
     /// make it light or dark).
@@ -242,6 +246,7 @@ enum Item {
     Editor,
     ThemesFolder,
     Theme,
+    Contrast,
     FileFont,
     Zoom,
     Hidden,
@@ -289,6 +294,12 @@ fn entries() -> Vec<Entry> {
             section: Section::Appearance,
             title: "Theme",
             words: "dark light system colour color mode palette custom file toml folder editor midnight graphite forest norton commander daylight sand mint",
+        },
+        Entry {
+            item: Item::Contrast,
+            section: Section::Appearance,
+            title: "More contrast",
+            words: "high contrast increase accessibility readable stronger borders text aaa system",
         },
         Entry {
             item: Item::Zoom,
@@ -589,7 +600,7 @@ fn section_row(ui: &mut Ui, theme: &Theme, label: &str, selected: bool, dim: boo
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), SECTION_H), Sense::click());
     let p = ui.painter();
     if selected {
-        p.rect_filled(rect, 6.0, theme.selection);
+        theme.fill(&p, rect, 6.0, theme.selection);
         let bar = Rect::from_min_size(pos2(rect.left(), rect.top() + 7.0), vec2(3.0, rect.height() - 14.0));
         p.rect_filled(bar, 1.5, theme.accent);
     } else if resp.hovered() {
@@ -623,6 +634,13 @@ fn theme_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, first: bool, 
     // Under the themes folder, with no line between them: it would cost
     // height the section doesn't have.
     let _ = first;
+    // A contrast theme takes the place of all of these while it is on.
+    if theme.high_contrast.is_some() {
+        ui.add_space(8.0);
+        let note = "A Windows contrast theme is on: xcmd uses its colors, not the themes below.";
+        ui.add(egui::Label::new(RichText::new(note).size(12.0).color(theme.text)).wrap());
+        ui.add_space(4.0);
+    }
     let lights = theme_choices(v, false);
     let darks = theme_choices(v, true);
     let modes = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark];
@@ -638,6 +656,9 @@ fn theme_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, first: bool, 
     let (mode_cursor, choose_mode) = group_keys(ui, ids[0], modes.len(), current_mode, false);
     let (light_cursor, choose_light) = group_keys(ui, ids[1], lights.len(), current_light.unwrap_or(0), true);
     let (dark_cursor, choose_dark) = group_keys(ui, ids[2], darks.len(), current_dark.unwrap_or(0), true);
+    // Where the focus ring shows: not after a click until a key is used
+    // (see `group_ring`; after the keys, which can bring it back).
+    let ring = ids.map(|id| group_ring(ui, id));
     if choose_mode && mode_cursor != current_mode {
         actions.push(SettingsAction::Run(CommandId::SetTheme(modes[mode_cursor])));
     }
@@ -696,10 +717,13 @@ fn theme_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, first: bool, 
                 // whole width, wrapping.
                 let radio = ui
                     .scope_builder(UiBuilder::new().accessibility_parent(ids[0]), |ui| {
-                        radio_row(ui, theme, label, note, chosen, focused[0] && mode_cursor == i)
+                        radio_row(ui, theme, label, note, chosen, ring[0] && mode_cursor == i)
                     })
                     .inner;
                 let mut take_mode = radio.clicked();
+                if radio.clicked() {
+                    group_clicked(ui, ids[0], i);
+                }
                 if radio.clicked() && !chosen {
                     actions.push(SettingsAction::Run(CommandId::SetTheme(mode)));
                 }
@@ -717,6 +741,7 @@ fn theme_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, first: bool, 
                             let r = system_preview(ui, theme, v);
                             if r.clicked() {
                                 take_mode = true;
+                                group_clicked(ui, ids[0], i);
                                 if !chosen {
                                     actions.push(SettingsAction::Run(CommandId::SetTheme(ThemeMode::System)));
                                 }
@@ -736,14 +761,15 @@ fn theme_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, first: bool, 
                         let k = if dark { 2 } else { 1 };
                         let (choices, current, cursor) =
                             if dark { (&darks, current_dark, dark_cursor) } else { (&lights, current_light, light_cursor) };
-                        let cursor = focused[k].then_some(cursor);
-                        let (clicked, rect) = theme_row(ui, theme, choices, current, cursor, ids[k], actions);
+                        let cursor = ring[k].then_some(cursor);
+                        let (clicked, rect) = theme_row(ui, theme, choices, current, cursor, ids[k], crate::theme::more_contrast(v.more_contrast), actions);
                         group_focus(ui, ids[k], rect, if dark { "Dark theme" } else { "Light theme" }, clicked, true);
                     }
                 }
                 if take_mode {
-                    ui.memory_mut(|m| m.request_focus(ids[0]));
-                    ui.ctx().request_repaint(); // see `group_focus`
+                    // After the group's own Tab stop was drawn (with System),
+                    // so not through `group_focus`.
+                    group_take(ui, ids[0]);
                 }
             });
         });
@@ -762,6 +788,30 @@ fn theme_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, first: bool, 
         ui.add(egui::Label::new(RichText::new(error).size(12.5).color(theme.error)).wrap());
     }
     ui.add_space(8.0);
+}
+
+/// More contrast: a switch for the themes' more-contrast variant, always.
+/// While the system asks for it (macOS Increase contrast, the Linux
+/// desktop's setting), it is on anyway: then the switch shows on, locked,
+/// and says why.
+fn contrast_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, first: bool, e: &Entry, actions: &mut Vec<SettingsAction>) {
+    let about = if theme.high_contrast.is_some() {
+        "A Windows contrast theme is on, and comes first."
+    } else {
+        "Stronger text, borders and outlines in every theme."
+    };
+    row(ui, theme, first, e.title, about, 40.0, |ui| {
+        if crate::system::more_contrast() {
+            let why = if cfg!(target_os = "macos") {
+                "On while Increase contrast is on in System Settings"
+            } else {
+                "On while the desktop's high-contrast setting is on"
+            };
+            locked_switch_sensing(ui, theme, &format!("{}, on as the system asks", e.title), why, Sense::hover());
+        } else if switch(ui, theme, v.more_contrast, e.title).clicked() {
+            actions.push(SettingsAction::SetMoreContrast(!v.more_contrast));
+        }
+    });
 }
 
 /// The themes of one kind: the built-in ones, then the custom ones by name.
@@ -812,14 +862,16 @@ fn system_preview(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>) -> Response 
     let mini = Rect::from_min_size(rect.min, vec2(TILE_W, TILE_MINI_H));
     let p = ui.painter();
     let mid = mini.center().x.round();
-    draw_mini(&p.with_clip_rect(Rect::from_min_max(mini.min, pos2(mid, mini.bottom()))), mini, &v.light_theme.palette);
-    draw_mini(&p.with_clip_rect(Rect::from_min_max(pos2(mid, mini.top()), mini.max)), mini, &v.dark_theme.palette);
+    let more = crate::theme::more_contrast(v.more_contrast);
+    draw_mini(&p.with_clip_rect(Rect::from_min_max(mini.min, pos2(mid, mini.bottom()))), mini, &v.light_theme.palette.contrasted(more));
+    draw_mini(&p.with_clip_rect(Rect::from_min_max(pos2(mid, mini.top()), mini.max)), mini, &v.dark_theme.palette.contrasted(more));
     let name = format!("{} / {}", v.light_theme.name, v.dark_theme.name);
     finish_tile(ui, theme, &resp, rect, mini, &name, false, false); // its tooltip has the names
     resp.on_hover_text(name)
 }
 
-/// A row of theme previews, wrapping; `current` is ringed and checked,
+/// A row of theme previews, wrapping (in their more-contrast variants when
+/// `more`); `current` is ringed and checked,
 /// `cursor` (while the group has the keyboard) has the focus ring. Returns
 /// whether one was clicked, and where the row is.
 fn theme_row(
@@ -829,6 +881,7 @@ fn theme_row(
     current: Option<usize>,
     cursor: Option<usize>,
     group: Id,
+    more: bool,
     actions: &mut Vec<SettingsAction>,
 ) -> (bool, Rect) {
     let mut clicked = false;
@@ -845,7 +898,8 @@ fn theme_row(
                             let on = current == Some(i);
                             let (rect, resp) = ui.allocate_exact_size(vec2(TILE_W, TILE_H), Sense::CLICK);
                             let mini = Rect::from_min_size(rect.min, vec2(TILE_W, TILE_MINI_H));
-                            draw_mini(ui.painter(), mini, &choice.palette);
+                            // As it will be shown: in its more-contrast variant, when that's on.
+                            draw_mini(ui.painter(), mini, &choice.palette.contrasted(more));
                             let elided = finish_tile(ui, theme, &resp, rect, mini, &choice.name, on, cursor == Some(i));
                             ui.ctx().accesskit_node_builder(resp.id, |b| {
                                 b.set_role(accesskit::Role::RadioButton);
@@ -857,6 +911,7 @@ fn theme_row(
                             });
                             if resp.clicked() {
                                 clicked = true;
+                                group_clicked(ui, group, i);
                                 if !on {
                                     actions.push(SettingsAction::SelectTheme(choice.clone()));
                                 }
@@ -917,7 +972,10 @@ fn theme_menu(ui: &mut Ui, choice: &ThemeChoice, path: &std::path::Path, actions
 fn group_keys(ui: &mut Ui, id: Id, len: usize, current: usize, horizontal: bool) -> (usize, bool) {
     let key = id.with("cursor");
     if len == 0 || !ui.memory(|m| m.has_focus(id)) {
-        ui.data_mut(|d| d.remove::<usize>(key));
+        ui.data_mut(|d| {
+            d.remove::<usize>(key);
+            d.remove::<bool>(id.with(BY_POINTER));
+        });
         return (current.min(len.saturating_sub(1)), false);
     }
     let mut cursor = ui.data(|d| d.get_temp::<usize>(key)).unwrap_or(current).min(len - 1);
@@ -931,6 +989,10 @@ fn group_keys(ui: &mut Ui, id: Id, len: usize, current: usize, horizontal: bool)
         let space = i.consume_key(Modifiers::NONE, Key::Space);
         (back, forward, home, end, enter || space)
     });
+    // The keyboard in use: its ring shows again (see `group_ring`).
+    if back + forward > 0 || home || end || choose {
+        ui.data_mut(|d| d.remove::<bool>(id.with(BY_POINTER)));
+    }
     if home {
         cursor = 0;
     } else if end {
@@ -948,12 +1010,49 @@ fn group_keys(ui: &mut Ui, id: Id, len: usize, current: usize, horizontal: bool)
     (cursor, choose)
 }
 
+/// Option `i` of group `id` was clicked: the keyboard's place in the group
+/// (where [`group_keys`] draws the focus ring) moves there too. Else, with
+/// the group already holding the keyboard, the ring would stay on the
+/// option before.
+///
+/// The focus ring then stays hidden until a key is used in the group (see
+/// [`group_ring`]): after a click it would only repeat what the click
+/// already shows.
+fn group_clicked(ui: &Ui, id: Id, i: usize) {
+    ui.data_mut(|d| {
+        d.insert_temp(id.with("cursor"), i);
+        d.insert_temp(id.with(BY_POINTER), true);
+    });
+}
+
+/// Whether group `id` shows its focus ring: it has the keyboard, which
+/// reached it by Tab or was used in it since the last click (as browsers'
+/// `:focus-visible`).
+fn group_ring(ui: &Ui, id: Id) -> bool {
+    ui.memory(|m| m.has_focus(id)) && !ui.data(|d| d.get_temp::<bool>(id.with(BY_POINTER))).unwrap_or(false)
+}
+
+/// The data key, under a group's id, marking that it got the keyboard by a
+/// click (no focus ring until a key is used).
+const BY_POINTER: &str = "by-pointer";
+
 /// After a group's options are drawn: its one Tab stop, over `rect` (the
 /// group's accessible node), taking the keyboard when `take` (one of its
 /// options was clicked). While it has it, the arrows along it (see
 /// [`group_keys`]) stay in it; the others move the keyboard away.
 fn group_focus(ui: &mut Ui, id: Id, rect: Rect, label: &str, take: bool, horizontal: bool) {
     group_focus_as(ui, id, rect, label, take, horizontal, accesskit::Role::RadioGroup);
+}
+
+/// Group `id` takes the keyboard (one of its options was clicked). Always
+/// through here: it also tells the window it has the keyboard this frame
+/// (see `GROUP_FOCUSED`), or the click's release would take it back.
+fn group_take(ui: &Ui, id: Id) {
+    ui.memory_mut(|m| m.request_focus(id));
+    ui.data_mut(|d| d.insert_temp(Id::unique(GROUP_FOCUSED), true));
+    // egui locks the arrows in from the frame after: have one now, so the
+    // first arrow pressed already moves along the group.
+    ui.ctx().request_repaint();
 }
 
 /// The same, with the group's accessible `role` (a list, say).
@@ -963,10 +1062,7 @@ fn group_focus_as(ui: &mut Ui, id: Id, rect: Rect, label: &str, take: bool, hori
     }
     let r = ui.interact(rect, id, Sense::FOCUSABLE);
     if take {
-        r.request_focus();
-        // egui locks the arrows in from the frame after: have one now, so
-        // the first arrow pressed already moves along the group.
-        ui.ctx().request_repaint();
+        group_take(ui, id);
     }
     ui.ctx().accesskit_node_builder(id, |b| {
         b.set_role(role);
@@ -1463,6 +1559,7 @@ fn item(
             ui.add_space(12.0);
         }
         Item::Theme => theme_setting(ui, theme, v, first, actions),
+        Item::Contrast => contrast_setting(ui, theme, v, first, e, actions),
         Item::FileFont => {
             let mut family = v.file_font_family.to_owned();
             let mut size = v.file_font_size;
@@ -1825,11 +1922,11 @@ fn updates_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, first: bool
 /// A filled button in the accent, as the dialogs' main action.
 fn primary_button(ui: &mut Ui, theme: &Theme, label: &str) -> Response {
     let state = crate::dialog::pointer_state(ui, ui.next_auto_id());
-    let on_fill = if theme.dark { Color32::from_rgb(0x0b, 0x12, 0x20) } else { Color32::WHITE };
+    let on_fill = theme.on_strong();
     // As the dialogs' primary buttons.
     let b = egui::Button::new(RichText::new(label).color(on_fill).strong())
-        .fill(crate::dialog::filled(theme, theme.accent, state))
-        .stroke(Stroke::NONE)
+        .fill(crate::dialog::filled(theme, theme.strong_fill(theme.accent), state))
+        .stroke(crate::dialog::strong_stroke(theme, state))
         .corner_radius(6)
         .min_size(vec2(64.0, FIELD_H));
     let r = ui.add(b);
@@ -2094,7 +2191,7 @@ fn column_list(ui: &mut Ui, theme: &Theme, columns: &[(String, String, bool, boo
             } else {
                 // Hairlines between the rows (not while they move).
                 for r in &slots[..n - 1] {
-                    ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0_f32, theme.border.gamma_multiply(0.5)));
+                    ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0_f32, if theme.high_contrast.is_some() { theme.border } else { theme.border.gamma_multiply(0.5) }));
                 }
             }
             for i in (0..n).filter(|&i| Some(i) != from).chain(from) {
@@ -2110,7 +2207,7 @@ fn column_list(ui: &mut Ui, theme: &Theme, columns: &[(String, String, bool, boo
                         let key = &columns[i].0;
                         let id = gid.with(("y", key, drops.get(key).copied().unwrap_or(0)));
                         let y = slots[i].top() - top + shift[i];
-                        let y = ui.ctx().animate_value_with_time(id, y, crate::tabs::SLIDE_TIME);
+                        let y = ui.ctx().animate_value_with_time(id, y, crate::system::motion(crate::tabs::SLIDE_TIME));
                         Rect::from_min_size(pos2(slots[i].left(), top + y), slots[i].size())
                     }
                 };
@@ -2244,8 +2341,14 @@ fn column_row(
 fn locked_switch_sensing(ui: &mut Ui, theme: &Theme, name: &str, tip: &str, sense: Sense) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 22.0), sense);
     let p = ui.painter();
-    p.rect_filled(rect, 11.0, theme.accent.gamma_multiply(0.35));
-    p.circle_filled(pos2(rect.right() - 11.0, rect.center().y), 8.0, theme.panel);
+    if theme.high_contrast.is_some() {
+        // Dimmed in the contrast theme's way: in its disabled color.
+        p.rect_stroke(rect, 11.0, Stroke::new(1.5_f32, theme.disabled), egui::StrokeKind::Inside);
+        p.circle_filled(pos2(rect.right() - 11.0, rect.center().y), 7.0, theme.disabled);
+    } else {
+        p.rect_filled(rect, 11.0, theme.accent.gamma_multiply(0.35));
+        p.circle_filled(pos2(rect.right() - 11.0, rect.center().y), 8.0, theme.panel);
+    }
     if resp.has_focus() {
         p.rect_stroke(rect.expand(2.5), 13.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
     }
@@ -2605,7 +2708,7 @@ fn font_preview(ui: &mut Ui, theme: &Theme, font: &FontId) {
         let row = Rect::from_min_size(pos2(rect.left() + 4.0, rect.top() + 4.0 + i as f32 * row_h), vec2(rect.width() - 8.0, row_h));
         let cursor = i == 1;
         if cursor {
-            p.rect_filled(row, 4.0, theme.selection);
+            theme.fill(&p, row, 4.0, theme.selection);
         }
         let y = row.center().y;
         crate::panel::item_icon(&p, pos2(row.left() + 12.0, y), theme, name, is_dir);
@@ -2873,11 +2976,13 @@ pub(crate) fn switch(ui: &mut Ui, theme: &Theme, on: bool, name: &str) -> Respon
 fn switch_sensing(ui: &mut Ui, theme: &Theme, on: bool, name: &str, sense: Sense) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 22.0), sense);
     let p = ui.painter();
-    let track = if on { theme.accent } else { theme.border };
+    let track = if on { theme.strong_fill(theme.accent) } else { theme.border };
     p.rect_filled(rect, 11.0, track);
-    let t = ui.ctx().animate_bool_with_time(resp.id, on, 0.12);
+    let t = ui.ctx().animate_bool_with_time(resp.id, on, crate::system::motion(0.12));
     let knob = pos2(egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t), rect.center().y);
-    let knob_fill = if on && theme.dark { Color32::from_rgb(0x0b, 0x12, 0x20) } else { Color32::WHITE };
+    // On: as the text on the track; off: white, or under High Contrast the
+    // window color (on a track in the text color).
+    let knob_fill = if on { theme.on_strong() } else if theme.high_contrast.is_some() { theme.panel } else { Color32::WHITE };
     p.circle_filled(knob, 8.0, knob_fill);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

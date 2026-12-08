@@ -889,8 +889,14 @@ impl OpDialog {
 fn segment(ui: &mut Ui, theme: &Theme, label: &str, on: bool, enabled: bool, spoken: String) -> Response {
     let text = if on { RichText::new(label).color(theme.text).strong() } else { RichText::new(label).color(theme.text) };
     let state = pointer_state(ui, ui.next_auto_id());
-    let fill = if on { theme.selection } else { plain_fill(theme, state) };
-    let stroke = if on { Stroke::new(1.0_f32, theme.accent) } else { Stroke::new(1.0_f32, theme.border) };
+    // On, under High Contrast: outlined in the highlight, not filled.
+    let hc = theme.high_contrast.is_some();
+    let fill = if on && !hc { theme.selection } else { plain_fill(theme, state) };
+    let stroke = match (on, hc) {
+        (true, true) => Stroke::new(2.0_f32, theme.selection),
+        (true, false) => Stroke::new(1.0_f32, theme.accent),
+        (false, _) => crate::dialog::plain_stroke(theme, state),
+    };
     let button = egui::Button::new(text.size(12.5)).fill(fill).stroke(stroke).corner_radius(6).min_size(vec2(58.0, 26.0));
     let r = ui.add_enabled(enabled, button);
     ui.ctx().accesskit_node_builder(r.id, |b| {

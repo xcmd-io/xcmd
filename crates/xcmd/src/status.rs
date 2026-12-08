@@ -184,7 +184,7 @@ impl StatusBar {
             ctx.request_repaint_after(wait);
         }
         if !tasks.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(33)); // spinners, elapsed time
+            ctx.request_repaint_after(crate::system::spinner_frame()); // spinners, elapsed time
         }
 
         if self.open.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
@@ -375,7 +375,7 @@ fn menu_ui(ui: &mut Ui, theme: &Theme, focus_first: bool) -> Option<CommandId> {
             let p = ui.painter();
             let lit = resp.hovered() || resp.has_focus();
             if lit {
-                p.rect_filled(rect, 6.0, theme.selection);
+                theme.fill(&p, rect, 6.0, theme.selection);
             }
             if resp.has_focus() {
                 p.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
@@ -527,10 +527,12 @@ fn update_button(ui: &mut Ui, theme: &Theme, update: &UpdateBadge) -> Option<Upd
         }
         UpdateState::Downloading(done) => {
             p.rect(rect, 5.0, if hot { theme.hover } else { Color32::TRANSPARENT }, Stroke::new(1.0_f32, theme.accent), egui::StrokeKind::Inside);
-            // How far: a fill from the left; unknown, a band going across.
+            // How far: a fill from the left; unknown, a band going across
+            // (or, with animations off, a still tint all along).
             let t = ui.input(|i| i.time) as f32;
             let (from, to) = match done {
                 Some(done) => (0.0, done.clamp(0.0, 1.0)),
+                None if crate::system::reduce_motion() => (0.0, 1.0),
                 None => {
                     let x = (t * 0.6).fract();
                     (x * 0.75, x * 0.75 + 0.25)
@@ -540,12 +542,12 @@ fn update_button(ui: &mut Ui, theme: &Theme, update: &UpdateBadge) -> Option<Upd
                 pos2(rect.left() + rect.width() * from, rect.top()),
                 pos2(rect.left() + rect.width() * to, rect.bottom()),
             );
-            p.with_clip_rect(fill).rect_filled(rect, 5.0, theme.accent.gamma_multiply(0.35));
+            theme.text_band(&p.with_clip_rect(fill), rect, 5.0, theme.strong_fill(theme.accent.gamma_multiply(0.35)));
             ui.ctx().request_repaint_after(Duration::from_millis(100));
             theme.text
         }
         UpdateState::Verifying | UpdateState::Restarting => {
-            p.rect(rect, 5.0, theme.accent.gamma_multiply(0.35), Stroke::new(1.0_f32, theme.accent), egui::StrokeKind::Inside);
+            p.rect(rect, 5.0, theme.tint(theme.accent, 0.35), Stroke::new(1.0_f32, theme.accent), egui::StrokeKind::Inside);
             theme.text
         }
         UpdateState::Failed(_) => {
@@ -650,7 +652,7 @@ fn bar_button(ui: &mut Ui, width: f32, open: bool, theme: &Theme) -> (Rect, egui
     let (rect, resp) = ui.allocate_exact_size(vec2(width, BUTTON_H), CLICK);
     let painter = ui.painter_at(rect);
     if open {
-        painter.rect_filled(rect, 6.0, theme.selection);
+        theme.fill(&painter, rect, 6.0, theme.selection);
     } else if resp.hovered() {
         painter.rect_filled(rect, 6.0, theme.hover);
     }

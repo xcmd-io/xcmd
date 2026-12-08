@@ -1044,7 +1044,7 @@ impl Viewer {
                             self.menu_node = Some(resp.id);
                         }
                         if i == lit {
-                            ui.painter().rect_filled(r, 6.0, theme.selection);
+                            theme.fill(ui.painter(), r, 6.0, theme.selection);
                         } else if resp.hovered() {
                             ui.painter().rect_filled(r, 6.0, theme.hover);
                         }
@@ -1168,7 +1168,7 @@ impl Viewer {
                                     resp.scroll_to_me(None);
                                 }
                                 if i == lit {
-                                    ui.painter().rect_filled(r, 6.0, theme.selection);
+                                    theme.fill(ui.painter(), r, 6.0, theme.selection);
                                 } else if resp.hovered() {
                                     ui.painter().rect_filled(r, 6.0, theme.hover);
                                 }
@@ -2359,6 +2359,7 @@ impl Viewer {
             language: self.language.clone(),
             dark: theme.dark,
             bg: theme.panel,
+            more_contrast: theme.more_contrast,
         });
         self.syntax.set_source(source);
         self.format_waiting = false;
@@ -2923,25 +2924,27 @@ impl Viewer {
                     if mb > row && ma < row + u64::from(lay.len) {
                         let (a, b) = (index(ma).max(start), index(mb).min(stop));
                         if a < b {
-                            p.rect_filled(Rect::from_min_max(pos2(x_of(a), y), pos2(x_of(b), y + LINE_H)), 2.0, mark_color);
+                            theme.text_band(&p, Rect::from_min_max(pos2(x_of(a), y), pos2(x_of(b), y + LINE_H)), 2.0, mark_color);
                         }
                     }
                 }
                 let (a, b) = (sa.max(start), sb.min(stop));
                 if a < b {
                     let r = Rect::from_min_max(pos2(x_of(a), y), pos2(x_of(b), y + LINE_H));
-                    p.rect_filled(r, if is_match { 2.0 } else { 0.0 }, sel_color);
+                    theme.text_band(&p, r, if is_match { 2.0 } else { 0.0 }, sel_color);
                     if is_match {
                         p.rect_stroke(r, 2.0, match_stroke(theme), egui::StrokeKind::Inside);
                     }
                 }
                 if end_selected && k + 1 == count {
                     let x = x_of(n);
-                    p.rect_filled(Rect::from_min_max(pos2(x, y), pos2(x + char_w * 0.6, y + LINE_H)), 0.0, sel_color);
+                    theme.text_band(&p, Rect::from_min_max(pos2(x, y), pos2(x + char_w * 0.6, y + LINE_H)), 0.0, sel_color);
                 }
                 let cells = &lay.cells[start..stop];
                 match &spans {
                     Some(spans) => {
+                        // Under High Contrast, no syntax colors: all in the text color.
+                        let spans: &[highlight::Span] = if theme.high_contrast.is_some() { &[] } else { &spans[..] };
                         let galley = p.layout_job(highlight::layout(cells, spans, font, theme.text));
                         p.galley(pos2(content.left(), y + (LINE_H - galley.size().y) / 2.0 + TEXT_DY), galley, theme.text);
                     }
@@ -3535,17 +3538,17 @@ impl Viewer {
                     let joined = i + 1 < n && marks.iter().any(|&(ma, mb)| b + 1 >= ma && b + 1 < mb) && (i + 1) % 8 != 0;
                     let w = if joined { 3.0 } else { 2.0 };
                     let x = hex_x + hex_col(i) as f32 * char_w;
-                    p.rect_filled(Rect::from_min_size(pos2(x, y), vec2(w * char_w, LINE_H)), 0.0, mark_color);
+                    theme.text_band(&p, Rect::from_min_size(pos2(x, y), vec2(w * char_w, LINE_H)), 0.0, mark_color);
                     let x = chars_x + i as f32 * char_w;
-                    p.rect_filled(Rect::from_min_size(pos2(x, y), vec2(char_w, LINE_H)), 0.0, mark_color);
+                    theme.text_band(&p, Rect::from_min_size(pos2(x, y), vec2(char_w, LINE_H)), 0.0, mark_color);
                 }
                 if b >= sel_from && b < sel_to {
                     let joined = i + 1 < n && b + 1 < sel_to && (i + 1) % 8 != 0;
                     let w = if joined { 3.0 } else { 2.0 };
                     let x = hex_x + hex_col(i) as f32 * char_w;
-                    p.rect_filled(Rect::from_min_size(pos2(x, y), vec2(w * char_w, LINE_H)), 0.0, sel_color);
+                    theme.text_band(&p, Rect::from_min_size(pos2(x, y), vec2(w * char_w, LINE_H)), 0.0, sel_color);
                     let x = chars_x + i as f32 * char_w;
-                    p.rect_filled(Rect::from_min_size(pos2(x, y), vec2(char_w, LINE_H)), 0.0, sel_color);
+                    theme.text_band(&p, Rect::from_min_size(pos2(x, y), vec2(char_w, LINE_H)), 0.0, sel_color);
                 }
             }
             // The current match: outlined, in both columns.
@@ -3786,7 +3789,7 @@ impl Viewer {
         // can change as blocks are read). Dragging: it is where the mouse
         // put it, and the easing follows at once, so letting go doesn't send
         // the thumb back to where the drag began.
-        let eased = ui.ctx().animate_value_with_time(id.with("thumb"), fraction as f32, if grab.is_some() { 0.0 } else { 0.12 });
+        let eased = ui.ctx().animate_value_with_time(id.with("thumb"), fraction as f32, if grab.is_some() { 0.0 } else { crate::system::motion(0.12) });
         let shown = if grab.is_some() { fraction as f32 } else { eased };
         let thumb_rect = |f: f32| {
             if across {
@@ -3840,7 +3843,7 @@ impl Viewer {
         } else {
             thumb_color(theme)
         };
-        let color = if self.see_through { color.gamma_multiply(0.5) } else { color };
+        let color = if self.see_through && theme.high_contrast.is_none() { color.gamma_multiply(0.5) } else { color };
         ui.painter().rect_filled(thumb_rect(drawn), 4.0, color);
         if grab.is_some() || (shown - fraction as f32).abs() > 1e-4 {
             ui.ctx().request_repaint();
@@ -4376,7 +4379,9 @@ fn draw_on(p: &egui::Painter, r: Rect, theme: &Theme) {
 
 /// A scrollbar's thumb when the mouse isn't on it: 3:1 against the view.
 fn thumb_color(theme: &Theme) -> Color32 {
-    if theme.dark {
+    if theme.high_contrast.is_some() {
+        theme.text
+    } else if theme.dark {
         Color32::from_rgb(0x68, 0x6d, 0x77)
     } else {
         Color32::from_rgb(0x8a, 0x90, 0x9b)
@@ -4386,7 +4391,9 @@ fn thumb_color(theme: &Theme) -> Color32 {
 /// The selection while the viewer hasn't the keys: gray, and as plain to
 /// see as the blue one.
 fn inactive_selection(theme: &Theme) -> Color32 {
-    if theme.dark {
+    if theme.high_contrast.is_some() {
+        theme.selection_inactive
+    } else if theme.dark {
         Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 0x1e)
     } else {
         Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x1c)
@@ -4436,8 +4443,13 @@ fn ak_run(ctx: &egui::Context, id: egui::Id, r: Rect, text: &str, xs: Option<Vec
 ///
 /// Amber, as find highlights usually are, so they stand apart from the
 /// (blue) selection; translucent on dark, so the text stays readable.
+///
+/// Under High Contrast: the link color, drawn as a line under the text
+/// (`Theme::text_band`), as the selection is in the highlight.
 fn mark_color(theme: &Theme) -> Color32 {
-    if theme.dark {
+    if theme.high_contrast.is_some() {
+        theme.accent
+    } else if theme.dark {
         Color32::from_rgba_unmultiplied(0xff, 0xb8, 0x00, 0x48)
     } else {
         Color32::from_rgb(0xff, 0xe5, 0x8f)

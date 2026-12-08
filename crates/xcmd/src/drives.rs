@@ -933,7 +933,7 @@ fn node_row(ui: &egui::Ui, theme: &Theme, rect: Rect, text: &str, label: Option<
     expanded: Option<bool>, lit: bool, focused: bool) -> bool {
     let p = ui.painter();
     if lit {
-        p.rect_filled(rect, 6.0, theme.selection);
+        theme.fill(&p, rect, 6.0, theme.selection);
     }
     if focused {
         p.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
@@ -955,7 +955,7 @@ fn node_row(ui: &egui::Ui, theme: &Theme, rect: Rect, text: &str, label: Option<
     let mut right = rect.right() - 10.0;
     if loading {
         crate::panel::spinner(p, pos2(right - 6.0, cy), 4.5, theme.accent, ui.input(|i| i.time));
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        ui.ctx().request_repaint_after(crate::system::spinner_frame());
         right -= 18.0;
     }
     let name = crate::panel::elide_end(ui, text, FontId::proportional(FONT), theme.text, (right - x).max(0.0));
@@ -989,7 +989,7 @@ pub(crate) fn plus_mark(p: &egui::Painter, c: egui::Pos2, theme: &Theme) {
 fn action_row(ui: &egui::Ui, theme: &Theme, rect: Rect, text: &str, remove: bool, lit: bool, focused: bool) {
     let p = ui.painter();
     if lit {
-        p.rect_filled(rect, 6.0, theme.selection);
+        theme.fill(&p, rect, 6.0, theme.selection);
     }
     if focused {
         p.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
@@ -1012,7 +1012,7 @@ fn action_row(ui: &egui::Ui, theme: &Theme, rect: Rect, text: &str, remove: bool
 fn place_row(ui: &egui::Ui, theme: &Theme, rect: Rect, r: &Root, lit: bool, focused: bool, dim: bool) -> bool {
     let p = ui.painter();
     if lit {
-        p.rect_filled(rect, 6.0, theme.selection);
+        theme.fill(&p, rect, 6.0, theme.selection);
     }
     if focused {
         p.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);

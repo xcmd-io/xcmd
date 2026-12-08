@@ -1016,7 +1016,7 @@ impl MultiRename {
                 let out = self.preview.rows.get(i);
                 let p = ui.painter_at(rect);
                 if i == self.cursor {
-                    p.rect_filled(rect, 3.0, if self.list_focus { theme.selection } else { theme.selection_inactive });
+                    theme.fill(&p, rect, 3.0, if self.list_focus { theme.selection } else { theme.selection_inactive });
                 } else if resp.hovered() {
                     p.rect_filled(rect, 3.0, theme.hover);
                 }

@@ -716,7 +716,7 @@ pub(crate) fn segmented(ui: &mut Ui, theme: &Theme, first: bool, labels: [&str; 
         let resp = ui.interact(r, ui.make_persistent_id(("xcmd-theme-editor-level", k)), egui::Sense::click());
         let p = ui.painter();
         if on {
-            p.rect_filled(r.shrink(3.0), 4.0, theme.selection);
+            theme.fill(&p, r.shrink(3.0), 4.0, theme.selection);
         } else if resp.hovered() {
             p.rect_filled(r.shrink(3.0), 4.0, theme.hover);
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

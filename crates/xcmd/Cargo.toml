@@ -47,6 +47,14 @@ winreg = "0.10"
 flate2 = "1"
 tar = "0.4"
 
+# The system's "reduce motion" setting (system.rs). Both crates are already
+# in the build: objc2-app-kit through eframe, zbus through AccessKit.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace", "NSAccessibility"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+
 [dev-dependencies]
 sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress"] }
 rawzip = "0.5"

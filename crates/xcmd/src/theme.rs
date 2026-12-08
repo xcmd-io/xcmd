@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Color32, FontId, CornerRadius, Stroke, Style, TextStyle, ThemePreference};
 
+use crate::system::Contrast;
+
 /// What the user chose. Stored in the settings file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ThemeMode {
@@ -53,6 +55,14 @@ impl ThemeMode {
             ThemeMode::Dark => ThemePreference::Dark,
         }
     }
+}
+
+/// Whether the themes are shown in their more-contrast variant
+/// ([`Theme::with_more_contrast`]): always, when the More contrast setting
+/// (`always`) is on; and while the system asks for it (macOS Increase
+/// contrast, the Linux desktop's setting).
+pub fn more_contrast(always: bool) -> bool {
+    always || crate::system::more_contrast()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -417,13 +427,41 @@ pub fn to_lab(c: Color32) -> Lab {
 
 /// The OKLab color as sRGB, with `alpha`; out-of-gamut channels clamped.
 pub fn from_lab(c: Lab, alpha: u8) -> Color32 {
+    let [r, g, b] = linear_rgb(c);
+    Color32::from_rgba_unmultiplied(gamma(r), gamma(g), gamma(b), alpha)
+}
+
+/// The OKLab color in linear sRGB, unclamped.
+fn linear_rgb(c: Lab) -> [f32; 3] {
     let l = (c.l + 0.396_337_78 * c.a + 0.215_803_76 * c.b).powi(3);
     let m = (c.l - 0.105_561_346 * c.a - 0.063_854_17 * c.b).powi(3);
     let s = (c.l - 0.089_484_18 * c.a - 1.291_485_5 * c.b).powi(3);
-    let r = 4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_94 * s;
-    let g = -1.268_438 * l + 2.609_757_4 * m - 0.341_319_38 * s;
-    let b = -0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s;
-    Color32::from_rgba_unmultiplied(gamma(r), gamma(g), gamma(b), alpha)
+    [
+        4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_94 * s,
+        -1.268_438 * l + 2.609_757_4 * m - 0.341_319_38 * s,
+        -0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s,
+    ]
+}
+
+/// The color with OKLab lightness `l` and its hue, its chroma lowered as
+/// far as needed to stay inside sRGB. (`with_lightness` clips instead,
+/// which can turn a saturated color's hue: Midnight's blue accent, made
+/// light, went cyan.)
+pub fn with_lightness_in_gamut(c: Color32, l: f32) -> Color32 {
+    let lab = to_lab(c);
+    let alpha = c.to_srgba_unmultiplied()[3];
+    let at = |k: f32| Lab { l: l.clamp(0.0, 1.0), a: lab.a * k, b: lab.b * k };
+    let inside = |k: f32| linear_rgb(at(k)).iter().all(|v| (-1e-4..=1.0 + 1e-4).contains(v));
+    if inside(1.0) {
+        return from_lab(at(1.0), alpha);
+    }
+    // Grey (no chroma) is always inside.
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..16 {
+        let mid = (lo + hi) / 2.0;
+        if inside(mid) { lo = mid } else { hi = mid }
+    }
+    from_lab(at(lo), alpha)
 }
 
 /// The color with OKLab lightness `l`, its hue kept.
@@ -456,6 +494,35 @@ pub fn fix_contrast(fg: Color32, bg: Color32, target: f32) -> Color32 {
         c = with_lightness(fg, l);
     }
     c
+}
+
+/// `fg` made to reach `target` contrast on each of `surfaces` (all on one
+/// side of it in lightness, as a theme's are): moved away from them, its
+/// hue kept.
+pub fn reach(fg: Color32, target: f32, surfaces: &[Color32]) -> Color32 {
+    let mut c = fg;
+    // Twice round: a later surface can move it past an earlier one's
+    // target, never back under it, but the loop is cheap and makes sure.
+    for _ in 0..2 {
+        for &s in surfaces {
+            let up = to_lab(s).l < 0.5;
+            let mut l = to_lab(c).l;
+            while contrast(c, s) < target && (0.0..=1.0).contains(&l) {
+                l += if up { 0.005 } else { -0.005 };
+                // Always from `fg`: its chroma, lowered only as each
+                // lightness needs.
+                c = with_lightness_in_gamut(fg, l);
+            }
+        }
+    }
+    c
+}
+
+/// A see-through color `k` times as opaque (at most fully); an opaque one
+/// as it is.
+fn stronger(c: Color32, k: f32) -> Color32 {
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r, g, b, (f32::from(a) * k).round().min(255.0) as u8)
 }
 
 /// Simple editing: `base` with a new accent and background, and the colors
@@ -561,6 +628,12 @@ pub struct Theme {
     pub added: Color32,
     pub removed: Color32,
     pub changed: Color32,
+    /// The contrast theme (Windows High Contrast) this palette was made
+    /// from, when it was: painting then keeps to its colors.
+    pub high_contrast: Option<Contrast>,
+    /// This is a theme's more-contrast variant: painting makes its tints
+    /// stronger and its outlines wider.
+    pub more_contrast: bool,
 }
 
 impl Theme {
@@ -591,6 +664,8 @@ impl Theme {
             added: Color32::from_rgb(0x4c, 0xc3, 0x8a),
             removed: Color32::from_rgb(0xff, 0x6d, 0x6d),
             changed: Color32::from_rgb(0xe5, 0xb4, 0x54),
+            high_contrast: None,
+            more_contrast: false,
         }
     }
 
@@ -623,6 +698,184 @@ impl Theme {
             added: Color32::from_rgb(0x1a, 0x7f, 0x37),
             removed: Color32::from_rgb(0xc7, 0x28, 0x28),
             changed: Color32::from_rgb(0x9a, 0x67, 0x00),
+            high_contrast: None,
+            more_contrast: false,
+        }
+    }
+
+    /// The palette of a contrast theme: its colors only, with no tints,
+    /// no see-through colors and no shades in between.
+    pub fn high_contrast(c: &Contrast) -> Self {
+        let text = c.window_text;
+        Theme {
+            dark: contrast(c.window, Color32::BLACK) < contrast(c.window, Color32::WHITE),
+            bg: c.window,
+            panel: c.window,
+            raised: c.window,
+            border: text,
+            border_active: c.highlight,
+            disabled: c.gray_text,
+            text,
+            muted: text,
+            faint: text,
+            accent: c.hot_light,
+            selection: c.highlight,
+            selection_inactive: c.gray_text,
+            selected_text: c.highlight,
+            hover: Color32::TRANSPARENT,
+            folder: text,
+            folder_edge: None,
+            file_icon: text,
+            // Errors are worded and compare markers are symbols, so neither
+            // needs a color of its own (a contrast theme has none to give).
+            error: text,
+            added: text,
+            removed: text,
+            changed: text,
+            high_contrast: Some(*c),
+            more_contrast: false,
+        }
+    }
+
+    /// The theme's more-contrast variant, for those who ask for more
+    /// contrast than the standard themes' WCAG AA. Its surfaces stay as
+    /// they are, so it still looks like itself; every other color moves
+    /// only in lightness (OKLab, its hue kept), away from the surfaces it
+    /// is drawn on, just far enough:
+    ///
+    /// - text, selected text, errors and the accent: 7:1 (WCAG AAA) on the
+    ///   background, the panel and the selection; muted and faint text
+    ///   6:1, a step below text;
+    /// - borders 3:1, the active panel's border 4.5:1, disabled 3:1;
+    /// - icons and the compare colors 4.5:1 (the folder through an edge);
+    /// - the selection opaque, its lightness half as far again from the
+    ///   panel's, and the see-through hover and inactive selection twice
+    ///   as strong.
+    ///
+    /// A variant, or a contrast theme's palette, is returned as it is.
+    pub fn with_more_contrast(&self) -> Theme {
+        if self.more_contrast || self.high_contrast.is_some() {
+            return self.clone();
+        }
+        let mut t = self.clone();
+        t.more_contrast = true;
+        // Its lightness 1.5 times as far from the panel's, its hue kept.
+        let selection = over(t.selection, t.panel);
+        let (lp, ls) = (to_lab(t.panel).l, to_lab(selection).l);
+        t.selection = with_lightness_in_gamut(selection, lp + (ls - lp) * 1.5);
+        t.selection_inactive = stronger(t.selection_inactive, 2.0);
+        t.hover = stronger(t.hover, 2.0);
+        let text_on = [t.bg, t.panel, t.selection];
+        let around = [t.bg, t.panel];
+        for (c, target) in [
+            (&mut t.text, 7.0),
+            (&mut t.selected_text, 7.0),
+            (&mut t.error, 7.0),
+            (&mut t.accent, 7.0),
+            (&mut t.muted, 6.0),
+            (&mut t.faint, 6.0),
+            (&mut t.file_icon, 4.5),
+        ] {
+            *c = reach(*c, target, &text_on);
+        }
+        for (c, target) in [
+            (&mut t.border, 3.0),
+            (&mut t.border_active, 4.5),
+            (&mut t.added, 4.5),
+            (&mut t.removed, 4.5),
+            (&mut t.changed, 4.5),
+        ] {
+            *c = reach(*c, target, &around);
+        }
+        t.disabled = reach(t.disabled, 3.0, &[t.panel]);
+        // The folder keeps its color; an edge, made or made darker (or
+        // lighter), gives its outline the contrast.
+        let edge = reach(t.folder_edge.unwrap_or(t.folder), 4.5, &text_on);
+        if edge != t.folder {
+            t.folder_edge = Some(edge);
+        }
+        t
+    }
+
+    /// The theme as shown: its more-contrast variant when `more`. Worked out
+    /// once and remembered, as it is asked for every frame (Settings'
+    /// previews).
+    pub fn contrasted(&self, more: bool) -> Theme {
+        use std::cell::RefCell;
+        thread_local! {
+            static MADE: RefCell<Vec<(Theme, Theme)>> = const { RefCell::new(Vec::new()) };
+        }
+        if !more {
+            return self.clone();
+        }
+        MADE.with_borrow_mut(|made| {
+            if let Some((_, variant)) = made.iter().find(|(from, _)| from == self) {
+                return variant.clone();
+            }
+            let variant = self.with_more_contrast();
+            if made.len() >= 32 {
+                made.remove(0);
+            }
+            made.push((self.clone(), variant.clone()));
+            variant
+        })
+    }
+
+    /// A state's fill (the selection, the cursor, a menu's current item,
+    /// hover): a fill, or under High Contrast a 2 px outline in `color`, as
+    /// the text on it keeps its own color. Transparent paints nothing.
+    pub fn fill(&self, painter: &egui::Painter, rect: egui::Rect, radius: impl Into<CornerRadius>, color: Color32) {
+        if color == Color32::TRANSPARENT {
+            return;
+        }
+        if self.high_contrast.is_some() {
+            painter.rect_stroke(rect, radius, Stroke::new(2.0_f32, color), egui::StrokeKind::Inside);
+        } else {
+            painter.rect_filled(rect, radius, color);
+        }
+    }
+
+    /// A see-through tint of `color`, `k` strong: none under High Contrast,
+    /// where what it marks is also shown another way (an outline, a bar, a
+    /// symbol or a word).
+    /// In a more-contrast variant, half as strong again.
+    pub fn tint(&self, color: Color32, k: f32) -> Color32 {
+        if self.high_contrast.is_some() {
+            Color32::TRANSPARENT
+        } else if self.more_contrast {
+            color.gamma_multiply((k * 1.5).min(1.0))
+        } else {
+            color.gamma_multiply(k)
+        }
+    }
+
+    /// A filled control's color (a Primary or Danger button, a switch that
+    /// is on, a ticked box): `color`, or under High Contrast the highlight,
+    /// as Windows draws default buttons.
+    pub fn strong_fill(&self, color: Color32) -> Color32 {
+        self.high_contrast.map_or(color, |c| c.highlight)
+    }
+
+    /// Ink on a [`strong_fill`](Self::strong_fill): dark on the dark
+    /// themes' light accents, white on the light themes' deep ones
+    /// (≥ 4.5:1), or the contrast theme's highlight text.
+    pub fn on_strong(&self) -> Color32 {
+        match self.high_contrast {
+            Some(c) => c.highlight_text,
+            None if self.dark => Color32::from_rgb(0x0b, 0x12, 0x20),
+            None => Color32::WHITE,
+        }
+    }
+
+    /// Marks a run of text (a selection, a match): a fill behind it, or
+    /// under High Contrast a 2 px line under it, which leaves the text on
+    /// the window color it is readable on.
+    pub fn text_band(&self, painter: &egui::Painter, rect: egui::Rect, radius: impl Into<CornerRadius>, color: Color32) {
+        if self.high_contrast.is_none() {
+            painter.rect_filled(rect, radius, color);
+        } else if color != Color32::TRANSPARENT {
+            let line = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 2.0), rect.max);
+            painter.rect_filled(line, 0.0, color);
         }
     }
 
@@ -692,16 +945,29 @@ impl Theme {
     }
 
     /// Installs both palettes into egui and applies the preference.
+    /// A contrast theme, while one is on, takes the place of both.
     pub fn install(ctx: &egui::Context, mode: ThemeMode, dark: &Theme, light: &Theme) {
-        for t in [egui::Theme::Dark, egui::Theme::Light] {
-            ctx.set_style_of(t, Theme::of(t, dark, light).style(t));
+        if let Some(c) = crate::system::high_contrast() {
+            let hc = Theme::high_contrast(&c);
+            let kind = if hc.dark { egui::Theme::Dark } else { egui::Theme::Light };
+            for t in [egui::Theme::Dark, egui::Theme::Light] {
+                ctx.set_style_of(t, hc.style(kind));
+            }
+        } else {
+            for t in [egui::Theme::Dark, egui::Theme::Light] {
+                ctx.set_style_of(t, Theme::of(t, dark, light).style(t));
+            }
         }
         ctx.set_theme(mode.preference());
     }
 
-    /// The palette for the theme egui is currently using.
+    /// The palette for the theme egui is currently using: the contrast
+    /// theme's, while one is on.
     pub fn current(ctx: &egui::Context, dark: &Theme, light: &Theme) -> Self {
-        Theme::of(ctx.theme(), dark, light)
+        match crate::system::high_contrast() {
+            Some(c) => Theme::high_contrast(&c),
+            None => Theme::of(ctx.theme(), dark, light),
+        }
     }
 
     fn style(&self, theme: egui::Theme) -> Style {
@@ -742,9 +1008,61 @@ impl Theme {
         style.text_styles.insert(TextStyle::Button, FontId::proportional(14.0));
         style.text_styles.insert(TextStyle::Small, FontId::proportional(11.5));
         style.spacing.item_spacing = egui::vec2(8.0, 4.0);
+        if let Some(c) = &self.high_contrast {
+            high_contrast_style(&mut style, c);
+        }
+        if self.more_contrast {
+            // Outlines (at the variant's stronger border) do their job.
+            style.visuals.window_shadow = egui::Shadow::NONE;
+            style.visuals.popup_shadow = egui::Shadow::NONE;
+        }
+        if crate::system::reduce_motion() {
+            style.animation_time = 0.0;
+            style.scroll_animation = egui::style::ScrollAnimation::none();
+        }
         crate::caret::style(&mut style);
         style
     }
+}
+
+/// egui's own widgets in a contrast theme's colors: no fills but the
+/// selection's, outlines in the text color (the link color under the
+/// pointer, the highlight when pressed or open), solid scroll bars, no
+/// shadows.
+fn high_contrast_style(style: &mut Style, c: &Contrast) {
+    let line = |color: Color32| Stroke::new(1.0_f32, color);
+    let v = &mut style.visuals;
+    v.weak_text_color = Some(c.window_text);
+    v.hyperlink_color = c.hot_light;
+    // egui draws selected text in `selection.stroke`'s color.
+    v.selection.bg_fill = c.highlight;
+    v.selection.stroke = line(c.highlight_text);
+    v.text_edit_bg_color = Some(c.window);
+    v.code_bg_color = c.window;
+    v.warn_fg_color = c.window_text;
+    v.error_fg_color = c.window_text;
+    v.window_shadow = egui::Shadow::NONE;
+    v.popup_shadow = egui::Shadow::NONE;
+    v.window_stroke = line(c.window_text);
+    v.text_cursor.stroke.color = c.window_text;
+    for (w, edge) in [
+        (&mut v.widgets.noninteractive, c.window_text),
+        (&mut v.widgets.inactive, c.window_text),
+        (&mut v.widgets.hovered, c.hot_light),
+        (&mut v.widgets.active, c.highlight),
+        (&mut v.widgets.open, c.highlight),
+    ] {
+        w.bg_fill = c.window;
+        w.weak_bg_fill = Color32::TRANSPARENT;
+        w.bg_stroke = line(edge);
+        w.fg_stroke = line(c.window_text);
+    }
+    // Scroll bars: the handle in the text color, always fully drawn.
+    let s = &mut style.spacing.scroll;
+    s.foreground_color = true;
+    s.dormant_handle_opacity = 1.0;
+    s.active_handle_opacity = 1.0;
+    s.interact_handle_opacity = 1.0;
 }
 
 #[cfg(test)]
@@ -932,5 +1250,179 @@ mod tests {
         }
         assert_eq!(ThemeMode::parse(" Dark "), Some(ThemeMode::Dark));
         assert_eq!(ThemeMode::parse("blue"), None);
+    }
+
+    #[test]
+    fn contrast_themes_use_only_their_own_colors() {
+        use crate::system::stock;
+        for c in stock::ALL {
+            let t = Theme::high_contrast(&c);
+            let own = [
+                c.window, c.window_text, c.highlight, c.highlight_text, c.button_face, c.button_text,
+                c.gray_text, c.hot_light, Color32::TRANSPARENT,
+            ];
+            for key in COLOR_KEYS {
+                if let Some(color) = t.color(key) {
+                    assert!(own.contains(&color), "{key} = {} is not one of the system's colors", hex(color));
+                }
+            }
+            assert_eq!(t.folder_edge, None);
+            for fg in [t.text, t.accent, t.selected_text] {
+                assert!(contrast(fg, t.panel) >= 4.5, "{} on {}", hex(fg), hex(t.panel));
+            }
+            assert!(contrast(t.disabled, t.panel) >= 3.0);
+            assert!(contrast(t.on_strong(), t.strong_fill(t.accent)) >= 4.5);
+            assert_eq!(t.tint(t.accent, 0.3), Color32::TRANSPARENT);
+        }
+        assert!(Theme::high_contrast(&stock::NIGHT_SKY).dark);
+        assert!(!Theme::high_contrast(&stock::DESERT).dark);
+        // Without one: the tints and fills of before.
+        let midnight = ThemeId::Midnight.palette();
+        assert_eq!(midnight.tint(midnight.accent, 0.3), midnight.accent.gamma_multiply(0.3));
+        assert_eq!(midnight.strong_fill(midnight.error), midnight.error);
+        assert_eq!(midnight.on_strong(), Color32::from_rgb(0x0b, 0x12, 0x20));
+        assert_eq!(ThemeId::Daylight.palette().on_strong(), Color32::WHITE);
+    }
+
+    #[test]
+    fn a_contrast_theme_takes_the_place_of_the_chosen_ones() {
+        let ctx = egui::Context::default();
+        let (dark, light) = (ThemeId::Forest.palette(), ThemeId::Sand.palette());
+        crate::system::set_for_test(false, Some(crate::system::stock::NIGHT_SKY));
+        Theme::install(&ctx, ThemeMode::Light, &dark, &light);
+        let current = Theme::current(&ctx, &dark, &light);
+        assert_eq!(current, Theme::high_contrast(&crate::system::stock::NIGHT_SKY));
+        for t in [egui::Theme::Dark, egui::Theme::Light] {
+            let style = ctx.style_of(t);
+            let v = &style.visuals;
+            assert_eq!(v.panel_fill, Color32::BLACK);
+            assert!(v.dark_mode);
+            assert_eq!(v.selection.bg_fill, crate::system::stock::NIGHT_SKY.highlight);
+            assert_eq!(v.selection.stroke.color, crate::system::stock::NIGHT_SKY.highlight_text);
+            assert_eq!(v.window_shadow, egui::Shadow::NONE);
+            assert_eq!(v.widgets.hovered.bg_stroke.color, crate::system::stock::NIGHT_SKY.hot_light);
+            assert!(style.animation_time > 0.0, "motion is not reduced here");
+        }
+        // Off again: the chosen themes.
+        crate::system::set_for_test(false, None);
+        Theme::install(&ctx, ThemeMode::Light, &dark, &light);
+        assert_eq!(ctx.style_of(egui::Theme::Light).visuals.panel_fill, light.bg);
+    }
+
+    #[test]
+    fn reduced_motion_turns_off_egui_animations() {
+        let ctx = egui::Context::default();
+        let (dark, light) = (ThemeId::Midnight.palette(), ThemeId::Daylight.palette());
+        crate::system::set_for_test(true, None);
+        Theme::install(&ctx, ThemeMode::Dark, &dark, &light);
+        let style = ctx.style_of(egui::Theme::Dark);
+        assert_eq!(style.animation_time, 0.0);
+        assert_eq!(style.scroll_animation, egui::style::ScrollAnimation::none());
+        crate::system::set_for_test(false, None);
+        Theme::install(&ctx, ThemeMode::Dark, &dark, &light);
+        assert!(ctx.style_of(egui::Theme::Dark).animation_time > 0.0);
+    }
+
+    /// The rules of `with_more_contrast`, checked on a variant.
+    fn more_contrast_shortfalls(t: &Theme) -> Vec<String> {
+        let text_on = [("bg", t.bg), ("panel", t.panel), ("selection", t.selection)];
+        let around = [("bg", t.bg), ("panel", t.panel)];
+        let folder = t.folder_edge.unwrap_or(t.folder);
+        let mut out = Vec::new();
+        // A color key, its color, the contrast it needs, on what.
+        type Rule<'a> = (&'a str, Color32, f32, &'a [(&'a str, Color32)]);
+        let rules: [Rule<'_>; 14] = [
+            ("text", t.text, 7.0, &text_on),
+            ("selected_text", t.selected_text, 7.0, &text_on),
+            ("error", t.error, 7.0, &text_on),
+            ("accent", t.accent, 7.0, &text_on),
+            ("muted", t.muted, 6.0, &text_on),
+            ("faint", t.faint, 6.0, &text_on),
+            ("file_icon", t.file_icon, 4.5, &text_on),
+            ("folder", folder, 4.5, &text_on),
+            ("border", t.border, 3.0, &around),
+            ("border_active", t.border_active, 4.5, &around),
+            ("added", t.added, 4.5, &around),
+            ("removed", t.removed, 4.5, &around),
+            ("changed", t.changed, 4.5, &around),
+            ("disabled", t.disabled, 3.0, &[("panel", t.panel)]),
+        ];
+        for (fg, color, needed, surfaces) in rules {
+            for (bg, surface) in surfaces {
+                let ratio = contrast(color, *surface);
+                if ratio < needed {
+                    out.push(format!("{fg} on {bg}: {ratio:.2} < {needed}"));
+                }
+            }
+        }
+        out
+    }
+
+    /// The OKLab hue angle, when there is enough chroma to have one.
+    fn hue(c: Color32) -> Option<f32> {
+        let lab = to_lab(c);
+        (lab.a.hypot(lab.b) > 0.03).then(|| lab.b.atan2(lab.a))
+    }
+
+    #[test]
+    fn more_contrast_meets_its_rules_and_keeps_the_look() {
+        let odd = derive(&ThemeId::Daylight.palette(), Color32::from_rgb(0xff, 0x88, 0x00), Color32::from_rgb(0xf0, 0xf8, 0xe0));
+        let odd_dark = derive(&ThemeId::Midnight.palette(), Color32::from_rgb(0xff, 0x40, 0xa0), Color32::from_rgb(0x20, 0x10, 0x30));
+        let themes = ThemeId::ALL.map(|id| (id.label().to_owned(), id.palette()));
+        for (name, t) in themes.into_iter().chain([("orange on green".to_owned(), odd), ("pink on purple".to_owned(), odd_dark)]) {
+            let more = t.with_more_contrast();
+            assert!(more.more_contrast && !t.more_contrast, "{name}");
+            assert_eq!(more_contrast_shortfalls(&more), Vec::<String>::new(), "{name}");
+            // Its surfaces as they were; its hues too (within a few degrees).
+            assert_eq!((more.bg, more.panel, more.raised), (t.bg, t.panel, t.raised), "{name}");
+            for key in COLOR_KEYS {
+                let (Some(a), Some(b)) = (t.color(key), more.color(key)) else { continue };
+                // See-through ones are made opaque or stronger: their hue
+                // is not the point.
+                if a.a() < 255 {
+                    continue;
+                }
+                if let (Some(h1), Some(h2)) = (hue(a), hue(b)) {
+                    let d = (h2 - h1 + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+                    assert!(d.abs() < 3f32.to_radians(), "{name}: {key} turned {:.1}°", d.to_degrees());
+                }
+            }
+            // The selection is opaque now; the see-through ones stronger.
+            assert_eq!(more.selection.a(), 255, "{name}");
+            assert!(more.hover.a() >= t.hover.a(), "{name}");
+            // Once is enough: a variant's variant is itself.
+            assert_eq!(more.with_more_contrast(), more, "{name}");
+            assert_eq!(t.contrasted(true), more, "{name}");
+            assert_eq!(t.contrasted(false), t, "{name}");
+        }
+        // Painting: stronger tints, no shadows.
+        let more = ThemeId::Midnight.palette().with_more_contrast();
+        assert_eq!(more.tint(more.accent, 0.2), more.accent.gamma_multiply(0.3));
+        assert_eq!(more.tint(more.accent, 0.9), more.accent);
+        // A contrast theme stays as it is.
+        let hc = Theme::high_contrast(&crate::system::stock::NIGHT_SKY);
+        assert_eq!(hc.with_more_contrast(), hc);
+    }
+
+    #[test]
+    fn gamut_aware_lightness_keeps_the_hue() {
+        let blue = Color32::from_rgb(0x5d, 0x9d, 0xff);
+        for l in [0.2, 0.5, 0.85, 0.95] {
+            let c = with_lightness_in_gamut(blue, l);
+            assert!((to_lab(c).l - l).abs() < 0.01, "lightness {l}");
+            if let (Some(a), Some(b)) = (hue(blue), hue(c)) {
+                assert!((a - b).abs() < 2f32.to_radians(), "lightness {l}: hue moved");
+            }
+        }
+    }
+
+    #[test]
+    fn more_contrast_when_set_or_asked_for() {
+        assert!(more_contrast(true));
+        assert!(!more_contrast(false));
+        crate::system::set_more_contrast_for_test(true);
+        assert!(more_contrast(false), "the system asks for it");
+        assert!(more_contrast(true));
+        crate::system::set_more_contrast_for_test(false);
     }
 }

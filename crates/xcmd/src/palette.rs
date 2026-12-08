@@ -587,7 +587,7 @@ fn item(
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), sense);
     let painter = ui.painter_at(rect);
     if selected {
-        painter.rect_filled(rect, 6.0, theme.selection);
+        theme.fill(&painter, rect, 6.0, theme.selection);
     } else if resp.hovered() {
         painter.rect_filled(rect, 6.0, theme.hover);
     }

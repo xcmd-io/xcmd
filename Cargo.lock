@@ -8641,6 +8641,7 @@ dependencies = [
  "image",
  "irosashi",
  "lzma-rust2",
+ "objc2-app-kit 0.3.2",
  "portable-pty",
  "raw-window-handle",
  "rawzip",
@@ -8665,6 +8666,7 @@ dependencies = [
  "xcmd-plugin-xz",
  "xcmd-plugin-zip",
  "xcmd-protocol",
+ "zbus 5.19.0",
 ]
 
 [[package]]

@@ -1537,6 +1537,7 @@ impl Comparison {
                         language: viewer.language.clone(),
                         dark: theme.dark,
                         bg: theme.panel,
+                        more_contrast: theme.more_contrast,
                     }));
                     viewer.file_ops(ui.ctx(), &view, doc, detected);
                     let mut want = Vec::new();
@@ -1675,7 +1676,7 @@ impl Comparison {
                     _ => theme.changed,
                 };
                 let r = Rect::from_min_max(pos2(right_track.left() + 2.0, y0), pos2(right_track.right() - 2.0, y1));
-                painter.rect_filled(r, 1.0, color.gamma_multiply(0.45));
+                painter.rect_filled(r, 1.0, if theme.high_contrast.is_some() { color } else { color.gamma_multiply(0.45) });
                 if click.is_some_and(|p| right_track.contains(p) && p.y >= y0 - 2.0 && p.y <= y1 + 2.0) {
                     mark_hit = Some(from);
                 }
@@ -1764,14 +1765,20 @@ impl Comparison {
                 let painter = ui.painter().with_clip_rect(clip);
                 if !pair.equal {
                     let color = if side == 0 { theme.removed } else { theme.added };
-                    painter.rect_filled(rect, 0.0, color.gamma_multiply(if theme.dark { 0.18 } else { 0.12 }));
+                    // Under High Contrast: a bar down the left, not a tint.
+                    if theme.high_contrast.is_some() {
+                        painter.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), 0.0, color);
+                    } else {
+                        painter.rect_filled(rect, 0.0, color.gamma_multiply(if theme.dark { 0.18 } else { 0.12 }));
+                    }
                     // The words that changed in a paired line, stronger.
                     for r in result.changed_words(&pair, side) {
                         let (a, b) = (r.start.max(start), r.end.min(start + columns));
                         if a < b {
                             let x = |c: usize| offset.x + (c - start) as f32 * char_w;
                             let word = Rect::from_min_max(pos2(x(a), y + 1.0), pos2(x(b), y + LINE_H - 1.0));
-                            painter.rect_filled(word, 2.0, color.gamma_multiply(if theme.dark { 0.42 } else { 0.32 }));
+                            let strong = if theme.high_contrast.is_some() { color } else { color.gamma_multiply(if theme.dark { 0.42 } else { 0.32 }) };
+                            theme.text_band(&painter, word, 2.0, strong);
                         }
                     }
                 }
@@ -1974,9 +1981,9 @@ impl Comparison {
                 let byte = line.from + if col < 49 { col / 3 } else { col - 49 } as u64;
                 let x = at.x + (col - start) as f32 * char_w;
                 if byte >= from && byte < to && byte < line.to {
-                    painter.rect_filled(Rect::from_min_size(pos2(x, at.y), vec2(char_w, LINE_H)), 0.0, color);
+                    theme.text_band(&painter, Rect::from_min_size(pos2(x, at.y), vec2(char_w, LINE_H)), 0.0, color);
                 } else if current.is_some_and(|(a, b)| byte >= a && byte < b) {
-                    painter.rect_filled(Rect::from_min_size(pos2(x, at.y), vec2(char_w, LINE_H)), 0.0, mark_color(theme));
+                    theme.text_band(&painter, Rect::from_min_size(pos2(x, at.y), vec2(char_w, LINE_H)), 0.0, mark_color(theme));
                 }
             }
             let piece: String = line.text.chars().skip(start).take(columns).collect();
@@ -2005,7 +2012,7 @@ impl Comparison {
                             let first = index(a).max(begin);
                             let last = index(b).min(end);
                             if first < last {
-                                painter.rect_filled(Rect::from_min_max(pos2(x(first), at.y), pos2(x(last), at.y + LINE_H)), 0.0, color);
+                                theme.text_band(&painter, Rect::from_min_max(pos2(x(first), at.y), pos2(x(last), at.y + LINE_H)), 0.0, color);
                             }
                         };
                         for (a, b) in viewer.marks(doc, line.from, line.to.saturating_sub(line.from)) {
@@ -2014,6 +2021,8 @@ impl Comparison {
                         highlight_range(from, to, color);
                         let spans = viewer.syntax.row(line.pos.row);
                         if let Some(spans) = spans {
+                            // Under High Contrast, no syntax colors.
+                            let spans = if theme.high_contrast.is_some() { Default::default() } else { spans };
                             let galley = painter.layout_job(highlight::layout(&layout.cells[begin..end], &spans, font, theme.text));
                             painter.galley(at + vec2(0.0, (LINE_H - galley.size().y) / 2.0 + TEXT_DY), galley, theme.text);
                         } else {

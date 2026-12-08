@@ -1203,7 +1203,7 @@ impl Panel {
         self.drives_button = icon_rect;
         let icon_hovered = hover && ui.rect_contains_pointer(icon_rect);
         if self.drives_open || icon_hovered {
-            path_painter.rect_filled(icon_rect, 6.0, if self.drives_open { theme.selection } else { theme.hover });
+            theme.fill(&path_painter, icon_rect, 6.0, if self.drives_open { theme.selection } else { theme.hover });
         }
         crate::tabs::root_icon(
             &path_painter,
@@ -1249,16 +1249,16 @@ impl Panel {
         if opening {
             let text = painter.text(status_pos, Align2::RIGHT_CENTER, "Opening…", FontId::proportional(12.0), theme.muted);
             spinner(&painter, pos2(text.left() - 10.0, status_pos.y), 6.0, theme.accent, ui.input(|i| i.time));
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            ui.ctx().request_repaint_after(crate::system::spinner_frame());
         } else if self.listing.is_loading() && self.results.is_some() {
             // Searching: the items found so far, as they come.
             let n = self.listing.len();
             let text = painter.text(status_pos, Align2::RIGHT_CENTER, fmt::plural(n, "item", "items"), FontId::proportional(12.0), theme.faint);
             spinner(&painter, pos2(text.left() - 10.0, status_pos.y), 6.0, theme.accent, ui.input(|i| i.time));
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            ui.ctx().request_repaint_after(crate::system::spinner_frame());
         } else if self.listing.is_loading() {
             spinner(&painter, status_pos - vec2(6.0, 0.0), 6.0, theme.accent, ui.input(|i| i.time));
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            ui.ctx().request_repaint_after(crate::system::spinner_frame());
         } else {
             let n = self.listing.len();
             painter.text(status_pos, Align2::RIGHT_CENTER, fmt::plural(n, "item", "items"), FontId::proportional(12.0), theme.faint);
@@ -1714,7 +1714,7 @@ impl Panel {
                     ctx.animate_value_with_time(
                         Id::unique(("xcmd-col-shift", self.uid, self.col_gen, c)),
                         shift[c],
-                        crate::tabs::SLIDE_TIME,
+                        crate::system::motion(crate::tabs::SLIDE_TIME),
                     )
                 } else {
                     0.0
@@ -1959,7 +1959,7 @@ impl Panel {
         let status_color = if bad { theme.error } else { theme.muted };
         painter.text(pos2(field.right() - 8.0, field.center().y), Align2::RIGHT_CENTER, &status, small.clone(), status_color);
         let mode_fill = if search.filtering {
-            theme.accent.gamma_multiply(if theme.dark { 0.3 } else { 0.14 })
+            theme.tint(theme.accent, if theme.dark { 0.3 } else { 0.14 })
         } else if hover && mode_resp.hovered() {
             theme.hover
         } else {
@@ -2119,7 +2119,7 @@ impl Panel {
                     (false, true) => 0.16,
                     (false, false) => 0.09,
                 };
-                painter.rect_filled(row_rect, 5.0, color.gamma_multiply(strength));
+                painter.rect_filled(row_rect, 5.0, theme.tint(color, strength));
             }
         }
         // The selection's bar, drawn after the cursor (see below).
@@ -2141,16 +2141,24 @@ impl Panel {
             let (top, bottom) = (if prev { 0.0 } else { 5.0 }, if next { 0.0 } else { 5.0 });
             let rounding = egui::epaint::CornerRadiusF32 { nw: top, ne: top, sw: bottom, se: bottom };
             // Lighter than the cursor's fill, which then stands out inside a run.
-            painter.rect_filled(block, rounding, theme.accent.gamma_multiply(if theme.dark { 0.12 } else { 0.045 }));
+            painter.rect_filled(block, rounding, theme.tint(theme.accent, if theme.dark { 0.12 } else { 0.045 }));
             selection_edge = Some((block, top, bottom));
         }
         if is_cursor && active {
             // Fill plus an outline: the outline gives the 3:1 contrast a
             // keyboard focus indicator needs; the fill alone would not.
             let cursor_rect = row_rect.expand2(vec2(0.0, 1.0));
-            painter.rect(cursor_rect, 5.0, theme.selection, Stroke::new(1.5_f32, theme.accent), egui::StrokeKind::Inside);
+            // Under High Contrast: the outline only, 2 px, as text keeps
+            // its color.
+            if theme.high_contrast.is_some() {
+                painter.rect_stroke(cursor_rect, 5.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Inside);
+            } else {
+                // 2 px in a more-contrast variant.
+                let width = if theme.more_contrast { 2.0_f32 } else { 1.5 };
+                painter.rect(cursor_rect, 5.0, theme.selection, Stroke::new(width, theme.accent), egui::StrokeKind::Inside);
+            }
         } else if is_cursor {
-            painter.rect_filled(row_rect, 5.0, theme.selection_inactive);
+            theme.fill(&painter, row_rect, 5.0, theme.selection_inactive);
         } else if hover && resp.hovered() {
             painter.rect_filled(row_rect, 5.0, theme.hover);
         }
@@ -2165,7 +2173,7 @@ impl Panel {
             let over = ui.input(|inp| inp.pointer.latest_pos()).is_some_and(|p| rect.contains(p) && ui.clip_rect().contains(p));
             if over && self.drop_folder(i).is_some_and(|dst| d.can_drop(self.plugin, &dst, &self.sep, self.local_paths)) {
                 self.drop_row = Some(i);
-                painter.rect_filled(row_rect, 5.0, theme.accent.gamma_multiply(if theme.dark { 0.25 } else { 0.12 }));
+                painter.rect_filled(row_rect, 5.0, theme.tint(theme.accent, if theme.dark { 0.25 } else { 0.12 }));
                 painter.rect_stroke(row_rect.shrink(1.0), 5.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
             }
         }
@@ -2216,7 +2224,7 @@ impl Panel {
                 (true, true) => 0.10,
                 (true, false) => 0.06,
             };
-            let tint = theme.changed.gamma_multiply(strength);
+            let tint = theme.tint(theme.changed, strength);
             for cell in &layout.cells {
                 let differs = cell.col.is_some() && ((size_differs && cell.col == size_col) || (time_differs && cell.col == time_col));
                 if differs {
@@ -2253,7 +2261,7 @@ impl Panel {
             let color = if strong { theme.text } else { meta_color };
             // A cached folder size: dimmed, and italic (not by color only).
             let cached_size = cached.is_some() && cell.kind == ColumnType::Size;
-            let color = if cached_size && !marked { color.gamma_multiply(0.75) } else { color };
+            let color = if cached_size && !marked && theme.high_contrast.is_none() { color.gamma_multiply(0.75) } else { color };
             if cached_size {
                 cached_cell.set(Some(Rect::from_min_max(pos2(x0, rect.top()), pos2(x1, rect.bottom()))));
             }
@@ -2361,7 +2369,7 @@ impl Panel {
             let cursor_rect = row_rect.expand2(vec2(0.0, 1.0));
             painter.rect_stroke(cursor_rect, 5.0, Stroke::new(1.5_f32, theme.accent), egui::StrokeKind::Inside);
         } else if is_cursor {
-            painter.rect_filled(row_rect, 5.0, theme.selection_inactive);
+            theme.fill(&painter, row_rect, 5.0, theme.selection_inactive);
         } else if hover && resp.hovered() {
             painter.rect_filled(row_rect, 5.0, theme.hover);
         }
@@ -2781,7 +2789,7 @@ pub(crate) fn draw_line_edit(ui: &Ui, painter: &Painter, edit: &LineEdit, x: f32
         let (xa, xb) = (text_width(ui, &edit.text()[..a], &font), text_width(ui, &edit.text()[..b], &font));
         let h = 16.0_f32.min(field.height() - 4.0);
         let band = Rect::from_min_max(pos2(x0 + xa, field.center().y - h / 2.0), pos2(x0 + xb, field.center().y + h / 2.0));
-        p.rect_filled(band, 2.0, theme.accent.gamma_multiply(if theme.dark { 0.45 } else { 0.25 }));
+        theme.text_band(&p, band, 2.0, theme.strong_fill(theme.accent.gamma_multiply(if theme.dark { 0.45 } else { 0.25 })));
     }
     p.galley(pos2(x0, field.center().y - galley.size().y / 2.0), galley, color);
     // Blinking as the system says; anything that moves it starts it on.
@@ -2839,8 +2847,11 @@ pub(crate) fn elide_name(ui: &Ui, name: &str, font: FontId, color: Color32, ital
     (g, cut)
 }
 
+/// A spinner: eight dots going round, or holding still when animations
+/// are off.
 pub(crate) fn spinner(p: &Painter, c: Pos2, r: f32, color: Color32, time: f64) {
     const N: usize = 8;
+    let time = if crate::system::reduce_motion() { 0.0 } else { time };
     let base = (time * 1.4).fract() as f32 * std::f32::consts::TAU;
     for k in 0..N {
         let a = base + k as f32 * std::f32::consts::TAU / N as f32;
@@ -2996,6 +3007,10 @@ fn icon_contrast_color(color: Color32, theme: &Theme) -> Color32 {
     // Contrast adjustment is expensive; reuse it while the theme surfaces are unchanged.
     thread_local! {
         static CACHE: RefCell<Cache> = const { RefCell::new(None) };
+    }
+    // Under High Contrast: the text color, as every icon.
+    if theme.high_contrast.is_some() {
+        return theme.file_icon;
     }
     let surfaces = [theme.panel, over(theme.selection, theme.panel), over(theme.selection_inactive, theme.panel), theme.file_icon];
     CACHE.with_borrow_mut(|cache| {

@@ -277,7 +277,7 @@ pub fn tab_bar(
         Some(d) if d.side == side && over_other => -(widths[d.from] + GAP),
         _ => 0.0,
     };
-    let extra = ctx.animate_value_with_time(Id::unique(("xcmd-tab-plus-shift", side, gen)), extra, SLIDE_TIME);
+    let extra = ctx.animate_value_with_time(Id::unique(("xcmd-tab-plus-shift", side, gen)), extra, crate::system::motion(SLIDE_TIME));
     let plus_rect = if overflow {
         pinned_plus
     } else {
@@ -428,7 +428,7 @@ pub fn tab_bar(
                         if Some(i) == dragged {
                             continue; // drawn last, on top
                         }
-                        let dx = ctx.animate_value_with_time(Id::unique(("xcmd-tab-shift", side, gen, i)), shift[i], SLIDE_TIME);
+                        let dx = ctx.animate_value_with_time(Id::unique(("xcmd-tab-shift", side, gen, i)), shift[i], crate::system::motion(SLIDE_TIME));
                         let rect = slots[i].translate(vec2(dx, 0.0));
                         let (target, resp) =
                             tab(ui, &ctx, side, i, t, rect, i == current, tabs.len(), panel_active, hover, theme, &mut actions);
@@ -576,7 +576,7 @@ pub fn tab_bar(
     let painter = ui.painter_at(drop_rect);
     let lit = drives_open || (hover && menu.hovered());
     if lit {
-        painter.rect_filled(lifted(drop_rect), 6.0, if drives_open { theme.selection } else { theme.hover });
+        theme.fill(&painter, lifted(drop_rect), 6.0, if drives_open { theme.selection } else { theme.hover });
     }
     let c = drop_rect.center() + vec2(0.0, 1.0);
     let color = if lit { theme.text } else { theme.muted };

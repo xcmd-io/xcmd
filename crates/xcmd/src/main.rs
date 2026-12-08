@@ -31,6 +31,7 @@ mod remote_edit;
 mod settings;
 mod settings_dlg;
 mod status;
+mod system;
 mod tabs;
 mod terminal;
 mod theme;

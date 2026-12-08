@@ -561,7 +561,7 @@ pub fn footer(ui: &mut Ui, theme: &Theme, own_window: bool, buttons: &[Button<'_
     if own_window {
         let screen = ui.ctx().viewport_rect();
         let band = egui::Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), top + band_h));
-        let fill = if theme.dark { theme.panel } else { Color32::from_rgb(0xf4, 0xf6, 0xf9) };
+        let fill = if theme.dark || theme.high_contrast.is_some() { theme.panel } else { Color32::from_rgb(0xf4, 0xf6, 0xf9) };
         ui.painter().rect_filled(band, CornerRadius::ZERO, fill);
         ui.painter().hline(band.x_range(), top, Stroke::new(1.0_f32, theme.border));
     } else {
@@ -588,20 +588,19 @@ pub fn footer(ui: &mut Ui, theme: &Theme, own_window: bool, buttons: &[Button<'_
         ui.spacing_mut().item_spacing.x = gap;
         ui.add_space((ui.available_width() - total - gap).max(0.0));
         for (b, w) in buttons.iter().zip(widths) {
-            // Readable text on each fill: dark on the light dark-theme
-            // colors, white on the light theme's deep ones (≥ 4.5:1).
-            let on_fill = if theme.dark { Color32::from_rgb(0x0b, 0x12, 0x20) } else { Color32::WHITE };
+            // Readable text on each fill (see `Theme::on_strong`).
+            let on_fill = theme.on_strong();
             let state = if b.enabled { pointer_state(ui, ui.next_auto_id()) } else { PointerState::None };
             let widget = match b.kind {
                 ButtonKind::Plain => egui::Button::new(RichText::new(b.label).color(theme.text))
                     .fill(plain_fill(theme, state))
-                    .stroke(Stroke::new(1.0_f32, theme.border)),
+                    .stroke(plain_stroke(theme, state)),
                 ButtonKind::Primary => egui::Button::new(RichText::new(b.label).color(on_fill).strong())
-                    .fill(filled(theme, theme.accent, state))
-                    .stroke(Stroke::NONE),
+                    .fill(filled(theme, theme.strong_fill(theme.accent), state))
+                    .stroke(strong_stroke(theme, state)),
                 ButtonKind::Danger => egui::Button::new(RichText::new(b.label).color(on_fill).strong())
-                    .fill(filled(theme, theme.error, state))
-                    .stroke(Stroke::NONE),
+                    .fill(filled(theme, theme.strong_fill(theme.error), state))
+                    .stroke(strong_stroke(theme, state)),
             };
             let r = ui.add_enabled(b.enabled, widget.corner_radius(6).min_size(vec2(w, BUTTON.y)));
             focus_ring(ui, &r, theme);
@@ -634,8 +633,12 @@ pub fn pointer_state(ui: &Ui, id: egui::Id) -> PointerState {
 
 /// A colored fill (Primary, Danger) under the pointer: a step away from
 /// the background (lighter on the dark theme, darker on the light one),
-/// which only raises the contrast of the text on it.
+/// which only raises the contrast of the text on it. Under High Contrast
+/// it stays as it is (`strong_stroke` shows the pointer instead).
 pub fn filled(theme: &Theme, fill: Color32, state: PointerState) -> Color32 {
+    if theme.high_contrast.is_some() {
+        return fill;
+    }
     let toward = if theme.dark { Color32::WHITE } else { Color32::BLACK };
     match state {
         PointerState::None => fill,
@@ -652,7 +655,7 @@ pub fn plain_button(ui: &mut Ui, theme: &Theme, label: &str, enabled: bool, heig
     let color = if enabled { theme.text } else { theme.disabled };
     let button = egui::Button::new(RichText::new(label).color(color))
         .fill(plain_fill(theme, state))
-        .stroke(Stroke::new(1.0_f32, theme.border))
+        .stroke(plain_stroke(theme, state))
         .corner_radius(6)
         .min_size(vec2(64.0, height));
     let r = ui.add_enabled(enabled, button);
@@ -660,12 +663,34 @@ pub fn plain_button(ui: &mut Ui, theme: &Theme, label: &str, enabled: bool, heig
     r
 }
 
-/// A plain (outlined) button's fill under the pointer.
+/// A plain (outlined) button's fill under the pointer: none under High
+/// Contrast, where `plain_stroke` shows it.
 pub fn plain_fill(theme: &Theme, state: PointerState) -> Color32 {
     match state {
+        _ if theme.high_contrast.is_some() => Color32::TRANSPARENT,
         PointerState::None => Color32::TRANSPARENT,
         PointerState::Hovered => theme.hover,
         PointerState::Pressed => theme.hover.lerp_to_gamma(theme.text, 0.12),
+    }
+}
+
+/// A plain button's outline: the border, or under High Contrast the link
+/// color under the pointer and the highlight while pressed.
+pub fn plain_stroke(theme: &Theme, state: PointerState) -> Stroke {
+    match (theme.high_contrast, state) {
+        (Some(c), PointerState::Hovered) => Stroke::new(2.0_f32, c.hot_light),
+        (Some(c), PointerState::Pressed) => Stroke::new(2.0_f32, c.highlight),
+        _ => Stroke::new(1.0_f32, theme.border),
+    }
+}
+
+/// A filled button's outline: none, or under High Contrast (where its fill
+/// doesn't change) the link color under the pointer, the text when pressed.
+pub fn strong_stroke(theme: &Theme, state: PointerState) -> Stroke {
+    match (theme.high_contrast, state) {
+        (Some(c), PointerState::Hovered) => Stroke::new(2.0_f32, c.hot_light),
+        (Some(c), PointerState::Pressed) => Stroke::new(2.0_f32, c.window_text),
+        _ => Stroke::NONE,
     }
 }
 
@@ -715,7 +740,9 @@ pub fn reset_button(ui: &mut Ui, theme: &Theme, id: Id, shown: bool, label: &str
 /// A keyboard focus indicator around a button (3:1 against the background).
 pub fn focus_ring(ui: &Ui, r: &Response, theme: &Theme) {
     if r.has_focus() {
-        ui.painter().rect_stroke(r.rect.expand(2.5), 8.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
+        // Wider in a more-contrast variant.
+        let width = if theme.more_contrast { 3.0_f32 } else { 2.0 };
+        ui.painter().rect_stroke(r.rect.expand(2.5), 8.0, Stroke::new(width, theme.accent), egui::StrokeKind::Middle);
     }
 }
 

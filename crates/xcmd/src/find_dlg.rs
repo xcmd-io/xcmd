@@ -1218,7 +1218,7 @@ fn list_row(ui: &mut Ui, theme: &Theme, text: &str, chosen: bool, icon: Option<c
     let text_x = if icon.is_some() { LIST_ICON_TEXT_X } else { LIST_TEXT_X };
     let p = ui.painter();
     if chosen || resp.hovered() {
-        p.rect_filled(row, 4.0, if chosen { theme.selection } else { theme.hover });
+        theme.fill(&p, row, 4.0, if chosen { theme.selection } else { theme.hover });
     }
     if let Some(icon) = icon {
         crate::tabs::root_icon(p, pos2(row.left() + 18.0, row.center().y), theme.file_icon, icon);
@@ -1243,7 +1243,7 @@ fn command_row(ui: &mut Ui, theme: &Theme, text: &str, lit: bool, width: f32) ->
     let (row, resp) = ui.allocate_exact_size(vec2(width, LIST_ROW_H), Sense::click());
     let p = ui.painter();
     if lit || resp.hovered() {
-        p.rect_filled(row, 4.0, if lit { theme.selection } else { theme.hover });
+        theme.fill(&p, row, 4.0, if lit { theme.selection } else { theme.hover });
     }
     crate::drives::plus_mark(p, pos2(row.left() + LIST_TEXT_X + 5.0, row.center().y), theme);
     let galley = crate::panel::elide_end(ui, text, FontId::proportional(FONT), theme.text, (width - COMMAND_TEXT_X - 8.0).max(0.0));
@@ -1685,13 +1685,13 @@ pub(crate) fn checkbox(ui: &mut Ui, theme: &Theme, id: Id, value: &mut bool, lab
     let b = Rect::from_min_size(pos2(rect.left(), rect.center().y - 7.5), vec2(15.0, 15.0));
     let on = *value;
     let (fill, border) = match (on && enabled, r.hovered() && enabled) {
-        (true, _) => (theme.accent, theme.accent),
+        (true, _) => (theme.strong_fill(theme.accent), theme.strong_fill(theme.accent)),
         (false, true) => (theme.panel, theme.accent),
         (false, false) => (theme.panel, theme.border),
     };
     p.rect(b, 3.0, fill, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
     if on {
-        let mark = if !enabled { theme.disabled } else if theme.dark { egui::Color32::from_rgb(0x0b, 0x12, 0x20) } else { egui::Color32::WHITE };
+        let mark = if !enabled { theme.disabled } else { theme.on_strong() };
         let stroke = Stroke::new(1.8_f32, mark);
         p.line_segment([b.left_center() + vec2(3.0, 0.0), b.center_bottom() + vec2(-1.0, -3.5)], stroke);
         p.line_segment([b.center_bottom() + vec2(-1.0, -3.5), b.right_top() + vec2(-3.0, 3.5)], stroke);
@@ -1735,7 +1735,9 @@ fn toggle(ui: &mut Ui, theme: &Theme, id: Id, rect: Rect, value: &mut bool, labe
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_toggle(ui: &Ui, theme: &Theme, rect: Rect, on: bool, hovered: bool, focused: bool, enabled: bool, label: &str) {
     let p = ui.painter();
-    if on {
+    if on && theme.high_contrast.is_some() {
+        theme.fill(p, rect, 4.0, theme.selection);
+    } else if on {
         p.rect(rect, 4.0, theme.selection, Stroke::new(1.0_f32, theme.accent), egui::StrokeKind::Inside);
     } else if hovered {
         p.rect_filled(rect, 4.0, theme.hover);

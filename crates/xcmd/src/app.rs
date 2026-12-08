@@ -215,7 +215,7 @@ fn terminal_buttons(ui: &mut egui::Ui, rect: Rect, buttons: &[TerminalAction], c
             _ => false,
         };
         if selected {
-            ui.painter().rect_filled(r, 5.0, theme.selection);
+            theme.fill(ui.painter(), r, 5.0, theme.selection);
             ui.painter().rect_stroke(r, 5.0, Stroke::new(1.0, theme.border_active), egui::StrokeKind::Inside);
         } else if resp.hovered() {
             ui.painter().rect_filled(r, 5.0, theme.hover);
@@ -784,6 +784,9 @@ pub struct XcmdApp {
     theme: Theme,
     dark_theme: ThemeChoice,
     light_theme: ThemeChoice,
+    /// The dark and light palettes as shown: the chosen ones (or a
+    /// preview), in their more-contrast variants when that's on.
+    shown: (Theme, Theme),
     custom_themes: Vec<ThemeChoice>,
     theme_preview: Option<ThemeChoice>,
     theme_error: Option<String>,
@@ -964,10 +967,15 @@ impl XcmdApp {
         let theme_error = (!theme_errors.is_empty()).then(|| format!("Cannot load theme: {}", theme_errors.join("; ")));
         let custom_themes = [&dark_theme, &light_theme].into_iter()
             .filter(|choice| matches!(choice.source, ThemeSource::File(_))).cloned().collect();
-        Theme::install(ctx, settings.theme, &dark_theme.palette, &light_theme.palette);
+        // The system's contrast theme and animation setting, before the
+        // first style is made.
+        crate::system::refresh();
+        let more = crate::theme::more_contrast(settings.more_contrast);
+        let shown = (dark_theme.palette.contrasted(more), light_theme.palette.contrasted(more));
+        Theme::install(ctx, settings.theme, &shown.0, &shown.1);
         crate::fonts::apply_file_list(ctx, &file_font);
         ctx.set_zoom_factor(settings.zoom);
-        let theme = Theme::current(ctx, &dark_theme.palette, &light_theme.palette);
+        let theme = Theme::current(ctx, &shown.0, &shown.1);
         let home = hosts[LOCAL].as_ref().map(|h| h.info.home.clone()).unwrap_or_default();
         let plugin_keys = ["local", "s3", "unknown", "sftp", "bookmarks"];
         // The plugin's own description; the Bookmarks location's is the app's.
@@ -1100,6 +1108,7 @@ impl XcmdApp {
             theme,
             dark_theme,
             light_theme,
+            shown,
             custom_themes,
             theme_preview: None,
             theme_error,
@@ -7042,10 +7051,21 @@ impl XcmdApp {
             Some(choice) => (ThemeMode::Light, &self.dark_theme.palette, &choice.palette),
             None => (self.settings.theme, &self.dark_theme.palette, &self.light_theme.palette),
         };
-        Theme::install(ctx, mode, dark, light);
+        let more = crate::theme::more_contrast(self.settings.more_contrast);
+        let (dark, light) = (dark.contrasted(more), light.contrasted(more));
+        Theme::install(ctx, mode, &dark, &light);
         crate::fonts::apply_file_list(ctx, &self.file_font);
-        self.theme = Theme::current(ctx, dark, light);
+        // (The contrast theme's, while one is on.)
+        self.theme = Theme::current(ctx, &dark, &light);
+        self.shown = (dark, light);
         ctx.request_repaint();
+    }
+
+    fn set_more_contrast(&mut self, ctx: &egui::Context, on: bool) {
+        self.settings.more_contrast = on;
+        self.apply_theme(ctx);
+        self.settings.save();
+        self.toast(if on { "More contrast on" } else { "More contrast off" });
     }
 
     fn preview_theme(&mut self, ctx: &egui::Context, choice: ThemeChoice) {
@@ -7826,6 +7846,7 @@ impl XcmdApp {
         };
         let view = SettingsView {
             theme_mode: self.settings.theme,
+            more_contrast: self.settings.more_contrast,
             dark_theme: &self.dark_theme,
             light_theme: &self.light_theme,
             custom_themes: &self.custom_themes,
@@ -7858,6 +7879,7 @@ impl XcmdApp {
             match a {
                 SettingsAction::Run(cmd) => self.run(ctx, cmd),
                 SettingsAction::SelectTheme(choice) => self.select_theme(ctx, choice),
+                SettingsAction::SetMoreContrast(on) => self.set_more_contrast(ctx, on),
                 SettingsAction::DeleteTheme(path) => self.ask_delete_theme(ctx, path),
                 SettingsAction::NewTheme => {
                     // From the theme the app shows now; Based on in the
@@ -8553,11 +8575,26 @@ impl eframe::App for XcmdApp {
         if self.main_window.is_none() {
             self.main_window = owner::native_handle(frame);
         }
-        // In System mode the OS can switch between light and dark at any time.
-        self.theme = self.theme_preview.as_ref().map_or_else(
-            || Theme::current(ctx, &self.dark_theme.palette, &self.light_theme.palette),
-            |choice| choice.palette.clone(),
-        );
+        // Follows the system's settings (once started, this does nothing).
+        crate::system::watch(ctx, self.main_window);
+        // A contrast theme or animations turned on or off: Windows said so,
+        // or (in case it didn't) we're back from elsewhere. Then the styles
+        // are made again.
+        let back = ctx.input(|i| i.focused) && !self.was_focused;
+        if (crate::system::changed() || back) && crate::system::refresh() {
+            self.apply_theme(ctx);
+        }
+        // In System mode the OS can switch between light and dark at any
+        // time. A contrast theme comes first, even before a theme preview.
+        self.theme = match crate::system::high_contrast() {
+            Some(c) => Theme::high_contrast(&c),
+            None => match &self.theme_preview {
+                // The preview, as `apply_theme` made it.
+                Some(choice) if choice.palette.dark => self.shown.0.clone(),
+                Some(_) => self.shown.1.clone(),
+                None => Theme::current(ctx, &self.shown.0, &self.shown.1),
+            },
+        };
         self.process_events();
         // Back from another program: the folders shown may have changed
         // there, so the panels' local folders are read again (keeping the
@@ -10007,6 +10044,55 @@ mod key_tests {
     }
 
     #[test]
+    fn contrast_setting_shows_the_more_contrast_variant() {
+        const CHILD: &str = "XCMD_TEST_CONTRAST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let config = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "app::key_tests::contrast_setting_shows_the_more_contrast_variant", "--nocapture"])
+                .env(CHILD, "1")
+                .env("APPDATA", config.path())
+                .env("XDG_CONFIG_HOME", config.path())
+                .env("HOME", config.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let ctx = egui::Context::default();
+        let settings = Settings { theme: ThemeMode::Dark, ..Settings::default() };
+        settings.save();
+        let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), [None, None, None], [None, None, None]);
+        assert!(!app.theme.more_contrast);
+        assert_eq!(app.theme, ThemeId::Midnight.palette());
+
+        // On: the chosen themes' variants, saved.
+        app.set_more_contrast(&ctx, true);
+        assert_eq!(app.theme, ThemeId::Midnight.palette().with_more_contrast());
+        assert_eq!(app.shown.1, ThemeId::Daylight.palette().with_more_contrast());
+        assert!(Settings::load().more_contrast);
+
+        // Off, but the system asks for it: on anyway, also when that
+        // changes.
+        app.set_more_contrast(&ctx, false);
+        assert!(!app.theme.more_contrast);
+        crate::system::set_more_contrast_for_test(true);
+        app.apply_theme(&ctx);
+        assert!(app.theme.more_contrast);
+        crate::system::set_more_contrast_for_test(false);
+        app.apply_theme(&ctx);
+        assert!(!app.theme.more_contrast);
+
+        // A Windows contrast theme comes first.
+        crate::system::set_for_test(false, Some(crate::system::stock::DESERT));
+        app.set_more_contrast(&ctx, true);
+        assert_eq!(app.theme, Theme::high_contrast(&crate::system::stock::DESERT));
+        crate::system::set_for_test(false, None);
+        app.apply_theme(&ctx);
+        assert!(app.theme.more_contrast && app.theme.high_contrast.is_none());
+    }
+
+    #[test]
     fn theme_tiles_apply_and_save_at_once() {
         const CHILD: &str = "XCMD_TEST_THEME_PREVIEW_CHILD";
         if std::env::var_os(CHILD).is_none() {
@@ -10157,6 +10243,15 @@ mod key_tests {
         assert_eq!(app.theme.bg, ThemeId::Mint.palette().bg);
         click(&mut app, &ctx, "System");
         assert_eq!(Settings::load().theme, ThemeMode::System);
+        // A click moves the keyboard's place in its group too (the focus
+        // ring is drawn there): after Dark, then System, Down goes on from
+        // System, not from Dark.
+        key(&mut app, &ctx, Key::ArrowDown);
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(Settings::load().theme, ThemeMode::Light, "Down went on from System, clicked last");
+        click(&mut app, &ctx, "System");
+        assert_eq!(Settings::load().theme, ThemeMode::System);
+
 
         // In System mode too: saved for its kind, shown when the system is
         // of that kind.

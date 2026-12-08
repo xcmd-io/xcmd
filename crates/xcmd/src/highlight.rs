@@ -48,6 +48,8 @@ const MAX_LINE: usize = 32 * 1024;
 const KEEP_ROWS: usize = 4096;
 /// Text should stand out this much from the background (WCAG AA).
 const MIN_CONTRAST: f32 = 4.5;
+/// The same in a more-contrast theme.
+const MORE_CONTRAST: f32 = 7.0;
 
 /// The grammars and themes, loaded once.
 fn highlighter() -> Option<&'static Highlighter> {
@@ -108,12 +110,15 @@ pub struct Source {
     pub language: Option<String>,
     pub dark: bool,
     pub bg: Color32,
+    /// A more-contrast theme: colors reach 7:1 on `bg`, not 4.5:1.
+    pub more_contrast: bool,
 }
 
 struct Job {
     lang: String,
     dark: bool,
     bg: Color32,
+    more_contrast: bool,
     encoding: Encoding,
     generation: u64,
     /// The state before the first row (`None`: the file's start).
@@ -292,6 +297,7 @@ impl Highlight {
             lang,
             dark: source.dark,
             bg: source.bg,
+            more_contrast: source.more_contrast,
             encoding: source.encoding,
             generation: self.generation,
             state,
@@ -373,7 +379,7 @@ struct Worker {
     session: Option<(String, Session)>,
     theme: Option<(bool, Arc<Theme>)>,
     /// Colors of the theme as shown on the background.
-    colors: HashMap<(u32, Color32), Option<Color32>>,
+    colors: HashMap<(u32, Color32, bool), Option<Color32>>,
 }
 
 impl Worker {
@@ -421,7 +427,9 @@ impl Worker {
                 let style = session.style(theme, token.scopes);
                 let color = match style.color {
                     Some(id) if id != theme.default_foreground_id() => {
-                        *self.colors.entry((id.as_u32(), job.bg)).or_insert_with(|| readable(theme.color(id), job.bg))
+                        *self.colors.entry((id.as_u32(), job.bg, job.more_contrast)).or_insert_with(|| {
+                            readable(theme.color(id), job.bg, if job.more_contrast { MORE_CONTRAST } else { MIN_CONTRAST })
+                        })
                     }
                     _ => None,
                 };
@@ -441,13 +449,13 @@ impl Worker {
 
 /// A theme's color, made to stand out enough from the background (`None`:
 /// the text's own color will do).
-fn readable(hex: &str, bg: Color32) -> Option<Color32> {
+fn readable(hex: &str, bg: Color32, target: f32) -> Option<Color32> {
     let c = Color32::from_hex(hex).ok()?;
     let c = Color32::from_rgb(c.r(), c.g(), c.b());
     let toward = if luminance(bg) < 0.5 { Color32::WHITE } else { Color32::BLACK };
     let mut t = 0.0;
     let mut out = c;
-    while contrast(out, bg) < MIN_CONTRAST && t < 1.0 {
+    while contrast(out, bg) < target && t < 1.0 {
         t += 0.05;
         out = c.lerp_to_gamma(toward, t);
     }
@@ -553,6 +561,7 @@ mod tests {
             language: None,
             dark: true,
             bg: Color32::from_gray(30),
+            more_contrast: false,
         }
     }
 
@@ -635,8 +644,10 @@ mod tests {
     #[test]
     fn colors_stand_out_from_the_background() {
         let bg = Color32::from_gray(250);
-        let c = readable("#DCDCAA", bg).unwrap();
+        let c = readable("#DCDCAA", bg, MIN_CONTRAST).unwrap();
         assert!(contrast(c, bg) >= MIN_CONTRAST);
+        let c = readable("#DCDCAA", bg, MORE_CONTRAST).unwrap();
+        assert!(contrast(c, bg) >= MORE_CONTRAST);
     }
 
     #[test]
