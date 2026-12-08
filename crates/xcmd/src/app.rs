@@ -10600,10 +10600,11 @@ mod key_tests {
         while Instant::now() < deadline {
             app.update_terminal(&ctx);
             app.process_events();
-            if app.panel(0).listing.path == child.to_str().unwrap() { break; }
+            if crate::terminal::same_path(&app.panel(0).listing.path, child.to_str().unwrap()) { break; }
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(app.panel(0).listing.path, child.to_str().unwrap());
+        assert!(crate::terminal::same_path(&app.panel(0).listing.path, child.to_str().unwrap()),
+            "expected {}, got {}", child.display(), app.panel(0).listing.path);
 
         let tab = app.panel(0).uid;
         app.panel_mut(0).listing.path = base_path.clone();

@@ -1909,7 +1909,7 @@ fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-fn same_path(a: &str, b: &str) -> bool {
+pub(crate) fn same_path(a: &str, b: &str) -> bool {
     #[cfg(windows)]
     {
         let a = a.replace('/', "\\");
