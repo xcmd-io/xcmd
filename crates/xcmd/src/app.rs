@@ -3028,6 +3028,7 @@ impl XcmdApp {
                 }
             }
             if let Err(error) = terminal.run_buffered_command() { errors.push(error); }
+            if let Err(error) = terminal.flush_panel_input() { errors.push(error); }
             if let Some(done) = terminal.take_buffered_completion() { completed.push((terminal_key.0, done)); }
             if let Some(error) = terminal.error.take() { errors.push(error); }
         }
@@ -3088,6 +3089,12 @@ impl XcmdApp {
             }
         }
         if let Err(error) = terminal.run_buffered_command() { terminal.error = Some(error); }
+        if let Err(error) = terminal.flush_panel_input() {
+            match &mut terminal.error {
+                Some(existing) => existing.push_str(&format!("; {error}")),
+                None => terminal.error = Some(error),
+            }
+        }
         let completed = terminal.take_buffered_completion();
         let error = terminal.error.take();
         if let Some(path) = path {
@@ -7242,6 +7249,63 @@ impl XcmdApp {
                 self.run(ctx, CommandId::ToggleTerminal);
             }
         }
+        let mut panel_paste = false;
+        if self.terminal_focus || (!self.viewer_focus && self.diff.is_none()) {
+            let shortcuts = ctx.input(|input| input.events.iter().filter_map(|event| match event {
+                egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. }
+                    if modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd => Some(modifiers.shift),
+                _ => None,
+            }).collect::<Vec<_>>());
+            if !shortcuts.is_empty() {
+                let panel = self.panel(self.active);
+                let name = match panel.item(panel.cursor) {
+                    Some(Item::Row(row)) => Some(row.entry.name.clone()),
+                    _ => None,
+                };
+                let can_insert = self.terminal_enabled() && !panel.listing.missing;
+                let archived = name.as_ref().is_some_and(|name| self.found_in_archive(self.active, name));
+                let replacements: Vec<_> = shortcuts.iter().map(|full| {
+                    name.as_ref().filter(|_| can_insert && !(*full && archived)).map(|name| {
+                        if *full { panel.child_path(name) } else { path::file_name(name, &panel.sep) }
+                    })
+                }).collect();
+                if name.is_none() {
+                    self.toast("Select a file or folder to insert into the terminal");
+                } else if !can_insert {
+                    self.toast("Terminal unavailable for this location");
+                } else if archived && shortcuts.contains(&true) {
+                    self.toast("Items inside archives do not have a shell path");
+                }
+                if replacements.iter().any(Option::is_some) {
+                    if !self.settings.show_terminal {
+                        self.run(ctx, CommandId::ToggleTerminal);
+                    }
+                    self.terminal_focus = true;
+                    if self.settings.interactive_terminal || self.terminal_expanded {
+                        self.update_terminal(ctx);
+                        if self.active_terminal().is_none() {
+                            let error = self.terminal_start_error.clone().or_else(|| {
+                                self.plugin_terminal_key().and_then(|key| self.plugin_terminal_errors.get(&key).cloned())
+                            });
+                            self.toast(error.unwrap_or_else(|| "Terminal unavailable for this location".into()));
+                        }
+                    }
+                }
+                let mut replacements = replacements.into_iter();
+                ctx.input_mut(|input| {
+                    input.events = std::mem::take(&mut input.events).into_iter().filter_map(|event| match &event {
+                        egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. }
+                            if modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd => {
+                                replacements.next().flatten().map(|text| {
+                                    panel_paste = true;
+                                    egui::Event::Paste(text)
+                                })
+                            }
+                        _ => Some(event),
+                    }).collect();
+                });
+            }
+        }
         // Typing while the terminal is shown goes into the terminal rather
         // than starting a quick search; from the first character typed on,
         // the terminal has the keyboard. (+ - * and Space keep their jobs
@@ -7292,7 +7356,8 @@ impl XcmdApp {
             let expanded = self.terminal_expanded;
             if let Some(terminal) = self.active_terminal() {
                 let full_screen = terminal.full_screen();
-                if let Err(error) = terminal.input(&events) {
+                let result = if panel_paste { terminal.input_from_panel(&events) } else { terminal.input(&events) };
+                if let Err(error) = result {
                     self.toast(error);
                 }
                 if escape && !expanded && !full_screen {
@@ -10326,6 +10391,121 @@ mod key_tests {
         press(&mut app, Modifiers::CTRL);
         assert!(!app.terminal_expanded && !app.settings.show_terminal);
         assert!(!Settings::load().show_terminal);
+    }
+
+    #[test]
+    fn terminal_item_shortcuts_insert_at_selection_and_open_hidden_line() {
+        const CHILD: &str = "XCMD_TEST_TERMINAL_ITEM_SHORTCUT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let config = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "app::key_tests::terminal_item_shortcuts_insert_at_selection_and_open_hidden_line"])
+                .env(CHILD, "1").env("APPDATA", config.path())
+                .env("XDG_CONFIG_HOME", config.path()).env("HOME", config.path())
+                .output().unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut app = XcmdApp::with_hosts(
+            &ctx, Settings::default(), Restorer::new(None, false),
+            [Some(fixture_host("local")), None, None], [None, None, None],
+        );
+        finish_requests(&mut app);
+        let panel = app.panel_mut(0);
+        panel.sep = "\\".into();
+        panel.listing.path = "C:\\work".into();
+        panel.listing.apply_items(vec![Entry {
+            name: "nested\\file name.rs".into(), kind: xcmd_protocol::Kind::File,
+            hidden: false, link: false, values: vec![],
+        }]);
+        panel.listing.refresh_view();
+        assert!(panel.select_name("nested\\file name.rs"));
+        app.settings.show_terminal = false;
+        app.settings.interactive_terminal = false;
+        app.terminal_command = "abcXYZ".into();
+        let frame = |app: &mut XcmdApp, events| {
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 120.0))),
+                events, ..Default::default()
+            }, |ui| {
+                app.handle_keys(&ctx);
+                if app.settings.show_terminal {
+                    app.show_terminal_command_line(ui, &Theme::dark());
+                }
+            }).drop_without_applying_deltas();
+        };
+        let key = |key, modifiers| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers,
+        };
+        frame(&mut app, vec![key(Key::Enter, Modifiers::CTRL)]);
+        assert!(app.settings.show_terminal && app.terminal_focus);
+        assert_eq!(app.terminal_command, "abcXYZfile name.rs");
+        assert!(app.terminal.is_none(), "insertion must not start a buffered shell");
+
+        frame(&mut app, vec![key(Key::Home, Modifiers::NONE),
+            key(Key::ArrowRight, Modifiers::SHIFT), key(Key::ArrowRight, Modifiers::SHIFT)]);
+        frame(&mut app, vec![key(Key::Enter, Modifiers { ctrl: true, command: true, shift: true, ..Modifiers::NONE })]);
+        assert_eq!(app.terminal_command, "C:\\work\\nested\\file name.rscXYZfile name.rs");
+
+        app.panel_mut(0).cursor = 0;
+        let before = app.terminal_command.clone();
+        frame(&mut app, vec![key(Key::Enter, Modifiers::CTRL)]);
+        assert_eq!(app.terminal_command, before);
+        assert!(app.toast.as_ref().unwrap().0.contains("Select a file or folder"));
+        app.panel_mut(0).cursor = usize::MAX;
+        frame(&mut app, vec![key(Key::Enter, Modifiers::CTRL)]);
+        assert_eq!(app.terminal_command, before);
+
+        let ctx = egui::Context::default();
+        let mut app = XcmdApp::with_hosts(
+            &ctx, Settings::default(), Restorer::new(None, false),
+            [Some(fixture_host("local")), Some(fixture_host("shell-fixture")), None], [None, None, None],
+        );
+        app.settings.show_terminal = false;
+        app.settings.interactive_terminal = true;
+        app.navigate_plugin(0, 0, S3, "/first/start".into(), None, None);
+        finish_requests(&mut app);
+        let panel = app.panel_mut(0);
+        panel.listing.apply_items(vec![Entry {
+            name: "nested/file name.rs".into(), kind: xcmd_protocol::Kind::File,
+            hidden: false, link: false, values: vec![],
+        }]);
+        panel.listing.refresh_view();
+        assert!(panel.select_name("nested/file name.rs"));
+        let frame = |app: &mut XcmdApp, events| {
+            let output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 120.0))),
+                events, ..Default::default()
+            }, |ui| {
+                app.handle_keys(&ctx);
+                app.update_terminal(&ctx);
+                app.show_terminal(ui, Some(1), 1, &Theme::dark(), None);
+            });
+            let text = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            }).collect::<String>();
+            output.drop_without_applying_deltas();
+            text
+        };
+        frame(&mut app, vec![key(Key::Enter, Modifiers { ctrl: true, command: true, shift: true, ..Modifiers::NONE })]);
+        assert!(app.settings.show_terminal && app.terminal_focus);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = frame(&mut app, vec![]);
+            if text.contains("/first/start/nested/file name.rs") { break; }
+            assert!(Instant::now() < deadline, "interactive terminal did not receive the full path; visible text: {text:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        frame(&mut app, vec![key(Key::Enter, Modifiers::CTRL)]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = frame(&mut app, vec![]);
+            if text.contains("/first/start/nested/file name.rsfile name.rs") { break; }
+            assert!(Instant::now() < deadline, "interactive terminal did not receive the filename; visible text: {text:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[cfg(windows)]

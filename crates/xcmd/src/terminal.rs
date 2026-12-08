@@ -345,6 +345,7 @@ pub struct LocalTerminal {
     zsh_cd_ready: bool,
     zsh_cd_payload: Option<Vec<u8>>,
     zsh_deferred_input: Vec<egui::Event>,
+    panel_deferred_input: Vec<egui::Event>,
     input: Option<mpsc::SyncSender<Vec<u8>>>,
     cmd_prompt: CmdPrompt,
     rows: u16,
@@ -463,6 +464,7 @@ impl LocalTerminal {
             zsh_cd_ready: false,
             zsh_cd_payload: None,
             zsh_deferred_input: Vec::new(),
+            panel_deferred_input: Vec::new(),
             input: None,
             cmd_prompt: CmdPrompt::new("unused"),
             rows: 24,
@@ -617,6 +619,7 @@ impl LocalTerminal {
             zsh_cd_ready: false,
             zsh_cd_payload: None,
             zsh_deferred_input: Vec::new(),
+            panel_deferred_input: Vec::new(),
             input: Some(input_tx),
             rows: 24,
             cols: 80,
@@ -784,7 +787,7 @@ impl LocalTerminal {
         }
         if self.sent.is_none() && !self.zsh_deferred_input.is_empty() {
             let events = std::mem::take(&mut self.zsh_deferred_input);
-            if let Err(error) = self.input(&events) {
+            if let Err(error) = self.input_now(&events) {
                 self.error = Some(error);
             }
         }
@@ -903,7 +906,7 @@ impl LocalTerminal {
         if !self.cwd.as_deref().is_some_and(|cwd| self.same_directory(cwd, &command.path)) {
             return Err("Shell directory changed unexpectedly; command was not run".into());
         }
-        self.input(&[
+        self.input_now(&[
             egui::Event::Paste(command.text),
             egui::Event::Key {
                 key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
@@ -1241,7 +1244,52 @@ impl LocalTerminal {
         Ok(())
     }
 
+    // Keep the pasted item and later keystrokes in order until startup or
+    // an automatic directory change has finished.
+    fn panel_input_waits(&self) -> bool {
+        self.buffered.is_some() || !self.prompt_seen || self.sent.is_some()
+            || (self.pending.is_some() && self.ready && !self.dirty)
+    }
+
+    pub fn input_from_panel(&mut self, events: &[egui::Event]) -> Result<(), String> {
+        if self.closed {
+            return Err("Terminal shell has exited; restart the terminal".into());
+        }
+        if self.panel_input_waits() || !self.panel_deferred_input.is_empty() {
+            self.panel_deferred_input.extend_from_slice(events);
+            return Ok(());
+        }
+        self.input(events)
+    }
+
+    pub fn flush_panel_input(&mut self) -> Result<(), String> {
+        if self.panel_deferred_input.is_empty() {
+            return Ok(());
+        }
+        if self.closed {
+            self.panel_deferred_input.clear();
+            return Err("Terminal shell exited before the selected item could be pasted".into());
+        }
+        if self.prompt_warning && !self.prompt_seen {
+            self.panel_deferred_input.clear();
+            return Err("Shell did not report a prompt; terminal input was not sent".into());
+        }
+        if !self.panel_input_waits() {
+            let events = std::mem::take(&mut self.panel_deferred_input);
+            self.input(&events)?;
+        }
+        Ok(())
+    }
+
     pub fn input(&mut self, events: &[egui::Event]) -> Result<(), String> {
+        if !self.panel_deferred_input.is_empty() {
+            self.panel_deferred_input.extend_from_slice(events);
+            return Ok(());
+        }
+        self.input_now(events)
+    }
+
+    fn input_now(&mut self, events: &[egui::Event]) -> Result<(), String> {
         let mut remaining = Vec::with_capacity(events.len());
         for event in events {
             let copy = matches!(event, egui::Event::Copy)
@@ -2791,6 +2839,68 @@ mod tests {
             "Timed out waiting for shell; cwd={:?}, ready={}, screen={text:?}",
             terminal.cwd, terminal.ready
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn panel_paste_waits_for_startup_and_directory_sync_in_order() {
+        struct Capture(mpsc::Sender<Vec<u8>>);
+        impl Write for Capture {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.send(data.to_vec()).map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))?;
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut term = LocalTerminal::spawn_shell(
+            dir.path().to_str().unwrap(), egui::Context::default(), "powershell.exe".into(),
+        ).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        term.terminal = Terminal::new(TerminalSize::default(), Arc::new(Config), "xcmd", "test", Box::new(Capture(sender)));
+        term.input_from_panel(&[egui::Event::Paste("file name".into())]).unwrap();
+        term.input(&[egui::Event::Text("!".into())]).unwrap();
+        assert!(receiver.try_recv().is_err());
+        term.prompt_seen = true;
+        term.ready = true;
+        term.sent = Some("next".into());
+        term.flush_panel_input().unwrap();
+        assert!(receiver.try_recv().is_err());
+        term.sent = None;
+        term.flush_panel_input().unwrap();
+        let mut output = Vec::new();
+        while output.len() < b"file name!".len() {
+            output.extend(receiver.recv_timeout(Duration::from_secs(2)).unwrap());
+        }
+        assert_eq!(output, b"file name!");
+
+        term.pending = Some("next".into());
+        term.dirty = true;
+        term.input_from_panel(&[egui::Event::Paste(" more".into())]).unwrap();
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(2)).unwrap(), b" more");
+
+        let path = dir.path().to_str().unwrap().to_owned();
+        term.pending = None;
+        term.dirty = false;
+        term.ready = true;
+        term.cwd = Some(path.clone());
+        term.queue_command(path, 1, "echo test".into()).unwrap();
+        term.pending = None;
+        term.input_from_panel(&[egui::Event::Paste("next".into())]).unwrap();
+        term.run_buffered_command().unwrap();
+        term.flush_panel_input().unwrap();
+        let mut output = Vec::new();
+        while output.len() < b"echo test\rnext".len() {
+            output.extend(receiver.recv_timeout(Duration::from_secs(2)).unwrap());
+        }
+        assert_eq!(output, b"echo test\rnext");
+
+        term.prompt_seen = false;
+        term.prompt_warning = false;
+        term.input_from_panel(&[egui::Event::Paste("file".into())]).unwrap();
+        term.prompt_warning = true;
+        assert!(term.flush_panel_input().unwrap_err().contains("input was not sent"));
+        assert!(term.panel_deferred_input.is_empty());
     }
 
     #[cfg(windows)]

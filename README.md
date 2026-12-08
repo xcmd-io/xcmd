@@ -56,6 +56,12 @@ full-screen program. When the list has focus, `` Ctrl+` `` focuses the
 command line; pressed there it hides it. `` Ctrl+` `` also hides the expanded
 terminal.
 
+Press `Ctrl+Enter` to insert the focused item's name into the terminal, or
+`Ctrl+Shift+Enter` for its full path. The terminal opens if hidden. Text is
+inserted literally, without shell quoting; add quotes or escapes as needed.
+Full paths for items found inside archives cannot be used as shell paths.
+Keyboard capture takes precedence over these shortcuts.
+
 The expanded terminal keeps the tabs visible and shows shell output above the
 cursor; use the mouse wheel to browse its buffer. Drag its top edge down to
 restore the panels, or double-click it to return to one line.
