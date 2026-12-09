@@ -1610,8 +1610,17 @@ fn live_key_and_agent_authentication() {
             client.add_identity(&first, &[]).await.unwrap();
             client.add_identity(&second, &[]).await.unwrap();
             let agent = Connection { agent: None, ..at(keys_only) };
+            // russh's agent keeps its keys in a HashMap, so it lists them in
+            // any order, not the order they were added: accept the one it
+            // lists last, so that both are tried.
+            let listed = client.request_identities().await.unwrap();
+            assert_eq!(listed.len(), 2);
+            let last = [&first, &second]
+                .into_iter()
+                .find(|k| k.public_key().key_data() == listed[1].public_key().key_data())
+                .unwrap();
 
-            accept(&[&second]);
+            accept(&[last]);
             let mut job = answering(&[]);
             connect("c", &agent, &mut job).await.unwrap();
             assert_eq!(job.q, 0);
