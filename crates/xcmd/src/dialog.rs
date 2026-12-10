@@ -493,8 +493,13 @@ const ICON_GAP: f32 = 8.0;
 
 /// `text` in the context box, after `icon` if any (an item's is that of an
 /// item named `text`).
+///
+/// The text can be selected (and copied) as in a read-only field: the
+/// whole box takes the pointer, with the text cursor anywhere in it, and a
+/// drag from beside the text selects from its nearest character.
 fn context_frame(ui: &mut Ui, theme: &Theme, text: &str, icon: Option<ContextIcon>) {
-    egui::Frame::NONE
+    let mut laid_out = None;
+    let frame = egui::Frame::NONE
         .fill(theme.panel)
         .stroke(Stroke::new(1.0_f32, theme.border))
         .corner_radius(6)
@@ -512,12 +517,21 @@ fn context_frame(ui: &mut Ui, theme: &Theme, text: &str, icon: Option<ContextIco
                         ContextIcon::Root(root) => crate::tabs::root_icon(ui.painter(), rect.center(), theme.file_icon, root),
                     }
                 }
-                ui.vertical(|ui| {
-                    let text = RichText::new(text).size(13.5).color(theme.text);
-                    ui.add(egui::Label::new(text).wrap().selectable(true));
-                });
+                // Room for the text, wrapped; drawn over the box below.
+                let job = egui::text::LayoutJob::simple(text.to_owned(), FontId::proportional(13.5), theme.text, ui.available_width());
+                let galley = ui.fonts_mut(|f| f.layout_job(job));
+                let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+                laid_out = Some((rect.left_top(), galley));
             });
         });
+    let Some((at, galley)) = laid_out else { return };
+    // As a selectable label does, but over the whole box: dragging selects,
+    // and Tab doesn't stop here.
+    let mut sense = if ui.input(|i| i.has_touch_screen()) { Sense::click() } else { Sense::click_and_drag() };
+    sense -= Sense::FOCUSABLE;
+    let response = ui.interact(frame.response.rect, frame.response.id.with("text"), sense);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    egui::text_selection::LabelSelectionState::label_text_selection(ui, &response, at, galley, theme.text, Stroke::NONE);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -865,4 +879,36 @@ mod tests {
         assert_eq!(states[3], PointerState::Pressed);
         assert!(filled(&theme, theme.accent, PointerState::Hovered) != theme.accent);
     }
+}
+
+/// A line that opens (or closes) what is under it: a triangle, `label`,
+/// and `summary` (what is set there). A click, or Enter or Space with the
+/// keyboard on it (or Alt and `key`), opens or closes it.
+pub fn disclosure(ui: &mut Ui, theme: &Theme, id: Id, open: bool, label: &str, key: char, summary: &str) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    let r = ui.interact(rect, id, Sense::CLICK.union(Sense::FOCUSABLE));
+    let p = ui.painter();
+    if r.hovered() {
+        p.rect_filled(rect, 5.0, theme.hover);
+    }
+    if r.has_focus() {
+        p.rect_stroke(rect, 5.0, Stroke::new(1.5_f32, theme.accent), egui::StrokeKind::Inside);
+    }
+    // The triangle: down when open, pointing right when closed.
+    let c = pos2(rect.left() + 10.0, rect.center().y);
+    if open {
+        crate::panel::triangle(p, c, true, theme.muted);
+    } else {
+        let pts = vec![c + vec2(-2.5, -4.5), c + vec2(3.0, 0.0), c + vec2(-2.5, 4.5)];
+        p.add(egui::Shape::convex_polygon(pts, theme.muted, Stroke::NONE));
+    }
+    let shown = p.text(pos2(rect.left() + 22.0, rect.center().y), egui::Align2::LEFT_CENTER, label, FontId::proportional(13.5), theme.text);
+    key_badge(ui, theme, rect.left() + 2.0, rect.center().y, key, Some(id));
+    let room = rect.right() - shown.right() - 18.0;
+    let mut job = egui::text::LayoutJob::single_section(summary.to_owned(), egui::TextFormat::simple(FontId::proportional(13.0), theme.muted));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(0.0));
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    p.galley(pos2(shown.right() + 10.0, rect.center().y - galley.size().y / 2.0), galley, theme.muted);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{label}: {summary}")));
+    r
 }

@@ -260,7 +260,7 @@ impl XcmdApp {
             let rel = |n: &str| path::join(&dir, n, "/").trim_start_matches('/').to_owned();
             let items = steps.iter().map(|s| (rel(&s.from), rel(&s.to))).collect();
             let reported = steps.iter().map(|s| (s.from.clone(), Some(s.to.clone()))).collect();
-            let edit = crate::container_writeback::Edit::Copy { items, moving: true };
+            let edit = crate::container_writeback::Edit::Copy { items, moving: true, folder: None };
             match self.start_archive_edit(plugin, edit, None, reported, None) {
                 Ok(id) => {
                     let mr = &mut self.multi_renames[k].mr;

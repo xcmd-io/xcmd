@@ -23,8 +23,11 @@ pub enum Edit {
     Mkdir(String),
     Rename { from: String, to: String },
     Delete(Vec<String>),
-    Copy { items: Vec<(String, String)>, moving: bool },
-    Import { source: Arc<PluginHost>, items: Vec<(String, String, bool)>, moving: bool },
+    /// Copies or moves items within the archive. `folder`: the folder they
+    /// go to, made first (with its parents) if it isn't there.
+    Copy { items: Vec<(String, String)>, moving: bool, folder: Option<String> },
+    /// Brings items of `source` into the archive; `folder` as for `Copy`.
+    Import { source: Arc<PluginHost>, items: Vec<(String, String, bool)>, moving: bool, folder: Option<String> },
     /// Packs items of `source` into a new archive (Alt+F5): as `Import`,
     /// with what [`Pack`] says.
     Pack { source: Arc<PluginHost>, items: Vec<(String, String, bool)>, pack: Pack },
@@ -44,8 +47,46 @@ pub struct Pack {
     /// Names left out below the selected items (folders with all they
     /// hold), as after `|` in the filter.
     pub skip: Option<Query>,
+    /// Filled with the paths (in the archive) of what `skip` left out:
+    /// folders with all they hold, and files.
+    pub left_out: Arc<std::sync::Mutex<Vec<String>>>,
     /// A single selected folder: its contents go to the archive's root.
     pub flatten: bool,
+    /// The items go to paths with folders (`a/b/c.rs`, from search
+    /// results), which are made first.
+    pub keep_folders: bool,
+}
+
+/// Folder `folder` of the archive `host` shows (`a/b`), made with its
+/// parents by `changes` unless it is there already.
+fn make_folder(host: &Arc<PluginHost>, folder: &str, changes: &mut Vec<ContainerChange>, cancelled: &AtomicBool) -> io::Result<()> {
+    let folder = folder.trim_matches('/');
+    if folder.is_empty() {
+        return Ok(());
+    }
+    let (parent, name) = folder.rsplit_once('/').unwrap_or(("", folder));
+    // A parent that isn't there can't be listed: none of it is there.
+    let there = xcmd_core::cross_transfer::list(host, &format!("/{parent}"), cancelled)
+        .map(|entries| entries.iter().any(|entry| entry.name == name && entry.is_dir()))
+        .unwrap_or(false);
+    if !there {
+        changes.push(ContainerChange::Mkdir { path: folder.to_owned(), parents: true, meta: EntryMeta::default() });
+    }
+    Ok(())
+}
+
+/// The folders that items going to `destinations` (`a/b/c.rs`) are in,
+/// for `mkdir` with its parents: only the deepest of each branch (`a/b`,
+/// not also `a`), so none is made twice.
+fn folders_on_the_way(destinations: &[&str]) -> Vec<String> {
+    let mut parents: Vec<&str> = destinations.iter().filter_map(|to| to.rsplit_once('/').map(|(parent, _)| parent)).collect();
+    parents.sort_unstable();
+    parents.dedup();
+    parents
+        .iter()
+        .filter(|parent| !parents.iter().any(|other| other.len() > parent.len() && other.starts_with(*parent) && other.as_bytes()[parent.len()] == b'/'))
+        .map(|parent| (*parent).to_owned())
+        .collect()
 }
 
 pub fn normalize(path: &str, base: &str) -> io::Result<String> {
@@ -111,7 +152,7 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
         imports.push(xcmd_core::mount::local_snapshot(base, cancelled)?);
     }
     let transfer = match &edit {
-        Edit::Import { source, items, moving } => Some((source, items, *moving, None)),
+        Edit::Import { source, items, moving, .. } => Some((source, items, *moving, None)),
         Edit::Pack { source, items, pack } => Some((source, items, false, Some(pack))),
         _ => None,
     };
@@ -133,7 +174,16 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
             // selected itself is refused, as when copying).
             let keep = |entry: &xcmd_protocol::Entry| {
                 pack.is_none_or(|pack| {
-                    !entry.link && !pack.skip.as_ref().is_some_and(|skip| skip.excluded(&entry.name, entry.is_dir()))
+                    if entry.link {
+                        return false;
+                    }
+                    let skipped = pack.skip.as_ref().is_some_and(|skip| skip.excluded(&entry.name, entry.is_dir()));
+                    if skipped {
+                        if let Ok(mut left_out) = pack.left_out.lock() {
+                            left_out.push(entry.name.clone());
+                        }
+                    }
+                    !skipped
                 })
             };
             let mut entries = crate::cross_transfer::tree_with(source, &parent, &name, destination, "/", &xcmd_protocol::NameRules::basic("/"), &keep, cancelled)?;
@@ -199,7 +249,10 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
                         changes.push(ContainerChange::Delete { path: path.clone() });
                     }
                 }
-                Edit::Copy { items, moving } => {
+                Edit::Copy { items, moving, folder } => {
+                    if let Some(folder) = folder {
+                        make_folder(&layer.host, folder, &mut changes, cancelled)?;
+                    }
                     for (from, to) in items {
                         changes.push(if *moving {
                             ContainerChange::Rename { from: from.clone(), to: to.clone() }
@@ -211,6 +264,19 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
                 Edit::Replace { path, .. } => changes.push(ContainerChange::ReplaceFile { path: path.clone(), input: 0, expected: 1 }),
                 Edit::Create { path, .. } => changes.push(ContainerChange::AddFile { path: path.clone(), input: 0, meta: EntryMeta::default() }),
                 Edit::Import { .. } | Edit::Pack { .. } => {
+                    if let Edit::Import { folder: Some(folder), .. } = &edit {
+                        make_folder(&layer.host, folder, &mut changes, cancelled)?;
+                    }
+                    // Items packed with their folders (found by Find
+                    // files): the folders on the way first.
+                    if let Edit::Pack { items, pack, .. } = &edit {
+                        if pack.keep_folders {
+                            let destinations: Vec<&str> = items.iter().map(|(_, to, _)| to.as_str()).collect();
+                            for folder in folders_on_the_way(&destinations) {
+                                changes.push(ContainerChange::Mkdir { path: folder, parents: true, meta: EntryMeta::default() });
+                            }
+                        }
+                    }
                     for (to, id, meta) in &import_entries {
                         if let Some(id) = id {
                             changes.push(ContainerChange::AddFile { path: to.clone(), input: *id, meta: meta.clone() });
@@ -555,6 +621,12 @@ mod tests {
         ).unwrap_err();
         assert!(error.to_string().contains("changed in the archive"));
         assert_eq!(std::fs::read(outer.path()).unwrap(), original);
+    }
+
+    #[test]
+    fn makes_each_folder_on_the_way_once() {
+        assert_eq!(folders_on_the_way(&["a.rs", "b"]), Vec::<String>::new());
+        assert_eq!(folders_on_the_way(&["a/b/c.rs", "a/b/d.rs", "a/e.rs", "ab/f.rs", "x/y"]), ["a/b", "ab", "x"]);
     }
 
     #[test]

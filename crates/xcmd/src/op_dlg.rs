@@ -249,29 +249,42 @@ impl PackFormat {
     pub fn label(&self) -> String {
         self.extension.to_uppercase()
     }
-
-    /// ZIP with every level: offered until the plugins have said what
-    /// they make.
-    pub fn zip() -> Self {
-        PackFormat { extension: "zip".into(), levels: Level::ALL.to_vec(), one_file: false }
-    }
 }
 
 /// Pack's choices besides where to: the kind of archive, how to compress,
 /// what to leave out.
 pub struct PackForm {
     pub level: Level,
-    /// Names left out, as after `|` in the filter (`target/ .git`).
+    /// Names left out inside the selected folders, as after `|` in the
+    /// filter (`target/ .git`).
     pub skip: String,
+    /// A folder is among the items (Skip is offered only then).
+    pub has_folders: bool,
+    /// Skip's line is open (it starts closed, saying what is set).
+    skip_open: bool,
+    /// After packing: the names Skip left out (folders with all they
+    /// hold), filled by the worker.
+    pub left_out: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// One folder: pack what it holds, not the folder itself.
     pub flatten: bool,
     /// Offered only for a single folder.
     pub can_flatten: bool,
-    /// The kinds offered (those of one file only for a single file).
+    /// Items of search results: whether they keep their folders (their
+    /// paths from the searched folder); None elsewhere.
+    pub keep_folders: Option<bool>,
+    /// Items of search results: the names they would share in the
+    /// archive's root without their folders.
+    clashes: Vec<String>,
+    /// The kinds offered (those of one file only for a single file);
+    /// empty while the plugins are asked, or if none makes any.
     formats: Vec<PackFormat>,
     format: usize,
     /// Still asking the plugins what they make.
     loading: bool,
+    /// The extension to choose when the formats arrive (the last one used).
+    preferred: String,
+    /// The name was typed (rather than made from the stem).
+    edited: bool,
     /// One file selected: its name, which archives of one file keep whole
     /// (`notes.txt.gz`).
     file: Option<String>,
@@ -279,6 +292,8 @@ pub struct PackForm {
     stem: String,
     skip_select: Option<(usize, usize)>,
     skip_focus: bool,
+    /// The keyboard is on Skip's line (Enter opens or closes it there).
+    skip_line_focus: bool,
 }
 
 impl PackForm {
@@ -299,35 +314,75 @@ impl PackForm {
             skip,
             flatten: false,
             can_flatten,
-            formats: vec![PackFormat::zip()],
+            keep_folders: None,
+            clashes: Vec::new(),
+            formats: Vec::new(),
             format: 0,
             loading: true,
+            preferred: preferred.to_owned(),
+            edited: false,
             file,
             stem,
             skip_select: None,
             skip_focus: false,
+            skip_line_focus: false,
+            has_folders: true,
+            skip_open: false,
+            left_out: Default::default(),
         };
         if let Some(formats) = formats {
-            form.offer(formats, preferred);
+            form.offer(formats);
         }
         form
     }
 
-    /// The archive's name in the chosen format.
-    pub fn name(&self) -> String {
-        self.name_in(self.format)
+    /// The items are search results: they keep their folders, unless
+    /// turned off; `clashes`: the names they would then share.
+    pub fn found(mut self, clashes: Vec<String>) -> Self {
+        self.keep_folders = Some(true);
+        self.clashes = clashes;
+        self
     }
 
-    fn name_in(&self, i: usize) -> String {
-        let format = &self.formats[i];
-        match (&self.file, format.one_file) {
-            (Some(file), true) => format!("{file}.{}", format.extension),
-            _ => format!("{}.{}", self.stem, format.extension),
+    /// The items go in with their folders: search results with it on,
+    /// unless a single folder goes without its top or the archive holds
+    /// one file.
+    pub fn keeps_folders(&self) -> bool {
+        self.keep_folders == Some(true) && !self.flattens() && !self.format().is_some_and(|f| f.one_file)
+    }
+
+    fn flattens(&self) -> bool {
+        self.can_flatten && self.flatten
+    }
+
+    /// Search results without their folders, some sharing a name: what's
+    /// wrong.
+    pub fn clash(&self) -> Option<String> {
+        (self.keep_folders == Some(false) && !self.clashes.is_empty()).then(|| clash_message(&self.clashes))
+    }
+
+    /// The archive's name in the chosen format (without an extension
+    /// until there is one).
+    pub fn name(&self) -> String {
+        match self.format() {
+            Some(format) if format.one_file => match &self.file {
+                Some(file) => format!("{file}.{}", format.extension),
+                None => format!("{}.{}", self.stem, format.extension),
+            },
+            Some(format) => format!("{}.{}", self.stem, format.extension),
+            None => self.stem.clone(),
         }
     }
 
-    pub fn format(&self) -> &PackFormat {
-        &self.formats[self.format]
+    /// The chosen kind; None while the plugins are asked or if none makes
+    /// any.
+    pub fn format(&self) -> Option<&PackFormat> {
+        self.formats.get(self.format)
+    }
+
+    /// Still asking the plugins what they make.
+    pub fn loading(&self) -> bool {
+        self.loading
     }
 
     /// A single file was selected (archives of one file are offered).
@@ -343,7 +398,7 @@ impl PackForm {
     /// The level to ask for: the chosen one if the format takes it, else
     /// Normal (or its first); None for a format without levels.
     pub fn effective_level(&self) -> Option<Level> {
-        let levels = &self.format().levels;
+        let levels = &self.format()?.levels;
         if levels.contains(&self.level) {
             Some(self.level)
         } else if levels.contains(&Level::Normal) {
@@ -353,26 +408,26 @@ impl PackForm {
         }
     }
 
-    /// The plugins said what they make: offer it, with `preferred` chosen
-    /// if it's there. `name` (the archive's name in the form) follows,
-    /// unless it was typed meanwhile.
-    pub fn set_formats(&mut self, formats: Vec<PackFormat>, preferred: &str, name: &mut String) {
-        let untouched = *name == self.name();
-        self.offer(formats, preferred);
-        if untouched {
-            *name = self.name();
+    /// The plugins said what they make (perhaps nothing): offer it, with
+    /// the preferred one chosen if it's there, else the first. `name` (the
+    /// archive's name in the form) follows, unless it was typed meanwhile.
+    pub fn set_formats(&mut self, formats: Vec<PackFormat>, name: &mut String) {
+        self.offer(formats);
+        if self.edited && self.find_format(name) {
+            self.remember_stem(name);
         } else {
-            self.typed(name);
+            // What was typed without an extension is the stem.
+            if self.edited {
+                self.stem = name.clone();
+            }
+            *name = self.name();
         }
     }
 
-    fn offer(&mut self, formats: Vec<PackFormat>, preferred: &str) {
+    fn offer(&mut self, formats: Vec<PackFormat>) {
         let one_file = self.file.is_some();
         let formats: Vec<PackFormat> = formats.into_iter().filter(|f| one_file || !f.one_file).collect();
-        if formats.is_empty() {
-            return;
-        }
-        self.format = formats.iter().position(|f| f.extension == preferred).unwrap_or(0);
+        self.format = formats.iter().position(|f| f.extension == self.preferred).unwrap_or(0);
         self.formats = formats;
         self.loading = false;
     }
@@ -385,7 +440,15 @@ impl PackForm {
     }
 
     /// The name was typed: its extension picks the format.
-    fn typed(&mut self, name: &str) {
+    pub fn typed(&mut self, name: &str) {
+        self.edited = true;
+        self.find_format(name);
+        self.remember_stem(name);
+    }
+
+    /// Chooses the format whose extension `name` has (the longest); false
+    /// if it has none of them.
+    fn find_format(&mut self, name: &str) -> bool {
         let found = self
             .formats
             .iter()
@@ -396,13 +459,17 @@ impl PackForm {
         if let Some(i) = found {
             self.format = i;
         }
-        self.remember_stem(name);
+        found.is_some()
     }
 
     /// An archive of several files: its name without the extension is what
     /// the other formats use.
     fn remember_stem(&mut self, name: &str) {
-        let format = &self.formats[self.format];
+        let Some(format) = self.formats.get(self.format) else {
+            // No extension to take off yet: the name is the stem.
+            self.stem = name.to_owned();
+            return;
+        };
         if format.one_file {
             return;
         }
@@ -431,6 +498,12 @@ pub struct OpDialog {
     pub dest: Option<Destination>,
     /// Pack: how.
     pub pack: Option<PackForm>,
+    /// Copy and Move of search results: whether the items keep their
+    /// folders (their paths from the searched folder); None elsewhere.
+    pub keep_folders: Option<bool>,
+    /// Copy and Move of search results: the names they would share in the
+    /// destination without their folders.
+    clashes: Vec<String>,
     pub stage: Stage,
     pub done: u64,
     pub total: Option<u64>,
@@ -459,6 +532,8 @@ impl OpDialog {
             several,
             dest: None,
             pack: None,
+            keep_folders: None,
+            clashes: Vec::new(),
             stage: Stage::Confirm,
             done: 0,
             total: None,
@@ -476,6 +551,20 @@ impl OpDialog {
     pub fn with_destination(mut self, dest: Destination) -> Self {
         self.dest = Some(dest);
         self
+    }
+
+    /// Copy or Move of search results: `keep` their folders or not (the
+    /// choice of last time); `clashes`: the names they would share without.
+    pub fn found(mut self, keep: bool, clashes: Vec<String>) -> Self {
+        self.keep_folders = Some(keep);
+        self.clashes = clashes;
+        self
+    }
+
+    /// Search results without their folders, some sharing a name: what's
+    /// wrong.
+    pub fn clash(&self) -> Option<String> {
+        (self.keep_folders == Some(false) && !self.clashes.is_empty()).then(|| clash_message(&self.clashes))
     }
 
     pub fn with_pack(mut self, pack: PackForm) -> Self {
@@ -844,6 +933,11 @@ impl OpDialog {
                 d.error = None;
             }
         }
+        if let Some(keep) = &mut self.keep_folders {
+            if keep_folders_box(ui, theme, keep, "Keep their folders (as found under the searched folder)", ours) {
+                d.error = None;
+            }
+        }
 
         // One line: what's wrong, or what will happen.
         ui.add_space(8.0);
@@ -859,7 +953,7 @@ impl OpDialog {
 
         let b = footer(ui, theme, own_window, &[Button::plain("Cancel"), Button::primary(verb).enabled(valid.is_ok())]);
         d.field_focus = fields.iter().any(|f| f.has_focus());
-        let pack_focus = self.pack.as_ref().is_some_and(|p| p.skip_focus);
+        let pack_focus = self.pack.as_ref().is_some_and(|p| p.skip_focus || p.skip_line_focus);
         d.name_focus = fields.get(1).is_some_and(|f| f.has_focus());
         self.has_focus = d.field_focus || pack_focus || b.iter().any(|r| r.has_focus());
         if b[0].clicked() {
@@ -908,6 +1002,32 @@ fn segment(ui: &mut Ui, theme: &Theme, label: &str, on: bool, enabled: bool, spo
     r
 }
 
+/// Items (of search results) without their folders would share these
+/// names: what's wrong, with the first few. Short enough for one line (the
+/// Keep their folders checkbox above it is the way out).
+pub fn clash_message(clashes: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let mut names = clashes.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
+    if clashes.len() > SHOWN {
+        names.push_str(&format!(" and {} more", clashes.len() - SHOWN));
+    }
+    format!("Names would repeat: {names}")
+}
+
+/// Copy and Move of search results: the "Keep their folders" checkbox
+/// (`Alt+K`). Whether it changed.
+fn keep_folders_box(ui: &mut Ui, theme: &Theme, keep: &mut bool, label: &str, ours: bool) -> bool {
+    ui.add_space(8.0);
+    let mut changed = false;
+    if alt_key(ui, 'k', ours) {
+        *keep = !*keep;
+        changed = true;
+    }
+    let r = ui.checkbox(keep, RichText::new(label).size(12.5).color(theme.text));
+    key_badge(ui, theme, r.rect.left(), r.rect.center().y, 'k', Some(r.id));
+    changed || r.changed()
+}
+
 /// Pack's choices: the kind of archive, compression, names to skip, and
 /// for one folder whether it goes in itself or only what it holds. Whether
 /// something changed, and the format clicked.
@@ -927,12 +1047,14 @@ fn pack_options(ui: &mut Ui, theme: &Theme, pack: &mut PackForm, key: &str, ours
             }
         }
         if pack.loading {
-            ui.label(RichText::new("Asking the plugins for other formats…").size(12.0).color(theme.faint));
+            ui.label(RichText::new("Asking the plugins which archives they can make…").size(12.0).color(theme.faint));
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        } else if pack.formats.is_empty() {
+            ui.label(RichText::new("No plugin can make archives").size(12.0).color(theme.error));
         }
     });
     ui.add_space(10.0);
-    let levels = pack.format().levels.clone();
+    let levels = pack.format().map(|f| f.levels.clone()).unwrap_or_default();
     caption(ui, theme, if levels.is_empty() { "Compression (none in this format)" } else { "Compression" });
     let effective = pack.effective_level();
     ui.horizontal(|ui| {
@@ -947,17 +1069,6 @@ fn pack_options(ui: &mut Ui, theme: &Theme, pack: &mut PackForm, key: &str, ours
             }
         }
     });
-    ui.add_space(10.0);
-    // Alt+S: to the names to skip.
-    let to_skip = alt_key(ui, 's', ours);
-    keyed_caption(ui, theme, "Skip (names and folders/, as after | in the filter)", 's');
-    let field = text_field(ui, theme, Id::unique("xcmd-pack-skip").with(key), &mut pack.skip, &mut pack.skip_select);
-    if to_skip {
-        field.request_focus();
-    }
-    ui.ctx().accesskit_node_builder(field.id, |b| b.set_label("Names and folders to skip"));
-    pack.skip_focus = field.has_focus();
-    changed |= field.changed();
     if pack.can_flatten {
         ui.add_space(8.0);
         // Alt+W: without the top folder.
@@ -968,6 +1079,59 @@ fn pack_options(ui: &mut Ui, theme: &Theme, pack: &mut PackForm, key: &str, ours
         let r = ui.checkbox(&mut pack.flatten, RichText::new("Without the top folder: only what it holds").size(12.5).color(theme.text));
         key_badge(ui, theme, r.rect.left(), r.rect.center().y, 'w', Some(r.id));
         changed |= r.changed();
+    }
+    // Search results: each item at its path from the searched folder.
+    let one_file = pack.format().is_some_and(|f| f.one_file);
+    if !pack.flattens() && !one_file {
+        if let Some(keep) = &mut pack.keep_folders {
+            changed |= keep_folders_box(ui, theme, keep, "Keep their folders (as found under the searched folder)", ours);
+        }
+    }
+    // Skip: only inside folders (a selected file always goes in). A line
+    // that opens the field, saying what is set, as Find files' Size and
+    // date does.
+    pack.skip_focus = false;
+    pack.skip_line_focus = false;
+    if pack.has_folders {
+        // Last, under a rule, as in Find files: opening it moves nothing
+        // but the buttons.
+        ui.add_space(12.0);
+        let rule = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), rule, Stroke::new(1.0_f32, theme.border));
+        ui.add_space(6.0);
+        // Alt+S opens it, with the keyboard in the field, or closes it.
+        let keyed = alt_key(ui, 's', ours);
+        if keyed {
+            pack.skip_open = !pack.skip_open;
+        }
+        let summary = match pack.skip.trim() {
+            "" => "nothing skipped".to_owned(),
+            names => names.to_owned(),
+        };
+        let line = crate::dialog::disclosure(ui, theme, Id::unique("xcmd-pack-skip-line").with(key), pack.skip_open, "Skip inside the folders", 's', &summary);
+        if line.clicked() {
+            pack.skip_open = !pack.skip_open;
+        }
+        if keyed && !pack.skip_open {
+            line.request_focus();
+        }
+        pack.skip_line_focus = line.has_focus();
+        if pack.skip_open {
+            ui.add_space(6.0);
+            let field = text_field(ui, theme, Id::unique("xcmd-pack-skip").with(key), &mut pack.skip, &mut pack.skip_select);
+            if keyed {
+                field.request_focus();
+            }
+            const HINT: &str = "Names separated by spaces; a folder ends with /, e.g. .git target/ *.tmp";
+            ui.ctx().accesskit_node_builder(field.id, |b| {
+                b.set_label("Names to skip inside the folders");
+                b.set_description(HINT);
+            });
+            pack.skip_focus = field.has_focus();
+            changed |= field.changed();
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(HINT).size(12.0).color(theme.muted)).wrap());
+        }
     }
     (changed, chosen)
 }
@@ -983,30 +1147,34 @@ fn text_field(ui: &mut Ui, theme: &Theme, id: Id, text: &mut String, select: &mu
     crate::dialog::text_field(ui, theme, id, text, select, false)
 }
 
-/// The line under a form: a problem (red, with a mark), or a preview.
+/// The line under a form: a problem (red, with a mark), or a preview. A
+/// long one wraps, and takes the lines it needs.
 fn status_line(ui: &mut Ui, theme: &Theme, problem: Option<&str>, preview: Option<&str>, key: &str) {
-    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+    let width = ui.available_width();
+    // Problems are indented past their mark.
+    let (text, color, indent) = match (problem, preview) {
+        (Some(msg), _) => (Some(msg), theme.error, 20.0),
+        (None, Some(p)) => (Some(p), theme.muted, 0.0),
+        (None, None) => (None, theme.muted, 0.0),
+    };
+    let galley = text.map(|t| ui.fonts_mut(|f| f.layout(t.to_owned(), FontId::proportional(12.5), color, width - indent)));
+    let height = galley.as_ref().map_or(0.0, |g| g.size().y + 2.0).max(18.0);
+    let (line, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let painter = ui.painter();
-    match problem {
-        Some(msg) => {
-            let c = pos2(line.left() + 7.0, line.center().y);
-            painter.circle_filled(c, 7.0, theme.error);
-            painter.text(c, Align2::CENTER_CENTER, "!", FontId::proportional(11.0), theme.raised);
-            let galley =
-                ui.fonts_mut(|f| f.layout(msg.to_owned(), FontId::proportional(12.5), theme.error, line.width() - 20.0));
-            painter.galley(pos2(line.left() + 20.0, line.center().y - 8.0), galley, theme.error);
-            ui.ctx().accesskit_node_builder(Id::unique("xcmd-op-status").with(key), |b| {
-                b.set_role(egui::accesskit::Role::Status);
-                b.set_live(egui::accesskit::Live::Polite);
-                b.set_label(msg.to_owned());
-            });
-        }
-        None => {
-            if let Some(p) = preview {
-                let galley = ui.fonts_mut(|f| f.layout(p.to_owned(), FontId::proportional(12.5), theme.muted, line.width()));
-                painter.galley(pos2(line.left(), line.center().y - 8.0), galley, theme.muted);
-            }
-        }
+    // The first line's middle, where a one-line message sits.
+    let middle = line.top() + 9.0;
+    if let Some(msg) = problem {
+        let c = pos2(line.left() + 7.0, middle);
+        painter.circle_filled(c, 7.0, theme.error);
+        painter.text(c, Align2::CENTER_CENTER, "!", FontId::proportional(11.0), theme.raised);
+        ui.ctx().accesskit_node_builder(Id::unique("xcmd-op-status").with(key), |b| {
+            b.set_role(egui::accesskit::Role::Status);
+            b.set_live(egui::accesskit::Live::Polite);
+            b.set_label(msg.to_owned());
+        });
+    }
+    if let Some(galley) = galley {
+        painter.galley(pos2(line.left() + indent, middle - 8.0), galley, color);
     }
 }
 

@@ -156,8 +156,10 @@ in the list opens the box in Filter mode straight away.
   extension (`Makefile`). Search mode, which jumps as you type, also
   takes a pattern's start, so the cursor already moves on `*.c` on the
   way to `*.cs`;
-* `;` separates several (`*.jpg; *.png`), and a `/` at the end means
-  folders only (`build/`; `\` alone: every folder);
+* `;` separates several (`*.jpg; *.png`), and a name that ends with `/`
+  matches only folders (`build/`; `\` alone: every folder), the others
+  files and folders alike (`*.rs; docs/`: names ending with `.rs`, and
+  folders starting with `docs`);
 * text starting with `/` is a regular expression, as in `less`
   ([Rust regex syntax](https://docs.rs/regex/latest/regex/#syntax)),
   matched anywhere in the name: `/^img_\d+`, `/\.(jpg|png)$`. Letter case
@@ -301,8 +303,15 @@ Everything works on the items found as on a folder's: `Enter` opens one
 (a folder found: the tab goes there), `F3` / `F4` view and edit, the
 selection, quick search, the filter and sorting work as usual, and so do
 copy, move, delete and rename. An operation on items in several folders
-is sent once for each folder; copies and moves put them all into the
-destination folder itself. `Shift+Enter` shows the folder of the item
+is sent once for each folder. Copies and moves put them all into the
+destination folder itself, unless **Keep their folders** (`Alt+K`) is
+checked in their window (offered when some of them are in folders below
+the searched one): then each goes to its path from the searched
+folder (`dest\src\app\pack.rs`), and the folders on the way are created,
+or merged into if they are there. If items would share a name without
+their folders, the window lists them and copies nothing. A file inside a
+selected folder goes once, with the folder; a move leaves the folders the
+items came from in place. The window remembers the choice. `Shift+Enter` shows the folder of the item
 under the cursor, with the cursor on it. `Ctrl+←` / `Ctrl+→` towards the other panel
 shows it there instead (an item inside an archive: the archive).
 
@@ -1777,16 +1786,32 @@ items the name of the folder they are in. **Format** offers the kinds of
 archive the plugins can make: ZIP, TAR, TAR.GZ and TAR.XZ, and for a single
 file also GZ and XZ, which hold just that file and keep its whole name
 (`notes.txt.gz`). Choosing a format changes the name's extension, and typing
-an extension chooses the format. The first time, the window offers ZIP
-while it asks the plugins what else they make. **Compression** is Store,
+an extension chooses the format. The formats are what the plugins say they
+can make: the first time, the window asks them, which takes a moment, and
+starts with ZIP if a plugin makes it. **Compression** is Store,
 Fast, Normal (the default) or Best, as far as the format has them (TAR has
 none, GZ and XZ have no Store); in a ZIP, files that don't get smaller are
-stored as they are. **Skip** (`Alt+S`) leaves out names and folders, written
-as after `|` in the filter (`target/ .git *.tmp`); a folder left out isn't
-read at all. For a single folder, **Without the top folder** (`Alt+W`) packs
-what it holds rather than the folder itself. The window remembers the
+stored as they are. For a single folder, **Without the top folder**
+(`Alt+W`) packs what it holds rather than the folder itself. Last, when a
+folder is among the items, **Skip inside the folders** is a line that says
+what is skipped (`nothing skipped`) and opens the field (`Alt+S`, which
+puts the keyboard there, or closes it again), as Size and date does in
+Find files; it starts closed. It leaves out names inside the folders:
+separated by spaces, a folder ending with `/` (`.git target/ *.tmp`), as
+after `|` in the filter. A folder left out isn't read at all; a selected
+item always goes in. When the archive is made, the message says how many
+items Skip left out, naming the first few. The window remembers the
 format, the compression and Skip for next time. Symbolic links inside
 folders are left out.
+
+Items of search results go in with their folders (when some are in folders
+below the searched one): each at its path from the searched folder (`src/app/pack.rs`), so files of the same name in
+different folders stay apart. A file inside a selected folder goes in once,
+with the folder. The archive is named after the searched folder. Turning off
+**Keep their folders** (`Alt+K`) puts them all at the archive's root; if two
+would then share a name (case ignored), the window lists them and packs
+nothing until it's on again or fewer are selected. Items found inside
+archives can't be packed from the results; open their archive first.
 
 Items can come from any plugin that can read files (local files, SFTP, S3,
 an open archive), and the archive can go to any folder that can be written

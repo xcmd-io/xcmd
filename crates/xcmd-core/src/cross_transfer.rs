@@ -101,7 +101,8 @@ fn cancelled(cancel: &AtomicBool) -> io::Result<()> {
     }
 }
 
-fn list(host: &Arc<PluginHost>, dir: &str, cancel: &AtomicBool) -> io::Result<Vec<Entry>> {
+/// The items of folder `dir` of `host` (read directly for local files).
+pub fn list(host: &Arc<PluginHost>, dir: &str, cancel: &AtomicBool) -> io::Result<Vec<Entry>> {
     if host.info.local {
         return std::fs::read_dir(dir)?
             .map(|entry| {

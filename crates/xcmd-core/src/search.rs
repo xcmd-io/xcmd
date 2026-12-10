@@ -109,10 +109,8 @@ pub struct Query {
     /// As typed (two queries are the same if this is).
     text: String,
     how: QueryHow,
-    /// Ended with `/`: folders only.
-    folders_only: bool,
     /// Left out (after the `|`).
-    exclude: Vec<Exclude>,
+    exclude: Vec<Name>,
     /// Patterns match the start of a name too (quick search, as it is typed).
     typing: bool,
 }
@@ -122,16 +120,31 @@ enum QueryHow {
     /// Every name (nothing before the `|`).
     All,
     /// Any of these.
-    Names(Vec<NamePart>),
+    Names(Vec<Name>),
     /// A regular expression, anywhere in the name.
     Regex(Regex),
 }
 
-/// A name to leave out: one part after the `|`.
+/// One of the names looked for (separated by `;`) or left out (after the
+/// `|`): ended with `/` (or `\`), it is a folder's.
 #[derive(Debug, Clone)]
-struct Exclude {
+struct Name {
     part: NamePart,
     folders_only: bool,
+}
+
+impl Name {
+    fn new(text: &str) -> Name {
+        match text.strip_suffix(['/', '\\']) {
+            Some(body) => Name { part: NamePart::new(body), folders_only: true },
+            None => Name { part: NamePart::new(text), folders_only: false },
+        }
+    }
+
+    /// Does the (folded) name of an item (a folder if `is_dir`) match?
+    fn matches(&self, folded: &str, is_dir: bool, typing: bool) -> bool {
+        (is_dir || !self.folders_only) && self.part.matches(folded, typing)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -180,13 +193,10 @@ fn split_excludes(text: &str) -> (&str, Option<&str>) {
 }
 
 /// The names after the `|`.
-fn parse_excludes(text: &str) -> Vec<Exclude> {
+fn parse_excludes(text: &str) -> Vec<Name> {
     text.split(|c: char| c == ';' || c.is_whitespace())
         .filter(|p| !p.is_empty())
-        .map(|p| match p.strip_suffix(['/', '\\']) {
-            Some(body) => Exclude { part: NamePart::new(body), folders_only: true },
-            None => Exclude { part: NamePart::new(p), folders_only: false },
-        })
+        .map(Name::new)
         .collect()
 }
 
@@ -214,7 +224,7 @@ impl Query {
         if exclude.is_empty() && query.is_none() {
             return Ok(None);
         }
-        let mut query = query.unwrap_or(Query { text: String::new(), how: QueryHow::All, folders_only: false, exclude: Vec::new(), typing: false });
+        let mut query = query.unwrap_or(Query { text: String::new(), how: QueryHow::All, exclude: Vec::new(), typing: false });
         query.text = text.to_owned();
         query.exclude = exclude;
         Ok(Some(query))
@@ -223,30 +233,21 @@ impl Query {
     /// Text (not a regular expression, even if it starts with `/`). None
     /// for no text.
     pub fn new(text: &str) -> Option<Query> {
-        let (body, folders_only) = match text.strip_suffix(['/', '\\']) {
-            Some(body) => (body, true),
-            None => (text, false),
-        };
         // Several, separated by `;`, are trimmed; a single one is taken as
-        // typed (a name can start with a space).
-        let parts: Vec<&str> = if body.contains(';') {
-            body.split(';').map(str::trim).filter(|p| !p.is_empty()).collect()
-        } else if body.is_empty() {
+        // typed (a name can start with a space). Each that ends with `/`
+        // is a folder's (`/` alone: every folder).
+        let parts: Vec<&str> = if text.contains(';') {
+            text.split(';').map(str::trim).filter(|p| !p.is_empty()).collect()
+        } else if text.is_empty() {
             Vec::new()
         } else {
-            vec![body]
+            vec![text]
         };
-        let mut parts: Vec<NamePart> = parts
-            .into_iter()
-            .map(NamePart::new)
-            .collect();
         if parts.is_empty() {
-            if !folders_only {
-                return None;
-            }
-            parts.push(NamePart::Plain(String::new())); // just `/`-ended: every folder
+            return None;
         }
-        Some(Query { text: text.to_owned(), how: QueryHow::Names(parts), folders_only, exclude: Vec::new(), typing: false })
+        let parts = parts.into_iter().map(Name::new).collect();
+        Some(Query { text: text.to_owned(), how: QueryHow::Names(parts), exclude: Vec::new(), typing: false })
     }
 
     /// A regular expression (see [`compile_regex`]). `Ok(None)` for an
@@ -256,7 +257,7 @@ impl Query {
             return Ok(None);
         }
         let re = compile_regex(pattern)?;
-        Ok(Some(Query { text: format!("/{pattern}"), how: QueryHow::Regex(re), folders_only: false, exclude: Vec::new(), typing: false }))
+        Ok(Some(Query { text: format!("/{pattern}"), how: QueryHow::Regex(re), exclude: Vec::new(), typing: false }))
     }
 
     /// For quick search, which jumps as it is typed: a pattern matches the
@@ -274,14 +275,11 @@ impl Query {
     /// Does the item named `name` (the full name, with its extension; a
     /// folder if `is_dir`) match?
     pub fn matches(&self, name: &str, is_dir: bool) -> bool {
-        if self.folders_only && !is_dir {
-            return false;
-        }
         let hit = match &self.how {
             QueryHow::All => true,
             QueryHow::Names(parts) => {
                 let folded = fold(name);
-                parts.iter().any(|p| p.matches(&folded, self.typing))
+                parts.iter().any(|p| p.matches(&folded, is_dir, self.typing))
             }
             QueryHow::Regex(re) => re.is_match(name),
         };
@@ -295,7 +293,7 @@ impl Query {
             return false;
         }
         let folded = fold(name);
-        self.exclude.iter().any(|e| (is_dir || !e.folders_only) && e.part.matches(&folded, self.typing))
+        self.exclude.iter().any(|e| e.matches(&folded, is_dir, self.typing))
     }
 
     /// The positions (in their order) of the items that match, given as
@@ -393,6 +391,11 @@ mod tests {
         let q = Query::parse("b/").unwrap().unwrap();
         assert_eq!(q.find(items), [0], "ending with /: folders only");
         assert_eq!(Query::parse("\\").unwrap().unwrap().find(items), [0, 2], "every folder");
+        // Only the name that ends with `/` is a folder's.
+        let q = Query::parse("*.rs;src\\").unwrap().unwrap();
+        assert_eq!(q.find(items), [1, 2], "files *.rs, and the folder src");
+        assert_eq!(Query::parse("*.rs; \\").unwrap().unwrap().find(items), [0, 1, 2], "*.rs, and every folder");
+        assert!(Query::parse("b/;").unwrap().unwrap().matches("build", true) && !Query::parse("b/;").unwrap().unwrap().matches("build.rs", false));
         assert!(Query::parse("a*").unwrap().unwrap() == Query::parse("a*").unwrap().unwrap());
         assert!(Query::parse("a*").unwrap().unwrap() != Query::parse("a?").unwrap().unwrap());
     }

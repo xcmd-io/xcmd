@@ -52,6 +52,72 @@ pub(super) fn single_file(items: &[(String, bool)], sep: &str) -> Option<String>
     }
 }
 
+/// Items of search results (`(name, is_dir)`, named by their path from
+/// the searched folder) without those inside a selected folder, which go
+/// in with it.
+pub(super) fn outermost(items: Vec<(String, bool)>, sep: &str) -> Vec<(String, bool)> {
+    let folders: Vec<String> = items.iter().filter(|(_, d)| *d).map(|(n, _)| format!("{n}{sep}")).collect();
+    items.into_iter().filter(|(n, _)| !folders.iter().any(|f| n.starts_with(f.as_str()))).collect()
+}
+
+/// Some items of search results (named by their paths from the searched
+/// folder) are in folders below it: only then do they have folders to keep.
+pub(super) fn below_searched(items: &[(String, bool)], sep: &str) -> bool {
+    items.iter().any(|(name, _)| name.contains(sep))
+}
+
+/// The names that items (`(name, is_dir)`) would share in the archive's
+/// root without their folders (each once; case ignored, as Windows
+/// unpacks them).
+pub(super) fn clashes(items: &[(String, bool)], sep: &str) -> Vec<String> {
+    let mut seen = std::collections::HashMap::<String, usize>::new();
+    let mut shared = Vec::new();
+    for (name, _) in items {
+        let name = path::file_name(name, sep);
+        let count = seen.entry(name.to_lowercase()).or_default();
+        *count += 1;
+        if *count == 2 {
+            shared.push(name);
+        }
+    }
+    shared
+}
+
+/// Where item `name` goes in the archive: at its path (with `/`) if it
+/// keeps its folders, else at the root.
+pub(super) fn archive_path(name: &str, sep: &str, keep_folders: bool) -> String {
+    if keep_folders {
+        name.split(sep).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("/")
+    } else {
+        path::file_name(name, sep)
+    }
+}
+
+/// What Skip left out (names, in the order met), said after packing:
+/// `left out .git, target and 3 more (Skip)`; None if nothing.
+pub(super) fn left_out_note(names: &[String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    // Each name once (`target` in several folders).
+    let mut distinct: Vec<&str> = Vec::new();
+    for name in names {
+        if !distinct.contains(&name.as_str()) {
+            distinct.push(name);
+        }
+    }
+    const SHOWN: usize = 3;
+    let mut shown = distinct.iter().take(SHOWN).copied().collect::<Vec<_>>().join(", ");
+    if distinct.len() > SHOWN {
+        shown.push_str(&format!(" and {} more", distinct.len() - SHOWN));
+    }
+    let count = match names.len() {
+        1 => "1 item".to_owned(),
+        n => format!("{n} items"),
+    };
+    Some(format!("left out {count} by Skip: {shown}"))
+}
+
 /// The formats the plugins make, for the dialog.
 pub(super) fn pack_formats(formats: Vec<crate::containers::Format>) -> Vec<PackFormat> {
     formats
@@ -65,16 +131,23 @@ pub(super) fn pack_formats(formats: Vec<crate::containers::Format>) -> Vec<PackF
 }
 
 /// Judges Pack's destination: folder `to`, archive `name`, which must end
-/// with one of `extensions` (and whether each holds one file); `one_file`:
-/// a single file is packed. Ok with a preview, or what's wrong.
+/// with one of `extensions` (and whether each holds one file; None while
+/// the plugins are asked); `one_file`: a single file is packed. Ok with a
+/// preview, or what's wrong.
 pub(super) fn check(
     rules: &NameRules,
     empty_root: bool,
     to: &str,
     name: Option<&str>,
-    extensions: &[(String, bool)],
+    extensions: Option<&[(String, bool)]>,
     one_file: bool,
 ) -> Result<Option<String>, String> {
+    let Some(extensions) = extensions else {
+        return Err("Asking the plugins which archives they can make…".to_owned());
+    };
+    if extensions.is_empty() {
+        return Err("No plugin can make archives".to_owned());
+    }
     if to.trim().is_empty() && !empty_root {
         return Err("Type the folder the archive goes to".to_owned());
     }
@@ -126,11 +199,14 @@ impl XcmdApp {
         if p.is_drives() {
             return self.toast("Drives can't be packed; open one to pack what is on it");
         }
-        let targets = p.targets();
+        let (uid, plugin, dir, sep, found) = (p.uid, p.plugin, p.listing.path.clone(), p.sep.clone(), p.results.is_some());
+        let mut targets = p.targets();
         if targets.is_empty() {
             return self.toast("Select an item to pack it");
         }
-        let (uid, plugin, dir, sep) = (p.uid, p.plugin, p.listing.path.clone(), p.sep.clone());
+        if found {
+            targets = outermost(targets, &sep);
+        }
         if !self.hosts[plugin].as_ref().is_some_and(|h| h.info.local || h.info.supports(op::READ)) {
             return self.toast("Items here can't be read, so they can't be packed");
         }
@@ -151,8 +227,8 @@ impl XcmdApp {
             return o.win.focus(ctx);
         }
         let one_folder = matches!(&targets[..], [(_, true)]);
-        // What the plugins make is asked once, in the background; until
-        // then ZIP is offered.
+        // What the plugins make is asked once, in the background; the
+        // window offers it once they have answered.
         self.ask_pack_formats();
         let form = PackForm::new(
             self.pack_level,
@@ -163,6 +239,8 @@ impl XcmdApp {
             self.pack_formats.clone(),
             &self.pack_format,
         );
+        let mut form = if found && below_searched(&targets, &sep) { form.found(clashes(&targets, &sep)) } else { form };
+        form.has_folders = targets.iter().any(|(_, is_dir)| *is_dir);
         let name = form.name();
         let (title, dlg) = if let [(item, is_dir)] = &targets[..] {
             let dlg = OpDialog::new(Op::Pack, path::join(&dir, item, &sep), *is_dir, None);
@@ -194,6 +272,7 @@ impl XcmdApp {
             groups,
             group: 0,
             whole: None,
+            group_folder: None,
         });
     }
 
@@ -225,18 +304,18 @@ impl XcmdApp {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Vec::new(),
         };
         self.pack_formats_rx = None;
-        // None found (no plugin answered): ZIP stays, asked again next time.
-        if formats.is_empty() {
-            return;
-        }
         for o in &mut self.ops {
             if let (Some(form), Some(dest)) = (&mut o.dlg.pack, &mut o.dlg.dest) {
                 if let Some(name) = &mut dest.name {
-                    form.set_formats(formats.clone(), &self.pack_format, name);
+                    form.set_formats(formats.clone(), name);
                 }
             }
         }
-        self.pack_formats = Some(formats);
+        // None (no plugin answered, or none makes archives): asked again
+        // the next time.
+        if !formats.is_empty() {
+            self.pack_formats = Some(formats);
+        }
     }
 
     /// Pack's dialog was confirmed: the archive is made in a worker, which
@@ -251,24 +330,40 @@ impl XcmdApp {
         let name = dest.name.clone().unwrap_or_default().trim().to_owned();
         let folder = dest.dir.trim().to_owned();
         let archive = path::join(&folder, &name, &destination.info.sep);
-        let skip = match form.skip.trim() {
+        // Skip applies inside folders; with none selected it isn't shown,
+        // and what was typed before is kept for next time.
+        let skip_text = if form.has_folders { form.skip.trim() } else { "" };
+        let skip = match skip_text {
             "" => None,
             text => match Query::parse(&format!("| {text}")) {
                 Ok(query) => query,
                 Err(error) => return self.ops[k].dlg.refused(format!("Skip: {error}")),
             },
         };
+        if let Some(clash) = form.clash() {
+            return self.ops[k].dlg.refused(clash);
+        }
+        let keep_folders = form.keeps_folders();
         let items: Vec<(String, String, bool)> = o
             .names
             .iter()
-            .map(|n| (path::join(&o.dir, n, &o.sep), path::file_name(n, &o.sep), o.folders.contains(n)))
+            .map(|n| (path::join(&o.dir, n, &o.sep), archive_path(n, &o.sep, keep_folders), o.folders.contains(n)))
             .collect();
         let flatten = form.flatten && matches!(&items[..], [(_, _, true)]);
         let level = form.effective_level();
         let (uid, dir, plugin) = (o.uid, o.dir.clone(), o.plugin);
+        let Some(format) = form.format() else {
+            return self.ops[k].dlg.refused("No plugin can make archives".into());
+        };
         self.pack_level = form.level;
-        self.pack_format = form.format().extension.clone();
-        self.pack_skip = form.skip.trim().to_owned();
+        self.pack_format = format.extension.clone();
+        if form.has_folders {
+            self.pack_skip = form.skip.trim().to_owned();
+        }
+        let left_out = form.left_out.clone();
+        if let Ok(mut names) = left_out.lock() {
+            names.clear();
+        }
 
         let id = source.next_id();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -298,7 +393,9 @@ impl XcmdApp {
                     pack: Pack {
                         options: ContainerOptions { level, comment: None },
                         skip,
+                        left_out,
                         flatten,
+                        keep_folders,
                     },
                 };
                 crate::container_writeback::create(Arc::new(provider), edit, destination, &archive, &worker_cancelled)
@@ -344,6 +441,7 @@ impl XcmdApp {
         let folder = to.unwrap_or(folder);
         let names = o.names.clone();
         let sep = o.sep.clone();
+        let left_out = o.dlg.pack.as_ref().map(|p| p.left_out.lock().map(|l| l.clone()).unwrap_or_default()).unwrap_or_default();
         match error {
             None => {
                 self.ops.remove(k);
@@ -361,9 +459,13 @@ impl XcmdApp {
                 for (si, ti) in showing {
                     self.navigate_tab(si, ti, folder.clone(), Some(name.clone()));
                 }
-                self.toast(match &names[..] {
+                let packed = match &names[..] {
                     [one] => format!("Packed “{}” into “{name}”", path::file_name(one, &sep)),
                     _ => format!("Packed {} items into “{name}”", names.len()),
+                };
+                self.toast(match left_out_note(&left_out) {
+                    Some(note) => format!("{packed}; {note}"),
+                    None => packed,
                 });
             }
             Some((code, _)) if code.as_deref() == Some(code::CANCELLED) => {
@@ -407,47 +509,123 @@ mod tests {
     #[test]
     fn the_form_names_the_archive_by_format() {
         let formats = || pack_formats(vec![
-            crate::containers::Format { extension: "zip".into(), levels: vec!["store".into(), "fast".into(), "normal".into(), "best".into()], one_file: false },
             crate::containers::Format { extension: "tar".into(), levels: vec![], one_file: false },
             crate::containers::Format { extension: "tar.gz".into(), levels: vec!["fast".into(), "normal".into(), "best".into()], one_file: false },
+            crate::containers::Format { extension: "zip".into(), levels: vec!["store".into(), "fast".into(), "normal".into(), "best".into()], one_file: false },
             crate::containers::Format { extension: "gz".into(), levels: vec!["fast".into(), "normal".into(), "best".into()], one_file: true },
         ]);
-        // One file: archives of one file keep its whole name.
+        // Until the plugins answer: no format, no extension, no level.
         let mut form = PackForm::new(Level::Store, String::new(), false, Some("notes.txt".into()), "notes".into(), None, "gz");
-        assert_eq!(form.name(), "notes.zip", "ZIP until the plugins answer");
+        assert!(form.loading() && form.format().is_none());
+        assert_eq!((form.name().as_str(), form.effective_level()), ("notes", None));
+        // One file: archives of one file keep its whole name.
         let mut name = form.name();
-        form.set_formats(formats(), "gz", &mut name);
-        assert_eq!((name.as_str(), form.format().extension.as_str()), ("notes.txt.gz", "gz"));
+        form.set_formats(formats(), &mut name);
+        assert_eq!((name.as_str(), form.format().unwrap().extension.as_str()), ("notes.txt.gz", "gz"));
         assert_eq!(form.effective_level(), Some(Level::Normal), "gz has no Store");
-        // Several items: no archives of one file; the last format, if offered.
-        let form = PackForm::new(Level::Best, String::new(), false, None, "xcmd".into(), Some(formats()), "gz");
+        // Several items: no archives of one file; the preferred format if
+        // offered (ZIP the first time), else the first.
+        let form = PackForm::new(Level::Best, String::new(), false, None, "xcmd".into(), Some(formats()), "zip");
         assert_eq!(form.name(), "xcmd.zip");
         assert_eq!(form.extensions().len(), 3);
-        let form = PackForm::new(Level::Best, String::new(), false, None, "xcmd".into(), Some(formats()), "tar");
-        assert_eq!((form.name().as_str(), form.effective_level()), ("xcmd.tar", None));
+        let form = PackForm::new(Level::Best, String::new(), false, None, "xcmd".into(), Some(formats()), "gz");
+        assert_eq!((form.name().as_str(), form.effective_level()), ("xcmd.tar", None), "the first");
         // A name typed meanwhile is kept, and its extension picks the format.
         let mut form = PackForm::new(Level::Fast, String::new(), false, None, "xcmd".into(), None, "zip");
         let mut name = "backup.tar.gz".to_owned();
-        form.set_formats(formats(), "zip", &mut name);
-        assert_eq!((name.as_str(), form.format().extension.as_str()), ("backup.tar.gz", "tar.gz"));
+        form.typed(&name);
+        form.set_formats(formats(), &mut name);
+        assert_eq!((name.as_str(), form.format().unwrap().extension.as_str()), ("backup.tar.gz", "tar.gz"));
         assert_eq!(form.effective_level(), Some(Level::Fast));
+        // Typed without an extension: it gets the preferred one.
+        let mut form = PackForm::new(Level::Fast, String::new(), false, None, "xcmd".into(), None, "zip");
+        let mut name = "backup".to_owned();
+        form.typed(&name);
+        form.set_formats(formats(), &mut name);
+        assert_eq!(name, "backup.zip");
+        // No plugin makes archives: nothing to choose.
+        let mut form = PackForm::new(Level::Fast, String::new(), false, None, "xcmd".into(), None, "zip");
+        let mut name = form.name();
+        form.set_formats(Vec::new(), &mut name);
+        assert!(!form.loading() && form.format().is_none());
+        assert_eq!(name, "xcmd");
+    }
+
+    #[test]
+    fn says_what_skip_left_out() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(left_out_note(&[]), None);
+        assert_eq!(left_out_note(&names(&[".git"])).unwrap(), "left out 1 item by Skip: .git");
+        // A name in several folders is named once, but each counts.
+        let many = names(&[".git", "target", "target", "a.tmp", "b.tmp"]);
+        assert_eq!(left_out_note(&many).unwrap(), "left out 5 items by Skip: .git, target, a.tmp and 1 more");
+    }
+
+    #[test]
+    fn packs_search_results_with_their_folders() {
+        let items = |names: &[(&str, bool)]| names.iter().map(|(n, d)| (n.to_string(), *d)).collect::<Vec<_>>();
+        // A file inside a selected folder goes in with the folder.
+        let found = items(&[("src", true), ("src\\main.rs", false), ("srcs\\a.rs", false), ("docs\\a.RS", false)]);
+        assert_eq!(outermost(found, "\\"), items(&[("src", true), ("srcs\\a.rs", false), ("docs\\a.RS", false)]));
+        // Without their folders: the names they would share.
+        let flat = items(&[("a\\x.rs", false), ("b\\X.rs", false), ("c\\x.rs", false), ("y", true), ("d\\y", false)]);
+        assert_eq!(clashes(&flat, "\\"), ["X.rs", "y"]);
+        assert!(clashes(&items(&[("a\\x.rs", false), ("b", true)]), "\\").is_empty());
+        // Only items in folders below the searched one have folders to keep.
+        assert!(below_searched(&items(&[("top.rs", false), ("a\\x.rs", false)]), "\\"));
+        assert!(!below_searched(&items(&[("top.rs", false), ("docs", true)]), "\\"));
+        assert_eq!(archive_path("a\\b\\x.rs", "\\", true), "a/b/x.rs");
+        assert_eq!(archive_path("a\\b\\x.rs", "\\", false), "x.rs");
+        assert_eq!(archive_path("x.rs", "/", true), "x.rs");
+    }
+
+    #[test]
+    fn search_results_keep_their_folders_unless_turned_off() {
+        let formats = || {
+            pack_formats(vec![
+                crate::containers::Format { extension: "zip".into(), levels: vec![], one_file: false },
+                crate::containers::Format { extension: "gz".into(), levels: vec![], one_file: true },
+            ])
+        };
+        let mut form = PackForm::new(Level::Normal, String::new(), false, None, "src".into(), Some(formats()), "zip");
+        assert!(!form.keeps_folders() && form.keep_folders.is_none(), "not search results");
+        form = form.found(vec!["x.rs".into()]);
+        assert!(form.keeps_folders());
+        assert_eq!(form.clash(), None, "no clash with their folders");
+        form.keep_folders = Some(false);
+        assert!(!form.keeps_folders());
+        assert!(form.clash().unwrap().contains("x.rs"));
+        // One line: the first three, and how many more.
+        let four: Vec<String> = ["a.rs", "b.rs", "c.rs", "d.rs"].map(String::from).into();
+        assert_eq!(crate::op_dlg::clash_message(&four), "Names would repeat: a.rs, b.rs, c.rs and 1 more");
+        // One folder without its top: what it holds, at the root.
+        let mut form = PackForm::new(Level::Normal, String::new(), true, None, "a".into(), Some(formats()), "zip").found(Vec::new());
+        form.flatten = true;
+        assert!(!form.keeps_folders());
+        // An archive of one file holds no folders.
+        let form = PackForm::new(Level::Normal, String::new(), false, Some("x.rs".into()), "x".into(), Some(formats()), "gz").found(Vec::new());
+        assert!(!form.keeps_folders());
     }
 
     #[test]
     fn checks_the_archive_name_and_folder() {
         let rules = NameRules::basic("/");
-        let zip = [("zip".to_owned(), false)];
-        let all = [("zip".to_owned(), false), ("tar.gz".to_owned(), false), ("gz".to_owned(), true)];
-        assert_eq!(check(&rules, false, "/tmp", Some("a.zip"), &zip, false), Ok(None));
-        assert_eq!(check(&rules, false, "/tmp", Some("A.ZIP"), &zip, false), Ok(None));
-        assert!(check(&rules, false, "", Some("a.zip"), &zip, false).is_err());
-        assert_eq!(check(&rules, true, "", Some("a.zip"), &zip, false), Ok(None));
-        assert!(check(&rules, false, "/tmp", Some("a.7z"), &all, false).unwrap_err().contains(".zip, .tar.gz, .gz"));
-        assert!(check(&rules, false, "/tmp", Some(".zip"), &zip, false).is_err());
-        assert!(check(&rules, false, "/tmp", Some("  "), &zip, false).is_err());
-        assert!(check(&rules, false, "/tmp", Some("a/b.zip"), &zip, false).is_err());
-        assert_eq!(check(&rules, false, "/tmp", Some("a.tar.gz"), &all, false), Ok(None), "tar.gz, not gz");
-        assert!(check(&rules, false, "/tmp", Some("a.gz"), &all, false).is_err(), "several items");
-        assert_eq!(check(&rules, false, "/tmp", Some("a.txt.gz"), &all, true), Ok(None));
+        let zip: &[(String, bool)] = &[("zip".to_owned(), false)];
+        let all: &[(String, bool)] = &[("zip".to_owned(), false), ("tar.gz".to_owned(), false), ("gz".to_owned(), true)];
+        let (zip, all) = (Some(zip), Some(all));
+        assert_eq!(check(&rules, false, "/tmp", Some("a.zip"), zip, false), Ok(None));
+        assert_eq!(check(&rules, false, "/tmp", Some("A.ZIP"), zip, false), Ok(None));
+        assert!(check(&rules, false, "", Some("a.zip"), zip, false).is_err());
+        assert_eq!(check(&rules, true, "", Some("a.zip"), zip, false), Ok(None));
+        assert!(check(&rules, false, "/tmp", Some("a.7z"), all, false).unwrap_err().contains(".zip, .tar.gz, .gz"));
+        assert!(check(&rules, false, "/tmp", Some(".zip"), zip, false).is_err());
+        assert!(check(&rules, false, "/tmp", Some("  "), zip, false).is_err());
+        assert!(check(&rules, false, "/tmp", Some("a/b.zip"), zip, false).is_err());
+        assert_eq!(check(&rules, false, "/tmp", Some("a.tar.gz"), all, false), Ok(None), "tar.gz, not gz");
+        assert!(check(&rules, false, "/tmp", Some("a.gz"), all, false).is_err(), "several items");
+        assert_eq!(check(&rules, false, "/tmp", Some("a.txt.gz"), all, true), Ok(None));
+        // While the plugins are asked, and when none makes archives.
+        assert!(check(&rules, false, "/tmp", Some("a.zip"), None, false).unwrap_err().contains("Asking"));
+        assert_eq!(check(&rules, false, "/tmp", Some("a.zip"), Some(&[][..]), false), Err("No plugin can make archives".to_owned()));
     }
 }

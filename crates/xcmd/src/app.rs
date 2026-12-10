@@ -427,8 +427,12 @@ struct OpenOp {
     /// The group being worked on.
     group: usize,
     /// While a group's request is made: `dir`, `names` and `folders` of the
-    /// whole operation (they are the group's meanwhile).
-    whole: Option<(String, Vec<String>, Vec<String>)>,
+    /// whole operation (they are the group's meanwhile), and the folder it
+    /// goes to (the group's own while its items keep their folders).
+    whole: Option<(String, Vec<String>, Vec<String>, Option<String>)>,
+    /// Search results keeping their folders: the group whose folder at the
+    /// destination is asked for (with the request) or made (None).
+    group_folder: Option<(usize, Option<u64>)>,
 }
 
 /// The items of an operation that are in one folder.
@@ -472,23 +476,42 @@ fn op_groups(dir: &str, names: &[String], folders: &[String], sep: &str) -> Vec<
 
 impl OpenOp {
     /// `dir`, `names` and `folders` become the current group's, for making
-    /// its request.
-    fn enter_group(&mut self) {
+    /// its request. `into`: the destination's separator, if the items keep
+    /// their folders: they go to the group's folder there.
+    fn enter_group(&mut self, into: Option<&str>) {
         let Some(g) = self.groups.get(self.group) else { return };
         if self.groups.len() == 1 && g.sub.is_empty() {
             return; // all in one folder: as they are
         }
         let (dir, names, folders) = (g.dir.clone(), g.names.clone(), g.folders.clone());
+        let to = match (into, &mut self.dlg.dest) {
+            (Some(dest_sep), Some(dest)) if !g.sub.is_empty() => {
+                let sub = g.sub.split(self.sep.as_str()).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(dest_sep);
+                let there = path::join(dest.dir.trim(), &sub, dest_sep);
+                Some(std::mem::replace(&mut dest.dir, there))
+            }
+            _ => None,
+        };
         let dir = std::mem::replace(&mut self.dir, dir);
         let names = std::mem::replace(&mut self.names, names);
         let folders = std::mem::replace(&mut self.folders, folders);
-        self.whole = Some((dir, names, folders));
+        self.whole = Some((dir, names, folders, to));
     }
 
     fn leave_group(&mut self) {
-        if let Some((dir, names, folders)) = self.whole.take() {
+        if let Some((dir, names, folders, to)) = self.whole.take() {
             (self.dir, self.names, self.folders) = (dir, names, folders);
+            if let (Some(to), Some(dest)) = (to, &mut self.dlg.dest) {
+                dest.dir = to;
+            }
         }
+    }
+
+    /// Search results keeping their folders, the current group's in a
+    /// folder below the searched one: they go to that folder at the
+    /// destination.
+    fn keeps_folders(&self) -> bool {
+        self.dlg.keep_folders == Some(true) && !self.sub().is_empty()
     }
 
     /// The current group's folder relative to the operation's (`""`: the same).
@@ -753,6 +776,9 @@ pub struct XcmdApp {
     /// last.
     pack_level: crate::op_dlg::Level,
     pack_skip: String,
+    /// Copy and Move of search results keep their folders (as chosen
+    /// last).
+    transfer_keep_folders: bool,
     /// The kind of archive Pack made last (its extension).
     pack_format: String,
     /// The kinds the plugins make, once asked; and the answer on its way.
@@ -1091,6 +1117,7 @@ impl XcmdApp {
             ops: Vec::new(),
             pack_level: crate::op_dlg::Level::Normal,
             pack_skip: String::new(),
+            transfer_keep_folders: false,
             pack_format: "zip".into(),
             pack_formats: None,
             pack_formats_rx: None,
@@ -5712,7 +5739,7 @@ impl XcmdApp {
     }
 
     fn mkdir_done(&mut self, req: u64, uid: u64, dir: &str, name: Option<String>) {
-        if self.compare_folder_created(req, None) {
+        if self.compare_folder_created(req, None) || self.group_folder_made(req, None) {
             return;
         }
         if let Some(k) = self.prompt_of(req) {
@@ -5728,7 +5755,9 @@ impl XcmdApp {
     }
 
     fn mkdir_failed(&mut self, req: u64, uid: u64, dir: &str, typed: &str, code: Option<String>, message: String) {
-        if self.compare_folder_created(req, Some((code.clone(), message.clone()))) {
+        if self.compare_folder_created(req, Some((code.clone(), message.clone())))
+            || self.group_folder_made(req, Some((code.clone(), message.clone())))
+        {
             return;
         }
         // The folder is already there: go to it, as if it had been created.
@@ -5916,7 +5945,7 @@ impl XcmdApp {
         let win = self.new_window(ctx, title);
         let folders: Vec<String> = targets.iter().filter(|(_, d)| *d).map(|(n, _)| n.clone()).collect();
         let groups = op_groups(&dir, &names, &folders, &sep);
-        self.ops.push(OpenOp { uid, plugin, destination_plugin: plugin, cross_cancel: None, cross_move_source: None, cross_move_copied: false, sep, dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new(), groups, group: 0, whole: None });
+        self.ops.push(OpenOp { uid, plugin, destination_plugin: plugin, cross_cancel: None, cross_move_source: None, cross_move_copied: false, sep, dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new(), groups, group: 0, whole: None, group_folder: None });
     }
 
     /// F5 (Copy), F6 (Move): the selection, or else the item under the
@@ -6205,9 +6234,12 @@ impl XcmdApp {
         destination_plugin: usize,
     ) {
         let verb = which.verb();
-        let names: Vec<String> = targets.iter().map(|(n, _)| n.clone()).collect();
         let Some((side, tab)) = self.tab_index(uid) else { return };
         let plugin = self.sides[side].tabs[tab].plugin;
+        // Search results: a file in a selected folder goes with the folder.
+        let found = self.sides[side].tabs[tab].results.is_some();
+        let targets = if found { pack::outermost(targets, sep) } else { targets };
+        let names: Vec<String> = targets.iter().map(|(n, _)| n.clone()).collect();
         if let Some(o) = self.ops.iter_mut().find(|o| o.plugin == plugin && o.destination_plugin == destination_plugin && o.dir == dir && o.names == names && o.dlg.op == which) {
             // Not started yet: to the new destination.
             if let (Stage::Confirm, Some(d)) = (&o.dlg.stage, &mut o.dlg.dest) {
@@ -6226,10 +6258,13 @@ impl XcmdApp {
                 .with_destination(Destination::new(to, None, true));
             (format!("{verb} {} items", targets.len()), dlg)
         };
+        // Their folders are offered only if some are in folders below the
+        // searched one (otherwise every item goes to the same place either way).
+        let dlg = if found && pack::below_searched(&targets, sep) { dlg.found(self.transfer_keep_folders, pack::clashes(&targets, sep)) } else { dlg };
         let win = self.new_window(ctx, title).with_width(TRANSFER_WIDTH);
         let folders: Vec<String> = targets.iter().filter(|(_, d)| *d).map(|(n, _)| n.clone()).collect();
         let groups = op_groups(&dir, &names, &folders, sep);
-        self.ops.push(OpenOp { uid, plugin, destination_plugin, cross_cancel: None, cross_move_source: None, cross_move_copied: false, sep: sep.to_owned(), dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new(), groups, group: 0, whole: None });
+        self.ops.push(OpenOp { uid, plugin, destination_plugin, cross_cancel: None, cross_move_source: None, cross_move_copied: false, sep: sep.to_owned(), dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new(), groups, group: 0, whole: None, group_folder: None });
     }
 
     /// Draws the Delete dialogs and acts on what was done in them.
@@ -6251,11 +6286,17 @@ impl XcmdApp {
             let (op, dir, names, folders) = (o.dlg.op, &o.dir, &o.names, &o.folders);
             let cross = o.destination_plugin != o.plugin;
             let archive = editable_archives[o.plugin];
-            let (pack_extensions, pack_one_file) =
-                o.dlg.pack.as_ref().map_or((Vec::new(), false), |p| (p.extensions(), p.single_file()));
+            let (pack_extensions, pack_one_file, pack_clash) = o.dlg.pack.as_ref().map_or((None, false, None), |p| {
+                ((!p.loading()).then(|| p.extensions()), p.single_file(), p.clash())
+            });
+            let transfer_clash = o.dlg.clash();
             let check = |to: &str, name: Option<&str>| {
                 if op == Op::Pack {
-                    return pack::check(&rules, empty_root, to, name, &pack_extensions, pack_one_file);
+                    let preview = pack::check(&rules, empty_root, to, name, pack_extensions.as_deref(), pack_one_file)?;
+                    return pack_clash.clone().map_or(Ok(preview), Err);
+                }
+                if let Some(clash) = &transfer_clash {
+                    return Err(clash.clone());
                 }
                 if cross {
                     if to.trim().is_empty() && !empty_root {
@@ -6264,8 +6305,9 @@ impl XcmdApp {
                     if let Some(name) = name {
                         rules.check(name)?;
                     } else {
+                        // (Search results are named by their paths.)
                         for name in names {
-                            rules.check(name)?;
+                            rules.check(&path::file_name(name, sep))?;
                         }
                     }
                     Ok(None)
@@ -6312,16 +6354,90 @@ impl XcmdApp {
         if matches!(action, OpAction::Start) && self.compare_create_first(k) {
             return;
         }
-        // Starting: the request is for the current group's items.
+        // Stopped while a group's folder is made: ends there (its answer
+        // is let go).
+        if let (OpAction::Stop, Some((_, Some(req)))) = (&action, self.ops[k].group_folder) {
+            self.pending.remove(&req);
+            let o = &mut self.ops[k];
+            o.group_folder = None;
+            o.req = Some(req);
+            let (uid, dir) = (o.uid, o.dir.clone());
+            return self.op_finished(req, uid, &dir, None, Some((Some(code::CANCELLED.to_owned()), "Stopped".to_owned())));
+        }
         let start = matches!(action, OpAction::Start);
+        if start && self.ops[k].group == 0 && self.ops[k].group_folder.is_none() {
+            if let Some(clash) = self.ops[k].dlg.clash() {
+                return self.ops[k].dlg.refused(clash);
+            }
+            if let Some(keep) = self.ops[k].dlg.keep_folders {
+                self.transfer_keep_folders = keep;
+            }
+        }
+        // Search results keeping their folders: the group's folder at the
+        // destination first.
+        if start && self.make_group_folder(k) {
+            return;
+        }
+        // Starting: the request is for the current group's items.
         if start {
-            self.ops[k].enter_group();
+            let o = &self.ops[k];
+            let into = o.keeps_folders().then(|| match &self.hosts[o.destination_plugin] {
+                Some(host) if self.mount_parents[o.destination_plugin].is_none() => host.info.sep.clone(),
+                _ => "/".to_owned(),
+            });
+            self.ops[k].enter_group(into.as_deref());
         }
         let n = self.ops.len();
         self.op_action_inner(k, action);
         if start && self.ops.len() == n {
             self.ops[k].leave_group();
         }
+    }
+
+    /// Search results keeping their folders, the current group's not made
+    /// yet at a plugin's destination: asks for it (with the levels above),
+    /// and true; the group starts once it is there (see
+    /// `group_folder_made`). In an archive it is made by the edit itself.
+    fn make_group_folder(&mut self, k: usize) -> bool {
+        let o = &self.ops[k];
+        if !o.keeps_folders() || self.mount_parents[o.destination_plugin].is_some() || o.group_folder == Some((o.group, None)) {
+            return false;
+        }
+        let (Some(dest), Some(host)) = (&o.dlg.dest, self.hosts[o.destination_plugin].clone()) else { return false };
+        let name = o.sub().split(o.sep.as_str()).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(host.info.sep.as_str());
+        let (base, uid, plugin) = (dest.dir.trim().to_owned(), o.uid, o.destination_plugin);
+        let id = host.next_id();
+        if let Err(error) = host.send(&Request::Mkdir { id, path: base.clone(), name: name.clone() }) {
+            self.ops[k].dlg.stage = Stage::Failed(format!("The plugin is not responding: {error}"));
+            return true;
+        }
+        self.pending.insert(id, Pending::Mkdir { uid, dir: base, typed: name.clone() });
+        self.request_plugins.insert(id, plugin);
+        let o = &mut self.ops[k];
+        o.group_folder = Some((o.group, Some(id)));
+        o.dlg.stage = Stage::Running;
+        o.dlg.current = Some(format!("Creating {name}"));
+        true
+    }
+
+    /// The folder `make_group_folder` asked for was made (`error` None, or
+    /// it was there already), or not. True if the request was that one: the
+    /// group starts, or the operation ends with why.
+    fn group_folder_made(&mut self, req: u64, error: Option<(Option<String>, String)>) -> bool {
+        let Some(k) = self.ops.iter().position(|o| o.group_folder.is_some_and(|(_, asked)| asked == Some(req))) else { return false };
+        let o = &mut self.ops[k];
+        o.dlg.current = None;
+        if let Some((code_, message)) = error.filter(|(code_, _)| code_.as_deref() != Some(code::EXISTS)) {
+            o.group_folder = None;
+            // Ends as a failed request would (earlier groups may be done).
+            o.req = Some(req);
+            let (uid, dir) = (o.uid, o.dir.clone());
+            self.op_finished(req, uid, &dir, None, Some((code_, format!("The folder could not be created: {message}"))));
+            return true;
+        }
+        o.group_folder = Some((o.group, None));
+        self.op_action(k, OpAction::Start);
+        true
     }
 
     fn op_action_inner(&mut self, k: usize, action: OpAction) {
@@ -6347,6 +6463,7 @@ impl XcmdApp {
             let move_source = self.hosts[source_plugin].clone();
             let uid = o.uid;
             let dir = o.dir.clone();
+            let keep_folders = o.keeps_folders();
             let prepared = (|| {
                 let source = self.hosts[source_plugin].clone().ok_or_else(|| std::io::Error::other("Source plugin is unavailable"))?;
                 let destination = o.dlg.dest.as_ref().ok_or_else(|| std::io::Error::other("Missing archive destination"))?;
@@ -6365,6 +6482,7 @@ impl XcmdApp {
                     source,
                     items: files,
                     moving: moving && self.mount_parents[source_plugin].is_none(),
+                    folder: keep_folders.then(|| dst.trim_matches('/').to_owned()),
                 }, items, dst))
             })();
             let result = prepared.and_then(|(edit, items, dst)| self.start_archive_edit(destination_plugin, edit, None, items, Some(dst)));
@@ -6391,6 +6509,7 @@ impl XcmdApp {
             let dir = o.dir.clone();
             let names = o.names.clone();
             let uid = o.uid;
+            let keep_folders = o.keeps_folders();
             let relative = |dir: &str, name: &str| path::join(dir, name, "/").trim_start_matches('/').to_owned();
             let prepared = match (o.dlg.op, &o.dlg.dest) {
                 (Op::Delete { .. }, _) => Ok((
@@ -6404,7 +6523,8 @@ impl XcmdApp {
                         (relative(&dir, name), relative(&dst, target))
                     }).collect();
                     let arrived = names.iter().map(|name| (name.clone(), Some(dest.name.clone().unwrap_or_else(|| name.clone())))).collect();
-                    (crate::container_writeback::Edit::Copy { items, moving: op == Op::Move }, arrived, Some(dst))
+                    let folder = keep_folders.then(|| dst.trim_matches('/').to_owned());
+                    (crate::container_writeback::Edit::Copy { items, moving: op == Op::Move, folder }, arrived, Some(dst))
                 }),
                 (_, None) => Err(std::io::Error::other("Missing archive destination")),
             };
@@ -12897,6 +13017,72 @@ mod key_tests {
 
     fn ctrl() -> Modifiers {
         Modifiers { ctrl: true, command: true, ..Default::default() }
+    }
+
+    #[test]
+    fn copies_search_results_with_their_folders_or_refuses_clashes_without() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, dest) = (dir.path().join("root"), dir.path().join("dest"));
+        std::fs::create_dir_all(root.join("a").join("deep")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(root.join("a").join("x.rs"), b"a").unwrap();
+        std::fs::write(root.join("b").join("x.rs"), b"b").unwrap();
+        std::fs::write(root.join("a").join("deep").join("y.rs"), b"y").unwrap();
+        std::fs::write(root.join("top.rs"), b"top").unwrap();
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local-files")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.navigate(0, root.to_str().unwrap().into(), None);
+        app.navigate(1, dest.to_str().unwrap().into(), None);
+        finish_requests(&mut app);
+        let root_path = app.panel(0).listing.path.clone();
+        let uid = app.panel(0).uid;
+        let form = FindDialog::new(uid, root_path.clone(), "*.rs".into(), Vec::new(), true);
+        let criteria = Criteria { names: xcmd_core::search::Query::parse("*.rs").unwrap(), ..Criteria::default() };
+        app.find_in_tab(LOCAL, criteria, "*.rs".into(), "“*.rs”".into(), false, form);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.panel(0).results.as_ref().is_some_and(FindResults::is_running) || app.panel(0).listing.is_loading() {
+            assert!(Instant::now() < deadline, "the search did not end");
+            app.panel_mut(0).tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.panel_mut(0).tick();
+        let p = app.panel_mut(0);
+        let found: Vec<String> = (0..p.listing.len()).filter_map(|i| p.listing.get(i)).map(|r| r.entry.name.clone()).collect();
+        assert_eq!(found.len(), 4, "{found:?}");
+        p.selected = found.iter().cloned().collect();
+        app.active = 0;
+
+        // Flat (the default): two x.rs; refused before anything is copied.
+        app.start_transfer(&ctx, Op::Copy, false);
+        assert_eq!(app.ops.len(), 1);
+        assert_eq!(app.ops[0].dlg.keep_folders, Some(false));
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        let error = app.ops[0].dlg.dest.as_ref().unwrap().error.clone().unwrap_or_default();
+        assert!(error.contains("x.rs"), "{error}");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+
+        // With their folders: each where it was found, the folders made.
+        app.ops[0].dlg.keep_folders = Some(true);
+        app.ops[0].dlg.dest.as_mut().unwrap().error = None;
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert!(app.ops.is_empty());
+        assert_eq!(std::fs::read(dest.join("a").join("x.rs")).unwrap(), b"a");
+        assert_eq!(std::fs::read(dest.join("b").join("x.rs")).unwrap(), b"b");
+        assert_eq!(std::fs::read(dest.join("a").join("deep").join("y.rs")).unwrap(), b"y");
+        assert_eq!(std::fs::read(dest.join("top.rs")).unwrap(), b"top");
+        assert!(app.transfer_keep_folders, "chosen for next time");
+
+        // Next time (the copy cleared the selection: selected again): with
+        // their folders, as chosen.
+        app.panel_mut(0).selected = found.into_iter().collect();
+        app.start_transfer(&ctx, Op::Copy, false);
+        assert_eq!(app.ops.len(), 1);
+        assert_eq!(app.ops[0].dlg.keep_folders, Some(true));
+        assert_eq!(app.ops[0].dlg.clash(), None);
     }
 
     #[test]

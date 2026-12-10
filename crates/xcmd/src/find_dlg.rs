@@ -694,7 +694,7 @@ impl FindDialog {
         ui.painter().hline(ui.max_rect().x_range(), line, Stroke::new(1.0_f32, theme.border));
         ui.add_space(6.0);
         let summary = self.size_date_summary();
-        let r = disclosure(ui, theme, self.id("size-date"), self.more, "Size and date", 's', &summary);
+        let r = dialog::disclosure(ui, theme, self.id("size-date"), self.more, "Size and date", 's', &summary);
         focus |= r.has_focus();
         if r.clicked() {
             self.more = !self.more;
@@ -1749,38 +1749,6 @@ pub(crate) fn paint_toggle(ui: &Ui, theme: &Theme, rect: Rect, on: bool, hovered
     // Centered on its letters' box, as the fields' text is (see `text_line`).
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), FontId::proportional(13.0), color));
     p.galley((rect.center() - galley.size() / 2.0).round(), galley, color);
-}
-
-/// A line that opens (or closes) what is under it: a triangle, `label`,
-/// and `summary` (what is set there). A click, or Enter or Space with the
-/// keyboard on it (or Alt and `key`), opens or closes it.
-fn disclosure(ui: &mut Ui, theme: &Theme, id: Id, open: bool, label: &str, key: char, summary: &str) -> egui::Response {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-    let r = ui.interact(rect, id, Sense::CLICK.union(Sense::FOCUSABLE));
-    let p = ui.painter();
-    if r.hovered() {
-        p.rect_filled(rect, 5.0, theme.hover);
-    }
-    if r.has_focus() {
-        p.rect_stroke(rect, 5.0, Stroke::new(1.5_f32, theme.accent), egui::StrokeKind::Inside);
-    }
-    // The triangle: down when open, pointing right when closed.
-    let c = pos2(rect.left() + 10.0, rect.center().y);
-    if open {
-        crate::panel::triangle(p, c, true, theme.muted);
-    } else {
-        let pts = vec![c + vec2(-2.5, -4.5), c + vec2(3.0, 0.0), c + vec2(-2.5, 4.5)];
-        p.add(egui::Shape::convex_polygon(pts, theme.muted, Stroke::NONE));
-    }
-    let shown = p.text(pos2(rect.left() + 22.0, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(13.5), theme.text);
-    dialog::key_badge(ui, theme, rect.left() + 2.0, rect.center().y, key, Some(id));
-    let room = rect.right() - shown.right() - 18.0;
-    let mut job = egui::text::LayoutJob::single_section(summary.to_owned(), egui::TextFormat::simple(FontId::proportional(13.0), theme.muted));
-    job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(0.0));
-    let galley = ui.fonts_mut(|f| f.layout_job(job));
-    p.galley(pos2(shown.right() + 10.0, rect.center().y - galley.size().y / 2.0), galley, theme.muted);
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{label}: {summary}")));
-    r
 }
 
 /// A plain button like the footer's (Cancel), for beside it.

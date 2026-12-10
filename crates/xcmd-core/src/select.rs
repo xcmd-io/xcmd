@@ -4,11 +4,10 @@
 /// A parsed selection pattern.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pattern {
-    /// Lower-cased wildcard patterns; an item matches if any matches.
-    parts: Vec<String>,
-    /// Match folders only (the pattern ended with `/` or `\`); otherwise
-    /// files and folders alike.
-    pub folders_only: bool,
+    /// Lower-cased wildcard patterns, and whether each is a folder's (it
+    /// ended with `/` or `\`; otherwise it matches files and folders
+    /// alike). An item matches if any matches.
+    parts: Vec<(String, bool)>,
 }
 
 impl Pattern {
@@ -16,34 +15,27 @@ impl Pattern {
     /// `*.*` (every name, with or without an extension). None if there is
     /// nothing to match.
     pub fn parse(text: &str) -> Option<Pattern> {
-        let mut folders_only = false;
-        let parts: Vec<String> = text
+        let parts: Vec<(String, bool)> = text
             .split(';')
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .map(|p| {
-                let p = match p.strip_suffix(['/', '\\']) {
-                    Some(stem) => {
-                        folders_only = true;
-                        stem
-                    }
-                    None => p,
+                let (p, folders_only) = match p.strip_suffix(['/', '\\']) {
+                    Some(stem) => (stem, true),
+                    None => (p, false),
                 };
                 // As in DOS and Total Commander, `*.*` means every name.
                 let p = if p == "*.*" || p.is_empty() { "*" } else { p };
-                p.to_lowercase()
+                (p.to_lowercase(), folders_only)
             })
             .collect();
-        (!parts.is_empty()).then_some(Pattern { parts, folders_only })
+        (!parts.is_empty()).then_some(Pattern { parts })
     }
 
     /// Does the item named `name` (a folder if `is_dir`) match?
     pub fn matches(&self, name: &str, is_dir: bool) -> bool {
-        if self.folders_only && !is_dir {
-            return false;
-        }
         let name = name.to_lowercase();
-        self.parts.iter().any(|p| wildcard(p.as_bytes(), name.as_bytes()))
+        self.parts.iter().any(|(p, folders_only)| (is_dir || !folders_only) && wildcard(p.as_bytes(), name.as_bytes()))
     }
 }
 
@@ -100,7 +92,10 @@ mod tests {
         assert!(all.matches("a.txt", false) && all.matches("src", true), "files and folders by default");
         assert!(Pattern::parse("t*").unwrap().matches("target", true));
         let dirs = Pattern::parse("t*/").unwrap();
-        assert!(dirs.folders_only && dirs.matches("target", true) && !dirs.matches("tests.rs", false));
+        assert!(dirs.matches("target", true) && !dirs.matches("tests.rs", false));
+        // Only the pattern that ends with `/` is a folder's.
+        let both = Pattern::parse("*.rs; t*/").unwrap();
+        assert!(both.matches("main.rs", false) && both.matches("target", true) && !both.matches("tests.txt", false));
         assert!(Pattern::parse("\\").unwrap().matches("any folder", true), "`\\` alone: all folders");
         assert!(Pattern::parse("  ; ").is_none());
     }

@@ -155,9 +155,9 @@ pub struct Format {
     pub one_file: bool,
 }
 
-/// The kinds of archive the plugins can create: ZIP first (the usual
-/// choice), then those of several files, then those of one, each by
-/// extension. An extension two plugins create is listed once.
+/// The kinds of archive the plugins can create: those of several files,
+/// then those of one, each by extension. An extension two plugins create
+/// is listed once.
 pub fn formats(cancelled: &AtomicBool) -> io::Result<Vec<Format>> {
     let (providers, _) = providers(cancelled)?;
     Ok(formats_of(&providers))
@@ -178,9 +178,7 @@ fn formats_of(providers: &[Provider]) -> Vec<Format> {
             });
         }
     }
-    formats.sort_by(|a, b| {
-        (a.extension != "zip", a.one_file, &a.extension).cmp(&(b.extension != "zip", b.one_file, &b.extension))
-    });
+    formats.sort_by(|a, b| (a.one_file, &a.extension).cmp(&(b.one_file, &b.extension)));
     formats
 }
 
@@ -438,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn lists_formats_zip_first_then_several_files_then_one() {
+    fn lists_formats_of_several_files_then_of_one() {
         let creating = |key: &str, exts: &[&str], one: &[&str], levels: &[&str]| {
             let mut p = provider(key, "x", "aa");
             p.rules.create = Some(xcmd_protocol::ContainerCreate {
@@ -458,9 +456,9 @@ mod tests {
         ];
         let formats = formats_of(&providers);
         let names: Vec<(&str, bool)> = formats.iter().map(|f| (f.extension.as_str(), f.one_file)).collect();
-        assert_eq!(names, [("zip", false), ("tar", false), ("tar.gz", false), ("tar.xz", false), ("gz", true), ("xz", true)]);
-        assert_eq!(formats[0].levels.len(), 4, "the first plugin's ZIP");
-        assert!(formats[1].levels.is_empty());
+        assert_eq!(names, [("tar", false), ("tar.gz", false), ("tar.xz", false), ("zip", false), ("gz", true), ("xz", true)]);
+        assert_eq!(formats[3].levels.len(), 4, "the first plugin's ZIP");
+        assert!(formats[0].levels.is_empty());
     }
 
     #[test]
