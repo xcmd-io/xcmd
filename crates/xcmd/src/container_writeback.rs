@@ -38,6 +38,9 @@ pub enum Edit {
     /// Adds the file `path` with the bytes of the local `file`; fails if
     /// `path` exists.
     Create { path: String, file: PathBuf },
+    /// Changes entries' times, permissions or hidden attribute (Properties):
+    /// `set_meta` changes.
+    Meta(Vec<ContainerChange>),
 }
 
 /// How items are packed into a new archive.
@@ -263,6 +266,7 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
                 }
                 Edit::Replace { path, .. } => changes.push(ContainerChange::ReplaceFile { path: path.clone(), input: 0, expected: 1 }),
                 Edit::Create { path, .. } => changes.push(ContainerChange::AddFile { path: path.clone(), input: 0, meta: EntryMeta::default() }),
+                Edit::Meta(meta) => changes.extend(meta.iter().cloned()),
                 Edit::Import { .. } | Edit::Pack { .. } => {
                     if let Edit::Import { folder: Some(folder), .. } = &edit {
                         make_folder(&layer.host, folder, &mut changes, cancelled)?;

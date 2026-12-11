@@ -25,6 +25,24 @@ pub struct Entry {
     encrypted: bool,
     central_offset: u64,
     local_offset: u64,
+    /// Modification time (Unix seconds), Unix permissions (when made on
+    /// Unix) and the MS-DOS hidden attribute.
+    pub mtime: Option<i64>,
+    pub mode: Option<u32>,
+    pub hidden: Option<bool>,
+}
+
+/// A ZIP time as Unix seconds: the `UT` field's, else the MS-DOS time,
+/// which is local.
+fn unix_time(time: rawzip::time::ZipDateTimeKind) -> Option<i64> {
+    use chrono::TimeZone;
+    match time {
+        rawzip::time::ZipDateTimeKind::Utc(utc) => Some(utc.to_unix()),
+        rawzip::time::ZipDateTimeKind::Local(local) => chrono::Local
+            .with_ymd_and_hms(local.year().into(), local.month().into(), local.day().into(), local.hour().into(), local.minute().into(), local.second().into())
+            .earliest()
+            .map(|t| t.timestamp()),
+    }
 }
 
 pub struct Archive<R> {
@@ -94,6 +112,9 @@ pub fn open<R: Read + Seek + Send>(
                 encrypted: false,
                 central_offset: 0,
                 local_offset: 0,
+                mtime: None,
+                mode: None,
+                hidden: None,
             });
         }
         let directory = record.is_dir();
@@ -114,6 +135,10 @@ pub fn open<R: Read + Seek + Send>(
                 encrypted: record.flags().is_encrypted(),
                 central_offset: record.central_directory_offset(),
                 local_offset: record.local_header_offset(),
+                mtime: unix_time(record.last_modified()),
+                mode: matches!(record.version_made_by().creator_system(), rawzip::CreatorSystem::UNIX | rawzip::CreatorSystem::MACOS)
+                    .then_some((record.external_attributes() >> 16) & 0o7777),
+                hidden: Some(record.external_attributes() & 0x2 != 0),
             },
         );
     }
@@ -373,6 +398,47 @@ mod tests {
             .read_file("folder/new.txt", &mut bytes, 100)
             .unwrap();
         assert_eq!(bytes, b"new content");
+    }
+
+    #[test]
+    fn rewrite_changes_times_permissions_and_hidden_of_existing_entries() {
+        use xcmd_container::MetaChange;
+        use xcmd_protocol::{ModeChange, ModeOp};
+        let archive = open(Cursor::new(zip(&[
+            ("dir/a.txt", b"alpha", CompressionMethod::DEFLATE),
+            ("b.txt", b"beta", CompressionMethod::STORE),
+        ])))
+        .unwrap();
+        let mut plan = archive.edit();
+        let change = MetaChange {
+            mtime: Some(1_700_000_000),
+            mode: Some(ModeChange::same(ModeOp::Set(0o600))),
+            hidden: Some(true),
+        };
+        // A folder only implied by its contents, with what is inside.
+        plan.set_meta("dir", change, true).unwrap();
+        plan.set_meta("b.txt", MetaChange { mtime: Some(1_600_000_000), ..Default::default() }, false).unwrap();
+        let mut output = Cursor::new(Vec::new());
+        archive.rewrite(&plan, &mut output, |_, _| unreachable!()).unwrap();
+        let rewritten = open(Cursor::new(output.into_inner())).unwrap();
+        let a = rewritten.entries.get("dir/a.txt").unwrap();
+        assert_eq!((a.mtime, a.mode, a.hidden), (Some(1_700_000_000), Some(0o600), Some(true)));
+        let dir = rewritten.entries.get("dir").unwrap();
+        assert_eq!((dir.mtime, dir.hidden), (Some(1_700_000_000), Some(true)));
+        let b = rewritten.entries.get("b.txt").unwrap();
+        assert_eq!(b.mtime, Some(1_600_000_000));
+        assert_eq!(b.hidden, Some(false), "untouched");
+        let mut bytes = Vec::new();
+        rewritten.read_file("dir/a.txt", &mut bytes, 100).unwrap();
+        assert_eq!(bytes, b"alpha", "contents are copied as they were");
+        // A relative change keeps the other bits.
+        let mut plan = rewritten.edit();
+        plan.set_meta("dir/a.txt", MetaChange { mode: Some(ModeChange::same(ModeOp::Change { add: 0o040, remove: 0 })), ..Default::default() }, false).unwrap();
+        let mut output = Cursor::new(Vec::new());
+        rewritten.rewrite(&plan, &mut output, |_, _| unreachable!()).unwrap();
+        let again = open(Cursor::new(output.into_inner())).unwrap();
+        let a = again.entries.get("dir/a.txt").unwrap();
+        assert_eq!((a.mtime, a.mode, a.hidden), (Some(1_700_000_000), Some(0o640), Some(true)));
     }
 
     #[test]

@@ -356,6 +356,27 @@ mod tests {
     }
 
     #[test]
+    fn rewrite_changes_times_and_permissions_of_existing_entries() {
+        use xcmd_container::{ContainerArchive as _, MetaChange};
+        use xcmd_protocol::{ModeChange, ModeOp};
+        let file = snapshot(&[("folder/one", b"one"), ("two", b"two")]);
+        let archive = open(file).unwrap();
+        assert_eq!(archive.entry("two").map(|e| (e.mtime, e.mode)), Some((Some(123), Some(0o640))));
+        let mut plan = archive.edit();
+        let change = MetaChange { mtime: None, mode: Some(ModeChange::same(ModeOp::Change { add: 0o004, remove: 0o040 })), hidden: None };
+        plan.set_meta("folder", change, true).unwrap();
+        plan.set_meta("two", MetaChange { mtime: Some(1_700_000_000), ..Default::default() }, false).unwrap();
+        let mut output = tempfile::tempfile().unwrap();
+        archive.rewrite(&plan, &mut output, |_, _| unreachable!()).unwrap();
+        let edited = open(output).unwrap();
+        assert_eq!(edited.entry("folder/one").map(|e| (e.mtime, e.mode)), Some((Some(123), Some(0o604))));
+        assert_eq!(edited.entry("two").map(|e| (e.mtime, e.mode)), Some((Some(1_700_000_000), Some(0o640))));
+        let mut data = Vec::new();
+        edited.read_file("folder/one", &mut data, 3).unwrap();
+        assert_eq!(data, b"one");
+    }
+
+    #[test]
     fn rejects_truncation_and_duplicate_names() {
         let file = snapshot(&[("same", b"one"), ("same", b"two")]);
         assert!(open(file).is_err());
@@ -607,7 +628,7 @@ impl Archive {
         }
         for entry in plan.entries() {
             if let Origin::Existing(original) = &entry.origin {
-                if original == &entry.path {
+                if original == &entry.path && entry.changed.is_none() {
                     let old = self
                         .entries
                         .get(original)
@@ -676,6 +697,20 @@ impl Archive {
                 });
                 header.set_size(0);
             }
+            // `set_meta`: the entry's own time and permissions, changed.
+            let change_meta = |header: &mut tar::Header| {
+                if let Some(change) = entry.changed {
+                    let own_mode = header.mode().ok();
+                    let (mtime, mode, _) = change.apply(header.mtime().ok().map(|t| t as i64), own_mode.map(|m| m & 0o7777), false, entry.directory);
+                    if let Some(t) = mtime {
+                        header.set_mtime(t.max(0) as u64);
+                    }
+                    if let Some(m) = mode {
+                        header.set_mode((own_mode.unwrap_or(0) & !0o7777) | m);
+                    }
+                }
+            };
+            change_meta(&mut header);
 
             if let Some(id) = input_id {
                 let mut data = tempfile::tempfile()?;
@@ -689,6 +724,7 @@ impl Archive {
                     source.seek(SeekFrom::Start(old.raw_header))?;
                     source.read_exact(header.as_mut_bytes())?;
                     header.set_size(size);
+                    change_meta(&mut header);
                     header.set_cksum();
                     builder.append(&header, &mut data)?;
                 } else {

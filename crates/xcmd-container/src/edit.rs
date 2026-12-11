@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 
-use xcmd_protocol::{ContainerOptions, EntryMeta};
+use xcmd_protocol::{ContainerOptions, EntryMeta, ModeChange};
 
 fn valid_path(name: &str) -> bool {
     !name.is_empty()
@@ -26,8 +26,44 @@ pub struct PlannedEntry {
     pub directory: bool,
     pub origin: Origin,
     /// For new entries (`File`, `Directory`): what they keep of their
-    /// source. Existing entries keep their own.
+    /// source. Existing entries keep their own…
     pub meta: EntryMeta,
+    /// …except what `set_meta` changes (applied to their own values by
+    /// the provider, since only it knows them).
+    pub changed: Option<MetaChange>,
+}
+
+/// A change of an existing entry's time, permissions or hidden attribute.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MetaChange {
+    pub mtime: Option<i64>,
+    pub mode: Option<ModeChange>,
+    pub hidden: Option<bool>,
+}
+
+impl MetaChange {
+    /// The entry's values after the change: its own `mtime`, `mode` and
+    /// `hidden`, with what this changes.
+    pub fn apply(&self, mtime: Option<i64>, mode: Option<u32>, hidden: bool, directory: bool) -> (Option<i64>, Option<u32>, bool) {
+        let mode = match (self.mode, mode) {
+            (Some(change), Some(old)) => Some(change.apply(old, directory) & 0o7777),
+            // No permissions stored: from the usual ones.
+            (Some(change), None) => Some(change.apply(if directory { 0o755 } else { 0o644 }, directory) & 0o7777),
+            (None, old) => old,
+        };
+        (self.mtime.or(mtime), mode, self.hidden.unwrap_or(hidden))
+    }
+
+    /// A later change on top of this one.
+    fn then(self, later: MetaChange) -> MetaChange {
+        MetaChange {
+            mtime: later.mtime.or(self.mtime),
+            // Two mode changes in one rewrite: the later wins (the app
+            // sends one per entry).
+            mode: later.mode.or(self.mode),
+            hidden: later.hidden.or(self.hidden),
+        }
+    }
 }
 
 /// A checked set of changes; the original archive is never modified.
@@ -60,6 +96,7 @@ impl EditPlan {
                             directory,
                             origin,
                             meta: EntryMeta::default(),
+                            changed: None,
                         },
                     )
                 })
@@ -125,6 +162,7 @@ impl EditPlan {
                 directory: false,
                 origin: Origin::File(source),
                 meta,
+                changed: None,
             },
         );
         Ok(())
@@ -143,6 +181,7 @@ impl EditPlan {
                 directory: true,
                 origin: Origin::Directory,
                 meta,
+                changed: None,
             },
         );
         Ok(())
@@ -175,6 +214,37 @@ impl EditPlan {
                 ))
             }
         };
+        Ok(())
+    }
+
+    /// Changes the time, permissions or hidden attribute of entry `path`
+    /// (and, with `recurse`, of everything inside it). A folder that is
+    /// only implied by its contents becomes a real one, to hold them. New
+    /// entries take the change into what they keep of their source.
+    pub fn set_meta(&mut self, path: &str, change: MetaChange, recurse: bool) -> io::Result<()> {
+        if !self.entries.contains_key(path) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "Archive entry not found"));
+        }
+        let prefix = format!("{path}/");
+        for (name, entry) in self.entries.iter_mut() {
+            if name != path && !(recurse && name.starts_with(&prefix)) {
+                continue;
+            }
+            match entry.origin {
+                Origin::ImplicitDirectory => {
+                    entry.origin = Origin::Directory;
+                    let (mtime, mode, hidden) = change.apply(None, None, false, true);
+                    entry.meta = EntryMeta { mtime, mode: change.mode.and(mode), hidden };
+                }
+                Origin::File(_) | Origin::Directory => {
+                    let (mtime, mode, hidden) = change.apply(entry.meta.mtime, entry.meta.mode, entry.meta.hidden, entry.directory);
+                    entry.meta = EntryMeta { mtime, mode, hidden };
+                }
+                Origin::Existing(_) | Origin::Replacement { .. } => {
+                    entry.changed = Some(entry.changed.map_or(change, |c| c.then(change)));
+                }
+            }
+        }
         Ok(())
     }
 

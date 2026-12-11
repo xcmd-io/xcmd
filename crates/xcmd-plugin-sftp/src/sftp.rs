@@ -12,8 +12,8 @@ use tempfile::NamedTempFile;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use xcmd_protocol::{
-    code, op, Choice, ColumnDef, ColumnType, Entry, Kind, NameRules, PluginInfo, Request, Response,
-    Root, Value, MAX_READ_BYTES, MAX_WRITE_BYTES, PROTOCOL_VERSION,
+    code, group, op, Choice, ColumnDef, ColumnType, Entry, Kind, NameRules, PluginInfo, PropChange, PropDecl, PropItem,
+    PropType, PropValue, Request, Response, Root, Value, MAX_READ_BYTES, MAX_WRITE_BYTES, PROTOCOL_VERSION,
 };
 
 use crate::connections::{self, Connection};
@@ -27,6 +27,7 @@ type Writes = Mutex<HashMap<u64, StagedWrite>>;
 
 pub fn info() -> PluginInfo {
     PluginInfo {
+        props: props_decls(),
         // The saved connections: where each goes, and whether its server's
         // key is trusted yet (it's asked on the first connection).
         root_columns: vec![
@@ -47,6 +48,8 @@ pub fn info() -> PluginInfo {
             ColumnDef::new("ext", "Ext", ColumnType::Ext),
             ColumnDef::new("size", "Size", ColumnType::Size),
             ColumnDef::new("modified", "Modified", ColumnType::DateTime),
+            // Permissions as `ls` shows them; shown when the user wants it.
+            ColumnDef { width: Some(84.0), visible: false, ..ColumnDef::new("attrs", "Attributes", ColumnType::Text) },
         ],
         ops: [
             op::ROOTS,
@@ -60,6 +63,8 @@ pub fn info() -> PluginInfo {
             op::MOVE,
             op::SHELL,
             op::MTIME,
+            op::PROPS,
+            op::SET_PROPS,
         ]
         .map(String::from)
         .to_vec(),
@@ -296,6 +301,254 @@ fn child_name(name: &str) -> Result<()> {
     connections::validate_name(name)
 }
 
+/// What SFTP (version 3) can tell and change: the mode, the owner and
+/// group (by number: the protocol can't look names up), and two times.
+fn props_decls() -> Vec<PropDecl> {
+    vec![
+        PropDecl::new("target", "Link target", PropType::Text, group::GENERAL),
+        PropDecl::new("mode", "Permissions", PropType::Mode, group::PERMISSIONS).recurse(),
+        PropDecl::new("owner", "Owner", PropType::Principal, group::PERMISSIONS)
+            .recurse()
+            .hint("a number (uid); usually only root can change it"),
+        PropDecl::new("group", "Group", PropType::Principal, group::PERMISSIONS)
+            .recurse()
+            .hint("a number (gid)"),
+        PropDecl::new("modified", "Modified", PropType::DateTime, group::TIMES).edit(),
+        PropDecl::new("accessed", "Accessed", PropType::DateTime, group::TIMES).edit(),
+    ]
+}
+
+/// The values of an item from its own attributes (`lstat`); `names`: user
+/// and group names from the folder's listing, where the server sent them.
+fn prop_values(attrs: &FileAttributes, target: Option<String>, names: Option<&(Option<String>, Option<String>)>) -> Vec<(String, PropValue)> {
+    let mut v = Vec::new();
+    if attrs.is_symlink() {
+        v.push(("target".into(), target.map_or(PropValue::Null, PropValue::Text)));
+    } else if let Some(p) = attrs.permissions {
+        v.push(("mode".into(), PropValue::Int(i64::from(p & 0o7777))));
+    }
+    if let Some(uid) = attrs.uid {
+        let name = names.and_then(|n| n.0.clone()).or_else(|| attrs.user.clone());
+        v.push(("owner".into(), PropValue::Principal { id: uid.to_string(), name }));
+    }
+    if let Some(gid) = attrs.gid {
+        let name = names.and_then(|n| n.1.clone()).or_else(|| attrs.group.clone());
+        v.push(("group".into(), PropValue::Principal { id: gid.to_string(), name }));
+    }
+    if let Some(m) = attrs.mtime {
+        v.push(("modified".into(), PropValue::Int(i64::from(m))));
+    }
+    if let Some(a) = attrs.atime {
+        v.push(("accessed".into(), PropValue::Int(i64::from(a))));
+    }
+    v
+}
+
+/// A uid or gid given as a number (SFTP has no way to look up names).
+fn numeric_principal(label: &str, v: &PropValue) -> Result<u32> {
+    let text = match v {
+        PropValue::Principal { id, .. } => id.clone(),
+        PropValue::Text(t) => t.trim().to_owned(),
+        PropValue::Int(i) => i.to_string(),
+        _ => String::new(),
+    };
+    text.parse().map_err(|_| {
+        Failure::new(code::INVALID_VALUE, format!("{label}: give a number; SFTP can't look up “{text}”"))
+    })
+}
+
+/// A time for SFTP (unsigned 32-bit seconds).
+fn sftp_time(v: &PropValue) -> Result<u32> {
+    v.as_f64()
+        .filter(|s| s.is_finite() && *s >= 0.0 && *s <= f64::from(u32::MAX))
+        .map(|s| s as u32)
+        .ok_or_else(|| Failure::new(code::INVALID_VALUE, "SFTP can't store this time (before 1970 or after 2106)"))
+}
+
+/// The checked changes of a `set_props`.
+#[derive(Clone)]
+struct PropChanges {
+    mode: Option<xcmd_protocol::ModeChange>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    mtime: Option<PropChange>,
+    atime: Option<PropChange>,
+}
+
+fn check_changes(set: &[(String, PropChange)]) -> Result<PropChanges> {
+    let mut c = PropChanges { mode: None, uid: None, gid: None, mtime: None, atime: None };
+    for (key, change) in set {
+        match (key.as_str(), change) {
+            ("mode", PropChange::Mode(m)) => c.mode = Some(*m),
+            ("owner", PropChange::Set(v)) => c.uid = Some(numeric_principal("Owner", v)?),
+            ("group", PropChange::Set(v)) => c.gid = Some(numeric_principal("Group", v)?),
+            ("modified" | "accessed", PropChange::Set(v)) => {
+                sftp_time(v)?;
+                if key == "modified" { c.mtime = Some(change.clone()) } else { c.atime = Some(change.clone()) }
+            }
+            ("modified" | "accessed", PropChange::From(other)) if matches!(other.as_str(), "modified" | "accessed") => {
+                if key == "modified" { c.mtime = Some(change.clone()) } else { c.atime = Some(change.clone()) }
+            }
+            _ => return Err(Failure::new(code::INVALID_VALUE, format!("“{key}” can't be changed like that over SFTP"))),
+        }
+    }
+    Ok(c)
+}
+
+impl PropChanges {
+    /// Only what applies inside folders (times don't).
+    fn inside(&self) -> PropChanges {
+        PropChanges { mtime: None, atime: None, ..self.clone() }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.mode.is_none() && self.uid.is_none() && self.gid.is_none() && self.mtime.is_none() && self.atime.is_none()
+    }
+
+    /// The attributes to set on an item whose attributes are `old`; None:
+    /// nothing to change. Links are never changed: SFTP would change what
+    /// they point to.
+    fn attributes(&self, old: &FileAttributes) -> Result<Option<FileAttributes>> {
+        if old.is_symlink() {
+            return Ok(None);
+        }
+        let mut new = FileAttributes::empty();
+        let mut any = false;
+        if let (Some(m), Some(p)) = (self.mode, old.permissions) {
+            let mode = m.apply(p, old.is_dir()) & 0o7777;
+            if mode != p & 0o7777 {
+                new.permissions = Some(mode);
+                any = true;
+            }
+        }
+        if self.uid.is_some() || self.gid.is_some() {
+            // SFTP sets both together.
+            let (uid, gid) = (self.uid.or(old.uid), self.gid.or(old.gid));
+            if (uid, gid) != (old.uid, old.gid) {
+                new.uid = uid;
+                new.gid = gid;
+                any = true;
+            }
+        }
+        let time = |c: &Option<PropChange>, own: Option<u32>| -> Result<Option<u32>> {
+            match c {
+                None => Ok(own),
+                Some(PropChange::Set(v)) => sftp_time(v).map(Some),
+                Some(PropChange::From(k)) => Ok(if k == "modified" { old.mtime } else { old.atime }),
+                Some(_) => Ok(own),
+            }
+        };
+        if self.mtime.is_some() || self.atime.is_some() {
+            // And the two times together.
+            new.mtime = time(&self.mtime, old.mtime)?;
+            new.atime = time(&self.atime, old.atime)?;
+            any = true;
+        }
+        Ok(any.then_some(new))
+    }
+}
+
+/// Answers `props` for items of folder `remote`.
+async fn read_props(sftp: &SftpSession, id: u64, remote: &str, names: &[String], job: &Job) -> Result<()> {
+    // Owner names come only with directory listings.
+    let mut listed: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    if let Ok(entries) = sftp.read_dir(remote).await {
+        for e in entries {
+            let m = e.metadata();
+            listed.insert(e.file_name(), (m.user.clone(), m.group.clone()));
+        }
+    }
+    let mut items = Vec::new();
+    for name in names {
+        job.check()?;
+        let path = child(remote, name)?;
+        let Ok(attrs) = sftp.symlink_metadata(&path).await else { continue };
+        let target = if attrs.is_symlink() { sftp.read_link(&path).await.ok() } else { None };
+        items.push(PropItem { name: name.clone(), values: prop_values(&attrs, target, listed.get(name)) });
+        if items.len() >= 64 {
+            send(Response::Props { id, items: std::mem::take(&mut items) });
+        }
+    }
+    if !items.is_empty() {
+        send(Response::Props { id, items });
+    }
+    Ok(())
+}
+
+/// Changes items of folder `remote` (and, with `recurse`, what is inside
+/// them first, never following links). Stops at the first failure.
+async fn set_props(sftp: &SftpSession, id: u64, remote: &str, names: &[String], changes: &PropChanges, recurse: bool, job: &Job) -> Result<()> {
+    let inside = changes.inside();
+    let recurse = recurse && !inside.is_empty();
+    let mut done = 0u64;
+    let total = (!recurse).then_some(names.len() as u64);
+    let progress = |done: u64, current: &str| {
+        send(Response::Progress {
+            id,
+            done,
+            total,
+            bytes: 0,
+            total_bytes: None,
+            current: Some(current.to_owned()),
+            skipped: 0,
+            waiting: None,
+        })
+    };
+    for name in names {
+        let path = child(remote, name)?;
+        let attrs = sftp.symlink_metadata(&path).await?;
+        if recurse && attrs.is_dir() {
+            // Depth first, each folder after its contents.
+            let mut stack = vec![(path.clone(), false)];
+            while let Some((dir, visited)) = stack.pop() {
+                job.check()?;
+                if visited {
+                    if dir != path {
+                        let a = sftp.symlink_metadata(&dir).await?;
+                        if let Some(new) = inside.attributes(&a)? {
+                            sftp.set_metadata(&dir, new).await?;
+                        }
+                        done += 1;
+                    }
+                    continue;
+                }
+                stack.push((dir.clone(), true));
+                for e in sftp.read_dir(&dir).await? {
+                    let file = e.file_name();
+                    child_name(&file)?;
+                    let full = format!("{}/{file}", dir.trim_end_matches('/'));
+                    let m = e.metadata();
+                    if m.is_dir() {
+                        stack.push((full, false));
+                    } else {
+                        job.check()?;
+                        if let Some(new) = inside.attributes(&m)? {
+                            sftp.set_metadata(&full, new).await?;
+                        }
+                        done += 1;
+                        if done.is_multiple_of(50) {
+                            progress(done, &full);
+                        }
+                    }
+                }
+            }
+        }
+        job.check()?;
+        let attrs = sftp.symlink_metadata(&path).await?;
+        if let Some(new) = changes.attributes(&attrs)? {
+            sftp.set_metadata(&path, new).await?;
+        }
+        done += 1;
+        progress(done, name);
+        if let Ok(a) = sftp.symlink_metadata(&path).await {
+            let target = if a.is_symlink() { sftp.read_link(&path).await.ok() } else { None };
+            send(Response::Props { id, items: vec![PropItem { name: name.clone(), values: prop_values(&a, target, None) }] });
+        }
+        send(Response::Item { id, name: name.clone(), to: None });
+    }
+    Ok(())
+}
+
 fn child(path: &str, name: &str) -> Result<String> {
     child_name(name)?;
     normalize(&format!("{}/{name}", path.trim_end_matches('/')), None)
@@ -319,6 +572,9 @@ fn entry(name: String, attrs: &FileAttributes) -> Entry {
             attrs
                 .mtime
                 .map_or(Value::Null, |m| Value::Int(i64::from(m))),
+            attrs
+                .permissions
+                .map_or(Value::Null, |p| Value::Text(xcmd_protocol::mode_text(p & 0o7777))),
         ],
     }
 }
@@ -815,6 +1071,11 @@ pub async fn handle(
             done(id, None, None);
             return Ok(());
         }
+        // Saved connections have no properties.
+        Request::Props { path, .. } if normalize(path, None)?.is_empty() => {
+            done(id, None, None);
+            return Ok(());
+        }
         _ => {}
     }
     let mut staged = if matches!(request, Request::WriteCommit { .. }) {
@@ -836,7 +1097,9 @@ pub async fn handle(
         | Request::Copy { path, .. }
         | Request::Read { path, .. }
         | Request::RemoveEmptyDir { path, .. }
-        | Request::SetMtime { path, .. } => normalize(path, None)?,
+        | Request::SetMtime { path, .. }
+        | Request::Props { path, .. }
+        | Request::SetProps { path, .. } => normalize(path, None)?,
         Request::WriteCommit { .. } => normalize(&staged.as_ref().unwrap().path, None)?,
         _ => {
             return Err(Failure::new(
@@ -1024,6 +1287,15 @@ pub async fn handle(
             }
             Request::SetMtime { mtime, .. } => {
                 set_times(sftp, &remote, mtime).await?;
+                done(id, None, None);
+            }
+            Request::Props { names, .. } => {
+                read_props(sftp, id, &remote, &names, job).await?;
+                done(id, None, None);
+            }
+            Request::SetProps { names, set, recurse, .. } => {
+                let changes = check_changes(&set)?;
+                set_props(sftp, id, &remote, &names, &changes, recurse, job).await?;
                 done(id, None, None);
             }
             _ => {

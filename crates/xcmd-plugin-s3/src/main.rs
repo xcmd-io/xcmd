@@ -51,6 +51,7 @@ fn send(response: Response) {
 
 fn info() -> PluginInfo {
     PluginInfo {
+        props: s3::props::decls(),
         // The AWS profiles: where each one's buckets are.
         root_columns: vec![
             ColumnDef::new("name", "Name", ColumnType::Name),
@@ -89,6 +90,8 @@ fn info() -> PluginInfo {
             op::READ,
             op::WRITE,
             op::REMOVE_IF_REVISION,
+            op::PROPS,
+            op::SET_PROPS,
         ]
         .map(String::from)
         .to_vec(),
@@ -101,6 +104,9 @@ fn info() -> PluginInfo {
 fn main() -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        // The SDK's futures are deep: in debug builds a multipart copy
+        // came close to the default 2 MiB.
+        .thread_stack_size(8 * 1024 * 1024)
         .build()?;
     let client = s3::Clients::default();
     let jobs: Jobs = Arc::default();
@@ -194,6 +200,16 @@ fn main() -> io::Result<()> {
                 let jobs = jobs.clone();
                 let client = client.clone();
                 let writes = writes.clone();
+                if matches!(request, Request::Props { .. } | Request::SetProps { .. }) {
+                    runtime.spawn(async move {
+                        let result = s3::props::handle(request, client, job, receiver).await;
+                        jobs.lock().unwrap().remove(&id);
+                        if let Err(error) = result {
+                            send(error.response(id));
+                        }
+                    });
+                    continue;
+                }
                 runtime.spawn(async move {
                     let result = s3::handle(request, client, writes, job, receiver).await;
                     jobs.lock().unwrap().remove(&id);

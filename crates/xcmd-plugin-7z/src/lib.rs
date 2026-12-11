@@ -21,6 +21,28 @@ struct Entry {
     index: Option<usize>,
     link: bool,
     readable: bool,
+    mtime: Option<i64>,
+    mode: Option<u32>,
+    hidden: Option<bool>,
+}
+
+/// Windows attributes: hidden, and the flag saying the top 16 bits hold
+/// a Unix mode (as p7zip writes them).
+const HIDDEN: u32 = 0x2;
+const UNIX_EXTENSION: u32 = 0x8000;
+
+/// A 7z (Windows FILETIME) time as Unix seconds.
+fn unix_time(time: sevenz_rust2::NtTime) -> i64 {
+    const SECONDS_FROM_1601_TO_1970: i64 = 11_644_473_600;
+    (u64::from(time) / 10_000_000) as i64 - SECONDS_FROM_1601_TO_1970
+}
+
+/// An entry's time, permissions and hidden attribute.
+fn meta(item: &sevenz_rust2::ArchiveEntry) -> (Option<i64>, Option<u32>, Option<bool>) {
+    let mtime = item.has_last_modified_date.then(|| unix_time(item.last_modified_date));
+    let attr = item.windows_attributes;
+    let mode = (item.has_windows_attributes && attr & UNIX_EXTENSION != 0).then_some((attr >> 16) & 0o7777);
+    (mtime, mode, item.has_windows_attributes.then_some(attr & HIDDEN != 0))
 }
 
 pub struct Archive {
@@ -175,6 +197,9 @@ pub fn open(source: impl Source + 'static) -> io::Result<Archive> {
                 index: None,
                 link: false,
                 readable: false,
+                mtime: None,
+                mode: None,
+                hidden: None,
             });
         }
         if entries.contains_key(&name) && !item.is_directory {
@@ -183,6 +208,7 @@ pub fn open(source: impl Source + 'static) -> io::Result<Archive> {
             )));
         }
         let (link, ordinary) = file_type(item);
+        let (mtime, mode, hidden) = meta(item);
         let verified = !item.has_stream
             || item.has_crc
             || metadata.stream_map.file_block_index[index]
@@ -199,6 +225,9 @@ pub fn open(source: impl Source + 'static) -> io::Result<Archive> {
                     && ordinary
                     && verified
                     && !metadata.is_file_encrypted(index),
+                mtime,
+                mode,
+                hidden,
             },
         );
     }
@@ -437,6 +466,25 @@ impl Archive {
                     entry.last_modified_date = time;
                     entry.has_last_modified_date = true;
                 }
+            }
+            // `set_meta`: the entry's own time, permissions and hidden
+            // attribute, changed.
+            if let Some(change) = planned.changed {
+                let (mtime, mode, hidden) = meta(&entry);
+                let (mtime, mode, hidden) = change.apply(mtime, mode, hidden.unwrap_or(false), planned.directory);
+                if let Some(time) = mtime.and_then(nt_time) {
+                    entry.last_modified_date = time;
+                    entry.has_last_modified_date = true;
+                }
+                let mut attr = if entry.has_windows_attributes { entry.windows_attributes } else if planned.directory { 0x10 } else { 0x20 };
+                attr = if hidden { attr | HIDDEN } else { attr & !HIDDEN };
+                if let Some(mode) = mode {
+                    // Keep the file type bits of the old Unix mode.
+                    let kind = if attr & UNIX_EXTENSION != 0 { (attr >> 16) & 0o170000 } else if planned.directory { 0o040000 } else { 0o100000 };
+                    attr = (attr & 0xFFFF) | UNIX_EXTENSION | ((kind | mode) << 16);
+                }
+                entry.windows_attributes = attr;
+                entry.has_windows_attributes = true;
             }
             if planned.directory {
                 writer

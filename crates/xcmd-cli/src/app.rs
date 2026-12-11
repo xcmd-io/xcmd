@@ -12,6 +12,8 @@ use xcmd_protocol::{Choice, FormField, Request, Response, Root};
 
 #[path = "operations.rs"]
 mod operations;
+#[path = "properties.rs"]
+mod properties;
 use operations::{FileAction, FormTarget, Operation};
 
 pub struct Panel {
@@ -70,6 +72,7 @@ enum PaletteAction {
     PreviousTab,
     SwapPanels,
     File(FileAction),
+    Properties,
     SelectAll,
     Quit,
 }
@@ -94,6 +97,10 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         title: "Delete selected items",
         action: PaletteAction::File(FileAction::Delete { permanent: false }),
+    },
+    PaletteCommand {
+        title: "Properties of selected items",
+        action: PaletteAction::Properties,
     },
     PaletteCommand {
         title: "Select all items",
@@ -416,6 +423,8 @@ enum Pending {
     List(usize),
     Roots { generation: u64, plugin: usize },
     Operation,
+    /// Values for a Properties form of items of `path`.
+    Props { plugin: usize, path: String, sel: Box<xcmd_core::props::Selection> },
 }
 
 pub struct App {
@@ -988,6 +997,7 @@ impl App {
                 self.swap_panels();
             }
             PaletteAction::File(action) => self.start_file_action(action, false),
+            PaletteAction::Properties => self.start_properties(),
             PaletteAction::SelectAll => self.select_all(),
             PaletteAction::Quit => return self.can_quit(),
         }
@@ -1190,6 +1200,7 @@ impl App {
                 }
             }
             response @ Response::Progress { .. } => self.operation_progress(&response),
+            Response::Props { items, .. } => self.props_values(id, items),
             Response::Roots {
                 group, path, items, ..
             } => {
@@ -1225,6 +1236,10 @@ impl App {
             } => {
                 if matches!(self.pending.get(&id), Some(Pending::Operation)) {
                     self.finish_operation(None, name);
+                } else if matches!(self.pending.get(&id), Some(Pending::Props { .. })) {
+                    if let Some(Pending::Props { plugin, path, sel }) = self.pending.remove(&id) {
+                        self.open_properties_form(plugin, path, *sel);
+                    }
                 } else if let Some(Pending::List(side)) = self.pending.remove(&id) {
                     let panel = &mut self.panels[side];
                     panel.request = None;
@@ -1495,6 +1510,7 @@ impl App {
             (KeyCode::F(2), KeyModifiers::NONE) => {
                 self.start_file_action(FileAction::Rename, false)
             }
+            (KeyCode::Enter, KeyModifiers::ALT) => self.start_properties(),
             (KeyCode::F(5), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                 self.start_file_action(FileAction::Copy, modifiers == KeyModifiers::SHIFT)
             }

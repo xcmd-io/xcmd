@@ -904,6 +904,54 @@ panels are drawn joined, as one, with both their tabs active.
   run side by side. One that waits says which drive it waits for, in its
   window and under Tasks, and can be stopped while it waits.
 
+### Properties and permissions (`Alt+Enter`)
+
+`Alt+Enter` (on macOS also `Cmd+I`) opens **Properties** for the selected
+items, or the one under the cursor. The window doesn't block xcmd, and
+several can be open. *Change attributes…* in the command palette opens it on
+the Attributes or Permissions tab.
+
+* **General:** the type, every column of the item, the folders' sizes and
+  what they hold (added up as the window opens), and for several items how
+  many files and folders and their total size. Every plugin has it.
+* The other tabs come from the plugin: **Attributes** (Windows: Read-only,
+  Hidden, System, Archive, Not content indexed; macOS: Hidden and Locked),
+  **Permissions** (Unix: a grid of read/write/execute for owner, group and
+  others, the special bits, octal or `rw-r--r--`, the owner and the group;
+  Windows: who has which access, shown, with **Open system properties…**
+  to change it on Windows' Security tab), **Times** (Created, Modified,
+  Accessed; the dropdown after each date sets it to Now, the moment you
+  press OK, or to another of the item's dates as it was), and **S3**
+  (storage class, content type and the other headers, metadata, tags, ETag).
+* **Several items:** a value they share is shown; one that differs is
+  *mixed*, an empty field or a checkbox with a dash. Left alone, each item
+  keeps its own. Changes are relative: ticking Read-only on items with
+  different attributes changes only that one; ticking a permission box adds
+  that bit and leaves the others as each item has them. The **As text**
+  field also takes a change like `chmod`'s: `u+x,go-w`.
+* **Dates:** type one (`2026-12-10 22:29`), press *Now*, or pick *Each
+  item's own modified* (or created…), so each item gets its own other date.
+* The line above the buttons says what will change. **OK** applies and
+  closes, **Apply** applies and stays, `Escape` closes without changing
+  anything; `↺` beside a field puts its value back.
+* **Inside folders:** *Also change everything inside the selected folders*
+  applies what can be applied inside (attributes, permissions, owners), each
+  folder after its contents. Links are changed themselves, never what they
+  point to. For Unix permissions you can also set one mode for files and
+  one for folders (`644` and `755`), with execute only where it already was
+  (`chmod X`).
+* **What can't be undone is asked first**, in the window, with the number
+  of items: a change inside folders, and on S3 a change that copies each
+  object onto itself (all but tags), which changes its Last modified and
+  keeps the old version in a versioned bucket. Everything else is applied
+  at once, and **`Ctrl+Z`** puts back what the last change replaced.
+* **Inside archives:** ZIP, 7z and TAR (also `.tar.gz`, `.tar.xz`…) show and
+  change each entry's Modified, and Permissions and Hidden where the format
+  stores them; the archive is rewritten once and written back, as for any
+  other change inside it. RAR entries are shown only.
+* A plugin that can only set modification times (`mtime`) gets an editable
+  Modified; one without properties shows the General tab.
+
 All these windows work the same way. They don't block xcmd, and each stays tied
 to its folder or item, so you can keep browsing. `Tab` moves between the
 name and the buttons. A nested name like `src/util` is spelled out under the
@@ -932,8 +980,9 @@ Plugins decide which columns a panel has. They declare them, with a key,
 label and type, in their `hello` reply, and send raw values that xcmd
 formats by type: sizes as "1.2 MB", dates in local time, versions sorted
 part by part. The local plugin's columns are Name, Ext, Version (for
-executables, read only for rows on screen; hidden until you show it), Size
-and Modified. A plugin's
+executables, read only for rows on screen; hidden until you show it), Size,
+Modified and Attributes (hidden until you show it: `rahs` on Windows,
+`rwxr-xr-x` elsewhere; SFTP has it too). A plugin's
 top level can have columns of its own: the drives list Label, Type, Size and
 Free (on Windows), SFTP's connections Address and Server key (trusted yet or
 not), S3's profiles Region and Endpoint. Names are
@@ -1470,6 +1519,13 @@ selection without advancing. Ctrl+A selects all items and Ctrl+Shift+A clears
 selection. Marked items have a `*`; operations use them instead of the cursor
 item, except Rename. Selection clears when navigating.
 
+Alt+Enter shows the properties of the marked items (or the current one) in a
+form: what can be changed is a field (permissions as `644`, `rw-r--r--` or
+`u+x,go-w`; dates as `YYYY-MM-DD HH:MM`; flags as yes or no), the rest is
+listed above. A field left as it is keeps each item's own value. A change
+inside folders, or one S3 makes by copying objects onto themselves, is asked
+about once more before it is sent.
+
 Each operation has a confirmation dialog; permanent deletion starts with
 Cancel focused. Plugin overwrite questions and authentication forms appear
 as dialogs. Progress and errors appear in the status row; Esc cancels a
@@ -1927,6 +1983,8 @@ terminal's ``Ctrl+` `` and `Ctrl+O`, which use Control there too. Settings →
 | `F2`                        | Rename                         |
 | `Ctrl+M`                    | Multi-rename the selected items (or all) |
 | `Ctrl+Shift+M`              | Undo the last multi-rename     |
+| `Alt+Enter` (macOS: also `Cmd+I`) | Properties of the selected items (or the one under the cursor) |
+| `Ctrl+Z`                    | Undo the last change of properties |
 | `Insert`, `Space`           | Select / deselect (Insert also moves down; Space on a folder calculates its size) |
 | `Alt+Shift+Enter`           | Calculate folder sizes (selected, or all) |
 | `Shift+F2`                  | Compare the panels' folders (again: stop comparing) |

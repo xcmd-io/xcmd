@@ -52,6 +52,14 @@ impl Opener {
     }
 }
 
+/// Windows: opens the system's Properties window of the item at `path`,
+/// on its page `page` (`"Security"`), as Explorer's Properties command
+/// does. The window runs on its own; this returns at once. Elsewhere there
+/// is no such window: an error.
+pub fn system_properties(window: Option<isize>, path: &str, page: Option<&str>) -> Result<(), String> {
+    imp::properties(window, path, page)
+}
+
 fn failure(name: &str, why: &str) -> String {
     format!("Error: could not open “{name}”: {why}")
 }
@@ -92,6 +100,23 @@ mod imp {
     #[link(name = "shell32")]
     extern "system" {
         fn ShellExecuteExW(info: *mut ShellExecuteInfo) -> i32;
+        fn SHObjectProperties(hwnd: isize, kind: u32, name: *const u16, page: *const u16) -> i32;
+    }
+
+    /// SHOP_FILEPATH: `name` is a file or folder path.
+    const SHOP_FILEPATH: u32 = 0x2;
+
+    pub fn properties(window: Option<isize>, path: &str, page: Option<&str>) -> Result<(), String> {
+        let name = wide(path);
+        let page = page.map(wide);
+        // SAFETY: the strings are NUL-terminated and outlive the call; the
+        // property sheet copies what it needs and runs on its own thread.
+        let ok = unsafe { SHObjectProperties(window.unwrap_or(0), SHOP_FILEPATH, name.as_ptr(), page.as_ref().map_or(null(), |p| p.as_ptr())) } != 0;
+        if ok {
+            Ok(())
+        } else {
+            Err(super::describe(&std::io::Error::last_os_error()))
+        }
     }
 
     #[link(name = "ole32")]
@@ -155,6 +180,10 @@ mod imp {
     #[cfg(not(target_os = "macos"))]
     const OPENERS: &[&[&str]] = &[&["xdg-open"], &["gio", "open"]];
 
+    pub fn properties(_window: Option<isize>, _path: &str, _page: Option<&str>) -> Result<(), String> {
+        Err("this system has no Properties window to open".into())
+    }
+
     pub fn open(_window: Option<isize>, path: &str, dir: &str) -> Result<(), String> {
         for argv in OPENERS {
             let mut cmd = Command::new(argv[0]);
@@ -185,6 +214,10 @@ mod imp {
 
 #[cfg(not(any(windows, unix)))]
 mod imp {
+    pub fn properties(_window: Option<isize>, _path: &str, _page: Option<&str>) -> Result<(), String> {
+        Err("this system has no Properties window to open".into())
+    }
+
     pub fn open(_window: Option<isize>, _path: &str, _dir: &str) -> Result<(), String> {
         Err("opening files is not supported on this system".into())
     }

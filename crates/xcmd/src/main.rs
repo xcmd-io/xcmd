@@ -27,6 +27,7 @@ mod picture;
 mod owner;
 mod placement;
 mod prompt;
+mod properties;
 mod remote_edit;
 mod settings;
 mod settings_dlg;

@@ -42,9 +42,11 @@ use crate::viewer::{self, Look, Viewer, ViewerWindow};
 mod compare_mode;
 mod folder_sizes;
 mod multi_rename;
+mod properties;
 mod pack;
 
 use multi_rename::OpenMultiRename;
+use properties::{OpenProperties, UndoProps};
 
 /// Listing cache limits: number of folders and estimated memory of their
 /// rows (roughly 150–250 bytes per item, so ~600k items).
@@ -74,6 +76,7 @@ const HISTORY: usize = 100;
 /// where it is.
 fn bookmarks_info() -> xcmd_protocol::PluginInfo {
     xcmd_protocol::PluginInfo {
+        props: Vec::new(),
         root_columns: Vec::new(),
         name: "Bookmarks".into(),
         version: None,
@@ -291,6 +294,18 @@ enum Pending {
     MrDetails { mr: u64, names: Vec<String>, keys: Vec<String> },
     /// Multi-rename window `mr`, undoing: the folder's items, as read so far.
     MrList { mr: u64, items: Vec<Entry> },
+    /// Properties window `win`: the items' values.
+    PropsGet { win: u64 },
+    /// Properties window `win`: what is in the selected folders.
+    PropsSize { win: u64 },
+    /// Properties window `win`: its change (`set_props`).
+    PropsSet { win: u64 },
+    /// Properties window `win`: users or groups for owner field `key`.
+    PropsPrincipals { win: u64, key: String },
+    /// Properties window `win`: `set_mtime` of `name` to `secs`.
+    PropsMtime { win: u64, name: String, secs: i64 },
+    /// Ctrl+Z: putting back a change in folder `dir`.
+    PropsUndo { dir: String },
 }
 
 /// What the open prompt dialog asks for.
@@ -761,6 +776,16 @@ pub struct XcmdApp {
     finds: Vec<OpenFind>,
     /// Multi-rename windows (Ctrl+M), and the number of the last one.
     multi_renames: Vec<OpenMultiRename>,
+    /// Properties windows (Alt+Enter).
+    properties: Vec<OpenProperties>,
+    next_properties: u64,
+    /// Properties windows to open on a tab (Change attributes…) once their
+    /// values say which tabs there are.
+    pending_tab: HashMap<u64, Vec<String>>,
+    /// The last property change, for Ctrl+Z.
+    props_undo: Option<UndoProps>,
+    /// Ctrl+Z's requests still running.
+    props_undo_left: usize,
     next_multi_rename: u64,
     /// The batches of the rename log, newest first, once read (None:
     /// read again when needed).
@@ -1110,6 +1135,11 @@ impl XcmdApp {
             root_actions: HashMap::new(),
             finds: Vec::new(),
             multi_renames: Vec::new(),
+            properties: Vec::new(),
+            next_properties: 0,
+            pending_tab: HashMap::new(),
+            props_undo: None,
+            props_undo_left: 0,
             next_multi_rename: 0,
             multi_rename_log: None,
             kept_searches: HashMap::new(),
@@ -2361,6 +2391,8 @@ impl XcmdApp {
             Pending::RootAction { .. } | Pending::Reorder { .. } => true,
             // The windows' own.
             Pending::MrStep { .. } | Pending::MrBatch { .. } | Pending::MrDetails { .. } | Pending::MrList { .. } => true,
+            Pending::PropsGet { .. } | Pending::PropsSize { .. } | Pending::PropsSet { .. } | Pending::PropsPrincipals { .. }
+            | Pending::PropsMtime { .. } | Pending::PropsUndo { .. } => true,
         });
         let path = closed.listing.path.clone();
         if !closed.in_search() && (closed.listing.row_count() > 0 || closed.listing.state == LoadState::Complete) {
@@ -3591,6 +3623,7 @@ impl XcmdApp {
     fn handle_response(&mut self, resp: Response) {
         let Some(&plugin) = self.request_plugins.get(&resp.id()) else { return };
         let Some(resp) = self.multi_rename_response(plugin, resp) else { return };
+        let Some(resp) = self.properties_response(plugin, resp) else { return };
         match resp {
             Response::ShellContext { id, path, key } => {
                 if let Some(&Pending::List(uid)) = self.pending.get(&id) {
@@ -3826,6 +3859,7 @@ impl XcmdApp {
                 }
             }
             Response::Hello { .. } | Response::Data { .. } | Response::WriteReady { .. } | Response::Form { .. }
+            | Response::Props { .. } | Response::Principals { .. }
             | Response::ShellData { .. } | Response::ShellCwd { .. } => {}
         }
     }
@@ -4224,7 +4258,8 @@ impl XcmdApp {
             | CommandId::CalcSizes | CommandId::CopyToClipboard | CommandId::CutToClipboard | CommandId::Paste
             | CommandId::View | CommandId::QuickView | CommandId::CompareFiles | CommandId::CompareFilesInPanels
             | CommandId::Edit | CommandId::EditNew | CommandId::FindFiles | CommandId::RevealItem
-            | CommandId::MultiRename | CommandId::OpenContainer | CommandId::Compare
+            | CommandId::MultiRename | CommandId::OpenContainer | CommandId::Compare | CommandId::Properties
+            | CommandId::ChangeAttributes | CommandId::OpenSystemProperties
             | CommandId::CompareOnlyDifferences | CommandId::CompareIgnoreHour | CommandId::SelectDifferences => {
                 self.toast("In Bookmarks: Enter goes to one, F2 renames, F8 removes, F7 adds");
             }
@@ -6922,6 +6957,12 @@ impl XcmdApp {
             CommandId::RevealItem => self.reveal_item(a),
             CommandId::Rename => self.start_rename(ctx),
             CommandId::MultiRename => self.start_multi_rename(ctx),
+            CommandId::Properties => self.start_properties(ctx, None),
+            CommandId::ChangeAttributes => {
+                self.start_properties(ctx, Some(&[xcmd_protocol::group::ATTRIBUTES, xcmd_protocol::group::PERMISSIONS]))
+            }
+            CommandId::OpenSystemProperties => self.open_system_properties(),
+            CommandId::UndoProperties => self.undo_properties(),
             CommandId::UndoMultiRename => self.undo_multi_rename(ctx, 0),
             CommandId::UndoMultiRenameBatch(n) => self.undo_multi_rename(ctx, n),
             CommandId::Delete => self.start_delete(ctx, false),
@@ -7249,6 +7290,7 @@ impl XcmdApp {
             || self.bookmark_forms.iter().any(|o| o.win.embedded && o.form.has_focus)
             || self.finds.iter().any(|o| o.win.embedded && o.form.has_focus())
             || self.multi_rename_has_keyboard()
+            || self.properties_have_keyboard()
             || self.ops.iter().any(|o| o.win.embedded && o.dlg.has_focus)
             || self.settings_win.as_ref().is_some_and(|w| w.win.embedded && w.has_focus())
             || self.theme_editor.as_ref().is_some_and(|w| w.win.embedded && w.e.has_focus)
@@ -8805,6 +8847,7 @@ impl eframe::App for XcmdApp {
         self.show_bookmark_forms(ctx, &theme);
         self.show_finds(ctx, &theme);
         self.show_multi_renames(ctx, &theme);
+        self.show_properties(ctx, &theme);
         self.show_ops(ctx, &theme);
         let form_env = WindowEnv { theme: &theme, icon: &self.icon, main_window: self.main_window };
         self.plugin_forms.retain_mut(|form| form.show(ctx, &form_env));
@@ -9576,6 +9619,8 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
             Key::Period if !m.command => Some(R(C::ToggleHidden)),
             // As in Total Commander.
             Key::Enter if m.shift && !m.command => Some(R(C::CalcSizes)),
+            // As in Explorer and Total Commander.
+            Key::Enter if !m.command => Some(R(C::Properties)),
             Key::F7 if !m.shift && !m.command => Some(R(C::FindFiles)),
             // Pack into archive, as in Total Commander.
             Key::F5 if !m.shift && !m.command => Some(R(C::Pack)),
@@ -9615,6 +9660,9 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
             // As in Total Commander; with Shift: undo the last one.
             Key::M if m.shift => R(C::UndoMultiRename),
             Key::M => R(C::MultiRename),
+            // Finder's Get Info.
+            Key::I if cfg!(target_os = "macos") && !m.shift => R(C::Properties),
+            Key::Z if !m.shift => R(C::UndoProperties),
             Key::Comma => R(C::OpenSettings),
             Key::F if !m.shift => R(C::Filter),
             // Total Commander's directory hotlist key.
@@ -13188,7 +13236,8 @@ mod key_tests {
         assert!(matches!(key_action(Key::P, ctrl_shift), Some(KeyAction::Run(CommandId::ShowPalette))));
         assert!(key_action(Key::Plus, ctrl()).is_none(), "zoom keys stay with egui");
         assert!(key_action(Key::A, none).is_none());
-        assert!(key_action(Key::Enter, Modifiers::ALT).is_none());
+        assert!(matches!(key_action(Key::Enter, Modifiers::ALT), Some(KeyAction::Run(CommandId::Properties))));
+        assert!(matches!(key_action(Key::Z, Modifiers::COMMAND), Some(KeyAction::Run(CommandId::UndoProperties))));
         let alt_shift = Modifiers { shift: true, ..Modifiers::ALT };
         assert!(matches!(key_action(Key::Enter, alt_shift), Some(KeyAction::Run(CommandId::CalcSizes))));
         assert!(matches!(key_action(Key::T, ctrl()), Some(KeyAction::Run(CommandId::NewTab))));

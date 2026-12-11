@@ -217,6 +217,9 @@ impl Staging {
                         }
                     }
                 }
+                ContainerChange::SetMeta { path, mtime, mode, hidden, recurse } => {
+                    plan.set_meta(path, crate::MetaChange { mtime: *mtime, mode: *mode, hidden: *hidden }, *recurse)?
+                }
                 ContainerChange::Rename { from, to } => plan.rename(from, to)?,
                 ContainerChange::Delete { path } => plan.remove(path)?,
                 ContainerChange::Copy { from, to } => plan.copy(from, to)?,

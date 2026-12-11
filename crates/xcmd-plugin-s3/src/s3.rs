@@ -17,6 +17,8 @@ use xcmd_protocol::{
 
 use crate::{paths, send, Answer, Job, Writes};
 
+pub mod props;
+
 pub struct StagedWrite {
     path: String,
     size: u64,
@@ -543,7 +545,7 @@ async fn list(
 }
 
 #[derive(Clone)]
-struct Object {
+pub(crate) struct Object {
     key: String,
     etag: String,
     size: i64,
@@ -1637,7 +1639,7 @@ async fn copy_object(
     }
     if source.size > 5 * 1024 * 1024 * 1024 {
         return multipart_copy(
-            src_client, dst_client, job, src_bucket, source, dst_bucket, dst_key, target,
+            src_client, dst_client, job, src_bucket, source, dst_bucket, dst_key, target, None,
         )
         .await;
     }
@@ -1679,9 +1681,21 @@ async fn copy_object(
     Ok(())
 }
 
+/// New headers for a copy (Properties changing an object over 5 GB, copied
+/// onto itself in parts): these replace the source's.
+pub(crate) struct Overrides {
+    pub metadata: HashMap<String, String>,
+    pub content_type: Option<String>,
+    pub cache_control: Option<String>,
+    pub content_disposition: Option<String>,
+    pub content_encoding: Option<String>,
+    pub content_language: Option<String>,
+    pub storage_class: Option<String>,
+}
+
 #[allow(deprecated)]
 #[allow(clippy::too_many_arguments)]
-async fn multipart_copy(
+pub(crate) async fn multipart_copy(
     src_client: &Client,
     dst_client: &Client,
     job: &Job,
@@ -1690,6 +1704,7 @@ async fn multipart_copy(
     dst_bucket: &str,
     dst_key: &str,
     target: Option<&Object>,
+    overrides: Option<&Overrides>,
 ) -> Result<(), Failure> {
     let head = cancellable(job, async {
         src_client
@@ -1736,16 +1751,25 @@ async fn multipart_copy(
         .collect::<Vec<_>>()
         .join("&");
     job.check()?;
-    let upload = dst_client
-        .create_multipart_upload()
-        .bucket(dst_bucket)
-        .key(dst_key)
-        .set_metadata(head.metadata().cloned())
-        .set_content_type(head.content_type().map(str::to_owned))
-        .set_content_encoding(head.content_encoding().map(str::to_owned))
-        .set_content_language(head.content_language().map(str::to_owned))
-        .set_content_disposition(head.content_disposition().map(str::to_owned))
-        .set_cache_control(head.cache_control().map(str::to_owned))
+    let upload = dst_client.create_multipart_upload().bucket(dst_bucket).key(dst_key);
+    let upload = match overrides {
+        Some(o) => upload
+            .set_metadata(Some(o.metadata.clone()))
+            .set_content_type(o.content_type.clone())
+            .set_content_encoding(o.content_encoding.clone())
+            .set_content_language(o.content_language.clone())
+            .set_content_disposition(o.content_disposition.clone())
+            .set_cache_control(o.cache_control.clone())
+            .set_storage_class(o.storage_class.as_deref().map(aws_sdk_s3::types::StorageClass::from)),
+        None => upload
+            .set_metadata(head.metadata().cloned())
+            .set_content_type(head.content_type().map(str::to_owned))
+            .set_content_encoding(head.content_encoding().map(str::to_owned))
+            .set_content_language(head.content_language().map(str::to_owned))
+            .set_content_disposition(head.content_disposition().map(str::to_owned))
+            .set_cache_control(head.cache_control().map(str::to_owned)),
+    };
+    let upload = upload
         .set_expires(head.expires().cloned())
         .set_website_redirect_location(head.website_redirect_location().map(str::to_owned))
         .set_server_side_encryption(head.server_side_encryption().cloned())
@@ -2307,10 +2331,12 @@ pub async fn handle(
         | Request::ContainerBegin { .. } | Request::ContainerCommit { .. }
         | Request::ContainerRead { .. } | Request::ContainerAbort { .. }
         | Request::ShellOpen { .. } | Request::ShellInput { .. } | Request::ShellResize { .. } | Request::ShellCd { .. }
-        | Request::SetMtime { .. } | Request::RootAction { .. } | Request::Reorder { .. } => Err(Failure::new(
+        | Request::SetMtime { .. } | Request::RootAction { .. } | Request::Reorder { .. } | Request::Principals { .. } => Err(Failure::new(
             code::UNSUPPORTED,
             "Operation is not supported",
         )),
+        // Run by `props::handle` (see `main`).
+        Request::Props { .. } | Request::SetProps { .. } => Err(Failure::other("Unexpected request")),
         Request::Hello { .. } | Request::Cancel { .. } | Request::Answer { .. } => {
             Err(Failure::other("Unexpected request"))
         }

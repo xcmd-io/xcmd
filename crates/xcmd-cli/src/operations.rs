@@ -13,6 +13,8 @@ pub(super) enum FileAction {
     Rename,
     Mkdir,
     Delete { permanent: bool },
+    /// Changes properties (the form comes from `properties`).
+    Properties,
 }
 
 impl FileAction {
@@ -23,6 +25,7 @@ impl FileAction {
             Self::Rename => "Rename",
             Self::Mkdir => "Create folder",
             Self::Delete { .. } => "Delete",
+            Self::Properties => "Properties",
         }
     }
 }
@@ -30,13 +33,31 @@ impl FileAction {
 #[derive(Clone)]
 pub(super) struct Draft {
     action: FileAction,
-    plugin: usize,
+    pub(super) plugin: usize,
     path: String,
-    names: Vec<String>,
-    folders: Vec<String>,
+    pub(super) names: Vec<String>,
+    pub(super) folders: Vec<String>,
     destination: usize,
     dst: String,
     trash: bool,
+    /// Properties: the form's properties and, once checked, the changes.
+    pub(super) props: Option<super::properties::PropsDraft>,
+}
+
+impl Draft {
+    pub(super) fn properties(plugin: usize, path: String, names: Vec<String>, folders: Vec<String>, props: super::properties::PropsDraft) -> Self {
+        Draft {
+            action: FileAction::Properties,
+            plugin,
+            dst: path.clone(),
+            path,
+            names,
+            folders,
+            destination: plugin,
+            trash: false,
+            props: Some(props),
+        }
+    }
 }
 
 pub(super) enum FormTarget {
@@ -175,6 +196,8 @@ impl App {
             FileAction::Rename => source.info.supports(op::RENAME),
             FileAction::Mkdir => source.info.supports(op::MKDIR),
             FileAction::Delete { .. } => source.info.supports(op::DELETE),
+            // Opened by `start_properties`.
+            FileAction::Properties => false,
         };
         if !supported {
             self.message = format!("{} is not supported by these plugins", action.title());
@@ -195,6 +218,7 @@ impl App {
                 panel.listing.path.clone()
             },
             trash,
+            props: None,
         };
         let fields = match action {
             FileAction::Copy | FileAction::Move => {
@@ -216,7 +240,7 @@ impl App {
             }
             FileAction::Rename => vec![field("name", "New name", draft.names[0].clone(), true)],
             FileAction::Mkdir => vec![field("name", "Folder name", String::new(), true)],
-            FileAction::Delete { .. } => Vec::new(),
+            FileAction::Delete { .. } | FileAction::Properties => Vec::new(),
         };
         let title = if trash {
             "Move to trash"
@@ -267,6 +291,14 @@ impl App {
     ) -> Result<(), String> {
         let source = self.hosts[draft.plugin].clone();
         let destination = self.hosts[draft.destination].clone();
+        // Properties: the changes, or (if they need a yes first) not yet.
+        let mut set = None;
+        if matches!(draft.action, FileAction::Properties) {
+            match self.check_properties(id, &draft, &values)? {
+                Some(changes) => set = Some(changes),
+                None => return Ok(()),
+            }
+        }
         let name = values.get("name").cloned();
         if let Some(name) = &name {
             match draft.action {
@@ -354,6 +386,10 @@ impl App {
                     names: draft.names.clone(),
                     trash: draft.trash,
                 },
+                FileAction::Properties => {
+                    let (set, recurse) = set.ok_or("Nothing to change")?;
+                    Request::SetProps { id, path: draft.path.clone(), names: draft.names.clone(), set, recurse }
+                }
             };
             source
                 .send(&request)

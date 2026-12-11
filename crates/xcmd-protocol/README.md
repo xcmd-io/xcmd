@@ -87,10 +87,11 @@ The plugin may send `progress` while initializing before its response:
 | root_icon | Optional icon for the empty root's tab and places heading: `drive`, `bucket`, or `terminal`. Unknown or omitted icons use `drive`. |
 | columns  | The columns, in display order (see below)                      |
 | root_columns | Optional columns of the top level (`""`: drives, saved connections, profiles) when they differ from `columns`; same form. Omitted or empty: the top level shows `columns` |
-| ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for revision-conditional writes, `write_compare` for byte-conditional writes, `container_rewrite` for rewriting a mounted container, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `renames` for renaming many items in one request, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots`, `reorder` if it keeps the order the user gives its top level's items, `shell`, `size`, `size_subfolders` if `size` can also report subfolders' totals, and `mtime` for setting modification times |
+| ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for revision-conditional writes, `write_compare` for byte-conditional writes, `container_rewrite` for rewriting a mounted container, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `renames` for renaming many items in one request, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots`, `reorder` if it keeps the order the user gives its top level's items, `shell`, `size`, `size_subfolders` if `size` can also report subfolders' totals, `mtime` for setting modification times, `props` and `set_props` for reading and changing the properties it declares in `props`, and `principals` for listing users and groups |
 | names    | Which names it accepts for new and renamed items (see below)    |
 | local    | `true`: its paths are paths in this computer's file system (default `false`). xcmd then opens and edits files in place, with the system's default app or the editor, and lets items be dragged into other programs. Files of other plugins are opened and edited in temporary copies (see [How xcmd uses the protocol](#how-xcmd-uses-the-protocol)) |
 | container | Optional container-provider identification rules (see below). Absent for ordinary filesystem plugins. |
+| props    | Optional: the properties it can tell about items, for the Properties window (see [Properties](#properties-props-set_props-and-principals)) |
 
 #### Container providers
 
@@ -246,7 +247,7 @@ Item members (short names keep large listings small):
 
 The inline columns are those that are neither derived (`name`, `ext`) nor
 `lazy`, in their declared order. For the local plugin that's `[size,
-modified]` (and at its top level on Windows, `[type]`). Missing or trailing values may be omitted and are read as
+modified, attrs]` (and at its top level on Windows, `[type]`). Missing or trailing values may be omitted and are read as
 `null`; a `null` cell is shown empty.
 
 `parent` is `null` when `path` is the top. If the path can't be normalized
@@ -536,6 +537,14 @@ Changes use these forms:
 * `{"op":"add_file","path":"a","input":0}` adds an absent file.
 * `{"op":"replace_file","path":"a","input":0,"expected":1}` replaces an
   existing file only if its complete decoded bytes match the expected input.
+* `{"op":"set_meta","path":"a","mtime":1700000000,"mode":{"value":420},"hidden":true,"recurse":true}`
+  changes what an existing entry keeps besides its bytes: any of `mtime`,
+  `mode` (a mode change as in `set_props`, so `{"add":…,"remove":…}` keeps
+  each entry's other bits) and `hidden`, applied to the entry's own values;
+  with `recurse`, to everything inside a folder too. A folder that exists
+  only because of its contents becomes a real one. Only providers that
+  announce `container_meta` in `ops` take it; a provider stores what its
+  format can.
 
 `add_file` and `mkdir` may also say what the new entry keeps of its source:
 `mtime` (Unix seconds, negative before 1970), `mode` (Unix permission bits)
@@ -622,6 +631,156 @@ the value, stores the nearest it can. In `write_begin` the time is best
 effort: if the storage refuses it, the commit still succeeds, since the
 bytes are what matters. `set_mtime` reports a failure with `error`; xcmd
 does not fail a copy because of it.
+
+### Properties: `props`, `set_props` and `principals`
+
+xcmd's Properties window (Alt+Enter) shows what a plugin knows about items
+beyond its columns (attributes, permissions, owners, times, S3 headers…)
+and changes what it allows. As with columns, **the plugin declares which
+properties exist**, in `hello`, so the window can be laid out before any
+value arrives and a mixed selection can be compared property by property:
+
+```json
+"props":[
+  {"key":"mode","label":"Permissions","type":"mode","group":"permissions","edit":true,"recurse":true},
+  {"key":"owner","label":"Owner","type":"principal","group":"permissions","edit":true,"recurse":true},
+  {"key":"readonly","label":"Read-only","type":"flag","group":"attributes","edit":true,"recurse":true,"kinds":["f"]},
+  {"key":"modified","label":"Modified","type":"datetime","group":"times","edit":true},
+  {"key":"storage_class","label":"Storage class","type":"choice","group":"s3","edit":true,"recurse":true,
+   "choices":[{"key":"STANDARD","label":"Standard"},{"key":"GLACIER","label":"Glacier"}],
+   "confirm":"Each object is copied onto itself…"},
+  {"key":"target","label":"Link target","type":"text"}]
+```
+
+| member  | meaning | default |
+|---------|---------|---------|
+| key     | Identifier (required); same rules as column keys | |
+| label   | Shown name | key |
+| type    | see below | `text` |
+| group   | The tab it goes on: `general`, `attributes`, `permissions`, `times`, or any other word | `general` |
+| edit    | Can be changed with `set_props` | false |
+| recurse | Can be applied to everything inside folders | false |
+| kinds   | `["f"]` or `["d"]`: only files, or only folders, have it | both |
+| choices | For `choice`: the values, each with a label | |
+| hint    | One line shown under the field | none |
+| confirm | Changing it can't be undone or costs a request per item: xcmd always asks first, with this text and the item count, and offers no undo | none |
+
+| type        | value | shown and edited as |
+|-------------|-------|---------------------|
+| `text`      | string | a field (multi-line text is shown read-only) |
+| `number`    | number | a field |
+| `size`      | bytes | "1.2 MB (1 234 567 bytes)" |
+| `datetime`  | seconds since the Unix epoch, may have a fraction | local date and time; *Now*; *each item's own* other date |
+| `flag`      | bool | a checkbox, with a third state for a mixed selection |
+| `choice`    | one of the `choices` keys | a drop-down |
+| `mode`      | number: the 12 Unix permission bits | a grid, octal, `rwxr-xr-x`, or a change like `u+x,go-w` |
+| `principal` | `{"id":"501","name":"me"}` (name optional) | a field with completion from `principals` |
+| `map`       | object of string to string | entries to add and remove |
+
+Unknown types are shown read-only as text. `ops` lists `props` if the
+plugin answers `props`, `set_props` if it changes properties, and
+`principals` if it can list users and groups.
+
+#### `props` — the values of items
+
+```json
+{"id":50,"op":"props","path":"C:\\Home\\dev","names":["Cargo.toml","target"]}
+```
+
+Responses: any number of `props`, then `done`:
+
+```json
+{"id":50,"type":"props","items":[{"n":"Cargo.toml","v":{"readonly":false,"modified":1764200000.25,"owner":"DESKTOP\\me"}},
+                                 {"n":"target","v":{"hidden":false}}]}
+{"id":50,"type":"done"}
+```
+
+* A property missing from `v` doesn't apply to that item (no Read-only on
+  a Windows folder); `null` means it applies but the value is unknown.
+* An item that no longer exists is left out.
+* Cheap values may come first and slow ones later: the plugin may send the
+  same item again with more keys (the local plugin on Windows sends owners
+  and the access list in a second pass; S3 sends tags after the headers).
+  xcmd merges them.
+* xcmd asks for at most 1,000 names at a time. `cancel` works as for
+  `details`.
+
+#### `set_props` — change them (a long operation)
+
+```json
+{"id":51,"op":"set_props","path":"/home/me/site","names":["public","index.html"],
+ "set":{"mode":{"files":{"value":420},"dirs":{"value":493},"x_only":false},
+        "group":{"id":"33"},
+        "accessed":{"from":"modified"}},
+ "recurse":true}
+```
+
+`set` holds only what the user changed, by property key:
+
+| change | for | meaning |
+|--------|-----|---------|
+| a value (`true`, `"text/html"`, `1764200000`, `{"id":"33"}`) | flags, text, numbers, choices, dates, principals | the new value. A principal may also be a name or a number as text, for the plugin to resolve (`invalid_value` if it can't) |
+| `{"value":420}` | `mode` | set the mode exactly (`chmod 644`) |
+| `{"add":64,"remove":2}` | `mode` | add and remove bits, keep the rest (`chmod u+x,o-w`) |
+| `{"files":…,"dirs":…,"x_only":true}` | `mode` | one of the two above for files and one for folders; `x_only`: execute bits are added only to folders and to files that already have one (`chmod X`) |
+| `{"put":{"env":"prod"},"remove":["old"]}` | `map` | entries to set and keys to remove; other entries stay |
+| `{"from":"modified"}` | `datetime` | each item gets its own value of that other date |
+
+Mixed selections keep what wasn't changed: a mode change with `add` and
+`remove` touches only those bits of each item, and a map change only
+those keys.
+
+* `recurse`: also everything inside the named folders, depth first. Only
+  properties declared with `recurse` are applied inside; the others only to
+  the named items. **Links are never followed**: a link is changed itself
+  where the system can (owner, times), and otherwise left alone.
+* A folder is changed **after** its contents, so taking away write or
+  execute permission from a folder can't lock the operation out halfway.
+* The plugin checks the whole request before changing anything: an
+  unknown or read-only property, or a value it can't use, ends it at once
+  with `invalid_value`.
+* Responses are the long-operation messages (below): `progress`, `ask`
+  (kind `error`: `retry` or `skip`), and for each named item finished a
+  `props` with its new values, then its `item`; finally `done`, `error` or
+  `cancelled`.
+* The local plugin runs it in its drive queue, like `delete`.
+
+#### `principals` — users and groups to choose from
+
+```json
+{"id":53,"op":"principals","path":"/home/me/site","kind":"group","prefix":"ww"}
+{"id":53,"type":"principals","items":[{"id":"33","name":"www-data"}]}
+{"id":53,"type":"done"}
+```
+
+For completion in owner fields; `kind` is `user` or `group`. Without it,
+the field takes a name or a number as typed.
+
+#### What the plugins here declare
+
+* **Local, Windows:** Read-only (files), Hidden, System, Archive, Not
+  content indexed (editable, recursive); Compressed, Encrypted, Sparse,
+  Offline, Reparse point (shown); Created, Modified, Accessed (editable);
+  owner, file ID, hard links, link target, and a summary of the access
+  list (shown; xcmd opens Windows' own Properties window, whose
+  Security tab changes it).
+* **Local, Linux and macOS:** mode, owner and group (editable, recursive;
+  with `principals`), Modified and Accessed (editable), Status changed and
+  Created (shown), inode, device, hard links, link target; on macOS also
+  Hidden and Locked.
+* **SFTP:** mode, owner and group by number (SFTP can't look names up),
+  Modified and Accessed. Links are skipped: SFTP would change what they
+  point to.
+* **S3:** storage class, the content headers and user metadata (changed by
+  copying each object onto itself, guarded by its ETag on both ends, so
+  they have `confirm`), tags (changed in place), and ETag, version and
+  encryption (shown). Objects over 5 GB are copied onto themselves in
+  parts, guarded the same way.
+* **Archives:** the providers answer `props` with each entry's Modified,
+  and Permissions and Hidden where the format stores them. ZIP, 7z and TAR
+  (also inside gz, xz…) announce `container_meta`: xcmd changes them with a
+  `set_meta` rewrite of the archive, written back like any other edit. RAR
+  entries, and the one file of a plain gz or xz stream, are shown only.
 
 ### `cancel` — stop a running request
 
@@ -916,6 +1075,8 @@ optional and lets xcmd react to the kind of failure:
 | `unsupported`   | unknown operation           | shows the error                                  |
 | `exists`        | `mkdir`/`rename`: the name is taken | keeps the dialog open to change the name (`mkdir` of an existing folder: goes to it) |
 | `invalid_name`  | the name breaks the plugin's rules | keeps the dialog open to change the name |
+| `invalid_value` | `set_props`: a value or property the plugin refuses | shows the error in the Properties window; nothing was changed |
+| `not_permitted` | `set_props`: the change needs rights the user doesn't have | shows the error |
 | *(none/other)*  | anything else               | shows the error, keeps cached rows visible       |
 
 ## How xcmd uses the protocol

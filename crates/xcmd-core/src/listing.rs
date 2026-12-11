@@ -30,6 +30,7 @@ pub struct Columns {
 impl Columns {
     pub fn new(defs: Vec<ColumnDef>) -> Self {
         let info = PluginInfo {
+            props: Vec::new(),
             root_columns: Vec::new(),
             name: String::new(),
             version: None,

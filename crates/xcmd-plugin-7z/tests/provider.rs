@@ -435,3 +435,58 @@ fn metadata_and_repeated_edits_are_preserved() {
     archive.read_file("renamed", &mut data, 4).unwrap();
     assert_eq!(data, b"data");
 }
+
+#[test]
+fn provider_tells_and_changes_entry_times_permissions_and_hidden() {
+    use xcmd_container::ContainerArchive as _;
+    use xcmd_protocol::{op, ModeChange, ModeOp, PropValue};
+    let exe = env!("CARGO_BIN_EXE_xcmd-plugin-7z");
+    let host = Arc::new(PluginHost::spawn_with_snapshot(Command::new(exe), archive(false), Arc::new(|| {})).unwrap());
+    assert!(host.info.supports(op::PROPS) && host.info.supports(op::CONTAINER_META));
+    assert!(host.info.prop("mode").is_some_and(|d| d.recurse));
+
+    let id = host.next_id();
+    let mut replies = host.request(&Request::Props { id, path: "/folder".into(), names: vec!["first".into(), "gone".into()] }).unwrap();
+    match replies.recv_timeout(Duration::from_secs(30)).unwrap() {
+        Response::Props { items, .. } => {
+            assert_eq!(items.len(), 1, "no values for a missing entry");
+            assert_eq!(items[0].name, "first");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let id = host.next_id();
+    let mut replies = host
+        .request(&Request::ContainerBegin {
+            id,
+            options: Default::default(),
+            changes: vec![ContainerChange::SetMeta {
+                path: "folder".into(),
+                mtime: Some(1_700_000_000),
+                mode: Some(ModeChange::same(ModeOp::Set(0o640))),
+                hidden: Some(true),
+                recurse: true,
+            }],
+            inputs: vec![],
+        })
+        .unwrap();
+    assert!(matches!(replies.recv_timeout(Duration::from_secs(30)).unwrap(), Response::WriteReady { offset: 0, .. }));
+    host.send(&Request::ContainerCommit { id }).unwrap();
+    let size = match replies.recv_timeout(Duration::from_secs(30)).unwrap() {
+        Response::WriteReady { offset, .. } => offset,
+        other => panic!("rewrite failed: {other:?}"),
+    };
+    let mut output = host.request(&Request::ContainerRead { id: host.next_id(), target: id, offset: 0, length: size }).unwrap();
+    let Response::Data { data, .. } = output.recv_timeout(Duration::from_secs(30)).unwrap() else { panic!("missing replacement") };
+    let mut replacement = tempfile::tempfile().unwrap();
+    replacement.write_all(&STANDARD.decode(data).unwrap()).unwrap();
+    let archive = xcmd_plugin_7z::open(replacement).unwrap();
+    for name in ["folder/first", "folder/second"] {
+        let e = archive.entry(name).unwrap();
+        assert_eq!((e.mtime, e.mode, e.hidden), (Some(1_700_000_000), Some(0o640), Some(true)), "{name}");
+    }
+    let mut contents = Vec::new();
+    archive.read_file("folder/first", &mut contents, 5).unwrap();
+    assert_eq!(contents, b"first");
+    let _ = PropValue::Null;
+}

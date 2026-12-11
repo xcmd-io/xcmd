@@ -1320,7 +1320,7 @@ pub(crate) fn text_in(ui: &mut Ui, theme: &Theme, id: Id, field: Rect, text: &mu
 /// [`text_in`], against `right` if `right_aligned` (a number before its
 /// unit); a click anywhere in the box then gives it the keyboard.
 #[allow(clippy::too_many_arguments)]
-fn text_aligned(
+pub(crate) fn text_aligned(
     ui: &mut Ui,
     theme: &Theme,
     id: Id,

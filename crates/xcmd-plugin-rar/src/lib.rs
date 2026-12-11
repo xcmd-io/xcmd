@@ -25,6 +25,9 @@ struct Entry {
     index: Option<usize>,
     link: bool,
     readable: bool,
+    mtime: Option<i64>,
+    mode: Option<u32>,
+    hidden: Option<bool>,
 }
 
 pub struct Archive {
@@ -177,6 +180,9 @@ pub fn open(mut source: impl Source + 'static) -> io::Result<Archive> {
                 index: None,
                 link: false,
                 readable: false,
+                mtime: None,
+                mode: None,
+                hidden: None,
             });
         }
         if entries.contains_key(&name) && !member.meta.is_directory {
@@ -188,6 +194,14 @@ pub fn open(mut source: impl Source + 'static) -> io::Result<Archive> {
             || member.is_legacy_unix_symlink()
             || (member.meta.attr_source() == AttrSource::Dos && member.meta.file_attr & 0x400 != 0);
         let readable = !member.meta.is_directory && ordinary(&member) && has_checksum(&member);
+        // Shown only: RAR entries are copied as they are.
+        let attr = member.meta.file_attr;
+        let (mode, hidden) = match member.meta.attr_source() {
+            AttrSource::Unix => (Some(attr as u32 & 0o7777), None),
+            AttrSource::Dos => (None, Some(attr & 0x2 != 0)),
+            _ => (None, None),
+        };
+        let mtime = member.meta.modification_time().map(|t| t.unix_seconds());
         entries.insert(
             name.clone(),
             Entry {
@@ -197,6 +211,9 @@ pub fn open(mut source: impl Source + 'static) -> io::Result<Archive> {
                 index: Some(index),
                 link,
                 readable,
+                mtime,
+                mode,
+                hidden,
             },
         );
     }
@@ -303,6 +320,9 @@ impl Archive {
         output: &mut dyn Output,
         input: &mut dyn FnMut(u64, &mut dyn Write) -> io::Result<()>,
     ) -> io::Result<()> {
+        if plan.entries().any(|entry| entry.changed.is_some()) {
+            return Err(unsupported("RAR entries' times and attributes can't be changed"));
+        }
         if !plan.belongs_to(&self.identity) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

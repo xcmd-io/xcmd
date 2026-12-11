@@ -386,6 +386,10 @@ impl<R: ReaderAt> Archive<R> {
             time: (u16, u16),
             mtime: i64,
             meta: EntryMeta,
+            /// `set_meta` on an existing entry: its new MS-DOS time and
+            /// time, and its new "version made by" and external attributes.
+            new_time: Option<((u16, u16), i64)>,
+            new_attributes: Option<(u16, u32)>,
         }
         let mut written = Vec::new();
         copy_at(source, 0, prefix, out)?;
@@ -403,6 +407,8 @@ impl<R: ReaderAt> Archive<R> {
             let mtime = entry.meta.mtime.unwrap_or(now);
             let time = dos_time(mtime);
             let mut method = STORED;
+            let mut new_time = None;
+            let mut new_attributes = None;
             let (crc, size, compressed_size, zip64_sizes) = match &entry.origin {
                 Origin::Existing(original_name)
                 | Origin::Replacement {
@@ -420,6 +426,34 @@ impl<R: ReaderAt> Archive<R> {
                     let central_name_len = u16_at(&original.central, 28) as usize;
                     let central_extra_len = u16_at(&original.central, 30) as usize;
                     let (_, central_other) = split_zip64(&original.central[46 + central_name_len..46 + central_name_len + central_extra_len])?;
+                    // `set_meta`: the entry's own values, changed.
+                    if let Some(change) = entry.changed {
+                        let own = self.entries.get(original_name).ok_or_else(|| invalid("ZIP edit refers to a missing source"))?;
+                        let (mtime, mode, hidden) = change.apply(own.mtime, own.mode, own.hidden.unwrap_or(false), entry.directory);
+                        if let (Some(_), Some(mtime)) = (change.mtime, mtime) {
+                            // Old-style encryption checks its header against the time.
+                            if original.encrypted {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::Unsupported,
+                                    "Cannot change the time of an encrypted ZIP entry",
+                                ));
+                            }
+                            new_time = Some((dos_time(mtime), mtime));
+                        }
+                        if change.mode.is_some() || change.hidden.is_some() {
+                            new_attributes = Some(changed_attributes(
+                                u16_at(&original.central, 4),
+                                u32_at(&original.central, 38),
+                                entry.directory,
+                                mode.filter(|_| change.mode.is_some()),
+                                change.hidden.map(|_| hidden),
+                            ));
+                        }
+                    }
+                    let local_other = match new_time {
+                        Some((_, mtime)) => with_timestamp(&local_other, mtime)?,
+                        None => local_other,
+                    };
                     if renamed
                         && (original.encrypted
                             || !only_timestamps(&local_other)
@@ -468,6 +502,18 @@ impl<R: ReaderAt> Archive<R> {
                         put32(&mut header, 22, u32::MAX);
                         put16(&mut header, 28, 20 + local_other.len() as u16);
                     }
+                    // The extra fields as they were, with a new time if it changes.
+                    let kept_extra = match new_time {
+                        Some((_, mtime)) => with_timestamp(&original.local[30 + old_len..], mtime)?,
+                        None => original.local[30 + old_len..].to_vec(),
+                    };
+                    if let Some((dos, _)) = new_time {
+                        put16(&mut header, 10, dos.0);
+                        put16(&mut header, 12, dos.1);
+                        if !replacing {
+                            put16(&mut header, 28, u16::try_from(kept_extra.len()).map_err(|_| invalid("ZIP extra fields are too long"))?);
+                        }
+                    }
                     out.write_all(&header)?;
                     out.write_all(name.as_bytes())?;
                     if let Origin::Replacement { source, .. } = entry.origin {
@@ -481,7 +527,7 @@ impl<R: ReaderAt> Archive<R> {
                         method = payload.method;
                         (payload.crc, payload.size, payload.compressed, true)
                     } else {
-                        out.write_all(&original.local[30 + old_len..])?;
+                        out.write_all(&kept_extra)?;
                         copy_at(source, original.data_start, original.data_len, out)?;
                         (u32_at(&original.central, 16), original.size, original.compressed_size,
                             u32_at(&original.central, 20) == u32::MAX || u32_at(&original.central, 24) == u32::MAX)
@@ -533,6 +579,8 @@ impl<R: ReaderAt> Archive<R> {
                 time,
                 mtime,
                 meta: entry.meta.clone(),
+                new_time,
+                new_attributes,
             });
         }
         let central_start = out.stream_position()?;
@@ -551,6 +599,15 @@ impl<R: ReaderAt> Archive<R> {
                     let renamed = &original.central[46..46 + old_len] != entry.name.as_bytes();
                     let mut header = original.central[..46].to_vec();
                     let (_, mut extra) = split_zip64(&original.central[46 + old_len..46 + old_len + old_extra_len])?;
+                    if let Some(((time, date), mtime)) = entry.new_time {
+                        extra = with_timestamp(&extra, mtime)?;
+                        put16(&mut header, 12, time);
+                        put16(&mut header, 14, date);
+                    }
+                    if let Some((made_by, external)) = entry.new_attributes {
+                        put16(&mut header, 4, made_by);
+                        put32(&mut header, 38, external);
+                    }
                     let large_offset = entry.offset >= u32::MAX as u64;
                     let mut values = Vec::new();
                     if entry.zip64_sizes {
@@ -713,6 +770,49 @@ impl<W: Write> Write for CountingWriter<'_, W> {
 
 /// Whether these extra fields (other than ZIP64) are only `UT` times,
 /// which stay valid whatever an entry's name and data.
+/// Extra fields with the `UT` timestamp replaced by one holding `mtime`
+/// (or left out when the time doesn't fit it); the other fields as they were.
+fn with_timestamp(mut extra: &[u8], mtime: i64) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(extra.len() + 9);
+    while extra.len() >= 4 {
+        let len = u16_at(extra, 2) as usize;
+        if extra.len() < 4 + len {
+            return Err(invalid("Malformed ZIP extra field"));
+        }
+        if u16_at(extra, 0) != TIMESTAMP {
+            out.extend_from_slice(&extra[..4 + len]);
+        }
+        extra = &extra[4 + len..];
+    }
+    if !extra.is_empty() {
+        return Err(invalid("Malformed ZIP extra field"));
+    }
+    add_timestamp(&mut out, mtime)?;
+    Ok(out)
+}
+
+/// "Version made by" and external attributes of an existing entry with new
+/// permissions (stored as Unix ones, keeping its file type) and hidden.
+fn changed_attributes(made_by: u16, external: u32, directory: bool, mode: Option<u32>, hidden: Option<bool>) -> (u16, u32) {
+    let (mut made_by, mut external) = (made_by, external);
+    if let Some(mode) = mode {
+        let unix = matches!(made_by >> 8, 3 | 19);
+        let kind = match (external >> 16) & 0o170000 {
+            kind if unix && kind != 0 => kind,
+            _ if directory => 0o040000,
+            _ => 0o100000,
+        };
+        external = (external & 0xFFFF) | ((kind | (mode & 0o7777)) << 16);
+        if !unix {
+            made_by = (3 << 8) | (made_by & 0xFF);
+        }
+    }
+    if let Some(hidden) = hidden {
+        external = if hidden { external | 0x2 } else { external & !0x2 };
+    }
+    (made_by, external)
+}
+
 fn only_timestamps(mut extra: &[u8]) -> bool {
     while extra.len() >= 4 {
         let len = u16_at(extra, 2) as usize;

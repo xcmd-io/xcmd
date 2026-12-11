@@ -187,6 +187,7 @@ mod tests {
                 Request::Hello { id, .. } => emit(Response::Hello {
                     id,
                     info: Box::new(PluginInfo {
+                        props: Vec::new(),
                         root_columns: Vec::new(),
                         name: "Progress fixture".into(),
                         version: None,

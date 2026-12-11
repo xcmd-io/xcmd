@@ -55,6 +55,10 @@ pub struct DialogWindow {
     /// or black) for a moment, nor at a height that is still adjusting to
     /// its contents.
     frames: u32,
+    /// A resizable window that grows to its contents (see `grow_to`): the
+    /// frame it was last resized at, and whether the user has resized it
+    /// since (then it is left as they made it).
+    grows: Option<(u32, bool)>,
 }
 
 /// What showing a dialog window needs from the app.
@@ -92,6 +96,7 @@ impl DialogWindow {
             zoom_wheel: 0.0,
             standalone: false,
             frames: 0,
+            grows: None,
         }
     }
 
@@ -102,6 +107,50 @@ impl DialogWindow {
         self.size = size;
         self.resizable = Some(min);
         self
+    }
+
+    /// A resizable window that grows to fit its contents, as reported to
+    /// `grow_to` every frame, until the user resizes it.
+    pub fn growing(mut self) -> Self {
+        self.grows = Some((0, false));
+        self
+    }
+
+    /// Makes the window `height` points tall inside (at most `max`, and
+    /// the screen's), if it is shorter and the user hasn't resized it. It
+    /// never shrinks, so it doesn't jump about when its contents change.
+    pub fn grow_to(&mut self, ctx: &Context, height: f32, max: f32) {
+        let Some((at, user)) = self.grows else { return };
+        if self.embedded || user {
+            return;
+        }
+        // Resized by the user: its size isn't the one asked for (allowing a
+        // few frames for the window to follow a request).
+        if self.frames > at + 3 {
+            if let Some(inner) = self.inner_size(ctx) {
+                if (inner - self.size).abs().max_elem() > 1.5 {
+                    self.grows = Some((at, true));
+                    return;
+                }
+            }
+        }
+        let screen = ctx.input(|i| i.viewport().monitor_size).map_or(max, |m| m.y * 0.9);
+        let h = height.min(max).min(screen);
+        if h <= self.size.y + 1.0 {
+            return;
+        }
+        let grow = h - self.size.y;
+        self.size.y = h;
+        self.grows = Some((self.frames, false));
+        ctx.send_viewport_cmd_to(self.viewport, egui::ViewportCommand::InnerSize(self.size));
+        // Still centered where it opened, when it opens.
+        if self.frames <= 2 {
+            if let Some(pos) = &mut self.pos {
+                pos.y -= grow / 2.0;
+                ctx.send_viewport_cmd_to(self.viewport, egui::ViewportCommand::OuterPosition(*pos));
+            }
+        }
+        ctx.request_repaint();
     }
 
     /// A window of its own (the viewer's), rather than a dialog.
@@ -177,7 +226,7 @@ impl DialogWindow {
         // Hidden until a frame has been painted (see `frames`). A dialog
         // whose height follows its contents gets one more frame, the first
         // one measuring them.
-        let hidden_frames = if self.resizable.is_some() { 1 } else { 2 };
+        let hidden_frames = if self.resizable.is_some() && self.grows.is_none() { 1 } else { 2 };
         let visible = self.frames >= hidden_frames;
         if self.frames == hidden_frames && !self.embedded {
             // It was created hidden, so it didn't take the focus then.
@@ -548,20 +597,28 @@ pub struct Button<'a> {
     pub label: &'a str,
     pub kind: ButtonKind,
     pub enabled: bool,
+    /// At the footer's left end, apart from the others (Apply, say).
+    pub left: bool,
 }
 
 impl<'a> Button<'a> {
     pub fn plain(label: &'a str) -> Self {
-        Button { label, kind: ButtonKind::Plain, enabled: true }
+        Button { label, kind: ButtonKind::Plain, enabled: true, left: false }
     }
     pub fn primary(label: &'a str) -> Self {
-        Button { label, kind: ButtonKind::Primary, enabled: true }
+        Button { label, kind: ButtonKind::Primary, enabled: true, left: false }
     }
     pub fn danger(label: &'a str) -> Self {
-        Button { label, kind: ButtonKind::Danger, enabled: true }
+        Button { label, kind: ButtonKind::Danger, enabled: true, left: false }
     }
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
+        self
+    }
+    /// At the left end of the footer, set apart from the buttons that end
+    /// the dialog.
+    pub fn left(mut self) -> Self {
+        self.left = true;
         self
     }
 }
@@ -575,8 +632,7 @@ pub fn footer(ui: &mut Ui, theme: &Theme, own_window: bool, buttons: &[Button<'_
     if own_window {
         let screen = ui.ctx().viewport_rect();
         let band = egui::Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), top + band_h));
-        let fill = if theme.dark || theme.high_contrast.is_some() { theme.panel } else { Color32::from_rgb(0xf4, 0xf6, 0xf9) };
-        ui.painter().rect_filled(band, CornerRadius::ZERO, fill);
+        ui.painter().rect_filled(band, CornerRadius::ZERO, band_fill(theme));
         ui.painter().hline(band.x_range(), top, Stroke::new(1.0_f32, theme.border));
     } else {
         ui.painter().hline(ui.max_rect().x_range(), top, Stroke::new(1.0_f32, theme.border));
@@ -595,13 +651,18 @@ pub fn footer(ui: &mut Ui, theme: &Theme, own_window: bool, buttons: &[Button<'_
     if widths.iter().sum::<f32>() + gaps > ui.available_width() {
         widths = text.iter().map(|w| w.max(64.0)).collect();
     }
-    let total: f32 = widths.iter().sum::<f32>() + gaps;
     let mut out = Vec::with_capacity(buttons.len());
     let row = vec2(ui.available_width(), BUTTON.y);
     ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        ui.add_space((ui.available_width() - total - gap).max(0.0));
-        for (b, w) in buttons.iter().zip(widths) {
+        // Left buttons first, then the rest at the right end; the
+        // responses in the order the buttons were given.
+        let left = buttons.iter().take_while(|b| b.left).count();
+        let rest: f32 = widths[left..].iter().sum::<f32>() + gap * buttons.len().saturating_sub(left + 1) as f32;
+        for (i, (b, w)) in buttons.iter().zip(widths).enumerate() {
+            if i == left {
+                ui.add_space((ui.available_width() - rest - gap).max(0.0));
+            }
             // Readable text on each fill (see `Theme::on_strong`).
             let on_fill = theme.on_strong();
             let state = if b.enabled { pointer_state(ui, ui.next_auto_id()) } else { PointerState::None };
@@ -623,6 +684,16 @@ pub fn footer(ui: &mut Ui, theme: &Theme, own_window: bool, buttons: &[Button<'_
     });
     ui.add_space(FOOTER_PAD);
     out
+}
+
+/// The color of a dialog's bands around its page: the footer with its
+/// buttons, and the tabs (Properties).
+pub fn band_fill(theme: &Theme) -> Color32 {
+    if theme.dark || theme.high_contrast.is_some() {
+        theme.panel
+    } else {
+        Color32::from_rgb(0xf4, 0xf6, 0xf9)
+    }
 }
 
 /// Where the mouse pointer is with respect to a button.

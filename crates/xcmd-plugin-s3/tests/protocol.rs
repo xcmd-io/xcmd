@@ -377,7 +377,11 @@ fn serve(mut stream: TcpStream, store: &Store, requests: &Requests, uploads: &Up
             (200, out)
         }
         ("GET", _) if path.starts_with("/bucket/") && raw_query.starts_with("tagging") => {
-            (200, "<Tagging><TagSet></TagSet></Tagging>".into())
+            (200, "<Tagging><TagSet><Tag><Key>old</Key><Value>1</Value></Tag></TagSet></Tagging>".into())
+        }
+        ("PUT", _) if path.starts_with("/bucket/") && raw_query.starts_with("tagging") => {
+            assert!(String::from_utf8_lossy(body).contains("<Key>env</Key>"));
+            (200, String::new())
         }
         ("GET", _) if path.starts_with("/bucket/") => {
             if let Some(value) = data.get(key) {
@@ -1655,4 +1659,74 @@ fn rejects_object_folder_conflicts_before_moving_a_tree() {
     assert_eq!(data.get("folder/nested").unwrap(), b"one");
     assert_eq!(data.get("dest/folder/nested/child").unwrap(), b"other");
     assert!(!data.contains_key("dest/folder/nested"));
+}
+
+#[test]
+fn reads_and_changes_object_properties() {
+    use xcmd_protocol::{PropChange, PropValue};
+    let s3 = FakeS3::new();
+    s3.put("docs/a.txt", b"alpha");
+    let host = s3.start();
+    assert!(host.info.supports(op::PROPS) && host.info.supports(op::SET_PROPS));
+    let path = "/@default/bucket/docs".to_owned();
+
+    let read = request(&host, |id| Request::Props { id, path: path.clone(), names: vec!["a.txt".into(), "gone.txt".into()] }, None);
+    success(&read);
+    let items: Vec<_> = read.iter().filter_map(|r| if let Response::Props { items, .. } = r { Some(items.clone()) } else { None }).flatten().collect();
+    assert!(items.iter().all(|i| i.name == "a.txt"), "a missing object has no properties");
+    assert!(items.iter().any(|i| i.get("etag") == Some(&PropValue::Text(etag(b"alpha")))));
+    assert!(items.iter().any(|i| i.get("storage_class") == Some(&PropValue::Text("STANDARD".into()))));
+    assert!(items.iter().any(|i| matches!(i.get("tags"), Some(PropValue::Map(m)) if m.get("old").map(String::as_str) == Some("1"))));
+
+    // A header: a copy onto itself, guarded on both ends; tags: in place.
+    let set = vec![
+        ("content_type".to_owned(), PropChange::Set(PropValue::Text("text/plain".into()))),
+        ("tags".to_owned(), PropChange::Map { put: [("env".to_owned(), "prod".to_owned())].into(), remove: vec![] }),
+    ];
+    let changed = request(&host, |id| Request::SetProps { id, path: path.clone(), names: vec!["a.txt".into()], set, recurse: false }, None);
+    success(&changed);
+    assert!(changed.iter().any(|r| matches!(r, Response::Item { name, .. } if name == "a.txt")));
+    let requests = s3.requests.lock().unwrap();
+    let copy = requests
+        .iter()
+        .find(|(method, path, headers)| method == "PUT" && path.starts_with("/bucket/docs/a.txt") && headers.contains_key("x-amz-copy-source"))
+        .expect("copied onto itself");
+    assert_eq!(copy.2.get("x-amz-metadata-directive").map(String::as_str), Some("REPLACE"));
+    assert_eq!(copy.2.get("content-type").map(String::as_str), Some("text/plain"));
+    assert_eq!(copy.2.get("x-amz-copy-source-if-match"), Some(&etag(b"alpha")));
+    assert!(requests.iter().any(|(method, path, _)| method == "PUT" && path.contains("tagging")));
+    drop(requests);
+
+    // Unknown properties are refused before anything is sent.
+    let refused = request(
+        &host,
+        |id| Request::SetProps { id, path: path.clone(), names: vec!["a.txt".into()], set: vec![("etag".into(), PropChange::Set(PropValue::Text("x".into())))], recurse: false },
+        None,
+    );
+    assert!(matches!(refused.last(), Some(Response::Error { code: Some(c), .. }) if c == code::INVALID_VALUE), "{refused:?}");
+}
+
+#[test]
+fn changes_objects_over_five_gib_by_copying_them_onto_themselves_in_parts() {
+    use xcmd_protocol::{PropChange, PropValue};
+    let s3 = FakeS3::new();
+    s3.put("large", b"large");
+    let host = s3.start();
+    let set = vec![("content_type".to_owned(), PropChange::Set(PropValue::Text("video/mp4".into())))];
+    let changed = request(&host, |id| Request::SetProps { id, path: "/@default/bucket".into(), names: vec!["large".into()], set, recurse: false }, None);
+    success(&changed);
+    let calls = s3.requests.lock().unwrap();
+    let create = calls
+        .iter()
+        .find(|(method, uri, _)| method == "POST" && uri.contains("uploads") && !uri.contains("uploadId="))
+        .expect("a multipart upload of the object onto itself");
+    assert!(create.1.starts_with("/bucket/large"));
+    assert_eq!(create.2.get("content-type").map(String::as_str), Some("video/mp4"));
+    let parts: Vec<_> = calls.iter().filter(|(method, uri, _)| method == "PUT" && uri.contains("partNumber=")).collect();
+    assert!(parts.len() > 1, "copied in parts");
+    assert!(parts.iter().all(|(_, _, headers)| headers.get("x-amz-copy-source-if-match") == Some(&etag(b"large"))));
+    // Completed only if it is still the object that was read.
+    assert!(calls.iter().any(|(method, uri, headers)| method == "POST"
+        && uri.contains("uploadId=")
+        && headers.get("if-match") == Some(&etag(b"large"))));
 }

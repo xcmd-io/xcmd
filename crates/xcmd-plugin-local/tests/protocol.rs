@@ -120,8 +120,8 @@ fn lists_a_directory_in_batches() {
     assert_eq!(host.info.name, "Local files");
     assert!(host.info.local, "its paths are local, so xcmd can open its files");
     let keys: Vec<&str> = host.info.columns.iter().map(|c| c.key.as_str()).collect();
-    assert_eq!(keys, ["name", "ext", "version", "size", "modified"]);
-    assert_eq!(host.info.value_slots(), vec![None, None, None, Some(0), Some(1)]);
+    assert_eq!(keys, ["name", "ext", "version", "size", "modified", "attrs"]);
+    assert_eq!(host.info.value_slots(), vec![None, None, None, Some(0), Some(1), Some(2)]);
 
     let id = host.next_id();
     // A messy spelling of the same folder: the plugin normalizes it.
@@ -147,7 +147,7 @@ fn lists_a_directory_in_batches() {
         .collect();
     assert_eq!(items.len(), 301);
     assert!(items.iter().any(|e| e.name == "sub" && e.is_dir()));
-    // Inline values by position: [size, modified]; folders have no size.
+    // Inline values by position: [size, modified, attrs]; folders have no size.
     assert!(items.iter().filter(|e| !e.is_dir()).all(|e| e.value(0) == &Value::Int(5) && e.value(1).as_i64().is_some()));
     assert!(items.iter().filter(|e| e.is_dir()).all(|e| e.value(0).is_null()));
     match resps.last().unwrap() {
@@ -965,4 +965,193 @@ fn reports_subfolder_sizes() {
     assert_eq!(subs.len(), 2, "capped");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------------ properties --
+
+// Only the Unix tests read properties back.
+#[cfg(unix)]
+fn props_of(host: &PluginHost, dir: &std::path::Path, names: &[&str]) -> Vec<xcmd_core::protocol::PropItem> {
+    let path = dir.to_str().unwrap().to_owned();
+    let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+    let resps = ask(host, |id| Request::Props { id, path, names });
+    assert!(matches!(resps.last(), Some(Response::Done { .. })), "{resps:?}");
+    // Later answers for an item complete earlier ones.
+    let mut out: Vec<xcmd_core::protocol::PropItem> = Vec::new();
+    for r in resps {
+        if let Response::Props { items, .. } = r {
+            for item in items {
+                match out.iter_mut().find(|o| o.name == item.name) {
+                    Some(o) => {
+                        for (k, v) in item.values {
+                            o.values.retain(|(ok, _)| *ok != k);
+                            o.values.push((k, v));
+                        }
+                    }
+                    None => out.push(item),
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn declares_properties() {
+    let host = start();
+    for o in [code_op::PROPS, code_op::SET_PROPS] {
+        assert!(host.info.supports(o), "{o}");
+    }
+    let keys: Vec<&str> = host.info.props.iter().map(|p| p.key.as_str()).collect();
+    for k in ["modified", "accessed", "created"] {
+        assert!(keys.contains(&k), "{k} in {keys:?}");
+    }
+    assert!(host.info.prop("modified").unwrap().editable());
+}
+
+#[cfg(unix)]
+#[test]
+fn reads_and_changes_unix_properties() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use xcmd_core::protocol::{ModeChange, ModeOp, PropChange, PropValue};
+
+    let dir = scratch("props");
+    std::fs::write(dir.join("a.txt"), b"a").unwrap();
+    std::fs::set_permissions(dir.join("a.txt"), std::fs::Permissions::from_mode(0o666)).unwrap();
+    std::os::unix::fs::symlink("a.txt", dir.join("link")).unwrap();
+    let host = start();
+    let path = dir.to_str().unwrap().to_owned();
+
+    let items = props_of(&host, &dir, &["a.txt", "link", "gone"]);
+    assert_eq!(items.len(), 2, "a vanished item has no properties");
+    let a = &items[0];
+    assert_eq!(a.get("mode"), Some(&PropValue::Int(0o666)));
+    let uid = std::fs::metadata(dir.join("a.txt")).unwrap().uid();
+    assert!(matches!(a.get("owner"), Some(PropValue::Principal { id, .. }) if *id == uid.to_string()));
+    assert!(a.get("modified").and_then(PropValue::as_f64).is_some());
+    let link = &items[1];
+    assert_eq!(link.get("target"), Some(&PropValue::Text("a.txt".into())));
+    assert_eq!(link.get("mode"), None, "a link has no mode of its own");
+
+    let link_mtime = std::fs::symlink_metadata(dir.join("link")).unwrap().mtime();
+    // Relative mode change, a date, and Accessed := each item's own Modified.
+    let set = vec![
+        ("mode".to_owned(), PropChange::Mode(ModeChange::same(ModeOp::Change { add: 0o100, remove: 0o022 }))),
+        ("modified".to_owned(), PropChange::Set(PropValue::Float(1_600_000_000.5))),
+        ("accessed".to_owned(), PropChange::From("modified".into())),
+    ];
+    let resps = run_answering(
+        &host,
+        |id| Request::SetProps { id, path: path.clone(), names: vec!["a.txt".into(), "link".into()], set, recurse: false },
+        no_questions,
+    );
+    assert!(matches!(resps.last(), Some(Response::Done { .. })), "{resps:?}");
+    assert_eq!(items_done(&resps), vec!["a.txt", "link"]);
+    // The new values come with the answer.
+    assert!(resps.iter().any(|r| matches!(r, Response::Props { items, .. }
+        if items[0].name == "a.txt" && items[0].get("mode") == Some(&PropValue::Int(0o744)))));
+    let m = std::fs::metadata(dir.join("a.txt")).unwrap();
+    assert_eq!(m.mode() & 0o7777, 0o744);
+    // The Attributes column (hidden at first) shows the permissions.
+    assert!(host.info.columns.iter().any(|c| c.key == "attrs" && !c.visible));
+    let listed = ask(&host, |id| Request::List { id, path: path.clone(), base: None });
+    let a_txt = listed.iter().find_map(|r| match r {
+        Response::Items { items, .. } => items.iter().find(|e| e.name == "a.txt").cloned(),
+        _ => None,
+    });
+    assert_eq!(a_txt.unwrap().values.get(2), Some(&xcmd_core::protocol::Value::Text("rwxr--r--".into())));
+    assert_eq!((m.mtime(), m.mtime_nsec()), (1_600_000_000, 500_000_000));
+    // From is the item's *own* Modified, as it was before the change; the
+    // link's own times change, not its target's.
+    let link_meta = std::fs::symlink_metadata(dir.join("link")).unwrap();
+    assert!(link_meta.file_type().is_symlink());
+    assert_eq!(link_meta.atime(), link_mtime);
+    assert_eq!(link_meta.mtime(), 1_600_000_000);
+
+    // Unknown properties and wrong values are refused before anything starts.
+    let resps = ask(&host, |id| Request::SetProps {
+        id,
+        path: path.clone(),
+        names: vec!["a.txt".into()],
+        set: vec![("nope".into(), PropChange::Set(PropValue::Bool(true)))],
+        recurse: false,
+    });
+    assert!(matches!(resps.last(), Some(Response::Error { code: Some(c), .. }) if c == code::INVALID_VALUE), "{resps:?}");
+    let resps = ask(&host, |id| Request::SetProps {
+        id,
+        path: path.clone(),
+        names: vec!["a.txt".into()],
+        set: vec![("group".into(), PropChange::Set(PropValue::Text("no-such-group-xcmd".into())))],
+        recurse: false,
+    });
+    assert!(matches!(resps.last(), Some(Response::Error { code: Some(c), .. }) if c == code::INVALID_VALUE), "{resps:?}");
+
+    // A group given by name is resolved (to our own group: always allowed).
+    let gid = m.gid();
+    let resps = ask(&host, |id| Request::Principals { id, path: path.clone(), kind: "group".into(), prefix: String::new() });
+    let groups = match &resps[0] {
+        Response::Principals { items, .. } => items.clone(),
+        other => panic!("{other:?}"),
+    };
+    if let Some(own) = groups.iter().find(|g| g.id == gid.to_string()) {
+        let name = own.name.clone().unwrap();
+        let resps = run_answering(
+            &host,
+            |id| Request::SetProps {
+                id,
+                path: path.clone(),
+                names: vec!["a.txt".into()],
+                set: vec![("group".into(), PropChange::Set(PropValue::Text(name)))],
+                recurse: false,
+            },
+            no_questions,
+        );
+        assert!(matches!(resps.last(), Some(Response::Done { .. })), "{resps:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn changes_modes_recursively_without_following_links() {
+    use std::os::unix::fs::PermissionsExt;
+    use xcmd_core::protocol::{ModeChange, ModeOp, PropChange};
+
+    let dir = scratch("props-r");
+    let outside = scratch("props-r-outside");
+    std::fs::create_dir_all(dir.join("t/sub")).unwrap();
+    std::fs::write(dir.join("t/plain.txt"), b"").unwrap();
+    std::fs::write(dir.join("t/sub/tool.sh"), b"").unwrap();
+    std::fs::write(outside.join("o.txt"), b"").unwrap();
+    std::fs::set_permissions(dir.join("t/plain.txt"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(dir.join("t/sub/tool.sh"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(outside.join("o.txt"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("t/out")).unwrap();
+    let host = start();
+
+    // 644 for files and 755 for folders, with execute only where it was (chmod X).
+    let change = ModeChange { files: ModeOp::Set(0o755), dirs: ModeOp::Set(0o755), x_only: true };
+    let path = dir.to_str().unwrap().to_owned();
+    let resps = run_answering(
+        &host,
+        |id| Request::SetProps {
+            id,
+            path,
+            names: vec!["t".into()],
+            set: vec![("mode".into(), PropChange::Mode(change))],
+            recurse: true,
+        },
+        no_questions,
+    );
+    assert!(matches!(resps.last(), Some(Response::Done { .. })), "{resps:?}");
+    let mode = |p: &std::path::Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode(&dir.join("t")), 0o755);
+    assert_eq!(mode(&dir.join("t/sub")), 0o755);
+    assert_eq!(mode(&dir.join("t/plain.txt")), 0o644);
+    assert_eq!(mode(&dir.join("t/sub/tool.sh")), 0o755);
+    assert_eq!(mode(&outside.join("o.txt")), 0o600, "links are not followed");
+    // t, plain.txt, sub, tool.sh, and the link itself.
+    assert_eq!(last_progress(&resps).0, 5);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
 }

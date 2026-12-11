@@ -68,6 +68,8 @@ struct Fixture {
     files: Arc<Mutex<BTreeMap<String, Option<Vec<u8>>>>>,
     /// Modification times set with `setstat` (others are 1).
     times: Arc<Mutex<BTreeMap<String, u32>>>,
+    /// Permission bits set with `setstat` (others are 755 and 644).
+    modes: Arc<Mutex<BTreeMap<String, u32>>>,
     passwords: Arc<AtomicUsize>,
     reads: Arc<AtomicUsize>,
     shell_commands: Arc<Mutex<Vec<String>>>,
@@ -314,6 +316,11 @@ impl Fs {
         if let Some(&mtime) = self.fixture.times.lock().unwrap().get(path) {
             attrs.mtime = Some(mtime);
         }
+        if let Some(&mode) = self.fixture.modes.lock().unwrap().get(path) {
+            attrs.permissions = attrs.permissions.map(|p| (p & !0o7777) | mode);
+        }
+        attrs.uid = Some(1000);
+        attrs.gid = Some(1000);
         attrs
     }
 }
@@ -489,6 +496,9 @@ impl russh_sftp::server::Handler for Fs {
         if !self.fixture.files.lock().unwrap().contains_key(&path) {
             return Err(StatusCode::NoSuchFile);
         }
+        if let Some(mode) = attrs.permissions {
+            self.fixture.modes.lock().unwrap().insert(path.clone(), mode & 0o7777);
+        }
         if let Some(mtime) = attrs.mtime {
             self.fixture.times.lock().unwrap().insert(path, mtime);
         }
@@ -536,6 +546,19 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             String::from_utf8_lossy(&output.stderr)
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
+        let props: Vec<_> = stdout
+            .lines()
+            .filter_map(|line| Response::from_line(line).ok())
+            .filter_map(|r| match r {
+                Response::Props { id: 92, items } => Some(items),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(props.len(), 1, "one answer, without the missing item");
+        assert_eq!(props[0].len(), 1);
+        assert_eq!(props[0][0].get("mode"), Some(&PropValue::Int(0o600)));
+        assert_eq!(props[0][0].get("modified"), Some(&PropValue::Int(1_400_000_000)));
+        assert!(matches!(props[0][0].get("owner"), Some(PropValue::Principal { id, .. }) if id == "1000"));
         if std::env::var_os("XCMD_TEST_NATIVE_SFTP").is_some() {
             assert!(stdout.contains("XCMD_NATIVE_SHELL_OK"));
         }
@@ -836,6 +859,26 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             code::UNSUPPORTED
         );
         session.sftp.rename("/copy", "/folder/copy").await.unwrap();
+        // Properties: exact modes for files and folders, inside the folder
+        // too, each folder after its contents.
+        let change = xcmd_protocol::ModeChange {
+            files: xcmd_protocol::ModeOp::Set(0o600),
+            dirs: xcmd_protocol::ModeOp::Set(0o700),
+            x_only: false,
+        };
+        let changes = check_changes(&[("mode".into(), PropChange::Mode(change))]).unwrap();
+        set_props(&session.sftp, 90, "/", &["folder".into()], &changes, true, &job).await.unwrap();
+        assert_eq!(fixture.modes.lock().unwrap().get("/folder"), Some(&0o700));
+        assert_eq!(fixture.modes.lock().unwrap().get("/folder/copy"), Some(&0o600));
+        // Times are only for the items themselves; names can't be looked up.
+        let changes = check_changes(&[("modified".into(), PropChange::Set(PropValue::Int(1_400_000_000)))]).unwrap();
+        set_props(&session.sftp, 91, "/folder", &["copy".into()], &changes, false, &job).await.unwrap();
+        assert_eq!(fixture.times.lock().unwrap().get("/folder/copy"), Some(&1_400_000_000));
+        assert_eq!(
+            check_changes(&[("owner".into(), PropChange::Set(PropValue::Text("root".into())))]).err().unwrap().code,
+            code::INVALID_VALUE
+        );
+        read_props(&session.sftp, 92, "/folder", &["copy".into(), "gone".into()], &job).await.unwrap();
         delete_tree(&session.sftp, "/folder".into(), &job)
             .await
             .unwrap();

@@ -128,6 +128,14 @@ pub enum CommandId {
     /// Undoes batch n of the rename log, newest first (commands generated
     /// from the log).
     UndoMultiRenameBatch(usize),
+    /// The Properties window of the selected items (Alt+Enter).
+    Properties,
+    /// The Properties window, on its Attributes or Permissions tab.
+    ChangeAttributes,
+    /// The system's own Properties window of the item (Windows).
+    OpenSystemProperties,
+    /// Puts back what the last change of properties replaced (Ctrl+Z).
+    UndoProperties,
     SwapPanels,
     MirrorPanel,
     NewTab,
@@ -203,7 +211,8 @@ impl Command {
             | C::Bookmarks | C::ToggleBookmark | C::DrivesLeft | C::DrivesRight => 0,
             C::Copy | C::Move | C::CopyHere | C::MoveHere | C::Pack | C::CalcSizes | C::CopyToClipboard
             | C::CutToClipboard | C::Paste | C::Edit | C::EditNew | C::NewFolder | C::Rename | C::MultiRename
-            | C::UndoMultiRename | C::Delete | C::DeletePermanently => 1,
+            | C::UndoMultiRename | C::Delete | C::DeletePermanently | C::Properties | C::ChangeAttributes
+            | C::OpenSystemProperties | C::UndoProperties => 1,
             C::SelectAll | C::DeselectAll | C::InvertSelection | C::SelectPattern | C::DeselectPattern => 2,
             C::Search | C::RegexSearch | C::Filter | C::ClearFilter | C::FindFiles | C::RevealItem => 3,
             C::NewTab | C::OpenInNewTab | C::CloseTab | C::ReopenTab | C::NextTab | C::PrevTab | C::MoveTabLeft
@@ -289,6 +298,10 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::Rename, title: "Rename…", keys: "F2" },
     Command { id: CommandId::MultiRename, title: "Multi-rename…", keys: "Ctrl+M" },
     Command { id: CommandId::UndoMultiRename, title: "Undo last multi-rename…", keys: "Ctrl+Shift+M" },
+    Command { id: CommandId::Properties, title: "Properties…", keys: "Alt+Enter" },
+    Command { id: CommandId::ChangeAttributes, title: "Change attributes…", keys: "" },
+    Command { id: CommandId::OpenSystemProperties, title: "Open system properties", keys: "" },
+    Command { id: CommandId::UndoProperties, title: "Undo last property change", keys: "Ctrl+Z" },
     Command { id: CommandId::Delete, title: "Delete (to the Recycle Bin / Trash)…", keys: "F8, Del" },
     Command { id: CommandId::DeletePermanently, title: "Delete permanently…", keys: "Shift+F8, Shift+Del" },
     Command { id: CommandId::SelectAll, title: "Select all", keys: "Ctrl+A" },

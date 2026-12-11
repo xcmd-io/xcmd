@@ -8798,6 +8798,7 @@ name = "xcmd-plugin-local"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "libc",
  "tempfile",
  "xcmd-core",
  "xcmd-protocol",

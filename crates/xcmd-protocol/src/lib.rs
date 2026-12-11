@@ -9,6 +9,9 @@
 
 pub mod container_range;
 pub mod json;
+pub mod props;
+
+pub use props::{group, mode_text, ModeChange, ModeOp, Principal, PropChange, PropDecl, PropItem, PropType, PropValue};
 
 use json::{write_string, Json};
 use std::collections::{BTreeMap, HashSet};
@@ -33,6 +36,10 @@ pub mod code {
     pub const EXISTS: &str = "exists";
     /// The name is not allowed by the plugin (see [`NameRules`](super::NameRules)).
     pub const INVALID_NAME: &str = "invalid_name";
+    /// `set_props`: the change needs rights the user doesn't have.
+    pub const NOT_PERMITTED: &str = "not_permitted";
+    /// `set_props`: a value the plugin refuses (bad date, unknown choice).
+    pub const INVALID_VALUE: &str = "invalid_value";
 }
 
 /// Names of the optional operations a plugin can list in `hello`'s `ops`.
@@ -48,6 +55,9 @@ pub mod op {
     pub const WRITE_COMPARE: &str = "write_compare";
     /// Rewrite a mounted container using streamed inputs and output.
     pub const CONTAINER_REWRITE: &str = "container_rewrite";
+    /// `container_rewrite` takes `set_meta` changes (times, permissions,
+    /// hidden of existing entries).
+    pub const CONTAINER_META: &str = "container_meta";
     /// Remove a file only if its revision matches, and remove empty folders.
     pub const REMOVE_IF_REVISION: &str = "remove_if_revision";
     /// Create a folder (`mkdir`).
@@ -77,6 +87,12 @@ pub mod op {
     /// Set modification times: honor `mtime` in `write_begin`, and
     /// `set_mtime` for existing items (folders, after their contents).
     pub const MTIME: &str = "mtime";
+    /// Read the properties it declares in `hello` (`props`).
+    pub const PROPS: &str = "props";
+    /// Change editable properties (`set_props`, a long operation).
+    pub const SET_PROPS: &str = "set_props";
+    /// List users and groups for owner fields (`principals`).
+    pub const PRINCIPALS: &str = "principals";
 }
 
 /// Which subfolder totals a `size` request asks for (`"subfolders":true`):
@@ -850,6 +866,8 @@ pub struct PluginInfo {
     pub local: bool,
     /// Present when the plugin can mount files as containers.
     pub container: Option<ContainerRules>,
+    /// The properties it can tell about items (with `props`), in display order.
+    pub props: Vec<PropDecl>,
 }
 
 impl PluginInfo {
@@ -858,13 +876,18 @@ impl PluginInfo {
         self.ops.iter().any(|o| o == op)
     }
 
-    /// Index into `Entry::values` for each column (None for derived and lazy ones).
+    /// The declaration of property `key`.
+    pub fn prop(&self, key: &str) -> Option<&PropDecl> {
+        self.props.iter().find(|p| p.key == key)
+    }
+
     /// The columns of folder `path`: its top level's (`""`), if it has its
     /// own, else `columns`.
     pub fn columns_of(&self, path: &str) -> &[ColumnDef] {
         if path.is_empty() && !self.root_columns.is_empty() { &self.root_columns } else { &self.columns }
     }
 
+    /// Index into `Entry::values` for each column (None for derived and lazy ones).
     pub fn value_slots(&self) -> Vec<Option<usize>> {
         let mut next = 0;
         self.columns
@@ -958,6 +981,9 @@ pub enum ContainerChange {
     Copy { from: String, to: String },
     AddFile { path: String, input: u64, meta: EntryMeta },
     ReplaceFile { path: String, input: u64, expected: u64 },
+    /// Changes what an existing entry keeps besides its bytes; with
+    /// `recurse`, of everything inside a folder too. What is None stays.
+    SetMeta { path: String, mtime: Option<i64>, mode: Option<ModeChange>, hidden: Option<bool>, recurse: bool },
 }
 
 impl ContainerChange {
@@ -979,6 +1005,15 @@ impl ContainerChange {
                 o.str("op", "replace_file"); o.str("path", path);
                 o.int("input", *input as i64); o.int("expected", *expected as i64);
             }
+            Self::SetMeta { path, mtime, mode, hidden, recurse } => {
+                o.str("op", "set_meta"); o.str("path", path);
+                if let Some(mtime) = mtime { o.int("mtime", *mtime); }
+                if let Some(mode) = mode {
+                    PropChange::Mode(*mode).write_json(o.key("mode"));
+                }
+                if let Some(hidden) = hidden { o.raw("hidden", if *hidden { "true" } else { "false" }); }
+                o.raw("recurse", if *recurse { "true" } else { "false" });
+            }
         }
         *out = o.finish();
     }
@@ -999,6 +1034,22 @@ impl ContainerChange {
             "copy" => Self::Copy { from: s("from")?, to: s("to")? },
             "add_file" => Self::AddFile { path: s("path")?, input: n("input")?, meta: EntryMeta::from_json(v)? },
             "replace_file" => Self::ReplaceFile { path: s("path")?, input: n("input")?, expected: n("expected")? },
+            "set_meta" => Self::SetMeta {
+                path: s("path")?,
+                mtime: match v.get("mtime") {
+                    None => None,
+                    Some(m) => Some(m.as_i64().ok_or("invalid container change mtime")?),
+                },
+                mode: match v.get("mode") {
+                    None => None,
+                    Some(m) => match PropChange::from_json(m)? {
+                        PropChange::Mode(m) => Some(m),
+                        _ => return Err("invalid container change mode".into()),
+                    },
+                },
+                hidden: v.get("hidden").and_then(Json::as_bool),
+                recurse: v.get("recurse").and_then(Json::as_bool).unwrap_or(false),
+            },
             _ => return Err("unknown container change".into()),
         })
     }
@@ -1107,6 +1158,13 @@ pub enum Request {
     /// sets an item's modification time (seconds since the Unix epoch).
     /// Answered with `done`. Requires [`op::MTIME`].
     SetMtime { id: u64, path: String, mtime: i64 },
+    /// The properties of items of folder `path`.
+    Props { id: u64, path: String, names: Vec<String> },
+    /// Change properties of items (and, with `recurse`, of everything inside
+    /// the named folders). A long operation.
+    SetProps { id: u64, path: String, names: Vec<String>, set: Vec<(String, PropChange)>, recurse: bool },
+    /// Users (`kind` `user`) or groups (`group`) whose name starts with `prefix`.
+    Principals { id: u64, path: String, kind: String, prefix: String },
     /// Any op this version does not know; plugins answer with an `error`.
     Unknown { id: u64, op: String },
 }
@@ -1146,6 +1204,9 @@ impl Request {
             | Request::RemoveIfRevision { id, .. }
             | Request::RemoveEmptyDir { id, .. }
             | Request::SetMtime { id, .. }
+            | Request::Props { id, .. }
+            | Request::SetProps { id, .. }
+            | Request::Principals { id, .. }
             | Request::Unknown { id, .. } => id,
         }
     }
@@ -1361,6 +1422,24 @@ impl Request {
                 o.str("path", path);
                 o.int("mtime", *mtime);
             }
+            Request::Props { path, names, .. } => {
+                o.str("op", "props");
+                o.str("path", path);
+                o.str_array("names", names);
+            }
+            Request::SetProps { path, names, set, recurse, .. } => {
+                o.str("op", "set_props");
+                o.str("path", path);
+                o.str_array("names", names);
+                props::write_changes(o.key("set"), set);
+                o.raw("recurse", if *recurse { "true" } else { "false" });
+            }
+            Request::Principals { path, kind, prefix, .. } => {
+                o.str("op", "principals");
+                o.str("path", path);
+                o.str("kind", kind);
+                o.str("prefix", prefix);
+            }
             Request::Unknown { op, .. } => {
                 o.str("op", op);
             }
@@ -1556,6 +1635,20 @@ impl Request {
                 path: s("path").ok_or("missing \"path\"")?,
                 mtime: v.get("mtime").and_then(Json::as_i64).ok_or("invalid \"mtime\"")?,
             },
+            "props" => Request::Props { id, path: s("path").ok_or("missing \"path\"")?, names: str_array(v.get("names")) },
+            "set_props" => Request::SetProps {
+                id,
+                path: s("path").ok_or("missing \"path\"")?,
+                names: str_array(v.get("names")),
+                set: props::read_changes(v.get("set"))?,
+                recurse: v.get("recurse").and_then(Json::as_bool).unwrap_or(false),
+            },
+            "principals" => Request::Principals {
+                id,
+                path: s("path").unwrap_or_default(),
+                kind: s("kind").unwrap_or_else(|| "user".into()),
+                prefix: s("prefix").unwrap_or_default(),
+            },
             other => Request::Unknown { id, op: other.to_owned() },
         })
     }
@@ -1649,6 +1742,11 @@ pub enum Response {
     Data { id: u64, size: u64, revision: String, data: String },
     /// A staged write is ready for its next chunk at `offset`.
     WriteReady { id: u64, offset: u64 },
+    /// Property values of items (answer to `props`; from `set_props`, the
+    /// new values of each finished named item).
+    Props { id: u64, items: Vec<PropItem> },
+    /// Answer to `principals`.
+    Principals { id: u64, items: Vec<Principal> },
     /// `{"id":1,"type":"error","code":"access_denied","message":"Access denied"}`
     /// — ends a request. `code` is optional, see [`code`].
     Error { id: u64, message: String, code: Option<String> },
@@ -1687,6 +1785,8 @@ impl Response {
             | Response::SubSize { id, .. }
             | Response::Data { id, .. }
             | Response::WriteReady { id, .. }
+            | Response::Props { id, .. }
+            | Response::Principals { id, .. }
             | Response::Error { id, .. } => id,
         }
     }
@@ -1762,6 +1862,17 @@ impl Response {
                     c.write_json(out);
                 }
                 out.push(']');
+                if !info.props.is_empty() {
+                    let out = o.key("props");
+                    out.push('[');
+                    for (i, p) in info.props.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        p.write_json(out);
+                    }
+                    out.push(']');
+                }
                 if !info.root_columns.is_empty() {
                     let out = o.key("root_columns");
                     out.push('[');
@@ -1960,6 +2071,22 @@ impl Response {
                 o.str("type", "write_ready");
                 o.int("offset", *offset as i64);
             }
+            Response::Props { items, .. } => {
+                o.str("type", "props");
+                props::write_items(o.key("items"), items);
+            }
+            Response::Principals { items, .. } => {
+                o.str("type", "principals");
+                let out = o.key("items");
+                out.push('[');
+                for (i, p) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    PropValue::Principal { id: p.id.clone(), name: p.name.clone() }.write_json(out);
+                }
+                out.push(']');
+            }
             Response::Error { message, code, .. } => {
                 o.str("type", "error");
                 if let Some(c) = code {
@@ -2036,6 +2163,13 @@ impl Response {
                         .unwrap_or_default()
                         .iter()
                         .filter_map(ColumnDef::from_json)
+                        .collect(),
+                    props: v
+                        .get("props")
+                        .and_then(Json::as_array)
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(PropDecl::from_json)
                         .collect(),
                 }),
             },
@@ -2183,6 +2317,20 @@ impl Response {
                 path: s("path"),
                 items: v.get("items").and_then(Json::as_array).unwrap_or_default().iter().filter_map(Root::from_json).collect(),
                 actions: v.get("actions").and_then(Json::as_array).unwrap_or_default().iter().filter_map(RootAction::from_json).collect(),
+            },
+            "props" => Response::Props { id, items: props::read_items(v.get("items")) },
+            "principals" => Response::Principals {
+                id,
+                items: v
+                    .get("items")
+                    .and_then(Json::as_array)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|p| match PropValue::from_json(p) {
+                        PropValue::Principal { id, name } => Some(Principal { id, name }),
+                        _ => None,
+                    })
+                    .collect(),
             },
             "error" => Response::Error {
                 id,
@@ -2337,6 +2485,14 @@ mod tests {
                 ContainerChange::Copy { from: "c".into(), to: "d".into() },
                 ContainerChange::AddFile { path: "f".into(), input: 0, meta: EntryMeta::default() },
                 ContainerChange::ReplaceFile { path: "g".into(), input: 0, expected: 1 },
+                ContainerChange::SetMeta {
+                    path: "h".into(),
+                    mtime: Some(-5),
+                    mode: Some(ModeChange::same(ModeOp::Change { add: 0o100, remove: 0o002 })),
+                    hidden: Some(false),
+                    recurse: true,
+                },
+                ContainerChange::SetMeta { path: "i".into(), mtime: None, mode: None, hidden: None, recurse: false },
             ] },
             Request::ContainerBegin {
                 id: 22,
@@ -2353,6 +2509,19 @@ mod tests {
             Request::RemoveIfRevision { id: 14, path: "/bucket/file".into(), revision: "\"etag\"".into() },
             Request::RemoveEmptyDir { id: 15, path: "/bucket/folder".into() },
             Request::SetMtime { id: 16, path: "/a/dir".into(), mtime: 1_700_000_000 },
+            Request::Props { id: 17, path: "/a".into(), names: vec!["b".into()] },
+            Request::SetProps {
+                id: 18,
+                path: "/a".into(),
+                names: vec!["b".into(), "c".into()],
+                set: vec![
+                    ("readonly".into(), PropChange::Set(PropValue::Bool(true))),
+                    ("mode".into(), PropChange::Mode(ModeChange::same(ModeOp::Change { add: 0o100, remove: 0o002 }))),
+                    ("created".into(), PropChange::From("modified".into())),
+                ],
+                recurse: true,
+            },
+            Request::Principals { id: 19, path: "/a".into(), kind: "group".into(), prefix: "ww".into() },
             Request::Copy {
                 id: 8,
                 path: "C:\\a".into(),
@@ -2469,6 +2638,7 @@ mod tests {
             Response::Hello {
                 id: 0,
                 info: Box::new(PluginInfo {
+                    props: Vec::new(),
                     root_columns: vec![
                         ColumnDef::new("name", "Name", ColumnType::Name),
                         ColumnDef { width: Some(80.0), lazy: true, folders: true, ..ColumnDef::new("free", "Free", ColumnType::Size) },
@@ -2581,6 +2751,20 @@ mod tests {
             Response::Size { id: 10, name: "a b".into(), bytes: 0, files: 0, folders: 0, complete: false, partial: false },
             Response::Size { id: 10, name: "c".into(), bytes: 1, files: 1, folders: 0, complete: true, partial: true },
             Response::SubSize { id: 10, path: "/x/src/util".into(), bytes: 4096, files: 2, folders: 0 },
+            Response::Props {
+                id: 11,
+                items: vec![PropItem {
+                    name: "a".into(),
+                    values: vec![
+                        ("readonly".into(), PropValue::Bool(false)),
+                        ("mode".into(), PropValue::Int(0o644)),
+                        ("owner".into(), PropValue::Principal { id: "501".into(), name: Some("me".into()) }),
+                        ("tags".into(), PropValue::Map([("env".to_owned(), "prod".to_owned())].into())),
+                        ("x".into(), PropValue::Null),
+                    ],
+                }],
+            },
+            Response::Principals { id: 12, items: vec![Principal { id: "33".into(), name: Some("www-data".into()) }] },
             Response::Error { id: 1, message: "Folder not found".into(), code: Some(code::NOT_FOUND.into()) },
         ];
         for r in resps {
@@ -2769,6 +2953,7 @@ mod tests {
     #[test]
     fn value_slots_skip_derived_and_lazy_columns() {
         let info = PluginInfo {
+            props: Vec::new(),
             root_columns: Vec::new(),
             name: "p".into(),
             version: None,

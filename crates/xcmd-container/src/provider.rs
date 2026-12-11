@@ -12,8 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use xcmd_protocol::{
-    code, ContainerChange, ContainerOptions, Entry, Kind, PluginInfo, Request, Response, Value,
-    MAX_READ_BYTES,
+    code, group, ContainerChange, ContainerOptions, Entry, Kind, PluginInfo, PropDecl, PropItem, PropType, PropValue,
+    Request, Response, Value, MAX_READ_BYTES,
 };
 
 const BATCH_SIZE: usize = 256;
@@ -62,6 +62,54 @@ pub struct ArchiveEntry<'a> {
     pub size: u64,
     pub link: bool,
     pub readable: bool,
+    /// Modification time, Unix seconds, if the format stores one.
+    pub mtime: Option<i64>,
+    /// Unix permission bits, if stored.
+    pub mode: Option<u32>,
+    /// The MS-DOS hidden attribute, if the format has it.
+    pub hidden: Option<bool>,
+}
+
+/// The properties of archive entries (`props`), for a provider's `hello`:
+/// Modified, and Permissions and Hidden where the format has them;
+/// editable (with `set_meta`) when `edit`.
+pub fn props_decls(edit: bool, mode: bool, hidden: bool) -> Vec<PropDecl> {
+    let editable = |d: PropDecl| if edit { d.recurse() } else { d };
+    let mut d = vec![editable(PropDecl::new("modified", "Modified", PropType::DateTime, group::TIMES))];
+    if mode {
+        d.push(editable(PropDecl::new("mode", "Permissions", PropType::Mode, group::PERMISSIONS)));
+    }
+    if hidden {
+        d.push(editable(PropDecl::new("hidden", "Hidden", PropType::Flag, group::ATTRIBUTES)));
+    }
+    d
+}
+
+/// Answers `props` from the entries' own values.
+fn props<A: ContainerArchive>(archive: &A, id: u64, path: &str, names: &[String], send: &impl Fn(Response)) -> io::Result<()> {
+    let dir = normalize(path, None)?;
+    let dir = dir.trim_start_matches('/');
+    let mut items = Vec::new();
+    for name in names {
+        let full = if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
+        let Some(entry) = archive.entry(&full) else { continue };
+        let mut values = Vec::new();
+        if let Some(t) = entry.mtime {
+            values.push(("modified".to_owned(), PropValue::Int(t)));
+        }
+        if let Some(m) = entry.mode {
+            values.push(("mode".to_owned(), PropValue::Int(i64::from(m & 0o7777))));
+        }
+        if let Some(h) = entry.hidden {
+            values.push(("hidden".to_owned(), PropValue::Bool(h)));
+        }
+        items.push(PropItem { name: name.clone(), values });
+    }
+    if !items.is_empty() {
+        send(Response::Props { id, items });
+    }
+    send(done(id, None, None));
+    Ok(())
 }
 
 pub trait ContainerArchive: Send + Sync + 'static {
@@ -695,6 +743,11 @@ where
                     }
                     Some(_) => send(done(id, None, None)),
                     None => send(Response::error(id, code::INVALID_PATH, "No container rewrite")),
+                }
+            }
+            Request::Props { id, ref path, ref names } => {
+                if let Err(failure) = props(archive.as_ref(), id, path, names, &send) {
+                    send(error(id, failure));
                 }
             }
             Request::List { .. } | Request::Read { .. } => {

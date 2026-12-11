@@ -673,3 +673,52 @@ fn remote_moves_without_conditional_removal_fail_before_copying() {
     );
     assert!(!local.path().join("file.txt").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn properties_form_changes_permissions_and_asks_before_changing_inside_folders() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::write(dir.join("a.txt"), b"a").unwrap();
+    std::fs::set_permissions(dir.join("a.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::create_dir(dir.join("f")).unwrap();
+    std::fs::set_permissions(dir.join("f"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(dir.join("f").join("x.sh"), b"x").unwrap();
+    std::fs::set_permissions(dir.join("f").join("x.sh"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    let mut app = app::App::with_hosts(vec![local_host(dir)], String::new()).unwrap();
+    idle(&mut app);
+
+    // One file: its permissions in a field, applied at once.
+    select(&mut app, 0, "a.txt");
+    key(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+    wait_for(&mut app, |app| app.forms.front().is_some_and(|f| f.title == "Properties"));
+    let form = app.forms.front().unwrap();
+    assert!(form.message.contains("rw-r--r-- (644)"), "{}", form.message);
+    let field = form.fields.iter().position(|f| f.key == "mode").unwrap();
+    replace_field(&mut app, field, "600");
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    idle(&mut app);
+    assert_eq!(mode(&dir.join("a.txt")), 0o600);
+
+    // A folder and what is inside: asked once more first.
+    select(&mut app, 0, "f");
+    key(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+    wait_for(&mut app, |app| app.forms.front().is_some_and(|f| f.title == "Properties"));
+    let form = app.forms.front().unwrap();
+    let field = form.fields.iter().position(|f| f.key == "mode").unwrap();
+    let inside = form.fields.iter().position(|f| f.key == "#inside").unwrap();
+    replace_field(&mut app, field, "g+w");
+    replace_field(&mut app, inside, "yes");
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_for(&mut app, |app| app.forms.front().is_some_and(|f| f.title == "Change properties"));
+    assert!(app.forms.front().unwrap().message.contains("can't be undone"));
+    assert_eq!(mode(&dir.join("f").join("x.sh")), 0o700, "nothing changed before the answer");
+    app.forms.front_mut().unwrap().focus = 0;
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    idle(&mut app);
+    assert_eq!(mode(&dir.join("f").join("x.sh")), 0o720);
+    assert_eq!(mode(&dir.join("f")), 0o775);
+    assert!(app.message.contains("Properties completed"), "{}", app.message);
+}

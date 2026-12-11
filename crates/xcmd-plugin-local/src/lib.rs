@@ -14,6 +14,7 @@ mod renames;
 mod roots;
 mod size;
 mod pe;
+mod props;
 pub mod trash;
 mod transfer;
 
@@ -120,6 +121,17 @@ pub fn run() {
                     answers.lock().unwrap().remove(&id);
                 })
             }
+            Request::Props { id, path, names } => spawn_job(&jobs, id, move |cancel| props::props(id, &path, &names, cancel)),
+            Request::SetProps { id, path, names, set, recurse } => {
+                let (tx, rx) = mpsc::channel();
+                answers.lock().unwrap().insert(id, tx);
+                let answers = answers.clone();
+                spawn_job(&jobs, id, move |cancel| {
+                    props::set_props(id, &path, &names, &set, recurse, cancel, rx);
+                    answers.lock().unwrap().remove(&id);
+                })
+            }
+            Request::Principals { id, kind, prefix, .. } => spawn_job(&jobs, id, move |_| props::principals(id, &kind, &prefix)),
             Request::Answer { target, q, choice, all, .. } => {
                 if let Some(tx) = answers.lock().unwrap().get(&target) {
                     let _ = tx.send((q, choice, all));
@@ -232,6 +244,7 @@ fn spawn_job(jobs: &Jobs, id: u64, f: impl FnOnce(&AtomicBool) + Send + 'static)
 
 pub fn info() -> PluginInfo {
     PluginInfo {
+        props: props::decls(),
         root_columns: roots::columns(),
         name: "Local files".into(),
         version: Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into()),
@@ -241,7 +254,11 @@ pub fn info() -> PluginInfo {
         root_name: Some("Drives".into()),
         root_icon: Some(xcmd_protocol::root_icon::DRIVE.into()),
         columns: columns(),
-        ops: [op::MKDIR, op::RENAME, op::RENAMES, op::DELETE, op::TRASH, op::COPY, op::MOVE, op::ROOTS, op::SIZE, op::SIZE_SUBFOLDERS, op::WRITE_COMPARE].map(String::from).to_vec(),
+        ops: [op::MKDIR, op::RENAME, op::RENAMES, op::DELETE, op::TRASH, op::COPY, op::MOVE, op::ROOTS, op::SIZE, op::SIZE_SUBFOLDERS, op::WRITE_COMPARE]
+            .iter()
+            .chain(props::ops())
+            .map(|o| o.to_string())
+            .collect(),
         names: name_rules(),
         local: true,
         container: None,
@@ -269,8 +286,8 @@ pub fn name_rules() -> NameRules {
 }
 
 /// Name, Ext, Version (only for executables, read on demand; hidden at
-/// first), Size, Modified.
-/// Items carry the inline ones positionally: `[size, modified]`.
+/// first), Size, Modified, Attributes (hidden at first).
+/// Items carry the inline ones positionally: `[size, modified, attrs]`.
 pub fn columns() -> Vec<ColumnDef> {
     vec![
         ColumnDef::new("name", "Name", ColumnType::Name),
@@ -285,7 +302,35 @@ pub fn columns() -> Vec<ColumnDef> {
         },
         ColumnDef { width: Some(72.0), ..ColumnDef::new("size", "Size", ColumnType::Size) },
         ColumnDef { width: Some(118.0), ..ColumnDef::new("modified", "Modified", ColumnType::DateTime) },
+        // `rahs` on Windows, `rwxr-xr-x` elsewhere; shown when the user wants it.
+        ColumnDef {
+            width: Some(if cfg!(windows) { 48.0 } else { 84.0 }),
+            visible: false,
+            ..ColumnDef::new("attrs", "Attributes", ColumnType::Text)
+        },
     ]
+}
+
+/// The Attributes column: Read-only, Archive, Hidden and System as
+/// `rahs` (a dash for each that is off) on Windows; the permissions as
+/// `rwxr-xr-x` elsewhere.
+fn attrs_text(m: &fs::Metadata) -> String {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let a = m.file_attributes();
+        [(0x1, 'r'), (0x20, 'a'), (0x2, 'h'), (0x4, 's')].iter().map(|&(bit, c)| if a & bit != 0 { c } else { '-' }).collect()
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        xcmd_protocol::mode_text(m.mode() & 0o7777)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = m;
+        String::new()
+    }
 }
 
 fn home_dir() -> String {
@@ -447,19 +492,20 @@ fn entry_at(dir: &Path, name: &str) -> io::Result<Entry> {
 
 /// `meta` describes the target for links; `dir_hint` is used if it failed.
 fn make_entry(name: String, link: bool, meta: io::Result<fs::Metadata>, dir_hint: bool) -> Entry {
-    let (kind, size, mtime, attr_hidden) = match &meta {
+    let (kind, size, mtime, attr_hidden, attrs) = match &meta {
         Ok(m) => (
             if m.is_dir() { Kind::Dir } else { Kind::File },
             if m.is_dir() { 0 } else { m.len() },
             m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64),
             is_hidden_attr(m),
+            Value::Text(attrs_text(m)),
         ),
-        Err(_) => (if dir_hint { Kind::Dir } else { Kind::File }, 0, None, false),
+        Err(_) => (if dir_hint { Kind::Dir } else { Kind::File }, 0, None, false, Value::Null),
     };
     let hidden = attr_hidden || (cfg!(unix) && name.starts_with('.'));
     let size = if kind == Kind::Dir { Value::Null } else { Value::Int(size as i64) };
     let modified = mtime.map_or(Value::Null, Value::Int);
-    Entry { name, kind, hidden, link, values: vec![size, modified] }
+    Entry { name, kind, hidden, link, values: vec![size, modified, attrs] }
 }
 
 #[cfg(windows)]

@@ -1708,6 +1708,14 @@ impl Panel {
         for (c, cell) in cells.iter().enumerate() {
             let r = hit(c);
             let resp = ui.interact(r, ui.scope_id().with(("xcmd-col", idx, c)), CLICK);
+            // A name cut short (a narrow column): the whole of it when hovered.
+            let arrow = if cell.sortable && self.sort.column == cell.key { 13.0 } else { 0.0 };
+            let full_w = ui.fonts_mut(|f| f.layout_no_wrap(cell.label.clone(), FontId::proportional(12.0), theme.text).size().x);
+            let resp = if full_w > (cell.x1 - cell.x0 - arrow).max(8.0) + 0.5 && moving.is_none() && self.col_drag.is_none() {
+                resp.on_hover_text(&cell.label)
+            } else {
+                resp
+            };
             let floating = moving.is_some_and(|(from, _, _)| from == c);
             if !floating {
                 let dx = if moving.is_some() {
@@ -2658,7 +2666,7 @@ fn cell_text(cell: &Cell, row: &Row, columns: &Columns, show_ext: bool) -> Strin
 }
 
 /// Plugins send raw values; the app formats them, the same for every plugin.
-fn format_value(kind: ColumnType, v: &Value) -> String {
+pub(crate) fn format_value(kind: ColumnType, v: &Value) -> String {
     match (kind, v) {
         (_, Value::Null) => String::new(),
         (ColumnType::Size, v) => v.as_i64().map(|b| fmt::size(b.max(0) as u64)).unwrap_or_default(),

@@ -78,6 +78,7 @@ struct Archive<C> {
 
 fn info<C: Codec>() -> PluginInfo {
     PluginInfo {
+        props: xcmd_container::props_decls(true, true, false),
         root_columns: Vec::new(),
         name: C::NAME.into(),
         version: Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into()),
@@ -91,7 +92,7 @@ fn info<C: Codec>() -> PluginInfo {
             ColumnDef::new("ext", "Ext", ColumnType::Ext),
             ColumnDef::new("size", "Size", ColumnType::Size),
         ],
-        ops: vec![op::READ.into(), op::CONTAINER_REWRITE.into()],
+        ops: vec![op::READ.into(), op::CONTAINER_REWRITE.into(), op::PROPS.into(), op::CONTAINER_META.into()],
         names: NameRules::basic("/"),
         local: false,
         container: Some(ContainerRules {
@@ -166,6 +167,9 @@ impl<C: Codec> ContainerArchive for Archive<C> {
                     size: *size,
                     link: false,
                     readable: true,
+                    mtime: None,
+                    mode: None,
+                    hidden: None,
                 }))
             }
             Content::Single { .. } | Content::NewSingle { .. } => Box::new(std::iter::empty()),
@@ -181,6 +185,9 @@ impl<C: Codec> ContainerArchive for Archive<C> {
                 size: *size,
                 link: false,
                 readable: true,
+                mtime: None,
+                mode: None,
+                hidden: None,
             }),
             Content::Single { .. } | Content::NewSingle { .. } => None,
         }
@@ -248,6 +255,12 @@ impl<C: Codec> Archive<C> {
                         "A compressed stream must contain one file",
                     )
                 })?;
+                if entry.changed.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "A compressed file keeps no time or permissions of its own to change",
+                    ));
+                }
                 if entries.next().is_some() || entry.path != *name || entry.directory {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
