@@ -51,7 +51,7 @@ impl Channel {
     }
     fn parse(s: &str) -> Option<Self> {
         match s {
-            "release" | "stable" => Some(Self::Release),
+            "release" => Some(Self::Release),
             "prerelease" => Some(Self::Prerelease),
             _ => None,
         }
@@ -315,10 +315,34 @@ fn config_write(exe: &Path, values: &toml::Table, expected: Option<Channel>) -> 
                 }
             }
         }
-        updates.insert(key, toml::Value::Table(values.clone()));
+        let mut values = values.clone();
+        values.insert("exe".into(), exe.to_string_lossy().into_owned().into());
+        updates.insert(key.clone(), toml::Value::Table(values));
+        prune(updates, &key, now());
         Ok(())
     })
     .map_err(|e| format!("Cannot save update settings: {e}"))
+}
+
+/// How long an installation's update settings are kept after its
+/// executable is gone and it stopped checking.
+const KEEP_GONE: u64 = 30 * INTERVAL;
+
+/// Drops the update settings of other installations (`keep` is this one's
+/// key) whose executable is gone and which haven't checked for
+/// [`KEEP_GONE`]. An entry from before `exe` was saved counts as gone, so
+/// it goes once it hasn't checked for that long. A missing executable alone
+/// isn't enough: it may be on a drive that isn't connected right now.
+fn prune(updates: &mut toml::Table, keep: &str, now: u64) {
+    updates.retain(|key, value| {
+        if key == keep {
+            return true;
+        }
+        let Some(entry) = value.as_table() else { return false };
+        let exists = entry.get("exe").and_then(toml::Value::as_str).is_some_and(|exe| Path::new(exe).exists());
+        let checked = entry.get("checked").and_then(toml::Value::as_integer).and_then(|n| u64::try_from(n).ok()).unwrap_or(0);
+        exists || now.saturating_sub(checked) < KEEP_GONE
+    });
 }
 
 enum Event {
@@ -1359,6 +1383,36 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn update_settings_of_installations_long_gone_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("xcmd.exe");
+        std::fs::write(&here, b"").unwrap();
+        let gone = dir.path().join("gone").join("xcmd.exe");
+        let now = 100 * INTERVAL;
+        let entry = |exe: Option<&Path>, checked: u64| {
+            let mut t = toml::Table::new();
+            if let Some(exe) = exe {
+                t.insert("exe".into(), exe.to_string_lossy().into_owned().into());
+            }
+            t.insert("checked".into(), (checked as i64).into());
+            toml::Value::Table(t)
+        };
+        let mut updates = toml::Table::new();
+        updates.insert("this".into(), entry(Some(&gone), 0));
+        updates.insert("present".into(), entry(Some(&here), 0));
+        updates.insert("gone, recent".into(), entry(Some(&gone), now - INTERVAL));
+        updates.insert("gone, old".into(), entry(Some(&gone), now - KEEP_GONE));
+        updates.insert("old format, recent".into(), entry(None, now - INTERVAL));
+        updates.insert("old format, old".into(), entry(None, 0));
+        updates.insert("never checked, gone".into(), entry(Some(&gone), 0));
+        updates.insert("not a table".into(), toml::Value::from(1));
+        prune(&mut updates, "this", now);
+        let mut kept: Vec<_> = updates.keys().map(String::as_str).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, ["gone, recent", "old format, recent", "present", "this"]);
+    }
 
     fn metadata(channel: Channel, version: &str) -> String {
         let name = format!("xcmd-{version}-{}", target().unwrap());
