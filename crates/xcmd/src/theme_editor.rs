@@ -618,10 +618,13 @@ impl Editor {
         egui::Frame::NONE.fill(theme.hover).corner_radius(8).inner_margin(Margin::same(12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                // A small warning mark.
+                // A warning, not an error: an amber triangle with "!"
+                // (the theme's own amber, that of changes in compare mode).
                 let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
-                ui.painter().circle_filled(r.center(), 8.0, theme.error);
-                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "!", egui::FontId::proportional(12.0), theme.panel);
+                let (top, left, right) = (egui::pos2(r.center().x, r.top() + 1.0), egui::pos2(r.left(), r.bottom() - 1.0), egui::pos2(r.right(), r.bottom() - 1.0));
+                ui.painter().add(egui::Shape::convex_polygon(vec![top, right, left], theme.changed, egui::Stroke::new(1.5_f32, theme.changed)));
+                let mark = egui::pos2(r.center().x, r.center().y + 2.0);
+                ui.painter().text(mark, egui::Align2::CENTER_CENTER, "!", egui::FontId::proportional(11.0), theme.panel);
                 let title = format!("{} hard to read", crate::fmt::plural(colors.len(), "color is", "colors are"));
                 ui.label(RichText::new(title).size(13.5).strong().color(theme.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
