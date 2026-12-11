@@ -3243,7 +3243,7 @@ impl XcmdApp {
         painter.rect_filled(path_rect, egui::epaint::CornerRadiusF32 { nw: round, ne: 0.0, sw: round, se: 0.0 }, theme.bg);
         let galley = crate::panel::elide_start(ui, &path, font.clone(), theme.muted, (path_width - 16.0).max(0.0));
         let cut = galley.elided || galley.text() != path;
-        painter.galley(pos2(path_rect.left() + 8.0, rect.center().y - galley.size().y / 2.0 + 2.0), galley, theme.muted);
+        painter.galley(pos2(path_rect.left() + 8.0, rect.center().y - galley.size().y / 2.0), galley, theme.muted);
         let path_response = ui.interact(path_rect, ui.make_persistent_id("terminal-command-path"), Sense::hover());
         if cut {
             path_response.on_hover_text(path);
@@ -10840,7 +10840,8 @@ mod key_tests {
         assert_eq!(background.corner_radius.ne, 0);
         assert!(background.rect.left() > border.rect.left() && background.rect.top() > border.rect.top());
         assert!(background.rect.bottom() < border.rect.bottom());
-        assert!(text_y + text_height / 2.0 > border.rect.center().y + 1.0);
+        // Centered like the terminal's own line: the font centers its capitals.
+        assert!((text_y + text_height / 2.0 - border.rect.center().y).abs() <= 0.5);
     }
 
     #[cfg(windows)]

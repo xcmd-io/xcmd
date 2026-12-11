@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId, TextStyle};
+use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId, FontTweak, TextStyle};
 use fontdb::{Database, Family, Query};
 
 pub const DEFAULT_FILE_SIZE: f32 = 13.5;
@@ -143,8 +143,8 @@ fn add_system_font(
             continue;
         };
         let data = db.with_face_data(id, |bytes, index| {
-            skrifa::FontRef::from_index(bytes, index).ok()?;
-            let mut font = FontData::from_owned(bytes.to_vec());
+            let face = skrifa::FontRef::from_index(bytes, index).ok()?;
+            let mut font = FontData::from_owned(bytes.to_vec()).tweak(center_capitals(&face));
             font.index = index;
             Some(font)
         });
@@ -156,6 +156,38 @@ fn add_system_font(
         eprintln!("xcmd: cannot load system font {candidate:?}; trying the next candidate");
     }
     false
+}
+
+/// Moves a font's glyphs so that text centered by its line box has its
+/// capital letters centered.
+///
+/// egui's line box is the font's ascent, descent and line gap (the gap all
+/// below the text), and fonts place their letters in it differently:
+/// Consolas sat about 3 px high in a file list row, Segoe UI a little low.
+/// Shifting the glyphs in the font (not where each caller puts its text)
+/// fixes every place that centers text by its box at once: galleys, the
+/// `*_CENTER` alignments, egui's own buttons and fields, and the terminal's
+/// rows. Only the ink moves; the box, so row heights, carets and selections,
+/// stays as it was.
+fn center_capitals(face: &skrifa::FontRef<'_>) -> FontTweak {
+    use skrifa::{instance::{LocationRef, Size}, MetadataProvider};
+    let metrics = face.metrics(Size::unscaled(), LocationRef::default());
+    let em = metrics.units_per_em as f32;
+    // OS/2's cap height; older fonts lack it, so then the H's own height.
+    let cap_height = metrics.cap_height.filter(|h| *h > 0.0).or_else(|| {
+        let h = face.charmap().map('H')?;
+        let bounds = face.glyph_metrics(Size::unscaled(), LocationRef::default()).bounds(h)?;
+        Some(bounds.y_max).filter(|y| *y > 0.0)
+    });
+    let Some(cap_height) = cap_height.filter(|_| em > 0.0) else {
+        return FontTweak::default();
+    };
+    // From the box's middle down to the capitals' middle, in font units
+    // (descent is negative).
+    let box_middle = (metrics.ascent - metrics.descent + metrics.leading) / 2.0;
+    let shift = box_middle - metrics.ascent + cap_height / 2.0;
+    // A broken font's numbers must not throw its text out of the box.
+    FontTweak { y_offset_factor: (shift / em).clamp(-0.2, 0.2), ..FontTweak::default() }
 }
 
 #[cfg(test)]
@@ -214,6 +246,30 @@ mod tests {
         assert_eq!(family[0], "system-test");
         assert_eq!(&family[1..], original);
         assert!(fonts.font_data.contains_key("system-test"));
+    }
+
+    #[test]
+    fn text_centered_by_its_box_has_its_capitals_centered() {
+        let bundled = FontDefinitions::default();
+        // Large, so that a wrong sign or a missed term would be pixels off.
+        let size = 96.0;
+        for name in ["Ubuntu-Light", "Hack"] {
+            let mut db = Database::new();
+            db.load_font_data(bundled.font_data[name].bytes().to_vec());
+            let family = db.faces().next().unwrap().families[0].0.clone();
+            let mut fonts = FontDefinitions::default();
+            assert!(add_system_font(&db, &mut fonts, FontFamily::Proportional, &[Family::Name(&family)], "system-test"));
+            assert_ne!(fonts.font_data["system-test"].tweak, FontTweak::default(), "{name}");
+            let ctx = egui::Context::default();
+            ctx.set_fonts(fonts);
+            for _ in 0..2 {
+                ctx.run_ui(Default::default(), |ui| {
+                    let galley = ui.fonts_mut(|f| f.layout_no_wrap("H".into(), FontId::proportional(size), egui::Color32::WHITE));
+                    let (ink, line_box) = (galley.mesh_bounds.center().y, galley.rect.center().y);
+                    assert!((ink - line_box).abs() <= 1.0, "{name}: capitals at {ink}, box middle at {line_box}");
+                }).drop_without_applying_deltas();
+            }
+        }
     }
 
     #[test]

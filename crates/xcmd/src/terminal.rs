@@ -1596,7 +1596,6 @@ impl LocalTerminal {
         if !ui.input(|input| input.pointer.primary_down()) {
             self.selection_anchor = None;
         }
-        let text_offset = text_offset(&painter, cell_h);
         let current_line = screen
             .lines_in_phys_range(screen.phys_row(cursor.y)..screen.phys_row(cursor.y) + 1)
             .first()
@@ -1695,7 +1694,7 @@ impl LocalTerminal {
                             .or_insert_with(|| readable_foreground(fg, bg, theme.text));
                     }
                     painter.text(
-                        pos + egui::vec2(0.0, text_offset),
+                        pos,
                         egui::Align2::LEFT_TOP,
                         cell.str(),
                         font.clone(),
@@ -1774,15 +1773,6 @@ fn rows_for(cell_h: f32, height: f32) -> u16 {
         .clamp(1.0, u16::MAX as f32) as u16
 }
 
-/// Where to place text in a cell so its visible ink looks centered vertically
-/// (the font's line box has more room above the glyphs than below). The
-/// extra pixel compensates for "Mg" descenders, which make the measured ink
-/// sit lower than typical text does.
-fn text_offset(painter: &egui::Painter, cell_h: f32) -> f32 {
-    let reference = painter.layout_no_wrap("Mg".to_owned(), font(), egui::Color32::WHITE);
-    (cell_h - reference.mesh_bounds.height()) / 2.0 - reference.mesh_bounds.min.y + 1.0
-}
-
 /// The terminal's frame with a message instead of a shell, in the same
 /// position as the terminal's cursor line.
 /// The terminal is `lines` rows high (None: filling the space). Returns the
@@ -1811,7 +1801,8 @@ pub fn show_message_lines(
         egui::Stroke::new(1.0, if attached.is_some() { theme.border_active } else { theme.border }),
     );
     let cell_h = cell_height(ui);
-    let top = rect.bottom() - LINE_PADDING - cell_h + text_offset(&painter, cell_h);
+    // A cell is the font's line box, whose capitals the font centers.
+    let top = rect.bottom() - LINE_PADDING - cell_h;
     painter.text(
         egui::pos2(rect.left() + SIDE_PADDING, top),
         egui::Align2::LEFT_TOP,
