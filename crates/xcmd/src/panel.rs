@@ -2112,23 +2112,12 @@ impl Panel {
         let row_rect = rect.shrink2(vec2(4.0, 1.0));
         let marked = name != UP_NAME && self.selected.contains(&name);
         // Compare mode: deleted items are tinted on the left, new ones on
-        // the right (the gutter's marker says it without color).
-        if let Some(p) = &pair {
-            let tint = match p.state {
-                State::Deleted if side == Side::Left => Some(theme.removed),
-                State::New if side == Side::Right => Some(theme.added),
-                State::Collision => Some(theme.changed),
-                _ => None,
-            };
-            if let Some(color) = tint {
-                let strength = match (p.provisional, theme.dark) {
-                    (true, true) => 0.07,
-                    (true, false) => 0.04,
-                    (false, true) => 0.16,
-                    (false, false) => 0.09,
-                };
-                painter.rect_filled(row_rect, 5.0, theme.tint(color, strength));
-            }
+        // the right (the gutter's marker says it without color). Adjacent
+        // rows of the same tint make one band, as in a file comparison.
+        if let Some(color) = self.row_tint(i, theme) {
+            let same = |j: usize| self.row_tint(j, theme) == Some(color);
+            let (block, rounding) = run_block(rect, row_rect, i > 0 && same(i - 1), same(i + 1));
+            painter.rect_filled(block, rounding, color);
         }
         // The selection's bar, drawn after the cursor (see below).
         let mut selection_edge = None;
@@ -2139,15 +2128,8 @@ impl Panel {
             // this row, so the row's clip hides the seam between them.
             let is_marked = |j: usize| self.name_at(j).is_some_and(|n| self.selected.contains(n));
             let (prev, next) = (i > 0 && is_marked(i - 1), is_marked(i + 1));
-            let mut block = row_rect;
-            if prev {
-                block.min.y = rect.top() - 2.0;
-            }
-            if next {
-                block.max.y = rect.bottom() + 2.0;
-            }
-            let (top, bottom) = (if prev { 0.0 } else { 5.0 }, if next { 0.0 } else { 5.0 });
-            let rounding = egui::epaint::CornerRadiusF32 { nw: top, ne: top, sw: bottom, se: bottom };
+            let (block, rounding) = run_block(rect, row_rect, prev, next);
+            let (top, bottom) = (rounding.nw, rounding.sw);
             // Lighter than the cursor's fill, which then stands out inside a run.
             painter.rect_filled(block, rounding, theme.tint(theme.accent, if theme.dark { 0.12 } else { 0.045 }));
             selection_edge = Some((block, top, bottom));
@@ -2348,6 +2330,33 @@ impl Panel {
 }
 
 impl Panel {
+    /// Compare mode: the tint of row `i` on this side, if it has one.
+    fn row_tint(&self, i: usize, theme: &Theme) -> Option<Color32> {
+        let p = self.pair_at(i)?;
+        let side = self.compare.as_ref()?.side;
+        // A blank row here (the item is only on the other side) is hatched.
+        self.item(i)?;
+        let color = match p.state {
+            State::Deleted if side == Side::Left => theme.removed,
+            State::New if side == Side::Right => theme.added,
+            State::Collision => theme.changed,
+            _ => return None,
+        };
+        let strength = match (p.provisional, theme.dark) {
+            (true, true) => 0.07,
+            (true, false) => 0.04,
+            (false, true) => 0.16,
+            (false, false) => 0.09,
+        };
+        Some(theme.tint(color, strength))
+    }
+
+    /// Compare mode: whether row `i` is blank here (its item is only on the
+    /// other side).
+    fn is_blank_row(&self, i: usize) -> bool {
+        self.pair_at(i).is_some() && self.item(i).is_none()
+    }
+
     /// Compare mode: a row whose item is only on the other side. Blank and
     /// hatched; it takes the cursor and clicks like any row (Enter on a
     /// folder's blank row enters it on both sides).
@@ -2368,7 +2377,9 @@ impl Panel {
         let resp = ui.interact(rect, Id::unique(("xcmd-blank-row", panel_idx, self.uid, &pair.name, pair.is_dir)), ROW);
         let painter = ui.painter_at(rect);
         let row_rect = rect.shrink2(vec2(4.0, 1.0));
-        hatch(&painter, row_rect, theme.border);
+        // Adjacent blank rows make one hatched area, as in a file comparison.
+        let (block, _) = run_block(rect, row_rect, i > 0 && self.is_blank_row(i - 1), self.is_blank_row(i + 1));
+        hatch(&painter, block, theme.border);
         let is_cursor = i == self.cursor;
         if is_cursor {
             self.cursor_row_id = Some(resp.id);
@@ -2437,15 +2448,34 @@ fn gutter_marker(painter: &Painter, rect: Rect, pair: &Pair, theme: &Theme) {
     }
 }
 
-/// Diagonal lines across a blank row (an item only on the other side).
+/// The part of row `rect` (inset to `row_rect`) that a run of
+/// like rows covers, and its rounding: where the run goes on above or below,
+/// it reaches past the row (the row's clip hides the seam), unrounded.
+fn run_block(rect: Rect, row_rect: Rect, prev: bool, next: bool) -> (Rect, egui::epaint::CornerRadiusF32) {
+    let mut block = row_rect;
+    if prev {
+        block.min.y = rect.top() - 2.0;
+    }
+    if next {
+        block.max.y = rect.bottom() + 2.0;
+    }
+    let (top, bottom) = (if prev { 0.0 } else { 5.0 }, if next { 0.0 } else { 5.0 });
+    (block, egui::epaint::CornerRadiusF32 { nw: top, ne: top, sw: bottom, se: bottom })
+}
+
+/// Diagonal lines across a blank row (an item only on the other side),
+/// lined up with those of the rows above and below, so a run of blank rows
+/// makes one hatched area.
 fn hatch(painter: &Painter, r: Rect, color: Color32) {
+    const STEP: f32 = 8.0;
     let painter = painter.with_clip_rect(r.intersect(painter.clip_rect()));
     let stroke = Stroke::new(1.0_f32, color);
-    let step = 8.0;
-    let mut x = r.left() - r.height();
+    let h = r.height();
+    // Lines where x + y is a multiple of STEP, whatever the row.
+    let mut x = ((r.left() - h + r.bottom()) / STEP).floor() * STEP - r.bottom();
     while x < r.right() {
-        painter.line_segment([pos2(x, r.bottom()), pos2(x + r.height(), r.top())], stroke);
-        x += step;
+        painter.line_segment([pos2(x, r.bottom()), pos2(x + h, r.top())], stroke);
+        x += STEP;
     }
 }
 
