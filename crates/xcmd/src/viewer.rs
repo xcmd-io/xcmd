@@ -2658,10 +2658,15 @@ impl Viewer {
                 }
             }
         }
+        // Middle-button autoscroll moves a zoomed-in image the other way.
+        let larger = egui::Vec2b::new(size.x * zoom > area.width() + 0.5, size.y * zoom > area.height() + 0.5);
+        let auto = crate::autoscroll::delta(ui, resp.id, area, if fitting { egui::Vec2b::FALSE } else { larger });
         if resp.dragged() {
             pan += resp.drag_delta();
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-        } else if resp.hovered() && (size.x * zoom > area.width() + 0.5 || size.y * zoom > area.height() + 0.5) {
+        } else if auto != Vec2::ZERO {
+            pan -= auto;
+        } else if resp.hovered() && larger.any() {
             ui.ctx().set_cursor_icon(CursorIcon::Grab);
         }
         if fitting {
