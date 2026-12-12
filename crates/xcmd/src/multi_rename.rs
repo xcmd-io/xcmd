@@ -14,6 +14,7 @@
 //! one archive rewrite inside an archive, else a `rename` per step, which
 //! [`MultiRename::poll`] hands out one after another.
 
+use crate::autoscroll::Area as _;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -1009,7 +1010,7 @@ impl MultiRename {
         let mut clicked_row = None;
         let mut double = None;
         let mut drag_end = None;
-        let out = area.show_rows(ui, ROW_H, n, |ui, range| {
+        let out = area.show_rows_autoscroll(ui, ROW_H, n, |ui, range| {
             for i in range {
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, ROW_H), Sense::click_and_drag());
                 let row = &self.rows[i];

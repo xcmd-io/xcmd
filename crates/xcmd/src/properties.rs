@@ -13,6 +13,7 @@
 //! * The General tab works for every plugin: the columns of the item, and
 //!   folder sizes where the plugin adds them up.
 
+use crate::autoscroll::Area as _;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -460,7 +461,7 @@ impl Properties {
             return ui.cursor().top() - top;
         }
         let above = ui.cursor().top() - top;
-        let shown = egui::ScrollArea::vertical().id_salt(("xcmd-properties-scroll", self.id)).auto_shrink([false, false]).show(ui, |ui| {
+        let shown = egui::ScrollArea::vertical().id_salt(("xcmd-properties-scroll", self.id)).auto_shrink([false, false]).show_autoscroll(ui, |ui| {
             ui.set_width(ui.available_width() - 6.0);
             let tab = self.tab.clone();
             if tab == group::GENERAL {

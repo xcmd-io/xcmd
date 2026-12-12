@@ -21,6 +21,7 @@
 //! `xcmd_core::search::Query`), names to leave out included. Hidden items
 //! are found if the panels show them.
 
+use crate::autoscroll::Area as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -942,7 +943,7 @@ impl FindDialog {
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, true])
                             .max_height((room - 16.0).max(60.0))
-                            .show(ui, |ui| {
+                            .show_autoscroll(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 let width = ui.available_width();
                                 for (i, h) in self.history.iter().enumerate() {

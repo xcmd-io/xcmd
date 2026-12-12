@@ -3,6 +3,7 @@
 //! search box and the sections; the chosen section, or what the search
 //! found in all of them, on the right.
 
+use crate::autoscroll::Area as _;
 use std::path::PathBuf;
 
 use eframe::egui::{
@@ -489,7 +490,7 @@ impl State {
             // Scrolls when the sections don't fit (zoomed in a lot). In a
             // frame of the sidebar's color, which egui fades the edges to.
             egui::Frame::NONE.fill(theme.panel).show(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt("xcmd-settings-sections").auto_shrink([false, false]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("xcmd-settings-sections").auto_shrink([false, false]).show_autoscroll(ui, |ui| {
                     ui.scope_builder(UiBuilder::new().accessibility_parent(list_id), |ui| {
                         for (i, s) in Section::ALL.into_iter().enumerate() {
                             let hits = found.iter().filter(|e| e.section == s).count();
@@ -539,7 +540,7 @@ impl State {
         // The section, or the search results.
         let body = Rect::from_min_max(pos2(side.right() + 1.0, full.top()), full.max);
         ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
-            egui::ScrollArea::vertical().id_salt("xcmd-settings-body").auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("xcmd-settings-body").auto_shrink([false, false]).show_autoscroll(ui, |ui| {
                 egui::Frame::NONE.inner_margin(Margin { left: 26, right: 26, top: 20, bottom: 20 }).show(
                     ui,
                     |ui| {
@@ -2481,7 +2482,7 @@ fn font_picker(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, family: &mut St
                     ui.close();
                 }
             }
-            egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show_autoscroll(ui, |ui| {
                 if matches.is_empty() {
                     ui.label(RichText::new("No font matches").color(theme.muted));
                 }

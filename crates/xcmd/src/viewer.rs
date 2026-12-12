@@ -13,6 +13,7 @@
 //! but not the text. The viewer draws its own scrollbar: egui's scroll
 //! areas measure in `f32` points, which is not enough for large files.
 
+use crate::autoscroll::Area as _;
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -1149,7 +1150,7 @@ impl Viewer {
                     egui::ScrollArea::vertical()
                         .id_salt("xcmd-viewer-language-list")
                         .max_height((screen.height() - FOOTER_H - 70.0).clamp(ROW * 3.0, ROW * 10.0))
-                        .show(ui, |ui| {
+                        .show_autoscroll(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             for (i, &index) in matches.iter().enumerate() {
                                 let current = match index {

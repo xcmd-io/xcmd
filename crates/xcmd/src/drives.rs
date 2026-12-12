@@ -12,6 +12,7 @@
 //! when it opens again, while the plugins are asked again (a USB stick may
 //! have come or gone).
 
+use crate::autoscroll::Area as _;
 use eframe::egui::{
     self, accesskit, pos2, vec2, Context, FontId, Id, Key, Margin, Modifiers, Order, Rect, Sense, Stroke,
 };
@@ -700,7 +701,7 @@ impl DriveMenu {
                         b.set_label(if default_new_tab { format!("{panel}: open a drive or place in a new tab") } else { format!("{panel}: drives and places") });
                     });
                     ui.scope_builder(egui::UiBuilder::new().accessibility_parent(menu_id), |ui| {
-                      egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
+                      egui::ScrollArea::vertical().max_height(max_height).show_autoscroll(ui, |ui| {
                         let click = |resp: &egui::Response, ui: &egui::Ui| {
                             if resp.middle_clicked() { Some(true) } else { resp.clicked().then(|| default_new_tab != ui.input(|i| i.modifiers.command)) }
                         };

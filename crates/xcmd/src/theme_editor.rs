@@ -5,6 +5,7 @@
 //! shortfalls are shown with a Fix, and saving writes only what differs from
 //! the base theme.
 
+use crate::autoscroll::Area as _;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -341,7 +342,7 @@ impl Editor {
         let note_h = note.as_ref().map_or(0.0, |g| g.size().y + 12.0 + ui.spacing().item_spacing.y);
         let footer_h = 56.0 + note_h;
         let body = (ui.available_height() - footer_h).max(120.0);
-        egui::ScrollArea::vertical().id_salt("xcmd-theme-editor").max_height(body).auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("xcmd-theme-editor").max_height(body).auto_shrink([false, false]).show_autoscroll(ui, |ui| {
             egui::Frame::NONE.inner_margin(Margin { left: 20, right: 20, top: 16, bottom: 12 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 self.header(ui, theme);

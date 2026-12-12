@@ -1,3 +1,4 @@
+use crate::autoscroll::Area as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -191,7 +192,7 @@ fn form_contents(
         egui::ScrollArea::vertical()
             .auto_shrink([false, true])
             .max_height(max_height)
-            .show(ui, |ui| {
+            .show_autoscroll(ui, |ui| {
                 dialog::heading(ui, theme, title);
                 if !message.is_empty() {
                     egui::Frame::NONE

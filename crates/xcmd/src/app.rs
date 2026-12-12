@@ -3102,6 +3102,10 @@ impl eframe::App for XcmdApp {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
 
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        crate::autoscroll::filter_input(ctx, raw_input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
         self.updater.poll(ctx, self.settings.auto_restart_updates);
@@ -3709,6 +3713,8 @@ impl eframe::App for XcmdApp {
         self.track_window(ctx);
         self.request_details();
         update_title(ctx, &self.panel(self.active).listing.path);
+        // Middle-button autoscroll outside the panels and the viewer.
+        crate::autoscroll::finish(ctx, &theme);
     }
 }
 

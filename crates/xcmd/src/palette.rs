@@ -1,6 +1,7 @@
 //! Command palette (Ctrl+Shift+P / F1): fuzzy-searchable list of every
 //! command, plus a "go to path" mode (Ctrl+L).
 
+use crate::autoscroll::Area as _;
 use eframe::egui::{
     self, text::LayoutJob, Align2, Color32, FontId, Id, Key, LayerId, Margin, Modifiers, Order, Sense, TextFormat,
 };
@@ -553,7 +554,7 @@ impl Palette {
                                     .min_scrolled_height(height)
                                     .max_height(height)
                                     .auto_shrink([false, true])
-                                    .show(ui, |ui| {
+                                    .show_autoscroll(ui, |ui| {
                                         for (row, (ci, positions)) in matches.iter().enumerate() {
                                             let cmd = all[*ci];
                                             let selected = row == self.selected;
@@ -691,6 +692,54 @@ mod tests {
             assert!(matches!(outcome, Some(Outcome::Run(command)) if command == expected), "{query}");
             assert!(!palette.is_open());
         }
+    }
+
+    #[test]
+    fn the_middle_button_scrolls_the_command_list() {
+        let ctx = egui::Context::default();
+        let mut palette = Palette::new();
+        palette.open_commands();
+        let theme = Theme::dark();
+        // The commands' names and where they are.
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+                events,
+                ..Default::default()
+            };
+            crate::autoscroll::filter_input(&ctx, &mut raw);
+            let out = ctx.run_ui(raw, |ui| {
+                palette.show(&ctx, &theme, &[]);
+                crate::autoscroll::finish(ui.ctx(), &theme);
+            });
+            let texts: Vec<(String, egui::Pos2, egui::Rect)> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos, s.clip_rect)),
+                    _ => None,
+                })
+                .collect();
+            out.drop_without_applying_deltas();
+            texts
+        };
+        frame(vec![]);
+        let texts = frame(vec![]);
+        // The first command shown: the list's top.
+        let first = COMMANDS.iter().map(|c| c.title).find(|l| texts.iter().any(|(t, ..)| t == l)).unwrap();
+        let (_, top, clip) = texts.iter().find(|(t, ..)| t == first).unwrap().clone();
+        let at = egui::pos2(clip.center().x, clip.center().y);
+        let middle = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Middle, pressed, modifiers: Modifiers::NONE };
+        frame(vec![egui::Event::PointerMoved(at)]);
+        frame(vec![middle(true)]);
+        for _ in 0..10 {
+            frame(vec![egui::Event::PointerMoved(at + egui::vec2(0.0, 80.0))]);
+        }
+        frame(vec![middle(false)]);
+        let after = frame(vec![]);
+        assert!(palette.is_open(), "the middle button must not close the palette");
+        let moved = after.iter().find(|(t, ..)| t == first).map(|(_, p, _)| p.y);
+        assert!(moved.is_none_or(|y| y < top.y - 40.0), "the list should have scrolled down: {top:?} -> {moved:?}");
     }
 
     #[test]

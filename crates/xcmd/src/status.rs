@@ -4,6 +4,7 @@
 //! a way to cancel each). Both buttons open a popup above the bar; Escape
 //! or a click outside closes it.
 
+use crate::autoscroll::Area as _;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -423,7 +424,7 @@ fn tasks_ui(ui: &mut Ui, theme: &Theme, tasks: &[&TaskInfo], focus_first: bool, 
 
     let now = Instant::now();
     let time = ui.input(|i| i.time);
-    egui::ScrollArea::vertical().id_salt("xcmd-tasks").max_height(TASK_ROW_H * 7.0).auto_shrink([false, true]).show(
+    egui::ScrollArea::vertical().id_salt("xcmd-tasks").max_height(TASK_ROW_H * 7.0).auto_shrink([false, true]).show_autoscroll(
         ui,
         |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
