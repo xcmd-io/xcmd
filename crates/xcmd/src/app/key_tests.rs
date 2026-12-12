@@ -1,0 +1,4174 @@
+use super::*;
+use crate::theme::ThemeId;
+
+#[test]
+fn rar_archives_are_searchable_case_insensitively() {
+    assert!(is_searchable_archive("archive.RAR"));
+    assert!(!is_searchable_archive(".rar"));
+}
+
+#[test]
+fn plugin_shells_follow_opaque_location_keys_and_keep_separate_sessions() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(fixture_host("shell-fixture")), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.settings.show_terminal = true;
+    app.settings.interactive_terminal = true;
+    fn wait(app: &mut XcmdApp, ctx: &egui::Context, key: &str, path: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.process_events();
+            app.update_terminal(ctx);
+            let selected = (S3, key.to_owned());
+            if app.plugin_terminal_key().as_ref() == Some(&selected)
+                && app.plugin_terminals.get(&selected).is_some_and(|t| t.cwd.as_deref() == Some(path) && t.pending.is_none())
+            { break; }
+            assert!(Instant::now() < deadline, "Plugin terminal did not reach {path}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    app.navigate_plugin(0, 0, S3, "/first/start".into(), None, None);
+    wait(&mut app, &ctx, "opaque:first", "/first/start");
+    let key = |key| egui::Event::Key {
+        key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+    };
+    app.active_terminal().unwrap().input(&[key(Key::Enter), key(Key::ArrowDown), key(Key::F10)]).unwrap();
+    app.navigate(0, "/first/after-program".into(), None);
+    wait(&mut app, &ctx, "opaque:first", "/first/after-program");
+    app.active_terminal().unwrap().input(&[egui::Event::Text("unfinished".into())]).unwrap();
+    app.navigate(0, "/first/next".into(), None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.panel(0).list_req.is_some() && Instant::now() < deadline {
+        app.process_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.update_terminal(&ctx);
+    assert_eq!(app.plugin_terminals[&(S3, "opaque:first".into())].pending.as_deref(), Some("/first/next"));
+    app.active_terminal().unwrap().input(&[egui::Event::Key {
+        key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+    }]).unwrap();
+    wait(&mut app, &ctx, "opaque:first", "/first/next");
+    assert_eq!(app.plugin_terminals.len(), 1);
+    app.navigate(0, "/second/start".into(), None);
+    wait(&mut app, &ctx, "opaque:second", "/second/start");
+    assert_eq!(app.plugin_terminals.len(), 2);
+    assert_eq!(app.plugin_terminals[&(S3, "opaque:first".into())].cwd.as_deref(), Some("/first/next"));
+    app.navigate(0, "/first/next".into(), None);
+    wait(&mut app, &ctx, "opaque:first", "/first/next");
+    app.run(&ctx, CommandId::RestartTerminal);
+    assert!(!app.plugin_terminals.contains_key(&(S3, "opaque:first".into())));
+    assert!(app.plugin_terminals.contains_key(&(S3, "opaque:second".into())));
+    wait(&mut app, &ctx, "opaque:first", "/first/next");
+    app.terminal_focus = true;
+    app.navigate(0, "/".into(), None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.panel(0).list_req.is_some() && Instant::now() < deadline {
+        app.process_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.update_terminal(&ctx);
+    assert!(!app.terminal_enabled() && !app.terminal_focus);
+    assert_eq!(app.plugin_terminals.len(), 2);
+    let output = ctx.run_ui(egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), ..Default::default()
+    }, |ui| { app.show_terminal(ui, Some(1), 1, &Theme::dark(), None); });
+    let unavailable = output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Terminal unavailable for this location"));
+    output.drop_without_applying_deltas();
+    assert!(unavailable);
+    app.navigate(0, "/crash".into(), None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.hosts[S3].is_some() && Instant::now() < deadline {
+        app.process_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.hosts[S3].is_none());
+    assert!(app.plugin_terminals.is_empty(), "Shells must not outlive their plugin instance");
+}
+
+#[test]
+fn buffered_remote_commands_start_on_demand_and_sync_before_each_command() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(fixture_host("shell-fixture")), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    let key = (S3, "opaque:first".to_owned());
+    let wait = |app: &mut XcmdApp, ready: &dyn Fn(&XcmdApp) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            app.process_events();
+            app.update_terminal(&ctx);
+            if ready(app) { return; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("Timed out waiting for remote buffered command");
+    };
+    app.navigate_plugin(0, 0, S3, "/first/start".into(), None, None);
+    wait(&mut app, &|app| app.plugin_terminal_key().as_ref() == Some(&key));
+    assert!(app.plugin_terminals.is_empty());
+    app.terminal_command = "echo first".into();
+    app.submit_terminal_command(&ctx);
+    wait(&mut app, &|app| app.plugin_terminals.get(&key)
+        .is_some_and(|t| !t.buffered_command_active() && t.cwd.as_deref() == Some("/first/start")));
+    app.navigate(0, "/first/next".into(), None);
+    wait(&mut app, &|app| app.panel(0).listing.path == "/first/next" && app.plugin_terminal_key().as_ref() == Some(&key));
+    assert_eq!(app.plugin_terminals[&key].cwd.as_deref(), Some("/first/start"), "navigation alone must not change the shell directory");
+    app.terminal_command = "echo second".into();
+    app.submit_terminal_command(&ctx);
+    wait(&mut app, &|app| app.plugin_terminals.get(&key)
+        .is_some_and(|t| !t.buffered_command_active() && t.cwd.as_deref() == Some("/first/next")));
+}
+
+#[test]
+fn cancelling_a_backpressured_shell_does_not_block_other_requests() {
+    let host = Arc::new(fixture_host("shell-fixture"));
+    let terminal = crate::terminal::LocalTerminal::spawn_plugin(host.clone(), "/flood", egui::Context::default()).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let (finished, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let request = Request::Read { id: host.next_id(), path: "/file".into(), offset: 0, length: 6, revision: None };
+        let mut replies = host.request(&request).unwrap();
+        drop(terminal);
+        assert!(matches!(replies.recv_timeout(Duration::from_secs(3)).unwrap(), Response::Data { .. }));
+        assert!(matches!(replies.recv_timeout(Duration::from_secs(3)).unwrap(), Response::Done { .. }));
+        finished.send(()).unwrap();
+    });
+    result.recv_timeout(Duration::from_secs(5)).expect("A full shell stream must not block cancellation or unrelated requests");
+}
+
+#[test]
+fn terminal_shortcut_and_remote_location() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    let toggle = || egui::Event::Key {
+        key: Key::O, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::CTRL,
+    };
+    ctx.run_ui(egui::RawInput { events: vec![toggle()], ..Default::default() }, |_| app.handle_keys(&ctx))
+        .drop_without_applying_deltas();
+    assert!(app.terminal_expanded);
+    assert!(app.terminal_focus);
+    app.panel_mut(app.active).plugin = S3;
+    app.update_terminal(&ctx);
+    assert!(!app.terminal_focus);
+    assert!(app.terminal.is_none());
+    ctx.run_ui(egui::RawInput { events: vec![toggle()], ..Default::default() }, |_| app.handle_keys(&ctx))
+        .drop_without_applying_deltas();
+    assert!(!app.terminal_expanded);
+}
+
+#[test]
+fn plugin_empty_root_keeps_its_identity_and_allows_connection_management() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(fixture_host("root-fixture")), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.select_plugin_place(0, S3, String::new(), false);
+    finish_requests(&mut app);
+    let panel = app.panel(0);
+    assert_eq!(panel.listing.path, "");
+    assert_eq!(panel.tab_label(), "SFTP");
+    assert_eq!(panel.display_path(), "SFTP");
+    assert_eq!(panel.root_icon(), Some(xcmd_protocol::root_icon::TERMINAL));
+    assert_eq!(panel.child_path("server"), "/server");
+
+    app.start_new_folder(&ctx);
+    assert!(app.prompts.iter().any(|p| matches!(p.what, PromptFor::NewFolder { .. })));
+    app.start_rename(&ctx);
+    assert!(app.prompts.iter().any(|p| matches!(p.what, PromptFor::Rename { .. })));
+    app.start_delete(&ctx, true);
+    assert_eq!(app.ops.len(), 1);
+    app.open_at_cursor(0);
+    finish_requests(&mut app);
+    assert_eq!(app.panel(0).listing.path, "/server");
+    app.go_up(0);
+    finish_requests(&mut app);
+    assert_eq!(app.panel(0).listing.path, "");
+    assert_eq!(app.panel(0).tab_label(), "SFTP");
+}
+
+#[test]
+fn clicking_active_panel_takes_keyboard_back_from_terminal() {
+    for side in 0..2 {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        finish_requests(&mut app);
+        app.active = side;
+        app.terminal_start_error = Some("Shell disabled for focus routing test".into());
+        app.terminal_focus = true;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut time = 0.0;
+        let mut draw = |app: &mut XcmdApp, events| {
+            time += 0.1;
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                time: Some(time), events, ..Default::default()
+            }, |ui| eframe::App::ui(app, ui, &mut frame)).drop_without_applying_deltas();
+        };
+        let key = |key| vec![
+            egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+            egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+        ];
+        draw(&mut app, vec![]);
+        assert!(app.terminal_enabled());
+        let rect = app.panel(side).last_rect;
+        for (area, pos) in [
+            ("empty list space", pos2(rect.center().x, rect.bottom() - 45.0)),
+            ("header", pos2(rect.right() - 45.0, rect.top() + 19.0)),
+            ("footer", pos2(rect.center().x, rect.bottom() - 13.0)),
+        ] {
+            app.terminal_focus = true;
+            app.panel_mut(side).cursor = 0;
+            draw(&mut app, key(Key::ArrowDown));
+            assert!(app.terminal_focus);
+            assert_eq!(app.panel(side).cursor, 0, "terminal-focused keys must not move the list");
+            draw(&mut app, vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE,
+                },
+            ]);
+            assert!(!app.terminal_focus, "clicking {area} in active panel {side} must take keyboard focus");
+            assert_eq!(app.active, side);
+            draw(&mut app, vec![egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE,
+            }]);
+            draw(&mut app, key(Key::ArrowDown));
+            assert_eq!(app.panel(side).cursor, 1, "Down must move the list after clicking {area}");
+            draw(&mut app, key(Key::ArrowUp));
+            assert_eq!(app.panel(side).cursor, 0, "Up must move the list after clicking {area}");
+        }
+    }
+}
+
+#[test]
+fn double_clicking_inactive_address_opens_that_panels_path() {
+    for side in 0..2 {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        finish_requests(&mut app);
+        app.active = 1 - side;
+        app.panel_mut(0).listing.path = "/left-address-test".into();
+        app.panel_mut(1).listing.path = "/right-address-test".into();
+        let mut frame = eframe::Frame::_new_kittest();
+        let input = |time, events| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input(0.0, vec![]), |ui| eframe::App::ui(&mut app, ui, &mut frame))
+            .drop_without_applying_deltas();
+        let rect = app.panel(side).last_rect;
+        let pos = pos2(rect.left() + 40.0, rect.top() + 19.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        for (step, events) in [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![button(true)],
+            vec![button(false)],
+            vec![button(true)],
+            vec![button(false)],
+        ].into_iter().enumerate() {
+            ctx.run_ui(input(1.0 + step as f64 * 0.05, events), |ui| eframe::App::ui(&mut app, ui, &mut frame))
+                .drop_without_applying_deltas();
+        }
+        assert_eq!(app.active, side);
+        assert!(app.palette.is_open());
+        ctx.run_ui(input(1.3, vec![]), |ui| eframe::App::ui(&mut app, ui, &mut frame))
+            .drop_without_applying_deltas();
+        let output = ctx.run_ui(input(1.35, vec![]), |ui| eframe::App::ui(&mut app, ui, &mut frame));
+        let path = if side == 0 { "/left-address-test" } else { "/right-address-test" };
+        let choice = format!("Open  {path}");
+        let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect();
+        output.drop_without_applying_deltas();
+        assert!(texts.contains(&choice), "Go to input should contain {path}: {texts:?}");
+    }
+}
+
+#[test]
+fn expanded_terminal_keeps_both_tab_strips_interactive() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.panel_mut(0).plugin = S3;
+    app.panel_mut(1).plugin = S3;
+    app.terminal_expanded = true;
+    let mut frame = eframe::Frame::_new_kittest();
+    let input = |events| egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+        events,
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input(vec![]), |ui| eframe::App::ui(&mut app, ui, &mut frame));
+    let tree = output.platform_output.accesskit_update.take().expect("accessibility tree");
+    let strips: Vec<_> = tree.nodes.iter().filter(|(_, node)| node.role() == egui::accesskit::Role::TabList).collect();
+    assert_eq!(strips.len(), 2, "both panel tab strips must remain visible");
+    let right = strips.iter().find(|(_, node)| node.label() == Some("Right panel tabs")).unwrap().1.bounds().unwrap();
+    let tab = |right: bool| tree.nodes.iter()
+        .filter(|(_, node)| node.role() == egui::accesskit::Role::Tab)
+        .filter_map(|(_, node)| node.bounds())
+        .find(|bounds| (bounds.x0 > 400.0) == right)
+        .expect("visible tab");
+    let left_tab = tab(false);
+    let right_tab = tab(true);
+    let panel_color = app.theme.panel;
+    let connected = |output: &egui::FullOutput, tab: egui::accesskit::Rect| {
+        let top = tab.y1 as f32;
+        let frame = output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
+            if rect.rect.width() > 700.0 && (rect.rect.top() - top).abs() < 0.1 && rect.fill == panel_color));
+        let opening = output.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Path(path) if path.points.len() > 10 => {
+                let first = path.points.first().unwrap();
+                let last = path.points.last().unwrap();
+                (first.x - (tab.x1 as f32 - 0.5)).abs() < 1.0
+                    && (last.x - (tab.x0 as f32 + 0.5)).abs() < 1.0
+                    && (first.y - (top + 0.5)).abs() < 0.1
+                    && (last.y - (top + 0.5)).abs() < 0.1
+            }
+            _ => false,
+        });
+        assert!(frame && opening, "terminal frame must join the active tab without a gap");
+    };
+    connected(&output, left_tab);
+    let pos = pos2(right.x0 as f32 + 30.0, ((right.y0 + right.y1) / 2.0) as f32);
+    let terminal = output.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == "Terminal unavailable for this location" => Some(t.pos),
+        _ => None,
+    }).expect("the terminal must remain visible");
+    assert!(terminal.y >= right.y1 as f32, "the terminal must be below the tabs");
+    output.drop_without_applying_deltas();
+    let button = |pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+    };
+    ctx.run_ui(input(vec![egui::Event::PointerMoved(pos), button(true)]), |ui| eframe::App::ui(&mut app, ui, &mut frame))
+        .drop_without_applying_deltas();
+    let output = ctx.run_ui(input(vec![button(false)]), |ui| eframe::App::ui(&mut app, ui, &mut frame));
+    assert_eq!(app.active, 1, "clicking the right tab must activate its panel");
+    assert!(app.terminal_expanded);
+    output.drop_without_applying_deltas();
+    let output = ctx.run_ui(input(vec![]), |ui| eframe::App::ui(&mut app, ui, &mut frame));
+    connected(&output, right_tab);
+    output.drop_without_applying_deltas();
+    let edge = pos2(400.0, left_tab.y1 as f32 + 1.0);
+    let edge_button = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+    };
+    ctx.run_ui(input(vec![egui::Event::PointerMoved(edge), edge_button(edge, true)]), |ui| eframe::App::ui(&mut app, ui, &mut frame))
+        .drop_without_applying_deltas();
+    let below = edge + vec2(0.0, 250.0);
+    ctx.run_ui(input(vec![egui::Event::PointerMoved(below)]), |ui| eframe::App::ui(&mut app, ui, &mut frame))
+        .drop_without_applying_deltas();
+    ctx.run_ui(input(vec![edge_button(below, false)]), |ui| eframe::App::ui(&mut app, ui, &mut frame))
+        .drop_without_applying_deltas();
+    assert!(!app.terminal_expanded, "the expanded terminal's top edge resizes it");
+    assert!(app.settings.show_terminal, "made smaller, it stays as the line below the panels");
+    assert!(app.settings.terminal_lines > 1);
+}
+
+#[test]
+fn contrast_setting_shows_the_more_contrast_variant() {
+    const CHILD: &str = "XCMD_TEST_CONTRAST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let config = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::key_tests::contrast_setting_shows_the_more_contrast_variant", "--nocapture"])
+            .env(CHILD, "1")
+            .env("APPDATA", config.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .env("HOME", config.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let ctx = egui::Context::default();
+    let settings = Settings { theme: ThemeMode::Dark, ..Settings::default() };
+    settings.save();
+    let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), [None, None, None], [None, None, None]);
+    assert!(!app.theme.more_contrast);
+    assert_eq!(app.theme, ThemeId::Midnight.palette());
+
+    // On: the chosen themes' variants, saved.
+    app.set_more_contrast(&ctx, true);
+    assert_eq!(app.theme, ThemeId::Midnight.palette().with_more_contrast());
+    assert_eq!(app.shown.1, ThemeId::Daylight.palette().with_more_contrast());
+    assert!(Settings::load().more_contrast);
+
+    // Off, but the system asks for it: on anyway, also when that
+    // changes.
+    app.set_more_contrast(&ctx, false);
+    assert!(!app.theme.more_contrast);
+    crate::system::set_more_contrast_for_test(true);
+    app.apply_theme(&ctx);
+    assert!(app.theme.more_contrast);
+    crate::system::set_more_contrast_for_test(false);
+    app.apply_theme(&ctx);
+    assert!(!app.theme.more_contrast);
+
+    // A Windows contrast theme comes first.
+    crate::system::set_for_test(false, Some(crate::system::stock::DESERT));
+    app.set_more_contrast(&ctx, true);
+    assert_eq!(app.theme, Theme::high_contrast(&crate::system::stock::DESERT));
+    crate::system::set_for_test(false, None);
+    app.apply_theme(&ctx);
+    assert!(app.theme.more_contrast && app.theme.high_contrast.is_none());
+}
+
+#[test]
+fn theme_tiles_apply_and_save_at_once() {
+    const CHILD: &str = "XCMD_TEST_THEME_PREVIEW_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let config = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::key_tests::theme_tiles_apply_and_save_at_once", "--nocapture"])
+            .env(CHILD, "1")
+            .env("APPDATA", config.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .env("HOME", config.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    fn frame(app: &mut XcmdApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        let theme = app.theme.clone();
+        ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0))),
+            system_theme: ctx.system_theme(),
+            events,
+            ..Default::default()
+        }, |_| app.show_settings(ctx, &theme))
+    }
+    fn point(app: &mut XcmdApp, ctx: &egui::Context, label: &str) -> egui::Pos2 {
+        frame(app, ctx, vec![]).drop_without_applying_deltas();
+        let mut last_target = None;
+        for _ in 0..20 {
+            let output = frame(app, ctx, vec![]);
+            let body_clip = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Theme" => Some(s.clip_rect),
+                _ => None,
+            });
+            let target = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    // The galley's own rect: right-aligned text (the
+                    // steppers' numbers) starts left of its origin.
+                    Some((t.pos + t.galley.rect.center().to_vec2(), s.clip_rect))
+                }
+                _ => None,
+            });
+            output.drop_without_applying_deltas();
+            if let Some((pos, clip)) = target {
+                last_target = Some((pos, clip));
+                if clip.contains(pos) { return pos; }
+                let scroll_clip = if clip.is_positive() { clip } else { body_clip.unwrap_or(clip) };
+                let wheel = egui::pos2(scroll_clip.center().x, scroll_clip.bottom() - 32.0);
+                frame(app, ctx, vec![
+                    egui::Event::PointerMoved(wheel),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, if pos.y < clip.top() { 160.0 } else { -160.0 }),
+                        phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]).drop_without_applying_deltas();
+            } else if let Some(clip) = body_clip {
+                let wheel = egui::pos2(clip.center().x, clip.bottom() - 32.0);
+                frame(app, ctx, vec![
+                    egui::Event::PointerMoved(wheel),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -160.0),
+                        phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]).drop_without_applying_deltas();
+            } else {
+                panic!("Settings control not rendered: {label}");
+            }
+        }
+        panic!("Settings control not reachable: {label}: {last_target:?}");
+    }
+    fn hover(app: &mut XcmdApp, ctx: &egui::Context, label: &str) {
+        let pos = point(app, ctx, label);
+        frame(app, ctx, vec![egui::Event::PointerMoved(pos)]).drop_without_applying_deltas();
+    }
+    fn click(app: &mut XcmdApp, ctx: &egui::Context, label: &str) {
+        let pos = point(app, ctx, label);
+        frame(app, ctx, vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE,
+            },
+        ]).drop_without_applying_deltas();
+        frame(app, ctx, vec![
+            egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE,
+            },
+        ]).drop_without_applying_deltas();
+    }
+    fn key(app: &mut XcmdApp, ctx: &egui::Context, key: Key) {
+        frame(app, ctx, vec![
+            egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+            egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+        ]).drop_without_applying_deltas();
+    }
+    let ctx = egui::Context::default();
+    let settings = Settings { theme: ThemeMode::Dark, ..Settings::default() };
+    settings.save();
+    let mut app = XcmdApp::with_hosts(
+        &ctx, settings.clone(), Restorer::new(None, false),
+        [None, None, None], [None, None, None],
+    );
+    app.open_settings(&ctx, Some(Section::Appearance));
+    hover(&mut app, &ctx, "Sand");
+    assert!(app.theme.dark);
+    assert!(app.theme_preview.is_none(), "hover must not change the theme");
+
+    // A tile makes its theme the one of its kind, saved at once; the
+    // mode stays.
+    click(&mut app, &ctx, "Sand");
+    assert!(app.theme.dark);
+    assert_eq!(app.theme.bg, ThemeId::Midnight.palette().bg);
+    assert!(app.theme_preview.is_none(), "a click applies, not previews");
+    let saved = Settings::load();
+    assert_eq!(saved.light_theme, ThemeId::Sand);
+    assert_eq!(saved.theme, ThemeMode::Dark);
+
+    // The keyboard, right after a click: Left and Right move along the
+    // row (not away from it), Enter chooses; the mode stays.
+    key(&mut app, &ctx, Key::ArrowLeft);
+    key(&mut app, &ctx, Key::Enter);
+    assert_eq!(Settings::load().light_theme, ThemeId::Daylight, "Left moved to Daylight");
+    key(&mut app, &ctx, Key::ArrowRight);
+    key(&mut app, &ctx, Key::ArrowRight);
+    key(&mut app, &ctx, Key::Enter);
+    assert_eq!(Settings::load().light_theme, ThemeId::Mint, "Right twice moved to Mint");
+    assert_eq!(Settings::load().theme, ThemeMode::Dark);
+    click(&mut app, &ctx, "Sand");
+    assert_eq!(Settings::load().light_theme, ThemeId::Sand);
+
+    // The mode cards switch.
+    click(&mut app, &ctx, "Light");
+    assert!(!app.theme.dark);
+    assert_eq!(app.theme.bg, ThemeId::Sand.palette().bg);
+    assert_eq!(Settings::load().theme, ThemeMode::Light);
+    click(&mut app, &ctx, "Forest");
+    assert_eq!(app.theme.bg, ThemeId::Sand.palette().bg, "a dark theme in Light mode is saved, not shown");
+    click(&mut app, &ctx, "Mint");
+    assert_eq!(app.theme.bg, ThemeId::Mint.palette().bg);
+    let saved = Settings::load();
+    assert_eq!(saved.dark_theme, ThemeId::Forest);
+    assert_eq!(saved.light_theme, ThemeId::Mint);
+    assert_eq!(saved.theme, ThemeMode::Light);
+    click(&mut app, &ctx, "Dark");
+    assert_eq!(app.theme.bg, ThemeId::Forest.palette().bg);
+    app.run(&ctx, CommandId::ToggleTheme);
+    assert_eq!(app.theme.bg, ThemeId::Mint.palette().bg);
+    click(&mut app, &ctx, "System");
+    assert_eq!(Settings::load().theme, ThemeMode::System);
+    // A click moves the keyboard's place in its group too (the focus
+    // ring is drawn there): after Dark, then System, Down goes on from
+    // System, not from Dark.
+    key(&mut app, &ctx, Key::ArrowDown);
+    key(&mut app, &ctx, Key::Enter);
+    assert_eq!(Settings::load().theme, ThemeMode::Light, "Down went on from System, clicked last");
+    click(&mut app, &ctx, "System");
+    assert_eq!(Settings::load().theme, ThemeMode::System);
+
+
+    // In System mode too: saved for its kind, shown when the system is
+    // of that kind.
+    for (system, id) in [
+        (egui::Theme::Light, ThemeId::NortonCommander),
+        (egui::Theme::Dark, ThemeId::Sand),
+        (egui::Theme::Dark, ThemeId::Forest),
+        (egui::Theme::Light, ThemeId::Mint),
+    ] {
+        ctx.run_ui(egui::RawInput { system_theme: Some(system), ..Default::default() }, |_| {})
+            .drop_without_applying_deltas();
+        app.run(&ctx, CommandId::SetTheme(ThemeMode::System));
+        click(&mut app, &ctx, id.label());
+        let saved = Settings::load();
+        assert_eq!(app.settings.theme, ThemeMode::System);
+        assert_eq!(saved.theme, ThemeMode::System);
+        assert_eq!(if id.is_dark() { saved.dark_theme } else { saved.light_theme }, id);
+        if (system == egui::Theme::Dark) == id.is_dark() {
+            assert_eq!(app.theme.bg, id.palette().bg);
+        }
+    }
+
+    // The themes folder: made with its README; its files are themes,
+    // chosen like the others, followed when they change.
+    app.run(&ctx, CommandId::SetTheme(ThemeMode::Dark));
+    let dir = crate::themes_dir::ensure().unwrap();
+    assert!(dir.join("README.txt").is_file());
+    let path = dir.join("ocean.toml");
+    std::fs::write(&path, "name = 'Ocean'\ndark = true\n[colors]\nbg = '#071119'\n").unwrap();
+    app.refresh_themes(&ctx, true);
+    // Past the built-in dark themes: maybe scrolled out of view.
+    let ocean = app.custom_themes.iter().find(|c| c.name == "Ocean").expect("listed").clone();
+    app.select_theme(&ctx, ocean);
+    assert_eq!(app.theme.bg, egui::Color32::from_rgb(7, 17, 25));
+    assert_eq!(Settings::load().dark_theme_file.as_deref(), Some(std::path::Path::new("ocean.toml")), "kept by file name");
+    let reloaded = XcmdApp::with_hosts(
+        &ctx, Settings::load(), Restorer::new(None, false),
+        [None, None, None], [None, None, None],
+    );
+    assert_eq!(reloaded.theme.bg, egui::Color32::from_rgb(7, 17, 25));
+    drop(reloaded);
+    std::fs::write(&path, "# edited\nname = 'Ocean'\ndark = true\n[colors]\nbg = '#081a26'\n").unwrap();
+    app.refresh_themes(&ctx, true);
+    assert_eq!(app.theme.bg, egui::Color32::from_rgb(8, 26, 38), "a chosen theme follows its file");
+    std::fs::write(&path, "name = 'Broken'\n").unwrap();
+    app.refresh_themes(&ctx, true);
+    assert!(app.themes_dir.errors.iter().any(|(_, e)| e.starts_with("ocean.toml: ") && e.contains("dark = true or false")));
+    assert!(Settings::load().dark_theme_file.is_none(), "a broken chosen theme isn't kept");
+    assert_eq!(app.theme.bg, ThemeId::Forest.palette().bg);
+    std::fs::remove_file(&path).unwrap();
+    app.refresh_themes(&ctx, true);
+    assert!(app.themes_dir.errors.is_empty());
+
+    // New theme: in the editor, but nothing made until it is saved;
+    // closed unsaved, nothing is left.
+    app.copy_theme(&ctx, ThemeChoice::builtin(ThemeId::Graphite));
+    let copy = dir.join("Graphite copy.toml");
+    assert_eq!(app.theme_editor.as_ref().map(|e| e.e.path.clone()), Some(copy.clone()));
+    assert!(!copy.exists(), "not made before saving");
+    app.theme_editor = None;
+    assert!(!copy.exists());
+    // Saved: its file is made, and it is chosen.
+    app.copy_theme(&ctx, ThemeChoice::builtin(ThemeId::Graphite));
+    let saved = app.theme_editor.as_mut().and_then(|e| e.e.save()).expect("saved");
+    app.editor_action(&ctx, saved);
+    assert!(copy.is_file());
+    assert_eq!(Settings::load().dark_theme_file.as_deref(), Some(std::path::Path::new("Graphite copy.toml")));
+    assert!(app.custom_themes.iter().any(|c| c.name == "Graphite copy"));
+
+    // Delete asks (to the trash, where there is one); deleted, its
+    // editor closes and the built-in theme takes over. (For good here,
+    // to keep the test out of the trash.)
+    app.ask_delete_theme(&ctx, copy.clone());
+    let trash = xcmd_plugin_local::trash::available(&copy);
+    assert!(app.theme_deletion.as_ref().is_some_and(|d| d.path == copy && d.trash == trash), "asked");
+    app.theme_deletion = None;
+    app.delete_theme(&ctx, &copy, true);
+    assert!(!copy.exists());
+    assert!(app.theme_editor.is_none());
+    assert!(Settings::load().dark_theme_file.is_none());
+    assert!(!app.custom_themes.iter().any(|c| c.name == "Graphite copy"));
+
+    // Closing keeps what was chosen.
+    click(&mut app, &ctx, "Graphite");
+    key(&mut app, &ctx, Key::Escape);
+    assert!(app.settings_win.is_none());
+    assert_eq!(app.theme.bg, ThemeId::Graphite.palette().bg);
+    assert_eq!(Settings::load().dark_theme, ThemeId::Graphite);
+
+    app.open_settings(&ctx, Some(Section::Text));
+    let body_font = ctx.global_style().text_styles[&egui::TextStyle::Body].clone();
+    let family = app.fonts.families.first().expect("installed system font").clone();
+    click(&mut app, &ctx, "System default");
+    click(&mut app, &ctx, &family);
+    assert_eq!(Settings::load().file_font_family, family, "family selections save immediately");
+    click(&mut app, &ctx, "13.5");
+    frame(&mut app, &ctx, vec![
+        egui::Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND },
+        egui::Event::Key { key: Key::A, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::COMMAND },
+        egui::Event::Text("24".into()),
+        egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+        egui::Event::Key { key: Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+    ]).drop_without_applying_deltas();
+    assert_eq!(Settings::load().file_font_size, 24.0, "size changes save without a Save button");
+    let font = app.file_font.clone();
+    app.select_theme(&ctx, ThemeChoice::builtin(ThemeId::Midnight));
+    assert_eq!(ctx.global_style().text_styles[&crate::fonts::file_list_style()], font);
+    assert_eq!(ctx.global_style().text_styles[&egui::TextStyle::Body], body_font);
+    key(&mut app, &ctx, Key::Escape);
+    assert_eq!(app.settings.file_font_size, 24.0, "a theme change keeps the file-list font");
+    let saved = Settings::load();
+    let reloaded = XcmdApp::with_hosts(
+        &ctx, saved.clone(), Restorer::new(None, false), [None, None, None], [None, None, None],
+    );
+    assert_eq!(reloaded.file_font, font);
+    drop(reloaded);
+    app.set_file_font(&ctx, "Missing Font For Test".into(), 24.0);
+    assert!(app.font_error.is_some());
+    assert_eq!(app.file_font, font);
+    assert_eq!(Settings::load(), saved, "failed font changes must preserve saved preferences");
+    let missing = Settings { file_font_family: "Missing Font For Test".into(), ..saved };
+    let fallback = XcmdApp::with_hosts(
+        &ctx, missing, Restorer::new(None, false), [None, None, None], [None, None, None],
+    );
+    assert!(fallback.font_error.is_some());
+    assert!(fallback.toast.as_ref().unwrap().0.contains("Cannot load font"));
+    assert_eq!(fallback.file_font, egui::FontId::proportional(crate::fonts::DEFAULT_FILE_SIZE));
+}
+
+#[test]
+fn update_palette_commands() {
+    const CHILD: &str = "XCMD_TEST_UPDATE_PALETTE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let config = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::key_tests::update_palette_commands", "--nocapture"])
+            .env(CHILD, "1")
+            .env("APPDATA", config.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .env("HOME", config.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let ctx = egui::Context::default();
+    let mut app = XcmdApp::with_hosts(
+        &ctx, Settings::default(), Restorer::new(None, false),
+        [None, None, None], [None, None, None],
+    );
+    app.run(&ctx, CommandId::DownloadUpdate);
+    assert!(app.settings_win.is_none(), "its progress shows in the status bar");
+    assert!(app.toast.as_ref().unwrap().0.contains("No update available"));
+    assert!(!app.updater.busy);
+    app.updater.busy = true;
+    app.run(&ctx, CommandId::DownloadUpdate);
+    assert!(app.toast.as_ref().unwrap().0.contains("already in progress"));
+    app.updater.busy = false;
+    app.run(&ctx, CommandId::InstallUpdate);
+    assert!(app.toast.as_ref().unwrap().0.contains("No update has been downloaded"));
+    assert!(app.update_badge().is_none(), "disabled here: no update button");
+    for enabled in [true, false] {
+        app.run(&ctx, CommandId::ToggleAutoRestartUpdates);
+        assert_eq!(app.settings.auto_restart_updates, enabled);
+        assert_eq!(Settings::load().auto_restart_updates, enabled);
+        assert!(app.toast.as_ref().unwrap().0.ends_with(if enabled { "enabled" } else { "disabled" }));
+    }
+}
+
+#[test]
+fn terminal_visibility_shortcut() {
+    const CHILD: &str = "XCMD_TEST_TERMINAL_VISIBILITY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let config = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::key_tests::terminal_visibility_shortcut", "--nocapture"])
+            .env(CHILD, "1")
+            .env("APPDATA", config.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .env("HOME", config.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    let press = |app: &mut XcmdApp, modifiers: Modifiers| {
+        let event = |pressed| egui::Event::Key {
+            key: Key::Backtick, physical_key: None, pressed, repeat: false, modifiers,
+        };
+        ctx.run_ui(egui::RawInput { events: vec![event(true), event(false)], ..Default::default() }, |_| {
+            app.handle_keys(&ctx);
+        }).drop_without_applying_deltas();
+    };
+    app.terminal_focus = true;
+    press(&mut app, Modifiers::CTRL);
+    assert!(!app.settings.show_terminal && !app.terminal_focus);
+    press(&mut app, Modifiers::CTRL);
+    assert!(app.settings.show_terminal);
+    assert_eq!(app.terminal_focus, app.terminal_enabled(), "shown, it takes the keyboard");
+    press(&mut app, Modifiers::NONE);
+    assert!(app.settings.show_terminal);
+    if app.terminal_enabled() {
+        // Esc gives the keyboard back to the list; Ctrl+` takes it
+        // into the terminal again, still shown.
+        ctx.run_ui(egui::RawInput {
+            events: vec![egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }],
+            ..Default::default()
+        }, |_| app.handle_keys(&ctx)).drop_without_applying_deltas();
+        assert!(app.settings.show_terminal && !app.terminal_focus);
+        press(&mut app, Modifiers::CTRL);
+        assert!(app.settings.show_terminal && app.terminal_focus);
+    }
+    let held = |pressed| egui::Event::Key {
+        key: Key::Backtick, physical_key: None, pressed, repeat: false, modifiers: Modifiers::CTRL,
+    };
+    for pressed in [true, true, false] {
+        ctx.run_ui(egui::RawInput { events: vec![held(pressed)], ..Default::default() }, |_| app.handle_keys(&ctx))
+            .drop_without_applying_deltas();
+        assert!(!app.settings.show_terminal);
+    }
+    press(&mut app, Modifiers::CTRL);
+    assert!(app.settings.show_terminal);
+    app.terminal_expanded = true;
+    app.terminal_focus = true;
+    press(&mut app, Modifiers::CTRL);
+    assert!(!app.terminal_expanded && !app.terminal_focus && !app.settings.show_terminal);
+    app.terminal_expanded = true;
+    press(&mut app, Modifiers::CTRL);
+    assert!(!app.terminal_expanded && !app.settings.show_terminal);
+    assert!(!Settings::load().show_terminal);
+}
+
+#[test]
+fn terminal_item_shortcuts_insert_at_selection_and_open_hidden_line() {
+    const CHILD: &str = "XCMD_TEST_TERMINAL_ITEM_SHORTCUT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let config = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::key_tests::terminal_item_shortcuts_insert_at_selection_and_open_hidden_line"])
+            .env(CHILD, "1").env("APPDATA", config.path())
+            .env("XDG_CONFIG_HOME", config.path()).env("HOME", config.path())
+            .output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let ctx = egui::Context::default();
+    let mut app = XcmdApp::with_hosts(
+        &ctx, Settings::default(), Restorer::new(None, false),
+        [Some(fixture_host("local")), None, None], [None, None, None],
+    );
+    finish_requests(&mut app);
+    let panel = app.panel_mut(0);
+    panel.sep = "\\".into();
+    panel.listing.path = "C:\\work".into();
+    panel.listing.apply_items(vec![Entry {
+        name: "nested\\file name.rs".into(), kind: xcmd_protocol::Kind::File,
+        hidden: false, link: false, values: vec![],
+    }]);
+    panel.listing.refresh_view();
+    assert!(panel.select_name("nested\\file name.rs"));
+    app.settings.show_terminal = false;
+    app.settings.interactive_terminal = false;
+    app.terminal_command = "abcXYZ".into();
+    let frame = |app: &mut XcmdApp, events| {
+        ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 120.0))),
+            events, ..Default::default()
+        }, |ui| {
+            app.handle_keys(&ctx);
+            if app.settings.show_terminal {
+                app.show_terminal_command_line(ui, &Theme::dark());
+            }
+        }).drop_without_applying_deltas();
+    };
+    let key = |key, modifiers| egui::Event::Key {
+        key, physical_key: None, pressed: true, repeat: false, modifiers,
+    };
+    frame(&mut app, vec![key(Key::Enter, Modifiers::CTRL)]);
+    assert!(app.settings.show_terminal && app.terminal_focus);
+    assert_eq!(app.terminal_command, "abcXYZfile name.rs");
+    assert!(app.terminal.is_none(), "insertion must not start a buffered shell");
+
+    frame(&mut app, vec![key(Key::Home, Modifiers::NONE),
+        key(Key::ArrowRight, Modifiers::SHIFT), key(Key::ArrowRight, Modifiers::SHIFT)]);
+    frame(&mut app, vec![key(Key::Enter, Modifiers { ctrl: true, command: true, shift: true, ..Modifiers::NONE })]);
+    assert_eq!(app.terminal_command, "C:\\work\\nested\\file name.rscXYZfile name.rs");
+
+    app.panel_mut(0).cursor = 0;
+    let before = app.terminal_command.clone();
+    frame(&mut app, vec![key(Key::Enter, Modifiers::CTRL)]);
+    assert_eq!(app.terminal_command, before);
+    assert!(app.toast.as_ref().unwrap().0.contains("Select a file or folder"));
+    app.panel_mut(0).cursor = usize::MAX;
+    frame(&mut app, vec![key(Key::Enter, Modifiers::CTRL)]);
+    assert_eq!(app.terminal_command, before);
+
+    let ctx = egui::Context::default();
+    let mut app = XcmdApp::with_hosts(
+        &ctx, Settings::default(), Restorer::new(None, false),
+        [Some(fixture_host("local")), Some(fixture_host("shell-fixture")), None], [None, None, None],
+    );
+    app.settings.show_terminal = false;
+    app.settings.interactive_terminal = true;
+    app.navigate_plugin(0, 0, S3, "/first/start".into(), None, None);
+    finish_requests(&mut app);
+    let panel = app.panel_mut(0);
+    panel.listing.apply_items(vec![Entry {
+        name: "nested/file name.rs".into(), kind: xcmd_protocol::Kind::File,
+        hidden: false, link: false, values: vec![],
+    }]);
+    panel.listing.refresh_view();
+    assert!(panel.select_name("nested/file name.rs"));
+    let frame = |app: &mut XcmdApp, events| {
+        let output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 120.0))),
+            events, ..Default::default()
+        }, |ui| {
+            app.handle_keys(&ctx);
+            app.update_terminal(&ctx);
+            app.show_terminal(ui, Some(1), 1, &Theme::dark(), None);
+        });
+        let text = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        }).collect::<String>();
+        output.drop_without_applying_deltas();
+        text
+    };
+    frame(&mut app, vec![key(Key::Enter, Modifiers { ctrl: true, command: true, shift: true, ..Modifiers::NONE })]);
+    assert!(app.settings.show_terminal && app.terminal_focus);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = frame(&mut app, vec![]);
+        if text.contains("/first/start/nested/file name.rs") { break; }
+        assert!(Instant::now() < deadline, "interactive terminal did not receive the full path; visible text: {text:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    frame(&mut app, vec![key(Key::Enter, Modifiers::CTRL)]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = frame(&mut app, vec![]);
+        if text.contains("/first/start/nested/file name.rsfile name.rs") { break; }
+        assert!(Instant::now() < deadline, "interactive terminal did not receive the filename; visible text: {text:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn buffered_terminal_edits_before_starting_the_shell() {
+    let ctx = egui::Context::default();
+    let mut app = XcmdApp::with_hosts(
+        &ctx, Settings::default(), Restorer::new(None, false),
+        [Some(fixture_host("local")), None, None], [None, None, None],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    app.panel_mut(0).listing.path = dir.path().to_str().unwrap().to_owned();
+    let frame = |app: &mut XcmdApp, events| {
+        ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 120.0))),
+            events, ..Default::default()
+        }, |ui| {
+            app.handle_keys(&ctx);
+            app.show_terminal(ui, Some(1), 1, &Theme::dark(), None);
+        }).drop_without_applying_deltas();
+    };
+    frame(&mut app, vec![]);
+    app.update_terminal(&ctx);
+    assert!(app.terminal.is_none(), "showing the input must not start a shell");
+    frame(&mut app, vec![egui::Event::Text("echo buffered".into())]);
+    assert_eq!(app.terminal_command, "echo buffered");
+    assert!(app.terminal_focus, "typing in the list focuses the command input");
+    assert!(app.terminal.is_none(), "typing must not start a shell");
+    frame(&mut app, vec![egui::Event::Key {
+        key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+    }]);
+    assert!(app.terminal.is_some(), "Enter starts the shell");
+    assert!(app.terminal_command.is_empty());
+    assert!(!app.terminal_expanded);
+}
+
+#[test]
+fn buffered_terminal_path_respects_rounded_border_and_alignment() {
+    let ctx = egui::Context::default();
+    let mut app = XcmdApp::with_hosts(
+        &ctx, Settings::default(), Restorer::new(None, false),
+        [Some(fixture_host("local")), None, None], [None, None, None],
+    );
+    let path = "/example/folder";
+    app.panel_mut(0).listing.path = path.into();
+    let theme = Theme::light();
+    let output = ctx.run_ui(egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 120.0))),
+        ..Default::default()
+    }, |ui| { app.show_terminal_command_line(ui, &theme); });
+    let background = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+        egui::Shape::Rect(shape) if shape.fill == theme.bg && shape.corner_radius.nw > 0 => Some(shape.clone()),
+        _ => None,
+    });
+    let border = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+        egui::Shape::Rect(shape) if shape.stroke.color == theme.border && shape.corner_radius.nw > 0 => Some(shape.clone()),
+        _ => None,
+    });
+    let text = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+        egui::Shape::Text(text) if text.galley.text() == path => Some((text.pos.y, text.galley.size().y)),
+        _ => None,
+    });
+    output.drop_without_applying_deltas();
+    let background = background.expect("path background");
+    let border = border.expect("terminal border");
+    let (text_y, text_height) = text.expect("path text");
+    assert_eq!(background.corner_radius.nw, border.corner_radius.nw - 1);
+    assert_eq!(background.corner_radius.sw, border.corner_radius.sw - 1);
+    assert_eq!(background.corner_radius.ne, 0);
+    assert!(background.rect.left() > border.rect.left() && background.rect.top() > border.rect.top());
+    assert!(background.rect.bottom() < border.rect.bottom());
+    // Centered like the terminal's own line: the font centers its capitals.
+    assert!((text_y + text_height / 2.0 - border.rect.center().y).abs() <= 0.5);
+}
+
+#[cfg(windows)]
+#[test]
+fn buffered_cd_navigates_only_the_originating_unchanged_panel() {
+    let ctx = egui::Context::default();
+    let mut app = XcmdApp::with_hosts(
+        &ctx, Settings::default(), Restorer::new(None, false),
+        [Some(fixture_host("local")), None, None], [None, None, None],
+    );
+    finish_requests(&mut app);
+    let base = tempfile::tempdir().unwrap();
+    let child = base.path().join("child");
+    std::fs::create_dir(&child).unwrap();
+    let base_path = base.path().to_str().unwrap().to_owned();
+    app.panel_mut(0).listing.path = base_path.clone();
+    app.terminal_command = "Set-Location -LiteralPath 'child'".into();
+    app.submit_terminal_command(&ctx);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        app.update_terminal(&ctx);
+        app.process_events();
+        if crate::terminal::same_path(&app.panel(0).listing.path, child.to_str().unwrap()) { break; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(crate::terminal::same_path(&app.panel(0).listing.path, child.to_str().unwrap()),
+        "expected {}, got {}", child.display(), app.panel(0).listing.path);
+
+    let tab = app.panel(0).uid;
+    app.panel_mut(0).listing.path = base_path.clone();
+    app.buffered_command_completed(LOCAL, (tab, child.to_str().unwrap().into(), child.join("other").to_string_lossy().into_owned()));
+    assert_eq!(app.panel(0).listing.path, base_path, "a later panel navigation must not be overwritten");
+}
+
+#[cfg(windows)]
+#[test]
+fn terminal_capture_buttons_and_keyboard_escape() {
+    let ctx = egui::Context::default();
+    let mut app = XcmdApp::with_hosts(
+        &ctx, Settings::default(), Restorer::new(None, false),
+        [Some(fixture_host("local")), None, None], [None, None, None],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    app.panel_mut(0).listing.path = dir.path().to_str().unwrap().to_owned();
+    app.settings.show_terminal = true;
+    app.settings.interactive_terminal = true;
+    app.terminal = Some(crate::terminal::LocalTerminal::spawn_shell(
+        dir.path().to_str().unwrap(), ctx.clone(), "powershell.exe".into(),
+    ).unwrap());
+    let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 120.0));
+    let draw = |app: &mut XcmdApp, events| {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() }, |ui| {
+            if let Some(action) = app.show_terminal(ui, Some(1), 1, &Theme::dark(), None) {
+                app.terminal_action(&ctx, action);
+            }
+        })
+    };
+    draw(&mut app, vec![]).drop_without_applying_deltas();
+    for (x, keyboard) in [(107.0, false), (77.0, true)] {
+        let pos = pos2(rect.right() - x, 12.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        draw(&mut app, vec![egui::Event::PointerMoved(pos), button(true)]).drop_without_applying_deltas();
+        let output = draw(&mut app, vec![button(false)]);
+        output.drop_without_applying_deltas();
+        assert!(app.terminal.as_ref().unwrap().capture.mouse);
+        assert_eq!(app.terminal.as_ref().unwrap().capture.keyboard, keyboard);
+    }
+    let output = draw(&mut app, vec![]);
+    let selected = output.shapes.iter().filter(|shape| matches!(&shape.shape,
+        egui::Shape::Rect(r) if r.fill == Theme::dark().selection)).count();
+    assert_eq!(selected, 2, "both capture buttons must be highlighted");
+    output.drop_without_applying_deltas();
+    app.terminal_focus = false;
+    let key = |key, pressed, modifiers| egui::Event::Key {
+        key, physical_key: None, pressed, repeat: false, modifiers,
+    };
+    let frame = |app: &mut XcmdApp, time, mut events: Vec<egui::Event>| {
+        events.insert(0, egui::Event::ModifiersChanged(Modifiers::CTRL));
+        ctx.run_ui(egui::RawInput {
+            time: Some(time), events, ..Default::default()
+        }, |_| {
+            app.handle_keys(&ctx);
+            assert!(ctx.input(|input| !input.events.iter().any(crate::terminal::keyboard_event)), "captured keys must not reach app widgets");
+        }).drop_without_applying_deltas();
+    };
+    frame(&mut app, 1.0, vec![
+        key(Key::O, true, Modifiers::CTRL),
+        key(Key::F3, true, Modifiers::NONE),
+        key(Key::Escape, true, Modifiers::NONE),
+        egui::Event::Text("x".into()),
+    ]);
+    assert!(app.terminal_focus);
+    assert!(!app.terminal_expanded);
+    assert!(app.viewers.is_empty());
+    frame(&mut app, 2.0, vec![key(Key::Backtick, true, Modifiers::CTRL)]);
+    frame(&mut app, 2.1, vec![key(Key::Backtick, false, Modifiers::CTRL)]);
+    assert!(app.settings.show_terminal && app.terminal.as_ref().unwrap().capture.keyboard);
+    frame(&mut app, 3.0, vec![key(Key::Backtick, true, Modifiers::CTRL)]);
+    frame(&mut app, 3.61, vec![]);
+    assert!(!app.terminal.as_ref().unwrap().capture.keyboard);
+    assert!(!app.terminal_focus && app.settings.show_terminal);
+    frame(&mut app, 3.7, vec![key(Key::Backtick, false, Modifiers::CTRL)]);
+    frame(&mut app, 4.0, vec![key(Key::Backtick, true, Modifiers::CTRL)]);
+    frame(&mut app, 4.61, vec![]);
+    assert!(app.terminal.as_ref().unwrap().capture.keyboard);
+    assert!(app.terminal_focus && app.settings.show_terminal);
+    draw(&mut app, vec![]).drop_without_applying_deltas();
+    for x in [77.0, 107.0] {
+        let pos = pos2(rect.right() - x, 12.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        draw(&mut app, vec![egui::Event::PointerMoved(pos), button(true)]).drop_without_applying_deltas();
+        draw(&mut app, vec![button(false)]).drop_without_applying_deltas();
+    }
+    assert!(!app.terminal.as_ref().unwrap().capture.keyboard);
+    assert!(!app.terminal.as_ref().unwrap().capture.mouse);
+}
+
+#[cfg(windows)]
+#[test]
+fn remote_panel_preserves_the_local_terminal() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    let dir = tempfile::tempdir().unwrap();
+    app.panel_mut(0).listing.path = dir.path().to_str().unwrap().to_owned();
+    app.terminal = Some(crate::terminal::LocalTerminal::spawn_shell(
+        dir.path().to_str().unwrap(), ctx.clone(), "powershell.exe".into(),
+    ).unwrap());
+    app.update_terminal(&ctx);
+    assert!(app.terminal.is_some(), "{:?}", app.terminal_start_error);
+    let shell = app.terminal.as_ref().map(std::ptr::from_ref);
+    app.panel_mut(0).plugin = S3;
+    app.terminal_focus = true;
+    app.update_terminal(&ctx);
+    assert!(!app.terminal_focus);
+    assert_eq!(shell, app.terminal.as_ref().map(std::ptr::from_ref));
+    app.panel_mut(0).plugin = LOCAL;
+    app.update_terminal(&ctx);
+    assert_eq!(shell, app.terminal.as_ref().map(std::ptr::from_ref));
+}
+
+#[test]
+fn plugin_fixture() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use std::io::{BufRead, Write};
+    let Ok(name) = std::env::var("XCMD_TEST_PLUGIN") else { return };
+    if name == "local-files" {
+        println!();
+        xcmd_plugin_local::run();
+        return;
+    }
+    if name == "zip-fixture" || name == "gz-fixture" || name == "tar-fixture" {
+        if let Some(log) = std::env::var_os("XCMD_TEST_CONTAINER_LOG") {
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
+            writeln!(file, "started").unwrap();
+        }
+        println!();
+        let mut args = std::env::args_os().skip_while(|arg| arg != "--");
+        args.next();
+        let snapshot = args.next();
+        assert!(args.next().is_none());
+        let snapshot = snapshot.as_deref().map(std::path::Path::new);
+        if name == "zip-fixture" {
+            xcmd_plugin_zip::run(snapshot).unwrap();
+        } else if name == "tar-fixture" {
+            xcmd_plugin_tar::run(snapshot).unwrap();
+        } else {
+            xcmd_plugin_gz::run(snapshot).unwrap();
+        }
+        return;
+    }
+    let mut info = xcmd_plugin_local::info();
+    info.name = name.clone();
+    info.home = "/".into();
+    info.sep = "/".into();
+    info.local = name == "local";
+    if !info.local {
+        info.root_name = None;
+        info.root_icon = None;
+    }
+    if name == "root-fixture" {
+        info.home = String::new();
+        info.root_name = Some("SFTP".into());
+        info.root_icon = Some(xcmd_protocol::root_icon::TERMINAL.into());
+    }
+    info.names = NameRules::basic("/");
+    info.columns = vec![xcmd_protocol::ColumnDef::new("name", "Name", xcmd_protocol::ColumnType::Name)];
+    // Not the drives' (on Windows): the fixtures' top level shows these.
+    info.root_columns = Vec::new();
+    if name == "columns" {
+        info.columns.extend([
+            xcmd_protocol::ColumnDef::new("ext", "Ext", xcmd_protocol::ColumnType::Ext),
+            xcmd_protocol::ColumnDef {
+                lazy: true,
+                visible: false,
+                ..xcmd_protocol::ColumnDef::new("version", "Version", xcmd_protocol::ColumnType::Version)
+            },
+        ]);
+    }
+    info.ops = vec![op::ROOTS.into(), op::MKDIR.into(), op::COPY.into(), op::MOVE.into()];
+    if name == "root-fixture" { info.ops.extend([op::RENAME.into(), op::DELETE.into()]); }
+    if name == "shell-fixture" { info.ops.push(op::SHELL.into()); }
+    if !info.local {
+        info.ops.push(op::READ.into());
+    }
+    if matches!(name.as_str(), "conditional-remote" | "conditional-stale") {
+        info.ops.push(op::REMOVE_IF_REVISION.into());
+    }
+    if matches!(name.as_str(), "write-remote" | "write-tree" | "write-change" | "archive-store") {
+        info.ops.push(op::WRITE.into());
+    }
+    let mut writes: HashMap<u64, (String, u64, String)> = HashMap::new();
+    let mut shell_paths: HashMap<u64, String> = HashMap::new();
+    let mut archive_write: Option<(u64, u64, Option<String>, Vec<u8>)> = None;
+    let archive_revision = |bytes: &[u8]| {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        format!("{:x}", hasher.finish())
+    };
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout).unwrap();
+    stdout.flush().unwrap();
+    for line in std::io::stdin().lock().lines() {
+        let request = Request::from_line(&line.unwrap()).unwrap();
+        let id = request.id();
+        let done = || Response::Done { id, path: None, parent: None, name: None };
+        let item = |name: String| Entry {
+            name, kind: xcmd_protocol::Kind::Dir, hidden: false, link: false, values: vec![],
+        };
+        let responses = match request {
+            Request::ShellOpen { path, .. } if name == "shell-fixture" => {
+                shell_paths.insert(id, path.clone());
+                let count = if path == "/flood" { 100 } else { 1 };
+                let mut responses: Vec<_> = (0..count).map(|_| Response::ShellData { id, data: STANDARD.encode("remote shell\r\n$ ") }).collect();
+                responses.push(Response::ShellCwd { id, path });
+                responses
+            }
+            Request::ShellCd { path, .. } if name == "shell-fixture" => {
+                assert!(shell_paths.contains_key(&id));
+                shell_paths.insert(id, path.clone());
+                vec![Response::ShellCwd { id, path }]
+            }
+            Request::ShellInput { data, .. } if name == "shell-fixture" => {
+                let submitted = STANDARD.decode(&data).unwrap().contains(&b'\r');
+                let mut responses = vec![Response::ShellData { id, data }];
+                if submitted { responses.push(Response::ShellCwd { id, path: shell_paths[&id].clone() }); }
+                responses
+            }
+            Request::ShellResize { .. } if name == "shell-fixture" => vec![],
+            Request::Cancel { target, .. } if name == "shell-fixture" && shell_paths.remove(&target).is_some() =>
+                vec![Response::Done { id: target, path: None, parent: None, name: None }],
+            Request::Hello { .. } => vec![Response::Hello { id, info: Box::new(info.clone()) }],
+            Request::Roots { .. } => vec![
+                Response::Roots {
+                    id, group: name.clone(), path: Some("/".into()),
+                    items: vec![xcmd_protocol::Root::new("/", &name, xcmd_protocol::root::NETWORK)],
+                    actions: vec![],
+                },
+                done(),
+            ],
+            Request::List { path, .. } if path == "/crash" => return,
+            Request::List { path, .. } if name == "forms-sequence" && path == "/auth" => vec![Response::Form {
+                id, q: 7, title: "Trust".into(), message: "Verify host key".into(),
+                fields: vec![], choices: vec![xcmd_protocol::Choice::new("trust", "Trust")],
+            }],
+            Request::List { path, .. } if name.starts_with("conditional-") => vec![
+                Response::Location { id, path: path.clone(), parent: None },
+                Response::Items { id, items: if path == "/" {
+                    vec![item("folder".into())]
+                } else if path == "/folder" {
+                    vec![
+                        item("empty".into()),
+                        Entry { name: "notes.txt".into(), kind: xcmd_protocol::Kind::File, hidden: false, link: false, values: vec![] },
+                    ]
+                } else {
+                    vec![]
+                } },
+                done(),
+            ],
+            Request::List { path, .. } if name == "shell-fixture" => vec![
+                Response::Location { id, path: path.clone(), parent: None },
+                Response::ShellContext { id, key: path.split('/').find(|s| !s.is_empty()).map(|s| format!("opaque:{s}")), path },
+                done(),
+            ],
+            Request::List { path, .. } if name == "root-fixture" => vec![
+                Response::Location { id, parent: (!path.is_empty()).then(String::new), path: path.clone() },
+                Response::Items { id, items: if path.is_empty() { vec![item("server".into())] } else { vec![] } },
+                Response::Done { id, parent: (!path.is_empty()).then(String::new), path: Some(path), name: None },
+            ],
+            Request::List { path, .. } => vec![
+                Response::Location { id, path, parent: None },
+                Response::Items { id, items: vec![
+                    item(format!("{name}-item")),
+                    Entry { name: "notes.txt".into(), kind: xcmd_protocol::Kind::File, hidden: false, link: false, values: vec![] },
+                ] },
+                done(),
+            ],
+            Request::Read { offset, length, revision, .. } if name == "archive-store" => {
+                let bytes = std::fs::read(std::env::var_os("XCMD_TEST_ARCHIVE").unwrap()).unwrap();
+                let current = archive_revision(&bytes);
+                if let Some(path) = std::env::var_os("XCMD_TEST_ARCHIVE_READ_LOG") {
+                    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+                    writeln!(log, "{offset} {length}").unwrap();
+                }
+                if length > 0 && std::env::var_os("XCMD_TEST_ARCHIVE_SLOW").is_some() {
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                if revision.as_ref().is_some_and(|value| value != &current) {
+                    vec![Response::error(id, code::EXISTS, "source changed")]
+                } else {
+                    let start = (offset as usize).min(bytes.len());
+                    let end = start.saturating_add(length as usize).min(bytes.len());
+                    vec![Response::Data { id, size: bytes.len() as u64, revision: current, data: STANDARD.encode(&bytes[start..end]) }, done()]
+                }
+            }
+            Request::Read { path, offset: 0, length, .. } if path.ends_with("picture.png") && (length == 0 || length == 70) => vec![
+                Response::Data { id, size: 70, revision: "v1".into(), data: if length == 0 { "" } else { "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==" }.into() },
+                done(),
+            ],
+            Request::Read { path, offset: 0, length, .. } if path.ends_with("picture.svg") && (length == 0 || length == 106) => vec![
+                Response::Data { id, size: 106, revision: "v1".into(), data: if length == 0 { "" } else { "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyIiBoZWlnaHQ9IjEiPjxyZWN0IHdpZHRoPSIyIiBoZWlnaHQ9IjEiIGZpbGw9InJlZCIvPjwvc3ZnPg==" }.into() },
+                done(),
+            ],
+            Request::Read { offset: 0, length, .. } if length == 0 || length == 6 => vec![
+                Response::Data { id, size: 6, revision: "v1".into(), data: if length == 0 { "" } else { "aGVsbG8K" }.into() },
+                done(),
+            ],
+            Request::WriteBegin { size, revision, .. } if name == "archive-store" => {
+                archive_write = Some((id, size, revision, Vec::new()));
+                vec![Response::WriteReady { id, offset: 0 }]
+            }
+            Request::WriteChunk { offset, data, .. } if name == "archive-store" => {
+                let (write_id, _, _, bytes) = archive_write.as_mut().unwrap();
+                assert_eq!((*write_id, bytes.len() as u64), (id, offset));
+                bytes.extend(STANDARD.decode(data).unwrap());
+                vec![Response::WriteReady { id, offset: bytes.len() as u64 }]
+            }
+            Request::WriteCommit { .. } if name == "archive-store" => {
+                let (write_id, size, revision, bytes) = archive_write.take().unwrap();
+                assert_eq!((write_id, bytes.len() as u64), (id, size));
+                let path = std::env::var_os("XCMD_TEST_ARCHIVE").unwrap();
+                let current = archive_revision(&std::fs::read(&path).unwrap());
+                if revision.as_deref() != Some(&current) {
+                    vec![Response::error(id, code::EXISTS, "source changed")]
+                } else {
+                    std::fs::write(path, bytes).unwrap();
+                    vec![done()]
+                }
+            }
+            Request::WriteAbort { .. } if name == "archive-store" => {
+                archive_write = None;
+                vec![Response::error(id, code::CANCELLED, "cancelled")]
+            }
+            Request::RemoveIfRevision { path, revision, .. } if name.starts_with("conditional-") => {
+                use std::fs::OpenOptions;
+                let mut log = OpenOptions::new().create(true).append(true).open(std::env::var_os("XCMD_TEST_MOVE_LOG").unwrap()).unwrap();
+                writeln!(log, "file {path} {revision}").unwrap();
+                if name == "conditional-stale" {
+                    vec![Response::error(id, code::EXISTS, "source changed")]
+                } else {
+                    vec![done()]
+                }
+            }
+            Request::RemoveEmptyDir { path, .. } if name.starts_with("conditional-") => {
+                use std::fs::OpenOptions;
+                let mut log = OpenOptions::new().create(true).append(true).open(std::env::var_os("XCMD_TEST_MOVE_LOG").unwrap()).unwrap();
+                writeln!(log, "dir {path}").unwrap();
+                vec![done()]
+            }
+            Request::WriteBegin { path, size, .. } if matches!(name.as_str(), "write-remote" | "write-tree" | "write-change") => {
+                writes.insert(id, (path, size, String::new()));
+                vec![Response::WriteReady { id, offset: 0 }]
+            }
+            Request::WriteChunk { offset: 0, data, .. } if matches!(name.as_str(), "write-remote" | "write-tree" | "write-change") => {
+                let (_, size, encoded) = writes.get_mut(&id).unwrap();
+                *encoded = data;
+                vec![Response::WriteReady { id, offset: *size }]
+            }
+            Request::WriteCommit { .. } if matches!(name.as_str(), "write-remote" | "write-tree" | "write-change") => {
+                let (path, size, data) = writes.remove(&id).unwrap();
+                assert_eq!(size, 8);
+                assert_eq!(path, if name == "write-tree" { "/local-item/data.txt" } else { "/file.txt" });
+                std::fs::write(std::env::var_os("XCMD_TEST_WRITE_OUTPUT").unwrap(), data).unwrap();
+                if name == "write-change" {
+                    std::fs::write(std::env::var_os("XCMD_TEST_MOVE_SOURCE").unwrap(), b"changed").unwrap();
+                }
+                vec![done()]
+            }
+            Request::Mkdir { .. } if name == "forms-sequence" => vec![Response::Form {
+                id, q: 7, title: "Trust".into(), message: "Verify host key".into(),
+                fields: vec![], choices: vec![xcmd_protocol::Choice::new("trust", "Trust")],
+            }],
+            Request::Mkdir { name, .. } => vec![
+                Response::Items { id, items: vec![item(name.clone())] },
+                Response::Done { id, path: None, parent: None, name: Some(name) },
+            ],
+            Request::Read { .. } if name == "forms" => vec![Response::Form {
+                id, q: 7, title: "Test".into(), message: String::new(),
+                fields: vec![], choices: vec![xcmd_protocol::Choice::new("ok", "OK")],
+            }],
+            Request::Read { .. } if name == "late-form" => vec![],
+            Request::FormAnswer { target, .. } if name == "forms" =>
+                vec![Response::Done { id: target, path: None, parent: None, name: None }],
+            Request::FormAnswer { target, q: 7, .. } if name == "forms-sequence" => vec![Response::Form {
+                id: target, q: 8, title: "Credentials".into(), message: String::new(),
+                fields: vec![xcmd_protocol::FormField { key: "password".into(), label: "Password".into(), value: String::new(), secret: true, required: true }],
+                choices: vec![xcmd_protocol::Choice::new("connect", "Connect")],
+            }],
+            Request::FormAnswer { target, q: 8, .. } if name == "forms-sequence" =>
+                vec![Response::Done { id: target, path: Some("/auth".into()), parent: None, name: Some("new".into()) }],
+            Request::Cancel { target, .. } if name == "forms" =>
+                vec![Response::error(target, code::CANCELLED, "Cancelled")],
+            Request::Cancel { target, .. } if name == "late-form" => vec![
+                Response::Form { id: target, q: 1, title: "Too late".into(), message: String::new(), fields: vec![], choices: vec![xcmd_protocol::Choice::new("ok", "OK")] },
+                Response::error(target, code::CANCELLED, "Cancelled"),
+            ],
+            Request::Cancel { .. } => vec![],
+            _ => vec![Response::error(id, code::UNSUPPORTED, "unsupported")],
+        };
+        for response in responses {
+            writeln!(stdout, "{}", response.to_line()).unwrap();
+        }
+        stdout.flush().unwrap();
+    }
+}
+
+fn fixture_host(name: &str) -> PluginHost {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+    command.env("XCMD_TEST_PLUGIN", name);
+    PluginHost::spawn(command, Arc::new(|| {})).unwrap()
+}
+
+#[test]
+fn plugin_forms_focus_cancel_and_gate_enter_submission() {
+    for (with_field, key) in [(false, egui::Key::Enter), (true, egui::Key::Enter), (true, egui::Key::Escape)] {
+        let ctx = egui::Context::default();
+        let host = Arc::new(fixture_host("forms"));
+        let id = host.next_id();
+        let mut replies = host.request(&Request::Read { id, path: "/file".into(), offset: 0, length: 1, revision: None }).unwrap();
+        let mut form = loop {
+            let event = host.wait(Duration::from_secs(3)).expect("plugin form");
+            if let HostEvent::Response(Response::Form { id, q, title, message, mut fields, choices }) = event {
+                if with_field {
+                    fields.push(xcmd_protocol::FormField {
+                        key: "password".into(), label: "Password".into(), value: String::new(), secret: true, required: true,
+                    });
+                }
+                break crate::plugin_form::PluginForm::new(host.clone(), id, q, title, message, fields, choices);
+            }
+        };
+        let theme = Theme::light();
+        let icon = Arc::new(egui::IconData { rgba: Vec::new(), width: 0, height: 0 });
+        let env = WindowEnv { theme: &theme, icon: &icon, main_window: None };
+        let press = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let frames = if with_field {
+            vec![vec![], vec![], vec![press(egui::Key::Enter)], vec![egui::Event::Text("test".into())], vec![press(key)]]
+        } else {
+            vec![vec![], vec![], vec![press(egui::Key::Enter)]]
+        };
+        let last = frames.len() - 1;
+        for (frame, events) in frames.into_iter().enumerate() {
+            let mut open = false;
+            let output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                events, ..Default::default()
+            }, |ui| { open = form.show(ui.ctx(), &env); });
+            output.drop_without_applying_deltas();
+            assert_eq!(open, frame != last, "frame {frame}, field {with_field}, key {key:?}");
+        }
+        let reply = replies.recv_timeout(Duration::from_secs(3)).unwrap();
+        if with_field && key == egui::Key::Enter {
+            assert!(matches!(reply, Response::Done { .. }));
+            assert_eq!(form.fields[0].value, "test");
+        } else {
+            assert!(matches!(reply, Response::Error { code: ref c, .. } if c.as_deref() == Some(xcmd_protocol::code::CANCELLED)));
+        }
+    }
+}
+
+#[test]
+fn subscribed_forms_are_routed_and_finished_without_request_mapping() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(fixture_host("forms")), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    let host = app.hosts[S3].as_ref().unwrap().clone();
+    let id = host.next_id();
+    let mut replies = host.request(&Request::Read { id, path: "/file".into(), offset: 0, length: 1, revision: None }).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.plugin_forms.is_empty() && Instant::now() < deadline {
+        app.process_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.plugin_forms.len(), 1);
+    assert!(Arc::ptr_eq(&app.plugin_forms[0].host, &host));
+    assert_eq!(app.plugin_forms[0].target, id);
+    assert!(replies.recv_timeout(Duration::from_millis(20)).is_err());
+    host.send(&Request::FormAnswer { id: host.next_id(), target: id, q: 7, choice: "ok".into(), values: Default::default() }).unwrap();
+    assert!(matches!(replies.recv_timeout(Duration::from_secs(3)), Ok(Response::Done { .. })));
+    while !app.plugin_forms.is_empty() && Instant::now() < deadline {
+        app.process_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.plugin_forms.is_empty());
+
+    let id = host.next_id();
+    let replies = host.request(&Request::Read { id, path: "/file".into(), offset: 0, length: 1, revision: None }).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.plugin_forms.is_empty() && Instant::now() < deadline {
+        app.process_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.plugin_forms.len(), 1);
+    drop(replies);
+    app.process_events();
+    assert!(app.plugin_forms.is_empty());
+
+    let id = host.next_id();
+    let _replies = host.request(&Request::Read { id, path: "/file".into(), offset: 0, length: 1, revision: None }).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.plugin_forms.is_empty() && Instant::now() < deadline {
+        app.process_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.plugin_forms.len(), 1);
+    host.send(&Request::List { id: host.next_id(), path: "/crash".into(), base: None }).unwrap();
+    while !app.plugin_forms.is_empty() && Instant::now() < deadline {
+        app.process_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.plugin_forms.is_empty());
+}
+
+#[test]
+fn forms_continue_while_list_and_new_folder_are_pending() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(fixture_host("forms-sequence")), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.select_plugin_place(0, S3, "/".into(), false);
+    finish_requests(&mut app);
+    app.navigate(0, "/auth".into(), None);
+    app.start_new_folder(&ctx);
+    app.submit_prompt(0, "new".into());
+    assert_eq!(app.prompts.len(), 1);
+    let mkdir = app.prompts[0].req.expect("mkdir pending");
+    let host = app.hosts[S3].as_ref().unwrap().clone();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.plugin_forms.len() < 2 && Instant::now() < deadline {
+        app.process_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.plugin_forms.len(), 2);
+    assert!(app.pending.values().any(|p| matches!(p, Pending::List(_))));
+    assert!(app.plugin_forms.iter().any(|f| f.target == mkdir && f.q == 7 && f.fields.is_empty()));
+    host.send(&Request::FormAnswer { id: host.next_id(), target: mkdir, q: 7, choice: "trust".into(), values: Default::default() }).unwrap();
+    while !app.plugin_forms.iter().any(|f| f.target == mkdir && f.q == 8) && Instant::now() < deadline {
+        app.process_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let credentials = app.plugin_forms.iter().find(|f| f.target == mkdir).expect("password form");
+    assert_eq!(credentials.q, 8);
+    assert!(credentials.fields[0].secret && credentials.fields[0].required);
+    assert_eq!(app.prompts.len(), 1);
+    host.send(&Request::FormAnswer { id: host.next_id(), target: mkdir, q: 8, choice: "connect".into(), values: [("password".into(), "test".into())].into() }).unwrap();
+    while app.prompts.len() == 1 && Instant::now() < deadline {
+        app.process_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.prompts.is_empty());
+    assert!(app.plugin_forms.iter().all(|f| f.target != mkdir));
+}
+
+#[test]
+fn sftp_tabs_save_and_restore_to_the_registered_host() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), None, None, Some(fixture_host("sftp"))];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None, None]);
+    app.select_plugin_place(0, SFTP, "/".into(), false);
+    finish_requests(&mut app);
+    app.sync_tabs_setting();
+    assert_eq!(app.settings.tabs[0][0].plugin, "sftp");
+    let settings = app.settings.clone();
+    drop(app);
+    let hosts = [Some(fixture_host("local")), None, None, Some(fixture_host("sftp"))];
+    let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None, None]);
+    finish_requests(&mut app);
+    assert_eq!(app.panel(0).plugin, SFTP);
+    assert_eq!(app.panel(0).plugin_key, "sftp");
+    assert!(app.panel(0).listing.row_by_name("sftp-item").is_some());
+}
+
+#[test]
+fn cancelled_request_ignores_late_form_and_keeps_subscriber_error() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(fixture_host("late-form")), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    let host = app.hosts[S3].as_ref().unwrap().clone();
+    let id = host.next_id();
+    let mut replies = host.request(&Request::Read { id, path: "/file".into(), offset: 0, length: 1, revision: None }).unwrap();
+    host.cancel(id);
+    assert!(matches!(replies.recv_timeout(Duration::from_secs(3)), Ok(Response::Error { .. })));
+    app.process_events();
+    assert!(app.plugin_forms.is_empty());
+}
+
+#[test]
+fn cancelled_request_discards_already_queued_form() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(fixture_host("forms")), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    let host = app.hosts[S3].as_ref().unwrap().clone();
+    let id = host.next_id();
+    let mut replies = host.request(&Request::Read { id, path: "/file".into(), offset: 0, length: 1, revision: None }).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !host.is_form_active(id, 7) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(host.is_form_active(id, 7));
+    host.cancel(id);
+    app.process_events();
+    assert!(app.plugin_forms.is_empty());
+    assert!(matches!(replies.recv_timeout(Duration::from_secs(3)), Ok(Response::Error { .. })));
+}
+
+#[test]
+fn conditional_cross_plugin_folder_moves_copy_before_removing() {
+    for (stale, blocked) in [(false, false), (true, false), (false, true)] {
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("removals");
+        let destination = temp.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        if blocked {
+            std::fs::create_dir(destination.join("folder")).unwrap();
+        }
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+        command.env("XCMD_TEST_PLUGIN", if stale { "conditional-stale" } else { "conditional-remote" });
+        command.env("XCMD_TEST_MOVE_LOG", &log);
+        let source = Arc::new(PluginHost::spawn(command, Arc::new(|| {})).unwrap());
+        let destination_host = Arc::new(fixture_host("local"));
+        let names = vec!["folder".to_owned()];
+        let responses = std::cell::RefCell::new(Vec::new());
+        crate::cross_transfer::copy(crate::cross_transfer::Copy {
+            id: 100,
+            source,
+            destination: destination_host,
+            dir: "/",
+            dst: destination.to_str().unwrap(),
+            names: &names,
+            folders: &names,
+            rename_to: None,
+            moving: true,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }, |response| responses.borrow_mut().push(response));
+        let responses = responses.into_inner();
+        if blocked {
+            assert!(matches!(responses.last(), Some(Response::Error { .. })));
+            assert!(!log.exists());
+            continue;
+        }
+        assert_eq!(std::fs::read(destination.join("folder").join("notes.txt")).unwrap(), b"hello\n");
+        assert!(destination.join("folder").join("empty").is_dir());
+        let log = std::fs::read_to_string(log).unwrap();
+        assert!(log.starts_with("file /folder/notes.txt v1\n"), "{log}");
+        if stale {
+            assert!(matches!(responses.last(), Some(Response::Error { message, .. }) if message.contains("source removal may be partial")));
+            assert_eq!(log.lines().count(), 1);
+        } else {
+            assert!(matches!(responses.last(), Some(Response::Done { .. })));
+            assert!(log.ends_with("dir /folder/empty\ndir /folder\n"), "{log}");
+        }
+    }
+}
+
+#[test]
+fn conditional_folder_move_into_zip_commits_before_removal() {
+    for stale in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("archive.zip");
+        let log = temp.path().join("removals");
+        std::fs::write(&archive, zip_data(&[("existing", b"existing")])).unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+        command.env("XCMD_TEST_PLUGIN", if stale { "conditional-stale" } else { "conditional-remote" });
+        command.env("XCMD_TEST_MOVE_LOG", &log);
+        let source = PluginHost::spawn(command, Arc::new(|| {})).unwrap();
+        let local = fixture_host("local-files");
+        let ctx = egui::Context::default();
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), [Some(local), Some(source), None], [None, None, None]);
+        let parent = temp.path().to_str().unwrap().to_owned();
+        app.navigate(0, parent.clone(), None);
+        app.select_plugin_place(1, S3, "/".into(), false);
+        finish_requests(&mut app);
+        app.enter_container_with_command(0, archive.to_str().unwrap().into(), parent, "archive.zip".into(), container_provider("archive.zip").unwrap(), zip_fixture_command());
+        finish_mount(&mut app);
+        let panel = app.panel_mut(1);
+        panel.cursor = panel.listing.position_of("folder").unwrap() + usize::from(panel.has_up());
+        app.active = 1;
+        app.start_transfer(&ctx, Op::Move, false);
+        assert_eq!(app.ops.len(), 1);
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        let archive = xcmd_plugin_zip::open(std::fs::File::open(&archive).unwrap()).unwrap();
+        let mut bytes = Vec::new();
+        archive.read_file("folder/notes.txt", &mut bytes, 100).unwrap();
+        assert_eq!(bytes, b"hello\n");
+        assert!(archive.entries().any(|entry| entry.path == "folder/empty" && entry.directory));
+        let log = std::fs::read_to_string(log).unwrap();
+        assert!(log.starts_with("file /folder/notes.txt v1\n"), "{log}");
+        if stale {
+            assert_eq!(log.lines().count(), 1);
+            assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.as_ref().unwrap().contains("archive was written"));
+        } else {
+            assert!(app.ops.is_empty());
+            assert!(log.ends_with("dir /folder/empty\ndir /folder\n"), "{log}");
+        }
+    }
+}
+
+fn write_fixture_host(output: &std::path::Path) -> PluginHost {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+    command.env("XCMD_TEST_PLUGIN", "write-remote");
+    command.env("XCMD_TEST_WRITE_OUTPUT", output);
+    PluginHost::spawn(command, Arc::new(|| {})).unwrap()
+}
+
+fn archive_fixture_host(path: &std::path::Path) -> PluginHost {
+    archive_fixture_host_with_log(path, None)
+}
+
+fn archive_fixture_host_with_log(path: &std::path::Path, log: Option<&std::path::Path>) -> PluginHost {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+    command.env("XCMD_TEST_PLUGIN", "archive-store");
+    command.env("XCMD_TEST_ARCHIVE", path);
+    if let Some(log) = log { command.env("XCMD_TEST_ARCHIVE_READ_LOG", log); }
+    PluginHost::spawn(command, Arc::new(|| {})).unwrap()
+}
+
+fn finish_requests(app: &mut XcmdApp) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !app.pending.is_empty() && Instant::now() < deadline {
+        app.finish_mounts();
+        app.process_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.pending.is_empty(), "plugin requests did not finish");
+}
+
+fn zip_fixture_command() -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture", "--"]);
+    command.env("XCMD_TEST_PLUGIN", "zip-fixture");
+    command
+}
+
+fn zip_data(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write;
+    let mut bytes = Vec::new();
+    let mut writer = rawzip::ZipArchiveWriter::new(&mut bytes);
+    for (name, data) in entries {
+        if name.ends_with('/') {
+            writer.new_dir(*name).create().unwrap();
+            continue;
+        }
+        let (mut output, config) = writer.new_file(*name).start().unwrap();
+        let mut sink = config.wrap(&mut output);
+        sink.write_all(data).unwrap();
+        let (_, descriptor) = sink.finish().unwrap();
+        output.finish(descriptor).unwrap();
+    }
+    writer.finish().unwrap();
+    bytes
+}
+
+fn assert_no_move_or_archive_staging(dir: &std::path::Path) {
+    let artifacts: Vec<_> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with(".xcmd-")).collect();
+    assert!(artifacts.is_empty(), "unexpected staging artifacts: {artifacts:?}");
+}
+
+fn finish_mount(app: &mut XcmdApp) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !app.mounting.is_empty() && Instant::now() < deadline {
+        app.finish_mounts();
+        app.process_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.mounting.is_empty(), "archive mount did not finish");
+    finish_requests(app);
+}
+
+#[test]
+fn remote_file_opens_in_quick_view_and_window() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.select_plugin_place(0, S3, "/".into(), false);
+    finish_requests(&mut app);
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("notes.txt").unwrap() + usize::from(panel.has_up());
+    assert!(matches!(app.cursor_target(0), viewer::Target::RemoteFile { .. }));
+    app.toggle_quick_view(&ctx);
+    assert!(matches!(app.pane.as_ref().unwrap().viewer.target(), viewer::Target::RemoteFile { .. }));
+    app.view_command(&ctx);
+    assert!(app.pane.is_none());
+    assert!(matches!(app.viewers.last().unwrap().viewer.target(), viewer::Target::RemoteFile { .. }));
+}
+
+#[test]
+fn column_settings_apply_to_every_tab_of_the_plugin_and_are_saved() {
+    let ctx = egui::Context::default();
+    let mut settings = Settings::default();
+    settings.columns.insert("local".into(), ColumnSets::with_default(ColumnPrefs::parse("ext name")));
+    let hosts = [Some(fixture_host("columns")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    let shown = |app: &XcmdApp, side: usize| {
+        let defs = &app.panel(side).listing.columns().defs;
+        defs.iter().map(|d| format!("{}{}", if d.visible { "" } else { "-" }, d.key)).collect::<Vec<_>>().join(" ")
+    };
+    // Saved settings at start. Version, new to them, keeps its default
+    // and goes after Ext, which it follows in the plugin's order.
+    assert_eq!(shown(&app, 0), "ext -version name");
+    assert_eq!(shown(&app, 1), "ext -version name");
+    app.toggle_column(0, "version");
+    assert_eq!(shown(&app, 1), "ext version name", "the other panel shows it too");
+    app.toggle_column(0, "name");
+    assert_eq!(shown(&app, 0), "ext version name", "the name column stays");
+    app.settings_columns_action(&ctx, ColumnsAction::Move("ext".into(), 1));
+    assert_eq!(shown(&app, 0), "version ext name");
+    assert_eq!(app.settings.columns["local"].default.to_setting(), "version ext name");
+    assert!(app.settings_dirty.is_some());
+    // A new tab gets them too.
+    let path = app.panel(0).listing.path.clone();
+    app.new_tab_at(0, path, None, true, true);
+    assert_eq!(shown(&app, 0), "version ext name");
+    app.reset_columns(1);
+    assert_eq!(shown(&app, 0), "name ext -version");
+    assert!(app.settings.columns.is_empty(), "the plugin's own columns: nothing saved");
+}
+
+#[test]
+fn column_settings_edit_any_plugin_by_id() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("columns")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    // At first, the active tab's plugin and set.
+    assert_eq!(app.settings_columns_target(), ("local".to_owned(), None));
+    let plugins = app.column_plugins();
+    let ids: Vec<&str> = plugins.iter().map(|(id, ..)| id.as_str()).collect();
+    // S3 and SFTP aren't installed here: not offered. The Bookmarks
+    // location's columns are the app's: always.
+    assert_eq!(ids, ["local", "zip", "bookmarks"]);
+    assert_eq!(plugins[1].2, None, "ZIP's columns are known without an archive");
+
+    // ZIP, with no archive open.
+    app.settings_columns_action(&ctx, ColumnsAction::Plugin("zip".into()));
+    app.settings_columns_action(&ctx, ColumnsAction::Toggle("ext".into()));
+    assert_eq!(app.settings.columns["zip"].default.to_setting(), "name -ext size");
+    // A set made in the settings: the setting shows it, no tab does.
+    app.name_plugin_column_set(None, "zip", None, None, "Bare".into());
+    assert_eq!(app.settings_columns_target(), ("zip".to_owned(), Some("Bare".to_owned())));
+    app.settings_columns_action(&ctx, ColumnsAction::Move("size".into(), -1));
+    assert_eq!(app.settings.columns["zip"].prefs(Some("Bare")).to_setting(), "name size -ext");
+    assert_eq!(app.announcement, "Size column, 2 of 3");
+    assert_eq!(app.panel(0).column_set, None);
+    app.settings_columns_action(&ctx, ColumnsAction::RenameSet);
+    assert!(app.prompts.iter().any(|p| matches!(&p.what, PromptFor::ColumnSet { tab: None, rename: Some(r), .. } if r == "Bare")));
+    // Delete asks first; yes: the setting shows the default set.
+    app.settings_columns_action(&ctx, ColumnsAction::DeleteSet);
+    assert_eq!(app.settings.columns["zip"].names(), ["Bare"], "not before yes");
+    let k = app.prompts.iter().position(|p| matches!(&p.what, PromptFor::DeleteColumnSet { key, name } if key == "zip" && name == "Bare")).unwrap();
+    app.submit_prompt(k, String::new());
+    assert_eq!(app.settings_columns_target(), ("zip".to_owned(), None));
+    assert_eq!(app.settings.columns["zip"].names(), Vec::<&str>::new());
+
+    // One that isn't installed but has column settings saved is offered,
+    // and can't be changed.
+    app.settings.columns.insert("s3".into(), ColumnSets::with_default(ColumnPrefs::parse("name size")));
+    let plugins = app.column_plugins();
+    let s3 = plugins.iter().find(|(id, ..)| id == "s3").unwrap();
+    assert_eq!(s3.2.as_deref(), Some("isn't installed"));
+    app.settings_columns_action(&ctx, ColumnsAction::Plugin("s3".into()));
+    app.settings_columns_action(&ctx, ColumnsAction::Toggle("size".into()));
+    assert_eq!(app.settings.columns["s3"].default.to_setting(), "name size");
+    // "Column settings…" in a tab shows its plugin and set.
+    app.open_column_settings(&ctx, 0);
+    assert_eq!(app.settings_columns_target(), ("local".to_owned(), None));
+}
+
+#[test]
+fn each_tab_shows_its_column_set() {
+    let ctx = egui::Context::default();
+    let mut settings = Settings::default();
+    let mut sets = ColumnSets::with_default(ColumnPrefs::parse("name ext version"));
+    sets.create("dlls", None).unwrap();
+    settings.columns.insert("local".into(), sets);
+    settings.tabs[0] = vec![
+        SavedTab::new("/", Sort::default()).with_plugin("local").with_column_set(Some("dlls")),
+        SavedTab::new("/", Sort::default()).with_plugin("local").with_column_set(Some("gone")),
+    ];
+    let hosts = [Some(fixture_host("columns")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    let shown = |app: &XcmdApp, side: usize, tab: usize| {
+        let defs = &app.sides[side].tabs[tab].listing.columns().defs;
+        defs.iter().map(|d| format!("{}{}", if d.visible { "" } else { "-" }, d.key)).collect::<Vec<_>>().join(" ")
+    };
+    let uid = |app: &XcmdApp, side: usize| app.panel(side).uid;
+    // The first left tab shows "dlls"; a set that is gone: the default.
+    app.sides[0].current = 0;
+    assert_eq!(app.shown_column_set(0).as_deref(), Some("dlls"));
+    app.sides[0].current = 1;
+    assert_eq!(app.shown_column_set(0), None);
+    assert_eq!(shown(&app, 0, 1), "name ext version");
+
+    // Changing a set's columns changes them in its tabs only.
+    app.sides[0].current = 0;
+    app.toggle_column(0, "ext");
+    assert_eq!(shown(&app, 0, 0), "name -ext version");
+    assert_eq!(shown(&app, 0, 1), "name ext version");
+    assert_eq!(shown(&app, 1, 0), "name ext version");
+
+    // A new set is a copy of the one shown, and the tab shows it.
+    app.name_column_set(uid(&app, 0), None, " compact ".into());
+    assert_eq!(app.panel(0).column_set.as_deref(), Some("compact"));
+    app.toggle_column(0, "version");
+    assert_eq!(shown(&app, 0, 0), "name -ext -version");
+    assert_eq!(app.settings.columns["local"].prefs(Some("dlls")).to_setting(), "name -ext version");
+    // Picking one in another panel; a new tab shows its tab's set.
+    app.use_column_set(1, Some("compact".into()));
+    assert_eq!(shown(&app, 1, 0), "name -ext -version");
+    let path = app.panel(1).listing.path.clone();
+    app.new_tab_at(1, path, None, true, true);
+    assert_eq!(app.panel(1).column_set.as_deref(), Some("compact"));
+    app.use_column_set(1, Some("nope".into()));
+    assert_eq!(app.panel(1).column_set, None, "no such set: the default one");
+
+    // Renaming: its tabs keep showing it, closed ones too, and it is saved.
+    app.close_tab(1, 0);
+    app.name_column_set(uid(&app, 0), Some("compact".into()), "Narrow".into());
+    assert_eq!(app.panel(0).column_set.as_deref(), Some("Narrow"));
+    assert_eq!(app.closed_tabs.last().unwrap().1.column_set.as_deref(), Some("Narrow"));
+    app.sync_tabs_setting();
+    assert_eq!(app.settings.tabs[0][0].column_set.as_deref(), Some("Narrow"));
+    app.reopen_tab();
+    assert_eq!(app.panel(1).column_set.as_deref(), Some("Narrow"));
+    assert_eq!(shown(&app, 1, app.sides[1].current), "name -ext -version");
+    // A name that is taken: nothing changes.
+    app.name_column_set(uid(&app, 0), None, "DLLS".into());
+    assert_eq!(app.settings.columns["local"].names(), ["dlls", "Narrow"]);
+
+    // Deleting asks first; yes: its tabs show the default set.
+    app.delete_column_set(&ctx, 0);
+    assert_eq!(app.settings.columns["local"].names(), ["dlls", "Narrow"], "not before yes");
+    let k = app.prompts.iter().position(|p| matches!(&p.what, PromptFor::DeleteColumnSet { name, .. } if name == "Narrow")).unwrap();
+    app.submit_prompt(k, String::new());
+    assert_eq!(app.panel(0).column_set, None);
+    assert_eq!(app.panel(1).column_set, None);
+    assert_eq!(shown(&app, 0, 0), "name ext version");
+    assert_eq!(app.settings.columns["local"].names(), ["dlls"]);
+    app.delete_column_set(&ctx, 0);
+    assert!(!app.prompts.iter().any(|p| matches!(p.what, PromptFor::DeleteColumnSet { .. })), "nothing to ask");
+    assert_eq!(app.settings.columns["local"].names(), ["dlls"], "the default set can't be deleted");
+    app.update_column_set_menus();
+    assert_eq!(app.panel(0).column_sets, ColumnSetMenu { names: vec!["dlls".into()], shown: None });
+}
+
+#[test]
+fn the_update_s_result_is_shown_after_the_restart() {
+    let ctx = egui::Context::default();
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), [None, None, None], [None, None, None]);
+    let theme = app.theme.clone();
+    // In: said in the status bar, with the version, for longer.
+    app.report_update("Update installed successfully.".into());
+    app.show_update_result(&ctx, &theme);
+    assert!(app.toast.as_ref().is_some_and(|t| t.0.starts_with("Updated to ")) && app.toast_long);
+    assert!(app.update_failure.is_none());
+    // Failed, with the backups kept aside: a dialog, with their folder.
+    let backups = tempfile::tempdir().unwrap();
+    app.report_update(format!("Update failed: Cannot install xcmd.exe: denied. Rollback failed: x. Backups remain in {}", backups.path().display()));
+    ctx.run_ui(Default::default(), |_| app.show_update_result(&ctx, &theme)).drop_without_applying_deltas();
+    let (why, dir, _) = app.update_failure.as_ref().expect("a dialog");
+    assert!(why.starts_with("Cannot install xcmd.exe"));
+    assert_eq!(dir.as_deref(), Some(backups.path()));
+}
+
+#[test]
+fn plugins_can_be_turned_off_and_on() {
+    // Saves the settings: in a config folder of its own.
+    const CHILD: &str = "XCMD_TEST_PLUGINS_OFF_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let config = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::key_tests::plugins_can_be_turned_off_and_on", "--nocapture"])
+            .env(CHILD, "1")
+            .env("APPDATA", config.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .env("HOME", config.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), None, None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None, None]);
+    finish_requests(&mut app);
+    app.set_plugin_enabled("local", false);
+    assert!(app.settings.disabled_plugins.is_empty(), "Local files is always on");
+    app.set_plugin_enabled("rar", false);
+    app.set_plugin_enabled("sftp", false);
+    assert_eq!(app.settings.disabled_plugins, ["rar", "sftp"]);
+    assert_eq!(Settings::load().disabled_plugins, ["rar", "sftp"], "saved");
+    // Off: a tab of it offers to turn it on, not to restart it.
+    app.restart_plugin(SFTP);
+    assert!(app.plugin_errors[SFTP].is_none(), "not started while off");
+    app.set_plugin_enabled("sftp", true);
+    assert_eq!(app.settings.disabled_plugins, ["rar"]);
+    // On again: started (here its program isn't next to the test).
+    assert!(app.plugin_errors[SFTP].as_deref().is_some_and(|e| e.contains("isn't installed")));
+    app.set_plugin_enabled("rar", true);
+    assert!(app.settings.disabled_plugins.is_empty());
+    crate::containers::set_disabled(&[]);
+}
+
+#[test]
+fn a_failed_plugin_can_be_restarted() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), None, None, None];
+    let errors = [None, None, None, Some("The sftp plugin stopped unexpectedly".to_owned())];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, errors);
+    finish_requests(&mut app);
+    // A plugin that is running isn't started again.
+    app.restart_plugin(LOCAL);
+    assert!(app.hosts[LOCAL].is_some() && app.plugin_errors[LOCAL].is_none());
+    // SFTP's program isn't next to the test: it says so, still failed.
+    app.restart_plugin(SFTP);
+    assert!(app.hosts[SFTP].is_none());
+    assert!(app.plugin_errors[SFTP].as_deref().is_some_and(|e| e.contains("isn't installed")), "{:?}", app.plugin_errors[SFTP]);
+}
+
+#[test]
+fn routes_events_from_additional_plugin_instances() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    let host = fixture_host("mounted");
+    let plugin = app.hosts.len();
+    app.columns.push(Arc::new(Columns::new(host.info.columns.clone())));
+    app.hosts.push(Some(Arc::new(host)));
+    app.plugin_errors.push(None);
+    app.plugin_keys.push("mounted".into());
+    app.mount_parents.push(None);
+    app.select_plugin_place(1, plugin, "/".into(), false);
+    finish_requests(&mut app);
+    assert!(app.panel(1).listing.row_by_name("mounted-item").is_some());
+    assert!(app.panel(0).listing.row_by_name("local-item").is_some());
+    app.navigate(1, "/crash".into(), None);
+    finish_requests(&mut app);
+    assert!(app.plugin_errors[plugin].is_some());
+    assert!(app.plugin_errors[LOCAL].is_none());
+}
+
+#[test]
+fn selection_does_not_follow_names_into_another_folder() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    let here = app.panel(0).listing.path.clone();
+    app.panel_mut(0).selected.insert("notes.txt".into());
+    // The same folder read again keeps it.
+    app.navigate(0, here, None);
+    finish_requests(&mut app);
+    assert!(app.panel(0).selected.contains("notes.txt"));
+    // Another folder with an item of the same name doesn't.
+    app.navigate(0, "/sub".into(), None);
+    finish_requests(&mut app);
+    assert!(app.panel(0).listing.row_by_name("notes.txt").is_some());
+    assert!(app.panel(0).selected.is_empty());
+}
+
+#[test]
+fn navigates_between_archive_and_source_and_through_history() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    let uid = app.panel(0).uid;
+    let parent = MountParent { plugin: LOCAL, dir: "/".into(), name: "test.zip".into(), display: "/test.zip".into(), depth: 1, revision: None, command: None };
+    let flag = Arc::new(AtomicBool::new(false));
+    app.mounting.insert(uid, Mounting { cancelled: flag.clone(), name: "test.zip".into(), cursor: app.panel(0).cursor_name(), started: Instant::now() });
+    app.mount_tx.send(MountResult {
+        uid, parent, provider: "zip".into(), cancelled: flag, result: Ok(fixture_host("archive")),
+    }).unwrap();
+    app.finish_mounts();
+    app.process_events();
+    finish_requests(&mut app);
+    let archive = app.panel(0).plugin;
+    assert_ne!(archive, LOCAL);
+    assert!(app.panel(0).has_up());
+    assert!(app.panel(0).listing.row_by_name("archive-item").is_some());
+    app.navigate(0, "/sub".into(), None);
+    finish_requests(&mut app);
+    app.go_up(0);
+    finish_requests(&mut app);
+    assert_eq!(app.panel(0).plugin, archive);
+    assert_eq!(app.panel(0).listing.path, "/");
+    app.go_up(0);
+    finish_requests(&mut app);
+    assert_eq!(app.panel(0).plugin, LOCAL);
+    app.go_history(0, true);
+    finish_requests(&mut app);
+    assert_eq!(app.panel(0).plugin, archive);
+    app.go_history(0, false);
+    finish_requests(&mut app);
+    assert_eq!(app.panel(0).plugin, LOCAL);
+}
+
+#[test]
+fn pending_archive_open_is_visible_and_can_be_cancelled() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    let uid = app.panel(0).uid;
+    let flag = Arc::new(AtomicBool::new(false));
+    app.mounting.insert(uid, Mounting {
+        cancelled: flag.clone(), name: "archive.zip".into(), cursor: app.panel(0).cursor_name(), started: Instant::now(),
+    });
+    assert!(app.tasks().iter().any(|task| task.id == TaskId::Mount(uid) && task.path.ends_with("archive.zip")));
+    let output = ctx.run_ui(egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0))),
+        ..Default::default()
+    }, |ui| {
+        app.status_bar(ui);
+        app.panel_mut(0).show(ui, 0, None, None, true, true, true, &Theme::light());
+    });
+    let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+        _ => None,
+    }).collect();
+    assert!(texts.contains(&"Opening…"));
+    assert!(texts.iter().any(|text| text.contains("Opening archive.zip") && text.contains("Esc to cancel")));
+    output.drop_without_applying_deltas();
+
+    ctx.run_ui(egui::RawInput {
+        events: vec![egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        ..Default::default()
+    }, |_| app.handle_keys(&ctx)).drop_without_applying_deltas();
+    assert!(flag.load(Ordering::Acquire));
+    assert!(!app.mounting.contains_key(&uid));
+
+    let another = Arc::new(AtomicBool::new(false));
+    app.mounting.insert(uid, Mounting {
+        cancelled: another.clone(), name: "archive.zip".into(), cursor: app.panel(0).cursor_name(), started: Instant::now(),
+    });
+    app.cancel_task(TaskId::Mount(uid));
+    assert!(another.load(Ordering::Acquire));
+    assert!(!app.mounting.contains_key(&uid));
+}
+
+#[test]
+fn cursor_movement_cancels_even_a_completed_archive_open() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    app.panel_mut(0).move_cursor(Move::End);
+    let uid = app.panel(0).uid;
+    let original_cursor = app.panel(0).cursor_name();
+    let flag = Arc::new(AtomicBool::new(false));
+    app.mounting.insert(uid, Mounting {
+        cancelled: flag.clone(), name: "archive.zip".into(), cursor: original_cursor.clone(), started: Instant::now(),
+    });
+    let parent = MountParent { plugin: LOCAL, dir: app.panel(0).listing.path.clone(), name: "archive.zip".into(), display: "/archive.zip".into(), depth: 1, revision: None, command: None };
+    app.mount_tx.send(MountResult { uid, parent, provider: "zip".into(), cancelled: flag.clone(), result: Ok(fixture_host("archive")) }).unwrap();
+    let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    ctx.run_ui(egui::RawInput { events: vec![key(Key::Home), key(Key::End)], ..Default::default() }, |_| {
+        app.process_events();
+        app.handle_keys(&ctx);
+        app.cancel_moved_mounts();
+        app.finish_mounts();
+    }).drop_without_applying_deltas();
+    assert_eq!(app.panel(0).cursor_name(), original_cursor);
+    assert!(flag.load(Ordering::Acquire));
+    assert_eq!(app.panel(0).plugin, LOCAL);
+    assert_eq!(app.hosts.len(), 5);
+
+}
+
+#[test]
+fn archive_completion_waits_for_a_pending_panel_click() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    app.panel_mut(0).move_cursor(Move::End);
+    app.panel_mut(0).last_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
+    let uid = app.panel(0).uid;
+    let flag = Arc::new(AtomicBool::new(false));
+    app.mounting.insert(uid, Mounting {
+        cancelled: flag.clone(), name: "archive.zip".into(), cursor: app.panel(0).cursor_name(), started: Instant::now(),
+    });
+    let parent = MountParent { plugin: LOCAL, dir: app.panel(0).listing.path.clone(), name: "archive.zip".into(), display: "/archive.zip".into(), depth: 1, revision: None, command: None };
+    app.mount_tx.send(MountResult { uid, parent, provider: "zip".into(), cancelled: flag.clone(), result: Ok(fixture_host("archive")) }).unwrap();
+    let pos = pos2(20.0, 20.0);
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    ctx.run_ui(egui::RawInput { events: vec![egui::Event::PointerMoved(pos), button(true)], ..Default::default() }, |_| {
+        app.finish_mounts_after_input(&ctx);
+    }).drop_without_applying_deltas();
+    assert!(app.mounting.contains_key(&uid));
+    assert_eq!(app.panel(0).plugin, LOCAL);
+    ctx.run_ui(egui::RawInput { events: vec![button(false)], ..Default::default() }, |_| {
+        app.panel_mut(0).move_cursor(Move::Home);
+        app.cancel_moved_mounts();
+        app.finish_mounts_after_input(&ctx);
+    }).drop_without_applying_deltas();
+    assert!(flag.load(Ordering::Acquire));
+    assert_eq!(app.panel(0).plugin, LOCAL);
+    assert_eq!(app.hosts.len(), 5);
+
+    let next = Arc::new(AtomicBool::new(false));
+    app.mounting.insert(uid, Mounting {
+        cancelled: next.clone(), name: "archive.zip".into(), cursor: app.panel(0).cursor_name(), started: Instant::now(),
+    });
+    let parent = MountParent { plugin: LOCAL, dir: app.panel(0).listing.path.clone(), name: "archive.zip".into(), display: "/archive.zip".into(), depth: 1, revision: None, command: None };
+    app.mount_tx.send(MountResult { uid, parent, provider: "zip".into(), cancelled: next, result: Ok(fixture_host("archive")) }).unwrap();
+    ctx.run_ui(egui::RawInput { events: vec![button(true)], ..Default::default() }, |_| {
+        app.finish_mounts_after_input(&ctx);
+    }).drop_without_applying_deltas();
+    assert_eq!(app.panel(0).plugin, LOCAL);
+    ctx.run_ui(egui::RawInput { events: vec![button(false)], ..Default::default() }, |_| {
+        app.finish_mounts_after_input(&ctx);
+    }).drop_without_applying_deltas();
+    assert_ne!(app.panel(0).plugin, LOCAL);
+}
+
+#[test]
+fn extracts_archives_into_folders_of_their_own() {
+    use crate::extract::{extract, Existing, Extract, Outcome};
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.zip");
+    std::fs::write(&a, zip_data(&[("x/", b""), ("x/1.txt", b"one"), ("x/2.txt", b"two"), ("top.txt", b"top")])).unwrap();
+    let one = dir.path().join("notes.zip");
+    std::fs::write(&one, zip_data(&[("only.txt", b"only")])).unwrap();
+    let dst = dir.path().join("out");
+    std::fs::create_dir_all(dst.join("a")).unwrap();
+    std::fs::write(dst.join("a").join("top.txt"), b"old").unwrap();
+    let host = Arc::new(fixture_host("local"));
+    let run = |archives: &[&std::path::Path], dst: &std::path::Path, own_folder, existing| {
+        let outcome = std::sync::Mutex::new(Outcome::default());
+        let request = Extract {
+            id: 1,
+            source: host.clone(),
+            archives: archives.iter().map(|a| a.to_str().unwrap().to_owned()).collect(),
+            destination: host.clone(),
+            dst: dst.to_str().unwrap().to_owned(),
+            own_folder,
+            existing,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let progress = std::sync::Mutex::new(Vec::new());
+        extract(&request, &outcome, |r| progress.lock().unwrap().push(r)).unwrap();
+        let last = progress.into_inner().unwrap().pop();
+        assert!(matches!(last, Some(Response::Progress { done, total: Some(total), .. }) if done == total));
+        outcome.into_inner().unwrap()
+    };
+    let read = |p: std::path::PathBuf| std::fs::read_to_string(p).unwrap();
+    // Into a folder named after it (there already: extracted into,
+    // its file kept); one item: straight in.
+    let outcome = run(&[&a, &one], &dst, true, Existing::Skip);
+    assert_eq!(outcome, Outcome { files: 3, replaced: 0, skipped: 1, links: 0, first: Some("a".into()) });
+    assert_eq!(read(dst.join("a").join("x").join("1.txt")), "one");
+    assert_eq!(read(dst.join("a").join("x").join("2.txt")), "two");
+    assert_eq!(read(dst.join("a").join("top.txt")), "old");
+    assert_eq!(read(dst.join("only.txt")), "only");
+    assert!(!dst.join("notes").exists());
+    // Overwrite: all of them replaced.
+    let outcome = run(&[&a], &dst, true, Existing::Overwrite);
+    assert_eq!((outcome.files, outcome.replaced, outcome.skipped), (3, 3, 0));
+    assert_eq!(read(dst.join("a").join("top.txt")), "top");
+    // Not into a folder of its own: straight in.
+    let flat = dir.path().join("flat");
+    std::fs::create_dir(&flat).unwrap();
+    let outcome = run(&[&a], &flat, false, Existing::Skip);
+    assert_eq!((outcome.files, outcome.first.as_deref()), (3, Some("top.txt")));
+    assert_eq!(read(flat.join("x").join("2.txt")), "two");
+    assert_eq!(read(flat.join("top.txt")), "top");
+    // Not an archive: said, and nothing written.
+    let plain = dir.path().join("plain.bin");
+    std::fs::write(&plain, b"plain").unwrap();
+    let empty = dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let request = Extract {
+        id: 2,
+        source: host.clone(),
+        archives: vec![plain.to_str().unwrap().to_owned()],
+        destination: host.clone(),
+        dst: empty.to_str().unwrap().to_owned(),
+        own_folder: true,
+        existing: Existing::Skip,
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    let error = extract(&request, &std::sync::Mutex::default(), |_| {}).unwrap_err();
+    assert!(error.to_string().starts_with("plain.bin: "), "{error}");
+    assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+}
+
+#[test]
+fn alt_f9_extracts_into_the_other_panel_with_the_cursor_on_the_result() {
+    let temp = tempfile::tempdir().unwrap();
+    let (from, to) = (temp.path().join("from"), temp.path().join("to"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::write(from.join("site.zip"), zip_data(&[("index.html", b"<p>"), ("css/a.css", b"a{}")])).unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, from.to_str().unwrap().into(), None);
+    app.navigate(1, to.to_str().unwrap().into(), None);
+    finish_requests(&mut app);
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("site.zip").unwrap() + usize::from(panel.has_up());
+    app.active = 0;
+    app.start_extract(&ctx);
+    assert_eq!(app.ops.len(), 1);
+    assert_eq!(app.ops[0].dlg.dest.as_ref().unwrap().dir, to.to_str().unwrap());
+    assert_eq!(app.ops[0].dlg.extract.as_ref().unwrap().folder.as_deref(), Some("site"));
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert!(app.ops.is_empty(), "done");
+    assert_eq!(std::fs::read(to.join("site").join("css").join("a.css")).unwrap(), b"a{}");
+    assert_eq!(app.toast.as_ref().unwrap().0, "Extracted “site.zip”: 2 files");
+    finish_requests(&mut app);
+    assert_eq!(app.panel(1).cursor_name().as_deref(), Some("site"));
+    // Folders aren't archives.
+    let panel = app.panel_mut(1);
+    panel.cursor = panel.listing.position_of("site").unwrap() + usize::from(panel.has_up());
+    app.active = 1;
+    app.start_extract(&ctx);
+    assert!(app.ops.is_empty());
+}
+
+#[test]
+fn mounts_local_and_nested_zip_sources() {
+    let inner = zip_data(&[("file.txt", b"nested")]);
+    let outer = zip_data(&[("inner.zip", &inner)]);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("outer.zip");
+    std::fs::write(&file, outer).unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    let dir_name = dir.path().to_str().unwrap().to_owned();
+    app.navigate(0, dir_name.clone(), None);
+    finish_requests(&mut app);
+    let zip = container_provider("outer.zip").unwrap();
+    app.enter_container_with_command(0, file.to_str().unwrap().into(), dir_name, "outer.zip".into(), zip, zip_fixture_command());
+    finish_mount(&mut app);
+    assert!(app.panel(0).listing.row_by_name("inner.zip").is_some());
+    assert_eq!(app.panel(0).tab_label(), "outer.zip");
+    app.sync_tabs_setting();
+    assert_eq!(app.settings.tabs[0][0].plugin, "local");
+    assert_eq!(app.settings.tabs[0][0].path, dir.path().to_str().unwrap());
+    let parent = app.panel(0).plugin;
+    app.enter_container_with_command(0, "/inner.zip".into(), "/".into(), "inner.zip".into(), zip, zip_fixture_command());
+    finish_mount(&mut app);
+    assert!(app.panel(0).listing.row_by_name("file.txt").is_some());
+    assert!(app.panel(0).display_path().contains("outer.zip:/inner.zip:/"));
+    app.go_up(0);
+    finish_requests(&mut app);
+    assert_eq!(app.panel(0).plugin, parent);
+    assert!(app.panel(0).listing.row_by_name("inner.zip").is_some());
+}
+
+#[test]
+fn ctrl_page_down_detects_extensions_and_signature_including_nested_archives() {
+    let inner = zip_data(&[("readme.txt", b"hello")]);
+    let outer = zip_data(&[("inner.data", &inner)]);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("archive.JAR"), &outer).unwrap();
+    std::fs::write(dir.path().join("mystery.bin"), &outer).unwrap();
+    std::fs::write(dir.path().join("plain.bin"), b"plain").unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, dir.path().to_str().unwrap().into(), None);
+    finish_requests(&mut app);
+    for name in ["archive.JAR", "mystery.bin"] {
+        let panel = app.panel_mut(0);
+        panel.cursor = panel.listing.position_of(name).unwrap() + usize::from(panel.has_up());
+        app.open_container_at_cursor(0);
+        finish_mount(&mut app);
+        assert!(app.panel(0).listing.row_by_name("inner.data").is_some());
+        let panel = app.panel_mut(0);
+        panel.cursor = panel.listing.position_of("inner.data").unwrap() + usize::from(panel.has_up());
+        app.open_container_at_cursor(0);
+        finish_mount(&mut app);
+        assert!(app.panel(0).listing.row_by_name("readme.txt").is_some());
+        app.go_up(0);
+        finish_requests(&mut app);
+        app.go_up(0);
+        finish_requests(&mut app);
+    }
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("plain.bin").unwrap() + usize::from(panel.has_up());
+    app.open_container_at_cursor(0);
+    finish_mount(&mut app);
+    assert_eq!(app.panel(0).plugin, LOCAL);
+}
+
+#[test]
+fn ctrl_page_down_detects_tar_by_offset_signature() {
+    let mut bytes = Vec::new();
+    {
+        let mut archive = tar::Builder::new(&mut bytes);
+        let mut header = tar::Header::new_ustar();
+        header.set_mode(0o644);
+        header.set_size(5);
+        archive.append_data(&mut header, "hello.txt", &b"hello"[..]).unwrap();
+        archive.finish().unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("mystery.bin");
+    std::fs::write(&archive, bytes).unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, dir.path().to_str().unwrap().into(), None);
+    finish_requests(&mut app);
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("mystery.bin").unwrap() + usize::from(panel.has_up());
+    app.open_container_at_cursor(0);
+    finish_mount(&mut app);
+    assert!(app.panel(0).listing.row_by_name("hello.txt").is_some());
+
+    let hosts = [Some(fixture_host("local")), Some(archive_fixture_host(&archive)), None];
+    let mut remote = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    remote.select_plugin_place(0, S3, "/".into(), false);
+    finish_requests(&mut remote);
+    let panel = remote.panel_mut(0);
+    panel.cursor = panel.listing.position_of("notes.txt").unwrap() + usize::from(panel.has_up());
+    remote.open_container_at_cursor(0);
+    finish_mount(&mut remote);
+    assert!(remote.panel(0).listing.row_by_name("hello.txt").is_some());
+}
+
+#[test]
+fn ctrl_page_down_detects_remote_archive_by_signature() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("remote");
+    let log = dir.path().join("reads.log");
+    std::fs::write(&archive, zip_data(&[("readme.txt", b"remote")])).unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(archive_fixture_host_with_log(&archive, Some(&log))), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.select_plugin_place(0, S3, "/".into(), false);
+    finish_requests(&mut app);
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("notes.txt").unwrap() + usize::from(panel.has_up());
+    app.open_container_at_cursor(0);
+    finish_mount(&mut app);
+    assert!(app.panel(0).listing.row_by_name("readme.txt").is_some());
+    assert!(std::fs::read_to_string(log).unwrap().lines().any(|line| !line.ends_with(" 0")));
+}
+
+#[test]
+fn remote_zip_browsing_reads_ranges_and_edit_stages_the_pinned_archive() {
+    use xcmd_core::view::source::ByteSource;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("remote.zip");
+    let log = dir.path().join("reads.log");
+    let filler = vec![37; 4 * 1024 * 1024];
+    let bytes = zip_data(&[("readme.txt", b"hello"), ("large.bin", &filler)]);
+    std::fs::write(&file, &bytes).unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(archive_fixture_host_with_log(&file, Some(&log))), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.select_plugin_place(0, S3, "/".into(), false);
+    finish_requests(&mut app);
+    app.enter_container_with_command(0, "/remote.zip".into(), "/".into(), "remote.zip".into(), container_provider("remote.zip").unwrap(), zip_fixture_command());
+    finish_mount(&mut app);
+    assert!(app.panel(0).listing.row_by_name("readme.txt").is_some());
+    let transferred = || -> u64 {
+        std::fs::read_to_string(&log).unwrap().lines()
+            .map(|line| line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap())
+            .sum()
+    };
+    assert!(transferred() < bytes.len() as u64 / 5);
+    let host = app.hosts[app.panel(0).plugin].as_ref().unwrap().clone();
+    let readers: Vec<_> = (0..4).map(|_| {
+        let host = host.clone();
+        std::thread::spawn(move || {
+            let mut source = PluginFile::open(host, "/readme.txt".into(), Arc::new(AtomicBool::new(false))).unwrap();
+            let mut data = [0; 5];
+            source.read_at(0, &mut data).unwrap();
+            data
+        })
+    }).collect();
+    for reader in readers { assert_eq!(&reader.join().unwrap(), b"hello"); }
+    assert!(transferred() < bytes.len() as u64 / 5);
+
+    app.start_new_folder(&ctx);
+    app.submit_prompt(0, "added".into());
+    finish_requests(&mut app);
+    assert!(app.prompts.is_empty());
+    assert!(transferred() >= bytes.len() as u64);
+    let archive = xcmd_plugin_zip::open(std::fs::File::open(&file).unwrap()).unwrap();
+    assert!(archive.entries().any(|entry| entry.path == "added" && entry.directory));
+}
+
+#[test]
+fn remote_zip_range_reads_and_edit_reject_a_changed_source() {
+    use xcmd_core::view::source::ByteSource;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("remote.zip");
+    let filler = vec![5; 2 * 1024 * 1024];
+    std::fs::write(&file, zip_data(&[("readme.txt", b"hello"), ("large.bin", &filler)])).unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(archive_fixture_host(&file)), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.select_plugin_place(0, S3, "/".into(), false);
+    finish_requests(&mut app);
+    app.enter_container_with_command(0, "/remote.zip".into(), "/".into(), "remote.zip".into(), container_provider("remote.zip").unwrap(), zip_fixture_command());
+    finish_mount(&mut app);
+    let changed = zip_data(&[("external.txt", b"changed")]);
+    std::fs::write(&file, &changed).unwrap();
+    let host = app.hosts[app.panel(0).plugin].as_ref().unwrap().clone();
+    let mut source = PluginFile::open(host, "/readme.txt".into(), Arc::new(AtomicBool::new(false))).unwrap();
+    assert!(source.read_at(0, &mut [0; 5]).is_err());
+    app.start_new_folder(&ctx);
+    app.submit_prompt(0, "conflict".into());
+    finish_requests(&mut app);
+    assert_eq!(std::fs::read(&file).unwrap(), changed);
+    assert!(!app.prompts.is_empty());
+}
+
+#[test]
+fn cancelling_a_remote_zip_mount_interrupts_an_inflight_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("remote.zip");
+    let log = dir.path().join("reads.log");
+    std::fs::write(&file, zip_data(&[("readme.txt", b"hello")])).unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+    command.env("XCMD_TEST_PLUGIN", "archive-store");
+    command.env("XCMD_TEST_ARCHIVE", &file);
+    command.env("XCMD_TEST_ARCHIVE_READ_LOG", &log);
+    command.env("XCMD_TEST_ARCHIVE_SLOW", "1");
+    let remote = PluginHost::spawn(command, Arc::new(|| {})).unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(remote), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.select_plugin_place(0, S3, "/".into(), false);
+    finish_requests(&mut app);
+    app.enter_container_with_command(0, "/remote.zip".into(), "/".into(), "remote.zip".into(), container_provider("remote.zip").unwrap(), zip_fixture_command());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if std::fs::read_to_string(&log).is_ok_and(|content| content.lines().any(|line| !line.ends_with(" 0"))) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(std::fs::read_to_string(&log).unwrap().lines().any(|line| !line.ends_with(" 0")));
+    let uid = app.panel(0).uid;
+    app.mounting[&uid].cancelled.store(true, Ordering::Release);
+    let start = Instant::now();
+    finish_mount(&mut app);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(app.panel(0).plugin, S3);
+
+    // The cancelled mount's range worker still holds the remote host while
+    // its slow read unwinds. Wait for it to let go so dropping the last
+    // handle kills the fixture process before the test exits; otherwise
+    // the child outlives the test holding its stderr (nextest: LEAK).
+    let remote = app.hosts[S3].clone().unwrap();
+    drop(app);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Arc::strong_count(&remote) > 1 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(remote);
+}
+
+#[test]
+fn writes_nested_local_zip_without_retaining_the_original() {
+    let inner = zip_data(&[("file.txt", b"nested")]);
+    let original = zip_data(&[("inner.zip", &inner)]);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("outer.zip");
+    std::fs::write(&file, &original).unwrap();
+    let ctx = egui::Context::default();
+    let local = fixture_host("local-files");
+    let hosts = [Some(local), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    let directory = dir.path().to_str().unwrap().to_owned();
+    app.navigate(0, directory.clone(), None);
+    finish_requests(&mut app);
+    let zip = container_provider("outer.zip").unwrap();
+    app.enter_container_with_command(0, file.to_str().unwrap().into(), directory, "outer.zip".into(), zip, zip_fixture_command());
+    finish_mount(&mut app);
+    app.enter_container_with_command(0, "/inner.zip".into(), "/".into(), "inner.zip".into(), zip, zip_fixture_command());
+    finish_mount(&mut app);
+    app.start_new_folder(&ctx);
+    app.submit_prompt(0, "folder".into());
+    finish_requests(&mut app);
+    assert!(app.prompts.is_empty());
+    assert!(app.panel(0).listing.row_by_name("folder").is_some());
+    let outer = xcmd_plugin_zip::open(std::fs::File::open(&file).unwrap()).unwrap();
+    let mut data = Vec::new();
+    outer.read_file("inner.zip", &mut data, 1_000_000).unwrap();
+    let inner = xcmd_plugin_zip::open(std::io::Cursor::new(data)).unwrap();
+    assert!(inner.entries().any(|entry| entry.path == "folder" && entry.directory));
+    assert_no_move_or_archive_staging(dir.path());
+}
+
+#[test]
+fn rewrites_and_remounts_the_selected_container_provider() {
+    static OTHER: ContainerProvider = ContainerProvider { key: "other" };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("archive.other");
+    let log = dir.path().join("provider.log");
+    std::fs::write(&file, zip_data(&[("file.txt", b"data")])).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = XcmdApp::with_hosts(
+        &ctx, Settings::default(), Restorer::new(None, false),
+        [Some(fixture_host("local-files")), None, None], [None, None, None],
+    );
+    let directory = dir.path().to_str().unwrap().to_owned();
+    app.navigate(0, directory.clone(), None);
+    finish_requests(&mut app);
+    let mut command = zip_fixture_command();
+    command.env("XCMD_TEST_CONTAINER_LOG", &log);
+    app.enter_container_with_command(0, file.to_str().unwrap().into(), directory, "archive.other".into(), &OTHER, command);
+    finish_mount(&mut app);
+    app.start_new_folder(&ctx);
+    app.submit_prompt(0, "folder".into());
+    finish_requests(&mut app);
+    assert!(app.panel(0).listing.row_by_name("folder").is_some());
+    assert_eq!(app.plugin_keys[app.panel(0).plugin], "other");
+    assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 2);
+}
+
+#[test]
+fn rewrites_each_provider_in_a_mixed_nested_chain() {
+    static OUTER: ContainerProvider = ContainerProvider { key: "outer" };
+    static INNER: ContainerProvider = ContainerProvider { key: "inner" };
+    let dir = tempfile::tempdir().unwrap();
+    let outer = dir.path().join("outer.bin");
+    let outer_log = dir.path().join("outer.log");
+    let inner_log = dir.path().join("inner.log");
+    let inner = zip_data(&[("file.txt", b"data")]);
+    std::fs::write(&outer, zip_data(&[("inner.bin", &inner)])).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = XcmdApp::with_hosts(
+        &ctx, Settings::default(), Restorer::new(None, false),
+        [Some(fixture_host("local-files")), None, None], [None, None, None],
+    );
+    let directory = dir.path().to_str().unwrap().to_owned();
+    app.navigate(0, directory.clone(), None);
+    finish_requests(&mut app);
+    let mut outer_command = zip_fixture_command();
+    outer_command.env("XCMD_TEST_CONTAINER_LOG", &outer_log);
+    app.enter_container_with_command(0, outer.to_str().unwrap().into(), directory, "outer.bin".into(), &OUTER, outer_command);
+    finish_mount(&mut app);
+    let mut inner_command = zip_fixture_command();
+    inner_command.env("XCMD_TEST_CONTAINER_LOG", &inner_log);
+    app.enter_container_with_command(0, "/inner.bin".into(), "/".into(), "inner.bin".into(), &INNER, inner_command);
+    finish_mount(&mut app);
+    app.start_new_folder(&ctx);
+    app.submit_prompt(0, "folder".into());
+    finish_requests(&mut app);
+    assert!(app.panel(0).listing.row_by_name("folder").is_some());
+    assert_eq!(std::fs::read_to_string(outer_log).unwrap().lines().count(), 2);
+    assert_eq!(std::fs::read_to_string(inner_log).unwrap().lines().count(), 2);
+    let archive = xcmd_plugin_zip::open(std::fs::File::open(outer).unwrap()).unwrap();
+    let mut bytes = Vec::new();
+    archive.read_file("inner.bin", &mut bytes, 1_000_000).unwrap();
+    let nested = xcmd_plugin_zip::open(std::io::Cursor::new(bytes)).unwrap();
+    assert!(nested.entries().any(|entry| entry.path == "folder"));
+}
+
+#[test]
+fn writes_nested_archive_edits_through_a_conditional_source() {
+    let inner = zip_data(&[("file.txt", b"nested")]);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("remote.zip");
+    std::fs::write(&file, zip_data(&[("inner.zip", &inner)])).unwrap();
+    std::fs::write(dir.path().join("notes.txt"), b"imported").unwrap();
+    std::fs::create_dir_all(dir.path().join("local-item").join("empty")).unwrap();
+    std::fs::write(dir.path().join("local-item").join("data.txt"), b"folder data").unwrap();
+    let ctx = egui::Context::default();
+    let mut local = fixture_host("local");
+    local.info.sep = std::path::MAIN_SEPARATOR.to_string();
+    let hosts = [Some(local), Some(archive_fixture_host(&file)), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.select_plugin_place(0, S3, "/".into(), false);
+    finish_requests(&mut app);
+    let zip = container_provider("outer.zip").unwrap();
+    app.enter_container_with_command(0, "/outer.zip".into(), "/".into(), "outer.zip".into(), zip, zip_fixture_command());
+    finish_mount(&mut app);
+    app.enter_container_with_command(0, "/inner.zip".into(), "/".into(), "inner.zip".into(), zip, zip_fixture_command());
+    finish_mount(&mut app);
+    app.navigate(1, dir.path().to_str().unwrap().into(), None);
+    finish_requests(&mut app);
+    let panel = app.panel_mut(1);
+    panel.cursor = panel.listing.position_of("notes.txt").unwrap() + usize::from(panel.has_up());
+    app.active = 1;
+    app.start_transfer(&ctx, Op::Copy, false);
+    assert_eq!(app.ops.len(), 1);
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert!(app.ops.is_empty());
+    assert!(app.panel(0).listing.row_by_name("notes.txt").is_some());
+    app.start_transfer(&ctx, Op::Copy, false);
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.is_some());
+    app.op_action(0, OpAction::Close);
+    let panel = app.panel_mut(1);
+    panel.cursor = panel.listing.position_of("local-item").unwrap() + usize::from(panel.has_up());
+    app.start_transfer(&ctx, Op::Copy, false);
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert!(app.ops.is_empty());
+    assert!(app.panel(0).listing.row_by_name("local-item").is_some());
+    app.active = 0;
+    app.start_new_folder(&ctx);
+    app.submit_prompt(0, "folder".into());
+    finish_requests(&mut app);
+    assert!(app.prompts.is_empty());
+    assert!(app.panel(0).listing.row_by_name("folder").is_some());
+
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("file.txt").unwrap() + usize::from(panel.has_up());
+    app.start_rename(&ctx);
+    app.submit_prompt(0, "renamed.txt".into());
+    finish_requests(&mut app);
+    assert!(app.panel(0).listing.row_by_name("renamed.txt").is_some());
+
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("renamed.txt").unwrap() + usize::from(panel.has_up());
+    app.start_transfer(&ctx, Op::Copy, true);
+    app.ops[0].dlg.dest.as_mut().unwrap().name = Some("copy.txt".into());
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert!(app.ops.is_empty());
+    assert!(app.panel(0).listing.row_by_name("copy.txt").is_some());
+
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("copy.txt").unwrap() + usize::from(panel.has_up());
+    app.start_delete(&ctx, true);
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert!(app.ops.is_empty());
+    assert!(app.panel(0).listing.row_by_name("copy.txt").is_none());
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("renamed.txt").unwrap() + usize::from(panel.has_up());
+    app.start_transfer(&ctx, Op::Move, true);
+    app.ops[0].dlg.dest.as_mut().unwrap().dir = "/folder".into();
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert!(app.ops.is_empty());
+    let outer = xcmd_plugin_zip::open(std::fs::File::open(&file).unwrap()).unwrap();
+    let mut bytes = Vec::new();
+    outer.read_file("inner.zip", &mut bytes, 1_000_000).unwrap();
+    let rewritten = xcmd_plugin_zip::open(std::io::Cursor::new(bytes)).unwrap();
+    let mut contents = Vec::new();
+    rewritten.read_file("folder/renamed.txt", &mut contents, 100).unwrap();
+    assert_eq!(contents, b"nested");
+    contents.clear();
+    rewritten.read_file("notes.txt", &mut contents, 100).unwrap();
+    assert_eq!(contents, b"imported");
+    contents.clear();
+    rewritten.read_file("local-item/data.txt", &mut contents, 100).unwrap();
+    assert_eq!(contents, b"folder data");
+    assert!(rewritten.entries().any(|entry| entry.path == "local-item/empty" && entry.directory));
+    assert!(rewritten.entries().any(|entry| entry.path == "folder" && entry.directory));
+    assert!(!rewritten.entries().any(|entry| entry.path == "copy.txt"));
+
+    let changed = zip_data(&[("external.txt", b"changed")]);
+    std::fs::write(&file, &changed).unwrap();
+    app.start_new_folder(&ctx);
+    app.submit_prompt(0, "conflict".into());
+    finish_requests(&mut app);
+    assert_eq!(std::fs::read(&file).unwrap(), changed);
+    assert!(app.archive_root(app.panel(0).plugin).is_none());
+}
+
+#[test]
+fn copies_a_zip_file_to_the_other_local_panel_without_overwriting() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("archive.zip");
+    std::fs::write(&archive, zip_data(&[("file.txt", b"from zip")])).unwrap();
+    let destination = dir.path().join("destination");
+    std::fs::create_dir(&destination).unwrap();
+    let ctx = egui::Context::default();
+    let mut local = fixture_host("local");
+    local.info.sep = std::path::MAIN_SEPARATOR.to_string();
+    let hosts = [Some(local), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    let parent = dir.path().to_str().unwrap().to_owned();
+    app.navigate(0, parent.clone(), None);
+    app.navigate(1, destination.to_str().unwrap().to_owned(), None);
+    finish_requests(&mut app);
+    app.enter_container_with_command(0, archive.to_str().unwrap().into(), parent, "archive.zip".into(), container_provider("archive.zip").unwrap(), zip_fixture_command());
+    finish_mount(&mut app);
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("file.txt").unwrap() + usize::from(panel.has_up());
+    app.active = 0;
+    app.start_transfer(&ctx, Op::Copy, false);
+    assert_eq!(app.ops.len(), 1);
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert_eq!(std::fs::read(destination.join("file.txt")).unwrap(), b"from zip");
+    assert!(app.ops.is_empty());
+
+    std::fs::write(destination.join("file.txt"), b"keep").unwrap();
+    app.start_transfer(&ctx, Op::Copy, false);
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert_eq!(std::fs::read(destination.join("file.txt")).unwrap(), b"keep");
+    assert_eq!(app.ops.len(), 1);
+    assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.is_some());
+}
+
+#[test]
+fn copies_a_zip_folder_with_empty_subfolders_to_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("archive.zip");
+    let bytes = zip_data(&[("folder/data.txt", b"data"), ("folder/empty/", b"")]);
+    std::fs::write(&archive, bytes).unwrap();
+    let destination = dir.path().join("destination");
+    std::fs::create_dir(&destination).unwrap();
+    let ctx = egui::Context::default();
+    let mut local = fixture_host("local");
+    local.info.sep = std::path::MAIN_SEPARATOR.to_string();
+    let hosts = [Some(local), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    let parent = dir.path().to_str().unwrap().to_owned();
+    app.navigate(0, parent.clone(), None);
+    app.navigate(1, destination.to_str().unwrap().to_owned(), None);
+    finish_requests(&mut app);
+    app.enter_container_with_command(0, archive.to_str().unwrap().into(), parent, "archive.zip".into(), container_provider("archive.zip").unwrap(), zip_fixture_command());
+    finish_mount(&mut app);
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("folder").unwrap() + usize::from(panel.has_up());
+    app.active = 0;
+    app.start_transfer(&ctx, Op::Copy, false);
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert!(app.ops.is_empty());
+    assert_eq!(std::fs::read(destination.join("folder").join("data.txt")).unwrap(), b"data");
+    assert!(destination.join("folder").join("empty").is_dir());
+    std::fs::write(destination.join("folder").join("data.txt"), b"keep").unwrap();
+    app.start_transfer(&ctx, Op::Copy, false);
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.is_some());
+    assert_eq!(std::fs::read(destination.join("folder").join("data.txt")).unwrap(), b"keep");
+}
+
+#[test]
+fn moves_a_zip_folder_to_local_only_after_the_copy_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("archive.zip");
+    let original = zip_data(&[("folder/data.txt", b"data"), ("folder/empty/", b"")]);
+    std::fs::write(&archive, &original).unwrap();
+    let destination = dir.path().join("destination");
+    std::fs::create_dir(&destination).unwrap();
+    let ctx = egui::Context::default();
+    let local = fixture_host("local-files");
+    let hosts = [Some(local), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    let parent = dir.path().to_str().unwrap().to_owned();
+    app.navigate(0, parent.clone(), None);
+    app.navigate(1, destination.to_str().unwrap().to_owned(), None);
+    finish_requests(&mut app);
+    app.enter_container_with_command(0, archive.to_str().unwrap().into(), parent, "archive.zip".into(), container_provider("archive.zip").unwrap(), zip_fixture_command());
+    finish_mount(&mut app);
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("folder").unwrap() + usize::from(panel.has_up());
+    app.active = 0;
+    std::fs::create_dir(destination.join("folder")).unwrap();
+    app.start_transfer(&ctx, Op::Move, false);
+    assert_eq!(app.ops.len(), 1);
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.is_some());
+    assert_eq!(std::fs::read(&archive).unwrap(), original);
+    app.op_action(0, OpAction::Close);
+    std::fs::remove_dir(destination.join("folder")).unwrap();
+    app.start_transfer(&ctx, Op::Move, false);
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert!(app.ops.is_empty());
+    assert_eq!(std::fs::read(destination.join("folder").join("data.txt")).unwrap(), b"data");
+    assert!(destination.join("folder").join("empty").is_dir());
+    let updated = xcmd_plugin_zip::open(std::fs::File::open(&archive).unwrap()).unwrap();
+    assert!(!updated.entries().any(|entry| entry.path == "folder"));
+    assert_no_move_or_archive_staging(dir.path());
+}
+
+#[test]
+fn moves_a_folder_between_zip_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.zip");
+    let destination = dir.path().join("destination.zip");
+    std::fs::write(&source, zip_data(&[("folder/data.txt", b"data"), ("folder/empty/", b"")])).unwrap();
+    std::fs::write(&destination, zip_data(&[("existing.txt", b"existing")])).unwrap();
+    let ctx = egui::Context::default();
+    let local = fixture_host("local-files");
+    let hosts = [Some(local), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    let parent = dir.path().to_str().unwrap().to_owned();
+    app.navigate(0, parent.clone(), None);
+    app.navigate(1, parent.clone(), None);
+    finish_requests(&mut app);
+    let zip = container_provider("source.zip").unwrap();
+    app.enter_container_with_command(0, source.to_str().unwrap().into(), parent.clone(), "source.zip".into(), zip, zip_fixture_command());
+    finish_mount(&mut app);
+    app.enter_container_with_command(1, destination.to_str().unwrap().into(), parent, "destination.zip".into(), zip, zip_fixture_command());
+    finish_mount(&mut app);
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("folder").unwrap() + usize::from(panel.has_up());
+    app.active = 0;
+    app.start_transfer(&ctx, Op::Move, false);
+    assert_eq!(app.ops.len(), 1);
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert!(app.ops.is_empty());
+    let result = xcmd_plugin_zip::open(std::fs::File::open(&destination).unwrap()).unwrap();
+    let mut data = Vec::new();
+    result.read_file("folder/data.txt", &mut data, 100).unwrap();
+    assert_eq!(data, b"data");
+    assert!(result.entries().any(|entry| entry.path == "folder/empty" && entry.directory));
+    let result = xcmd_plugin_zip::open(std::fs::File::open(&source).unwrap()).unwrap();
+    assert!(!result.entries().any(|entry| entry.path == "folder"));
+}
+
+#[test]
+fn move_from_an_archive_changed_on_disk_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.zip");
+    let destination = dir.path().join("destination.zip");
+    std::fs::write(&source, zip_data(&[("folder/data.txt", b"data")])).unwrap();
+    std::fs::write(&destination, zip_data(&[("existing.txt", b"existing")])).unwrap();
+    let ctx = egui::Context::default();
+    let local = fixture_host("local-files");
+    let hosts = [Some(local), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    let parent = dir.path().to_str().unwrap().to_owned();
+    app.navigate(0, parent.clone(), None);
+    app.navigate(1, parent.clone(), None);
+    finish_requests(&mut app);
+    let zip = container_provider("source.zip").unwrap();
+    app.enter_container_with_command(0, source.to_str().unwrap().into(), parent.clone(), "source.zip".into(), zip, zip_fixture_command());
+    finish_mount(&mut app);
+    app.enter_container_with_command(1, destination.to_str().unwrap().into(), parent, "destination.zip".into(), zip, zip_fixture_command());
+    finish_mount(&mut app);
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("folder").unwrap() + usize::from(panel.has_up());
+    app.active = 0;
+    let changed = zip_data(&[("external.txt", b"external")]);
+    std::fs::write(&source, &changed).unwrap();
+    let before = std::fs::read(&destination).unwrap();
+    app.start_transfer(&ctx, Op::Move, false);
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert_eq!(std::fs::read(&source).unwrap(), changed);
+    assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.as_ref().unwrap().contains("changed on disk"));
+    assert_eq!(std::fs::read(&destination).unwrap(), before);
+}
+
+#[test]
+fn copies_a_zip_file_to_a_write_capable_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("archive.zip");
+    let output = dir.path().join("written");
+    std::fs::write(&archive, zip_data(&[("file.txt", b"from zip")])).unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(write_fixture_host(&output)), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    let parent = dir.path().to_str().unwrap().to_owned();
+    app.navigate(0, parent.clone(), None);
+    app.select_plugin_place(1, S3, "/".into(), false);
+    finish_requests(&mut app);
+    app.enter_container_with_command(0, archive.to_str().unwrap().into(), parent, "archive.zip".into(), container_provider("archive.zip").unwrap(), zip_fixture_command());
+    finish_mount(&mut app);
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("file.txt").unwrap() + usize::from(panel.has_up());
+    app.active = 0;
+    app.start_transfer(&ctx, Op::Copy, false);
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert_eq!(std::fs::read_to_string(output).unwrap(), "ZnJvbSB6aXA=");
+    assert!(app.ops.is_empty());
+}
+
+#[test]
+fn copies_a_local_file_to_a_write_capable_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("written");
+    std::fs::write(dir.path().join("notes.txt"), b"from zip").unwrap();
+    let ctx = egui::Context::default();
+    let mut local = fixture_host("local");
+    local.info.sep = std::path::MAIN_SEPARATOR.to_string();
+    let hosts = [Some(local), Some(write_fixture_host(&output)), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, dir.path().to_str().unwrap().into(), None);
+    app.select_plugin_place(1, S3, "/".into(), false);
+    finish_requests(&mut app);
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("notes.txt").unwrap() + usize::from(panel.has_up());
+    app.active = 0;
+    app.start_transfer(&ctx, Op::Copy, false);
+    app.ops[0].dlg.dest.as_mut().unwrap().name = Some("file.txt".into());
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert_eq!(std::fs::read_to_string(output).unwrap(), "ZnJvbSB6aXA=");
+    assert!(app.ops.is_empty());
+}
+
+#[test]
+fn moves_a_local_file_to_a_write_capable_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("written");
+    std::fs::write(dir.path().join("notes.txt"), b"from zip").unwrap();
+    let ctx = egui::Context::default();
+    let mut local = fixture_host("local");
+    local.info.sep = std::path::MAIN_SEPARATOR.to_string();
+    let hosts = [Some(local), Some(write_fixture_host(&output)), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, dir.path().to_str().unwrap().into(), None);
+    app.select_plugin_place(1, S3, "/".into(), false);
+    finish_requests(&mut app);
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("notes.txt").unwrap() + usize::from(panel.has_up());
+    app.active = 0;
+    app.start_transfer(&ctx, Op::Move, false);
+    assert_eq!(app.ops.len(), 1);
+    app.ops[0].dlg.dest.as_mut().unwrap().name = Some("file.txt".into());
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert!(app.ops.is_empty(), "move failed: {:?}", app.ops.first().and_then(|op| op.dlg.dest.as_ref()).and_then(|dest| dest.error.as_ref()));
+    assert_eq!(std::fs::read_to_string(output).unwrap(), "ZnJvbSB6aXA=");
+    assert!(!dir.path().join("notes.txt").exists());
+    assert_no_move_or_archive_staging(dir.path());
+}
+
+#[test]
+fn keeps_a_local_file_changed_during_destination_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("notes.txt");
+    let output = dir.path().join("written");
+    std::fs::write(&source, b"from zip").unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+    command.env("XCMD_TEST_PLUGIN", "write-change");
+    command.env("XCMD_TEST_WRITE_OUTPUT", &output);
+    command.env("XCMD_TEST_MOVE_SOURCE", &source);
+    let remote = PluginHost::spawn(command, Arc::new(|| {})).unwrap();
+    let mut local = fixture_host("local");
+    local.info.sep = std::path::MAIN_SEPARATOR.to_string();
+    let ctx = egui::Context::default();
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), [Some(local), Some(remote), None], [None, None, None]);
+    app.navigate(0, dir.path().to_str().unwrap().into(), None);
+    app.select_plugin_place(1, S3, "/".into(), false);
+    finish_requests(&mut app);
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("notes.txt").unwrap() + usize::from(panel.has_up());
+    app.active = 0;
+    app.start_transfer(&ctx, Op::Move, false);
+    app.ops[0].dlg.dest.as_mut().unwrap().name = Some("file.txt".into());
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.as_ref().unwrap().contains("changed"));
+    assert_eq!(std::fs::read(&source).unwrap(), b"changed");
+    assert_eq!(std::fs::read_to_string(output).unwrap(), "ZnJvbSB6aXA=");
+}
+
+#[test]
+fn moves_a_local_folder_into_zip_and_rejects_an_archive_inside_it() {
+    for inside in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("local-item");
+        std::fs::create_dir_all(source.join("empty")).unwrap();
+        std::fs::write(source.join("data.txt"), b"data").unwrap();
+        let archive = if inside { source.join("archive.zip") } else { dir.path().join("archive.zip") };
+        let original = zip_data(&[("existing", b"existing")]);
+        std::fs::write(&archive, &original).unwrap();
+        let ctx = egui::Context::default();
+        let local = fixture_host("local-files");
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), [Some(local), None, None], [None, None, None]);
+        let parent = dir.path().to_str().unwrap().to_owned();
+        let archive_parent = archive.parent().unwrap().to_str().unwrap().to_owned();
+        app.navigate(0, archive_parent.clone(), None);
+        app.navigate(1, parent, None);
+        finish_requests(&mut app);
+        app.enter_container_with_command(0, archive.to_str().unwrap().into(), archive_parent, "archive.zip".into(), container_provider("archive.zip").unwrap(), zip_fixture_command());
+        finish_mount(&mut app);
+        let panel = app.panel_mut(1);
+        panel.cursor = panel.listing.position_of("local-item").unwrap() + usize::from(panel.has_up());
+        app.active = 1;
+        app.start_transfer(&ctx, Op::Move, false);
+        assert_eq!(app.ops.len(), 1);
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        if inside {
+            assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.as_ref().unwrap().contains("inside a source"));
+            assert_eq!(std::fs::read(&archive).unwrap(), original);
+            assert_eq!(std::fs::read(source.join("data.txt")).unwrap(), b"data");
+        } else {
+            assert!(app.ops.is_empty());
+            assert!(!source.exists());
+            let result = xcmd_plugin_zip::open(std::fs::File::open(&archive).unwrap()).unwrap();
+            let mut data = Vec::new();
+            result.read_file("local-item/data.txt", &mut data, 100).unwrap();
+            assert_eq!(data, b"data");
+            assert!(result.entries().any(|entry| entry.path == "local-item/empty" && entry.directory));
+            assert_no_move_or_archive_staging(dir.path());
+        }
+    }
+}
+
+#[test]
+fn moves_a_local_folder_to_a_write_capable_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("written");
+    let source = dir.path().join("local-item");
+    std::fs::create_dir_all(source.join("empty")).unwrap();
+    std::fs::write(source.join("data.txt"), b"from zip").unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+    command.env("XCMD_TEST_PLUGIN", "write-tree");
+    command.env("XCMD_TEST_WRITE_OUTPUT", &output);
+    let remote = PluginHost::spawn(command, Arc::new(|| {})).unwrap();
+    let mut local = fixture_host("local");
+    local.info.sep = std::path::MAIN_SEPARATOR.to_string();
+    let ctx = egui::Context::default();
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), [Some(local), Some(remote), None], [None, None, None]);
+    app.navigate(0, dir.path().to_str().unwrap().into(), None);
+    app.select_plugin_place(1, S3, "/".into(), false);
+    finish_requests(&mut app);
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("local-item").unwrap() + usize::from(panel.has_up());
+    app.active = 0;
+    app.start_transfer(&ctx, Op::Move, false);
+    assert_eq!(app.ops.len(), 1);
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert!(app.ops.is_empty(), "move failed: {:?}", app.ops.first().and_then(|op| op.dlg.dest.as_ref()).and_then(|dest| dest.error.as_ref()));
+    assert_eq!(std::fs::read_to_string(output).unwrap(), "ZnJvbSB6aXA=");
+    assert!(!source.exists());
+    assert_no_move_or_archive_staging(dir.path());
+}
+
+#[test]
+fn failed_and_stale_mounts_do_not_change_the_panel() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("broken.zip");
+    std::fs::write(&file, b"not a zip").unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    let directory = dir.path().to_str().unwrap().to_owned();
+    app.navigate(0, directory.clone(), None);
+    finish_requests(&mut app);
+    app.enter_container_with_command(0, file.to_str().unwrap().into(), directory, "broken.zip".into(), container_provider("broken.zip").unwrap(), zip_fixture_command());
+    finish_mount(&mut app);
+    assert_eq!(app.panel(0).plugin, LOCAL);
+    assert!(app.toast.as_ref().is_some_and(|(message, _)| message.contains("Cannot open archive")));
+
+    let uid = app.panel(0).uid;
+    let flag = Arc::new(AtomicBool::new(false));
+    app.mounting.insert(uid, Mounting { cancelled: flag.clone(), name: "broken.zip".into(), cursor: app.panel(0).cursor_name(), started: Instant::now() });
+    let parent = MountParent { plugin: LOCAL, dir: app.panel(0).listing.path.clone(), name: "broken.zip".into(), display: file.to_str().unwrap().into(), depth: 1, revision: None, command: None };
+    app.navigate(0, "/elsewhere".into(), None);
+    assert!(flag.load(Ordering::Acquire));
+    app.mount_tx.send(MountResult { uid, parent, provider: "zip".into(), cancelled: flag, result: Ok(fixture_host("stale")) }).unwrap();
+    app.finish_mounts();
+    app.process_events();
+    finish_requests(&mut app);
+    assert_eq!(app.panel(0).plugin, LOCAL);
+    assert_eq!(app.hosts.len(), 5);
+}
+
+#[test]
+fn the_name_header_cycles_back_to_the_bookmarks_order_only_in_bookmarks() {
+    let name = |descending| Sort { column: "name".into(), descending };
+    let mut sort = bookmark_order();
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        sort = next_sort(&sort, "name", true);
+        seen.push(sort.clone());
+    }
+    assert_eq!(seen, [name(false), name(true), bookmark_order(), name(false)]);
+    let where_ = |descending| Sort { column: "where".into(), descending };
+    assert_eq!(next_sort(&where_(false), "where", true), where_(true), "other columns: two ways");
+    assert_eq!(next_sort(&where_(true), "where", true), where_(false));
+    assert_eq!(next_sort(&name(true), "name", false), name(false), "elsewhere: two ways");
+}
+
+#[test]
+fn bookmarks_location_lists_opens_and_removes_bookmarks() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
+    let mut settings = Settings::default();
+    settings.bookmarks = vec![
+        Bookmark { name: "src".into(), plugin: "s3".into(), path: "/".into() },
+        Bookmark { name: "src".into(), plugin: "local".into(), path: "/".into() },
+    ];
+    let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    app.select_plugin_place(0, BOOKMARKS, String::new(), false);
+    assert_eq!(app.panel(0).plugin, BOOKMARKS);
+    assert_eq!(app.panel(0).display_path(), "Bookmarks");
+    assert!(app.panel(0).listing.row_by_name("src").is_some());
+    assert!(app.panel(0).listing.row_by_name("src (2)").is_some(), "names made unique");
+    assert_eq!(app.panel(0).sort, bookmark_order(), "in the bookmarks' order");
+    // Alt+↑ on the second, sorted by name: back to #, and it goes first.
+    app.panel_mut(0).set_sort(Sort::default());
+    assert!(app.panel_mut(0).select_name("src (2)"));
+    app.run(&ctx, CommandId::PrevChangedFile);
+    assert_eq!(app.panel(0).sort, bookmark_order(), "in the bookmarks' order again, so the move is seen");
+    assert_eq!(app.settings.bookmarks[0].plugin, "local", "moved up");
+    assert_eq!(app.panel(0).cursor_name().as_deref(), Some("src"), "the cursor with it (now the first src)");
+    app.run(&ctx, CommandId::NextChangedFile);
+    assert_eq!(app.settings.bookmarks[0].plugin, "s3", "and back down");
+    // A bookmark: its place, in this tab; Alt+← comes back.
+    app.open_bookmark_in(0, app.bookmark_by_row("src").unwrap(), None);
+    finish_requests(&mut app);
+    assert_eq!(app.panel(0).plugin, S3);
+    app.go_history(0, true);
+    assert_eq!(app.panel(0).plugin, BOOKMARKS);
+    // Removing one: only the bookmark, and the list shows it.
+    app.panel_mut(0).selected.insert("src (2)".into());
+    app.ask_remove_bookmarks(&ctx, 0);
+    assert_eq!(app.settings.bookmarks.len(), 2, "asks first");
+    let k = app.prompts.iter().position(|p| matches!(&p.what, PromptFor::RemoveBookmarks { names } if names == &["src (2)"])).unwrap();
+    app.submit_prompt(k, String::new());
+    assert_eq!(app.settings.bookmarks.len(), 1);
+    assert!(app.panel(0).listing.row_by_name("src (2)").is_none());
+    assert!(app.panel(0).listing.row_by_name("src").is_some());
+    assert_eq!(app.panel(0).listing.len(), 1, "and the view, which is drawn");
+    // Its columns can be resized, as a plugin's can.
+    assert!(app.edit_columns(0, |p, d| p.set_width(d, "where", Some(200.0))));
+    let width = app.panel(0).listing.columns().defs.iter().find(|c| c.key == "where").and_then(|c| c.width);
+    assert_eq!(width, Some(200.0));
+}
+
+#[test]
+fn routes_panels_and_operations_to_their_own_plugins() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    app.toggle_drives(0, false, true, false);
+    assert_eq!(app.pending.values().filter(|p| matches!(p, Pending::Roots(_))).count(), 2);
+    finish_requests(&mut app);
+
+    app.select_plugin_place(1, S3, "/".into(), false);
+    finish_requests(&mut app);
+    assert!(app.panel(0).listing.row_by_name("local-item").is_some());
+    assert!(app.panel(1).listing.row_by_name("remote-item").is_some());
+    assert!(app.panel(1).listing.row_by_name("local-item").is_none());
+    assert!(!app.hosts[app.panel(1).plugin].as_ref().unwrap().info.local);
+    assert_eq!(app.panel(1).back.last().map(|v| v.plugin), Some(LOCAL), "switching plugin keeps the tab's history");
+    app.active = 0;
+    app.start_transfer(&ctx, Op::Move, false);
+    assert!(app.ops.is_empty());
+    assert!(app.toast.as_ref().is_some_and(|(message, _)| message.contains("cannot transfer")));
+
+    app.select_plugin_place(0, S3, "/".into(), true);
+    finish_requests(&mut app);
+    assert!(app.panel(0).listing.row_by_name("remote-item").is_some());
+    app.close_tab(0, app.sides[0].current);
+    assert!(app.panel(0).listing.row_by_name("local-item").is_some());
+
+    let uid = app.panel(1).uid;
+    let prompt = Prompt::new(PromptText {
+        title: "New folder".into(), context_label: "Create in", context: "/".into(),
+        context_is_dir: true, label: "Folder name", action: "Create", busy_action: "Creating",
+    }, "created".into());
+    app.open_prompt(&ctx, PromptFor::NewFolder { uid, dir: "/".into() }, prompt);
+    app.select_plugin_place(1, LOCAL, "/".into(), false);
+    finish_requests(&mut app);
+    assert_eq!(app.sides[1].tabs.len(), 2);
+    assert_eq!(app.panel(1).plugin, LOCAL);
+    app.active = 0;
+    app.submit_prompt(0, "created".into());
+    finish_requests(&mut app);
+    assert!(app.sides[1].tabs[0].listing.row_by_name("created").is_some());
+    assert!(app.panel(1).listing.row_by_name("created").is_none());
+    assert!(app.panel(0).listing.row_by_name("created").is_none());
+    app.close_tab(1, app.sides[1].current);
+    assert_eq!(app.panel(1).plugin, S3);
+
+    app.sync_tabs_setting();
+    assert_eq!(app.settings.tabs[0][0].plugin, "local");
+    assert_eq!(app.settings.tabs[1][0].plugin, "s3");
+    let settings = app.settings.clone();
+    drop(app);
+    let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
+    let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    assert!(app.panel(0).listing.row_by_name("local-item").is_some());
+    assert!(app.panel(1).listing.row_by_name("remote-item").is_some());
+
+    app.navigate(1, "/crash".into(), None);
+    app.navigate(0, "/still-local".into(), None);
+    finish_requests(&mut app);
+    assert!(app.plugin_errors[S3].is_some());
+    assert!(app.panel(0).listing.row_by_name("local-item").is_some());
+    assert!(app.plugin_errors[LOCAL].is_none());
+}
+
+fn ctrl() -> Modifiers {
+    Modifiers { ctrl: true, command: true, ..Default::default() }
+}
+
+#[test]
+fn copies_search_results_with_their_folders_or_refuses_clashes_without() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, dest) = (dir.path().join("root"), dir.path().join("dest"));
+    std::fs::create_dir_all(root.join("a").join("deep")).unwrap();
+    std::fs::create_dir_all(root.join("b")).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(root.join("a").join("x.rs"), b"a").unwrap();
+    std::fs::write(root.join("b").join("x.rs"), b"b").unwrap();
+    std::fs::write(root.join("a").join("deep").join("y.rs"), b"y").unwrap();
+    std::fs::write(root.join("top.rs"), b"top").unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, root.to_str().unwrap().into(), None);
+    app.navigate(1, dest.to_str().unwrap().into(), None);
+    finish_requests(&mut app);
+    let root_path = app.panel(0).listing.path.clone();
+    let uid = app.panel(0).uid;
+    let form = FindDialog::new(uid, root_path.clone(), "*.rs".into(), Vec::new(), true);
+    let criteria = Criteria { names: xcmd_core::search::Query::parse("*.rs").unwrap(), ..Criteria::default() };
+    app.find_in_tab(LOCAL, criteria, "*.rs".into(), "“*.rs”".into(), false, form);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.panel(0).results.as_ref().is_some_and(FindResults::is_running) || app.panel(0).listing.is_loading() {
+        assert!(Instant::now() < deadline, "the search did not end");
+        app.panel_mut(0).tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.panel_mut(0).tick();
+    let p = app.panel_mut(0);
+    let found: Vec<String> = (0..p.listing.len()).filter_map(|i| p.listing.get(i)).map(|r| r.entry.name.clone()).collect();
+    assert_eq!(found.len(), 4, "{found:?}");
+    p.selected = found.iter().cloned().collect();
+    app.active = 0;
+
+    // Flat (the default): two x.rs; refused before anything is copied.
+    app.start_transfer(&ctx, Op::Copy, false);
+    assert_eq!(app.ops.len(), 1);
+    assert_eq!(app.ops[0].dlg.keep_folders, Some(false));
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    let error = app.ops[0].dlg.dest.as_ref().unwrap().error.clone().unwrap_or_default();
+    assert!(error.contains("x.rs"), "{error}");
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+
+    // With their folders: each where it was found, the folders made.
+    app.ops[0].dlg.keep_folders = Some(true);
+    app.ops[0].dlg.dest.as_mut().unwrap().error = None;
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert!(app.ops.is_empty());
+    assert_eq!(std::fs::read(dest.join("a").join("x.rs")).unwrap(), b"a");
+    assert_eq!(std::fs::read(dest.join("b").join("x.rs")).unwrap(), b"b");
+    assert_eq!(std::fs::read(dest.join("a").join("deep").join("y.rs")).unwrap(), b"y");
+    assert_eq!(std::fs::read(dest.join("top.rs")).unwrap(), b"top");
+    assert!(app.transfer_keep_folders, "chosen for next time");
+
+    // Next time (the copy cleared the selection: selected again): with
+    // their folders, as chosen.
+    app.panel_mut(0).selected = found.into_iter().collect();
+    app.start_transfer(&ctx, Op::Copy, false);
+    assert_eq!(app.ops.len(), 1);
+    assert_eq!(app.ops[0].dlg.keep_folders, Some(true));
+    assert_eq!(app.ops[0].dlg.clash(), None);
+}
+
+#[test]
+fn searches_are_places_in_the_history_and_can_expire() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src").join("app.rs"), b"fn main() {}").unwrap();
+    std::fs::write(dir.path().join("notes.txt"), b"notes").unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, dir.path().to_str().unwrap().into(), None);
+    finish_requests(&mut app);
+    let root = app.panel(0).listing.path.clone();
+    let sep = app.panel(0).sep.clone();
+    let found = path::join("src", "app.rs", &sep);
+    let wait = |app: &mut XcmdApp| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.panel(0).results.as_ref().is_some_and(FindResults::is_running) || app.panel(0).listing.is_loading() {
+            assert!(Instant::now() < deadline, "the search did not end");
+            app.panel_mut(0).tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.panel_mut(0).tick();
+    };
+    let uid = app.panel(0).uid;
+    let form = FindDialog::new(uid, root.clone(), "*.rs".into(), Vec::new(), true);
+    let criteria = Criteria { names: xcmd_core::search::Query::parse("*.rs").unwrap(), ..Criteria::default() };
+    app.find_in_tab(LOCAL, criteria, "*.rs".into(), "“*.rs”".into(), false, form);
+    wait(&mut app);
+    assert!(app.panel(0).listing.row_by_name(&found).is_some());
+    assert!(app.panel(0).listing.row_by_name("notes.txt").is_none());
+    assert_eq!(app.panel(0).back.last().map(|v| (v.path.as_str(), v.search.is_some())), Some((root.as_str(), false)), "the folder searched, before it");
+    // On to a folder, and back: the same items, as they were kept.
+    app.navigate(0, path::join(&root, "src", &sep), None);
+    finish_requests(&mut app);
+    assert!(!app.panel(0).in_search());
+    app.go_history(0, true);
+    assert!(app.panel(0).results.as_ref().is_some_and(|r| !r.expired && !r.is_running()));
+    assert!(app.panel(0).listing.row_by_name(&found).is_some(), "shown again from the cache, not searched again");
+    assert_eq!(app.panel(0).tab_label(), path::file_name(&root, &sep), "named after the folder searched");
+    // Back once more: the folder searched; forward: the search again,
+    // and once its items are no longer kept, the offer to search again.
+    app.go_history(0, true);
+    finish_requests(&mut app);
+    assert!(!app.panel(0).in_search());
+    assert_eq!(app.panel(0).listing.path, root);
+    app.cache = DirCache::new(CACHE_DIRS, CACHE_BYTES);
+    app.go_history(0, false);
+    assert!(app.panel(0).results.as_ref().is_some_and(|r| r.expired));
+    assert!(app.panel(0).listing.is_empty());
+    app.refresh(0);
+    wait(&mut app);
+    assert!(app.panel(0).results.as_ref().is_some_and(|r| !r.expired));
+    assert!(app.panel(0).listing.row_by_name(&found).is_some(), "searched again");
+    // Searching again is no new place in the history.
+    assert_eq!(app.panel(0).back.last().map(|v| v.path.as_str()), Some(root.as_str()));
+}
+
+#[test]
+fn ctrl_arrows_on_found_items_go_to_their_folder() {
+    let place = |name: &str, here| found_item_place("C:\\p", name, &path::join("C:\\p", name, "\\"), "\\", here);
+    let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    assert_eq!(place("src\\deep\\y.rs", false), pair("C:\\p\\src\\deep", "y.rs"), "the other panel: its folder, at it");
+    assert_eq!(place("a.txt", false), pair("C:\\p", "a.txt"));
+    assert_eq!(place("src\\data.zip", false), pair("C:\\p\\src", "data.zip"), "inside an archive: at the archive");
+    assert_eq!(place("src\\deep\\y.rs", true), pair("C:\\p", "src"), "this panel: the folder searched");
+    assert_eq!(place("a.txt", true), pair("C:\\p", "a.txt"));
+    let unix = found_item_place("/", "etc/hosts", "/etc/hosts", "/", false);
+    assert_eq!(unix, pair("/etc", "hosts"));
+}
+
+#[test]
+fn operations_on_found_items_are_grouped_by_folder() {
+    let names: Vec<String> = ["a.txt", "src\\x.rs", "src\\util", "b", "src\\deep\\y.rs"].map(String::from).into();
+    let folders = vec!["src\\util".to_owned(), "b".to_owned()];
+    let g = op_groups("C:\\p", &names, &folders, "\\");
+    let summary: Vec<(&str, &str, Vec<&str>, Vec<&str>)> = g
+        .iter()
+        .map(|g| (g.dir.as_str(), g.sub.as_str(), g.names.iter().map(String::as_str).collect(), g.folders.iter().map(String::as_str).collect()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("C:\\p", "", vec!["a.txt", "b"], vec!["b"]),
+            ("C:\\p\\src", "src", vec!["x.rs", "util"], vec!["util"]),
+            ("C:\\p\\src\\deep", "src\\deep", vec!["y.rs"], vec![]),
+        ]
+    );
+    let one = op_groups("/home", &["a".to_owned(), "b".to_owned()], &[], "/");
+    assert!(one.len() == 1 && one[0].dir == "/home" && one[0].sub.is_empty(), "a folder's items: as they are");
+}
+
+#[test]
+fn key_map() {
+    let none = Modifiers::NONE;
+    assert!(matches!(key_action(Key::Home, ctrl()), Some(KeyAction::Move(Move::Home))));
+    assert!(matches!(key_action(Key::End, ctrl()), Some(KeyAction::Move(Move::End))));
+    assert!(matches!(key_action(Key::PageUp, ctrl()), Some(KeyAction::Run(CommandId::GoUp))));
+    assert!(matches!(key_action(Key::PageDown, ctrl()), Some(KeyAction::Run(CommandId::OpenContainer))));
+    assert!(matches!(key_action(Key::PageDown, none), Some(KeyAction::Move(Move::PageDown))));
+    let ctrl_shift = Modifiers { shift: true, ..ctrl() };
+    assert!(matches!(key_action(Key::P, ctrl_shift), Some(KeyAction::Run(CommandId::ShowPalette))));
+    assert!(key_action(Key::Plus, ctrl()).is_none(), "zoom keys stay with egui");
+    assert!(key_action(Key::A, none).is_none());
+    assert!(matches!(key_action(Key::Enter, Modifiers::ALT), Some(KeyAction::Run(CommandId::Properties))));
+    assert!(matches!(key_action(Key::Z, Modifiers::COMMAND), Some(KeyAction::Run(CommandId::UndoProperties))));
+    let alt_shift = Modifiers { shift: true, ..Modifiers::ALT };
+    assert!(matches!(key_action(Key::Enter, alt_shift), Some(KeyAction::Run(CommandId::CalcSizes))));
+    assert!(matches!(key_action(Key::T, ctrl()), Some(KeyAction::Run(CommandId::NewTab))));
+    assert!(matches!(key_action(Key::T, ctrl_shift), Some(KeyAction::Run(CommandId::ReopenTab))));
+    assert!(matches!(key_action(Key::Tab, ctrl()), Some(KeyAction::Run(CommandId::NextTab))));
+    assert!(matches!(key_action(Key::Tab, ctrl_shift), Some(KeyAction::Run(CommandId::PrevTab))));
+    assert!(matches!(key_action(Key::PageUp, ctrl_shift), Some(KeyAction::Run(CommandId::MoveTabLeft))));
+    assert!(matches!(key_action(Key::PageDown, ctrl_shift), Some(KeyAction::Run(CommandId::MoveTabRight))));
+    assert!(matches!(key_action(Key::PageUp, ctrl()), Some(KeyAction::Run(CommandId::GoUp))));
+    let alt = Modifiers { alt: true, ..Default::default() };
+    assert!(matches!(key_action(Key::ArrowLeft, alt), Some(KeyAction::Run(CommandId::Back))));
+    assert!(matches!(key_action(Key::ArrowRight, alt), Some(KeyAction::Run(CommandId::Forward))));
+    assert!(matches!(key_action(Key::ArrowLeft, ctrl()), Some(KeyAction::Run(CommandId::FolderToLeft))));
+    assert!(matches!(key_action(Key::ArrowLeft, none), Some(KeyAction::ScrollColumns(d)) if d < 0.0));
+    assert!(matches!(key_action(Key::ArrowRight, none), Some(KeyAction::ScrollColumns(d)) if d > 0.0));
+    assert!(matches!(key_action(Key::ArrowRight, ctrl()), Some(KeyAction::Run(CommandId::FolderToRight))));
+    assert!(matches!(key_action(Key::Tab, none), Some(KeyAction::Run(CommandId::SwitchPanel))));
+    assert!(matches!(key_action(Key::Num9, ctrl()), Some(KeyAction::Run(CommandId::GoToTab(9)))));
+    assert!(matches!(key_action(Key::Comma, ctrl()), Some(KeyAction::Run(CommandId::OpenSettings))));
+    let shift = Modifiers { shift: true, ..Default::default() };
+    assert!(matches!(key_action(Key::F7, none), Some(KeyAction::Run(CommandId::NewFolder))));
+    assert!(matches!(key_action(Key::F7, Modifiers::ALT), Some(KeyAction::Run(CommandId::FindFiles))));
+    assert!(matches!(key_action(Key::F5, Modifiers::ALT), Some(KeyAction::Run(CommandId::Pack))));
+    assert!(matches!(key_action(Key::F9, Modifiers::ALT), Some(KeyAction::Run(CommandId::Extract))));
+    assert!(matches!(key_action(Key::ArrowDown, Modifiers::ALT), Some(KeyAction::Run(CommandId::NextChangedFile))));
+    assert!(matches!(key_action(Key::ArrowUp, Modifiers::ALT), Some(KeyAction::Run(CommandId::PrevChangedFile))));
+    assert!(matches!(key_action(Key::Enter, Modifiers::SHIFT), Some(KeyAction::Run(CommandId::RevealItem))));
+    assert!(matches!(key_action(Key::F3, none), Some(KeyAction::Run(CommandId::View))));
+    assert!(matches!(key_action(Key::F4, none), Some(KeyAction::Run(CommandId::Edit))));
+    assert!(matches!(key_action(Key::F4, Modifiers::SHIFT), Some(KeyAction::Run(CommandId::EditNew))));
+    assert!(matches!(key_action(Key::F3, Modifiers::SHIFT), Some(KeyAction::Run(CommandId::QuickView))));
+    assert!(matches!(key_action(Key::F3, Modifiers::COMMAND), Some(KeyAction::Run(CommandId::CompareFiles))));
+    assert!(matches!(
+        key_action(Key::F3, Modifiers::COMMAND | Modifiers::SHIFT),
+        Some(KeyAction::Run(CommandId::CompareFilesInPanels))
+    ));
+    assert!(matches!(key_action(Key::F6, shift), Some(KeyAction::Run(CommandId::MoveHere))));
+    assert!(matches!(key_action(Key::F5, shift), Some(KeyAction::Run(CommandId::CopyHere))));
+    assert!(matches!(key_action(Key::F2, none), Some(KeyAction::Run(CommandId::Rename))));
+    assert!(matches!(key_action(Key::M, Modifiers::COMMAND), Some(KeyAction::Run(CommandId::MultiRename))));
+    assert!(matches!(key_action(Key::M, Modifiers::COMMAND | Modifiers::SHIFT), Some(KeyAction::Run(CommandId::UndoMultiRename))));
+    assert!(matches!(key_action(Key::F2, Modifiers::SHIFT), Some(KeyAction::Run(CommandId::Compare))));
+    assert!(matches!(key_action(Key::F6, none), Some(KeyAction::Run(CommandId::Move))));
+    assert!(matches!(key_action(Key::F5, none), Some(KeyAction::Run(CommandId::Copy))));
+    assert!(matches!(key_action(Key::R, ctrl()), Some(KeyAction::Run(CommandId::Refresh))));
+    assert!(matches!(key_action(Key::F8, none), Some(KeyAction::Run(CommandId::Delete))));
+    assert!(matches!(key_action(Key::Delete, none), Some(KeyAction::Run(CommandId::Delete))));
+    assert!(matches!(key_action(Key::Delete, shift), Some(KeyAction::Run(CommandId::DeletePermanently))));
+    assert!(matches!(key_action(Key::F8, shift), Some(KeyAction::Run(CommandId::DeletePermanently))));
+    // Windows: Shift+Delete arrives as a Cut event; Ctrl+X too, but isn't ours.
+    assert!(matches!(event_action(&egui::Event::Cut, shift), Some(KeyAction::Run(CommandId::DeletePermanently))));
+    assert!(matches!(event_action(&egui::Event::Cut, ctrl()), Some(KeyAction::Run(CommandId::CutToClipboard))));
+    assert!(matches!(event_action(&egui::Event::Copy, ctrl()), Some(KeyAction::Run(CommandId::CopyToClipboard))));
+    assert!(event_action(&egui::Event::Cut, none).is_none(), "a keyboard's own Cut key");
+    assert!(matches!(key_action(Key::ArrowDown, shift), Some(KeyAction::Extend(Move::Down))));
+    assert!(matches!(key_action(Key::End, shift), Some(KeyAction::Extend(Move::End))));
+    assert!(matches!(key_action(Key::Insert, none), Some(KeyAction::Toggle(true))));
+    assert!(matches!(key_action(Key::Space, none), Some(KeyAction::Toggle(false))));
+    assert!(matches!(key_action(Key::A, ctrl()), Some(KeyAction::Run(CommandId::SelectAll))));
+    let text = |t: &str| egui::Event::Text(t.into());
+    assert!(matches!(event_action(&text("+"), none), Some(KeyAction::Run(CommandId::SelectPattern))));
+    assert!(matches!(event_action(&text("*"), none), Some(KeyAction::Run(CommandId::InvertSelection))));
+    assert!(event_action(&text("a"), none).is_none());
+    assert!(matches!(key_action(Key::F, ctrl()), Some(KeyAction::Run(CommandId::Filter))));
+    assert!(matches!(key_action(Key::Period, alt), Some(KeyAction::Run(CommandId::ToggleHidden))));
+    let ctrl_shift_period = Modifiers { shift: true, ..ctrl() };
+    if cfg!(target_os = "macos") {
+        assert!(key_action(Key::H, ctrl()).is_none(), "Cmd+H is the system's: hide the app");
+        assert!(matches!(key_action(Key::Period, ctrl_shift_period), Some(KeyAction::Run(CommandId::ToggleHidden))));
+    } else {
+        assert!(matches!(key_action(Key::H, ctrl()), Some(KeyAction::Run(CommandId::ToggleHidden))));
+        assert!(key_action(Key::Period, ctrl_shift_period).is_none());
+    }
+    assert!(matches!(key_action(Key::Escape, none), Some(KeyAction::Escape)));
+}
+
+#[test]
+fn typing_into_quick_search_and_the_filter() {
+    let none = Modifiers::NONE;
+    let shift = Modifiers { shift: true, ..Default::default() };
+    let key = |k| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: none };
+    assert_eq!(box_input(&egui::Event::Text("ä".into())), Some(BoxInput::Text("ä".into())));
+    assert_eq!(box_input(&egui::Event::Paste("a\nb".into())), Some(BoxInput::Text("ab".into())));
+    assert_eq!(box_input(&key(Key::Backspace)), Some(BoxInput::Backspace));
+    // Keys that type something do nothing themselves: their text follows.
+    assert_eq!(box_key(Key::A, none), BoxInput::Swallow);
+    assert_eq!(box_key(Key::Space, none), BoxInput::Swallow);
+    assert_eq!(box_key(Key::Minus, shift), BoxInput::Swallow);
+    assert_eq!(box_key(Key::V, Modifiers { alt: true, ..ctrl() }), BoxInput::Swallow, "AltGr");
+    assert_eq!(box_key(Key::V, ctrl()), BoxInput::Swallow, "the paste comes as text");
+    assert_eq!(box_key(Key::Insert, shift), BoxInput::Swallow, "Shift+Insert pastes");
+    assert_eq!(box_key(Key::ArrowDown, none), BoxInput::Next);
+    assert_eq!(box_key(Key::ArrowUp, none), BoxInput::Prev);
+    assert_eq!(box_key(Key::Insert, none), BoxInput::Toggle);
+    assert_eq!(box_key(Key::S, ctrl()), BoxInput::Search);
+    assert!(matches!(key_action(Key::S, ctrl()), Some(KeyAction::Run(CommandId::Search))));
+    assert!(matches!(key_action(Key::D, ctrl()), Some(KeyAction::Run(CommandId::Bookmarks))));
+    assert!(matches!(key_action(Key::D, Modifiers { shift: true, ..ctrl() }), Some(KeyAction::Run(CommandId::ToggleBookmark))));
+    assert_eq!(box_key(Key::F, ctrl()), BoxInput::Filter);
+    // Anything else ends typing and does its usual job.
+    assert_eq!(box_key(Key::ArrowLeft, none), BoxInput::Edit(EditKey::Left, false));
+    assert_eq!(box_key(Key::ArrowRight, shift), BoxInput::Edit(EditKey::Right, true), "Shift selects");
+    assert_eq!(box_key(Key::ArrowLeft, ctrl()), BoxInput::Edit(EditKey::WordLeft, false), "not Ctrl+← the command");
+    assert_eq!(box_key(Key::ArrowRight, Modifiers { shift: true, ..ctrl() }), BoxInput::Edit(EditKey::WordRight, true));
+    assert_eq!(box_key(Key::Home, shift), BoxInput::Edit(EditKey::Home, true));
+    assert_eq!(box_key(Key::End, none), BoxInput::Edit(EditKey::End, false));
+    assert_eq!(box_key(Key::Delete, none), BoxInput::Edit(EditKey::Delete, false), "deletes a character, not the file");
+    assert_eq!(box_key(Key::Delete, shift), BoxInput::CutText, "Shift+Del cuts the text, never deletes the file");
+    assert_eq!(box_input(&egui::Event::Cut), Some(BoxInput::CutText));
+    assert_eq!(box_input(&egui::Event::Copy), Some(BoxInput::CopyText));
+    assert_eq!(box_key(Key::A, ctrl()), BoxInput::SelectAll, "the text, not every item");
+    assert_eq!(box_key(Key::Backspace, ctrl()), BoxInput::Edit(EditKey::DeleteWordLeft, false));
+    assert_eq!(box_key(Key::Delete, ctrl()), BoxInput::Edit(EditKey::DeleteWordRight, false));
+    for (k, m) in [(Key::Tab, none), (Key::F5, none), (Key::ArrowDown, shift), (Key::R, ctrl()), (Key::PageDown, none)] {
+        assert_eq!(box_key(k, m), BoxInput::Other, "{k:?}");
+    }
+    assert!(starts_search("a") && starts_search("Ž") && starts_search("1") && starts_search("."));
+    assert!(!starts_search("+") && !starts_search("-") && !starts_search("*") && !starts_search(" "));
+}
+
+#[test]
+fn checks_where_to_copy() {
+    let rules = NameRules::basic("/");
+    let names = vec!["docs".to_owned()];
+    let folders = names.clone();
+    let check = |op, to: &str, name: Option<&str>| transfer_check(op, &rules, "/", "/a", &names, &folders, to, name, false);
+    assert!(check(Op::Copy, "/b", Some("docs")) == Ok(None));
+    assert!(check(Op::Copy, "/b/", Some("new")).unwrap().unwrap().contains("“new”"));
+    assert!(check(Op::Copy, "  ", Some("docs")).is_err());
+    assert!(check(Op::Copy, "/a/docs", Some("docs")).unwrap_err().contains("into itself"));
+    assert!(check(Op::Move, "/a/docs/x", Some("docs")).unwrap_err().contains("into itself"));
+    assert!(check(Op::Copy, "/a/docs2", Some("docs")).is_ok(), "only inside the folder itself");
+    assert!(check(Op::Copy, "/a/", Some("docs")).unwrap().unwrap().contains("next to it"));
+    assert!(check(Op::Move, "/a", Some("docs")).is_err());
+    assert!(check(Op::Move, "/a", Some("papers")).is_ok(), "moving in place renames");
+    assert!(check(Op::Copy, "/b", Some("a/b")).is_err(), "names follow the rules");
+    assert!(transfer_check(Op::Move, &rules, "/", "", &names, &folders, "", Some("papers"), true).is_ok());
+    assert!(transfer_check(Op::Move, &rules, "/", "", &names, &folders, "/docs/sub", Some("docs"), true).is_err());
+    assert!(transfer_check(Op::Move, &rules, "/", "/a", &names, &folders, "", Some("docs"), true).is_ok());
+}
+
+#[test]
+fn compare_f3_opens_the_pair_from_either_side_including_blank_rows() {
+    let before = tempfile::tempdir().unwrap();
+    let after = tempfile::tempdir().unwrap();
+    std::fs::write(before.path().join("both.txt"), "old\n").unwrap();
+    std::fs::write(after.path().join("both.txt"), "new\n").unwrap();
+    std::fs::write(after.path().join("only-right.txt"), "added\n").unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, before.path().to_str().unwrap().into(), None);
+    app.navigate(1, after.path().to_str().unwrap().into(), None);
+    finish_requests(&mut app);
+    app.toggle_compare();
+    for (name, active) in [("both.txt", 1), ("only-right.txt", 0)] {
+        app.active = active;
+        let row = app.panel(active).compare.as_ref().unwrap().pairs.find(name, false).unwrap() + 1;
+        app.panel_mut(active).set_cursor_row(row);
+        app.sync_compare();
+        let windows = app.viewers.len();
+        app.view_command(&ctx);
+        assert_eq!(app.viewers.len(), windows + 1);
+        let target = app.viewers.last().unwrap().viewer.target();
+        if active == 1 {
+            assert!(matches!(target, viewer::Target::File { path, .. } if path == before.path().join(name).to_str().unwrap()),
+                "the left file is before even when F3 is pressed in the right panel");
+        } else {
+            assert!(matches!(target, viewer::Target::File { path, .. } if path == after.path().join(name).to_str().unwrap()),
+                "a file on one side only is viewed as any file, also from the blank row");
+            assert!(app.viewers.last().unwrap().compared_target().is_none(), "not compared with an empty side");
+        }
+    }
+    app.end_compare();
+    app.active = 1;
+    assert!(app.panel_mut(1).select_name("both.txt"));
+    app.view_command(&ctx);
+    assert!(matches!(app.viewers.last().unwrap().viewer.target(), viewer::Target::File { path, .. }
+        if path == after.path().join("both.txt").to_str().unwrap()), "ordinary F3 still opens only the active file");
+}
+
+#[test]
+fn ctrl_f3_compares_two_files_outside_compare_mode() {
+    let (left, right) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(left.path().join("a.txt"), "one\n").unwrap();
+    std::fs::write(left.path().join("b.txt"), "two\n").unwrap();
+    std::fs::write(right.path().join("c.txt"), "three\n").unwrap();
+    std::fs::write(left.path().join("same.txt"), "four\n").unwrap();
+    std::fs::write(right.path().join("Same.txt"), "five\n").unwrap();
+    std::fs::create_dir(right.path().join("dir")).unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, left.path().to_str().unwrap().into(), None);
+    app.navigate(1, right.path().to_str().unwrap().into(), None);
+    finish_requests(&mut app);
+    app.active = 0;
+    let path = |t: &viewer::Target| match t {
+        viewer::Target::File { path, .. } => path.clone(),
+        other => panic!("{other:?}"),
+    };
+    let in_panels = |app: &XcmdApp| {
+        let [a, b] = app.diff.as_ref().expect("compared in the panels").targets();
+        (path(a), path(b))
+    };
+    let in_window = |app: &XcmdApp| {
+        let w = app.viewers.last().expect("a window");
+        (path(w.viewer.target()), path(w.compared_target().expect("comparing")))
+    };
+    let file = |d: &tempfile::TempDir, n: &str| d.path().join(n).to_str().unwrap().to_owned();
+    // Ctrl+F3: the file under the cursor in each panel, in a window.
+    assert!(app.panel_mut(0).select_name("b.txt"));
+    assert!(app.panel_mut(1).select_name("c.txt"));
+    app.run(&ctx, CommandId::CompareFiles);
+    assert_eq!(app.viewers.len(), 1);
+    assert_eq!(in_window(&app), (file(&left, "b.txt"), file(&right, "c.txt")));
+    assert!(app.diff.is_none());
+    // Ctrl+Shift+F3: in the panels; again: closed.
+    app.run(&ctx, CommandId::CompareFilesInPanels);
+    assert_eq!(in_panels(&app), (file(&left, "b.txt"), file(&right, "c.txt")));
+    assert_eq!(app.diff_tabs, [true, true], "both panels' tabs are joined to it");
+    app.run(&ctx, CommandId::CompareFilesInPanels);
+    assert!(app.diff.is_none());
+    // Two selected in the active panel: in the list's order.
+    app.panel_mut(0).selected.extend(["b.txt".to_owned(), "a.txt".to_owned()]);
+    app.run(&ctx, CommandId::CompareFilesInPanels);
+    assert_eq!(in_panels(&app), (file(&left, "a.txt"), file(&left, "b.txt")));
+    assert_eq!(app.diff_tabs, [true, false], "only the left panel's tab: the right one has neither file");
+    // Ctrl+F3 there: the same comparison moves into a window.
+    app.run(&ctx, CommandId::CompareFiles);
+    assert!(app.diff.is_none());
+    assert_eq!(app.viewers.len(), 2);
+    assert_eq!(in_window(&app), (file(&left, "a.txt"), file(&left, "b.txt")));
+    // A file selected in each panel: the left one before, also from the right panel.
+    let close = |app: &mut XcmdApp| {
+        app.run(&ctx, CommandId::CompareFilesInPanels);
+        assert!(app.diff.is_none());
+    };
+    app.panel_mut(0).selected = ["a.txt".to_owned()].into();
+    app.panel_mut(1).selected = ["c.txt".to_owned()].into();
+    app.active = 1;
+    app.run(&ctx, CommandId::CompareFilesInPanels);
+    assert_eq!(in_panels(&app), (file(&left, "a.txt"), file(&right, "c.txt")));
+    assert_eq!(app.diff_tabs, [true, true]);
+    close(&mut app);
+    app.active = 0;
+    app.panel_mut(1).selected.clear();
+    // One selected, and the file of that name in the other panel (in any case).
+    app.panel_mut(0).selected = ["same.txt".to_owned()].into();
+    app.run(&ctx, CommandId::CompareFilesInPanels);
+    assert_eq!(in_panels(&app), (file(&left, "same.txt"), file(&right, "Same.txt")));
+    close(&mut app);
+    // One selected with no file of its name there: the one under the other's cursor.
+    app.panel_mut(0).selected = ["a.txt".to_owned()].into();
+    app.run(&ctx, CommandId::CompareFilesInPanels);
+    assert_eq!(in_panels(&app), (file(&left, "a.txt"), file(&right, "c.txt")));
+    close(&mut app);
+    // Nothing selected: the file under the cursor, and the file of that name.
+    app.panel_mut(0).selected.clear();
+    assert!(app.panel_mut(0).select_name("same.txt"));
+    app.run(&ctx, CommandId::CompareFilesInPanels);
+    assert_eq!(in_panels(&app), (file(&left, "same.txt"), file(&right, "Same.txt")));
+    close(&mut app);
+    // Three selected, or a folder under the cursor: nothing opens.
+    app.panel_mut(0).selected = ["a.txt".to_owned(), "b.txt".to_owned(), "same.txt".to_owned()].into();
+    app.run(&ctx, CommandId::CompareFiles);
+    app.run(&ctx, CommandId::CompareFilesInPanels);
+    app.panel_mut(0).selected.clear();
+    assert!(app.panel_mut(0).select_name("b.txt"));
+    assert!(app.panel_mut(1).select_name("dir"));
+    app.run(&ctx, CommandId::CompareFiles);
+    app.run(&ctx, CommandId::CompareFilesInPanels);
+    assert!(app.diff.is_none());
+    assert_eq!(app.viewers.len(), 2);
+}
+
+#[test]
+fn shift_f3_compares_a_pair_of_files_in_the_panels() {
+    let before = tempfile::tempdir().unwrap();
+    let after = tempfile::tempdir().unwrap();
+    std::fs::write(before.path().join("both.txt"), "old\n").unwrap();
+    std::fs::write(after.path().join("both.txt"), "new\n").unwrap();
+    std::fs::write(after.path().join("only-right.txt"), "added\n").unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, before.path().to_str().unwrap().into(), None);
+    app.navigate(1, after.path().to_str().unwrap().into(), None);
+    finish_requests(&mut app);
+    app.toggle_compare();
+    let to = |app: &mut XcmdApp, name: &str| {
+        let row = app.panel(0).compare.as_ref().unwrap().pairs.find(name, false).unwrap() + 1;
+        app.panel_mut(0).set_cursor_row(row);
+        app.sync_compare();
+    };
+    to(&mut app, "both.txt");
+    app.run(&ctx, CommandId::QuickView);
+    let file = |d: &tempfile::TempDir| d.path().join("both.txt").to_str().unwrap().to_owned();
+    let targets = |app: &XcmdApp| {
+        app.diff.as_ref().map(|d| d.targets().map(|t| match t {
+            viewer::Target::File { path, .. } => path.clone(),
+            other => panic!("{other:?}"),
+        }))
+    };
+    assert_eq!(targets(&app), Some([file(&before), file(&after)]));
+    assert!(app.pane.is_none() && app.compare.is_some(), "compare mode goes on below it");
+    // Ctrl+U swaps the panels, and the files with them.
+    app.run(&ctx, CommandId::SwapPanels);
+    assert_eq!(targets(&app), Some([file(&after), file(&before)]));
+    app.run(&ctx, CommandId::SwapPanels);
+    assert_eq!(targets(&app), Some([file(&before), file(&after)]));
+    // Shift+F3 again closes it; a command that needs a list does too.
+    app.run(&ctx, CommandId::QuickView);
+    assert!(app.diff.is_none());
+    app.run(&ctx, CommandId::QuickView);
+    app.run(&ctx, CommandId::ShowPalette);
+    assert!(app.diff.is_some(), "the palette doesn't need a list");
+    app.palette.close();
+    app.run(&ctx, CommandId::Refresh);
+    assert!(app.diff.is_none());
+    // (Refreshing lists both folders again: back to the pair once they are.)
+    finish_requests(&mut app);
+    app.sync_compare();
+    to(&mut app, "both.txt");
+    // F3 (or its button): into a window.
+    app.run(&ctx, CommandId::QuickView);
+    assert!(app.diff.is_some());
+    app.diff_action(&ctx, viewer::Action::PopOut);
+    assert!(app.diff.is_none());
+    assert!(app.viewers.last().unwrap().compared_target().is_some());
+    // On a file on one side only: shown in the panels too, the other
+    // side empty, and compare mode goes on below it.
+    to(&mut app, "only-right.txt");
+    app.run(&ctx, CommandId::QuickView);
+    let sides = app.diff.as_ref().map(|d| d.targets().map(|t| t.clone()));
+    let only = after.path().join("only-right.txt").to_str().unwrap().to_owned();
+    assert!(matches!(&sides, Some([viewer::Target::Nothing, viewer::Target::File { path, .. }]) if *path == only), "{sides:?}");
+    assert!(app.pane.is_none() && app.compare.is_some());
+    app.run(&ctx, CommandId::QuickView);
+    assert!(app.diff.is_none() && app.compare.is_some(), "Shift+F3 again: back to compare mode");
+}
+
+#[test]
+fn compare_mode_lists_both_folders_as_one_and_moves_them_together() {
+    let (before, after) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let write = |d: &std::path::Path, name: &str, text: &str| std::fs::write(d.join(name), text).unwrap();
+    for d in [before.path(), after.path()] {
+        std::fs::create_dir(d.join("src")).unwrap();
+        write(d, "same.txt", "x");
+    }
+    std::fs::create_dir(after.path().join("docs")).unwrap();
+    write(before.path(), "gone.txt", "x");
+    write(after.path(), "new.txt", "x");
+    write(before.path(), "grew.txt", "x");
+    write(after.path(), "grew.txt", "xyz");
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    let (b, a) = (before.path().to_str().unwrap().to_owned(), after.path().to_str().unwrap().to_owned());
+    app.navigate(0, b, None);
+    app.navigate(1, a, None);
+    finish_requests(&mut app);
+    // As the plugin wrote them.
+    let (b, a) = (app.panel(0).listing.path.clone(), app.panel(1).listing.path.clone());
+    app.active = 0;
+    app.toggle_compare();
+    let shown = |app: &XcmdApp| -> Vec<String> {
+        let pairs = &app.panel(0).compare.as_ref().expect("compare mode").pairs;
+        pairs.items.iter().map(|p| format!("{}{}", p.state.marker(), p.name)).collect()
+    };
+    assert_eq!(shown(&app), ["+docs", "src", "−gone.txt", "~grew.txt", "+new.txt", "same.txt"]);
+    // Alt+↓ / Alt+↑: from one changed file to the next (folders and
+    // the same files passed by), not past the ends.
+    let at = |app: &XcmdApp| app.panel(app.active).pair_at(app.panel(app.active).cursor).map(|p| p.name.clone());
+    for name in ["gone.txt", "grew.txt", "new.txt", "new.txt"] {
+        app.run(&ctx, CommandId::NextChangedFile);
+        app.sync_compare();
+        assert_eq!(at(&app).as_deref(), Some(name));
+    }
+    app.run(&ctx, CommandId::PrevChangedFile);
+    app.sync_compare();
+    assert_eq!(at(&app).as_deref(), Some("grew.txt"));
+    assert_eq!(app.panel(1).cursor, app.panel(0).cursor, "both panels' cursors go there");
+    app.panel_mut(0).set_cursor_row(0);
+    app.sync_compare();
+    // Row for row: blank where a side has no item.
+    assert_eq!(app.panel(0).ui_len(), app.panel(1).ui_len());
+    let row = |app: &XcmdApp, name: &str, dir: bool| app.panel(0).compare.as_ref().unwrap().pairs.find(name, dir).unwrap() + 1;
+    let docs = row(&app, "docs", true);
+    assert!(app.panel(0).item(docs).is_none() && app.panel(1).item(docs).is_some());
+    assert!(app.panel(1).item(row(&app, "gone.txt", false)).is_none());
+    // One cursor.
+    app.panel_mut(0).move_cursor(Move::Down);
+    app.panel_mut(0).move_cursor(Move::Down);
+    app.sync_compare();
+    assert_eq!((app.panel(0).cursor, app.panel(1).cursor), (2, 2));
+
+    // A folder only on the right, entered from the left's blank row:
+    // both sides go there.
+    app.panel_mut(0).set_cursor_row(docs);
+    app.sync_compare();
+    app.open_at_cursor(0);
+    finish_requests(&mut app);
+    app.sync_compare();
+    assert!(app.compare.is_some());
+    assert!(app.panel(0).listing.missing, "not on the left");
+    assert!(app.panel(1).listing.path.ends_with("docs"));
+    assert!(app.panel(0).listing.path.ends_with("docs"));
+    // Up: both, with the cursor on the folder they came from.
+    app.go_up(1);
+    finish_requests(&mut app);
+    app.sync_compare();
+    assert_eq!((app.panel(0).listing.path.as_str(), app.panel(1).listing.path.as_str()), (b.as_str(), a.as_str()));
+    assert_eq!(app.panel(0).pair_at(app.panel(0).cursor).map(|p| p.name.as_str()), Some("docs"));
+    assert_eq!(app.panel(1).cursor, app.panel(0).cursor);
+
+    // Swapped panels: still comparing, the other way round.
+    app.run(&ctx, CommandId::SwapPanels);
+    app.sync_compare();
+    assert_eq!(shown(&app), ["−docs", "src", "+gone.txt", "~grew.txt", "−new.txt", "same.txt"]);
+    app.run(&ctx, CommandId::SwapPanels);
+    app.sync_compare();
+
+    // Only differences.
+    app.compare_command(CommandId::CompareOnlyDifferences);
+    assert_eq!(shown(&app), ["+docs", "−gone.txt", "~grew.txt", "+new.txt"]);
+    app.compare_command(CommandId::SelectDifferences);
+    assert!(app.panel(0).selected.contains("gone.txt") && app.panel(1).selected.contains("new.txt"));
+    assert!(!app.panel(0).selected.contains("grew.txt"), "same time, only the size differs");
+
+    // Up from the compared folders: compare mode ends, nobody moves.
+    app.go_up(0);
+    assert!(app.compare.is_none());
+    assert!(app.panel(0).compare.is_none() && app.panel(1).compare.is_none());
+    assert_eq!(app.panel(0).listing.path, b);
+
+    // Going elsewhere in a compared tab ends it too.
+    app.toggle_compare();
+    assert!(app.compare.is_some());
+    let sep = app.panel(0).sep.clone();
+    app.navigate(0, path::join(&b, "src", &sep), None);
+    assert!(app.compare.is_none());
+    finish_requests(&mut app);
+    // As does another tab.
+    app.navigate(0, b.clone(), None);
+    finish_requests(&mut app);
+    app.toggle_compare();
+    app.run(&ctx, CommandId::NewTab);
+    app.sync_compare();
+    assert!(app.compare.is_none());
+    assert!(app.sides[0].tabs.iter().all(|t| t.compare.is_none()));
+}
+
+#[test]
+fn compare_mode_sizes_both_sides_moves_through_history_and_creates_missing_folders() {
+    let (before, after) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for d in [before.path(), after.path()] {
+        std::fs::create_dir(d.join("src")).unwrap();
+    }
+    std::fs::write(before.path().join("src").join("a.rs"), "1").unwrap();
+    std::fs::write(after.path().join("src").join("a.rs"), "123").unwrap();
+    std::fs::create_dir(after.path().join("docs")).unwrap();
+    std::fs::write(after.path().join("docs").join("readme.md"), "hello").unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, before.path().to_str().unwrap().to_owned(), None);
+    app.navigate(1, after.path().to_str().unwrap().to_owned(), None);
+    finish_requests(&mut app);
+    let roots = [app.panel(0).listing.path.clone(), app.panel(1).listing.path.clone()];
+    app.active = 0;
+    app.toggle_compare();
+    let row = |app: &XcmdApp, name: &str| app.panel(0).compare.as_ref().unwrap().pairs.find(name, true).unwrap() + 1;
+
+    // Space on a pair of folders: their contents are compared, which
+    // also adds up both sides' sizes.
+    let src = row(&app, "src");
+    app.panel_mut(0).set_cursor_row(src);
+    app.sync_compare();
+    app.compare_contents(false);
+    finish_comparing(&mut app);
+    for s in 0..2 {
+        let size = app.panel(s).listing.row_by_name("src").and_then(|r| r.folder_size.clone());
+        assert!(size.is_some_and(|f| f.complete), "side {s}");
+    }
+    let pair = app.panel(0).pair_at(row(&app, "src")).unwrap();
+    assert!(pair.size_differs);
+    assert_eq!(pair.content, xcmd_core::compare::Content::Differ(1));
+    assert!(app.tasks().iter().all(|t| !matches!(t.id, TaskId::Compare(_))));
+
+    // Into docs (only on the right) and back up; then back again
+    // through the history: both sides, still comparing.
+    let docs = row(&app, "docs");
+    app.panel_mut(0).set_cursor_row(docs);
+    app.sync_compare();
+    app.open_at_cursor(0);
+    finish_requests(&mut app);
+    app.go_up(0);
+    finish_requests(&mut app);
+    app.sync_compare();
+    assert_eq!(app.panel(1).listing.path, roots[1]);
+    app.go_history(0, true);
+    finish_requests(&mut app);
+    app.sync_compare();
+    assert!(app.compare.is_some());
+    assert!(app.panel(0).listing.missing && app.panel(1).listing.path.ends_with("docs"));
+    app.go_history(1, false);
+    finish_requests(&mut app);
+    app.sync_compare();
+    assert!(app.compare.is_some());
+    assert_eq!([app.panel(0).listing.path.clone(), app.panel(1).listing.path.clone()], roots);
+    app.go_history(0, true);
+    finish_requests(&mut app);
+    app.sync_compare();
+
+    // F5 from the right into the left's missing docs: the dialog says
+    // the folder will be created, and Copy creates it first.
+    app.active = 1;
+    let readme = app.panel(1).compare.as_ref().unwrap().pairs.find("readme.md", false).unwrap() + 1;
+    app.panel_mut(1).set_cursor_row(readme);
+    app.sync_compare();
+    app.start_transfer(&ctx, Op::Copy, false);
+    assert_eq!(app.ops.len(), 1);
+    app.sync_compare();
+    let missing = app.panel(0).listing.path.clone();
+    assert_eq!(app.ops[0].dlg.dest.as_ref().unwrap().creates.as_deref(), Some(missing.as_str()));
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert_eq!(std::fs::read_to_string(before.path().join("docs").join("readme.md")).unwrap(), "hello");
+    assert!(app.ops.is_empty());
+    app.sync_compare();
+    assert!(!app.panel(0).listing.missing);
+
+    // History out of the compared folders: compare mode ends first.
+    for _ in 0..4 {
+        app.go_history(0, true);
+        finish_requests(&mut app);
+        app.sync_compare();
+    }
+    assert!(app.compare.is_none());
+}
+
+/// Waits for compare mode's comparisons of contents, taking their
+/// results as frames do.
+fn finish_comparing(app: &mut XcmdApp) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.compare_busy() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        app.sync_compare();
+    }
+    assert!(!app.compare_busy(), "comparing contents did not finish");
+    app.sync_compare();
+    for s in 0..2 {
+        app.panel_mut(s).refresh(); // (as the next frame does)
+    }
+    app.sync_compare();
+}
+
+#[test]
+fn compare_mode_compares_contents() {
+    // Copies whose times differ, an edited file of the same size and
+    // time, and two folders differing deep down.
+    let (before, after) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for d in [before.path(), after.path()] {
+        std::fs::create_dir_all(d.join("tree").join("deep")).unwrap();
+        std::fs::write(d.join("tree").join("same.txt"), "same").unwrap();
+        std::fs::create_dir(d.join("copy")).unwrap();
+        std::fs::write(d.join("copy").join("x.txt"), "x").unwrap();
+    }
+    std::fs::write(before.path().join("tree").join("deep").join("d.txt"), "old").unwrap();
+    std::fs::write(after.path().join("tree").join("deep").join("d.txt"), "new").unwrap();
+    std::fs::write(before.path().join("copied.bin"), "abcdef").unwrap();
+    std::fs::write(after.path().join("copied.bin"), "abcdef").unwrap();
+    std::fs::write(before.path().join("edited.bin"), "abcdef").unwrap();
+    std::fs::write(after.path().join("edited.bin"), "abcxef").unwrap();
+    std::fs::write(before.path().join("grew.bin"), "a").unwrap();
+    std::fs::write(after.path().join("grew.bin"), "ab").unwrap();
+    let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    std::fs::File::options().write(true).open(before.path().join("copied.bin")).unwrap().set_modified(old).unwrap();
+    for f in ["edited.bin"] {
+        let t = std::fs::metadata(before.path().join(f)).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(after.path().join(f)).unwrap().set_modified(t).unwrap();
+    }
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, before.path().to_str().unwrap().to_owned(), None);
+    app.navigate(1, after.path().to_str().unwrap().to_owned(), None);
+    finish_requests(&mut app);
+    app.active = 0;
+    app.toggle_compare();
+    let pair = |app: &XcmdApp, name: &str| {
+        let pairs = &app.panel(0).compare.as_ref().unwrap().pairs;
+        pairs.items.iter().find(|p| p.name == name).unwrap().clone()
+    };
+    use xcmd_core::compare::{Content, State};
+    assert_eq!(pair(&app, "copied.bin").state, State::Changed, "times differ");
+    assert_eq!(pair(&app, "edited.bin").state, State::Same, "same size and time");
+
+    // Alt+Shift+Enter with nothing selected: every pair on both sides.
+    app.compare_contents(true);
+    finish_comparing(&mut app);
+    let found = |app: &XcmdApp, name: &str| {
+        let p = pair(app, name);
+        (p.state, p.content)
+    };
+    assert_eq!(found(&app, "copied.bin"), (State::Same, Content::Same), "the same bytes: the same");
+    assert!(pair(&app, "copied.bin").time_differs, "(its time still shows as different)");
+    assert_eq!(found(&app, "edited.bin"), (State::Changed, Content::Differ(1)));
+    assert_eq!(found(&app, "grew.bin"), (State::Changed, Content::Differ(1)), "by size, unread");
+    assert_eq!(found(&app, "tree"), (State::Changed, Content::Differ(1)), "deep/d.txt");
+    assert_eq!(found(&app, "copy"), (State::Same, Content::Same));
+    assert!(app.panel(0).listing.row_by_name("tree").and_then(|r| r.folder_size.clone()).is_some_and(|f| f.complete && f.files == 2));
+
+    // Into a compared folder and back: still known. Ctrl+R forgets.
+    let tree = app.panel(0).compare.as_ref().unwrap().pairs.find("tree", true).unwrap() + 1;
+    app.panel_mut(0).set_cursor_row(tree);
+    app.sync_compare();
+    app.open_at_cursor(0);
+    finish_requests(&mut app);
+    app.go_up(0);
+    finish_requests(&mut app);
+    app.sync_compare();
+    assert_eq!(pair(&app, "tree").content, Content::Differ(1));
+    app.compare_refresh();
+    finish_requests(&mut app);
+    app.sync_compare();
+    assert_eq!(pair(&app, "tree").content, Content::Unknown);
+}
+
+#[test]
+fn compare_mode_goes_on_in_the_parents_of_folders_of_the_same_name() {
+    // Two copies of a tree: …/x/proj and …/y/proj.
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for d in [one.path(), two.path()] {
+        std::fs::create_dir_all(d.join("proj").join("src")).unwrap();
+    }
+    std::fs::write(one.path().join("only-here.txt"), "x").unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, one.path().join("proj").to_str().unwrap().to_owned(), None);
+    app.navigate(1, two.path().join("proj").to_str().unwrap().to_owned(), None);
+    finish_requests(&mut app);
+    let parents = [0, 1].map(|s| app.panel(s).listing.parent.clone().unwrap());
+    app.toggle_compare();
+    // Up from proj and proj: their parents, with the cursor on proj.
+    app.go_up(0);
+    finish_requests(&mut app);
+    app.sync_compare();
+    assert!(app.compare.is_some());
+    assert_eq!([app.panel(0).listing.path.clone(), app.panel(1).listing.path.clone()], parents);
+    assert_eq!(app.panel(0).pair_at(app.panel(0).cursor).map(|p| (p.name.as_str(), p.is_dir)), Some(("proj", true)));
+    let pairs = &app.panel(0).compare.as_ref().unwrap().pairs;
+    assert_eq!(pairs.counts.deleted, 1, "only-here.txt");
+    // Into proj and back out: still compared, from the parents now.
+    app.open_at_cursor(0);
+    finish_requests(&mut app);
+    app.go_up(0);
+    finish_requests(&mut app);
+    app.sync_compare();
+    assert!(app.compare.is_some());
+    assert_eq!(app.panel(1).listing.path, parents[1]);
+    // The temporary folders' names differ: up from there ends it, in place.
+    app.go_up(0);
+    assert!(app.compare.is_none());
+    assert_eq!(app.panel(0).listing.path, parents[0]);
+}
