@@ -1864,7 +1864,21 @@ file also GZ and XZ, which hold just that file and keep its whole name
 (`notes.txt.gz`). Choosing a format changes the name's extension, and typing
 an extension chooses the format. The formats are what the plugins say they
 can make: the first time, the window asks them, which takes a moment, and
-starts with ZIP if a plugin makes it. **Compression** is Store,
+starts with ZIP if a plugin makes it.
+
+If an archive of that name is already there, the line under the form says
+so (`“site.zip” is there: the items are added to it`) and the button reads
+**Add**: the items are added to it, with the same choices, and what it
+holds stays. Names it already has are refused before anything is read
+(`Already in the archive: docs, notes.txt`), as `F5` into an open archive
+replaces nothing; folders that items only pass through (Keep their
+folders) merge with those there. If the archive was changed meanwhile,
+nothing is written. A GZ or XZ holds one file, so nothing can be added to
+one. Whether it's there is known while you type for local folders and for
+folders a tab shows; elsewhere it's found when packing starts, and the
+archive is then refused as already there.
+
+**Compression** is Store,
 Fast, Normal (the default) or Best, as far as the format has them (TAR has
 none, GZ and XZ have no Store); in a ZIP, files that don't get smaller are
 stored as they are. For a single folder, **Without the top folder**
@@ -1896,7 +1910,7 @@ local files on Linux and macOS their permissions. The archive is written
 in a temporary file first, so packing needs temporary space for the items
 and the archive, and nothing appears at the destination until it is
 complete: Stop (or `Esc`) leaves nothing behind, and an existing file of
-that name is never replaced. While it runs, the window counts the items,
+that name is never replaced (only added to, as above). While it runs, the window counts the items,
 then shows how many files and bytes have been read and which file, then
 "Writing the archive…" while the plugin compresses (it can't say how far
 along it is). When it is done, the panels showing the

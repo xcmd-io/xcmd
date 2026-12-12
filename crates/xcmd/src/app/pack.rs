@@ -17,9 +17,10 @@ use eframe::egui;
 use xcmd_core::host::PluginHost;
 use xcmd_core::path;
 use xcmd_core::search::Query;
+use xcmd_core::view::source::PluginFile;
 use xcmd_protocol::{code, op, ContainerOptions, NameRules, Response};
 
-use crate::container_writeback::{Edit, Pack, PackProgress};
+use crate::container_writeback::{Edit, Layer, Pack, PackProgress};
 use crate::op_dlg::{Destination, Level, Op, OpDialog, PackForm, PackFormat, Several, Stage, TRANSFER_WIDTH};
 
 use super::{op_groups, OpenOp, Pending, XcmdApp};
@@ -132,8 +133,9 @@ pub(super) fn pack_formats(formats: Vec<crate::containers::Format>) -> Vec<PackF
 
 /// Judges Pack's destination: folder `to`, archive `name`, which must end
 /// with one of `extensions` (and whether each holds one file; None while
-/// the plugins are asked); `one_file`: a single file is packed. Ok with a
-/// preview, or what's wrong.
+/// the plugins are asked); `one_file`: a single file is packed; `there`:
+/// a file of that name is there already (the items are added to it). Ok
+/// with a preview, or what's wrong.
 pub(super) fn check(
     rules: &NameRules,
     empty_root: bool,
@@ -141,6 +143,7 @@ pub(super) fn check(
     name: Option<&str>,
     extensions: Option<&[(String, bool)]>,
     one_file: bool,
+    there: bool,
 ) -> Result<Option<String>, String> {
     let Some(extensions) = extensions else {
         return Err("Asking the plugins which archives they can make…".to_owned());
@@ -169,8 +172,33 @@ pub(super) fn check(
         Some((ext, true)) if !one_file => Err(format!(
             "A .{ext} archive holds one file; choose another format for these items"
         )),
+        // One file in it: nothing can be added.
+        Some((_, true)) if there => Err(format!("“{name}” already exists")),
+        Some(_) if there => Ok(Some(format!("“{name}” is there: the items are added to it"))),
         Some(_) => Ok(None),
     }
+}
+
+/// Is archive `name` already in folder `to` of a plugin (`local`: the local
+/// files; `panels`: tabs, which show what's in a folder of `plugin`)? The
+/// disk says for local files, elsewhere a tab showing that folder does;
+/// None if neither can (it's taken as new, and refused if there after all).
+pub(super) fn archive_there<'a>(
+    local: bool,
+    mut panels: impl Iterator<Item = &'a crate::panel::Panel>,
+    plugin: usize,
+    to: &str,
+    name: &str,
+) -> Option<bool> {
+    if name.is_empty() {
+        return Some(false);
+    }
+    if local {
+        return Some(std::path::Path::new(to).join(name).is_file());
+    }
+    panels
+        .find(|p| p.plugin == plugin && p.listing.path == to && !p.in_search() && !p.listing.is_loading() && !p.listing.missing)
+        .map(|p| p.listing.row_by_name(name).is_some_and(|row| !row.entry.is_dir()))
 }
 
 /// An `io::Error` of the worker as the protocol's error code.
@@ -353,6 +381,7 @@ impl XcmdApp {
             .collect();
         let flatten = form.flatten && matches!(&items[..], [(_, _, true)]);
         let level = form.effective_level();
+        let adding = form.adding;
         let (uid, dir, plugin) = (o.uid, o.dir.clone(), o.plugin);
         let Some(format) = form.format() else {
             return self.ops[k].dlg.refused("No plugin can make archives".into());
@@ -387,8 +416,19 @@ impl XcmdApp {
                         levels[0].clone()
                     }
                 });
-                let empty = tempfile::NamedTempFile::new()?;
-                let provider = PluginHost::spawn_with_snapshot(command, empty, Arc::new(|| {}))?;
+                // Into an existing archive: the archive as it is now, and
+                // how to tell it was changed meanwhile (then nothing is
+                // written).
+                let (snapshot, revision) = if !adding {
+                    (tempfile::NamedTempFile::new()?, String::new())
+                } else if destination.info.local {
+                    (xcmd_core::mount::local_snapshot(std::path::Path::new(&archive), &worker_cancelled)?, "local".to_owned())
+                } else {
+                    let mut file = PluginFile::open(destination.clone(), archive.clone(), worker_cancelled.clone())?;
+                    let revision = file.revision().to_owned();
+                    (xcmd_core::mount::snapshot(&mut file, &worker_cancelled)?, revision)
+                };
+                let provider = PluginHost::spawn_with_snapshot(command, snapshot, Arc::new(|| {}))?;
                 // How reading the items goes, for the window.
                 let (progress_tx, progress_waker) = (tx.clone(), waker.clone());
                 let progress: Arc<dyn Fn(PackProgress) + Send + Sync> = Arc::new(move |read: PackProgress| {
@@ -416,8 +456,16 @@ impl XcmdApp {
                         flatten,
                         keep_folders,
                         progress: Some(progress),
+                        adding,
                     },
                 };
+                if adding {
+                    let provider = Arc::new(provider);
+                    let layer = Layer { snapshot: provider.snapshot(worker_cancelled.clone())?, host: provider, inner: None };
+                    crate::container_writeback::commit(vec![layer], edit, destination, &archive, &revision, worker_cancelled.clone())
+                        .map_err(|failure| failure.error)?;
+                    return Ok(0);
+                }
                 crate::container_writeback::create(Arc::new(provider), edit, destination, &archive, &worker_cancelled)
             })();
             let response = match result {
@@ -462,6 +510,7 @@ impl XcmdApp {
         let names = o.names.clone();
         let sep = o.sep.clone();
         let left_out = o.dlg.pack.as_ref().map(|p| p.left_out.lock().map(|l| l.clone()).unwrap_or_default()).unwrap_or_default();
+        let added = o.dlg.pack.as_ref().is_some_and(|p| p.adding);
         match error {
             None => {
                 self.ops.remove(k);
@@ -479,9 +528,11 @@ impl XcmdApp {
                 for (si, ti) in showing {
                     self.navigate_tab(si, ti, folder.clone(), Some(name.clone()));
                 }
-                let packed = match &names[..] {
-                    [one] => format!("Packed “{}” into “{name}”", path::file_name(one, &sep)),
-                    _ => format!("Packed {} items into “{name}”", names.len()),
+                let packed = match (&names[..], added) {
+                    ([one], false) => format!("Packed “{}” into “{name}”", path::file_name(one, &sep)),
+                    (_, false) => format!("Packed {} items into “{name}”", names.len()),
+                    ([one], true) => format!("Added “{}” to “{name}”", path::file_name(one, &sep)),
+                    (_, true) => format!("Added {} items to “{name}”", names.len()),
                 };
                 self.toast(match left_out_note(&left_out) {
                     Some(note) => format!("{packed}; {note}"),
@@ -633,19 +684,22 @@ mod tests {
         let zip: &[(String, bool)] = &[("zip".to_owned(), false)];
         let all: &[(String, bool)] = &[("zip".to_owned(), false), ("tar.gz".to_owned(), false), ("gz".to_owned(), true)];
         let (zip, all) = (Some(zip), Some(all));
-        assert_eq!(check(&rules, false, "/tmp", Some("a.zip"), zip, false), Ok(None));
-        assert_eq!(check(&rules, false, "/tmp", Some("A.ZIP"), zip, false), Ok(None));
-        assert!(check(&rules, false, "", Some("a.zip"), zip, false).is_err());
-        assert_eq!(check(&rules, true, "", Some("a.zip"), zip, false), Ok(None));
-        assert!(check(&rules, false, "/tmp", Some("a.7z"), all, false).unwrap_err().contains(".zip, .tar.gz, .gz"));
-        assert!(check(&rules, false, "/tmp", Some(".zip"), zip, false).is_err());
-        assert!(check(&rules, false, "/tmp", Some("  "), zip, false).is_err());
-        assert!(check(&rules, false, "/tmp", Some("a/b.zip"), zip, false).is_err());
-        assert_eq!(check(&rules, false, "/tmp", Some("a.tar.gz"), all, false), Ok(None), "tar.gz, not gz");
-        assert!(check(&rules, false, "/tmp", Some("a.gz"), all, false).is_err(), "several items");
-        assert_eq!(check(&rules, false, "/tmp", Some("a.txt.gz"), all, true), Ok(None));
+        assert_eq!(check(&rules, false, "/tmp", Some("a.zip"), zip, false, false), Ok(None));
+        assert_eq!(check(&rules, false, "/tmp", Some("A.ZIP"), zip, false, false), Ok(None));
+        assert!(check(&rules, false, "", Some("a.zip"), zip, false, false).is_err());
+        assert_eq!(check(&rules, true, "", Some("a.zip"), zip, false, false), Ok(None));
+        assert!(check(&rules, false, "/tmp", Some("a.7z"), all, false, false).unwrap_err().contains(".zip, .tar.gz, .gz"));
+        assert!(check(&rules, false, "/tmp", Some(".zip"), zip, false, false).is_err());
+        assert!(check(&rules, false, "/tmp", Some("  "), zip, false, false).is_err());
+        assert!(check(&rules, false, "/tmp", Some("a/b.zip"), zip, false, false).is_err());
+        assert_eq!(check(&rules, false, "/tmp", Some("a.tar.gz"), all, false, false), Ok(None), "tar.gz, not gz");
+        assert!(check(&rules, false, "/tmp", Some("a.gz"), all, false, false).is_err(), "several items");
+        assert_eq!(check(&rules, false, "/tmp", Some("a.txt.gz"), all, true, false), Ok(None));
         // While the plugins are asked, and when none makes archives.
-        assert!(check(&rules, false, "/tmp", Some("a.zip"), None, false).unwrap_err().contains("Asking"));
-        assert_eq!(check(&rules, false, "/tmp", Some("a.zip"), Some(&[][..]), false), Err("No plugin can make archives".to_owned()));
+        assert!(check(&rules, false, "/tmp", Some("a.zip"), None, false, false).unwrap_err().contains("Asking"));
+        assert_eq!(check(&rules, false, "/tmp", Some("a.zip"), Some(&[][..]), false, false), Err("No plugin can make archives".to_owned()));
+        // There already: added to, unless it holds one file.
+        assert_eq!(check(&rules, false, "/tmp", Some("a.zip"), zip, false, true), Ok(Some("“a.zip” is there: the items are added to it".to_owned())));
+        assert_eq!(check(&rules, false, "/tmp", Some("a.txt.gz"), all, true, true), Err("“a.txt.gz” already exists".to_owned()));
     }
 }

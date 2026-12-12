@@ -265,6 +265,9 @@ pub struct PackForm {
     pub skip: String,
     /// A folder is among the items (Skip is offered only then).
     pub has_folders: bool,
+    /// The archive named is there already: the items are added to it (the
+    /// button says Add). Set by the app as the name is typed.
+    pub adding: bool,
     /// Skip's line is open (it starts closed, saying what is set).
     skip_open: bool,
     /// After packing: the names Skip left out (folders with all they
@@ -332,6 +335,7 @@ impl PackForm {
             skip_focus: false,
             skip_line_focus: false,
             has_folders: true,
+            adding: false,
             skip_open: false,
             left_out: Default::default(),
         };
@@ -882,7 +886,8 @@ impl OpDialog {
         check: &impl Fn(&str, Option<&str>) -> Check,
     ) -> Option<OpAction> {
         let ctx = ui.ctx().clone();
-        let verb = self.op.verb();
+        // Into an archive that is there: Add, not Pack.
+        let verb = if self.pack.as_ref().is_some_and(|p| p.adding) { "Add" } else { self.op.verb() };
         let this = match &self.several {
             Some(s) if self.op == Op::Extract => format!("these {} archives", s.files),
             Some(s) => format!("these {}", s.what()),

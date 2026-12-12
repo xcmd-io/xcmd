@@ -2534,6 +2534,69 @@ fn alt_f9_extracts_into_the_other_panel_with_the_cursor_on_the_result() {
 }
 
 #[test]
+fn alt_f5_adds_to_an_archive_that_is_there_and_refuses_names_it_has() {
+    let temp = tempfile::tempdir().unwrap();
+    let (from, to) = (temp.path().join("from"), temp.path().join("to"));
+    std::fs::create_dir_all(from.join("docs")).unwrap();
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::write(from.join("notes.txt"), b"n").unwrap();
+    std::fs::write(from.join("docs").join("a.txt"), b"a").unwrap();
+    std::fs::write(to.join("site.zip"), zip_data(&[("index.html", b"<p>")])).unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, from.to_str().unwrap().into(), None);
+    app.navigate(1, to.to_str().unwrap().into(), None);
+    finish_requests(&mut app);
+    let to_dir = app.panel(1).listing.path.clone();
+    let panels = app.sides.iter().flat_map(|side| side.tabs.iter());
+    assert_eq!(pack::archive_there(true, panels, LOCAL, &to_dir, "site.zip"), Some(true));
+    assert_eq!(pack::archive_there(true, std::iter::empty(), LOCAL, &to_dir, "other.zip"), Some(false));
+    // Not local: a tab showing the folder says.
+    let panels = app.sides.iter().flat_map(|side| side.tabs.iter());
+    assert_eq!(pack::archive_there(false, panels, LOCAL, &to_dir, "site.zip"), Some(true));
+    assert_eq!(pack::archive_there(false, std::iter::empty(), LOCAL, &to_dir, "site.zip"), None);
+
+    let pack_into_site = |app: &mut XcmdApp| {
+        app.panel_mut(0).selected = ["docs", "notes.txt"].map(String::from).into();
+        app.active = 0;
+        app.start_pack(&ctx);
+        assert_eq!(app.ops.len(), 1);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.ops[0].dlg.pack.as_ref().unwrap().loading() {
+            assert!(Instant::now() < deadline, "the plugins didn't say what they make");
+            app.receive_pack_formats();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let o = &mut app.ops[0];
+        o.dlg.dest.as_mut().unwrap().name = Some("site.zip".into());
+        let pack = o.dlg.pack.as_mut().unwrap();
+        pack.typed("site.zip");
+        pack.adding = true; // as the window finds it there
+        app.op_action(0, OpAction::Start);
+        finish_requests(app);
+    };
+    let entries = || {
+        let mut paths: Vec<String> = xcmd_plugin_zip::open(std::fs::File::open(to.join("site.zip")).unwrap()).unwrap()
+            .entries().filter(|e| !e.directory).map(|e| e.path.clone()).collect();
+        paths.sort();
+        paths
+    };
+
+    pack_into_site(&mut app);
+    assert!(app.ops.is_empty(), "done");
+    assert_eq!(app.toast.as_ref().unwrap().0, "Added 2 items to “site.zip”");
+    assert_eq!(entries(), ["docs/a.txt", "index.html", "notes.txt"]);
+
+    // Again: they're there now; nothing is added, and the window says why.
+    pack_into_site(&mut app);
+    assert_eq!(app.ops.len(), 1);
+    let error = app.ops[0].dlg.dest.as_ref().unwrap().error.clone().unwrap_or_default();
+    assert_eq!(error, "Already in the archive: docs, notes.txt");
+    assert_eq!(entries(), ["docs/a.txt", "index.html", "notes.txt"]);
+}
+
+#[test]
 fn mounts_local_and_nested_zip_sources() {
     let inner = zip_data(&[("file.txt", b"nested")]);
     let outer = zip_data(&[("inner.zip", &inner)]);

@@ -187,6 +187,15 @@ impl XcmdApp {
                 ((!p.loading()).then(|| p.extensions()), p.single_file(), p.clash())
             });
             let transfer_clash = o.dlg.clash();
+            // Pack: is the archive named there already (then it's added to)?
+            let pack_there = (op == Op::Pack).then(|| {
+                let (to, name) = o.dlg.dest.as_ref().map_or((String::new(), String::new()), |d| {
+                    (d.dir.trim().to_owned(), d.name.as_deref().unwrap_or_default().trim().to_owned())
+                });
+                let local = destination.is_some_and(|h| h.info.local);
+                let panels = self.sides.iter().flat_map(|side| side.tabs.iter());
+                pack::archive_there(local, panels, o.destination_plugin, &to, &name) == Some(true)
+            }) == Some(true);
             let extract_preview = o.dlg.extract.as_ref().map(|e| e.preview());
             let check = |to: &str, name: Option<&str>| {
                 if op == Op::Extract {
@@ -196,7 +205,7 @@ impl XcmdApp {
                     return Ok(extract_preview.clone());
                 }
                 if op == Op::Pack {
-                    let preview = pack::check(&rules, empty_root, to, name, pack_extensions.as_deref(), pack_one_file)?;
+                    let preview = pack::check(&rules, empty_root, to, name, pack_extensions.as_deref(), pack_one_file, pack_there)?;
                     return pack_clash.clone().map_or(Ok(preview), Err);
                 }
                 if let Some(clash) = &transfer_clash {
@@ -229,6 +238,9 @@ impl XcmdApp {
                     transfer_check(op, &rules, sep, dir, names, folders, to, name, empty_root)
                 }
             };
+            if let Some(pack) = &mut o.dlg.pack {
+                pack.adding = pack_there && !pack.format().is_some_and(|f| f.one_file);
+            }
             let dlg = &mut o.dlg;
             let shown = o.win.show(ctx, &env, |ui, own_window| dlg.ui(ui, theme, own_window, check));
             let action = if shown.close_requested {

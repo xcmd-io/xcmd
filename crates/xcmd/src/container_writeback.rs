@@ -61,6 +61,10 @@ pub struct Pack {
     /// Told how reading the items goes (at most every 100 ms, and once
     /// they are all read); nothing is said while they are counted.
     pub progress: Option<Arc<dyn Fn(PackProgress) + Send + Sync>>,
+    /// Into an existing archive (the layer's snapshot): items already in it
+    /// are refused before anything is read, naming them; folders the items
+    /// only pass through (`keep_folders`) merge with those there.
+    pub adding: bool,
 }
 
 /// How far packing has read the items: `done` of `total` files, `bytes` of
@@ -92,6 +96,26 @@ fn make_folder(host: &Arc<PluginHost>, folder: &str, changes: &mut Vec<Container
         changes.push(ContainerChange::Mkdir { path: folder.to_owned(), parents: true, meta: EntryMeta::default() });
     }
     Ok(())
+}
+
+/// Which of `paths` (`a/b.rs`) the archive `host` shows already has; a
+/// folder it can't list (not there) has none of them.
+fn already_there(host: &Arc<PluginHost>, paths: &[&str], cancelled: &AtomicBool) -> io::Result<Vec<String>> {
+    let mut listed: std::collections::HashMap<&str, std::collections::HashSet<String>> = std::collections::HashMap::new();
+    let mut there = Vec::new();
+    for path in paths {
+        check(cancelled)?;
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let names = listed.entry(parent).or_insert_with(|| {
+            xcmd_core::cross_transfer::list(host, &format!("/{parent}"), cancelled)
+                .map(|entries| entries.into_iter().map(|entry| entry.name).collect())
+                .unwrap_or_default()
+        });
+        if names.contains(name) {
+            there.push((*path).to_owned());
+        }
+    }
+    Ok(there)
 }
 
 /// The folders that items going to `destinations` (`a/b/c.rs`) are in,
@@ -225,6 +249,29 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
             }
             walked.push((root, entries));
         }
+        // Into an existing archive: nothing that is already there (as F5
+        // into an archive replaces nothing).
+        if pack.is_some_and(|pack| pack.adding) {
+            let folders: std::collections::HashSet<&str> = walked.iter()
+                .flat_map(|(_, entries)| entries)
+                .filter(|entry| entry.directory)
+                .map(|entry| entry.destination.as_str())
+                .collect();
+            let tops: Vec<&str> = walked.iter()
+                .flat_map(|(_, entries)| entries)
+                .map(|entry| entry.destination.as_str())
+                .filter(|to| to.rsplit_once('/').is_none_or(|(parent, _)| !folders.contains(parent)))
+                .collect();
+            let there = already_there(&layers[0].host, &tops, cancelled)?;
+            if !there.is_empty() {
+                const SHOWN: usize = 3;
+                let mut names = there.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
+                if there.len() > SHOWN {
+                    names.push_str(&format!(" and {} more", there.len() - SHOWN));
+                }
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("Already in the archive: {names}")));
+            }
+        }
         let report = pack.and_then(|pack| pack.progress.clone());
         let files = || walked.iter().flat_map(|(_, entries)| entries).filter(|entry| !entry.directory);
         let mut read = PackProgress {
@@ -327,7 +374,11 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
                         if pack.keep_folders {
                             let destinations: Vec<&str> = items.iter().map(|(_, to, _)| to.as_str()).collect();
                             for folder in folders_on_the_way(&destinations) {
-                                changes.push(ContainerChange::Mkdir { path: folder, parents: true, meta: EntryMeta::default() });
+                                if pack.adding {
+                                    make_folder(&layer.host, &folder, &mut changes, cancelled)?;
+                                } else {
+                                    changes.push(ContainerChange::Mkdir { path: folder, parents: true, meta: EntryMeta::default() });
+                                }
                             }
                         }
                     }
@@ -703,6 +754,7 @@ mod tests {
             flatten: false,
             keep_folders: false,
             progress: Some(Arc::new(move |read| told.lock().unwrap().push(read))),
+            adding: false,
         };
         let items = vec![(root.to_str().unwrap().to_owned(), "src".to_owned(), true)];
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -719,6 +771,62 @@ mod tests {
         assert_eq!((first.done, first.total, first.bytes, first.total_bytes), (0, 2, 0, 8));
         let last = seen.last().unwrap();
         assert_eq!(*last, PackProgress { done: 2, total: 2, bytes: 8, total_bytes: 8, current: None });
+    }
+
+    /// The real local plugin, as the source of what is packed.
+    fn local_files() -> Arc<PluginHost> {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+        command.env("XCMD_TEST_PLUGIN", "local-files");
+        Arc::new(PluginHost::spawn(command, Arc::new(|| {})).unwrap())
+    }
+
+    #[test]
+    fn adds_to_an_existing_archive_refusing_what_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("src");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.txt"), b"hello").unwrap();
+        std::fs::write(root.join("sub").join("b.txt"), b"abc").unwrap();
+        std::fs::write(dir.path().join("new.txt"), b"new").unwrap();
+        let pack = |keep_folders| Pack {
+            options: ContainerOptions::default(),
+            skip: None,
+            left_out: Default::default(),
+            flatten: false,
+            keep_folders,
+            progress: None,
+            adding: true,
+        };
+        let names = |archive: &NamedTempFile| {
+            let mut paths: Vec<String> = xcmd_plugin_zip::open(archive.reopen().unwrap()).unwrap()
+                .entries().filter(|e| !e.directory).map(|e| e.path.clone()).collect();
+            paths.sort();
+            paths
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let folder = vec![(root.to_str().unwrap().to_owned(), "src".to_owned(), true)];
+
+        // Added next to what the archive holds.
+        let existing = archive("old.txt", b"old");
+        let layer = layer_as(&mut existing.reopen().unwrap(), None, "zip-fixture", None);
+        let edit = Edit::Pack { source: local_files(), items: folder.clone(), pack: pack(false) };
+        let added = prepare(vec![layer], edit, &cancelled).unwrap().remove(0);
+        assert_eq!(names(&added), ["old.txt", "src/a.txt", "src/sub/b.txt"]);
+
+        // Again: src is there now, so nothing is added, and it says so.
+        let layer = layer_as(&mut added.reopen().unwrap(), None, "zip-fixture", None);
+        let edit = Edit::Pack { source: local_files(), items: folder, pack: pack(false) };
+        let error = prepare(vec![layer], edit, &cancelled).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(error.to_string(), "Already in the archive: src");
+
+        // Keeping its folders, a file goes into the src that is there.
+        let file = vec![(dir.path().join("new.txt").to_str().unwrap().to_owned(), "src/new.txt".to_owned(), false)];
+        let layer = layer_as(&mut added.reopen().unwrap(), None, "zip-fixture", None);
+        let edit = Edit::Pack { source: local_files(), items: file, pack: pack(true) };
+        let again = prepare(vec![layer], edit, &cancelled).unwrap().remove(0);
+        assert_eq!(names(&again), ["old.txt", "src/a.txt", "src/new.txt", "src/sub/b.txt"]);
     }
 
     #[test]
