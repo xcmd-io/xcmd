@@ -3612,6 +3612,21 @@ impl eframe::App for XcmdApp {
             match a {
                 TabAction::Activate(t) => self.activate_tab(i, t),
                 TabAction::Close(t) => self.close_tab(i, t),
+                TabAction::Reopen => self.reopen_tab(),
+                TabAction::MoveLeft(t) => {
+                    if t > 0 {
+                        self.move_tab(i, t, i, t - 1);
+                    }
+                }
+                TabAction::MoveRight(t) => {
+                    if t + 1 < self.sides[i].tabs.len() {
+                        self.move_tab(i, t, i, t + 1);
+                    }
+                }
+                TabAction::MoveTabToOther(t) => {
+                    let to = self.sides[1 - i].current + 1;
+                    self.move_tab(i, t, 1 - i, to);
+                }
                 TabAction::Move { from, to } => self.move_tab(i, from, i, to),
                 TabAction::MoveToOther { from, to } => self.move_tab(i, from, 1 - i, to),
                 TabAction::New => {
@@ -3664,6 +3679,10 @@ impl eframe::App for XcmdApp {
                 PanelAction::Activate => {
                     self.active = i;
                     self.open_at_cursor(i);
+                }
+                PanelAction::Command(command) => {
+                    self.active = i;
+                    self.run(ctx, command);
                 }
                 PanelAction::OpenInNewTab { switch } => {
                     self.active = i;

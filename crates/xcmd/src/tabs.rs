@@ -164,6 +164,10 @@ pub enum TabAction {
     Activate(usize),
     Close(usize),
     New,
+    Reopen,
+    MoveLeft(usize),
+    MoveRight(usize),
+    MoveTabToOther(usize),
     /// Dragged to another place in the strip; `to` is its position afterwards.
     Move { from: usize, to: usize },
     /// Dragged into the other panel's strip, to position `to` there.
@@ -761,6 +765,37 @@ fn tab(
     } else if resp.clicked() {
         actions.push(TabAction::Activate(i));
     }
+    if resp.secondary_clicked() {
+        actions.push(TabAction::Activate(i));
+    }
+    resp.context_menu(|ui| crate::menu_keys::keyboard(ui, |ui| {
+        ui.set_min_width(190.0);
+        if ui.button("New tab").clicked() {
+            actions.push(TabAction::New);
+            ui.close();
+        }
+        if closable && ui.button("Close tab").clicked() {
+            actions.push(TabAction::Close(i));
+            ui.close();
+        }
+        if ui.button("Reopen closed tab").clicked() {
+            actions.push(TabAction::Reopen);
+            ui.close();
+        }
+        ui.separator();
+        if i > 0 && ui.button("Move tab left").clicked() {
+            actions.push(TabAction::MoveLeft(i));
+            ui.close();
+        }
+        if i + 1 < count && ui.button("Move tab right").clicked() {
+            actions.push(TabAction::MoveRight(i));
+            ui.close();
+        }
+        if ui.button("Move tab to other panel").clicked() {
+            actions.push(TabAction::MoveTabToOther(i));
+            ui.close();
+        }
+    }));
     if hover && resp.hovered() && !t.path.is_empty() {
         resp.clone().on_hover_text(&t.path);
     }

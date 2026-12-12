@@ -21,6 +21,7 @@ use xcmd_protocol::{ColumnType, Value};
 use crate::crumbs::{self, Crumb, FolderMenu, PathEdit};
 use crate::find_dlg::{FindResults, SearchSpec};
 use crate::fmt;
+use crate::palette::CommandId;
 use crate::theme::Theme;
 
 pub const ROW_H: f32 = 20.0;
@@ -94,6 +95,7 @@ pub enum PanelAction {
     /// panel's folder, its parent, or a folder in it).
     Drop { dst: String, items: Arc<DragItems> },
     Activate,
+    Command(CommandId),
     /// Middle-click on a folder: open it in a new tab, in the background
     /// (like a browser), or switched to with Shift held.
     OpenInNewTab { switch: bool },
@@ -1795,6 +1797,11 @@ impl Panel {
             list_rect.max.y = bar.top();
             self.h_scrollbar(ui, idx, bar, avail, gutter, theme);
         }
+        let list_bg = ui.interact(list_rect, Id::unique(("xcmd-list-background", idx, self.uid)), CLICK);
+        if list_bg.secondary_clicked() {
+            actions.push(PanelAction::Focus);
+        }
+        list_bg.context_menu(|ui| crate::menu_keys::keyboard(ui, |ui| list_context_menu(ui, &mut actions)));
         let n = self.ui_len();
         // A search whose items are no longer kept: where the button that
         // runs it again goes (drawn over the list, after it).
@@ -2744,6 +2751,18 @@ impl Panel {
         if self.swallow_click || self.autoscroll.is_some_and(|a| a.scrolling()) {
             return;
         }
+        if name != UP_NAME {
+            if resp.secondary_clicked() {
+                if !marked {
+                    self.selected.clear();
+                }
+                self.cursor = i;
+                self.anchor = None;
+                self.pending_select = None;
+                actions.push(PanelAction::Focus);
+            }
+            resp.context_menu(|ui| crate::menu_keys::keyboard(ui, |ui| item_context_menu(ui, is_dir, actions)));
+        }
         if resp.clicked() || resp.double_clicked() {
             let m = ui.input(|i| i.modifiers);
             if m.command {
@@ -2768,6 +2787,42 @@ impl Panel {
             actions.push(PanelAction::OpenInNewTab { switch });
         }
     }
+}
+
+fn context_command(ui: &mut Ui, actions: &mut Vec<PanelAction>, label: &str, command: CommandId) {
+    if ui.button(label).clicked() {
+        actions.push(PanelAction::Command(command));
+        ui.close();
+    }
+}
+
+fn item_context_menu(ui: &mut Ui, is_dir: bool, actions: &mut Vec<PanelAction>) {
+    ui.set_min_width(190.0);
+    context_command(ui, actions, "Open", CommandId::Open);
+    if is_dir {
+        context_command(ui, actions, "Open in new tab", CommandId::OpenInNewTab);
+    } else {
+        context_command(ui, actions, "View", CommandId::View);
+        context_command(ui, actions, "Edit", CommandId::Edit);
+    }
+    ui.separator();
+    context_command(ui, actions, "Copy to other panel…", CommandId::Copy);
+    context_command(ui, actions, "Move to other panel…", CommandId::Move);
+    context_command(ui, actions, "Copy to clipboard", CommandId::CopyToClipboard);
+    context_command(ui, actions, "Cut to clipboard", CommandId::CutToClipboard);
+    ui.separator();
+    context_command(ui, actions, "Rename…", CommandId::Rename);
+    context_command(ui, actions, "Delete…", CommandId::Delete);
+    context_command(ui, actions, "Properties…", CommandId::Properties);
+}
+
+fn list_context_menu(ui: &mut Ui, actions: &mut Vec<PanelAction>) {
+    ui.set_min_width(190.0);
+    context_command(ui, actions, "New folder…", CommandId::NewFolder);
+    context_command(ui, actions, "Paste", CommandId::Paste);
+    context_command(ui, actions, "Refresh", CommandId::Refresh);
+    ui.separator();
+    context_command(ui, actions, "Select all", CommandId::SelectAll);
 }
 
 impl Panel {

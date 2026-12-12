@@ -242,6 +242,84 @@ fn clicking_active_panel_takes_keyboard_back_from_terminal() {
 }
 
 #[test]
+fn file_and_list_context_menus_target_the_clicked_panel_and_items() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    app.active = 0;
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut time = 0.0;
+    let mut run = |app: &mut XcmdApp, events: Vec<egui::Event>| {
+        time += 0.1;
+        let output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+            time: Some(time), events, ..Default::default()
+        }, |ui| eframe::App::ui(app, ui, &mut frame));
+        let labels: Vec<String> = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        }).collect();
+        output.drop_without_applying_deltas();
+        labels
+    };
+    let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE,
+    };
+    run(&mut app, vec![]);
+    let uid = app.panel(1).uid;
+    let row = |name| ctx.read_response(egui::Id::unique(("xcmd-row", 1usize, uid, name))).unwrap().rect.center();
+    let folder = row("local-item");
+    let file = row("notes.txt");
+    app.panel_mut(1).selected.extend(["local-item".to_owned(), "notes.txt".to_owned()]);
+
+    run(&mut app, vec![egui::Event::PointerMoved(folder)]);
+    run(&mut app, vec![click(folder, true)]);
+    run(&mut app, vec![click(folder, false)]);
+    let labels = run(&mut app, vec![]);
+    assert_eq!(app.active, 1);
+    assert_eq!(app.panel(1).cursor_name().as_deref(), Some("local-item"));
+    assert_eq!(app.panel(1).targets().len(), 2);
+    assert!(labels.iter().any(|s| s == "Open in new tab"));
+    assert!(!labels.iter().any(|s| s == "New folder…"));
+    for _ in 0..3 {
+        run(&mut app, vec![key(Key::ArrowDown)]);
+    }
+    run(&mut app, vec![key(Key::Enter)]);
+    assert_eq!(app.ops.len(), 1);
+    assert_eq!(app.ops[0].uid, uid);
+    assert_eq!(app.ops[0].names, vec!["local-item", "notes.txt"]);
+    app.ops.clear();
+    run(&mut app, vec![]);
+
+    app.panel_mut(1).selected.remove("notes.txt");
+    run(&mut app, vec![egui::Event::PointerMoved(file)]);
+    run(&mut app, vec![click(file, true)]);
+    run(&mut app, vec![click(file, false)]);
+    let labels = run(&mut app, vec![]);
+    assert_eq!(app.panel(1).targets(), vec![("notes.txt".to_owned(), false)]);
+    assert!(labels.iter().any(|s| s == "View"));
+    assert!(!labels.iter().any(|s| s == "Open in new tab"));
+    run(&mut app, vec![key(Key::Escape)]);
+    run(&mut app, vec![]);
+
+    app.active = 0;
+    let rect = app.panel(1).last_rect;
+    let empty = pos2(rect.center().x, rect.bottom() - 45.0);
+    run(&mut app, vec![egui::Event::PointerMoved(empty)]);
+    run(&mut app, vec![click(empty, true)]);
+    run(&mut app, vec![click(empty, false)]);
+    let labels = run(&mut app, vec![]);
+    assert_eq!(app.active, 1);
+    assert!(labels.iter().any(|s| s == "New folder…"));
+    assert!(!labels.iter().any(|s| s == "Properties…"));
+    run(&mut app, vec![key(Key::ArrowDown)]);
+    run(&mut app, vec![key(Key::Enter)]);
+    assert!(app.prompts.iter().any(|p| matches!(p.what, PromptFor::NewFolder { uid: id, .. } if id == uid)));
+}
+
+#[test]
 fn arrows_in_a_separators_menu_pick_a_folder_not_a_file_in_the_list() {
     let ctx = egui::Context::default();
     let hosts = [Some(fixture_host("local")), None, None];

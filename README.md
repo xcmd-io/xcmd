@@ -746,6 +746,12 @@ panels are drawn joined, as one, with both their tabs active.
 
 ## Creating folders, renaming and deleting
 
+Right-click a file or folder for commands such as Open, Copy, Move, Rename,
+Delete and Properties. Right-click a marked item to act on the marked items;
+right-click an unmarked item to clear the marks and act on that item. Open,
+View, Edit and Rename use the clicked item. Right-click empty list space for
+panel commands, including New folder, Paste and Refresh.
+
 * **New folder (`F7`):** opens a small window showing the full path of the
   folder it will create in. Type a name and press Enter. Use `/` (or `\` on
   Windows) to create folders inside folders in one go, e.g. `src/util`. If
