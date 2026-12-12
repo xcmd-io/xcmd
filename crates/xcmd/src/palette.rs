@@ -196,6 +196,232 @@ pub enum CommandId {
     Quit,
 }
 
+/// Every command with a fixed name (see [`CommandId::name`]), apart from
+/// those with a parameter (tabs, themes).
+#[cfg_attr(not(test), expect(dead_code, reason = "used once settings save key bindings (custom key bindings, step 3)"))]
+const NAMED: &[CommandId] = {
+    use CommandId as C;
+    &[
+        C::ShowPalette,
+        C::Open,
+        C::OpenContainer,
+        C::GoUp,
+        C::GoHome,
+        C::Back,
+        C::Forward,
+        C::FolderToLeft,
+        C::FolderToRight,
+        C::GoTo,
+        C::Refresh,
+        C::Copy,
+        C::Move,
+        C::CopyHere,
+        C::MoveHere,
+        C::Pack,
+        C::PackMove,
+        C::Extract,
+        C::CalcSizes,
+        C::Compare,
+        C::CompareOnlyDifferences,
+        C::CompareIgnoreHour,
+        C::SelectDifferences,
+        C::NextChangedFile,
+        C::PrevChangedFile,
+        C::CopyToClipboard,
+        C::CutToClipboard,
+        C::Paste,
+        C::View,
+        C::QuickView,
+        C::CompareFiles,
+        C::CompareFilesInPanels,
+        C::Edit,
+        C::EditNew,
+        C::NewFolder,
+        C::FindFiles,
+        C::RevealItem,
+        C::Rename,
+        C::Delete,
+        C::DeletePermanently,
+        C::SelectAll,
+        C::DeselectAll,
+        C::InvertSelection,
+        C::SelectPattern,
+        C::DeselectPattern,
+        C::Search,
+        C::RegexSearch,
+        C::Filter,
+        C::ClearFilter,
+        C::SwitchPanel,
+        C::DrivesLeft,
+        C::DrivesRight,
+        C::Bookmarks,
+        C::ToggleBookmark,
+        C::MultiRename,
+        C::UndoMultiRename,
+        C::Properties,
+        C::ChangeAttributes,
+        C::OpenSystemProperties,
+        C::UndoProperties,
+        C::SwapPanels,
+        C::MirrorPanel,
+        C::NewTab,
+        C::OpenInNewTab,
+        C::CloseTab,
+        C::ReopenTab,
+        C::NextTab,
+        C::PrevTab,
+        C::MoveTabLeft,
+        C::MoveTabRight,
+        C::MoveTabToOtherPanel,
+        C::ToggleHidden,
+        C::ToggleTerminal,
+        C::ExpandTerminal,
+        C::RestartTerminal,
+        C::ResetColumns,
+        C::NewColumnSet,
+        C::RenameColumnSet,
+        C::DeleteColumnSet,
+        C::ColumnSettings,
+        C::ToggleTheme,
+        C::ZoomIn,
+        C::ZoomOut,
+        C::ZoomReset,
+        C::OpenSettings,
+        C::DownloadUpdate,
+        C::InstallUpdate,
+        C::ToggleAutoRestartUpdates,
+        C::ShowShortcuts,
+        C::ShowTasks,
+        C::CancelAllTasks,
+        C::Quit,
+    ]
+};
+
+#[cfg_attr(not(test), expect(dead_code, reason = "used once settings save key bindings (custom key bindings, step 3)"))]
+impl CommandId {
+    /// The command's stable name, as settings save it (the keys of
+    /// `[app.keys]`): kebab-case, such as `copy`, `go-to-tab-3` or
+    /// `set-theme-dark`. Kept when a variant is renamed. `None` for
+    /// commands about something made at run time (a bookmark, a column, a
+    /// column set, an undo batch): they can't be saved.
+    pub fn name(self) -> Option<std::borrow::Cow<'static, str>> {
+        use CommandId as C;
+        let name = match self {
+            C::ShowPalette => "show-palette",
+            C::Open => "open",
+            C::OpenContainer => "open-container",
+            C::GoUp => "go-up",
+            C::GoHome => "go-home",
+            C::Back => "back",
+            C::Forward => "forward",
+            C::FolderToLeft => "folder-to-left",
+            C::FolderToRight => "folder-to-right",
+            C::GoTo => "go-to",
+            C::Refresh => "refresh",
+            C::Copy => "copy",
+            C::Move => "move",
+            C::CopyHere => "copy-here",
+            C::MoveHere => "move-here",
+            C::Pack => "pack",
+            C::PackMove => "pack-move",
+            C::Extract => "extract",
+            C::CalcSizes => "calc-sizes",
+            C::Compare => "compare",
+            C::CompareOnlyDifferences => "compare-only-differences",
+            C::CompareIgnoreHour => "compare-ignore-hour",
+            C::SelectDifferences => "select-differences",
+            C::NextChangedFile => "next-changed-file",
+            C::PrevChangedFile => "prev-changed-file",
+            C::CopyToClipboard => "copy-to-clipboard",
+            C::CutToClipboard => "cut-to-clipboard",
+            C::Paste => "paste",
+            C::View => "view",
+            C::QuickView => "quick-view",
+            C::CompareFiles => "compare-files",
+            C::CompareFilesInPanels => "compare-files-in-panels",
+            C::Edit => "edit",
+            C::EditNew => "edit-new",
+            C::NewFolder => "new-folder",
+            C::FindFiles => "find-files",
+            C::RevealItem => "reveal-item",
+            C::Rename => "rename",
+            C::Delete => "delete",
+            C::DeletePermanently => "delete-permanently",
+            C::SelectAll => "select-all",
+            C::DeselectAll => "deselect-all",
+            C::InvertSelection => "invert-selection",
+            C::SelectPattern => "select-pattern",
+            C::DeselectPattern => "deselect-pattern",
+            C::Search => "search",
+            C::RegexSearch => "regex-search",
+            C::Filter => "filter",
+            C::ClearFilter => "clear-filter",
+            C::SwitchPanel => "switch-panel",
+            C::DrivesLeft => "drives-left",
+            C::DrivesRight => "drives-right",
+            C::Bookmarks => "bookmarks",
+            C::ToggleBookmark => "toggle-bookmark",
+            C::MultiRename => "multi-rename",
+            C::UndoMultiRename => "undo-multi-rename",
+            C::Properties => "properties",
+            C::ChangeAttributes => "change-attributes",
+            C::OpenSystemProperties => "open-system-properties",
+            C::UndoProperties => "undo-properties",
+            C::SwapPanels => "swap-panels",
+            C::MirrorPanel => "mirror-panel",
+            C::NewTab => "new-tab",
+            C::OpenInNewTab => "open-in-new-tab",
+            C::CloseTab => "close-tab",
+            C::ReopenTab => "reopen-tab",
+            C::NextTab => "next-tab",
+            C::PrevTab => "prev-tab",
+            C::MoveTabLeft => "move-tab-left",
+            C::MoveTabRight => "move-tab-right",
+            C::MoveTabToOtherPanel => "move-tab-to-other-panel",
+            C::ToggleHidden => "toggle-hidden",
+            C::ToggleTerminal => "toggle-terminal",
+            C::ExpandTerminal => "expand-terminal",
+            C::RestartTerminal => "restart-terminal",
+            C::ResetColumns => "reset-columns",
+            C::NewColumnSet => "new-column-set",
+            C::RenameColumnSet => "rename-column-set",
+            C::DeleteColumnSet => "delete-column-set",
+            C::ColumnSettings => "column-settings",
+            C::ToggleTheme => "toggle-theme",
+            C::ZoomIn => "zoom-in",
+            C::ZoomOut => "zoom-out",
+            C::ZoomReset => "zoom-reset",
+            C::OpenSettings => "open-settings",
+            C::DownloadUpdate => "download-update",
+            C::InstallUpdate => "install-update",
+            C::ToggleAutoRestartUpdates => "toggle-auto-restart-updates",
+            C::ShowShortcuts => "show-shortcuts",
+            C::ShowTasks => "show-tasks",
+            C::CancelAllTasks => "cancel-all-tasks",
+            C::Quit => "quit",
+            C::GoToTab(n) => return Some(format!("go-to-tab-{n}").into()),
+            C::SetTheme(mode) => return Some(format!("set-theme-{}", mode.as_str()).into()),
+            C::GoToBookmark(_) | C::UndoMultiRenameBatch(_) | C::SortBy(_) | C::ToggleColumn(_) | C::UseColumnSet(_) => return None,
+        };
+        Some(name.into())
+    }
+
+    /// The command named `name` (see [`CommandId::name`]).
+    pub fn from_name(name: &str) -> Option<CommandId> {
+        if let Some(n) = name.strip_prefix("go-to-tab-") {
+            // Only as `name` writes it: not "03" or "+3".
+            return n.parse::<u8>().ok().filter(|k| (1..=9).contains(k) && k.to_string() == n).map(CommandId::GoToTab);
+        }
+        if let Some(mode) = name.strip_prefix("set-theme-") {
+            return [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark]
+                .into_iter()
+                .find(|m| m.as_str() == mode)
+                .map(CommandId::SetTheme);
+        }
+        NAMED.iter().copied().find(|c| c.name().as_deref() == Some(name))
+    }
+}
+
 pub struct Command {
     pub id: CommandId,
     pub title: &'static str,
@@ -625,6 +851,46 @@ pub fn fuzzy(query: &str, text: &str) -> Option<(i32, Vec<usize>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_names_round_trip_and_are_unique() {
+        let mut ids: Vec<CommandId> = NAMED.to_vec();
+        ids.extend(COMMANDS.iter().map(|c| c.id));
+        ids.extend((1..=9).map(CommandId::GoToTab));
+        for id in ids {
+            let Some(name) = id.name() else { continue };
+            assert_eq!(CommandId::from_name(&name), Some(id), "{name}");
+            assert!(!name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'), "{name}");
+        }
+        let all: Vec<String> = NAMED.iter().map(|c| c.name().unwrap().into_owned()).collect();
+        let unique: std::collections::HashSet<&String> = all.iter().collect();
+        assert_eq!(unique.len(), all.len(), "duplicate names");
+        // Every command in the palette has a name, except those about
+        // something made at run time.
+        for c in COMMANDS {
+            assert!(c.id.name().is_some(), "{:?} has no name", c.id);
+        }
+    }
+
+    #[test]
+    fn command_names_are_fixed() {
+        // Saved in settings: changing one loses users' keys.
+        for (id, name) in [
+            (CommandId::Copy, "copy"),
+            (CommandId::CopyToClipboard, "copy-to-clipboard"),
+            (CommandId::ToggleHidden, "toggle-hidden"),
+            (CommandId::ShowPalette, "show-palette"),
+            (CommandId::GoToTab(3), "go-to-tab-3"),
+            (CommandId::SetTheme(ThemeMode::Dark), "set-theme-dark"),
+        ] {
+            assert_eq!(id.name().as_deref(), Some(name));
+        }
+        assert_eq!(CommandId::SortBy(2).name(), None);
+        assert_eq!(CommandId::GoToBookmark(0).name(), None);
+        for bad in ["", "Copy", "go-to-tab-0", "go-to-tab-10", "go-to-tab-03", "go-to-tab-+3", "set-theme-Dark", "set-theme-", "sort-by"] {
+            assert_eq!(CommandId::from_name(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn update_actions_can_be_chosen_by_search() {
