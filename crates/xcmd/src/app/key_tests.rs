@@ -4892,4 +4892,15 @@ fn keys_from_settings_run_their_commands() {
     assert_eq!(app.settings.show_hidden, !shown, "the user's key runs it");
     press(&mut app, Key::H);
     assert_eq!(app.settings.show_hidden, !shown, "its default key no longer does");
+
+    // Changed in Settings → Keyboard: the keymap follows, and it is saved.
+    crate::keymap::set_keys(&mut app.settings.keys, CommandId::ToggleHidden, &[]);
+    app.keys_changed();
+    press(&mut app, Key::J);
+    assert_eq!(app.settings.show_hidden, !shown, "no keys now");
+    assert_eq!(Settings::load().keys.get("toggle-hidden"), Some(&Vec::new()));
+    app.settings.keys.clear();
+    app.keys_changed();
+    press(&mut app, Key::H);
+    assert_eq!(app.settings.show_hidden, shown, "its default key again");
 }

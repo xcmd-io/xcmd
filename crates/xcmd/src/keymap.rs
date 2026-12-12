@@ -122,12 +122,23 @@ impl Chord {
     /// As the keyboard settings show it on this system: `Cmd` for the
     /// command key on macOS, `Ctrl` for Control there and everywhere else.
     pub fn label(&self) -> String {
+        self.written(if MAC { "Cmd" } else { "Ctrl" }, "Ctrl")
+    }
+
+    /// As settings save it, the same on every system: `Ctrl` for the
+    /// command key, `Control` for macOS's Control key ([`Chord::parse`]
+    /// reads it back).
+    pub fn to_setting(self) -> String {
+        self.written("Ctrl", "Control")
+    }
+
+    fn written(&self, command: &str, control: &str) -> String {
         let mut s = String::new();
         if self.mac_ctrl {
-            s += "Ctrl+";
+            s = s + control + "+";
         }
         if self.command {
-            s += if MAC { "Cmd+" } else { "Ctrl+" };
+            s = s + command + "+";
         }
         if self.alt {
             s += "Alt+";
@@ -335,6 +346,14 @@ impl Keymap {
         (Keymap { bindings, actions }, problems)
     }
 
+    /// The command `chord` runs, if it runs one.
+    pub fn command_of(&self, chord: Chord) -> Option<CommandId> {
+        match self.actions.get(&chord) {
+            Some(KeyAction::Run(cmd)) => Some(*cmd),
+            _ => None,
+        }
+    }
+
     /// What `key` pressed with `m` does.
     pub fn action(&self, key: Key, m: Modifiers) -> Option<KeyAction> {
         self.actions.get(&Chord::from_event(key, m)).copied()
@@ -346,11 +365,68 @@ impl Keymap {
     }
 }
 
+/// A modifier key itself (egui reports them as keys too, each side apart).
+pub fn is_modifier(key: Key) -> bool {
+    matches!(
+        key,
+        Key::ShiftLeft
+            | Key::ShiftRight
+            | Key::ControlLeft
+            | Key::ControlRight
+            | Key::AltLeft
+            | Key::AltRight
+            | Key::SuperLeft
+            | Key::SuperRight
+    )
+}
+
+/// Why `chord` can't run a command, if it can't (see [`unbindable`]).
+pub fn why_not(chord: Chord) -> Option<&'static str> {
+    unbindable(&Keymap::default(), chord)
+}
+
+/// Sets `cmd`'s keys to `keys` in the user's keys (`[app.keys]`). Other
+/// commands of the user's that list one of them lose it (one that only had
+/// it by default loses it through the keymap). A command left with its
+/// default keys is left out.
+pub fn set_keys(user: &mut BTreeMap<String, Vec<String>>, cmd: CommandId, keys: &[Chord]) {
+    let Some(name) = cmd.name() else { return };
+    let defaults = Keymap::default();
+    let is_default = |cmd: CommandId, keys: &[Chord]| defaults.keys_of(cmd).eq(keys.iter().copied());
+    user.retain(|other, list| {
+        if *other == *name {
+            return true;
+        }
+        list.retain(|k| Chord::parse(k).is_none_or(|c| !keys.contains(&c)));
+        // Left with its default keys: no keys of the user's.
+        let parsed: Option<Vec<Chord>> = list.iter().map(|k| Chord::parse(k)).collect();
+        !matches!((CommandId::from_name(other), parsed), (Some(o), Some(p)) if is_default(o, &p))
+    });
+    if is_default(cmd, keys) {
+        user.remove(name.as_ref());
+    } else {
+        user.insert(name.into_owned(), keys.iter().map(|k| k.to_setting()).collect());
+    }
+}
+
 /// Why `chord` can't run a command, if it can't: it moves or selects in
-/// the lists, or types text (which starts a quick search), or is AltGr.
+/// the lists, or egui makes it the clipboard's or zoom's, or it types text
+/// (which starts a quick search), or is AltGr.
 fn unbindable(defaults: &Keymap, chord: Chord) -> Option<&'static str> {
+    if is_modifier(chord.key) {
+        return Some("is a modifier: it goes with another key");
+    }
     if defaults.actions.get(&chord).is_some_and(|a| !matches!(a, KeyAction::Run(_))) {
         return Some("moves or selects in the lists and can't be changed");
+    }
+    // egui sends these as Copy, Cut and Paste, or zooms with them itself.
+    if chord.command && !chord.alt {
+        if !chord.shift && matches!(chord.key, Key::C | Key::X | Key::V | Key::Insert) {
+            return Some("is the clipboard's");
+        }
+        if matches!(chord.key, Key::Plus | Key::Equals | Key::Minus | Key::Num0) {
+            return Some("zooms");
+        }
     }
     let plain = !chord.command && !chord.alt && !chord.mac_ctrl;
     let named = matches!(chord.key, Key::Enter | Key::Tab | Key::Backspace | Key::Delete)
@@ -457,6 +533,68 @@ mod tests {
         assert!(problems[0].contains("edit") && problems[0].contains("view"), "{problems:?}");
         assert_eq!(run(&keymap, Key::E, true, false, false), Some(KeyAction::Run(CommandId::View)));
         assert_eq!(keymap.keys_of(CommandId::Edit).count(), 0);
+    }
+
+    fn chords(keys: &[&str]) -> Vec<Chord> {
+        keys.iter().map(|k| Chord::parse(k).unwrap()).collect()
+    }
+
+    #[test]
+    fn settings_spell_chords_the_same_everywhere() {
+        for (key, _) in defaults() {
+            let c = Chord::parse(key).unwrap();
+            assert_eq!(Chord::parse(&c.to_setting()), Some(c), "{key}");
+        }
+        assert_eq!(chord(Key::PageUp, true, false, true).to_setting(), "Ctrl+Shift+PgUp");
+        let control = Chord { key: Key::O, command: false, alt: false, shift: false, mac_ctrl: true };
+        assert_eq!(control.to_setting(), "Control+O");
+    }
+
+    #[test]
+    fn clipboard_and_zoom_keys_stay_theirs() {
+        for key in ["Ctrl+C", "Ctrl+X", "Ctrl+V", "Ctrl+Ins", "Ctrl++", "Ctrl+=", "Ctrl+-", "Ctrl+0", "Ctrl+Shift+-"] {
+            assert!(why_not(Chord::parse(key).unwrap()).is_some(), "{key}");
+        }
+        for key in ["ControlLeft", "Ctrl+ControlRight", "Shift+ShiftLeft", "Alt+AltRight", "SuperLeft"] {
+            assert!(why_not(Chord::parse(key).unwrap()).is_some_and(|w| w.contains("modifier")), "{key}");
+        }
+        for key in ["Ctrl+Shift+C", "Alt+C", "Ctrl+K", "F9", "Ctrl+D"] {
+            assert_eq!(why_not(Chord::parse(key).unwrap()), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn set_keys_keeps_only_what_differs() {
+        let mut user = BTreeMap::new();
+        set_keys(&mut user, CommandId::Edit, &chords(&["F4", "Ctrl+E"]));
+        assert_eq!(user, self::user(&[("edit", &["F4", "Ctrl+E"])]));
+        // Back to its defaults: left out.
+        set_keys(&mut user, CommandId::Edit, &chords(&["F4"]));
+        assert!(user.is_empty());
+        // No keys at all is kept, as an empty list.
+        set_keys(&mut user, CommandId::Refresh, &[]);
+        assert_eq!(user, self::user(&[("refresh", &[])]));
+    }
+
+    #[test]
+    fn set_keys_takes_keys_from_the_users_other_commands() {
+        let mut user = self::user(&[("view", &["Ctrl+E", "F3", "Ctrl+J"]), ("future-command", &["Ctrl+E"])]);
+        set_keys(&mut user, CommandId::Edit, &chords(&["F4", "Ctrl+E"]));
+        assert_eq!(user["view"], ["F3", "Ctrl+J"]);
+        assert_eq!(user["future-command"], Vec::<String>::new(), "names this version doesn't know too");
+        // Left with its default keys: left out.
+        set_keys(&mut user, CommandId::Edit, &chords(&["F4", "Ctrl+J"]));
+        assert!(!user.contains_key("view"), "{user:?}");
+        // A default key taken by the user's command comes back with a reset.
+        let mut user = BTreeMap::new();
+        set_keys(&mut user, CommandId::GoHome, &chords(&["Ctrl+D"]));
+        let (keymap, _) = Keymap::new(&user);
+        assert_eq!(keymap.keys_of(CommandId::Bookmarks).count(), 0);
+        set_keys(&mut user, CommandId::Bookmarks, &chords(&["Ctrl+D"]));
+        assert!(user.is_empty(), "both back to their defaults: {user:?}");
+        let (keymap, problems) = Keymap::new(&user);
+        assert!(problems.is_empty());
+        assert_eq!(keymap.command_of(Chord::parse("Ctrl+D").unwrap()), Some(CommandId::Bookmarks));
     }
 
     #[test]

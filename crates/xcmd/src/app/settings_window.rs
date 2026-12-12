@@ -125,6 +125,7 @@ impl XcmdApp {
             columns,
             update: &self.updater,
             keymap: &self.keymap,
+            custom_keys: !self.settings.keys.is_empty(),
         };
         let Some(w) = &mut self.settings_win else { return };
         let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
@@ -132,6 +133,14 @@ impl XcmdApp {
         for a in actions {
             match a {
                 SettingsAction::Run(cmd) => self.run(ctx, cmd),
+                SettingsAction::SetKeys(cmd, keys) => {
+                    crate::keymap::set_keys(&mut self.settings.keys, cmd, &keys);
+                    self.keys_changed();
+                }
+                SettingsAction::ResetAllKeys => {
+                    self.settings.keys.clear();
+                    self.keys_changed();
+                }
                 SettingsAction::SelectTheme(choice) => self.select_theme(ctx, choice),
                 SettingsAction::SetMoreContrast(on) => self.set_more_contrast(ctx, on),
                 SettingsAction::DeleteTheme(path) => self.ask_delete_theme(ctx, path),
@@ -201,5 +210,12 @@ impl XcmdApp {
             }
             self.settings_win = None;
         }
+    }
+
+    /// The user's keys changed (in Settings → Keyboard): the keymap
+    /// follows, and they are saved.
+    pub(super) fn keys_changed(&mut self) {
+        self.keymap = Keymap::new(&self.settings.keys).0;
+        self.settings.save();
     }
 }

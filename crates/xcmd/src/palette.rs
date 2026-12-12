@@ -437,9 +437,14 @@ impl Command {
     pub fn shown_keys(&self, keymap: &Keymap) -> String {
         let mut keys: Vec<String> = keymap.keys_of(self.id).map(|k| k.label()).collect();
         if !self.hints.is_empty() {
-            keys.push(if cfg!(target_os = "macos") { self.hints.replace("Ctrl", "Cmd") } else { self.hints.to_owned() });
+            keys.push(self.shown_hints());
         }
         keys.join(", ")
+    }
+
+    /// Its hints as pressed on this system (Cmd on macOS).
+    pub fn shown_hints(&self) -> String {
+        if cfg!(target_os = "macos") { self.hints.replace("Ctrl", "Cmd") } else { self.hints.to_owned() }
     }
 
     /// Where the Keyboard settings list it (see [`SHORTCUT_GROUPS`]).

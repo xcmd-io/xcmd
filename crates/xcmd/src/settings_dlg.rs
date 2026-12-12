@@ -12,7 +12,7 @@ use eframe::egui::{
 };
 
 use crate::dialog::{focus_ring, DialogWindow, WindowEnv};
-use crate::keymap::Keymap;
+use crate::keymap::{Chord, Keymap};
 use crate::palette::{CommandId, COMMANDS};
 use std::borrow::Cow;
 use crate::theme::{Theme, ThemeChoice, ThemeId, ThemeMode, ThemeSource};
@@ -36,6 +36,8 @@ pub const MIN_SIZE: Vec2 = Vec2::new(560.0, 380.0);
 const SIDEBAR_W: f32 = 200.0;
 const SECTION_H: f32 = 30.0;
 const SHORTCUT_H: f32 = 30.0;
+/// Room right of a row's keys (and of what an open row has there).
+const KEYS_PAD: f32 = 4.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
@@ -199,10 +201,16 @@ pub struct SettingsView<'a> {
     pub update: &'a crate::updater::Updater,
     /// What keys do (the Keyboard section lists them).
     pub keymap: &'a Keymap,
+    /// The user has keys of their own (Reset all keys is offered).
+    pub custom_keys: bool,
 }
 
 pub enum SettingsAction {
     Run(CommandId),
+    /// Give this command these keys (its default keys: none of the user's).
+    SetKeys(CommandId, Vec<Chord>),
+    /// Every command back to its default keys.
+    ResetAllKeys,
     /// Make this the theme of its kind (the mode stays).
     SelectTheme(ThemeChoice),
     /// The More contrast setting was changed to this.
@@ -330,8 +338,9 @@ fn entries(keymap: &Keymap) -> Vec<Entry> {
     ];
     // By group (see `palette::SHORTCUT_GROUPS`), in the palette's order
     // within each.
+    // Every command keys can be given (with keys or not).
     let mut shortcuts: Vec<(usize, String)> =
-        COMMANDS.iter().enumerate().map(|(k, c)| (k, c.shown_keys(keymap))).filter(|(_, keys)| !keys.is_empty()).collect();
+        COMMANDS.iter().enumerate().filter(|(_, c)| c.id.name().is_some()).map(|(k, c)| (k, c.shown_keys(keymap))).collect();
     shortcuts.sort_by_key(|&(k, _)| COMMANDS[k].group());
     for (k, keys) in shortcuts {
         v.push(Entry { item: Item::Shortcut(k), section: Section::Keyboard, title: COMMANDS[k].title, words: Cow::Owned(keys) });
@@ -384,11 +393,106 @@ struct State {
     has_focus: bool,
     /// The app icon, for About.
     icon: Option<egui::TextureHandle>,
+    /// Changing a command's keys in the Keyboard section.
+    keys: KeyEdit,
+}
+
+/// The Keyboard section's changing of a command's keys.
+#[derive(Default)]
+struct KeyEdit {
+    /// The command whose keys are open under its row.
+    open: Option<CommandId>,
+    /// Waiting for a key to add to it.
+    recording: bool,
+    /// The key pressed while recording, for the open row to take.
+    pressed: Option<Chord>,
+    /// A key another command has, and that command: asks before taking it.
+    conflict: Option<(Chord, CommandId)>,
+    /// Why the key pressed can't be used.
+    message: Option<String>,
+    /// Asking before every command goes back to its default keys.
+    confirm_reset_all: bool,
+}
+
+impl KeyEdit {
+    /// Opens `cmd`'s keys, or closes them if open.
+    fn toggle(&mut self, cmd: CommandId) {
+        let open = (self.open != Some(cmd)).then_some(cmd);
+        *self = KeyEdit { open, ..KeyEdit::default() };
+    }
+
+    /// The key pressed while recording, for the open command (see
+    /// [`KeyEdit::record`]).
+    fn take_pressed(&mut self, keymap: &Keymap) -> Option<SettingsAction> {
+        let (cmd, chord) = (self.open?, self.pressed.take()?);
+        let current: Vec<Chord> = keymap.keys_of(cmd).collect();
+        self.record(keymap, cmd, &current, chord)
+    }
+
+    fn stop_recording(&mut self) {
+        self.recording = false;
+        self.pressed = None;
+        self.message = None;
+    }
+
+    /// `chord` was pressed while recording a key for `cmd`, which has
+    /// `current`: what to do. A key that can't be used is said, and the
+    /// recording goes on; one another command has is asked about first.
+    fn record(&mut self, keymap: &Keymap, cmd: CommandId, current: &[Chord], chord: Chord) -> Option<SettingsAction> {
+        if let Some(why) = crate::keymap::why_not(chord) {
+            self.message = Some(format!("{} {why}.", chord.label()));
+            return None;
+        }
+        self.stop_recording();
+        if current.contains(&chord) {
+            return None;
+        }
+        match keymap.command_of(chord) {
+            Some(other) if other != cmd => {
+                self.conflict = Some((chord, other));
+                None
+            }
+            _ => Some(SettingsAction::SetKeys(cmd, current.iter().copied().chain([chord]).collect())),
+        }
+    }
+}
+
+/// Takes this frame's keys from everything else, for the recorder: the
+/// first key pressed, with its modifiers. Modifier keys pressed alone
+/// (egui reports them as keys too) aren't it: they wait for their key.
+/// (Typed text and egui's clipboard events go too.)
+fn take_key(ui: &Ui) -> Option<Chord> {
+    ui.input_mut(|i| {
+        let mut first = None;
+        i.events.retain(|e| match e {
+            egui::Event::Key { key, pressed, modifiers, .. } => {
+                if *pressed && first.is_none() && !crate::keymap::is_modifier(*key) {
+                    first = Some(Chord::from_event(*key, *modifiers));
+                }
+                false
+            }
+            egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => false,
+            _ => true,
+        });
+        first
+    })
+}
+
+/// A command's name as the Keyboard section shows it.
+fn command_title(cmd: CommandId) -> String {
+    match COMMANDS.iter().find(|c| c.id == cmd) {
+        Some(c) => c.title.trim_end_matches('…').to_owned(),
+        None => match cmd {
+            CommandId::GoToTab(n) => format!("Go to tab {n}"),
+            CommandId::ShowPalette => "Command palette".to_owned(),
+            _ => cmd.name().map_or_else(|| format!("{cmd:?}"), |n| n.into_owned()),
+        },
+    }
 }
 
 impl SettingsWindow {
     pub fn new(win: DialogWindow, section: Section) -> Self {
-        let state = State { section, query: String::new(), focus_search: true, has_focus: false, icon: None };
+        let state = State { section, query: String::new(), focus_search: true, has_focus: false, icon: None, keys: KeyEdit::default() };
         SettingsWindow { win, state }
     }
 
@@ -530,6 +634,16 @@ impl State {
             });
         });
 
+        // Recording a key: the next key pressed is it (Esc stops), before
+        // anything here takes keys (Esc closes the window).
+        if self.keys.recording {
+            match take_key(ui) {
+                Some(c) if c.key == Key::Escape => self.keys.stop_recording(),
+                Some(c) => self.keys.pressed = Some(c),
+                None => {}
+            }
+        }
+
         // Escape clears the search first, then closes the window; an open
         // popup (the font menu) takes it itself, to close.
         if !egui::Popup::is_any_open(&ctx) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
@@ -559,8 +673,11 @@ impl State {
                                 }
                                 ui.add_space(12.0);
                             }
+                            if s == Section::Keyboard {
+                                reset_all_keys(ui, theme, v, &mut self.keys, actions);
+                            }
                             let items: Vec<&Entry> = entries.iter().filter(|e| e.section == s).collect();
-                            draw_items(ui, theme, v, &items, self.icon.as_ref(), actions);
+                            draw_items(ui, theme, v, &items, self.icon.as_ref(), &mut self.keys, actions);
                         } else if found.is_empty() {
                             ui.label(RichText::new(format!("Nothing matches “{query}”")).size(15.0).color(theme.text));
                             ui.add_space(4.0);
@@ -579,7 +696,7 @@ impl State {
                                     RichText::new(s.label().to_uppercase()).size(11.0).strong().color(theme.muted),
                                 );
                                 ui.add_space(4.0);
-                                draw_items(ui, theme, v, &items, self.icon.as_ref(), actions);
+                                draw_items(ui, theme, v, &items, self.icon.as_ref(), &mut self.keys, actions);
                                 ui.add_space(8.0);
                             }
                         }
@@ -594,6 +711,7 @@ impl State {
         // release as a click elsewhere, the group itself not being hovered).
         let group_focused = ctx.data_mut(|d| d.remove_temp::<bool>(Id::unique(GROUP_FOCUSED))).unwrap_or(false);
         self.has_focus = search_focused
+            || self.keys.recording
             || group_focused
             || ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id))
                 .is_some_and(|r| full.contains(r.rect.center()));
@@ -1256,8 +1374,12 @@ fn draw_items(
     v: &SettingsView<'_>,
     items: &[&Entry],
     icon: Option<&egui::TextureHandle>,
+    keys: &mut KeyEdit,
     actions: &mut Vec<SettingsAction>,
 ) {
+    // A key pressed while recording, for the open row, before any row is
+    // drawn: it may add a line under it.
+    actions.extend(keys.take_pressed(v.keymap));
     let mut first = true;
     let mut group = None;
     for e in items {
@@ -1269,7 +1391,15 @@ fn draw_items(
                 group = Some(g);
                 first = true;
             }
-            shortcut_row(ui, theme, &COMMANDS[k], &COMMANDS[k].shown_keys(v.keymap), first);
+            let c = &COMMANDS[k];
+            let open = keys.open == Some(c.id);
+            let below = open && (keys.conflict.is_some() || keys.message.is_some());
+            let row = shortcut_row(ui, theme, c, &c.shown_keys(v.keymap), first, open, below);
+            if row.clicked() {
+                keys.toggle(c.id);
+            } else if open {
+                key_editor(ui, theme, v.keymap, keys, c, row.rect, actions);
+            }
         } else {
             item(ui, theme, v, e, first, icon, actions);
         }
@@ -2885,11 +3015,36 @@ fn archive_plugins(ui: &Ui, disabled: &[String]) -> Vec<PluginView> {
 /// A command and its keys: each key in a cap of its own (`[Ctrl] [T]`),
 /// "or" between alternatives, and what isn't a key (the mouse, typing) as
 /// plain text after.
-fn shortcut_row(ui: &mut Ui, theme: &Theme, c: &crate::palette::Command, keys: &str, first: bool) {
+/// A command's row in the Keyboard section: its title and keys. Clicked (or
+/// Enter on it), it opens for its keys to be changed (`open`): `key_editor`
+/// draws them in it, with a line `below` it when there is something to say.
+fn shortcut_row(
+    ui: &mut Ui,
+    theme: &Theme,
+    c: &crate::palette::Command,
+    keys: &str,
+    first: bool,
+    open: bool,
+    below: bool,
+) -> Response {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), SHORTCUT_H), Sense::hover());
+    // Its own id: rows keep the keyboard when one opens above them.
+    let resp = ui.interact(rect, ui.make_persistent_id(("xcmd-shortcut", c.title)), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let p = ui.painter();
+    // The line between rows goes in the middle of the space between them,
+    // so a row's contents are centered between its lines.
+    let gap = ui.spacing().item_spacing.y;
+    // From line to line, and a little wider than the row, so the text keeps
+    // its place; with a line below, it runs on into it (`key_editor`).
+    if resp.hovered() || open {
+        let corners = if below { egui::CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 } } else { egui::CornerRadius::same(4) };
+        p.rect_filled(rect.expand2(vec2(6.0, gap / 2.0)), corners, theme.hover);
+    }
     if !first {
-        p.hline(rect.x_range(), rect.top(), Stroke::new(1.0_f32, theme.border));
+        p.hline(rect.x_range(), rect.top() - gap / 2.0, Stroke::new(1.0_f32, theme.border));
     }
     // The "opens a dialog" dots mean nothing in a list of keys.
     let title = c.title.trim_end_matches('…');
@@ -2898,8 +3053,12 @@ fn shortcut_row(ui: &mut Ui, theme: &Theme, c: &crate::palette::Command, keys: &
     let text_font = FontId::proportional(12.0);
     // Laid out from the right: alternatives last to first, each's parts
     // last to first.
-    let mut x = rect.right();
-    let alternatives: Vec<&str> = keys.split(", ").collect();
+    let mut x = rect.right() - KEYS_PAD;
+    // Open, `key_editor` draws the keys here, to be changed.
+    if keys.is_empty() && !open {
+        p.text(pos2(x, rect.center().y), Align2::RIGHT_CENTER, "No keys", text_font.clone(), theme.muted);
+    }
+    let alternatives: Vec<&str> = if open { Vec::new() } else { keys.split(", ").filter(|k| !k.is_empty()).collect() };
     for (n, alternative) in alternatives.iter().rev().enumerate() {
         if n > 0 {
             let g = ui.fonts_mut(|f| f.layout_no_wrap("or".to_owned(), text_font.clone(), theme.muted));
@@ -2926,12 +3085,230 @@ fn shortcut_row(ui: &mut Ui, theme: &Theme, c: &crate::palette::Command, keys: &
             }
         }
     }
+    focus_ring(ui, &resp, theme);
     // One readable line for a screen reader.
-    let id = Id::unique(("xcmd-shortcut", c.title));
-    ui.ctx().accesskit_node_builder(id, |b| {
-        b.set_role(accesskit::Role::Label);
-        b.set_label(format!("{title}: {}", keys.replace(", or ", " or ").replace(", ", " or ")));
+    let spoken = if keys.is_empty() { "no keys".to_owned() } else { keys.replace(", or ", " or ").replace(", ", " or ") };
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(accesskit::Role::Button);
+        b.set_label(format!("{title}: {spoken}"));
+        b.set_expanded(open);
     });
+    resp
+}
+
+/// An open row's keys, in the row where its caps are (`row`): its keys as
+/// caps that remove them when clicked, its hints (which can't be changed),
+/// New key (records the next key pressed), and ↺ when they aren't its
+/// defaults. Under the row, on its highlight: a key
+/// another command has (asking first), or why a key can't be used.
+fn key_editor(
+    ui: &mut Ui,
+    theme: &Theme,
+    keymap: &Keymap,
+    keys: &mut KeyEdit,
+    c: &crate::palette::Command,
+    row: Rect,
+    actions: &mut Vec<SettingsAction>,
+) {
+    let cmd = c.id;
+    let current: Vec<Chord> = keymap.keys_of(cmd).collect();
+    let defaults: Vec<Chord> = Keymap::default().keys_of(cmd).collect();
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    let keys_rect = row.with_max_x(row.right() - KEYS_PAD);
+    let mut inline = ui.new_child(UiBuilder::new().id_salt(("xcmd-keys", c.title)).max_rect(keys_rect).layout(layout));
+    inline.spacing_mut().item_spacing.x = 6.0;
+    // From the right: Reset (only when there is something to reset: the
+    // rest stays flush right, as the closed rows' caps), New key, the
+    // hints, the keys.
+    let was = if defaults.is_empty() {
+        "no keys".to_owned()
+    } else {
+        defaults.iter().map(Chord::label).collect::<Vec<_>>().join(", ")
+    };
+    let reset_id = inline.make_persistent_id(("xcmd-keys-reset", c.title));
+    if current != defaults && crate::dialog::reset_button(&mut inline, theme, reset_id, true, "Reset keys", &format!("Back to {was}")) {
+        actions.push(SettingsAction::SetKeys(cmd, defaults.clone()));
+        keys.stop_recording();
+        keys.conflict = None;
+    }
+    if keys.recording {
+        recording_chip(&mut inline, theme);
+    } else if new_key_button(&mut inline, theme).clicked() {
+        *keys = KeyEdit { open: Some(cmd), recording: true, ..KeyEdit::default() };
+    }
+    // As the closed row has them: after the keys, "or …".
+    if !c.hints.is_empty() {
+        let hints = c.shown_hints();
+        let hints = hints.strip_prefix("or ").unwrap_or(&hints);
+        let text = if current.is_empty() { hints.to_owned() } else { format!("or {hints}") };
+        inline.label(RichText::new(text).size(12.0).color(theme.muted));
+    }
+    for &k in current.iter().rev() {
+        if key_chip(&mut inline, theme, &k.label()).clicked() {
+            actions.push(SettingsAction::SetKeys(cmd, current.iter().copied().filter(|c| *c != k).collect()));
+        }
+    }
+
+    if keys.conflict.is_none() && keys.message.is_none() {
+        return;
+    }
+    // The row's highlight goes on behind the line under it, from where the
+    // row's ends (its highlight is translucent: no overlap, which would show
+    // as a darker line) down to the next row's line.
+    let background = ui.painter().add(egui::Shape::Noop);
+    let top = row.bottom() + ui.spacing().item_spacing.y / 2.0;
+    // One line high: right to left, centered, a layout takes all the
+    // height it is given.
+    ui.allocate_ui_with_layout(vec2(keys_rect.width(), 20.0), layout, |ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        if let Some((chord, other)) = keys.conflict {
+            if link_button(ui, theme, "Cancel", "Keep the keys as they are").clicked() {
+                keys.conflict = None;
+            }
+            if link_button(ui, theme, "Replace", &format!("Take {} from {}", chord.label(), command_title(other))).clicked() {
+                actions.push(SettingsAction::SetKeys(cmd, current.iter().copied().chain([chord]).collect()));
+                keys.conflict = None;
+            }
+            let text = format!("{} is used by {}.", chord.label(), command_title(other));
+            ui.label(RichText::new(text).size(12.5).color(theme.text));
+        } else if let Some(message) = &keys.message {
+            ui.label(RichText::new(message).size(12.5).color(theme.error));
+        }
+    });
+    ui.add_space(2.0);
+    let bottom = ui.cursor().top() - ui.spacing().item_spacing.y / 2.0;
+    let rect = Rect::from_x_y_ranges(row.x_range(), top..=bottom).expand2(vec2(6.0, 0.0));
+    let corners = egui::CornerRadius { nw: 0, ne: 0, sw: 4, se: 4 };
+    ui.painter().set(background, egui::Shape::rect_filled(rect, corners, theme.hover));
+}
+
+/// New key: a plus and its name in the accent color, in a plain outline
+/// (no fill, which the key caps have), accent too under the pointer.
+fn new_key_button(ui: &mut Ui, theme: &Theme) -> Response {
+    const PLUS: f32 = 8.0;
+    let text = ui.fonts_mut(|f| f.layout_no_wrap("New key".to_owned(), FontId::proportional(12.0), theme.accent));
+    let size = vec2(7.0 + PLUS + 5.0 + text.size().x + 8.0, 20.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hot = resp.hovered() || resp.has_focus();
+    let color = theme.accent;
+    let p = ui.painter();
+    let edge = if hot { theme.accent } else { theme.border };
+    p.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, edge), egui::StrokeKind::Middle);
+    let c = pos2(rect.left() + 7.0 + PLUS / 2.0, rect.center().y);
+    let stroke = Stroke::new(1.4_f32, color);
+    p.line_segment([c - vec2(PLUS / 2.0, 0.0), c + vec2(PLUS / 2.0, 0.0)], stroke);
+    p.line_segment([c - vec2(0.0, PLUS / 2.0), c + vec2(0.0, PLUS / 2.0)], stroke);
+    let at = pos2(rect.left() + 7.0 + PLUS + 5.0, rect.center().y - text.size().y / 2.0);
+    p.galley_with_override_text_color(at, text, color);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let resp = resp.on_hover_text("Record a key for this command");
+    focus_ring(ui, &resp, theme);
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(accesskit::Role::Button);
+        b.set_label("New key");
+    });
+    resp
+}
+
+/// A key under an open row, as the row shows it (a cap, as high, its text
+/// placed as there), then a divider and ×, faint so the key reads alone
+/// ("Ctrl+I", not "Ctrl+I ×"): clicked, the key is removed. Under the
+/// pointer, × and the outline take the accent color.
+fn key_chip(ui: &mut Ui, theme: &Theme, label: &str) -> Response {
+    const CROSS: f32 = 6.0;
+    let key = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), FontId::proportional(11.5), theme.text));
+    let size = vec2(6.0 + key.size().x + 6.0 + 1.0 + 6.0 + CROSS + 6.0, 20.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hot = resp.hovered() || resp.has_focus();
+    let p = ui.painter();
+    let stroke = Stroke::new(1.0_f32, if hot { theme.accent } else { theme.border });
+    p.rect(rect, 4.0, theme.raised, stroke, egui::StrokeKind::Middle);
+    p.galley(pos2(rect.left() + 6.0, rect.center().y - key.size().y / 2.0), key, theme.text);
+    let divider = rect.right() - 6.0 - CROSS - 6.0 - 0.5;
+    p.vline(divider, rect.y_range().shrink(4.0), Stroke::new(1.0_f32, theme.border));
+    // × as two strokes, centered exactly (a glyph sits by its font's metrics).
+    let c = pos2(rect.right() - 6.0 - CROSS / 2.0, rect.center().y);
+    let ink = Stroke::new(1.1_f32, if hot { theme.accent } else { theme.disabled });
+    let d = CROSS / 2.0;
+    p.line_segment([c + vec2(-d, -d), c + vec2(d, d)], ink);
+    p.line_segment([c + vec2(-d, d), c + vec2(d, -d)], ink);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let resp = resp.on_hover_text(format!("Remove {label}"));
+    focus_ring(ui, &resp, theme);
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(accesskit::Role::Button);
+        b.set_label(format!("Remove {label}"));
+    });
+    resp
+}
+
+/// Where the next key goes while recording: a cap in the accent color.
+/// With modifiers held, it shows them, waiting for their key ("Ctrl+…").
+fn recording_chip(ui: &mut Ui, theme: &Theme) {
+    let held = ui.input(|i| i.modifiers);
+    let mut text: String = [
+        (cfg!(target_os = "macos") && held.ctrl, "Ctrl+"),
+        (held.command, if cfg!(target_os = "macos") { "Cmd+" } else { "Ctrl+" }),
+        (held.alt, "Alt+"),
+        (held.shift, "Shift+"),
+    ]
+    .iter()
+    .filter(|(on, _)| *on)
+    .map(|(_, m)| *m)
+    .collect();
+    if text.is_empty() {
+        text = "Press the keys…  Esc stops".to_owned();
+    } else {
+        text += "…";
+    }
+    let g = ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), FontId::proportional(12.0), theme.accent));
+    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 16.0, 20.0), Sense::hover());
+    let p = ui.painter();
+    p.rect(rect, 4.0, theme.raised, Stroke::new(1.5_f32, theme.accent), egui::StrokeKind::Middle);
+    p.galley(pos2(rect.left() + 8.0, rect.center().y - g.size().y / 2.0), g, theme.accent);
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_role(accesskit::Role::Label);
+        b.set_label("Press the new keys; Escape stops");
+    });
+}
+
+/// A small action in text (Add key, Reset), in the accent color.
+fn link_button(ui: &mut Ui, theme: &Theme, text: &str, tip: &str) -> Response {
+    let button = egui::Button::new(RichText::new(text).size(12.5).color(theme.accent)).frame(false).min_size(vec2(0.0, 20.0));
+    let resp = ui.add(button).on_hover_text(tip);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    focus_ring(ui, &resp, theme);
+    resp
+}
+
+/// Above the Keyboard section's list, once the user has keys of their own:
+/// every command back to its default keys, asking first.
+fn reset_all_keys(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, keys: &mut KeyEdit, actions: &mut Vec<SettingsAction>) {
+    use crate::dialog::plain_button;
+    if !v.custom_keys {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        if keys.confirm_reset_all {
+            ui.label(RichText::new("Give every command its default keys again?").color(theme.text));
+            if plain_button(ui, theme, "Reset all", true, 24.0).clicked() {
+                actions.push(SettingsAction::ResetAllKeys);
+                *keys = KeyEdit::default();
+            }
+            if plain_button(ui, theme, "Cancel", true, 24.0).clicked() {
+                keys.confirm_reset_all = false;
+            }
+        } else if plain_button(ui, theme, "Reset all keys…", true, 24.0).clicked() {
+            keys.confirm_reset_all = true;
+        }
+    });
+    ui.add_space(10.0);
 }
 
 /// The parts of one shortcut: its keys (`Ctrl++` is Ctrl and +; the
@@ -3007,6 +3384,98 @@ fn switch_sensing(ui: &mut Ui, theme: &Theme, on: bool, name: &str, sense: Sense
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chord(s: &str) -> Chord {
+        Chord::parse(s).unwrap()
+    }
+
+    #[test]
+    fn a_recorded_key_is_added_asked_about_or_refused() {
+        let keymap = Keymap::default();
+        let current = [chord("F4")];
+        let recording = || KeyEdit { open: Some(CommandId::Edit), recording: true, ..KeyEdit::default() };
+
+        let mut keys = recording();
+        let added = keys.record(&keymap, CommandId::Edit, &current, chord("Ctrl+K"));
+        assert!(matches!(added, Some(SettingsAction::SetKeys(CommandId::Edit, ref k)) if *k == [chord("F4"), chord("Ctrl+K")]));
+        assert!(!keys.recording);
+
+        // Another command's: asked first.
+        let mut keys = recording();
+        assert!(keys.record(&keymap, CommandId::Edit, &current, chord("Ctrl+D")).is_none());
+        assert_eq!(keys.conflict, Some((chord("Ctrl+D"), CommandId::Bookmarks)));
+        assert_eq!(command_title(CommandId::Bookmarks), "Bookmarks");
+
+        // Can't be used: said, and it goes on recording.
+        let mut keys = recording();
+        assert!(keys.record(&keymap, CommandId::Edit, &current, chord("A")).is_none());
+        assert!(keys.recording && keys.message.as_deref().is_some_and(|m| m.contains("quick search")), "{:?}", keys.message);
+        assert!(keys.record(&keymap, CommandId::Edit, &current, chord("Ctrl+V")).is_none());
+        assert!(keys.recording && keys.message.as_deref().is_some_and(|m| m.contains("clipboard")), "{:?}", keys.message);
+
+        // Already its own: nothing to do.
+        let mut keys = recording();
+        assert!(keys.record(&keymap, CommandId::Edit, &current, chord("F4")).is_none());
+        assert!(!keys.recording && keys.conflict.is_none());
+    }
+
+    #[test]
+    fn a_key_pressed_goes_to_the_open_command() {
+        // Not the first command in the list (the key was lost there).
+        let keymap = Keymap::default();
+        let mut keys = KeyEdit { open: Some(CommandId::NewFolder), recording: true, ..KeyEdit::default() };
+        keys.pressed = Some(chord("Ctrl+K"));
+        let action = keys.take_pressed(&keymap);
+        assert!(matches!(action, Some(SettingsAction::SetKeys(CommandId::NewFolder, ref k)) if *k == [chord("F7"), chord("Ctrl+K")]));
+        assert!(keys.pressed.is_none() && !keys.recording);
+        // A second key, after the first was added.
+        let (keymap, _) = Keymap::new(&[("new-folder".to_owned(), vec!["F7".to_owned(), "Ctrl+K".to_owned()])].into());
+        keys.recording = true;
+        keys.pressed = Some(chord("Ctrl+J"));
+        let action = keys.take_pressed(&keymap);
+        assert!(matches!(action, Some(SettingsAction::SetKeys(CommandId::NewFolder, ref k)) if *k == [chord("F7"), chord("Ctrl+K"), chord("Ctrl+J")]));
+    }
+
+    #[test]
+    fn the_line_under_an_open_row_is_one_line() {
+        let ctx = egui::Context::default();
+        let keymap = Keymap::default();
+        let c = COMMANDS.iter().find(|c| c.id == CommandId::Open).unwrap();
+        let mut height = f32::INFINITY;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let row = Rect::from_min_size(ui.cursor().min, vec2(600.0, SHORTCUT_H));
+            ui.allocate_rect(row, Sense::hover());
+            let mut keys = KeyEdit { open: Some(c.id), conflict: Some((chord("Ctrl+PgUp"), CommandId::GoUp)), ..KeyEdit::default() };
+            let top = ui.cursor().top();
+            key_editor(ui, &Theme::dark(), &keymap, &mut keys, c, row, &mut Vec::new());
+            height = ui.cursor().top() - top;
+        })
+        .drop_without_applying_deltas();
+        assert!(height < 40.0, "the line under the row is {height} high");
+    }
+
+    #[test]
+    fn the_recorder_takes_the_key_from_everything_else() {
+        let ctx = egui::Context::default();
+        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND };
+        let events = vec![key(Key::K, true), egui::Event::Text("k".into()), key(Key::K, false), egui::Event::Copy];
+        let (mut taken, mut left) = (None, usize::MAX);
+        ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            taken = take_key(ui);
+            left = ui.input(|i| i.events.len());
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(taken, Some(chord("Ctrl+K")));
+        assert_eq!(left, 0);
+
+        // Ctrl pressed first (a key in egui too): it waits for its key.
+        let ctrl = egui::Event::Key { key: Key::ControlLeft, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND };
+        for (events, expected) in [(vec![ctrl.clone()], None), (vec![ctrl, key(Key::K, true)], Some(chord("Ctrl+K")))] {
+            let mut taken = None;
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| taken = take_key(ui)).drop_without_applying_deltas();
+            assert_eq!(taken, expected);
+        }
+    }
 
     #[test]
     fn shortcuts_split_into_keys_and_words() {
