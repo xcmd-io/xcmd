@@ -47,6 +47,21 @@ impl Subscriber {
     }
 }
 
+/// How a plugin that closed its output ended, for the error: its exit
+/// status (a crash shows as its code), or that it is still running.
+fn exit_status(child: Option<&mut Child>) -> String {
+    let Some(child) = child else { return "no process".into() };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.to_string(),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Ok(None) => return "still running, its output closed".into(),
+            Err(e) => return format!("status unknown: {e}"),
+        }
+    }
+}
+
 struct StartingChild(Option<Child>);
 
 impl Drop for StartingChild {
@@ -249,7 +264,8 @@ impl PluginHost {
                 }
                 Ok(HostEvent::Response(_)) | Ok(HostEvent::RequestFinished(_)) => continue,
                 Ok(HostEvent::Exited) | Err(RecvTimeoutError::Disconnected) => {
-                    return Err(io::Error::other("plugin exited during handshake"));
+                    let status = exit_status(child.0.as_mut());
+                    return Err(io::Error::other(format!("plugin exited during handshake ({status})")));
                 }
                 Err(RecvTimeoutError::Timeout) => continue,
             }
@@ -418,5 +434,29 @@ impl Drop for PluginHost {
             let _ = c.kill();
             let _ = c.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plugin that quits before answering `hello`.
+    #[test]
+    fn exiting_plugin_fixture() {
+        if std::env::var_os("XCMD_TEST_EXIT_EARLY").is_some() {
+            std::process::exit(3);
+        }
+    }
+
+    #[test]
+    fn a_plugin_that_exits_before_hello_reports_how_it_ended() {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "host::tests::exiting_plugin_fixture", "--nocapture", "--"]);
+        command.env("XCMD_TEST_EXIT_EARLY", "1");
+        let Err(error) = PluginHost::spawn(command, Arc::new(|| {})) else { panic!("the plugin answered") };
+        let message = error.to_string();
+        assert!(message.starts_with("plugin exited during handshake ("), "{message}");
+        assert!(message.contains('3'), "the exit code: {message}");
     }
 }
