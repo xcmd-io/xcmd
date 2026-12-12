@@ -362,6 +362,8 @@ pub struct LocalTerminal {
     sent: Option<String>,
     pub error: Option<String>,
     scroll: isize,
+    /// Lines of middle-button autoscroll not scrolled yet.
+    autoscroll_lines: f32,
     selection: Option<Selection>,
     selection_anchor: Option<(SelectionPoint, bool)>,
     ctx: egui::Context,
@@ -485,6 +487,7 @@ impl LocalTerminal {
             mouse_position: None,
             mouse_wheel: egui::Vec2::ZERO,
             scroll: 0,
+            autoscroll_lines: 0.0,
             selection: None,
             selection_anchor: None,
             ctx,
@@ -639,6 +642,7 @@ impl LocalTerminal {
             mouse_position: None,
             mouse_wheel: egui::Vec2::ZERO,
             scroll: 0,
+            autoscroll_lines: 0.0,
             selection: None,
             selection_anchor: None,
             ctx,
@@ -1524,6 +1528,20 @@ impl LocalTerminal {
                     .saturating_sub((-delta / cell_h).ceil() as isize);
             }
             self.scroll = self.scroll.clamp(-(below_bottom as isize), bottom as isize);
+        }
+        // Middle-button autoscroll through the scrollback (when the program
+        // running doesn't take the mouse itself).
+        if !self.capture.mouse && expanded && !alternate {
+            let bottom = content_bottom(screen, cursor.y);
+            let below_bottom = screen.scrollback_rows().saturating_sub(bottom + 1);
+            let can = bottom > 0 || below_bottom > 0;
+            let d = crate::autoscroll::delta(ui, response.id, client, egui::Vec2b::new(false, can));
+            self.autoscroll_lines -= d.y / cell_h;
+            let lines = self.autoscroll_lines.trunc();
+            self.autoscroll_lines -= lines;
+            if lines != 0.0 {
+                self.scroll = self.scroll.saturating_add(lines as isize).clamp(-(below_bottom as isize), bottom as isize);
+            }
         }
         let count = match shown {
             None => rows as usize,
