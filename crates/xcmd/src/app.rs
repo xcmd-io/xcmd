@@ -50,6 +50,7 @@ mod extract;
 mod find_files;
 mod folder_sizes;
 mod keys;
+mod links;
 mod mounts;
 mod multi_rename;
 mod ops;
@@ -291,6 +292,8 @@ enum Pending {
     Mkdir { uid: u64, dir: String, typed: String },
     /// `rename` of `old` in folder `dir`, from tab `uid`.
     Rename { uid: u64, dir: String, old: String },
+    /// `link`: a new link in folder `dir`, for tab `uid` (hard or symbolic).
+    Link { uid: u64, dir: String, hard: bool },
     /// `delete`, `copy` or `move` of items of folder `dir`, from tab `uid`
     /// (its dialog has the details).
     Op { uid: u64, dir: String },
@@ -338,6 +341,9 @@ enum PromptFor {
     NewFolder { uid: u64, dir: String },
     /// A new name for item `old` in folder `dir`.
     Rename { uid: u64, dir: String, old: String },
+    /// The name of a new link to `target` (a full path) in folder `dir`,
+    /// shown by tab `uid`: a hard link, or a symbolic one.
+    Link { uid: u64, dir: String, target: String, hard: bool },
     /// A pattern to select (or deselect) items of tab `uid` showing `dir`.
     Select { uid: u64, dir: String, select: bool },
     /// The name of a file in folder `dir` of tab `uid` to edit, created
@@ -360,7 +366,7 @@ impl PromptFor {
     fn uid(&self) -> Option<u64> {
         match self {
             PromptFor::NewFolder { uid, .. } | PromptFor::Rename { uid, .. } | PromptFor::Select { uid, .. }
-            | PromptFor::NewFile { uid, .. } => Some(*uid),
+            | PromptFor::NewFile { uid, .. } | PromptFor::Link { uid, .. } => Some(*uid),
             PromptFor::ColumnSet { tab, .. } => *tab,
             PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } | PromptFor::RestartToUpdate => None,
         }
@@ -1984,7 +1990,7 @@ impl XcmdApp {
             }
             Pending::Size { .. } => true,
             // Still applied to other tabs showing the folder.
-            Pending::Mkdir { .. } | Pending::Rename { .. } | Pending::Op { .. } | Pending::Roots(_) => true,
+            Pending::Mkdir { .. } | Pending::Rename { .. } | Pending::Link { .. } | Pending::Op { .. } | Pending::Roots(_) => true,
             // A drive menu action: the side's, not the tab's (its form may still be open).
             Pending::RootAction { .. } | Pending::Reorder { .. } => true,
             // The windows' own.
@@ -2733,6 +2739,8 @@ impl XcmdApp {
             CommandId::CutToClipboard => self.copy_to_clipboard(true),
             CommandId::Paste => self.paste(ctx, true),
             CommandId::NewFolder => self.start_new_folder(ctx),
+            CommandId::SymbolicLink => self.start_link(ctx, false),
+            CommandId::HardLink => self.start_link(ctx, true),
             CommandId::FindFiles => self.start_find(ctx),
             CommandId::RevealItem => self.reveal_item(a),
             CommandId::Rename => self.start_rename(ctx),

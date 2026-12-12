@@ -114,6 +114,7 @@ impl XcmdApp {
                     .map(|_| Some("Every tab showing it keeps showing it".to_owned())),
                 PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } | PromptFor::RestartToUpdate => Ok(None),
                 PromptFor::NewFolder { .. } => rules.components(t, sep).map(|parts| folder_preview(&parts)),
+                PromptFor::Link { dir, .. } => Self::check_link_name(&rules, tab, dir, t),
                 PromptFor::NewFile { dir, .. } => {
                     rules.check(t)?;
                     // As the tab shows the folder (the plugin checks too).
@@ -224,7 +225,8 @@ impl XcmdApp {
                     text.clone(),
                     Pending::Rename { uid: *uid, dir: dir.clone(), old: old.clone() },
                 )),
-                PromptFor::Select { .. } | PromptFor::NewFile { .. } | PromptFor::ColumnSet { .. }
+                // Archives have no links (their plugins don't offer them).
+                PromptFor::Link { .. } | PromptFor::Select { .. } | PromptFor::NewFile { .. } | PromptFor::ColumnSet { .. }
                 | PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } | PromptFor::RestartToUpdate => None,
             }
         });
@@ -257,6 +259,19 @@ impl XcmdApp {
                         open.prompt.busy = true;
                         open.req = Some(id);
                         self.pending.insert(id, Pending::Rename { uid: *uid, dir: dir.clone(), old: old.clone() });
+                        self.request_plugins.insert(id, open.plugin);
+                    }
+                    Err(e) => open.prompt.refused(format!("The plugin is not responding: {e}")),
+                }
+            }
+            PromptFor::Link { uid, dir, target, hard } => {
+                let id = host.next_id();
+                let req = Request::Link { id, path: dir.clone(), name: text, target: target.clone(), hard: *hard };
+                match host.send(&req) {
+                    Ok(()) => {
+                        open.prompt.busy = true;
+                        open.req = Some(id);
+                        self.pending.insert(id, Pending::Link { uid: *uid, dir: dir.clone(), hard: *hard });
                         self.request_plugins.insert(id, open.plugin);
                     }
                     Err(e) => open.prompt.refused(format!("The plugin is not responding: {e}")),

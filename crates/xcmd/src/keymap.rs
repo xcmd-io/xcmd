@@ -190,6 +190,7 @@ fn defaults() -> Vec<(&'static str, KeyAction)> {
         ("F4", R(C::Edit)),
         ("Shift+F4", R(C::EditNew)),
         ("F7", R(C::NewFolder)),
+        ("Ctrl+Shift+F5", R(C::SymbolicLink)),
         ("F2", R(C::Rename)),
         // As in Total Commander; with Shift: undo the last one.
         ("Ctrl+M", R(C::MultiRename)),

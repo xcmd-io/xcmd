@@ -771,6 +771,17 @@ context menu for that item. Shift+click still selects a range.
   extension selected. Press `F2` in it to select the whole
   name, then just the extension. Enter renames; Escape cancels. An existing
   item is never replaced.
+* **Create symbolic link (`Ctrl+Shift+F5`) and Create hard link:** a link
+  to the item under the cursor (or the one selected), in the other panel's
+  folder, under the item's name; or, when the other panel shows no folder
+  of the same plugin or the same folder, beside the item as `name (link)`.
+  The window shows what the link points to; type its name and press Enter.
+  An existing item is never replaced. A symbolic link points to the item's
+  full path. Hard links are for files only, on the same drive. On Windows,
+  symbolic links need Developer Mode (or running as administrator). Both
+  are in the command palette; the symbolic one also in an item's context
+  menu. Plugins offer them by announcing `symlink` and `hardlink`; the local
+  plugin does.
 * **Multi-rename (`Ctrl+M`):** new names for the selected items (or, with
   nothing selected, all the panel shows) from a pattern, in a window that
   shows every item's new name as you type, and what is wrong with it.
@@ -2069,6 +2080,7 @@ terminal's ``Ctrl+` `` and `Ctrl+O`, which use Control there too. Settings →
 | `Shift+F6`                  | Rename / move from the item's folder |
 | `Alt+F5`                    | Pack into a new archive (ZIP, TAR, TAR.GZ, TAR.XZ…) in the other panel's folder |
 | `Alt+Shift+F5`              | Move into an archive: pack, then delete the originals |
+| `Ctrl+Shift+F5`             | Create a symbolic link to the item in the other panel's folder |
 | `Alt+F9`                    | Extract the archives into the other panel's folder |
 | `F3`                        | View the file in a window (with the quick view open: its file) |
 | `Shift+F3`                  | Quick view in the other panel, following the cursor (again: close) |

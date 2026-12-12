@@ -4715,7 +4715,9 @@ fn keymap_does_what_the_old_map_did() {
                 && new.is_none()
                 && matches!(old, Some(KeyAction::Run(_)))
                 && old == legacy_key_action(key, held(command, alt, false));
-            assert!(terminal || shift_ignored, "{key:?} command={command} alt={alt} shift={shift}: {old:?} became {new:?}");
+            // Commands added since, on keys that did nothing.
+            let added = old.is_none() && matches!(new, Some(KeyAction::Run(CommandId::SymbolicLink)));
+            assert!(terminal || shift_ignored || added, "{key:?} command={command} alt={alt} shift={shift}: {old:?} became {new:?}");
         }
     }
 }
@@ -4943,4 +4945,76 @@ fn long_press_is_a_click_with_a_mouse_only() {
     }
     assert!(held_click(false), "a mouse press held for 2 s");
     assert!(!held_click(true), "a touch held for 2 s");
+}
+
+#[test]
+fn links_go_to_the_other_panel_or_beside_the_item() {
+    assert!(matches!(key_action(Key::F5, held(true, false, true)), Some(KeyAction::Run(CommandId::SymbolicLink))));
+    let temp = tempfile::tempdir().unwrap();
+    let (from, to) = (temp.path().join("from"), temp.path().join("to"));
+    std::fs::create_dir_all(from.join("docs")).unwrap();
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::write(from.join("a.txt"), b"abc").unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, from.to_str().unwrap().into(), None);
+    app.navigate(1, to.to_str().unwrap().into(), None);
+    finish_requests(&mut app);
+    app.active = 0;
+    let cursor_on = |app: &mut XcmdApp, name: &str| {
+        let panel = app.panel_mut(0);
+        panel.cursor = panel.listing.position_of(name).unwrap() + usize::from(panel.has_up());
+    };
+    let toast = |app: &XcmdApp| app.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+
+    // A hard link, in the other panel's folder, under the item's name.
+    cursor_on(&mut app, "a.txt");
+    app.start_link(&ctx, true);
+    assert_eq!(app.prompts.len(), 1);
+    assert_eq!(app.prompts[0].prompt.text, "a.txt");
+    assert!(matches!(&app.prompts[0].what, PromptFor::Link { dir, hard: true, .. } if *dir == app.panel(1).listing.path));
+    app.submit_prompt(0, "a.txt".into());
+    finish_requests(&mut app);
+    assert!(app.prompts.is_empty());
+    assert_eq!(std::fs::read(to.join("a.txt")).unwrap(), b"abc");
+    assert_eq!(app.panel(1).cursor_name().as_deref(), Some("a.txt"));
+    assert!(toast(&app).starts_with("Created hard link “a.txt” in "), "{}", toast(&app));
+
+    // A taken name keeps the dialog open, to change it.
+    app.start_link(&ctx, true);
+    app.submit_prompt(0, "a.txt".into());
+    finish_requests(&mut app);
+    assert_eq!(app.prompts.len(), 1);
+    assert!(app.prompts[0].prompt.error.as_deref().is_some_and(|e| e.contains("already exists")));
+    app.prompts.clear();
+
+    // Folders have no hard links.
+    cursor_on(&mut app, "docs");
+    app.start_link(&ctx, true);
+    assert!(app.prompts.is_empty());
+    assert!(toast(&app).starts_with("Folders can't have hard links"));
+
+    // Both panels in one folder: beside the item, under another name.
+    app.navigate(1, from.to_str().unwrap().into(), None);
+    finish_requests(&mut app);
+    cursor_on(&mut app, "a.txt");
+    app.start_link(&ctx, true);
+    assert_eq!(app.prompts[0].prompt.text, "a (link).txt");
+    assert!(matches!(&app.prompts[0].what, PromptFor::Link { dir, .. } if *dir == app.panel(0).listing.path));
+    app.prompts.clear();
+
+    // A symbolic link to a folder (Windows allows them only in Developer
+    // Mode or to administrators).
+    cursor_on(&mut app, "docs");
+    app.start_link(&ctx, false);
+    assert_eq!(app.prompts[0].prompt.text, "docs (link)");
+    app.submit_prompt(0, "docs (link)".into());
+    finish_requests(&mut app);
+    if cfg!(windows) && toast(&app).contains("Developer Mode") {
+        return;
+    }
+    assert!(app.prompts.is_empty());
+    assert!(std::fs::symlink_metadata(from.join("docs (link)")).unwrap().file_type().is_symlink());
+    assert_eq!(app.panel(0).cursor_name().as_deref(), Some("docs (link)"));
 }

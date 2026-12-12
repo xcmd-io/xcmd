@@ -89,6 +89,11 @@ pub enum CommandId {
     EditNew,
     /// Asks for a name and creates a folder in the active panel.
     NewFolder,
+    /// Asks for a name and creates a symbolic link to the item under the
+    /// cursor in the other panel's folder (Ctrl+Shift+F5).
+    SymbolicLink,
+    /// Like SymbolicLink, but a hard link (files only).
+    HardLink,
     /// Opens the Find files dialog for the active tab (Alt+F7).
     FindFiles,
     /// In search results: shows the folder of the item under the cursor,
@@ -237,6 +242,8 @@ const NAMED: &[CommandId] = {
         C::Edit,
         C::EditNew,
         C::NewFolder,
+        C::SymbolicLink,
+        C::HardLink,
         C::FindFiles,
         C::RevealItem,
         C::Rename,
@@ -341,6 +348,8 @@ impl CommandId {
             C::Edit => "edit",
             C::EditNew => "edit-new",
             C::NewFolder => "new-folder",
+            C::SymbolicLink => "symbolic-link",
+            C::HardLink => "hard-link",
             C::FindFiles => "find-files",
             C::RevealItem => "reveal-item",
             C::Rename => "rename",
@@ -454,7 +463,8 @@ impl Command {
             C::Open | C::OpenContainer | C::GoUp | C::GoTo | C::GoHome | C::Back | C::Forward | C::Refresh
             | C::Bookmarks | C::ToggleBookmark | C::DrivesLeft | C::DrivesRight => 0,
             C::Copy | C::Move | C::CopyHere | C::MoveHere | C::Pack | C::PackMove | C::Extract | C::CalcSizes | C::CopyToClipboard
-            | C::CutToClipboard | C::Paste | C::Edit | C::EditNew | C::NewFolder | C::Rename | C::MultiRename
+            | C::CutToClipboard | C::Paste | C::Edit | C::EditNew | C::NewFolder | C::SymbolicLink | C::HardLink | C::Rename
+            | C::MultiRename
             | C::UndoMultiRename | C::Delete | C::DeletePermanently | C::Properties | C::ChangeAttributes
             | C::OpenSystemProperties | C::UndoProperties => 1,
             C::SelectAll | C::DeselectAll | C::InvertSelection | C::SelectPattern | C::DeselectPattern => 2,
@@ -524,6 +534,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::Edit, title: "Edit file", hints: "" },
     Command { id: CommandId::EditNew, title: "Edit new file…", hints: "" },
     Command { id: CommandId::NewFolder, title: "New folder…", hints: "" },
+    Command { id: CommandId::SymbolicLink, title: "Create symbolic link…", hints: "" },
+    Command { id: CommandId::HardLink, title: "Create hard link…", hints: "" },
     Command { id: CommandId::FindFiles, title: "Find files…", hints: "" },
     Command { id: CommandId::RevealItem, title: "Go to the folder of the item found", hints: "" },
     Command { id: CommandId::Rename, title: "Rename…", hints: "" },

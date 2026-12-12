@@ -144,7 +144,7 @@ impl XcmdApp {
                     }
                 }
                 // The created or renamed item, as it is now.
-                Some(Pending::Mkdir { dir, .. }) => {
+                Some(Pending::Mkdir { dir, .. } | Pending::Link { dir, .. }) => {
                     let dir = dir.clone();
                     self.sizes_changed(plugin, &dir, &[]);
                     self.update_folder(plugin, &dir, &[], items);
@@ -212,6 +212,7 @@ impl XcmdApp {
                 }
                 Some(Pending::Mkdir { uid, dir, .. }) => self.mkdir_done(id, uid, &dir, name),
                 Some(Pending::Rename { uid, dir, old }) => self.rename_done(id, uid, &dir, &old, name),
+                Some(Pending::Link { uid, dir, hard }) => self.link_done(id, uid, &dir, hard, name),
                 Some(Pending::Op { uid, dir }) => self.op_finished(id, uid, &dir, path, None),
                 Some(Pending::List(uid)) => {
                     let focused = self.is_focused_tab(uid);
@@ -260,6 +261,7 @@ impl XcmdApp {
                 }
                 Some(Pending::Mkdir { uid, dir, typed }) => self.mkdir_failed(id, uid, &dir, &typed, code, message),
                 Some(Pending::Rename { uid, dir, .. }) => self.rename_failed(id, uid, &dir, code, message),
+                Some(Pending::Link { .. }) => self.link_failed(id, code, message),
                 Some(Pending::Op { uid, dir }) => self.op_finished(id, uid, &dir, None, Some((code, message))),
                 Some(Pending::List(uid)) => {
                     if code.as_deref() != Some(code::CANCELLED) && self.is_focused_tab(uid) {

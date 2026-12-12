@@ -2818,6 +2818,7 @@ fn item_context_menu(ui: &mut Ui, is_dir: bool, actions: &mut Vec<PanelAction>) 
     context_command(ui, actions, "Move to other panel…", CommandId::Move);
     context_command(ui, actions, "Copy to clipboard", CommandId::CopyToClipboard);
     context_command(ui, actions, "Cut to clipboard", CommandId::CutToClipboard);
+    context_command(ui, actions, "Create symbolic link…", CommandId::SymbolicLink);
     ui.separator();
     context_command(ui, actions, "Rename…", CommandId::Rename);
     context_command(ui, actions, "Delete…", CommandId::Delete);
