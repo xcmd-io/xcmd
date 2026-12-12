@@ -4882,15 +4882,18 @@ fn keys_from_settings_run_their_commands() {
     let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None]);
     let toast = app.toast.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
     assert!(toast.contains("frobnicate"), "what was skipped is said: {toast:?}");
-    let press = |app: &mut XcmdApp, key: Key| {
-        let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: ctrl() };
+    let press_with = |app: &mut XcmdApp, key: Key, modifiers: Modifiers| {
+        let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
         ctx.run_ui(egui::RawInput { events: vec![event(true), event(false)], ..Default::default() }, |_| app.handle_keys(&ctx))
             .drop_without_applying_deltas();
     };
+    let press = |app: &mut XcmdApp, key: Key| press_with(app, key, ctrl());
+    // Alt+. is a default of toggle-hidden on every platform (Ctrl+H isn't on macOS).
+    let alt = Modifiers { alt: true, ..Default::default() };
     let shown = app.settings.show_hidden;
     press(&mut app, Key::J);
     assert_eq!(app.settings.show_hidden, !shown, "the user's key runs it");
-    press(&mut app, Key::H);
+    press_with(&mut app, Key::Period, alt);
     assert_eq!(app.settings.show_hidden, !shown, "its default key no longer does");
 
     // Changed in Settings → Keyboard: the keymap follows, and it is saved.
@@ -4901,7 +4904,7 @@ fn keys_from_settings_run_their_commands() {
     assert_eq!(Settings::load().keys.get("toggle-hidden"), Some(&Vec::new()));
     app.settings.keys.clear();
     app.keys_changed();
-    press(&mut app, Key::H);
+    press_with(&mut app, Key::Period, alt);
     assert_eq!(app.settings.show_hidden, shown, "its default key again");
 }
 
