@@ -268,6 +268,9 @@ pub struct PackForm {
     /// The archive named is there already: the items are added to it (the
     /// button says Add). Set by the app as the name is typed.
     pub adding: bool,
+    /// Whether the originals are deleted once the archive is written (the
+    /// button says Move); None where they can't be (not offered).
+    pub moving: Option<bool>,
     /// Skip's line is open (it starts closed, saying what is set).
     skip_open: bool,
     /// After packing: the names Skip left out (folders with all they
@@ -336,6 +339,7 @@ impl PackForm {
             skip_line_focus: false,
             has_folders: true,
             adding: false,
+            moving: None,
             skip_open: false,
             left_out: Default::default(),
         };
@@ -886,8 +890,13 @@ impl OpDialog {
         check: &impl Fn(&str, Option<&str>) -> Check,
     ) -> Option<OpAction> {
         let ctx = ui.ctx().clone();
-        // Into an archive that is there: Add, not Pack.
-        let verb = if self.pack.as_ref().is_some_and(|p| p.adding) { "Add" } else { self.op.verb() };
+        // Deleting the originals afterwards: Move; into an archive that is
+        // there: Add; else Pack.
+        let verb = match &self.pack {
+            Some(p) if p.moving == Some(true) => "Move",
+            Some(p) if p.adding => "Add",
+            _ => self.op.verb(),
+        };
         let this = match &self.several {
             Some(s) if self.op == Op::Extract => format!("these {} archives", s.files),
             Some(s) => format!("these {}", s.what()),
@@ -1206,12 +1215,25 @@ fn pack_options(ui: &mut Ui, theme: &Theme, pack: &mut PackForm, key: &str, ours
             changed |= keep_folders_box(ui, theme, keep, "Keep their folders (as found under the searched folder)", ours);
         }
     }
-    // Skip: only inside folders (a selected file always goes in). A line
-    // that opens the field, saying what is set, as Find files' Size and
-    // date does.
+    // Moving: the originals go once the archive is written (Alt+Shift+F5
+    // checks it), where they can be moved.
+    if let Some(moving) = &mut pack.moving {
+        ui.add_space(8.0);
+        // Alt+D: delete the originals afterwards.
+        if alt_key(ui, 'd', ours) {
+            *moving = !*moving;
+            changed = true;
+        }
+        let r = ui.checkbox(moving, RichText::new("Delete the originals once the archive is written").size(12.5).color(theme.text));
+        key_badge(ui, theme, r.rect.left(), r.rect.center().y, 'd', Some(r.id));
+        changed |= r.changed();
+    }
+    // Skip: only inside folders (a selected file always goes in), and not
+    // when moving (a folder goes whole or not at all). A line that opens
+    // the field, saying what is set, as Find files' Size and date does.
     pack.skip_focus = false;
     pack.skip_line_focus = false;
-    if pack.has_folders {
+    if pack.has_folders && pack.moving != Some(true) {
         // Last, under a rule, as in Find files: opening it moves nothing
         // but the buttons.
         ui.add_space(12.0);

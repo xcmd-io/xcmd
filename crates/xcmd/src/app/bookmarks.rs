@@ -227,7 +227,7 @@ impl XcmdApp {
                 }
             }
             CommandId::Copy | CommandId::Move | CommandId::CopyHere | CommandId::MoveHere | CommandId::Pack
-            | CommandId::Extract | CommandId::CalcSizes | CommandId::CopyToClipboard | CommandId::CutToClipboard | CommandId::Paste
+            | CommandId::PackMove | CommandId::Extract | CommandId::CalcSizes | CommandId::CopyToClipboard | CommandId::CutToClipboard | CommandId::Paste
             | CommandId::View | CommandId::QuickView | CommandId::CompareFiles | CommandId::CompareFilesInPanels
             | CommandId::Edit | CommandId::EditNew | CommandId::FindFiles | CommandId::RevealItem
             | CommandId::MultiRename | CommandId::OpenContainer | CommandId::Compare | CommandId::Properties

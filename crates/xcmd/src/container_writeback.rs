@@ -65,6 +65,11 @@ pub struct Pack {
     /// are refused before anything is read, naming them; folders the items
     /// only pass through (`keep_folders`) merge with those there.
     pub adding: bool,
+    /// The originals are removed once the archive is written (see
+    /// [`remove_originals`]), if unchanged since read. Links are refused
+    /// then, not left out, so a folder goes whole or not at all (and `skip`
+    /// should be None).
+    pub moving: bool,
 }
 
 /// How far packing has read the items: `done` of `total` files, `bytes` of
@@ -196,7 +201,7 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
     }
     let transfer = match &edit {
         Edit::Import { source, items, moving, .. } => Some((source, items, *moving, None)),
-        Edit::Pack { source, items, pack } => Some((source, items, false, Some(pack))),
+        Edit::Pack { source, items, pack } => Some((source, items, pack.moving, Some(pack))),
         _ => None,
     };
     if let Some((source, items, moving, pack)) = transfer {
@@ -220,8 +225,9 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
             // selected itself is refused, as when copying).
             let keep = |entry: &xcmd_protocol::Entry| {
                 pack.is_none_or(|pack| {
+                    // (Moving: kept, so the walk refuses it.)
                     if entry.link {
-                        return false;
+                        return pack.moving;
                     }
                     let skipped = pack.skip.as_ref().is_some_and(|skip| skip.excluded(&entry.name, entry.is_dir()));
                     if skipped {
@@ -483,18 +489,32 @@ fn verify_written(host: Arc<PluginHost>, path: &str, written: &Path) -> io::Resu
 /// archive's size.
 pub fn create(provider: Arc<PluginHost>, edit: Edit, host: Arc<PluginHost>, path: &str, cancelled: &Arc<AtomicBool>) -> io::Result<u64> {
     let layer = Layer { host: provider, snapshot: tempfile::tempfile()?, inner: None };
-    let (outputs, _) = prepare_with_removals(vec![layer], edit, cancelled)?;
+    let (outputs, removals) = prepare_with_removals(vec![layer], edit, cancelled)?;
     let archive = outputs.into_iter().next().ok_or_else(|| io::Error::other("Missing archive"))?;
     let size = archive.as_file().metadata()?.len();
     check(cancelled)?;
     if host.info.local {
+        // Moving: never into a folder that goes.
+        if let (Some(Removals::Local(local)), Some(folder)) = (&removals, Path::new(path).parent()) {
+            local.check_destination(folder)?;
+        }
         install_new(archive.path(), Path::new(path), cancelled)?;
     } else {
         let mut source = LocalFile::open(archive.path())?;
         xcmd_core::transfer::write(&host, path, None, &mut source, cancelled)?;
         verify_written(host, path, archive.path())?;
     }
+    remove_originals(removals)?;
     Ok(size)
+}
+
+/// Once the archive is written: removes the originals of a move, those
+/// unchanged since they were read. Not stopped halfway; a failure says the
+/// archive is there.
+pub fn remove_originals(removals: Option<Removals>) -> io::Result<()> {
+    let Some(removals) = removals else { return Ok(()) };
+    removals.remove(&AtomicBool::new(false))
+        .map_err(|error| io::Error::other(format!("The archive is written, but removing the originals failed: {error}")))
 }
 
 /// Copies the local file `file` to `destination` (on this computer), which
@@ -755,6 +775,7 @@ mod tests {
             keep_folders: false,
             progress: Some(Arc::new(move |read| told.lock().unwrap().push(read))),
             adding: false,
+            moving: false,
         };
         let items = vec![(root.to_str().unwrap().to_owned(), "src".to_owned(), true)];
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -797,6 +818,7 @@ mod tests {
             keep_folders,
             progress: None,
             adding: true,
+            moving: false,
         };
         let names = |archive: &NamedTempFile| {
             let mut paths: Vec<String> = xcmd_plugin_zip::open(archive.reopen().unwrap()).unwrap()

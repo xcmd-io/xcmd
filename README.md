@@ -1894,6 +1894,19 @@ items Skip left out, naming the first few. The window remembers the
 format, the compression and Skip for next time. Symbolic links inside
 folders are left out.
 
+`Alt+Shift+F5` (or **Move into archive…**) does the same and then deletes
+the originals: its window has **Delete the originals once the archive is
+written** (`Alt+D`) checked, and the button says Move. `Alt+F5`'s window
+has the same checkbox, unchecked; it is offered where the originals can be
+removed safely, as for `F6` into an archive: local files (from one folder:
+search results from several can't be moved), and plugins that remove only
+what wasn't changed. The originals go only once the archive is written and
+checked, and only those unchanged since they were read; if any can't go,
+the window says so and the archive stays. When moving, Skip isn't offered
+and links are refused rather than left out, so a folder goes whole or not
+at all, and an archive can't go into a folder that is moved. Moved rows
+leave the panels at once.
+
 Items of search results go in with their folders (when some are in folders
 below the searched one): each at its path from the searched folder (`src/app/pack.rs`), so files of the same name in
 different folders stay apart. A file inside a selected folder goes in once,
@@ -2035,6 +2048,7 @@ terminal's ``Ctrl+` `` and `Ctrl+O`, which use Control there too. Settings →
 | `Shift+F5`                  | Copy within the folder (new name) |
 | `Shift+F6`                  | Rename / move from the item's folder |
 | `Alt+F5`                    | Pack into a new archive (ZIP, TAR, TAR.GZ, TAR.XZ…) in the other panel's folder |
+| `Alt+Shift+F5`              | Move into an archive: pack, then delete the originals |
 | `Alt+F9`                    | Extract the archives into the other panel's folder |
 | `F3`                        | View the file in a window (with the quick view open: its file) |
 | `Shift+F3`                  | Quick view in the other panel, following the cursor (again: close) |

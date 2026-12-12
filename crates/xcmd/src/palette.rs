@@ -40,6 +40,9 @@ pub enum CommandId {
     /// Packs the selection (or the item under the cursor) into a new
     /// archive in the other panel's folder, after asking its name and how.
     Pack,
+    /// Pack, then delete the originals once the archive is written
+    /// (Alt+Shift+F5).
+    PackMove,
     /// Extracts the selected archives (or the one under the cursor) into
     /// the other panel's folder, after asking where and how.
     Extract,
@@ -213,7 +216,7 @@ impl Command {
         match self.id {
             C::Open | C::OpenContainer | C::GoUp | C::GoTo | C::GoHome | C::Back | C::Forward | C::Refresh
             | C::Bookmarks | C::ToggleBookmark | C::DrivesLeft | C::DrivesRight => 0,
-            C::Copy | C::Move | C::CopyHere | C::MoveHere | C::Pack | C::Extract | C::CalcSizes | C::CopyToClipboard
+            C::Copy | C::Move | C::CopyHere | C::MoveHere | C::Pack | C::PackMove | C::Extract | C::CalcSizes | C::CopyToClipboard
             | C::CutToClipboard | C::Paste | C::Edit | C::EditNew | C::NewFolder | C::Rename | C::MultiRename
             | C::UndoMultiRename | C::Delete | C::DeletePermanently | C::Properties | C::ChangeAttributes
             | C::OpenSystemProperties | C::UndoProperties => 1,
@@ -280,6 +283,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::CopyHere, title: "Copy within this folder…", keys: "Shift+F5" },
     Command { id: CommandId::MoveHere, title: "Move or rename in this folder…", keys: "Shift+F6" },
     Command { id: CommandId::Pack, title: "Pack into archive…", keys: "Alt+F5" },
+    Command { id: CommandId::PackMove, title: "Move into archive…", keys: "Alt+Shift+F5" },
     Command { id: CommandId::Extract, title: "Extract archives…", keys: "Alt+F9" },
     Command { id: CommandId::CalcSizes, title: "Calculate folder sizes", keys: "Alt+Shift+Enter, Space" },
     Command { id: CommandId::Compare, title: "Compare folders (compare mode on or off)", keys: "Shift+F2" },

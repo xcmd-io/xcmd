@@ -645,6 +645,7 @@ pub(super) fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
             Key::F7 if !m.shift && !m.command => Some(R(C::FindFiles)),
             // Pack into archive, as in Total Commander.
             Key::F5 if !m.shift && !m.command => Some(R(C::Pack)),
+            Key::F5 if !m.command => Some(R(C::PackMove)),
             // Extract, as in Total Commander.
             Key::F9 if !m.shift && !m.command => Some(R(C::Extract)),
             _ => None,

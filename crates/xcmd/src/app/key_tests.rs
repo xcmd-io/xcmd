@@ -2596,6 +2596,73 @@ fn alt_f5_adds_to_an_archive_that_is_there_and_refuses_names_it_has() {
     assert_eq!(entries(), ["docs/a.txt", "index.html", "notes.txt"]);
 }
 
+/// Waits until the Pack window knows the formats the plugins make.
+fn wait_for_pack_formats(app: &mut XcmdApp) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.ops[0].dlg.pack.as_ref().unwrap().loading() {
+        assert!(Instant::now() < deadline, "the plugins didn't say what they make");
+        app.receive_pack_formats();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn alt_shift_f5_moves_items_into_an_archive_and_never_into_themselves() {
+    let temp = tempfile::tempdir().unwrap();
+    let (from, to) = (temp.path().join("from"), temp.path().join("to"));
+    std::fs::create_dir_all(from.join("docs")).unwrap();
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::write(from.join("notes.txt"), b"n").unwrap();
+    std::fs::write(from.join("docs").join("a.txt"), b"a").unwrap();
+    std::fs::write(from.join("keep.txt"), b"k").unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, from.to_str().unwrap().into(), None);
+    app.navigate(1, from.join("docs").to_str().unwrap().into(), None);
+    finish_requests(&mut app);
+    // Skip from an earlier Pack: not used when moving.
+    app.pack_skip = "docs/".into();
+    let select = |app: &mut XcmdApp| {
+        app.panel_mut(0).selected = ["docs", "notes.txt"].map(String::from).into();
+        app.active = 0;
+    };
+
+    // Into a folder that goes with them: refused, nothing written or deleted.
+    select(&mut app);
+    app.start_pack_as(&ctx, true);
+    wait_for_pack_formats(&mut app);
+    assert_eq!(app.ops[0].dlg.pack.as_ref().unwrap().moving, Some(true));
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert_eq!(app.ops.len(), 1, "back to the form");
+    let error = app.ops[0].dlg.dest.as_ref().unwrap().error.clone().unwrap_or_default();
+    assert!(error.contains("inside a source item"), "{error}");
+    assert!(from.join("notes.txt").exists() && from.join("docs").join("a.txt").exists());
+    assert_eq!(std::fs::read_dir(from.join("docs")).unwrap().count(), 1, "no archive in docs");
+    app.ops.clear();
+
+    // Into the other folder: packed, then the originals go.
+    app.navigate(1, to.to_str().unwrap().into(), None);
+    finish_requests(&mut app);
+    select(&mut app);
+    app.start_pack_as(&ctx, true);
+    wait_for_pack_formats(&mut app);
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert!(app.ops.is_empty(), "done");
+    assert_eq!(app.toast.as_ref().unwrap().0, "Moved 2 items into “from.zip”");
+    let mut paths: Vec<String> = xcmd_plugin_zip::open(std::fs::File::open(to.join("from.zip")).unwrap()).unwrap()
+        .entries().filter(|e| !e.directory).map(|e| e.path.clone()).collect();
+    paths.sort();
+    assert_eq!(paths, ["docs/a.txt", "notes.txt"], "Skip wasn't used");
+    assert!(!from.join("notes.txt").exists() && !from.join("docs").exists(), "the originals went");
+    assert!(from.join("keep.txt").exists(), "what wasn't selected stays");
+    finish_requests(&mut app);
+    assert!(app.panel(0).listing.row_by_name("notes.txt").is_none());
+    assert_eq!(app.pack_skip, "docs/", "kept for packing");
+}
+
 #[test]
 fn mounts_local_and_nested_zip_sources() {
     let inner = zip_data(&[("file.txt", b"nested")]);
@@ -3769,6 +3836,8 @@ fn key_map() {
     assert!(matches!(key_action(Key::F7, Modifiers::ALT), Some(KeyAction::Run(CommandId::FindFiles))));
     assert!(matches!(key_action(Key::F5, Modifiers::ALT), Some(KeyAction::Run(CommandId::Pack))));
     assert!(matches!(key_action(Key::F9, Modifiers::ALT), Some(KeyAction::Run(CommandId::Extract))));
+    assert!(matches!(key_action(Key::F5, Modifiers::ALT), Some(KeyAction::Run(CommandId::Pack))));
+    assert!(matches!(key_action(Key::F5, Modifiers::ALT | Modifiers::SHIFT), Some(KeyAction::Run(CommandId::PackMove))));
     assert!(matches!(key_action(Key::ArrowDown, Modifiers::ALT), Some(KeyAction::Run(CommandId::NextChangedFile))));
     assert!(matches!(key_action(Key::ArrowUp, Modifiers::ALT), Some(KeyAction::Run(CommandId::PrevChangedFile))));
     assert!(matches!(key_action(Key::Enter, Modifiers::SHIFT), Some(KeyAction::Run(CommandId::RevealItem))));

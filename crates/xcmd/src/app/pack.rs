@@ -220,6 +220,12 @@ impl XcmdApp {
     /// Alt+F5: asks how to pack the selection (or the item under the
     /// cursor) into a new archive in the other panel's folder.
     pub(super) fn start_pack(&mut self, ctx: &egui::Context) {
+        self.start_pack_as(ctx, false);
+    }
+
+    /// Alt+F5, or with `moving` Alt+Shift+F5: the originals deleted once
+    /// the archive is written (checked in the window, where they can be).
+    pub(super) fn start_pack_as(&mut self, ctx: &egui::Context, moving: bool) {
         if self.refuse_archive_items(self.active) {
             return;
         }
@@ -248,11 +254,33 @@ impl XcmdApp {
         if !self.hosts[destination_plugin].as_ref().is_some_and(|h| h.info.local || h.info.supports(op::WRITE)) {
             return self.toast("Files can't be written in the other panel's folder");
         }
+        // Moving is offered where the originals can be removed safely: local
+        // files (all in one folder), or a plugin that removes only what
+        // wasn't changed, as for F6 into an archive.
+        let several_folders = || {
+            let mut parents = targets.iter().map(|(n, _)| n.rsplit_once(sep.as_str()).map_or("", |(parent, _)| parent));
+            parents.next().is_some_and(|first| parents.any(|other| other != first))
+        };
+        let can_move = self.hosts[plugin].as_ref().is_some_and(|h| {
+            (h.info.local && !several_folders()) || (!h.info.local && h.info.supports(op::REMOVE_IF_REVISION))
+        });
+        if moving && !can_move {
+            return self.toast(if several_folders() {
+                "Moving into an archive works on the items of one folder: go to the folder first (Shift+Enter)"
+            } else {
+                "Items here can't be moved into an archive"
+            });
+        }
         let names: Vec<String> = targets.iter().map(|(n, _)| n.clone()).collect();
         if let Some(o) = self.ops.iter_mut().find(|o| o.dlg.op == Op::Pack && o.plugin == plugin && o.dir == dir && o.names == names) {
             if let (Stage::Confirm, Some(d)) = (&o.dlg.stage, &mut o.dlg.dest) {
                 d.dir = to;
                 d.error = None;
+            }
+            if let (Stage::Confirm, Some(pack)) = (&o.dlg.stage, &mut o.dlg.pack) {
+                if moving {
+                    pack.moving = Some(true);
+                }
             }
             return o.win.focus(ctx);
         }
@@ -271,6 +299,7 @@ impl XcmdApp {
         );
         let mut form = if found && below_searched(&targets, &sep) { form.found(clashes(&targets, &sep)) } else { form };
         form.has_folders = targets.iter().any(|(_, is_dir)| *is_dir);
+        form.moving = can_move.then_some(moving);
         let name = form.name();
         let (title, dlg) = if let [(item, is_dir)] = &targets[..] {
             let dlg = OpDialog::new(Op::Pack, path::join(&dir, item, &sep), *is_dir, None);
@@ -362,7 +391,9 @@ impl XcmdApp {
         let archive = path::join(&folder, &name, &destination.info.sep);
         // Skip applies inside folders; with none selected it isn't shown,
         // and what was typed before is kept for next time.
-        let skip_text = if form.has_folders { form.skip.trim() } else { "" };
+        // (Not when moving: a folder goes whole or not at all.)
+        let moving = form.moving == Some(true);
+        let skip_text = if form.has_folders && !moving { form.skip.trim() } else { "" };
         let skip = match skip_text {
             "" => None,
             text => match Query::parse(&format!("| {text}")) {
@@ -388,9 +419,10 @@ impl XcmdApp {
         };
         self.pack_level = form.level;
         self.pack_format = format.extension.clone();
-        if form.has_folders {
+        if form.has_folders && !moving {
             self.pack_skip = form.skip.trim().to_owned();
         }
+        let moved_names = if moving { o.names.clone() } else { Vec::new() };
         let left_out = form.left_out.clone();
         if let Ok(mut names) = left_out.lock() {
             names.clear();
@@ -457,17 +489,27 @@ impl XcmdApp {
                         keep_folders,
                         progress: Some(progress),
                         adding,
+                        moving,
                     },
                 };
                 if adding {
                     let provider = Arc::new(provider);
                     let layer = Layer { snapshot: provider.snapshot(worker_cancelled.clone())?, host: provider, inner: None };
-                    crate::container_writeback::commit(vec![layer], edit, destination, &archive, &revision, worker_cancelled.clone())
+                    let (_, _, removals) = crate::container_writeback::commit(vec![layer], edit, destination, &archive, &revision, worker_cancelled.clone())
                         .map_err(|failure| failure.error)?;
+                    crate::container_writeback::remove_originals(removals)?;
                     return Ok(0);
                 }
                 crate::container_writeback::create(Arc::new(provider), edit, destination, &archive, &worker_cancelled)
             })();
+            // Moved: their rows go from the panels at once, as with F6.
+            if result.is_ok() {
+                for name in moved_names {
+                    if tx.send(Response::Item { id, name, to: None }).is_ok() {
+                        waker();
+                    }
+                }
+            }
             let response = match result {
                 Ok(_) => Response::Done { id, path: Some(done_folder), parent: None, name: Some(done_name) },
                 Err(_) if worker_cancelled.load(Ordering::Acquire) => Response::Error {
@@ -511,6 +553,7 @@ impl XcmdApp {
         let sep = o.sep.clone();
         let left_out = o.dlg.pack.as_ref().map(|p| p.left_out.lock().map(|l| l.clone()).unwrap_or_default()).unwrap_or_default();
         let added = o.dlg.pack.as_ref().is_some_and(|p| p.adding);
+        let moved = o.dlg.pack.as_ref().is_some_and(|p| p.moving == Some(true));
         match error {
             None => {
                 self.ops.remove(k);
@@ -528,11 +571,13 @@ impl XcmdApp {
                 for (si, ti) in showing {
                     self.navigate_tab(si, ti, folder.clone(), Some(name.clone()));
                 }
-                let packed = match (&names[..], added) {
-                    ([one], false) => format!("Packed “{}” into “{name}”", path::file_name(one, &sep)),
-                    (_, false) => format!("Packed {} items into “{name}”", names.len()),
-                    ([one], true) => format!("Added “{}” to “{name}”", path::file_name(one, &sep)),
-                    (_, true) => format!("Added {} items to “{name}”", names.len()),
+                let packed = match (&names[..], moved, added) {
+                    ([one], true, _) => format!("Moved “{}” into “{name}”", path::file_name(one, &sep)),
+                    (_, true, _) => format!("Moved {} items into “{name}”", names.len()),
+                    ([one], false, false) => format!("Packed “{}” into “{name}”", path::file_name(one, &sep)),
+                    (_, false, false) => format!("Packed {} items into “{name}”", names.len()),
+                    ([one], false, true) => format!("Added “{}” to “{name}”", path::file_name(one, &sep)),
+                    (_, false, true) => format!("Added {} items to “{name}”", names.len()),
                 };
                 self.toast(match left_out_note(&left_out) {
                     Some(note) => format!("{packed}; {note}"),

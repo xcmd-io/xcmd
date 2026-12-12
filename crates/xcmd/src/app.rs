@@ -2674,6 +2674,7 @@ impl XcmdApp {
             CommandId::CopyHere => self.start_transfer(ctx, Op::Copy, true),
             CommandId::MoveHere => self.start_transfer(ctx, Op::Move, true),
             CommandId::Pack => self.start_pack(ctx),
+            CommandId::PackMove => self.start_pack_as(ctx, true),
             CommandId::Extract => self.start_extract(ctx),
             CommandId::CalcSizes => self.calculate_sizes_command(),
             CommandId::Compare => self.toggle_compare(),
