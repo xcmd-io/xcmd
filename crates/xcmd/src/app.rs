@@ -3157,6 +3157,22 @@ impl XcmdApp {
     // ----------------------------------------------------------- tasks --
 }
 
+/// How long a press may be held and still be a click, set on each new press
+/// (before egui reads it for the frame). egui's default (0.8 s) is for
+/// touch screens, where holding still opens the context menu instead; with a
+/// mouse, a button held a while and released in place is still a click.
+fn click_hold_limit(ctx: &egui::Context, raw_input: &egui::RawInput) {
+    let pressed = raw_input.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }));
+    if !pressed {
+        return;
+    }
+    let touch = raw_input.events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Start, .. }));
+    let limit = if touch { egui::InputOptions::default().max_click_duration } else { f64::INFINITY };
+    if ctx.options(|o| o.input_options.max_click_duration) != limit {
+        ctx.options_mut(|o| o.input_options.max_click_duration = limit);
+    }
+}
+
 impl eframe::App for XcmdApp {
     /// The window background behind the panels: the theme's, so a seam
     /// between panels (at fractional display scaling, sizes land between
@@ -3167,6 +3183,7 @@ impl eframe::App for XcmdApp {
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         crate::autoscroll::filter_input(ctx, raw_input);
+        click_hold_limit(ctx, raw_input);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

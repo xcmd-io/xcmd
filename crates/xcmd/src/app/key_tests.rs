@@ -4904,3 +4904,40 @@ fn keys_from_settings_run_their_commands() {
     press(&mut app, Key::H);
     assert_eq!(app.settings.show_hidden, shown, "its default key again");
 }
+
+/// A mouse button held a while and released in place is still a click; a
+/// touch held as long is not (it opens the context menu instead).
+#[test]
+fn long_press_is_a_click_with_a_mouse_only() {
+    fn held_click(touch: bool) -> bool {
+        let ctx = egui::Context::default();
+        let pos = egui::pos2(20.0, 10.0);
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let touch_event = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None };
+        let mut clicked = false;
+        let mut run = |time: f64, mut events: Vec<egui::Event>| {
+            if touch && !events.is_empty() {
+                let phase = if matches!(events[0], egui::Event::PointerButton { pressed: true, .. }) { egui::TouchPhase::Start } else { egui::TouchPhase::End };
+                events.insert(0, touch_event(phase));
+            }
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 100.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            click_hold_limit(&ctx, &raw);
+            ctx.run_ui(raw, |ui| clicked |= ui.button("Go").clicked()).drop_without_applying_deltas();
+        };
+        run(0.0, vec![egui::Event::PointerMoved(pos)]);
+        run(0.1, vec![button(true)]);
+        for i in 1..=20 {
+            run(0.1 + f64::from(i) * 0.1, vec![]);
+        }
+        run(2.2, vec![button(false)]);
+        run(2.3, vec![]);
+        clicked
+    }
+    assert!(held_click(false), "a mouse press held for 2 s");
+    assert!(!held_click(true), "a touch held for 2 s");
+}
