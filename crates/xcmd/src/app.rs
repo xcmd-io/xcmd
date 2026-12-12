@@ -54,6 +54,7 @@ mod mounts;
 mod multi_rename;
 mod ops;
 mod pack;
+mod path_bar;
 mod prompts;
 mod properties;
 mod settings_window;
@@ -325,6 +326,9 @@ enum Pending {
     PropsMtime { win: u64, name: String, secs: i64 },
     /// Ctrl+Z: putting back a change in folder `dir`.
     PropsUndo { dir: String },
+    /// Folder `dir`'s folders, as read so far, for the path being edited
+    /// in tab `uid` to suggest from.
+    PathNames { uid: u64, plugin: usize, dir: String, names: Vec<String> },
 }
 
 /// What the open prompt dialog asks for.
@@ -1626,6 +1630,7 @@ impl XcmdApp {
         let at_list = path.is_empty() && !info.local && plugin != BOOKMARKS;
         // A list the user puts in order (Alt+↑ / Alt+↓).
         let orderable = plugin == BOOKMARKS || (at_list && info.supports(op::REORDER));
+        let outer_crumbs = self.mount_crumbs(plugin);
         let [s0, s1] = &mut self.sides;
         let (side, other_side) = if idx == 0 { (s0, s1) } else { (s1, s0) };
         let other = other_side.cur();
@@ -1739,6 +1744,7 @@ impl XcmdApp {
         panel.mounted = self.mount_parents[plugin].is_some();
         panel.mount_name = self.mount_parents[plugin].as_ref().map(|parent| parent.name.clone());
         panel.mount_path = self.mount_parents[plugin].as_ref().map(|parent| parent.display.clone());
+        panel.outer_crumbs = outer_crumbs;
         if let Some(spec) = to_search {
             // A search from the history: its items as they were kept, or,
             // no longer kept, none (the tab offers to search again).
@@ -1826,6 +1832,7 @@ impl XcmdApp {
             self.toast(format!("{} plugin is not available", self.plugin_keys[plugin]));
             return;
         };
+        let outer_crumbs = self.mount_crumbs(plugin);
         let s = &mut self.sides[side];
         let sep = info.sep.clone();
         let sort = sort.unwrap_or_else(|| {
@@ -1848,6 +1855,7 @@ impl XcmdApp {
         tab.mounted = self.mount_parents[plugin].is_some();
         tab.mount_name = self.mount_parents[plugin].as_ref().map(|parent| parent.name.clone());
         tab.mount_path = self.mount_parents[plugin].as_ref().map(|parent| parent.display.clone());
+        tab.outer_crumbs = outer_crumbs;
         tab.sort = sort;
         let at = if at_end { s.tabs.len() } else { s.current + 1 };
         let (new_uid, from_uid) = (tab.uid, s.cur().uid);
@@ -1909,6 +1917,7 @@ impl XcmdApp {
             replacement.mounted = self.mount_parents[plugin].is_some();
             replacement.mount_name = self.mount_parents[plugin].as_ref().map(|parent| parent.name.clone());
             replacement.mount_path = self.mount_parents[plugin].as_ref().map(|parent| parent.display.clone());
+            replacement.outer_crumbs = self.mount_crumbs(plugin);
             let mut old = std::mem::replace(self.panel_mut(side), replacement);
             // The tab's history goes on: what it had, and the place it
             // leaves (Alt+← goes back there, in the old plugin).
@@ -1958,6 +1967,7 @@ impl XcmdApp {
             Pending::MrStep { .. } | Pending::MrBatch { .. } | Pending::MrDetails { .. } | Pending::MrList { .. } => true,
             Pending::PropsGet { .. } | Pending::PropsSize { .. } | Pending::PropsSet { .. } | Pending::PropsPrincipals { .. }
             | Pending::PropsMtime { .. } | Pending::PropsUndo { .. } => true,
+            Pending::PathNames { uid, .. } => *uid != closed.uid,
         });
         let path = closed.listing.path.clone();
         if !closed.in_search() && (closed.listing.row_count() > 0 || closed.listing.state == LoadState::Complete) {
@@ -2648,7 +2658,7 @@ impl XcmdApp {
             }
             CommandId::GoTo => {
                 self.status.close();
-                self.palette.open_goto(&self.sides[a].cur().listing.path);
+                self.panel_mut(a).edit_path();
             }
             CommandId::Refresh if self.compare.is_some() => self.compare_refresh(),
             CommandId::Refresh => {
@@ -2922,6 +2932,7 @@ impl XcmdApp {
     fn overlay_open(&self) -> bool {
         self.palette.is_open()
             || self.status.is_open()
+            || self.path_editing()
             // A dialog drawn inside the main window while its field has the keyboard.
             || self.prompts.iter().any(|o| o.win.embedded && o.prompt.has_focus)
             || self.bookmark_forms.iter().any(|o| o.win.embedded && o.form.has_focus)
@@ -3217,7 +3228,6 @@ impl eframe::App for XcmdApp {
         if let Some(outcome) = self.palette.show(ctx, &theme, &sort_commands) {
             match outcome {
                 Outcome::Run(cmd) => self.run(ctx, cmd),
-                Outcome::GoTo(path) => self.navigate_input(self.active, path),
             }
         }
 
@@ -3622,10 +3632,16 @@ impl eframe::App for XcmdApp {
             self.viewer_focus = false;
             match a {
                 PanelAction::Focus => self.active = i,
-                PanelAction::GoTo => {
+                PanelAction::Crumb { plugin, path, select } => self.go_to_crumb(i, plugin, path, select),
+                PanelAction::CrumbInNewTab { plugin, path, switch } => {
                     self.active = i;
-                    self.run(ctx, CommandId::GoTo);
+                    self.new_tab_for_plugin(i, plugin, path, None, switch, false);
                 }
+                PanelAction::OpenPath(text) => {
+                    self.active = i;
+                    self.navigate_input(i, text);
+                }
+                PanelAction::PathNames { plugin, dir } => self.list_path_names(i, plugin, dir),
                 PanelAction::Drives => {
                     self.active = i;
                     self.toggle_drives(i, false, false, false);

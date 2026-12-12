@@ -242,7 +242,58 @@ fn clicking_active_panel_takes_keyboard_back_from_terminal() {
 }
 
 #[test]
-fn double_clicking_inactive_address_opens_that_panels_path() {
+fn arrows_in_a_separators_menu_pick_a_folder_not_a_file_in_the_list() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    app.active = 0;
+    app.navigate(0, "/top/sub".into(), None);
+    finish_requests(&mut app);
+    assert_eq!(app.panel(0).listing.path, "/top/sub");
+    let mut frame = eframe::Frame::_new_kittest();
+    let clock = std::cell::Cell::new(0.0);
+    let mut run = |app: &mut XcmdApp, events: Vec<egui::Event>| {
+        clock.set(clock.get() + 0.05);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+            time: Some(clock.get()),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame)).drop_without_applying_deltas();
+    };
+    run(&mut app, vec![]);
+    // The `/` between `top` and `sub`.
+    let width = |s: &str| ctx.fonts_mut(|f| f.layout_no_wrap(s.into(), egui::FontId::proportional(15.0), egui::Color32::WHITE).size().x);
+    let rect = app.panel(0).last_rect;
+    let pos = pos2(rect.left() + 34.0 + width("/top") + width("/") / 2.0, rect.top() + 19.0);
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    run(&mut app, vec![egui::Event::PointerMoved(pos)]);
+    run(&mut app, vec![button(true)]);
+    run(&mut app, vec![button(false)]);
+    finish_requests(&mut app);
+    run(&mut app, vec![]);
+    let names = app.panel(0).folder_menu.as_ref().and_then(|m| m.names.clone()).expect("the menu's folders");
+    assert!(!names.is_empty());
+    assert!(app.panel(0).path_menu_open);
+    let cursor = app.panel(0).cursor;
+    let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    run(&mut app, vec![key(egui::Key::ArrowDown)]);
+    assert_eq!(app.panel(0).cursor, cursor, "the list's cursor stays");
+    assert_eq!(app.panel(0).folder_menu.as_ref().and_then(|m| m.picked), Some(0));
+    run(&mut app, vec![key(egui::Key::Enter)]);
+    finish_requests(&mut app);
+    run(&mut app, vec![]);
+    assert_eq!(app.panel(0).listing.path, format!("/top/{}", names[0]));
+    assert!(!app.panel(0).path_menu_open, "closed");
+    // Back to the list: arrows move its cursor again.
+    run(&mut app, vec![key(egui::Key::ArrowDown)]);
+    assert_ne!(app.panel(0).cursor, 0);
+}
+
+#[test]
+fn clicking_beyond_an_inactive_panels_crumbs_edits_its_path_in_place() {
     for side in 0..2 {
         let ctx = egui::Context::default();
         let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
@@ -261,7 +312,7 @@ fn double_clicking_inactive_address_opens_that_panels_path() {
         ctx.run_ui(input(0.0, vec![]), |ui| eframe::App::ui(&mut app, ui, &mut frame))
             .drop_without_applying_deltas();
         let rect = app.panel(side).last_rect;
-        let pos = pos2(rect.left() + 40.0, rect.top() + 19.0);
+        let pos = pos2(rect.left() + 250.0, rect.top() + 19.0);
         let button = |pressed| egui::Event::PointerButton {
             pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
         };
@@ -269,26 +320,37 @@ fn double_clicking_inactive_address_opens_that_panels_path() {
             vec![egui::Event::PointerMoved(pos)],
             vec![button(true)],
             vec![button(false)],
-            vec![button(true)],
-            vec![button(false)],
+            vec![],
+            vec![],
         ].into_iter().enumerate() {
             ctx.run_ui(input(1.0 + step as f64 * 0.05, events), |ui| eframe::App::ui(&mut app, ui, &mut frame))
                 .drop_without_applying_deltas();
         }
-        assert_eq!(app.active, side);
-        assert!(app.palette.is_open());
-        ctx.run_ui(input(1.3, vec![]), |ui| eframe::App::ui(&mut app, ui, &mut frame))
-            .drop_without_applying_deltas();
-        let output = ctx.run_ui(input(1.35, vec![]), |ui| eframe::App::ui(&mut app, ui, &mut frame));
         let path = if side == 0 { "/left-address-test" } else { "/right-address-test" };
-        let choice = format!("Open  {path}");
-        let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
-            _ => None,
-        }).collect();
-        output.drop_without_applying_deltas();
-        assert!(texts.contains(&choice), "Go to input should contain {path}: {texts:?}");
+        assert_eq!(app.active, side);
+        assert!(!app.palette.is_open());
+        assert_eq!(app.panel(side).path_edit.as_ref().map(|e| e.text.as_str()), Some(path));
+        assert!(app.panel(1 - side).path_edit.is_none());
+        // Typing goes to the field (all of it selected), not to the
+        // panel's quick search.
+        ctx.run_ui(input(1.3, vec![egui::Event::Text("/el".into())]), |ui| eframe::App::ui(&mut app, ui, &mut frame))
+            .drop_without_applying_deltas();
+        assert_eq!(app.panel(side).path_edit.as_ref().map(|e| e.text.as_str()), Some("/el"));
+        assert!(app.panel(side).search.is_none());
     }
+}
+
+#[test]
+fn ctrl_l_edits_the_active_panels_path() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    app.active = 1;
+    app.run(&ctx, CommandId::GoTo);
+    assert!(app.panel(0).path_edit.is_none());
+    assert_eq!(app.panel(1).path_edit.as_ref().map(|e| e.text.clone()), Some(app.panel(1).listing.path.clone()));
+    assert!(!app.palette.is_open());
 }
 
 #[test]
@@ -2130,6 +2192,57 @@ fn navigates_between_archive_and_source_and_through_history() {
     app.go_history(0, false);
     finish_requests(&mut app);
     assert_eq!(app.panel(0).plugin, LOCAL);
+}
+
+#[test]
+fn path_crumbs_lead_out_of_an_archive_and_editing_lists_folders_to_suggest() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    let uid = app.panel(0).uid;
+    let parent = MountParent { plugin: LOCAL, dir: "/".into(), name: "test.zip".into(), display: "/test.zip".into(), depth: 1, revision: None, command: None };
+    let flag = Arc::new(AtomicBool::new(false));
+    app.mounting.insert(uid, Mounting { cancelled: flag.clone(), name: "test.zip".into(), cursor: app.panel(0).cursor_name(), started: Instant::now() });
+    app.mount_tx.send(MountResult { uid, parent, provider: "zip".into(), cancelled: flag, result: Ok(fixture_host("archive")) }).unwrap();
+    app.finish_mounts();
+    app.process_events();
+    finish_requests(&mut app);
+    app.navigate(0, "/sub".into(), None);
+    finish_requests(&mut app);
+    let archive = app.panel(0).plugin;
+    assert_ne!(archive, LOCAL);
+    // The local folder, the archive, its folder.
+    let crumbs = app.panel(0).crumbs();
+    let labels: Vec<&str> = crumbs.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(labels, ["/", "test.zip", "sub"]);
+    assert_eq!((crumbs[0].plugin, crumbs[0].path.as_str()), (LOCAL, "/"));
+    assert_eq!((crumbs[1].plugin, crumbs[1].path.as_str()), (archive, "/"));
+    assert_eq!(crumbs[2].display, "/test.zip:/sub");
+
+    // Editing the path: the folders of a folder typed are asked for, and
+    // given to the tab.
+    app.panel_mut(0).edit_path();
+    app.list_path_names(0, app.panel(0).plugin, "/".into());
+    finish_requests(&mut app);
+    let edit = app.panel_mut(0).path_edit.as_mut().unwrap();
+    edit.text = "/a".into();
+    edit.typed();
+    assert_eq!(edit.suggestions("/", "/sub"), ["archive-item"]);
+
+    // The separator after the local folder: its folders, from the plugin
+    // the archive is in.
+    app.panel_mut(0).folder_menu = Some(crate::crumbs::FolderMenu { plugin: LOCAL, dir: "/".into(), names: None, resize: false, picked: None });
+    app.list_path_names(0, LOCAL, "/".into());
+    finish_requests(&mut app);
+    assert_eq!(app.panel(0).folder_menu.as_ref().unwrap().names.as_deref(), Some(&["local-item".to_owned()][..]));
+
+    // The local folder's crumb: out of the archive.
+    app.panel_mut(0).path_edit = None;
+    app.go_to_crumb(0, crumbs[0].plugin, crumbs[0].path.clone(), Some(crumbs[1].name.clone()));
+    finish_requests(&mut app);
+    assert_eq!(app.panel(0).plugin, LOCAL);
+    assert_eq!(app.panel(0).listing.path, "/");
 }
 
 #[test]

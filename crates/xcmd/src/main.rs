@@ -5,6 +5,7 @@ mod app;
 mod autoscroll;
 mod bookmark_dlg;
 mod containers;
+mod crumbs;
 mod container_rewrite;
 mod caret;
 mod cross_transfer;

@@ -361,18 +361,10 @@ pub const COMMANDS: &[Command] = &[
 
 pub enum Outcome {
     Run(CommandId),
-    GoTo(String),
-}
-
-#[derive(PartialEq, Eq, Clone, Copy)]
-enum Mode {
-    Commands,
-    GoTo,
 }
 
 pub struct Palette {
     open: bool,
-    mode: Mode,
     query: String,
     selected: usize,
 }
@@ -382,7 +374,7 @@ const ITEM_H: f32 = 32.0;
 
 impl Palette {
     pub fn new() -> Self {
-        Palette { open: false, mode: Mode::Commands, query: String::new(), selected: 0 }
+        Palette { open: false, query: String::new(), selected: 0 }
     }
 
     pub fn is_open(&self) -> bool {
@@ -391,15 +383,7 @@ impl Palette {
 
     pub fn open_commands(&mut self) {
         self.open = true;
-        self.mode = Mode::Commands;
         self.query.clear();
-        self.selected = 0;
-    }
-
-    pub fn open_goto(&mut self, current: &str) {
-        self.open = true;
-        self.mode = Mode::GoTo;
-        self.query = current.to_owned();
         self.selected = 0;
     }
 
@@ -437,19 +421,14 @@ impl Palette {
             .map(|(c, keys)| Entry { id: c.id, title: c.title, keys: keys.as_ref() })
             .chain(extra.iter().map(|d| Entry { id: d.id, title: &d.title, keys: "" }))
             .collect();
-        let matches: Vec<(usize, Vec<usize>)> = match self.mode {
-            Mode::Commands => {
-                let mut m: Vec<(usize, i32, Vec<usize>)> = all
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, c)| fuzzy(&self.query, c.title).map(|(score, pos)| (i, score, pos)))
-                    .collect();
-                m.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-                m.into_iter().map(|(i, _, p)| (i, p)).collect()
-            }
-            Mode::GoTo => Vec::new(),
-        };
-        let count = if self.mode == Mode::GoTo { 1 } else { matches.len() };
+        let mut m: Vec<(usize, i32, Vec<usize>)> = all
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| fuzzy(&self.query, c.title).map(|(score, pos)| (i, score, pos)))
+            .collect();
+        m.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let matches: Vec<(usize, Vec<usize>)> = m.into_iter().map(|(i, _, p)| (i, p)).collect();
+        let count = matches.len();
         let page = MAX_SHOWN - 1;
         let before = self.selected;
         self.selected = (self.selected + down + page_down * page).saturating_sub(up + page_up * page);
@@ -459,13 +438,7 @@ impl Palette {
         let follow = self.selected != before || up + down + page_up + page_down > 0;
 
         if enter {
-            let outcome = match self.mode {
-                Mode::Commands => matches.get(self.selected).map(|(i, _)| Outcome::Run(all[*i].id)),
-                Mode::GoTo => {
-                    let p = self.query.trim();
-                    (!p.is_empty()).then(|| Outcome::GoTo(p.to_owned()))
-                }
-            };
+            let outcome = matches.get(self.selected).map(|(i, _)| Outcome::Run(all[*i].id));
             self.close();
             return outcome;
         }
@@ -490,10 +463,7 @@ impl Palette {
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
                         ui.set_width(width - 16.0);
-                        let hint = match self.mode {
-                            Mode::Commands => "Type a command…",
-                            Mode::GoTo => "Type a path and press Enter",
-                        };
+                        let hint = "Type a command…";
                         let edit = egui::TextEdit::singleline(&mut self.query)
                             .hint_text(hint)
                             .font(FontId::proportional(17.0))
@@ -506,10 +476,7 @@ impl Palette {
                             self.selected = 0;
                             follow = true;
                         }
-                        let field_name = match self.mode {
-                            Mode::Commands => "Command palette",
-                            Mode::GoTo => "Go to path",
-                        };
+                        let field_name = "Command palette";
                         ctx.accesskit_node_builder(resp.id, |b| b.set_label(field_name));
                         ui.add_space(6.0);
                         let sep_y = ui.cursor().top();
@@ -518,16 +485,13 @@ impl Palette {
 
                         // Focus stays in the text field, so the highlighted command
                         // is announced through a polite live region.
-                        let status = match self.mode {
-                            Mode::Commands => match matches.get(self.selected) {
-                                Some((ci, _)) => {
-                                    let c = all[*ci];
-                                    let keys = if c.keys.is_empty() { String::new() } else { format!(", {}", c.keys) };
-                                    format!("{}{keys}, {} of {}", c.title, self.selected + 1, matches.len())
-                                }
-                                None => "No matching commands".to_owned(),
-                            },
-                            Mode::GoTo => "Press Enter to open the path".to_owned(),
+                        let status = match matches.get(self.selected) {
+                            Some((ci, _)) => {
+                                let c = all[*ci];
+                                let keys = if c.keys.is_empty() { String::new() } else { format!(", {}", c.keys) };
+                                format!("{}{keys}, {} of {}", c.title, self.selected + 1, matches.len())
+                            }
+                            None => "No matching commands".to_owned(),
                         };
                         ctx.accesskit_node_builder(Id::unique("xcmd-palette-status"), |b| {
                             b.set_role(egui::accesskit::Role::Status);
@@ -535,49 +499,36 @@ impl Palette {
                             b.set_label(status);
                         });
 
-                        match self.mode {
-                            Mode::Commands => {
-                                if matches.is_empty() {
-                                    ui.label(egui::RichText::new("No matching commands").color(theme.muted));
-                                }
-                                // Shows up to MAX_SHOWN rows (fewer if the window is short);
-                                // the rest scroll (wheel or keys). The height is set
-                                // explicitly: the surrounding Area remembers its size from
-                                // the previous frame, so leaving it to the available space
-                                // would keep the list as small as it once was.
-                                let item_gap = ui.spacing().item_spacing.y;
-                                let room = ((screen.bottom() - ui.cursor().top() - 48.0) / (ITEM_H + item_gap)).floor();
-                                let rows = matches.len().min(MAX_SHOWN).min(room.max(3.0) as usize);
-                                let height = rows as f32 * (ITEM_H + item_gap) - item_gap;
-                                egui::ScrollArea::vertical()
-                                    .id_salt("xcmd-palette-list")
-                                    .min_scrolled_height(height)
-                                    .max_height(height)
-                                    .auto_shrink([false, true])
-                                    .show_autoscroll(ui, |ui| {
-                                        for (row, (ci, positions)) in matches.iter().enumerate() {
-                                            let cmd = all[*ci];
-                                            let selected = row == self.selected;
-                                            let resp = item(ui, theme, selected, cmd.title, positions, cmd.keys);
-                                            if selected && follow {
-                                                resp.scroll_to_me(None);
-                                            }
-                                            if resp.clicked() {
-                                                outcome = Some(Outcome::Run(cmd.id));
-                                            }
-                                        }
-                                    });
-                            }
-                            Mode::GoTo => {
-                                let label = format!("Open  {}", self.query.trim());
-                                if item(ui, theme, true, &label, &[], "Enter").clicked() {
-                                    let p = self.query.trim();
-                                    if !p.is_empty() {
-                                        outcome = Some(Outcome::GoTo(p.to_owned()));
+                        if matches.is_empty() {
+                            ui.label(egui::RichText::new("No matching commands").color(theme.muted));
+                        }
+                        // Shows up to MAX_SHOWN rows (fewer if the window is short);
+                        // the rest scroll (wheel or keys). The height is set
+                        // explicitly: the surrounding Area remembers its size from
+                        // the previous frame, so leaving it to the available space
+                        // would keep the list as small as it once was.
+                        let item_gap = ui.spacing().item_spacing.y;
+                        let room = ((screen.bottom() - ui.cursor().top() - 48.0) / (ITEM_H + item_gap)).floor();
+                        let rows = matches.len().min(MAX_SHOWN).min(room.max(3.0) as usize);
+                        let height = rows as f32 * (ITEM_H + item_gap) - item_gap;
+                        egui::ScrollArea::vertical()
+                            .id_salt("xcmd-palette-list")
+                            .min_scrolled_height(height)
+                            .max_height(height)
+                            .auto_shrink([false, true])
+                            .show_autoscroll(ui, |ui| {
+                                for (row, (ci, positions)) in matches.iter().enumerate() {
+                                    let cmd = all[*ci];
+                                    let selected = row == self.selected;
+                                    let resp = item(ui, theme, selected, cmd.title, positions, cmd.keys);
+                                    if selected && follow {
+                                        resp.scroll_to_me(None);
+                                    }
+                                    if resp.clicked() {
+                                        outcome = Some(Outcome::Run(cmd.id));
                                     }
                                 }
-                            }
-                        }
+                            });
                     });
             });
 

@@ -18,6 +18,7 @@ use xcmd_core::edit::LineEdit;
 use xcmd_core::search::{NameFilter, Query};
 use xcmd_protocol::{ColumnType, Value};
 
+use crate::crumbs::{self, Crumb, FolderMenu, PathEdit};
 use crate::find_dlg::{FindResults, SearchSpec};
 use crate::fmt;
 use crate::theme::Theme;
@@ -72,8 +73,20 @@ impl Autoscroll {
 
 pub enum PanelAction {
     Focus,
-    /// Edit this panel's current path.
-    GoTo,
+    /// A crumb of the path was clicked: show that folder (in `plugin`,
+    /// which is another one for the folders above an archive), with the
+    /// cursor on `select`.
+    Crumb { plugin: usize, path: String, select: Option<String> },
+    /// Ctrl+click or a middle click on a folder in the path (or in a
+    /// separator's menu): it opens in a new tab, switched to with Shift.
+    CrumbInNewTab { plugin: usize, path: String, switch: bool },
+    /// The path edited in place: go there (resolved against the folder
+    /// shown, if relative).
+    OpenPath(String),
+    /// Folder `dir` (in `plugin`)'s folders are needed: for the path
+    /// being edited to suggest from, or the menu of a separator in it
+    /// (see [`Panel::set_path_names`]).
+    PathNames { plugin: usize, dir: String },
     /// The icon at the left of the path: open (or close) the drive menu,
     /// to show another place in this tab.
     Drives,
@@ -305,6 +318,19 @@ pub struct Panel {
     /// Archive name and its display path in the containing provider.
     pub mount_name: Option<String>,
     pub mount_path: Option<String>,
+    /// The crumbs of the folders above the archive it shows (the app sets
+    /// them with the mount); empty if not mounted.
+    pub outer_crumbs: Vec<Crumb>,
+    /// The path is being edited, in place of its crumbs.
+    pub path_edit: Option<PathEdit>,
+    /// The menu of a folder's folders open from the path.
+    pub folder_menu: Option<FolderMenu>,
+    /// A menu of the path's is open (a separator's, the `…`, a right-click
+    /// one): the keyboard is its, not the list's.
+    pub path_menu_open: bool,
+    /// A click on a folder in the path, waiting out the double-click time:
+    /// the crumb, when it was, where to go. A second click edits instead.
+    crumb_click: Option<(usize, f64, PanelAction)>,
     autoscroll: Option<Autoscroll>,
     /// The click that ended a sticky autoscroll: its release must not also
     /// select or open a row.
@@ -401,6 +427,11 @@ impl Panel {
             mounted: false,
             mount_name: None,
             mount_path: None,
+            outer_crumbs: Vec::new(),
+            path_edit: None,
+            folder_menu: None,
+            path_menu_open: false,
+            crumb_click: None,
             autoscroll: None,
             swallow_click: false,
             drop_row: None,
@@ -1056,7 +1087,7 @@ impl Panel {
     }
 
     pub fn set_plugin_info(&mut self, info: &xcmd_protocol::PluginInfo) {
-        self.root_name = info.root_name.clone().unwrap_or_else(|| if info.local { "Drives".into() } else { info.name.clone() });
+        self.root_name = root_name(info);
         self.root_icon = info.root_icon.clone();
         self.local_paths = info.local;
     }
@@ -1140,6 +1171,413 @@ impl Panel {
         }
     }
 
+    /// The path in the header, as crumbs: the top first, this folder last.
+    pub fn crumbs(&self) -> Vec<Crumb> {
+        let mount = self.mounted.then(|| (self.mount_name.as_deref().unwrap_or_default(), self.mount_path.as_deref().unwrap_or_default()));
+        let mut all = self.outer_crumbs.clone();
+        all.extend(crumbs::crumbs(&crumbs::Level {
+            plugin: self.plugin,
+            path: &self.listing.path,
+            sep: &self.sep,
+            local: self.local_paths,
+            root_name: &self.root_name,
+            mount,
+        }));
+        all
+    }
+
+    /// Ctrl+L, or a click on the path beyond its folders: the path is
+    /// edited in place, all of it selected.
+    pub fn edit_path(&mut self) {
+        self.search = None;
+        self.path_edit = Some(PathEdit::new(self.listing.path.clone()));
+    }
+
+    /// Folder `dir`'s folders (in `plugin`, as the app had them listed),
+    /// for the path being edited to suggest from, or for the menu open
+    /// from a separator.
+    pub fn set_path_names(&mut self, plugin: usize, dir: String, mut names: Vec<String>) {
+        if let Some(menu) = self.folder_menu.as_mut().filter(|m| m.plugin == plugin && m.dir == dir) {
+            names.sort_by_key(|n| n.to_lowercase());
+            menu.names = Some(names.clone());
+            menu.resize = true;
+        }
+        if let Some(edit) = self.path_edit.as_mut().filter(|_| plugin == self.plugin) {
+            edit.set_names(dir, names);
+        }
+    }
+
+    /// The path in `area`, as plain text; each folder in it is a part that
+    /// shows as one under the mouse, and a click goes there. A click
+    /// beyond them (or on this folder) edits the path. Too long, it is
+    /// shortened from the start, the `…` a menu of the folders left out.
+    #[allow(clippy::too_many_arguments)]
+    fn show_crumbs(&mut self, ui: &mut Ui, painter: &Painter, area: Rect, active: bool, hover: bool, theme: &Theme, actions: &mut Vec<PanelAction>) {
+        let all = self.crumbs();
+        let text = self.display_path();
+        let color = if active { theme.text } else { theme.muted };
+        let galley = elide_start(ui, &text, FontId::proportional(15.0), color, area.width());
+        // How much of the start the `…` stands for (in bytes of `text`).
+        let shown = galley.text().to_owned();
+        let cut = if shown == text { 0 } else { text.len() - shown.strip_prefix('…').map_or(shown.len(), str::len) };
+        let ellipsis = if cut > 0 { '…'.len_utf8() } else { 0 };
+        let at = pos2(area.left(), area.center().y - galley.size().y / 2.0);
+
+        // Beyond the folders: edit the path; the menu copies it.
+        let bg = ui.interact(area, Id::unique(("xcmd-path", self.uid)), CLICK);
+        // The menus that may be open from the path (each part's own).
+        let mut menus = vec![egui::Popup::default_response_id(&bg)];
+        if bg.clicked() {
+            self.edit_path();
+        }
+        let mut edit = path_menu(&bg, &text);
+        if cut > 0 {
+            bg.on_hover_text(&text);
+        }
+        // A character's place in the galley, from a byte of what it shows.
+        let x_of = |byte: usize| at.x + galley.pos_from_cursor(egui::text::CCursor::new(shown[..byte].chars().count())).min.x;
+        let part_rect = |from: usize, to: usize| Rect::from_min_max(pos2(x_of(from) - 2.0, area.top() + 6.0), pos2(x_of(to) + 2.0, area.bottom() - 6.0));
+
+        let n = all.len();
+        let spans = crumbs::spans(&text, &all, &self.sep);
+        let mut hidden = Vec::new();
+        let mut parts = Vec::new();
+        for (k, span) in spans.into_iter().enumerate() {
+            let Some(span) = span else { continue };
+            if span.start < cut {
+                hidden.push(k);
+            } else {
+                parts.push((k, part_rect(span.start - cut + ellipsis, span.end - cut + ellipsis)));
+            }
+        }
+        // Highlights first, the text over them.
+        let mut responses = Vec::new();
+        if cut > 0 {
+            let rect = part_rect(0, ellipsis);
+            let resp = ui.interact(rect, Id::unique(("xcmd-crumb-more", self.uid)), CLICK);
+            menus.push(egui::Popup::default_response_id(&resp));
+            if hover && resp.hovered() {
+                theme.fill(painter, rect, 4.0, theme.hover);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            ui.ctx().accesskit_node_builder(resp.id, |b| {
+                b.set_role(accesskit::Role::Button);
+                b.set_label("Folders above");
+                b.set_bounds(ak_rect(rect));
+                b.add_action(accesskit::Action::Click);
+            });
+            egui::Popup::menu(&resp).show(|ui| {
+                for &k in &hidden {
+                    let resp = ui.button(&all[k].label);
+                    match new_tab_click(&resp) {
+                        Some(switch) => actions.push(PanelAction::CrumbInNewTab { plugin: all[k].plugin, path: all[k].path.clone(), switch }),
+                        None if resp.clicked() => actions.push(crumb_action(&all, k)),
+                        None => {}
+                    }
+                }
+            });
+        }
+        for &(k, rect) in &parts {
+            let last = k + 1 == n;
+            let resp = ui.interact(rect, Id::unique(("xcmd-crumb", self.uid, k)), CLICK);
+            menus.push(egui::Popup::default_response_id(&resp));
+            if hover && resp.hovered() && !last {
+                theme.fill(painter, rect, 4.0, theme.hover);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            responses.push((k, rect, resp));
+        }
+        // A separator: the menu of the folders in the folder before it.
+        let mut separators = Vec::new();
+        for (k, gap) in crumbs::separators(&crumbs::spans(&text, &all, &self.sep)) {
+            if gap.start < cut {
+                continue;
+            }
+            let rect = separator_rect(area, x_of(gap.start - cut + ellipsis), x_of(gap.end - cut + ellipsis));
+            let resp = ui.interact(rect, Id::unique(("xcmd-crumb-sep", self.uid, k)), CLICK);
+            menus.push(egui::Popup::default_response_id(&resp));
+            if hover && resp.hovered() {
+                theme.fill(painter, rect, 4.0, theme.hover);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            separators.push((k, rect, resp));
+        }
+        painter.galley(at, galley.clone(), color);
+        for (k, rect, resp) in separators {
+            let dir = &all[k];
+            ui.ctx().accesskit_node_builder(resp.id, |b| {
+                b.set_role(accesskit::Role::Button);
+                b.set_label(format!("Folders in {}", dir.label));
+                b.set_bounds(ak_rect(rect));
+                b.add_action(accesskit::Action::Click);
+            });
+            if resp.clicked() {
+                self.folder_menu = Some(FolderMenu { plugin: dir.plugin, dir: dir.path.clone(), names: None, resize: false, picked: None });
+                actions.push(PanelAction::PathNames { plugin: dir.plugin, dir: dir.path.clone() });
+            }
+            let on_path = all.get(k + 1).map(|next| next.name.clone());
+            let resize = self.folder_menu.as_mut().filter(|m| m.plugin == dir.plugin && m.dir == dir.path).is_some_and(|m| std::mem::take(&mut m.resize));
+            let mut menu = self.folder_menu.as_mut().filter(|m| m.plugin == dir.plugin && m.dir == dir.path);
+            egui::Popup::menu(&resp).sizing_pass(resize).show(|ui| {
+                let names = menu.as_ref().and_then(|m| m.names.clone());
+                let names = names.as_ref();
+                let labels: Vec<&str> = match names {
+                    None => vec!["Reading…"],
+                    Some(n) if n.is_empty() => vec!["No folders"],
+                    Some(n) => n.iter().map(String::as_str).collect(),
+                };
+                folder_list_style(ui, &labels, 420.0);
+                match names {
+                    None => {
+                        ui.add_enabled(false, egui::Button::new("Reading…"));
+                    }
+                    Some(names) if names.is_empty() => {
+                        ui.add_enabled(false, egui::Button::new("No folders"));
+                    }
+                    Some(names) => {
+                        // Measured again once read (above); its height may
+                        // grow past what it had while reading.
+                        // ↓ / ↑ pick, from the folder on the path; Enter goes.
+                        let (down, up, enter) = ui.input_mut(|i| {
+                            (
+                                i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                                i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                            )
+                        });
+                        let menu = menu.as_mut().expect("names are the menu's");
+                        let on = names.iter().position(|n| Some(n) == on_path.as_ref());
+                        let mut picked = menu.picked.or(on);
+                        let moved = down + up > 0;
+                        let last = names.len() - 1;
+                        for _ in 0..down {
+                            picked = Some(picked.map_or(0, |k| (k + 1).min(last)));
+                        }
+                        for _ in 0..up {
+                            picked = Some(picked.map_or(last, |k| k.saturating_sub(1)));
+                        }
+                        menu.picked = picked;
+                        let go = |name: &str| xcmd_core::path::join(&dir.path, name, &dir.sep);
+                        if enter {
+                            if let Some(k) = picked {
+                                actions.push(PanelAction::Crumb { plugin: dir.plugin, path: go(&names[k]), select: None });
+                                ui.close();
+                            }
+                        }
+                        egui::ScrollArea::vertical().max_height(420.0).min_scrolled_height(420.0).show(ui, |ui| {
+                            for (k, name) in names.iter().enumerate() {
+                                let resp = ui.add(egui::Button::selectable(picked == Some(k), name));
+                                if moved && picked == Some(k) {
+                                    resp.scroll_to_me(None);
+                                }
+                                match new_tab_click(&resp) {
+                                    Some(switch) => actions.push(PanelAction::CrumbInNewTab { plugin: dir.plugin, path: go(name), switch }),
+                                    None if resp.clicked() => actions.push(PanelAction::Crumb { plugin: dir.plugin, path: go(name), select: None }),
+                                    None => {}
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        }
+        for (k, rect, resp) in responses {
+            let last = k + 1 == n;
+            let crumb = &all[k];
+            ui.ctx().accesskit_node_builder(resp.id, |b| {
+                b.set_role(if last { accesskit::Role::Label } else { accesskit::Role::Link });
+                b.set_label(crumb.label.as_str());
+                b.set_bounds(ak_rect(rect));
+                if !last {
+                    b.add_action(accesskit::Action::Click);
+                }
+            });
+            if let Some(switch) = new_tab_click(&resp) {
+                actions.push(PanelAction::CrumbInNewTab { plugin: crumb.plugin, path: crumb.path.clone(), switch });
+            } else if resp.double_clicked() || (resp.clicked() && last) {
+                // The path edited, the cursor where the click was.
+                self.crumb_click = None;
+                let at = resp.interact_pointer_pos().map_or(text.len(), |p| {
+                    let index = galley.cursor_from_pos(p - at).index.0;
+                    let byte = shown.char_indices().nth(index).map_or(shown.len(), |(b, _)| b);
+                    byte.saturating_sub(ellipsis) + cut
+                });
+                let cursor = crumbs::edit_cursor(&text, &self.listing.path, at);
+                self.search = None;
+                self.path_edit = Some(PathEdit::at(self.listing.path.clone(), cursor));
+            } else if resp.clicked() {
+                // Gone to once it can't be a double-click.
+                let now = ui.input(|i| i.time);
+                self.crumb_click = Some((k, now, crumb_action(&all, k)));
+            }
+            edit |= path_menu(&resp, &crumb.display);
+            if !last && hover {
+                resp.on_hover_text(&crumb.display);
+            }
+        }
+        self.path_menu_open = menus.iter().any(|&id| egui::Popup::is_id_open(ui.ctx(), id));
+        if !self.path_menu_open {
+            self.folder_menu = None;
+        }
+        if let Some((_, when, _)) = &self.crumb_click {
+            let wait = ui.ctx().options(|o| o.input_options.max_double_click_delay);
+            let left = when + wait - ui.input(|i| i.time);
+            if left <= 0.0 {
+                actions.extend(self.crumb_click.take().map(|(_, _, action)| action));
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
+            }
+        }
+        if edit {
+            self.edit_path();
+        }
+    }
+
+    /// The path being edited, in `area`, with the folders it may go on
+    /// with in a list under it.
+    fn show_path_edit(&mut self, ui: &mut Ui, area: Rect, theme: &Theme, actions: &mut Vec<PanelAction>) {
+        let id = Id::unique(("xcmd-path-edit", self.uid));
+        let (sep, base) = (self.sep.clone(), self.listing.path.clone());
+        let Some(edit) = &mut self.path_edit else { return };
+        // The folder's folders: those shown, or asked of the app.
+        if let Some(dir) = edit.wanted(&sep, &base) {
+            if dir == self.listing.path && !self.listing.is_loading() {
+                let names = self.listing.all_rows().filter(|r| r.entry.is_dir()).map(|r| r.entry.name.clone()).collect();
+                edit.set_names(dir, names);
+            } else {
+                actions.push(PanelAction::PathNames { plugin: self.plugin, dir });
+            }
+        }
+        let suggestions = edit.suggestions(&sep, &base);
+        let shown = suggestions.len();
+        // Keys for the field, before it sees them.
+        let focused = ui.memory(|m| m.has_focus(id));
+        let (up, down, tab, enter, esc) = if focused {
+            ui.input_mut(|i| {
+                let list = shown > 0;
+                (
+                    list && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                    list && i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                    // Tab takes a suggestion; it doesn't leave the field.
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Tab) && list,
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                )
+            })
+        } else {
+            (false, false, false, false, false)
+        };
+        if esc {
+            self.path_edit = None;
+            return;
+        }
+        if down {
+            edit.picked = Some(edit.picked.map_or(0, |k| (k + 1) % shown));
+        }
+        if up {
+            edit.picked = Some(edit.picked.map_or(shown - 1, |k| (k + shown - 1) % shown));
+        }
+        let moved = up || down;
+        if tab {
+            let k = edit.picked.unwrap_or(0);
+            edit.take(&sep, &suggestions[k]);
+        }
+        if enter {
+            if let Some(k) = edit.picked.filter(|&k| k < shown) {
+                edit.take(&sep, &suggestions[k]);
+            }
+            let text = crumbs::without_trailing_sep(edit.text.trim(), &sep);
+            if !text.is_empty() {
+                actions.push(PanelAction::OpenPath(text));
+            }
+            self.path_edit = None;
+            return;
+        }
+
+        if edit.fresh || edit.to_end {
+            let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+            let end = egui::text::CCursor::end_of_str(&edit.text);
+            let range = match edit.cursor.take() {
+                Some(at) if edit.fresh => egui::text::CCursorRange::one(egui::text::CCursor::new(at)),
+                _ if edit.fresh => egui::text::CCursorRange::two(egui::text::CCursor::default(), end),
+                _ => egui::text::CCursorRange::one(end),
+            };
+            state.cursor.set_char_range(Some(range));
+            egui::TextEdit::store_state(ui.ctx(), id, state);
+            ui.memory_mut(|m| m.request_focus(id));
+            edit.fresh = false;
+            edit.to_end = false;
+        }
+        // No box: the path stays where it was, with a cursor and selection.
+        let field = egui::TextEdit::singleline(&mut edit.text)
+            .id(id)
+            .font(FontId::proportional(15.0))
+            .text_color(theme.text)
+            .frame(egui::Frame::NONE)
+            .lock_focus(true)
+            .margin(egui::Margin::ZERO)
+            .align(Align2::LEFT_CENTER)
+            .desired_width(area.width());
+        let resp = ui.put(area.shrink2(vec2(0.0, 5.0)), field);
+        ui.ctx().accesskit_node_builder(resp.id, |b| b.set_label("Path"));
+        if resp.changed() {
+            edit.typed();
+        }
+
+        // The suggestions, under the field.
+        // Under the separator the name typed follows, as a separator's
+        // menu shows: the same list.
+        let list_id = Id::unique(("xcmd-path-suggestions", self.uid));
+        let mut list_rect = None;
+        let list = &suggestions[..shown];
+        let remeasure = edit.shown != list;
+        edit.shown = list.to_vec();
+        if shown > 0 {
+            let font = FontId::proportional(15.0);
+            let x_of = |byte: usize| area.left() + layout_line(ui, &edit.text[..byte], font.clone(), theme.text, f32::INFINITY).size().x;
+            let anchor = match crumbs::last_separator(&edit.text, &sep) {
+                Some(gap) => separator_rect(area, x_of(gap.start), x_of(gap.end)),
+                None => separator_rect(area, area.left(), area.left()),
+            };
+            let anchor = anchor.translate(vec2((area.right() - anchor.right()).min(0.0), 0.0));
+            let popup = egui::Popup::new(list_id, ui.ctx().clone(), anchor, ui.layer_id())
+                .kind(egui::PopupKind::Menu)
+                .layout(egui::Layout::top_down_justified(egui::Align::Min))
+                .style(egui::containers::menu::menu_style)
+                .open(true)
+                .sizing_pass(remeasure)
+                .show(|ui| {
+                    folder_list_style(ui, &list.iter().map(String::as_str).collect::<Vec<_>>(), 420.0);
+                    // All of them, scrolled as a separator's menu is.
+                    egui::ScrollArea::vertical().max_height(420.0).min_scrolled_height(420.0).show(ui, |ui| {
+                        for (k, name) in list.iter().enumerate() {
+                            let resp = ui.add(egui::Button::selectable(edit.picked == Some(k), name));
+                            if moved && edit.picked == Some(k) {
+                                resp.scroll_to_me(None);
+                            }
+                            if resp.clicked() {
+                                edit.take(&sep, name);
+                            }
+                        }
+                    });
+                });
+            list_rect = popup.map(|p| p.response.rect);
+        }
+        if resp.lost_focus() {
+            // A press in the list takes the focus from the field: it goes
+            // back. Anywhere else ends the editing.
+            let in_list = ui.input(|i| i.pointer.press_origin()).is_some_and(|p| list_rect.is_some_and(|r| r.contains(p)));
+            if in_list {
+                ui.memory_mut(|m| m.request_focus(id));
+            } else {
+                self.path_edit = None;
+            }
+        } else if !focused && !ui.memory(|m| m.has_focus(id)) {
+            // The focus went elsewhere (a dialog, the keyboard).
+            self.path_edit = None;
+        }
+    }
+
     // ---------------------------------------------------------------- UI --
 
     /// `hover`: draw mouse-hover highlights (off while the keyboard is in use).
@@ -1212,20 +1650,16 @@ impl Panel {
             crate::tabs::RootIcon::from_name(self.root_icon.as_deref()),
         );
         let path_x = header.left() + 34.0;
-        let path_w = (path_area.right() - path_x).max(0.0);
-        let path_color = if active { theme.text } else { theme.muted };
-        let shown_path = self.display_path();
-        let galley = elide_start(ui, &shown_path, FontId::proportional(15.0), path_color, path_w);
-        // Shortened (…): the whole path shows on hover.
-        let cut = galley.elided || galley.text() != shown_path.as_str();
-        let path_at = pos2(path_x, header.center().y - galley.size().y / 2.0);
-        path_painter.galley(path_at, galley, path_color);
-        let resp = ui.interact(path_area, Id::unique(("xcmd-path", self.uid)), CLICK);
-        if resp.double_clicked() {
-            actions.push(PanelAction::GoTo);
+        let crumbs_area = Rect::from_min_max(pos2(path_x, header.top()), pos2(path_area.right().max(path_x), header.bottom()));
+        if !active {
+            self.path_edit = None;
         }
-        if cut {
-            resp.on_hover_text(shown_path);
+        if self.path_edit.is_some() {
+            self.path_menu_open = false;
+            self.folder_menu = None;
+            self.show_path_edit(ui, crumbs_area, theme, &mut actions);
+        } else {
+            self.show_crumbs(ui, &path_painter, crumbs_area, active, hover, theme, &mut actions);
         }
         // After the path's area, so the icon takes its clicks.
         let icon = ui.interact(icon_rect, Id::unique(("xcmd-path-drives", self.uid)), CLICK);
@@ -2849,6 +3283,63 @@ pub(crate) fn elide_start(ui: &Ui, text: &str, font: FontId, color: Color32, max
     elide_start_styled(ui, text, font, color, false, max_width)
 }
 
+/// The name of a plugin's top level: its list, or a local one's drives.
+pub fn root_name(info: &xcmd_protocol::PluginInfo) -> String {
+    info.root_name.clone().unwrap_or_else(|| if info.local { "Drives".into() } else { info.name.clone() })
+}
+
+/// Going to crumb `k` of `all`: the cursor on the one after it.
+fn crumb_action(all: &[Crumb], k: usize) -> PanelAction {
+    let c = &all[k];
+    PanelAction::Crumb { plugin: c.plugin, path: c.path.clone(), select: all.get(k + 1).map(|next| next.name.clone()) }
+}
+
+/// Where a separator in the path is, for its clicks and the menu under
+/// it, from its text's left and right: at least 8 points wide.
+fn separator_rect(area: Rect, from: f32, to: f32) -> Rect {
+    let mid = (from + to) / 2.0;
+    let half = ((to - from) / 2.0).max(4.0);
+    Rect::from_min_max(pos2(mid - half, area.top() + 6.0), pos2(mid + half, area.bottom() - 6.0))
+}
+
+/// A list of `names` (a separator's menu of folders, the suggestions):
+/// as wide as the longest, up to a most, longer ones cut short.
+fn folder_list_style(ui: &mut Ui, names: &[&str], max_height: f32) {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let spacing = ui.spacing().clone();
+    let widest = names
+        .iter()
+        .map(|n| ui.fonts_mut(|f| f.layout_no_wrap((*n).to_owned(), font.clone(), Color32::WHITE).size().x))
+        .fold(0.0, f32::max);
+    let row = spacing.interact_size.y.max(font.size) + spacing.item_spacing.y;
+    let scroll = if names.len() as f32 * row > max_height { spacing.scroll.allocated_width() } else { 0.0 };
+    ui.set_width((widest + 2.0 * spacing.button_padding.x + scroll).min(480.0));
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+}
+
+/// A click on a folder that opens it in a new tab (Ctrl+click, or a
+/// middle click, as in the list): whether to switch to it (Shift).
+fn new_tab_click(resp: &egui::Response) -> Option<bool> {
+    let (command, shift) = resp.ctx.input(|i| (i.modifiers.command, i.modifiers.shift));
+    ((resp.clicked() && command) || resp.middle_clicked()).then_some(shift)
+}
+
+/// The path's menu (a right-click on it, or on one of its crumbs): copy
+/// `path` (the crumb's), or edit the path. True if editing was chosen.
+fn path_menu(resp: &egui::Response, path: &str) -> bool {
+    let mut edit = false;
+    egui::Popup::context_menu(resp).show(|ui| {
+        ui.set_min_width(150.0);
+        if ui.button("Copy path").clicked() {
+            ui.ctx().copy_text(path.to_owned());
+        }
+        if ui.button("Edit path").clicked() {
+            edit = true;
+        }
+    });
+    edit
+}
+
 /// [`elide_start`], in italics if `italics`.
 fn elide_start_styled(ui: &Ui, text: &str, font: FontId, color: Color32, italics: bool, max_width: f32) -> Arc<Galley> {
     let line = |s: &str| layout_line_styled(ui, s, font.clone(), color, italics, f32::INFINITY);
@@ -3473,9 +3964,10 @@ mod tests {
     }
 
     #[test]
-    fn double_clicking_address_opens_goto_but_status_does_not() {
+    fn clicks_on_the_path_go_to_a_folder_above_or_edit_it() {
         // The icon is the drive menu's button: each click opens (or closes) it.
-        for target in ["icon", "path", "blank", "status"] {
+        // "root twice": a double-click on the folder edits the path instead.
+        for target in ["icon", "root", "root twice", "current", "blank", "status"] {
             let mut panel = panel_with(&[]);
             let ctx = egui::Context::default();
             let input = |time, events| egui::RawInput {
@@ -3485,12 +3977,15 @@ mod tests {
                 ..Default::default()
             };
             ctx.run_ui(input(0.0, vec![]), |ui| {
-                panel.show(ui, 1, None, None, false, true, false, &Theme::light());
+                panel.show(ui, 1, None, None, true, true, false, &Theme::light());
             }).drop_without_applying_deltas();
             let rect = panel.last_rect;
+            // "/x", as plain text after the icon: its parts `/` and `x`.
+            let slash = ctx.fonts_mut(|f| f.layout_no_wrap("/".into(), FontId::proportional(15.0), Color32::WHITE).size().x);
             let x = match target {
                 "icon" => rect.left() + 19.0,
-                "path" => rect.left() + 40.0,
+                "root" | "root twice" => rect.left() + 34.0 + slash / 2.0,
+                "current" => rect.left() + 34.0 + slash + 3.0,
                 "blank" => rect.left() + 250.0,
                 _ => rect.right() - 20.0,
             };
@@ -3498,23 +3993,240 @@ mod tests {
             let button = |pressed| egui::Event::PointerButton {
                 pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
             };
-            for (step, events) in [
-                vec![egui::Event::PointerMoved(pos)],
-                vec![button(true)],
-                vec![button(false)],
-                vec![button(true)],
-                vec![button(false)],
-            ].into_iter().enumerate() {
+            let mut crumb = None;
+            let mut drives = 0;
+            let mut steps = vec![vec![egui::Event::PointerMoved(pos)], vec![button(true)], vec![button(false)]];
+            if target == "root twice" {
+                steps.extend([vec![button(true)], vec![button(false)]]);
+            }
+            // Then past the double-click time.
+            steps.push(vec![]);
+            let n = steps.len();
+            for (step, events) in steps.into_iter().enumerate() {
                 let mut actions = Vec::new();
-                ctx.run_ui(input(1.0 + step as f64 * 0.05, events), |ui| {
-                    actions = panel.show(ui, 1, None, None, false, true, false, &Theme::light());
+                let time = if step + 1 == n { 2.0 } else { 1.0 + step as f64 * 0.05 };
+                ctx.run_ui(input(time, events), |ui| {
+                    actions = panel.show(ui, 1, None, None, true, true, false, &Theme::light());
                 }).drop_without_applying_deltas();
-                let goto = actions.iter().any(|action| matches!(action, PanelAction::GoTo));
-                assert_eq!(goto, (target == "path" || target == "blank") && step == 4, "{target}, step {step}");
-                let drives = actions.iter().any(|action| matches!(action, PanelAction::Drives));
-                assert_eq!(drives, target == "icon" && (step == 2 || step == 4), "{target}, drives, step {step}");
+                for action in actions {
+                    match action {
+                        PanelAction::Crumb { plugin, path, select } => crumb = Some((plugin, path, select)),
+                        PanelAction::Drives => drives += 1,
+                        _ => {}
+                    }
+                }
+            }
+            let expected = (target == "root").then(|| (0, "/".to_owned(), Some("x".to_owned())));
+            assert_eq!(crumb, expected, "{target}");
+            assert_eq!(drives, usize::from(target == "icon"), "{target}");
+            assert_eq!(panel.path_edit.is_some(), matches!(target, "current" | "blank" | "root twice"), "{target}");
+            if target == "root twice" {
+                // A cursor where the click was (at the `/`), nothing selected.
+                let state = egui::TextEdit::load_state(&ctx, Id::unique(("xcmd-path-edit", panel.uid))).expect("the field shown");
+                let range = state.cursor.char_range().expect("a cursor");
+                assert_eq!(range.primary, range.secondary);
+                assert!(range.primary.index.0 <= 1, "{:?}", range.primary);
             }
         }
+    }
+
+    #[test]
+    fn ctrl_or_middle_click_on_a_folder_in_the_path_opens_a_new_tab() {
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        for (button, modifiers, switch) in [(PointerButton::Primary, ctrl, false), (PointerButton::Middle, shift, true), (PointerButton::Middle, egui::Modifiers::NONE, false)] {
+            let mut panel = panel_with(&[]);
+            let ctx = egui::Context::default();
+            let input = |time, events| egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input(0.0, vec![]), |ui| {
+                panel.show(ui, 1, None, None, true, true, false, &Theme::light());
+            }).drop_without_applying_deltas();
+            // "/x": its top `/`.
+            let slash = ctx.fonts_mut(|f| f.layout_no_wrap("/".into(), FontId::proportional(15.0), Color32::WHITE).size().x);
+            let pos = pos2(panel.last_rect.left() + 34.0 + slash / 2.0, panel.last_rect.top() + HEADER_H / 2.0);
+            let press = |pressed| egui::Event::PointerButton { pos, button, pressed, modifiers };
+            let mut actions = Vec::new();
+            for (step, events) in [vec![egui::Event::ModifiersChanged(modifiers), egui::Event::PointerMoved(pos)], vec![press(true)], vec![press(false)]].into_iter().enumerate() {
+                ctx.run_ui(input(1.0 + step as f64 * 0.05, events), |ui| {
+                    actions.extend(panel.show(ui, 1, None, None, true, true, false, &Theme::light()));
+                }).drop_without_applying_deltas();
+            }
+            assert!(
+                actions.iter().any(|a| matches!(a, PanelAction::CrumbInNewTab { plugin: 0, path, switch: s } if path == "/" && *s == switch)),
+                "{button:?} {modifiers:?}"
+            );
+            assert!(!actions.iter().any(|a| matches!(a, PanelAction::Crumb { .. })), "not also here");
+        }
+    }
+
+    #[test]
+    fn a_click_on_a_separator_lists_the_folders_before_it() {
+        let columns = Arc::new(Columns::new(vec![ColumnDef::new("name", "Name", ColumnType::Name)]));
+        let mut listing = Listing::new("/a/b".to_owned(), None, Sort::default(), false, columns);
+        listing.finish(Some("/a".to_owned()));
+        listing.refresh_view();
+        let mut panel = Panel::new(1, listing, "/".to_owned());
+        let ctx = egui::Context::default();
+        let input = |time, events| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let frame = |panel: &mut Panel, time, events| {
+            let mut actions = Vec::new();
+            ctx.run_ui(input(time, events), |ui| {
+                actions = panel.show(ui, 0, None, None, true, true, false, &Theme::light());
+            }).drop_without_applying_deltas();
+            actions
+        };
+        frame(&mut panel, 0.0, vec![]);
+        let width = |s: &str| ctx.fonts_mut(|f| f.layout_no_wrap(s.into(), FontId::proportional(15.0), Color32::WHITE).size().x);
+        // "/a/b": the `/` after `a`.
+        let left = panel.last_rect.left();
+        let pos = pos2(left + 34.0 + width("/a") + width("/") / 2.0, panel.last_rect.top() + HEADER_H / 2.0);
+        let button = |pressed| egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let mut actions = Vec::new();
+        for (step, events) in [vec![egui::Event::PointerMoved(pos)], vec![button(true)], vec![button(false)]].into_iter().enumerate() {
+            actions.extend(frame(&mut panel, 1.0 + step as f64 * 0.05, events));
+        }
+        assert!(actions.iter().any(|a| matches!(a, PanelAction::PathNames { plugin: 0, dir } if dir == "/a")), "{}", actions.len());
+        assert!(!actions.iter().any(|a| matches!(a, PanelAction::Crumb { .. })), "not a folder's click");
+        assert!(panel.path_edit.is_none());
+        // Its folders, once listed, sorted; another folder's are not its.
+        panel.set_path_names(0, "/elsewhere".into(), vec!["x".into()]);
+        assert_eq!(panel.folder_menu.as_ref().unwrap().names, None);
+        panel.set_path_names(0, "/a".into(), vec!["c".into(), "B".into()]);
+        assert_eq!(panel.folder_menu.as_ref().unwrap().names.as_deref(), Some(&["B".to_owned(), "c".to_owned()][..]));
+
+        // Listed after the menu showed "Reading…": all of them show, not
+        // only as many as fit in its size then.
+        let names: Vec<String> = (0..12).map(|i| format!("folder{i:02}")).collect();
+        panel.set_path_names(0, "/a".into(), names.clone());
+        let mut shapes = Vec::new();
+        for step in 0..4 {
+            let mut output = ctx.run_ui(input(2.0 + step as f64 * 0.05, vec![egui::Event::PointerMoved(pos2(400.0, 300.0))]), |ui| {
+                panel.show(ui, 0, None, None, true, true, false, &Theme::light());
+            });
+            output.textures_delta.clear();
+            shapes = std::mem::take(&mut output.shapes);
+        }
+        for name in &names {
+            let shown = shapes.iter().any(|c| match &c.shape {
+                Shape::Text(t) if t.galley.text() == name => c.clip_rect.contains_rect(c.shape.visual_bounding_rect()),
+                _ => false,
+            });
+            assert!(shown, "{name} not in view");
+        }
+
+        // As wide as its names: measured again when they come.
+        let menu_id = Id::unique(("xcmd-crumb-sep", panel.uid, 1)).with("popup");
+        let clock = std::cell::Cell::new(3.0);
+        let menu_width = |panel: &mut Panel, names: Vec<String>| {
+            panel.set_path_names(0, "/a".into(), names);
+            for _ in 0..3 {
+                clock.set(clock.get() + 0.05);
+                let mut output = ctx.run_ui(input(clock.get(), vec![]), |ui| {
+                    panel.show(ui, 0, None, None, true, true, false, &Theme::light());
+                });
+                output.textures_delta.clear();
+            }
+            ctx.memory(|m| m.area_rect(menu_id)).expect("the menu open").width()
+        };
+        let long = "a folder with a rather long name, longer than the rest".to_owned();
+        let narrow = menu_width(&mut panel, vec!["b".into(), "c".into()]);
+        let wide = menu_width(&mut panel, vec!["b".into(), long.clone()]);
+        let button_font = egui::TextStyle::Button.resolve(&ctx.global_style());
+        let button_width = |s: &str| ctx.fonts_mut(|f| f.layout_no_wrap(s.into(), button_font.clone(), Color32::WHITE).size().x);
+        assert!(narrow < button_width("Reading…"), "{narrow}");
+        assert!(wide > button_width(&long), "{wide}");
+        assert_eq!(menu_width(&mut panel, vec!["b".into(), "c".into()]), narrow, "narrow again");
+    }
+
+    #[test]
+    fn the_path_edited_in_place_suggests_the_folders_and_opens_on_enter() {
+        let columns = Arc::new(Columns::new(vec![ColumnDef::new("name", "Name", ColumnType::Name)]));
+        let mut listing = Listing::new("/x".to_owned(), None, Sort::default(), false, columns);
+        let entry = |n: &str, kind| Entry { name: n.to_owned(), kind, hidden: false, link: false, values: Vec::new() };
+        listing.apply_items(vec![entry("alpha", Kind::Dir), entry("beta", Kind::Dir), entry("afile", Kind::File)]);
+        listing.finish(Some("/".to_owned()));
+        listing.refresh_view();
+        let mut panel = Panel::new(1, listing, "/".to_owned());
+        let ctx = egui::Context::default();
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let frame = |panel: &mut Panel, events: Vec<egui::Event>| {
+            let mut actions = Vec::new();
+            ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))), events, ..Default::default() }, |ui| {
+                actions = panel.show(ui, 0, None, None, true, true, false, &Theme::light());
+            }).drop_without_applying_deltas();
+            actions
+        };
+        // Editing keeps the path where it was: no box, no margin.
+        let text_x = |panel: &mut Panel| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))), ..Default::default() }, |ui| {
+                panel.show(ui, 0, None, None, true, true, false, &Theme::light());
+            });
+            output.textures_delta.clear();
+            output.shapes.iter().find_map(|c| match &c.shape {
+                Shape::Text(t) if t.galley.text() == "/x" => Some(t.pos.x),
+                _ => None,
+            })
+        };
+        let plain = text_x(&mut panel).expect("the path shown");
+        panel.edit_path();
+        let edited = text_x(&mut panel).expect("the path edited");
+        assert!((plain - edited).abs() < 0.5, "{plain} → {edited}");
+        // All of it selected: typing replaces it.
+        frame(&mut panel, vec![egui::Event::Text("/x/a".into())]);
+        assert_eq!(panel.path_edit.as_ref().unwrap().text, "/x/a");
+        let actions = frame(&mut panel, vec![]);
+        assert!(!actions.iter().any(|a| matches!(a, PanelAction::PathNames { .. })), "the folder shown: its own folders");
+        assert_eq!(panel.path_edit.as_ref().unwrap().suggestions("/", "/x"), ["alpha"]);
+        // Under the `/` after `/x`, where a click on it shows its menu
+        // (once measured).
+        frame(&mut panel, vec![]);
+        let width = |s: &str| ctx.fonts_mut(|f| f.layout_no_wrap(s.into(), FontId::proportional(15.0), Color32::WHITE).size().x);
+        let list = ctx.memory(|m| m.area_rect(Id::unique(("xcmd-path-suggestions", panel.uid)))).expect("the suggestions shown");
+        let left = panel.last_rect.left() + 34.0;
+        let sep = separator_rect(Rect::from_min_max(pos2(left, 0.0), pos2(left + 100.0, HEADER_H)), left + width("/x"), left + width("/x/"));
+        assert!((list.left() - sep.left()).abs() < 1.0, "{} {}", list.left(), sep.left());
+        frame(&mut panel, vec![key(egui::Key::Tab)]);
+        assert_eq!(panel.path_edit.as_ref().unwrap().text, "/x/alpha/");
+        // Another folder: asked of the app.
+        let actions = frame(&mut panel, vec![egui::Event::Text("b".into())]);
+        assert!(actions.iter().any(|a| matches!(a, PanelAction::PathNames { dir, .. } if dir == "/x/alpha")));
+        let actions = frame(&mut panel, vec![]);
+        assert!(!actions.iter().any(|a| matches!(a, PanelAction::PathNames { .. })), "asked once");
+        // Many: all of them, the list scrolled to the one picked.
+        let many: Vec<String> = (0..15).map(|i| format!("b{i:02}")).collect();
+        panel.set_path_names(0, "/x/alpha".into(), many.clone());
+        frame(&mut panel, vec![]);
+        assert_eq!(panel.path_edit.as_ref().unwrap().suggestions("/", "/x").len(), 15);
+        for _ in 0..14 {
+            frame(&mut panel, vec![key(egui::Key::ArrowDown)]);
+        }
+        assert_eq!(panel.path_edit.as_ref().unwrap().picked, Some(13));
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))), ..Default::default() }, |ui| {
+            panel.show(ui, 0, None, None, true, true, false, &Theme::light());
+        });
+        output.textures_delta.clear();
+        let in_view = output.shapes.iter().any(|c| matches!(&c.shape, Shape::Text(t) if t.galley.text() == "b13" && c.clip_rect.contains_rect(c.shape.visual_bounding_rect())));
+        assert!(in_view, "the picked one scrolled to");
+        panel.path_edit.as_mut().unwrap().picked = None;
+        let actions = frame(&mut panel, vec![key(egui::Key::Enter)]);
+        assert!(actions.iter().any(|a| matches!(a, PanelAction::OpenPath(p) if p == "/x/alpha/b")));
+        assert!(panel.path_edit.is_none());
+        // Esc: the crumbs again, nowhere gone.
+        panel.edit_path();
+        frame(&mut panel, vec![]);
+        let actions = frame(&mut panel, vec![key(egui::Key::Escape)]);
+        assert!(panel.path_edit.is_none());
+        assert!(!actions.iter().any(|a| matches!(a, PanelAction::OpenPath(_))));
     }
 
     #[test]
