@@ -1896,7 +1896,10 @@ local files on Linux and macOS their permissions. The archive is written
 in a temporary file first, so packing needs temporary space for the items
 and the archive, and nothing appears at the destination until it is
 complete: Stop (or `Esc`) leaves nothing behind, and an existing file of
-that name is never replaced. When it is done, the panels showing the
+that name is never replaced. While it runs, the window counts the items,
+then shows how many files and bytes have been read and which file, then
+"Writing the archive…" while the plugin compresses (it can't say how far
+along it is). When it is done, the panels showing the
 folder are read again with the cursor on the archive.
 
 Files copied into a ZIP archive with `F5` are compressed the same way (at

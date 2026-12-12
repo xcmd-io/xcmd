@@ -19,7 +19,7 @@ use xcmd_core::path;
 use xcmd_core::search::Query;
 use xcmd_protocol::{code, op, ContainerOptions, NameRules, Response};
 
-use crate::container_writeback::{Edit, Pack};
+use crate::container_writeback::{Edit, Pack, PackProgress};
 use crate::op_dlg::{Destination, Level, Op, OpDialog, PackForm, PackFormat, Several, Stage, TRANSFER_WIDTH};
 
 use super::{op_groups, OpenOp, Pending, XcmdApp};
@@ -389,6 +389,23 @@ impl XcmdApp {
                 });
                 let empty = tempfile::NamedTempFile::new()?;
                 let provider = PluginHost::spawn_with_snapshot(command, empty, Arc::new(|| {}))?;
+                // How reading the items goes, for the window.
+                let (progress_tx, progress_waker) = (tx.clone(), waker.clone());
+                let progress: Arc<dyn Fn(PackProgress) + Send + Sync> = Arc::new(move |read: PackProgress| {
+                    let response = Response::Progress {
+                        id,
+                        done: read.done,
+                        total: Some(read.total),
+                        bytes: read.bytes,
+                        total_bytes: Some(read.total_bytes),
+                        current: read.current,
+                        skipped: 0,
+                        waiting: None,
+                    };
+                    if progress_tx.send(response).is_ok() {
+                        progress_waker();
+                    }
+                });
                 let edit = Edit::Pack {
                     source,
                     items,
@@ -398,6 +415,7 @@ impl XcmdApp {
                         left_out,
                         flatten,
                         keep_folders,
+                        progress: Some(progress),
                     },
                 };
                 crate::container_writeback::create(Arc::new(provider), edit, destination, &archive, &worker_cancelled)

@@ -643,8 +643,20 @@ impl OpDialog {
         if let Some(w) = &self.waiting {
             return format!("Other operations on {w} go first");
         }
+        // Pack: counting, reading the items, then the plugin writes the
+        // archive (it can't say how far along it is).
         if self.op == Op::Pack {
-            return "Reading the items and writing the archive".into();
+            return match self.total {
+                None => "Counting the items…".into(),
+                Some(total) if self.done < total => {
+                    let mut s = format!("Reading {} of {}", self.done, fmt::plural(total as usize, "file", "files"));
+                    if let Some(tb) = self.total_bytes.filter(|&b| b > 0) {
+                        s.push_str(&format!("  ·  {} of {}", fmt::size(self.bytes), fmt::size(tb)));
+                    }
+                    s
+                }
+                Some(_) => "Writing the archive…".into(),
+            };
         }
         let mut s = match self.total {
             None => format!("Counting… {}", fmt::plural(self.done as usize, "item", "items")),
@@ -666,6 +678,16 @@ impl OpDialog {
             return Some(0.0);
         }
         let total = self.total?;
+        // Pack: by bytes read; writing the archive has no measure.
+        if self.op == Op::Pack {
+            if self.done >= total {
+                return None;
+            }
+            return Some(match self.total_bytes.filter(|&b| b > 0) {
+                Some(tb) => self.bytes as f32 / tb as f32,
+                None => self.done as f32 / total as f32,
+            });
+        }
         if self.op.is_transfer() || self.op == Op::Extract {
             if let Some(tb) = self.total_bytes.filter(|&b| b > 0) {
                 return Some(self.bytes as f32 / tb as f32);
@@ -776,8 +798,10 @@ impl OpDialog {
                 progress_bar(ui, theme, self.fraction());
                 ui.add_space(6.0);
                 ui.label(RichText::new(self.progress_text()).size(12.5).color(theme.muted));
-                // What it is working on now (one line, shortened at the end).
-                let current = self.current.clone().unwrap_or_default();
+                // What it is working on now (one line, shortened at the end);
+                // nothing once Pack has read everything.
+                let writing = self.op == Op::Pack && self.total.is_some_and(|total| self.done >= total);
+                let current = if writing { String::new() } else { self.current.clone().unwrap_or_default() };
                 let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
                 let galley = crate::panel::elide_end(ui, &current, FontId::proportional(12.5), theme.faint, line.width());
                 ui.painter().galley(line.left_top() + vec2(0.0, 2.0), galley, theme.faint);

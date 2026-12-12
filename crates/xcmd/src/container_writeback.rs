@@ -58,6 +58,22 @@ pub struct Pack {
     /// The items go to paths with folders (`a/b/c.rs`, from search
     /// results), which are made first.
     pub keep_folders: bool,
+    /// Told how reading the items goes (at most every 100 ms, and once
+    /// they are all read); nothing is said while they are counted.
+    pub progress: Option<Arc<dyn Fn(PackProgress) + Send + Sync>>,
+}
+
+/// How far packing has read the items: `done` of `total` files, `bytes` of
+/// `total_bytes`; `current`: the file being read, by its path in the
+/// archive. Once all are read, the plugin writes the archive (which it
+/// can't say how far along it is).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackProgress {
+    pub done: u64,
+    pub total: u64,
+    pub bytes: u64,
+    pub total_bytes: u64,
+    pub current: Option<String>,
 }
 
 /// Folder `folder` of the archive `host` shows (`a/b`), made with its
@@ -169,6 +185,9 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
                 return Err(io::Error::new(io::ErrorKind::Unsupported, "Source does not support conditional removal"));
             }
         }
+        // Everything is walked first, so packing can say how much is left;
+        // then read item by item (a local move's root before its entries).
+        let mut walked = Vec::with_capacity(items.len());
         for (path, destination, directory) in items {
             let parent = xcmd_core::path::parent(path, &source.info.sep)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Source has no parent"))?;
@@ -193,9 +212,7 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
             if entries[0].directory != *directory {
                 return Err(io::Error::other("Source item changed type before copying"));
             }
-            if let Some(Removals::Local(local)) = &mut removals {
-                local.add_root(Path::new(&entries[0].source));
-            }
+            let root = entries[0].source.clone();
             // Without the top folder: what it holds, at the root.
             if *directory && pack.is_some_and(|pack| pack.flatten) {
                 let prefix = format!("{destination}/");
@@ -205,6 +222,25 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
                         .ok_or_else(|| io::Error::other("Unexpected archive path"))?
                         .to_owned();
                 }
+            }
+            walked.push((root, entries));
+        }
+        let report = pack.and_then(|pack| pack.progress.clone());
+        let files = || walked.iter().flat_map(|(_, entries)| entries).filter(|entry| !entry.directory);
+        let mut read = PackProgress {
+            done: 0,
+            total: files().count() as u64,
+            bytes: 0,
+            total_bytes: files().map(|entry| entry.size.unwrap_or(0)).sum(),
+            current: None,
+        };
+        let mut said = std::time::Instant::now();
+        if let Some(report) = &report {
+            report(read.clone());
+        }
+        for (root, entries) in walked {
+            if let Some(Removals::Local(local)) = &mut removals {
+                local.add_root(Path::new(&root));
             }
             for entry in entries {
                 let id = if entry.directory {
@@ -228,6 +264,15 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
                         }
                         xcmd_core::mount::snapshot(&mut file, cancelled)?
                     };
+                    if let Some(report) = &report {
+                        read.done += 1;
+                        read.bytes += snapshot.as_file().metadata().map_or(0, |m| m.len());
+                        read.current = Some(entry.destination.clone());
+                        if said.elapsed() >= std::time::Duration::from_millis(100) {
+                            said = std::time::Instant::now();
+                            report(read.clone());
+                        }
+                    }
                     let id = imports.len() as u64;
                     imports.push(snapshot);
                     Some(id)
@@ -235,6 +280,11 @@ fn prepare_with_removals(layers: Vec<Layer>, edit: Edit, cancelled: &Arc<AtomicB
                 let meta = EntryMeta { mtime: entry.modified, mode: entry.mode, hidden: entry.hidden };
                 import_entries.push((entry.destination, id, meta));
             }
+        }
+        // All read: on to writing the archive.
+        if let Some(report) = &report {
+            read.current = None;
+            report(read);
         }
     }
     let mut previous_snapshot: Option<File> = None;
@@ -625,6 +675,50 @@ mod tests {
         ).unwrap_err();
         assert!(error.to_string().contains("changed in the archive"));
         assert_eq!(std::fs::read(outer.path()).unwrap(), original);
+    }
+
+    #[test]
+    fn packs_with_progress_leaving_out_what_skip_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("src");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("a.txt"), b"hello").unwrap();
+        std::fs::write(root.join("sub").join("b.txt"), b"abc").unwrap();
+        std::fs::write(root.join("target").join("big.bin"), vec![0u8; 1000]).unwrap();
+        // The real local plugin as the source, a new ZIP as the archive.
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+        command.env("XCMD_TEST_PLUGIN", "local-files");
+        let source = Arc::new(PluginHost::spawn(command, Arc::new(|| {})).unwrap());
+        let mut empty = tempfile::tempfile().unwrap();
+        let provider = layer_as(&mut empty, None, "zip-fixture", Some("new.zip"));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let told = seen.clone();
+        let left_out = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pack = Pack {
+            options: ContainerOptions::default(),
+            skip: Query::parse("| target/").unwrap(),
+            left_out: left_out.clone(),
+            flatten: false,
+            keep_folders: false,
+            progress: Some(Arc::new(move |read| told.lock().unwrap().push(read))),
+        };
+        let items = vec![(root.to_str().unwrap().to_owned(), "src".to_owned(), true)];
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let outputs = prepare(vec![provider], Edit::Pack { source, items, pack }, &cancelled).unwrap();
+
+        let packed = xcmd_plugin_zip::open(outputs[0].reopen().unwrap()).unwrap();
+        let mut paths: Vec<String> = packed.entries().filter(|e| !e.directory).map(|e| e.path.clone()).collect();
+        paths.sort();
+        assert_eq!(paths, ["src/a.txt", "src/sub/b.txt"]);
+        assert_eq!(*left_out.lock().unwrap(), ["target"]);
+        // Counted first (what Skip leaves out isn't), then read to the end.
+        let seen = seen.lock().unwrap();
+        let first = seen.first().unwrap();
+        assert_eq!((first.done, first.total, first.bytes, first.total_bytes), (0, 2, 0, 8));
+        let last = seen.last().unwrap();
+        assert_eq!(*last, PackProgress { done: 2, total: 2, bytes: 8, total_bytes: 8, current: None });
     }
 
     #[test]
