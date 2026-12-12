@@ -779,7 +779,7 @@ pub fn launch_editor(command: &str, file: &Path) -> io::Result<()> {
 /// The editor used when none is set: Notepad on Windows, the default text
 /// editor on macOS (`open -t`), elsewhere a desktop text editor found on the
 /// `PATH`, or else `xdg-open`.
-pub fn default_editor() -> Vec<String> {
+fn default_editor() -> Vec<String> {
     if cfg!(windows) {
         return vec!["notepad.exe".into()];
     }

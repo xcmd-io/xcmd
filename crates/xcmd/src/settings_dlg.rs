@@ -1543,7 +1543,7 @@ fn item(
                 ui.make_persistent_id("xcmd-settings-editor"),
                 Margin { right: margin.right + menu_w as i8, ..margin },
                 egui::TextEdit::singleline(&mut text)
-                    .hint_text(crate::remote_edit::default_editor().join(" "))
+                    .hint_text("System default")
                     .desired_width(f32::INFINITY),
             );
             ctx_name(ui, &field, "Editor");
