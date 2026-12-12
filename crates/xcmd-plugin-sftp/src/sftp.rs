@@ -315,7 +315,77 @@ fn props_decls() -> Vec<PropDecl> {
             .hint("a number (gid)"),
         PropDecl::new("modified", "Modified", PropType::DateTime, group::TIMES).edit(),
         PropDecl::new("accessed", "Accessed", PropType::DateTime, group::TIMES).edit(),
+        // The saved connections' settings (only they have these values).
+        PropDecl::new("host", "Hostname", PropType::Text, CONNECTION).edit().only(Kind::Dir),
+        PropDecl::new("port", "Port", PropType::Number, CONNECTION).edit().only(Kind::Dir),
+        PropDecl::new("username", "Username", PropType::Text, CONNECTION).edit().only(Kind::Dir),
+        PropDecl::new("identity_file", "Private key file", PropType::Text, CONNECTION)
+            .edit()
+            .only(Kind::Dir)
+            .hint("empty: your SSH agent and the usual keys in ~/.ssh"),
+        PropDecl::new("agent", "Use the SSH agent", PropType::Flag, CONNECTION).edit().only(Kind::Dir),
+        PropDecl::new("host_key", "Server key", PropType::Text, CONNECTION)
+            .only(Kind::Dir)
+            .hint("verified again on the next connection when the hostname or port changes"),
     ]
+}
+
+/// The Properties tab of a saved connection's settings.
+const CONNECTION: &str = "connection";
+
+/// A saved connection's settings, as the Connection tab shows them.
+fn connection_values(c: &Connection) -> Vec<(String, PropValue)> {
+    vec![
+        ("host".into(), PropValue::Text(c.host.clone())),
+        ("port".into(), PropValue::Int(i64::from(c.port))),
+        ("username".into(), PropValue::Text(c.username.clone())),
+        ("identity_file".into(), PropValue::Text(c.identity_file.clone().unwrap_or_default())),
+        ("agent".into(), PropValue::Bool(c.uses_agent())),
+        ("host_key".into(), PropValue::Text(c.host_key.clone().unwrap_or_else(|| "Not verified yet".into()))),
+    ]
+}
+
+/// Connection `c` with the Connection tab's changes. A new hostname or port
+/// is another server: its key is verified again on the next connection.
+fn edit_connection(c: &Connection, set: &[(String, PropChange)]) -> Result<Connection> {
+    let invalid = |message: String| Failure::new(code::INVALID_VALUE, message);
+    let text = |key: &str, value: &PropValue| match value {
+        PropValue::Text(t) => Ok(t.trim().to_owned()),
+        _ => Err(invalid(format!("{key} must be text"))),
+    };
+    let mut new = c.clone();
+    for (key, change) in set {
+        let PropChange::Set(value) = change else {
+            return Err(invalid(format!("{key} can't be changed that way")));
+        };
+        match key.as_str() {
+            "host" => new.host = text(key, value)?,
+            "username" => new.username = text(key, value)?,
+            "port" => {
+                new.port = value
+                    .as_i64()
+                    .filter(|p| value.as_f64() == Some(*p as f64))
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|p| *p > 0)
+                    .ok_or_else(|| invalid("The port must be a number from 1 to 65535".into()))?;
+            }
+            "identity_file" => {
+                let file = text(key, value)?;
+                new.identity_file = (!file.is_empty()).then_some(file);
+            }
+            "agent" => {
+                let on = value.as_bool().ok_or_else(|| invalid("agent must be on or off".into()))?;
+                // On is the default, so it isn't written.
+                new.agent = (!on).then_some(false);
+            }
+            other => return Err(invalid(format!("{other} isn't a setting of a saved connection"))),
+        }
+    }
+    if !new.host.eq_ignore_ascii_case(&c.host) || new.port != c.port {
+        new.host_key = None;
+    }
+    new.validate().map_err(|e| invalid(e.message))?;
+    Ok(new)
 }
 
 /// The values of an item from its own attributes (`lstat`); `names`: user
@@ -1071,8 +1141,51 @@ pub async fn handle(
             done(id, None, None);
             return Ok(());
         }
-        // Saved connections have no properties.
-        Request::Props { path, .. } if normalize(path, None)?.is_empty() => {
+        // Saved connections: their settings, on the Connection tab.
+        Request::Props { path, names, .. } if normalize(path, None)?.is_empty() => {
+            let saved = connections::load()?;
+            let items: Vec<PropItem> = names
+                .iter()
+                .filter_map(|n| saved.get(n).map(|c| PropItem { name: n.clone(), values: connection_values(c) }))
+                .collect();
+            if !items.is_empty() {
+                send(Response::Props { id, items });
+            }
+            done(id, None, None);
+            return Ok(());
+        }
+        Request::SetProps { path, names, set, .. } if normalize(path, None)?.is_empty() => {
+            // Every change is checked before any is saved.
+            let mut saved = connections::load()?;
+            let mut edits = Vec::new();
+            for name in names {
+                let before = saved
+                    .remove(name)
+                    .ok_or_else(|| Failure::new(code::NOT_FOUND, format!("Connection “{name}” not found")))?;
+                let after = edit_connection(&before, set)?;
+                edits.push((name, before, after));
+            }
+            let total = edits.len() as u64;
+            for (i, (name, before, after)) in edits.into_iter().enumerate() {
+                job.check()?;
+                if after != before {
+                    connections::edit(name, &before, &after).await?;
+                    // The next request connects with the new settings.
+                    clients.forget(name).await;
+                }
+                send(Response::Progress {
+                    id,
+                    done: i as u64 + 1,
+                    total: Some(total),
+                    bytes: 0,
+                    total_bytes: None,
+                    current: Some(name.clone()),
+                    skipped: 0,
+                    waiting: None,
+                });
+                send(Response::Props { id, items: vec![PropItem { name: name.clone(), values: connection_values(&after) }] });
+                send(Response::Item { id, name: name.clone(), to: None });
+            }
             done(id, None, None);
             return Ok(());
         }

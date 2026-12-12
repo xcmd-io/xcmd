@@ -1621,6 +1621,12 @@ server's root; paths are `/connection-name/remote/path`. **F2** renames a
 connection (or use **F6** within `/` to change its name), and **F8** removes
 the bookmark, not the server's files. Connection bookmarks cannot be copied
 or moved into a remote directory.
+**Alt+Enter** on saved connections opens their settings on a **Connection**
+tab: hostname, port, username, private key file and whether to use the SSH
+agent, for one connection or several at once (**Ctrl+Z** undoes the
+change). A new hostname or port is another server, so its key is verified
+again on the next connection. When the account (username, hostname, port)
+changes, its saved password is forgotten unless another connection uses it.
 Set `XCMD_SFTP_PLUGIN` to the executable's full path to load it from
 somewhere else.
 

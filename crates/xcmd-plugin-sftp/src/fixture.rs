@@ -1697,3 +1697,121 @@ fn live_key_and_agent_authentication() {
         println!("KEY_AUTH_TESTS_DONE");
     });
 }
+
+#[test]
+fn connection_properties() {
+    const TEST: &str = "sftp::fixture::connection_properties";
+    if std::env::var_os("XCMD_SFTP_FIXTURE_CHILD").is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env("XCMD_SFTP_FIXTURE_CHILD", "1")
+            .env("APPDATA", directory.path())
+            .env("HOME", directory.path())
+            .env("USERPROFILE", directory.path())
+            .env("XDG_CONFIG_HOME", directory.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert!(stdout.contains("CONNECTION_PROPERTIES_DONE"), "{stdout}");
+        // The Connection tab's values, read from the saved connection.
+        let props: Vec<_> = stdout
+            .lines()
+            .filter_map(|l| Response::from_line(l).ok())
+            .filter_map(|r| match r {
+                Response::Props { id: 1, items } => Some(items),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(props.len(), 1, "one answer, and nothing for a name that isn't saved");
+        let item = &props[0][0];
+        assert_eq!(item.name, "a");
+        assert_eq!(item.get("host"), Some(&PropValue::Text("h.example".into())));
+        assert_eq!(item.get("port"), Some(&PropValue::Int(22)));
+        assert_eq!(item.get("identity_file"), Some(&PropValue::Text(String::new())));
+        assert_eq!(item.get("agent"), Some(&PropValue::Bool(true)));
+        assert_eq!(item.get("host_key"), Some(&PropValue::Text("SHA256:a".into())));
+        assert!(item.get("mode").is_none(), "no file properties on a connection");
+        return;
+    }
+    keyring::set_default_credential_builder(Box::new(TestCredentials::default()));
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let account = Connection {
+            host: "h.example".into(),
+            port: 22,
+            username: "u".into(),
+            host_key: Some("SHA256:a".into()),
+            ..Default::default()
+        };
+        connections::insert("a", &account).unwrap();
+        connections::insert("b", &account).unwrap();
+        connections::save_password(&account, "pw").await.unwrap();
+        let get = |name: &str| connections::load().unwrap().remove(name).unwrap();
+        let set = |names: &[&str], set: &[(&str, PropValue)]| Request::SetProps {
+            id: 2,
+            path: String::new(),
+            names: names.iter().map(|n| n.to_string()).collect(),
+            set: set.iter().map(|(k, v)| (k.to_string(), PropChange::Set(v.clone()))).collect(),
+            recurse: false,
+        };
+        let run = |request: Request| async move {
+            handle(request, &Clients::default(), &Writes::default(), &mut answering(&[])).await
+        };
+
+        run(Request::Props { id: 1, path: String::new(), names: vec!["a".into(), "gone".into()] }).await.unwrap();
+
+        // Key and agent: saved as written; the server key stays.
+        run(set(&["a"], &[("identity_file", PropValue::Text(" ~/k ".into())), ("agent", PropValue::Bool(false))]))
+            .await
+            .unwrap();
+        let a = get("a");
+        assert_eq!((a.identity_file.as_deref(), a.agent), (Some("~/k"), Some(false)));
+        assert_eq!(a.host_key.as_deref(), Some("SHA256:a"));
+        // Back to the defaults, which aren't written.
+        run(set(&["a"], &[("identity_file", PropValue::Text(String::new())), ("agent", PropValue::Bool(true))]))
+            .await
+            .unwrap();
+        assert_eq!(get("a"), account);
+
+        // Invalid values change nothing, and say why.
+        for (key, value) in [
+            ("port", PropValue::Int(0)),
+            ("port", PropValue::Int(70000)),
+            ("port", PropValue::Float(22.5)),
+            ("host", PropValue::Text("two words".into())),
+            ("username", PropValue::Text(" ".into())),
+            ("mode", PropValue::Int(0o644)),
+        ] {
+            let error = run(set(&["a"], &[(key, value.clone())])).await.unwrap_err();
+            assert_eq!(error.code, code::INVALID_VALUE, "{key} = {value:?}: {}", error.message);
+            assert_eq!(get("a"), account);
+        }
+        // A name that isn't saved: nothing at all is written.
+        let error = run(set(&["a", "gone"], &[("port", PropValue::Int(2222))])).await.unwrap_err();
+        assert_eq!(error.code, code::NOT_FOUND);
+        assert_eq!(get("a"), account);
+
+        // Another port is another server: its key is verified again. "b"
+        // still uses the account, so the password stays.
+        run(set(&["a"], &[("port", PropValue::Int(2222))])).await.unwrap();
+        let a = get("a");
+        assert_eq!((a.port, a.host_key.as_deref()), (2222, None));
+        assert!(connections::password(&account).await.unwrap().is_some());
+
+        // A host differing only in case is the same server.
+        run(set(&["b"], &[("host", PropValue::Text("H.EXAMPLE".into()))])).await.unwrap();
+        assert_eq!(get("b").host_key.as_deref(), Some("SHA256:a"));
+        assert!(connections::password(&account).await.unwrap().is_some(), "the same account");
+
+        // Now nothing uses the account: its saved password is forgotten.
+        run(set(&["b"], &[("username", PropValue::Text("v".into()))])).await.unwrap();
+        assert_eq!(get("b").username, "v");
+        assert!(connections::password(&account).await.unwrap().is_none());
+
+        // Several at once.
+        run(set(&["a", "b"], &[("agent", PropValue::Bool(false))])).await.unwrap();
+        assert_eq!((get("a").agent, get("b").agent), (Some(false), Some(false)));
+        println!("CONNECTION_PROPERTIES_DONE");
+    });
+}

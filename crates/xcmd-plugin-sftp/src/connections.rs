@@ -225,6 +225,42 @@ pub fn trust(name: &str, connection: &Connection, fingerprint: &str) -> Result<(
     .map_err(config_error)
 }
 
+/// Saves the edited settings of connection `name` (Properties). `before`
+/// is what the edit started from: if the configuration has changed since,
+/// nothing is written. When the account (user, host, port) changes, its
+/// saved password is forgotten unless another connection uses it, as when
+/// a connection is removed.
+pub async fn edit(name: &str, before: &Connection, after: &Connection) -> Result<()> {
+    after
+        .validate()
+        .map_err(|error| Failure::new(code::INVALID_VALUE, error.message))?;
+    xcmd_core::config::update(|config| {
+        let connections = table(table(table(config, "plugin")?, "sftp")?, "connections")?;
+        let value = connections.get_mut(name).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "Connection was removed")
+        })?;
+        let current: Connection = value
+            .clone()
+            .try_into()
+            .map_err(|_| std::io::Error::other("Invalid SFTP connection configuration"))?;
+        if current != *before {
+            return Err(std::io::Error::other(
+                "The connection changed meanwhile; open its properties again",
+            ));
+        }
+        *value = toml::Value::try_from(after)
+            .map_err(|_| std::io::Error::other("Cannot serialize SFTP connection"))?;
+        Ok(())
+    })
+    .map_err(config_error)?;
+    let old = before.credential_id();
+    if after.credential_id() != old && !load()?.values().any(|c| c.credential_id() == old) {
+        let before = before.clone();
+        credential(move || forget_password(&before)).await?;
+    }
+    Ok(())
+}
+
 pub fn rename(name: &str, to: &str) -> Result<()> {
     validate_name(to)?;
     xcmd_core::config::update(|config| {
