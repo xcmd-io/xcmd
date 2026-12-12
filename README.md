@@ -1891,7 +1891,7 @@ archives can't be packed from the results; open their archive first.
 
 Items can come from any plugin that can read files (local files, SFTP, S3,
 an open archive), and the archive can go to any folder that can be written
-(not yet into an open archive). Files keep their modification times, and
+(not into an open archive: to add items to one, copy them into it with F5). Files keep their modification times, and
 local files on Linux and macOS their permissions. The archive is written
 in a temporary file first, so packing needs temporary space for the items
 and the archive, and nothing appears at the destination until it is

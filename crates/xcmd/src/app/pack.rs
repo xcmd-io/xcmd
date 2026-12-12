@@ -212,8 +212,10 @@ impl XcmdApp {
         }
         let other = self.panel(1 - self.active);
         let (destination_plugin, to) = (other.plugin, other.listing.path.clone());
+        // An archive open in the other panel: copying adds to it (a new
+        // archive inside it is rarely what's meant, and isn't made).
         if self.mount_parents[destination_plugin].is_some() {
-            return self.toast("Packing into an open archive isn't supported yet; open a folder outside it in the other panel");
+            return self.toast("To add these to the open archive, copy them with F5; Pack makes a new archive in a folder");
         }
         if !self.hosts[destination_plugin].as_ref().is_some_and(|h| h.info.local || h.info.supports(op::WRITE)) {
             return self.toast("Files can't be written in the other panel's folder");
