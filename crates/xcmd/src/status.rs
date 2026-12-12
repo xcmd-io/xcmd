@@ -616,7 +616,7 @@ fn update_button(ui: &mut Ui, theme: &Theme, update: &UpdateBadge) -> Option<Upd
         };
     }
     if menu {
-        egui::Popup::menu(&resp).show(|ui| {
+        egui::Popup::menu(&resp).show(|ui| crate::menu_keys::keyboard(ui, |ui| {
             match &update.state {
                 UpdateState::Failed(why) => {
                     ui.add(egui::Label::new(RichText::new(why).size(12.5).color(theme.error)).wrap());
@@ -637,15 +637,15 @@ fn update_button(ui: &mut Ui, theme: &Theme, update: &UpdateBadge) -> Option<Upd
                 click = Some(UpdateClick::Details);
                 ui.close();
             }
-        });
+        }));
     }
     let resp = resp.on_hover_text(tip);
-    resp.context_menu(|ui| {
+    resp.context_menu(|ui| crate::menu_keys::keyboard(ui, |ui| {
         if ui.button("Details…").clicked() {
             click = Some(UpdateClick::Details);
             ui.close();
         }
-    });
+    }));
     click
 }
 

@@ -919,6 +919,9 @@ pub struct XcmdApp {
     /// The drive menu: the icon at the left of a panel's path (or Alt+F1 /
     /// Alt+F2) for its current tab, ▾ after a tab strip's "+" for a new tab.
     drives: crate::drives::DriveMenu,
+    /// An egui menu or popup is open (a column's menu, a right-click
+    /// one…), as the frame began: the keys are its, not the panels'.
+    popup_open: bool,
     /// Where each side's ▾ was drawn last: the menu opens under it.
     drive_buttons: [Rect; 2],
     /// The last key pressed was an Alt shortcut (Alt+., Alt+←…): the text
@@ -1222,6 +1225,7 @@ impl XcmdApp {
             opener: crate::os_open::Opener::new(ctx.clone()),
             after_alt_key: false,
             drives: Default::default(),
+            popup_open: false,
             cut_from: None,
             was_focused: true,
             drive_buttons: [Rect::NOTHING; 2],
@@ -2944,6 +2948,7 @@ impl XcmdApp {
             || self.theme_editor.as_ref().is_some_and(|w| w.win.embedded && w.e.has_focus)
             || self.theme_deletion.as_ref().is_some_and(|d| d.win.embedded && d.has_focus)
             || self.drives.is_open()
+            || self.popup_open
             // A viewer window drawn inside the main window takes its keys.
             || self.viewers.iter().any(|w| w.win.embedded)
     }
@@ -3119,6 +3124,7 @@ impl eframe::App for XcmdApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
+        self.popup_open = egui::Popup::is_any_open(ctx);
         self.updater.poll(ctx, self.settings.auto_restart_updates);
         {
             let theme = self.theme.clone();

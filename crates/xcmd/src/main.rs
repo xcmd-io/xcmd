@@ -6,6 +6,7 @@ mod autoscroll;
 mod bookmark_dlg;
 mod containers;
 mod crumbs;
+mod menu_keys;
 mod container_rewrite;
 mod caret;
 mod cross_transfer;

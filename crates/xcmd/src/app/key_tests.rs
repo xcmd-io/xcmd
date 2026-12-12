@@ -282,6 +282,12 @@ fn arrows_in_a_separators_menu_pick_a_folder_not_a_file_in_the_list() {
     run(&mut app, vec![key(egui::Key::ArrowDown)]);
     assert_eq!(app.panel(0).cursor, cursor, "the list's cursor stays");
     assert_eq!(app.panel(0).folder_menu.as_ref().and_then(|m| m.picked), Some(0));
+    // The keyboard's focus is on the folder picked (its one highlight):
+    // the menu's first row.
+    let menu = ctx.memory(|m| m.area_rect(egui::Id::unique(("xcmd-crumb-sep", app.panel(0).uid, 1usize)).with("popup"))).expect("the menu");
+    let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).expect("a focus").rect;
+    assert!(menu.contains_rect(focused), "{focused:?} in {menu:?}");
+    assert!(focused.top() - menu.top() < 12.0, "the first row: {focused:?} in {menu:?}");
     run(&mut app, vec![key(egui::Key::Enter)]);
     finish_requests(&mut app);
     run(&mut app, vec![]);
@@ -290,6 +296,61 @@ fn arrows_in_a_separators_menu_pick_a_folder_not_a_file_in_the_list() {
     // Back to the list: arrows move its cursor again.
     run(&mut app, vec![key(egui::Key::ArrowDown)]);
     assert_ne!(app.panel(0).cursor, 0);
+}
+
+#[test]
+fn arrows_with_a_columns_menu_open_dont_move_the_lists_cursor() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    app.active = 0;
+    let mut frame = eframe::Frame::_new_kittest();
+    let clock = std::cell::Cell::new(0.0);
+    let mut run = |app: &mut XcmdApp, events: Vec<egui::Event>| {
+        clock.set(clock.get() + 0.05);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+            time: Some(clock.get()),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame)).drop_without_applying_deltas();
+    };
+    run(&mut app, vec![]);
+    let rect = app.panel(0).last_rect;
+    // A right-click on the column headers.
+    let pos = pos2(rect.left() + 300.0, rect.top() + 38.0 + 12.0);
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    run(&mut app, vec![egui::Event::PointerMoved(pos)]);
+    run(&mut app, vec![button(true)]);
+    run(&mut app, vec![button(false)]);
+    run(&mut app, vec![]);
+    assert!(egui::Popup::is_any_open(&ctx), "the columns' menu");
+    let cursor = app.panel(0).cursor;
+    let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    // ↓ goes into the menu, to its first item; ↓ again to the next one.
+    let focused = || ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).expect("an item with the focus");
+    run(&mut app, vec![key(egui::Key::ArrowDown)]);
+    let first = focused();
+    assert_eq!(first.layer_id.order, egui::Order::Foreground, "in the menu");
+    run(&mut app, vec![key(egui::Key::ArrowDown)]);
+    run(&mut app, vec![]);
+    let second = focused();
+    assert_eq!(second.layer_id, first.layer_id);
+    assert!(second.rect.top() > first.rect.top(), "{:?} below {:?}", second.rect, first.rect);
+    assert_eq!(app.panel(0).cursor, cursor);
+    // It shows picked: the selection's color behind it.
+    let selection = ctx.global_style().visuals.selection.bg_fill;
+    clock.set(clock.get() + 0.05);
+    let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), time: Some(clock.get()), ..Default::default() };
+    let mut output = ctx.run_ui(input, |ui| eframe::App::ui(&mut app, ui, &mut frame));
+    output.textures_delta.clear();
+    let shown = output.shapes.iter().any(|c| match &c.shape {
+        egui::Shape::Rect(r) => r.fill == selection && r.rect.contains_rect(second.rect.shrink(1.0)),
+        _ => false,
+    });
+    assert!(shown, "the item with the focus highlighted");
 }
 
 #[test]

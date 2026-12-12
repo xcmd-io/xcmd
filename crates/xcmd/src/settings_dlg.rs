@@ -925,7 +925,7 @@ fn theme_row(
                                 if resp.double_clicked() {
                                     actions.push(SettingsAction::EditTheme(choice.clone()));
                                 }
-                                resp.context_menu(|ui| theme_menu(ui, choice, path, actions));
+                                resp.context_menu(|ui| crate::menu_keys::keyboard(ui, |ui| theme_menu(ui, choice, path, actions)));
                                 // The pencil: it can be edited, and a click on it does.
                                 if edit_badge(ui, theme, resp.id, mini, &choice.name).clicked() {
                                     actions.push(SettingsAction::EditTheme(choice.clone()));
@@ -1300,7 +1300,7 @@ fn editor_menu(ui: &mut Ui, theme: &Theme, current: &str, rect: Rect) -> Option<
     });
     let button = button.on_hover_text("Installed editors");
     let mut picked = None;
-    egui::Popup::menu(&button).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+    egui::Popup::menu(&button).align(egui::RectAlign::BOTTOM_END).show(|ui| crate::menu_keys::keyboard(ui, |ui| {
         ui.set_min_width(200.0);
         let mut item = |ui: &mut Ui, name: &str, command: &str| {
             if ui.selectable_label(current.trim() == command, name).clicked() {
@@ -1323,7 +1323,7 @@ fn editor_menu(ui: &mut Ui, theme: &Theme, current: &str, rect: Rect) -> Option<
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
             }
         }
-    });
+    }));
     picked.filter(|p| p != current)
 }
 

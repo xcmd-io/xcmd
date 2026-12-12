@@ -1266,7 +1266,7 @@ impl Panel {
                 b.set_bounds(ak_rect(rect));
                 b.add_action(accesskit::Action::Click);
             });
-            egui::Popup::menu(&resp).show(|ui| {
+            egui::Popup::menu(&resp).show(|ui| crate::menu_keys::keyboard(ui, |ui| {
                 for &k in &hidden {
                     let resp = ui.button(&all[k].label);
                     match new_tab_click(&resp) {
@@ -1275,7 +1275,7 @@ impl Panel {
                         None => {}
                     }
                 }
-            });
+            }));
         }
         for &(k, rect) in &parts {
             let last = k + 1 == n;
@@ -1367,8 +1367,14 @@ impl Panel {
                         egui::ScrollArea::vertical().max_height(420.0).min_scrolled_height(420.0).show(ui, |ui| {
                             for (k, name) in names.iter().enumerate() {
                                 let resp = ui.add(egui::Button::selectable(picked == Some(k), name));
-                                if moved && picked == Some(k) {
-                                    resp.scroll_to_me(None);
+                                if picked == Some(k) {
+                                    // The keyboard's focus too: egui moves it
+                                    // on arrows, and it shows as a highlight
+                                    // of its own if it is elsewhere.
+                                    resp.request_focus();
+                                    if moved {
+                                        resp.scroll_to_me(None);
+                                    }
                                 }
                                 match new_tab_click(&resp) {
                                     Some(switch) => actions.push(PanelAction::CrumbInNewTab { plugin: dir.plugin, path: go(name), switch }),
@@ -2008,7 +2014,7 @@ impl Panel {
         // Right-click on the header, between the headers too.
         let bg = ui.interact(cols_rect, ui.scope_id().with(("xcmd-cols", idx)), CLICK);
         let sets = &self.column_sets;
-        bg.context_menu(|ui| column_menu(ui, columns, sets, actions));
+        bg.context_menu(|ui| crate::menu_keys::keyboard(ui, |ui| column_menu(ui, columns, sets, actions)));
 
         // What each gap resizes, and where it is.
         let handles: Vec<(usize, Rect)> = (0..cells.len().saturating_sub(1))
@@ -2174,7 +2180,7 @@ impl Panel {
                     actions.push(PanelAction::Sort(cell.key.clone()));
                 }
             }
-            resp.context_menu(|ui| column_menu(ui, columns, &self.column_sets, actions));
+            resp.context_menu(|ui| crate::menu_keys::keyboard(ui, |ui| column_menu(ui, columns, &self.column_sets, actions)));
             let sorted = cell.sortable && self.sort.column == cell.key;
             ui.ctx().accesskit_node_builder(resp.id, |b| {
                 b.set_role(accesskit::Role::ColumnHeader);
@@ -3328,7 +3334,7 @@ fn new_tab_click(resp: &egui::Response) -> Option<bool> {
 /// `path` (the crumb's), or edit the path. True if editing was chosen.
 fn path_menu(resp: &egui::Response, path: &str) -> bool {
     let mut edit = false;
-    egui::Popup::context_menu(resp).show(|ui| {
+    egui::Popup::context_menu(resp).show(|ui| crate::menu_keys::keyboard(ui, |ui| {
         ui.set_min_width(150.0);
         if ui.button("Copy path").clicked() {
             ui.ctx().copy_text(path.to_owned());
@@ -3336,7 +3342,7 @@ fn path_menu(resp: &egui::Response, path: &str) -> bool {
         if ui.button("Edit path").clicked() {
             edit = true;
         }
-    });
+    }));
     edit
 }
 

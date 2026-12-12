@@ -859,7 +859,7 @@ impl Properties {
             // Where it comes from.
             let shown = source.as_ref().map_or("", |(name, _)| name.as_str());
             let menu = source_segment(ui, theme, menu_id, Rect::from_min_max(pos2(split, rect.top()), rect.max), shown);
-            egui::Popup::menu(&menu).show(|ui| {
+            egui::Popup::menu(&menu).show(|ui| crate::menu_keys::keyboard(ui, |ui| {
                 ui.set_min_width(SOURCE_W + 20.0);
                 if ui.button("Now").clicked() {
                     self.typed.remove(&d.key);
@@ -873,7 +873,7 @@ impl Properties {
                         self.sel.set_edit(&d.key, Some(Edit::From(o.key.clone())));
                     }
                 }
-            });
+            }));
             self.reset(ui, theme, &d.key);
         });
         ui.add_space(4.0);
