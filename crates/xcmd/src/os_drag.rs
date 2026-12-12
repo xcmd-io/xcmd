@@ -1,6 +1,7 @@
 //! Handing items to other programs and taking them from them: dragging
 //! out of xcmd (into Explorer, the desktop, an e-mail…) and the clipboard
-//! (Ctrl+C, Ctrl+X and Ctrl+V with Explorer). Windows only for now.
+//! (Ctrl+C, Ctrl+X and Ctrl+V with Explorer). Dragging out is Windows
+//! only for now; the clipboard elsewhere is in `os_clip.rs`.
 //!
 //! When items dragged inside xcmd leave its window, the drag is handed to
 //! Windows: the shell builds the same data object Explorer itself would
@@ -31,16 +32,17 @@ pub fn drag_out(window: Option<isize>, paths: &[String]) -> Option<Outcome> {
 }
 
 /// Puts `paths` (full paths of local items, all in one folder) on the
-/// clipboard as files, the way Explorer does: pasted into Explorer (or back
-/// into xcmd) they are copied, or with `cut` moved. They stay on it after
-/// xcmd quits. False if that isn't possible (other systems, or the items
-/// couldn't be described to the shell).
+/// clipboard as files, the way Explorer (Finder, file managers) does:
+/// pasted into Explorer (or back into xcmd) they are copied, or with `cut`
+/// moved. On Windows and macOS (and Wayland with data-control) they stay on
+/// it after xcmd quits. False if that isn't possible.
 pub fn set_clipboard(paths: &[String], cut: bool) -> bool {
     imp::set_clipboard(paths, cut)
 }
 
-/// The files on the clipboard (copied or cut in Explorer or in xcmd), and
-/// whether they were cut (to be moved). None if there are none.
+/// The files on the clipboard (copied or cut in Explorer, Finder, a file
+/// manager or xcmd), and whether they were cut (to be moved). None if
+/// there are none.
 pub fn clipboard_files() -> Option<(Vec<String>, bool)> {
     imp::clipboard_files()
 }
@@ -53,9 +55,11 @@ pub fn clear_clipboard_if(paths: &[String]) {
     }
 }
 
-/// Ctrl+V or Shift+Insert was pressed since the last frame. egui reports a
-/// paste only when the clipboard holds text, never when it holds files, so
-/// on Windows the keys are looked at directly. False elsewhere.
+/// Ctrl+V or Shift+Insert (macOS: Cmd+V, Cmd+Option+V) was pressed since
+/// the last frame. egui reports a paste only when the clipboard holds
+/// text, never when it holds files only, so on Windows and macOS the keys
+/// are looked at directly. False elsewhere: on Linux file managers put the
+/// paths as text too, and the paste is seen as egui's Paste event.
 pub fn paste_pressed() -> bool {
     imp::paste_pressed()
 }
@@ -398,16 +402,25 @@ mod imp {
         None
     }
 
+    #[cfg(unix)]
+    pub use crate::os_clip::{
+        clear as clear_clipboard, files as clipboard_files, paste_pressed, set as set_clipboard,
+    };
+
+    #[cfg(not(unix))]
     pub fn set_clipboard(_paths: &[String], _cut: bool) -> bool {
         false
     }
 
+    #[cfg(not(unix))]
     pub fn clipboard_files() -> Option<(Vec<String>, bool)> {
         None
     }
 
+    #[cfg(not(unix))]
     pub fn clear_clipboard() {}
 
+    #[cfg(not(unix))]
     pub fn paste_pressed() -> bool {
         false
     }

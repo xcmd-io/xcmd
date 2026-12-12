@@ -887,17 +887,30 @@ panels are drawn joined, as one, with both their tabs active.
   wrong, as does a folder whose listing no longer adds up to its remembered
   total; changes made outside xcmd can still leave a remembered size out of
   date. Sizes are remembered only while xcmd runs (up to 100,000 folders).
-* **Clipboard (Windows):** `Ctrl+C` puts the selected items (or the one
-  under the cursor) on the clipboard as files, the way Explorer does, and
-  `Ctrl+X` cuts them: paste them in Explorer, on the desktop or in any
-  program that takes files. They stay on the clipboard after xcmd quits.
-  `Ctrl+V` (or `Shift+Insert`) pastes files copied or cut in Explorer, or in
-  xcmd, into the active panel's folder: it starts at once, as in Explorer,
-  with the usual progress window and questions about names that are taken.
-  Cut files are moved, and the clipboard is emptied afterwards. When items
-  cut in xcmd are pasted elsewhere, their folder is read again as soon as
-  you come back to xcmd. (`Ctrl+Insert` copies too. In the search box these
+* **Clipboard:** `Ctrl+C` puts the selected items (or the one under the
+  cursor) on the clipboard as files, the way Explorer does, and `Ctrl+X`
+  cuts them: paste them in Explorer, on the desktop or in any program that
+  takes files. They stay on the clipboard after xcmd quits. `Ctrl+V` (on
+  Windows also `Shift+Insert`) pastes files copied or cut in Explorer, or in xcmd, into
+  the active panel's folder: it starts at once, as in Explorer, with the
+  usual progress window and questions about names that are taken. Cut
+  files are moved, and the clipboard is emptied afterwards. When items cut
+  in xcmd are pasted elsewhere, their folder is read again as soon as you
+  come back to xcmd. (On Windows `Ctrl+Insert` copies too. In the search box these
   keys copy, cut and paste its text.)
+  * **macOS:** the same with `Cmd`, with Finder. Finder has no cut for
+    files: items cut in xcmd are moved when pasted back in xcmd, and copied
+    when pasted in Finder. `Cmd+Option+V` moves what is on the clipboard,
+    as in Finder.
+  * **Linux:** files go both ways with GNOME Files, Dolphin, Thunar, Nemo,
+    Caja and PCManFM, cut ones too, and as paths into terminals and
+    editors. On Wayland this uses the compositor's data-control protocol
+    where there is one (KDE, wlroots compositors), and the X11 clipboard
+    elsewhere (GNOME, and X11 itself). On the X11 clipboard, files copied
+    in xcmd are gone from it when xcmd quits, unless a clipboard manager
+    keeps them. `Ctrl+V` pastes files when the clipboard has their paths as
+    text too, as file managers put them; otherwise use *Paste files from
+    clipboard* in the command palette.
 * **One drive at a time:** copies, moves and deletions that touch the same
   drive run one after another, in the order they were started, as two at
   once would only slow each other down; operations on different drives
@@ -1995,7 +2008,7 @@ terminal's ``Ctrl+` `` and `Ctrl+O`, which use Control there too. Settings →
 | `/`                         | Search with a regular expression |
 | `Ctrl+F`                    | Filter the list (also from the search box) |
 | `+`, `-`, `*`               | Select / deselect by pattern, invert |
-| `Ctrl+C`, `Ctrl+X`, `Ctrl+V` | Copy / cut to the clipboard, paste (Windows) |
+| `Ctrl+C`, `Ctrl+X`, `Ctrl+V` | Copy / cut to the clipboard, paste (macOS: also `Cmd+Option+V` to move) |
 | `F8`, `Del`                 | Delete (to the Recycle Bin / Trash) |
 | `Shift+F8`, `Shift+Del`     | Delete permanently             |
 | `Ctrl+H` (macOS: `Cmd+Shift+.`), `Alt+.` | Show/hide hidden files |

@@ -55,6 +55,16 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 
+# Files on the clipboard (os_clip.rs). All three are already in the build
+# through eframe's clipboard (arboard).
+[target.'cfg(target_os = "macos")'.dependencies.arboard]
+version = "3.7"
+default-features = false
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+x11rb = "0.13"
+wl-clipboard-rs = "0.9.3"
+
 [dev-dependencies]
 sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress"] }
 rawzip = "0.5"

@@ -8680,6 +8680,7 @@ dependencies = [
 name = "xcmd"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "base64 0.22.1",
  "eframe",
  "flate2",
@@ -8703,6 +8704,8 @@ dependencies = [
  "wezterm-term",
  "winreg",
  "winresource",
+ "wl-clipboard-rs",
+ "x11rb",
  "xcmd-core",
  "xcmd-plugin-7z",
  "xcmd-plugin-gz",

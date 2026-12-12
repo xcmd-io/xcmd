@@ -6175,11 +6175,7 @@ impl XcmdApp {
         let (plugin, dir, sep) = (p.plugin, p.listing.path.clone(), p.sep.clone());
         let paths: Vec<String> = targets.iter().map(|(n, _)| path::join(&dir, n, &sep)).collect();
         if !crate::os_drag::set_clipboard(&paths, cut) {
-            return self.toast(if cfg!(windows) {
-                "Error: could not put the items on the clipboard"
-            } else {
-                "Copying files to the clipboard works on Windows only for now"
-            });
+            return self.toast("Error: could not put the items on the clipboard");
         }
         self.cut_from = cut.then_some((plugin, dir));
         let what = match &targets[..] {
@@ -6199,11 +6195,13 @@ impl XcmdApp {
         }
         let Some((paths, cut)) = crate::os_drag::clipboard_files() else {
             if asked {
-                self.toast(if cfg!(windows) { "No files on the clipboard" } else { "Pasting files works on Windows only for now" });
+                self.toast("No files on the clipboard");
             }
             return;
         };
-        let which = if cut { Op::Move } else { Op::Copy };
+        // Cmd+Option+V moves, as in Finder.
+        let moves = cut || (cfg!(target_os = "macos") && ctx.input(|i| i.modifiers.alt));
+        let which = if moves { Op::Move } else { Op::Copy };
         let side = self.active;
         self.transfer_paths(ctx, side, paths.iter().map(std::path::PathBuf::from).collect(), which, true);
         if cut {
@@ -7370,8 +7368,13 @@ impl XcmdApp {
                 return;
             }
         }
-        // Asked every frame, so it knows when the keys go down again.
-        let paste_keys = crate::os_drag::paste_pressed() && ctx.input(|i| i.focused);
+        // Asked every frame, so it knows when the keys go down again. On
+        // Linux the paste keys are seen as egui's Paste event: file managers
+        // (and xcmd) put the paths as text too.
+        let polled = crate::os_drag::paste_pressed();
+        let typed = cfg!(all(unix, not(target_os = "macos")))
+            && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+        let paste_keys = (polled || typed) && ctx.input(|i| i.focused);
         if self.overlay_open() {
             return;
         }

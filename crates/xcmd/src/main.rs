@@ -11,6 +11,8 @@ mod local_move;
 mod container_writeback;
 mod op_dlg;
 mod plugin_form;
+#[cfg(unix)]
+mod os_clip;
 mod os_drag;
 mod os_open;
 mod dialog;
