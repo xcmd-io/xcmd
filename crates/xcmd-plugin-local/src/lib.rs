@@ -8,6 +8,7 @@
 mod delete;
 mod conditional_write;
 mod job;
+mod link;
 mod paths;
 mod queue;
 mod renames;
@@ -92,6 +93,9 @@ pub fn run() {
                 spawn_job(&jobs, id, move |cancel| details(id, &path, &names, &columns, cancel))
             }
             Request::Mkdir { id, path, name } => spawn_job(&jobs, id, move |_| mkdir(id, &path, &name)),
+            Request::Link { id, path, name, target, hard } => {
+                spawn_job(&jobs, id, move |_| link::link(id, &path, &name, &target, hard))
+            }
             Request::Rename { id, path, name, to } => spawn_job(&jobs, id, move |_| rename(id, &path, &name, &to)),
             Request::Renames { id, path, steps } => {
                 let (tx, rx) = mpsc::channel();
@@ -254,7 +258,7 @@ pub fn info() -> PluginInfo {
         root_name: Some("Drives".into()),
         root_icon: Some(xcmd_protocol::root_icon::DRIVE.into()),
         columns: columns(),
-        ops: [op::MKDIR, op::RENAME, op::RENAMES, op::DELETE, op::TRASH, op::COPY, op::MOVE, op::ROOTS, op::SIZE, op::SIZE_SUBFOLDERS, op::WRITE_COMPARE]
+        ops: [op::MKDIR, op::SYMLINK, op::HARDLINK, op::RENAME, op::RENAMES, op::DELETE, op::TRASH, op::COPY, op::MOVE, op::ROOTS, op::SIZE, op::SIZE_SUBFOLDERS, op::WRITE_COMPARE]
             .iter()
             .chain(props::ops())
             .map(|o| o.to_string())
@@ -583,7 +587,7 @@ pub(crate) fn op_error(id: u64, e: &io::Error, what: &str) -> Response {
 
 /// Answers a successful `mkdir`/`rename`: the item as it is now (so the
 /// client can show it without re-reading the folder), then `done`.
-fn send_created(id: u64, dir: &Path, name: &str) {
+pub(crate) fn send_created(id: u64, dir: &Path, name: &str) {
     if let Ok(e) = entry_at(dir, name) {
         send(&Response::Items { id, items: vec![e] });
     }

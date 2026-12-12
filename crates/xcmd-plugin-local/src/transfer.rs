@@ -435,7 +435,7 @@ fn move_tree(job: &mut Job<'_>, src: &Path, target: &Path, rel: &str, kept: &mut
     Ok(outcome)
 }
 
-fn crosses_devices(e: &io::Error) -> bool {
+pub(crate) fn crosses_devices(e: &io::Error) -> bool {
     // EXDEV on Unix, ERROR_NOT_SAME_DEVICE on Windows.
     e.raw_os_error() == Some(if cfg!(windows) { 17 } else { 18 })
 }

@@ -264,6 +264,48 @@ fn creates_folders() {
 }
 
 #[test]
+fn creates_links() {
+    let dir = scratch("link");
+    let path = dir.to_string_lossy().into_owned();
+    std::fs::write(dir.join("a.txt"), b"abc").unwrap();
+    std::fs::create_dir(dir.join("folder")).unwrap();
+    let file = dir.join("a.txt").to_string_lossy().into_owned();
+    let host = start();
+    assert!(host.info.supports(code_op::SYMLINK) && host.info.supports(code_op::HARDLINK));
+    let link = |name: &str, target: &str, hard: bool| {
+        let (name, target) = (name.to_owned(), target.to_owned());
+        ask(&host, |id| Request::Link { id, path: path.clone(), name, target, hard })
+    };
+
+    // A hard link: the new item comes back, then `done` names it.
+    let resps = link("b.txt", &file, true);
+    assert_eq!(outcome(&resps), Ok("b.txt".into()));
+    assert!(matches!(&resps[0], Response::Items { items, .. } if items[0].name == "b.txt" && !items[0].link));
+    assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"abc");
+    // Never over an existing item; never to a folder; the name is checked.
+    assert_eq!(outcome(&link("b.txt", &file, true)), Err(code::EXISTS.into()));
+    assert_eq!(outcome(&link("c", "folder", true)), Err(code::INVALID_PATH.into()));
+    assert_eq!(outcome(&link("c", "missing", true)), Err(code::NOT_FOUND.into()));
+    assert_eq!(outcome(&link("", &file, true)), Err(code::INVALID_NAME.into()));
+    let gone = dir.join("gone").to_string_lossy().into_owned();
+    let resps = ask(&host, |id| Request::Link { id, path: gone, name: "x".into(), target: file.clone(), hard: true });
+    assert_eq!(outcome(&resps), Err(code::NOT_FOUND.into()));
+
+    // A symbolic link to a folder, listed as a link to a folder. (Windows
+    // allows them only in Developer Mode or to administrators.)
+    let resps = link("sym", "folder", false);
+    if cfg!(windows) && outcome(&resps) == Err(code::NOT_PERMITTED.into()) {
+        return;
+    }
+    assert_eq!(outcome(&resps), Ok("sym".into()));
+    assert!(matches!(&resps[0], Response::Items { items, .. } if items[0].link && items[0].is_dir()));
+    assert_eq!(std::fs::read_link(dir.join("sym")).unwrap(), std::path::Path::new("folder"));
+    assert_eq!(outcome(&link("sym", &file, false)), Err(code::EXISTS.into()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn renames_without_replacing() {
     let dir = scratch("rename");
     let path = dir.to_string_lossy().into_owned();

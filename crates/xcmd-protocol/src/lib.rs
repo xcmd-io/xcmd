@@ -62,6 +62,10 @@ pub mod op {
     pub const REMOVE_IF_REVISION: &str = "remove_if_revision";
     /// Create a folder (`mkdir`).
     pub const MKDIR: &str = "mkdir";
+    /// Create symbolic links (`link`).
+    pub const SYMLINK: &str = "symlink";
+    /// Create hard links (`link` with `"hard":true`).
+    pub const HARDLINK: &str = "hardlink";
     /// Rename an item within its folder (`rename`).
     pub const RENAME: &str = "rename";
     /// Rename many items of a folder, one after another (`renames`).
@@ -1080,6 +1084,13 @@ pub enum Request {
     /// folder `name` in `path`. `name` may hold several levels (separated by
     /// the plugin's separator or `/`); missing ones are created too.
     Mkdir { id: u64, path: String, name: String },
+    /// `{"id":14,"op":"link","path":"/home/me/bin","name":"tool","target":"/opt/tool/tool","hard":false}`
+    /// — creates in folder `path` a link named `name` to `target`: a
+    /// symbolic link (`target` stored as given; a relative one is relative
+    /// to `path`), or with `hard`, a hard link to the file `target` (which
+    /// may be relative to `path`). Never replaces an existing item.
+    /// Answered as `mkdir`: the new item, then `done` with its name.
+    Link { id: u64, path: String, name: String, target: String, hard: bool },
     /// `{"id":5,"op":"rename","path":"/home/me","name":"a.txt","to":"b.txt"}`
     /// — renames an item within its folder. Never replaces an existing item.
     Rename { id: u64, path: String, name: String, to: String },
@@ -1181,6 +1192,7 @@ impl Request {
             | Request::Details { id, .. }
             | Request::Cancel { id, .. }
             | Request::Mkdir { id, .. }
+            | Request::Link { id, .. }
             | Request::Rename { id, .. }
             | Request::Renames { id, .. }
             | Request::Delete { id, .. }
@@ -1254,6 +1266,13 @@ impl Request {
                 o.str("op", "mkdir");
                 o.str("path", path);
                 o.str("name", name);
+            }
+            Request::Link { path, name, target, hard, .. } => {
+                o.str("op", "link");
+                o.str("path", path);
+                o.str("name", name);
+                o.str("target", target);
+                o.raw("hard", if *hard { "true" } else { "false" });
             }
             Request::Rename { path, name, to, .. } => {
                 o.str("op", "rename");
@@ -1480,6 +1499,13 @@ impl Request {
                 id,
                 path: s("path").ok_or("missing \"path\"")?,
                 name: s("name").ok_or("missing \"name\"")?,
+            },
+            "link" => Request::Link {
+                id,
+                path: s("path").ok_or("missing \"path\"")?,
+                name: s("name").ok_or("missing \"name\"")?,
+                target: s("target").ok_or("missing \"target\"")?,
+                hard: v.get("hard").and_then(Json::as_bool).unwrap_or(false),
             },
             "rename" => Request::Rename {
                 id,
@@ -2458,6 +2484,8 @@ mod tests {
             Request::Details { id: 2, path: "/x".into(), names: vec!["a.dll".into()], columns: vec!["version".into()] },
             Request::Cancel { id: 3, target: 1 },
             Request::Mkdir { id: 4, path: "/home/me".into(), name: "src/util".into() },
+            Request::Link { id: 14, path: "/home/me".into(), name: "a \"b\"".into(), target: "../x/y".into(), hard: false },
+            Request::Link { id: 14, path: "C:\\x".into(), name: "b".into(), target: "C:\\y\\a.txt".into(), hard: true },
             Request::Rename { id: 5, path: "C:\\x".into(), name: "a \"b\".txt".into(), to: "c.txt".into() },
             Request::Renames { id: 5, path: "C:\\x".into(), steps: vec![("a \"b\".txt".into(), "c.txt".into()), ("c".into(), "d".into())] },
             Request::Renames { id: 5, path: "/".into(), steps: vec![] },
