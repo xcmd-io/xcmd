@@ -1799,8 +1799,9 @@ The virtual root `/` lists profiles; `/@profile` lists that profile's buckets,
 and `/@profile/bucket/prefix` lists objects and prefixes. Profile names in paths
 are URL-encoded. Tabs remember which plugin they use. The internal viewer can show
 S3 objects, and `Enter` and `F4` open and edit them in temporary copies (see
-[Editing files](#editing-files)); transfers between local and S3 plugins are
-not yet supported.
+[Editing files](#editing-files)). `F5` and `F6` copy and move between S3 and
+other plugins (see
+[Creating folders, renaming and deleting](#creating-folders-renaming-and-deleting)).
 
 Folders are S3 prefixes; `mkdir` creates a trailing-slash marker. Rename and
 move copy objects and then delete the source; they are not atomic. A cancelled
