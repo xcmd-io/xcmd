@@ -2024,7 +2024,7 @@ impl Comparison {
                             // Under High Contrast, no syntax colors.
                             let spans = if theme.high_contrast.is_some() { Default::default() } else { spans };
                             let galley = painter.layout_job(highlight::layout(&layout.cells[begin..end], &spans, font, theme.text));
-                            painter.galley(at + vec2(0.0, (LINE_H - galley.size().y) / 2.0 + TEXT_DY), galley, theme.text);
+                            painter.galley(at + vec2(0.0, (LINE_H - galley.size().y) / 2.0), galley, theme.text);
                         } else {
                             let piece: String = layout.cells[begin..end].iter().map(|c| c.ch).collect();
                             painter.text(at + vec2(0.0, TEXT_MID), Align2::LEFT_CENTER, piece, font.clone(), theme.text);

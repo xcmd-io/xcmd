@@ -44,12 +44,9 @@ const HEADER_H: f32 = 38.0;
 const FIND_H: f32 = 26.0;
 const FOOTER_H: f32 = 26.0;
 const LINE_H: f32 = 18.0;
-/// How far text sits below the middle of its line: a font's box leaves
-/// room for descenders below the text, so centering the box puts the
-/// letters themselves too high (against the selection and the caret).
-const TEXT_DY: f32 = 1.5;
-/// Where the middle of a line's text is, from the line's top.
-const TEXT_MID: f32 = LINE_H / 2.0 + TEXT_DY;
+/// Where the middle of a line's text is, from the line's top: the font's
+/// box is centered in the line, as in the file list.
+const TEXT_MID: f32 = LINE_H / 2.0;
 const FONT_SIZE: f32 = 13.0;
 const PAD: f32 = 10.0;
 const BAR_W: f32 = 12.0;
@@ -2946,7 +2943,7 @@ impl Viewer {
                         // Under High Contrast, no syntax colors: all in the text color.
                         let spans: &[highlight::Span] = if theme.high_contrast.is_some() { &[] } else { &spans[..] };
                         let galley = p.layout_job(highlight::layout(cells, spans, font, theme.text));
-                        p.galley(pos2(content.left(), y + (LINE_H - galley.size().y) / 2.0 + TEXT_DY), galley, theme.text);
+                        p.galley(pos2(content.left(), y + (LINE_H - galley.size().y) / 2.0), galley, theme.text);
                     }
                     None => {
                         let piece: String = cells.iter().map(|c| c.ch).collect();
