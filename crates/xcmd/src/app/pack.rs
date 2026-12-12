@@ -179,6 +179,50 @@ pub(super) fn check(
     }
 }
 
+/// Each into its own archive: judges their `names` in folder `to`;
+/// `there`: those already there (added to, unless the format holds one
+/// file: `one_file`). Ok with a preview, or what's wrong.
+pub(super) fn check_each(
+    rules: &NameRules,
+    empty_root: bool,
+    to: &str,
+    names: &[String],
+    there: &[String],
+    one_file: bool,
+) -> Result<Option<String>, String> {
+    if to.trim().is_empty() && !empty_root {
+        return Err("Type the folder the archives go to".to_owned());
+    }
+    for name in names {
+        rules.check(name)?;
+    }
+    let list = |names: &[String]| {
+        const SHOWN: usize = 3;
+        let mut list = names.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
+        if names.len() > SHOWN {
+            list.push_str(&format!(" and {} more", names.len() - SHOWN));
+        }
+        list
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut repeated: Vec<String> = names.iter().filter(|name| !seen.insert(name.to_lowercase())).cloned().collect();
+    repeated.dedup_by_key(|name| name.to_lowercase());
+    if !repeated.is_empty() {
+        return Err(format!("Archive names would repeat: {}", list(&repeated)));
+    }
+    if one_file && !there.is_empty() {
+        let verb = if there.len() == 1 { "exists" } else { "exist" };
+        return Err(format!("{} already {verb}", list(there)));
+    }
+    let mut preview = format!("Archives: {}", list(names));
+    match there {
+        [] => {}
+        [one] => preview.push_str(&format!("; {one} is there: added to")),
+        _ => preview.push_str(&format!("; {} of them are there: added to", there.len())),
+    }
+    Ok(Some(preview))
+}
+
 /// Is archive `name` already in folder `to` of a plugin (`local`: the local
 /// files; `panels`: tabs, which show what's in a folder of `plugin`)? The
 /// disk says for local files, elsewhere a tab showing that folder does;
@@ -214,6 +258,135 @@ fn code_of(error: &std::io::Error) -> Option<String> {
         _ => return None,
     };
     Some(c.to_owned())
+}
+
+/// One archive Pack makes (or adds to): its name, the items (source path,
+/// path in the archive, whether a folder), whether a single folder goes
+/// without its top, the names of the items it moves (their rows go once
+/// it's written), and whether it is there (None: found out when packing).
+struct OneArchive {
+    name: String,
+    items: Vec<(String, String, bool)>,
+    flatten: bool,
+    moved: Vec<String>,
+    there: Option<bool>,
+}
+
+/// What every archive of one Pack shares.
+struct PackJob {
+    source: Arc<PluginHost>,
+    destination: Arc<PluginHost>,
+    folder: String,
+    level: Option<Level>,
+    skip: Option<Query>,
+    left_out: Arc<std::sync::Mutex<Vec<String>>>,
+    keep_folders: bool,
+    moving: bool,
+    /// The format holds one file (nothing can be added to one).
+    one_file: bool,
+    id: u64,
+    tx: std::sync::mpsc::Sender<Response>,
+    waker: xcmd_core::host::Waker,
+    cancelled: Arc<AtomicBool>,
+}
+
+/// The first few of `names`, and how many more.
+fn names_note(names: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let mut note = names.iter().take(SHOWN).map(|n| format!("“{n}”")).collect::<Vec<_>>().join(", ");
+    if names.len() > SHOWN {
+        note.push_str(&format!(" and {} more", names.len() - SHOWN));
+    }
+    note
+}
+
+/// Is there a file at `path` of `host`?
+fn is_there(host: &Arc<PluginHost>, path: &str, cancelled: &Arc<AtomicBool>) -> bool {
+    if host.info.local {
+        std::path::Path::new(path).is_file()
+    } else {
+        PluginFile::open(host.clone(), path.to_owned(), cancelled.clone()).is_ok()
+    }
+}
+
+/// Packs `archive` of `job` (in the worker): a new archive, or added to the
+/// one there; `label` (`2 of 5 · docs.zip`) goes before the file being read
+/// when there are several.
+fn pack_archive(job: &PackJob, archive: OneArchive, label: Option<String>) -> std::io::Result<()> {
+    let cancelled = &job.cancelled;
+    let path = path::join(&job.folder, &archive.name, &job.destination.info.sep);
+    let adding = archive.there.unwrap_or_else(|| is_there(&job.destination, &path, cancelled));
+    if adding && job.one_file {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("“{}” already exists", archive.name)));
+    }
+    let (_, command, levels) = crate::containers::find_creator(&archive.name, cancelled)?;
+    // The level the plugin for this name takes (it may not be the format
+    // the form had, if the name was typed).
+    let level = job.level.filter(|_| !levels.is_empty()).map(|level| {
+        if levels.iter().any(|known| known == level.key()) {
+            level.key().to_owned()
+        } else if levels.iter().any(|known| known == Level::Normal.key()) {
+            Level::Normal.key().to_owned()
+        } else {
+            levels[0].clone()
+        }
+    });
+    // Into an existing archive: the archive as it is now, and how to tell
+    // it was changed meanwhile (then nothing is written).
+    let (snapshot, revision) = if !adding {
+        (tempfile::NamedTempFile::new()?, String::new())
+    } else if job.destination.info.local {
+        (xcmd_core::mount::local_snapshot(std::path::Path::new(&path), cancelled)?, "local".to_owned())
+    } else {
+        let mut file = PluginFile::open(job.destination.clone(), path.clone(), cancelled.clone())?;
+        let revision = file.revision().to_owned();
+        (xcmd_core::mount::snapshot(&mut file, cancelled)?, revision)
+    };
+    let provider = PluginHost::spawn_with_snapshot(command, snapshot, Arc::new(|| {}))?;
+    // How reading the items goes, for the window.
+    let (id, tx, waker) = (job.id, job.tx.clone(), job.waker.clone());
+    let progress: Arc<dyn Fn(PackProgress) + Send + Sync> = Arc::new(move |read: PackProgress| {
+        let current = match (&label, read.current) {
+            (Some(label), Some(file)) => Some(format!("{label} · {file}")),
+            (Some(label), None) => Some(label.clone()),
+            (None, file) => file,
+        };
+        let response = Response::Progress {
+            id,
+            done: read.done,
+            total: Some(read.total),
+            bytes: read.bytes,
+            total_bytes: Some(read.total_bytes),
+            current,
+            skipped: 0,
+            waiting: None,
+        };
+        if tx.send(response).is_ok() {
+            waker();
+        }
+    });
+    let edit = Edit::Pack {
+        source: job.source.clone(),
+        items: archive.items,
+        pack: Pack {
+            options: ContainerOptions { level, comment: None },
+            skip: job.skip.clone(),
+            left_out: job.left_out.clone(),
+            flatten: archive.flatten,
+            keep_folders: job.keep_folders,
+            progress: Some(progress),
+            adding,
+            moving: job.moving,
+        },
+    };
+    if adding {
+        let provider = Arc::new(provider);
+        let layer = Layer { snapshot: provider.snapshot(cancelled.clone())?, host: provider, inner: None };
+        let (_, _, removals) = crate::container_writeback::commit(vec![layer], edit, job.destination.clone(), &path, &revision, cancelled.clone())
+            .map_err(|failure| failure.error)?;
+        return crate::container_writeback::remove_originals(removals);
+    }
+    crate::container_writeback::create(Arc::new(provider), edit, job.destination.clone(), &path, cancelled).map(|_| ())
 }
 
 impl XcmdApp {
@@ -300,6 +473,9 @@ impl XcmdApp {
         let mut form = if found && below_searched(&targets, &sep) { form.found(clashes(&targets, &sep)) } else { form };
         form.has_folders = targets.iter().any(|(_, is_dir)| *is_dir);
         form.moving = can_move.then_some(moving);
+        if targets.len() > 1 {
+            form = form.several(targets.iter().map(|(n, is_dir)| (path::file_name(n, &sep), *is_dir)).collect());
+        }
         let name = form.name();
         let (title, dlg) = if let [(item, is_dir)] = &targets[..] {
             let dlg = OpDialog::new(Op::Pack, path::join(&dir, item, &sep), *is_dir, None);
@@ -386,9 +562,7 @@ impl XcmdApp {
             return;
         };
         let (Some(dest), Some(form)) = (&o.dlg.dest, &o.dlg.pack) else { return };
-        let name = dest.name.clone().unwrap_or_default().trim().to_owned();
         let folder = dest.dir.trim().to_owned();
-        let archive = path::join(&folder, &name, &destination.info.sep);
         // Skip applies inside folders; with none selected it isn't shown,
         // and what was typed before is kept for next time.
         // (Not when moving: a folder goes whole or not at all.)
@@ -405,24 +579,39 @@ impl XcmdApp {
             return self.ops[k].dlg.refused(clash);
         }
         let keep_folders = form.keeps_folders();
-        let items: Vec<(String, String, bool)> = o
-            .names
-            .iter()
-            .map(|n| (path::join(&o.dir, n, &o.sep), archive_path(n, &o.sep, keep_folders), o.folders.contains(n)))
-            .collect();
-        let flatten = form.flatten && matches!(&items[..], [(_, _, true)]);
+        let item = |n: &String| (path::join(&o.dir, n, &o.sep), archive_path(n, &o.sep, keep_folders), o.folders.contains(n));
+        // What goes where: one archive, or each item into its own (whose
+        // being there is found out when it's its turn).
+        let archives: Vec<OneArchive> = match form.each_names() {
+            Some(names) => o.names.iter().zip(names).map(|(n, name)| OneArchive {
+                name,
+                items: vec![item(n)],
+                flatten: form.flatten && o.folders.contains(n),
+                moved: if moving { vec![n.clone()] } else { Vec::new() },
+                there: None,
+            }).collect(),
+            None => {
+                let items: Vec<_> = o.names.iter().map(item).collect();
+                vec![OneArchive {
+                    name: dest.name.clone().unwrap_or_default().trim().to_owned(),
+                    flatten: form.flatten && matches!(&items[..], [(_, _, true)]),
+                    items,
+                    moved: if moving { o.names.clone() } else { Vec::new() },
+                    there: Some(form.adding),
+                }]
+            }
+        };
         let level = form.effective_level();
-        let adding = form.adding;
         let (uid, dir, plugin) = (o.uid, o.dir.clone(), o.plugin);
         let Some(format) = form.format() else {
             return self.ops[k].dlg.refused("No plugin can make archives".into());
         };
+        let one_file = format.one_file;
         self.pack_level = form.level;
         self.pack_format = format.extension.clone();
         if form.has_folders && !moving {
             self.pack_skip = form.skip.trim().to_owned();
         }
-        let moved_names = if moving { o.names.clone() } else { Vec::new() };
         let left_out = form.left_out.clone();
         if let Ok(mut names) = left_out.lock() {
             names.clear();
@@ -433,94 +622,44 @@ impl XcmdApp {
         let worker_cancelled = cancelled.clone();
         let tx = self.transfer_tx.clone();
         let waker = self.waker.clone();
-        let (done_folder, done_name) = (folder.clone(), name.clone());
+        let (done_folder, first) = (folder.clone(), archives.first().map(|a| a.name.clone()));
+        let job = PackJob { source, destination, folder, level, skip, left_out, keep_folders, moving, one_file, id, tx, waker, cancelled: worker_cancelled };
         let spawn = thread::Builder::new().name("xcmd-pack".into()).spawn(move || {
-            let result = (|| -> std::io::Result<u64> {
-                let (_, command, levels) = crate::containers::find_creator(&name, &worker_cancelled)?;
-                // The level the plugin for this name takes (it may not be
-                // the format the form had, if the name was typed).
-                let level = level.filter(|_| !levels.is_empty()).map(|level| {
-                    if levels.iter().any(|known| known == level.key()) {
-                        level.key().to_owned()
-                    } else if levels.iter().any(|known| known == Level::Normal.key()) {
-                        Level::Normal.key().to_owned()
-                    } else {
-                        levels[0].clone()
-                    }
-                });
-                // Into an existing archive: the archive as it is now, and
-                // how to tell it was changed meanwhile (then nothing is
-                // written).
-                let (snapshot, revision) = if !adding {
-                    (tempfile::NamedTempFile::new()?, String::new())
-                } else if destination.info.local {
-                    (xcmd_core::mount::local_snapshot(std::path::Path::new(&archive), &worker_cancelled)?, "local".to_owned())
-                } else {
-                    let mut file = PluginFile::open(destination.clone(), archive.clone(), worker_cancelled.clone())?;
-                    let revision = file.revision().to_owned();
-                    (xcmd_core::mount::snapshot(&mut file, &worker_cancelled)?, revision)
-                };
-                let provider = PluginHost::spawn_with_snapshot(command, snapshot, Arc::new(|| {}))?;
-                // How reading the items goes, for the window.
-                let (progress_tx, progress_waker) = (tx.clone(), waker.clone());
-                let progress: Arc<dyn Fn(PackProgress) + Send + Sync> = Arc::new(move |read: PackProgress| {
-                    let response = Response::Progress {
-                        id,
-                        done: read.done,
-                        total: Some(read.total),
-                        bytes: read.bytes,
-                        total_bytes: Some(read.total_bytes),
-                        current: read.current,
-                        skipped: 0,
-                        waiting: None,
-                    };
-                    if progress_tx.send(response).is_ok() {
-                        progress_waker();
-                    }
-                });
-                let edit = Edit::Pack {
-                    source,
-                    items,
-                    pack: Pack {
-                        options: ContainerOptions { level, comment: None },
-                        skip,
-                        left_out,
-                        flatten,
-                        keep_folders,
-                        progress: Some(progress),
-                        adding,
-                        moving,
-                    },
-                };
-                if adding {
-                    let provider = Arc::new(provider);
-                    let layer = Layer { snapshot: provider.snapshot(worker_cancelled.clone())?, host: provider, inner: None };
-                    let (_, _, removals) = crate::container_writeback::commit(vec![layer], edit, destination, &archive, &revision, worker_cancelled.clone())
-                        .map_err(|failure| failure.error)?;
-                    crate::container_writeback::remove_originals(removals)?;
-                    return Ok(0);
+            let count = archives.len();
+            let mut made: Vec<String> = Vec::new();
+            let mut result = Ok(());
+            for (i, archive) in archives.into_iter().enumerate() {
+                let label = (count > 1).then(|| format!("{} of {count} · {}", i + 1, archive.name));
+                let (name, moved) = (archive.name.clone(), archive.moved.clone());
+                if let Err(error) = pack_archive(&job, archive, label) {
+                    result = Err(error);
+                    break;
                 }
-                crate::container_writeback::create(Arc::new(provider), edit, destination, &archive, &worker_cancelled)
-            })();
-            // Moved: their rows go from the panels at once, as with F6.
-            if result.is_ok() {
-                for name in moved_names {
-                    if tx.send(Response::Item { id, name, to: None }).is_ok() {
-                        waker();
+                made.push(name);
+                // Moved: their rows go from the panels at once, as with F6.
+                for name in moved {
+                    if job.tx.send(Response::Item { id, name, to: None }).is_ok() {
+                        (job.waker)();
                     }
                 }
             }
+            let stopped = job.cancelled.load(Ordering::Acquire);
             let response = match result {
-                Ok(_) => Response::Done { id, path: Some(done_folder), parent: None, name: Some(done_name) },
-                Err(_) if worker_cancelled.load(Ordering::Acquire) => Response::Error {
+                Ok(()) => Response::Done { id, path: Some(done_folder), parent: None, name: first },
+                Err(_) if stopped && made.is_empty() => Response::Error {
                     id,
                     code: Some(code::CANCELLED.to_owned()),
                     message: "Stopped".into(),
                 },
-                Err(error) => Response::Error { id, code: code_of(&error), message: error.to_string() },
+                Err(error) if made.is_empty() => Response::Error { id, code: code_of(&error), message: error.to_string() },
+                // Some are made: they stay, and the window says which.
+                Err(error) => {
+                    let what = if stopped { "Stopped".to_owned() } else { error.to_string() };
+                    Response::Error { id, code: None, message: format!("{what} (made: {})", names_note(&made)) }
+                }
             };
-            if tx.send(response).is_ok() {
-                waker();
+            if job.tx.send(response).is_ok() {
+                (job.waker)();
             }
         });
         let o = &mut self.ops[k];
@@ -553,6 +692,9 @@ impl XcmdApp {
         let sep = o.sep.clone();
         let left_out = o.dlg.pack.as_ref().map(|p| p.left_out.lock().map(|l| l.clone()).unwrap_or_default()).unwrap_or_default();
         let added = o.dlg.pack.as_ref().is_some_and(|p| p.adding);
+        // Each into its own archive: how many, and the cursor on the first.
+        let each = o.dlg.pack.as_ref().and_then(|p| p.each_names());
+        let name = each.as_ref().and_then(|names| names.first().cloned()).unwrap_or(name);
         let moved = o.dlg.pack.as_ref().is_some_and(|p| p.moving == Some(true));
         match error {
             None => {
@@ -572,6 +714,10 @@ impl XcmdApp {
                     self.navigate_tab(si, ti, folder.clone(), Some(name.clone()));
                 }
                 let packed = match (&names[..], moved, added) {
+                    (_, moved, _) if each.is_some() => {
+                        let verb = if moved { "Moved" } else { "Packed" };
+                        format!("{verb} {} items into {} archives", names.len(), each.as_ref().map_or(0, Vec::len))
+                    }
                     ([one], true, _) => format!("Moved “{}” into “{name}”", path::file_name(one, &sep)),
                     (_, true, _) => format!("Moved {} items into “{name}”", names.len()),
                     ([one], false, false) => format!("Packed “{}” into “{name}”", path::file_name(one, &sep)),
@@ -721,6 +867,66 @@ mod tests {
         // An archive of one file holds no folders.
         let form = PackForm::new(Level::Normal, String::new(), false, Some("x.rs".into()), "x".into(), Some(formats()), "gz").found(Vec::new());
         assert!(!form.keeps_folders());
+    }
+
+    #[test]
+    fn each_into_its_own_archive_names_them_and_offers_what_fits() {
+        let formats = || {
+            pack_formats(vec![
+                crate::containers::Format { extension: "zip".into(), levels: vec![], one_file: false },
+                crate::containers::Format { extension: "gz".into(), levels: vec![], one_file: true },
+            ])
+        };
+        let new = |items: &[(&str, bool)]| {
+            let items = items.iter().map(|(n, d)| (n.to_string(), *d)).collect();
+            PackForm::new(Level::Normal, String::new(), false, None, "from".into(), Some(formats()), "zip").several(items)
+        };
+        // Files and a folder: ZIP only; names as for one item each.
+        let mut form = new(&[("docs", true), ("notes.txt", false), ("v1.2", true)]);
+        let mut name = Some("from.zip".to_owned());
+        assert_eq!(form.each, Some(false));
+        assert_eq!(form.each_names(), None, "off");
+        form.each = Some(true);
+        form.set_each(&mut name);
+        assert_eq!(name, None, "each has its own");
+        assert_eq!(form.each_names().unwrap(), ["docs.zip", "notes.zip", "v1.2.zip"]);
+        assert_eq!(form.extensions(), [("zip".to_owned(), false)]);
+        assert!(form.flatten_offered(), "for each folder");
+        form.each = Some(false);
+        form.set_each(&mut name);
+        assert_eq!(name.as_deref(), Some("from.zip"), "the name comes back");
+
+        // Only files: GZ too, which keeps each file's whole name.
+        let mut form = new(&[("notes.txt", false), ("readme.md", false)]);
+        let mut name = Some("from.zip".to_owned());
+        form.each = Some(true);
+        form.set_each(&mut name);
+        assert_eq!(form.extensions(), [("zip".to_owned(), false), ("gz".to_owned(), true)]);
+        form.choose_format(1);
+        assert_eq!(form.each_names().unwrap(), ["notes.txt.gz", "readme.md.gz"]);
+        assert!(!form.flatten_offered());
+        // Off again: GZ isn't for several files in one archive.
+        form.each = Some(false);
+        form.set_each(&mut name);
+        assert_eq!(form.extensions(), [("zip".to_owned(), false)]);
+        assert_eq!(name.as_deref(), Some("from.zip"));
+    }
+
+    #[test]
+    fn checks_the_names_of_archives_of_their_own() {
+        let rules = NameRules::basic("/");
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let all = names(&["a.zip", "b.zip", "c.zip", "d.zip"]);
+        assert_eq!(check_each(&rules, false, "/tmp", &all, &[], false), Ok(Some("Archives: a.zip, b.zip, c.zip and 1 more".to_owned())));
+        assert_eq!(
+            check_each(&rules, false, "/tmp", &all, &names(&["b.zip"]), false),
+            Ok(Some("Archives: a.zip, b.zip, c.zip and 1 more; b.zip is there: added to".to_owned()))
+        );
+        assert!(check_each(&rules, false, "/tmp", &all, &names(&["a.zip", "b.zip"]), false).unwrap().unwrap().ends_with("2 of them are there: added to"));
+        // A file and a folder of the same name: one archive name twice.
+        assert_eq!(check_each(&rules, false, "/tmp", &names(&["a.zip", "A.zip"]), &[], false), Err("Archive names would repeat: A.zip".to_owned()));
+        assert_eq!(check_each(&rules, false, "/tmp", &names(&["a.gz"]), &names(&["a.gz"]), true), Err("a.gz already exists".to_owned()));
+        assert!(check_each(&rules, false, "", &all, &[], false).is_err());
     }
 
     #[test]

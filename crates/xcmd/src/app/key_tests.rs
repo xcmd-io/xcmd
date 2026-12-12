@@ -2664,6 +2664,62 @@ fn alt_shift_f5_moves_items_into_an_archive_and_never_into_themselves() {
 }
 
 #[test]
+fn alt_f5_packs_each_item_into_its_own_archive() {
+    let temp = tempfile::tempdir().unwrap();
+    let (from, to) = (temp.path().join("from"), temp.path().join("to"));
+    std::fs::create_dir_all(from.join("docs")).unwrap();
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::write(from.join("docs").join("a.txt"), b"a").unwrap();
+    std::fs::write(from.join("notes.txt"), b"n").unwrap();
+    std::fs::write(from.join("readme.md"), b"r").unwrap();
+    std::fs::write(to.join("notes.zip"), zip_data(&[("old.txt", b"o")])).unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, from.to_str().unwrap().into(), None);
+    app.navigate(1, to.to_str().unwrap().into(), None);
+    finish_requests(&mut app);
+    let entries = |name: &str| {
+        let mut paths: Vec<String> = xcmd_plugin_zip::open(std::fs::File::open(to.join(name)).unwrap()).unwrap()
+            .entries().filter(|e| !e.directory).map(|e| e.path.clone()).collect();
+        paths.sort();
+        paths
+    };
+    // Opens Pack for `names`, each into its own archive (of `format`).
+    let pack_each = |app: &mut XcmdApp, names: &[&str], format: &str, flatten: bool, moving: bool| {
+        app.panel_mut(0).selected = names.iter().map(|n| n.to_string()).collect();
+        app.active = 0;
+        app.start_pack_as(&ctx, moving);
+        wait_for_pack_formats(app);
+        let o = &mut app.ops[0];
+        let pack = o.dlg.pack.as_mut().unwrap();
+        pack.each = Some(true);
+        pack.set_each(&mut o.dlg.dest.as_mut().unwrap().name);
+        let i = pack.extensions().iter().position(|(ext, _)| ext == format).unwrap();
+        pack.choose_format(i);
+        pack.flatten = flatten;
+        app.op_action(0, OpAction::Start);
+        finish_requests(app);
+    };
+
+    pack_each(&mut app, &["docs", "notes.txt", "readme.md"], "zip", true, false);
+    assert!(app.ops.is_empty(), "done");
+    assert_eq!(app.toast.as_ref().unwrap().0, "Packed 3 items into 3 archives");
+    assert_eq!(entries("docs.zip"), ["a.txt"], "without the top folder");
+    assert_eq!(entries("notes.zip"), ["notes.txt", "old.txt"], "added to the one there");
+    assert_eq!(entries("readme.zip"), ["readme.md"]);
+
+    // Moving, each into a TAR of its own: each original goes once its
+    // archive is written.
+    pack_each(&mut app, &["notes.txt", "readme.md"], "tar", false, true);
+    assert!(app.ops.is_empty(), "done");
+    assert_eq!(app.toast.as_ref().unwrap().0, "Moved 2 items into 2 archives");
+    assert!(to.join("notes.tar").is_file() && to.join("readme.tar").is_file());
+    assert!(!from.join("notes.txt").exists() && !from.join("readme.md").exists());
+    assert!(from.join("docs").exists(), "not selected");
+}
+
+#[test]
 fn mounts_local_and_nested_zip_sources() {
     let inner = zip_data(&[("file.txt", b"nested")]);
     let outer = zip_data(&[("inner.zip", &inner)]);

@@ -196,6 +196,21 @@ impl XcmdApp {
                 let panels = self.sides.iter().flat_map(|side| side.tabs.iter());
                 pack::archive_there(local, panels, o.destination_plugin, &to, &name) == Some(true)
             }) == Some(true);
+            // Each into its own archive: their names, which are there already.
+            let pack_each = o.dlg.pack.as_ref().and_then(|p| p.each_names().map(|names| (names, p.format().is_some_and(|f| f.one_file))));
+            let pack_each = pack_each.map(|(names, one_file)| {
+                let to = o.dlg.dest.as_ref().map(|d| d.dir.trim().to_owned()).unwrap_or_default();
+                let local = destination.is_some_and(|h| h.info.local);
+                let there: Vec<String> = names
+                    .iter()
+                    .filter(|name| {
+                        let panels = self.sides.iter().flat_map(|side| side.tabs.iter());
+                        pack::archive_there(local, panels, o.destination_plugin, &to, name) == Some(true)
+                    })
+                    .cloned()
+                    .collect();
+                (names, there, one_file)
+            });
             let extract_preview = o.dlg.extract.as_ref().map(|e| e.preview());
             let check = |to: &str, name: Option<&str>| {
                 if op == Op::Extract {
@@ -203,6 +218,9 @@ impl XcmdApp {
                         return Err("Type the folder to extract to".to_owned());
                     }
                     return Ok(extract_preview.clone());
+                }
+                if let (Op::Pack, Some((names, there, one_file))) = (op, &pack_each) {
+                    return pack::check_each(&rules, empty_root, to, names, there, *one_file);
                 }
                 if op == Op::Pack {
                     let preview = pack::check(&rules, empty_root, to, name, pack_extensions.as_deref(), pack_one_file, pack_there)?;

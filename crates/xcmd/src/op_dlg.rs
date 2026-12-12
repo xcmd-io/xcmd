@@ -271,6 +271,15 @@ pub struct PackForm {
     /// Whether the originals are deleted once the archive is written (the
     /// button says Move); None where they can't be (not offered).
     pub moving: Option<bool>,
+    /// Several items: whether each goes into an archive of its own;
+    /// None for one item (not offered).
+    pub each: Option<bool>,
+    /// The items (names and whether folders), for their own archives' names.
+    items: Vec<(String, bool)>,
+    /// The name typed for one archive, while each has its own.
+    saved_name: Option<String>,
+    /// All the kinds the plugins make (`formats` offers those that fit).
+    all_formats: Vec<PackFormat>,
     /// Skip's line is open (it starts closed, saying what is set).
     skip_open: bool,
     /// After packing: the names Skip left out (folders with all they
@@ -340,6 +349,10 @@ impl PackForm {
             has_folders: true,
             adding: false,
             moving: None,
+            each: None,
+            items: Vec::new(),
+            saved_name: None,
+            all_formats: Vec::new(),
             skip_open: false,
             left_out: Default::default(),
         };
@@ -347,6 +360,61 @@ impl PackForm {
             form.offer(formats);
         }
         form
+    }
+
+    /// Several `items` (names, whether folders): each into an archive of
+    /// its own is offered (off).
+    pub fn several(mut self, items: Vec<(String, bool)>) -> Self {
+        self.each = Some(false);
+        self.has_folders = items.iter().any(|(_, is_dir)| *is_dir);
+        self.items = items;
+        self
+    }
+
+    /// Each into its own archive was turned on or off: the formats that
+    /// fit are offered (of one file only if every item is a file), and the
+    /// archive's name goes (each has its own) or comes back.
+    pub fn set_each(&mut self, name: &mut Option<String>) {
+        let on = self.each == Some(true);
+        if let Some(format) = self.format() {
+            self.preferred = format.extension.clone();
+        }
+        if !self.loading {
+            self.offer(self.all_formats.clone());
+        }
+        if on {
+            self.saved_name = name.take().or_else(|| self.saved_name.take());
+        } else {
+            // The name typed before, if it still fits the format.
+            let saved = self.saved_name.take();
+            let fits = |saved: &String| self.format().is_some_and(|f| !f.one_file && strip_extension(saved, &f.extension).is_some());
+            let saved = saved.filter(fits);
+            *name = Some(saved.unwrap_or_else(|| self.name()));
+        }
+    }
+
+    /// Each into its own archive: their names, in the items' order (a
+    /// folder keeps its whole name, a file drops its last extension unless
+    /// the archive holds just it); None otherwise, or with no format yet.
+    pub fn each_names(&self) -> Option<Vec<String>> {
+        if self.each != Some(true) {
+            return None;
+        }
+        let format = self.format()?;
+        Some(self.items.iter().map(|(name, is_dir)| own_archive_name(name, *is_dir, format)).collect())
+    }
+
+    /// A format was clicked with no name in the form (each has its own).
+    pub fn choose_format(&mut self, i: usize) {
+        if i < self.formats.len() {
+            self.format = i;
+        }
+    }
+
+    /// Without the top folder is offered: for one folder, or for each
+    /// folder going into its own archive.
+    pub fn flatten_offered(&self) -> bool {
+        self.can_flatten || (self.each == Some(true) && self.has_folders)
     }
 
     /// The items are search results: they keep their folders, unless
@@ -361,17 +429,18 @@ impl PackForm {
     /// unless a single folder goes without its top or the archive holds
     /// one file.
     pub fn keeps_folders(&self) -> bool {
-        self.keep_folders == Some(true) && !self.flattens() && !self.format().is_some_and(|f| f.one_file)
+        self.keep_folders == Some(true) && !self.flattens() && !self.format().is_some_and(|f| f.one_file) && self.each != Some(true)
     }
 
     fn flattens(&self) -> bool {
-        self.can_flatten && self.flatten
+        self.flatten_offered() && self.flatten
     }
 
     /// Search results without their folders, some sharing a name: what's
     /// wrong.
     pub fn clash(&self) -> Option<String> {
-        (self.keep_folders == Some(false) && !self.clashes.is_empty()).then(|| clash_message(&self.clashes))
+        let applies = self.keep_folders == Some(false) && self.each != Some(true);
+        (applies && !self.clashes.is_empty()).then(|| clash_message(&self.clashes))
     }
 
     /// The archive's name in the chosen format (without an extension
@@ -438,7 +507,10 @@ impl PackForm {
     }
 
     fn offer(&mut self, formats: Vec<PackFormat>) {
-        let one_file = self.file.is_some();
+        // Archives of one file: for one file, or for files each in its own.
+        let files_each = self.each == Some(true) && self.items.iter().all(|(_, is_dir)| !is_dir);
+        let one_file = self.file.is_some() || files_each;
+        self.all_formats = formats.clone();
         let formats: Vec<PackFormat> = formats.into_iter().filter(|f| one_file || !f.one_file).collect();
         self.format = formats.iter().position(|f| f.extension == self.preferred).unwrap_or(0);
         self.formats = formats;
@@ -490,6 +562,17 @@ impl PackForm {
             self.stem = stem.to_owned();
         }
     }
+}
+
+/// The name of an archive of its own for item `name`: a folder keeps its
+/// whole name (`v1.2.zip`), a file drops its last extension (`notes.zip`)
+/// unless the archive holds just it (`notes.txt.gz`).
+pub fn own_archive_name(name: &str, is_dir: bool, format: &PackFormat) -> String {
+    let stem = match name.rsplit_once('.') {
+        Some((stem, _)) if !is_dir && !format.one_file && !stem.is_empty() => stem,
+        _ => name,
+    };
+    format!("{stem}.{}", format.extension)
 }
 
 /// `name` without `.extension` (compared ignoring ASCII case), if it ends
@@ -979,10 +1062,21 @@ impl OpDialog {
                     pack.typed(name);
                 }
             }
+            let each = pack.each;
             let (changed, chosen) = pack_options(ui, theme, pack, &self.path, ours);
-            if let (Some(i), Some(name)) = (chosen, &mut d.name) {
-                pack.choose(i, name);
-                d.select[1] = Some(name_selection(name, false, 0));
+            match (chosen, &mut d.name) {
+                (Some(i), Some(name)) => {
+                    pack.choose(i, name);
+                    d.select[1] = Some(name_selection(name, false, 0));
+                }
+                (Some(i), None) => pack.choose_format(i),
+                _ => {}
+            }
+            if pack.each != each {
+                pack.set_each(&mut d.name);
+                if let Some(name) = &d.name {
+                    d.select[1] = Some(name_selection(name, false, 0));
+                }
             }
             if changed || chosen.is_some() {
                 d.error = None;
@@ -1197,7 +1291,19 @@ fn pack_options(ui: &mut Ui, theme: &Theme, pack: &mut PackForm, key: &str, ours
             }
         }
     });
-    if pack.can_flatten {
+    // Several items: each into its own archive (named as for one item).
+    if let Some(each) = &mut pack.each {
+        ui.add_space(8.0);
+        // Alt+E: each into its own archive.
+        if alt_key(ui, 'e', ours) {
+            *each = !*each;
+            changed = true;
+        }
+        let r = ui.checkbox(each, RichText::new("Each into its own archive").size(12.5).color(theme.text));
+        key_badge(ui, theme, r.rect.left(), r.rect.center().y, 'e', Some(r.id));
+        changed |= r.changed();
+    }
+    if pack.flatten_offered() {
         ui.add_space(8.0);
         // Alt+W: without the top folder.
         if alt_key(ui, 'w', ours) {
@@ -1210,7 +1316,7 @@ fn pack_options(ui: &mut Ui, theme: &Theme, pack: &mut PackForm, key: &str, ours
     }
     // Search results: each item at its path from the searched folder.
     let one_file = pack.format().is_some_and(|f| f.one_file);
-    if !pack.flattens() && !one_file {
+    if !pack.flattens() && !one_file && pack.each != Some(true) {
         if let Some(keep) = &mut pack.keep_folders {
             changed |= keep_folders_box(ui, theme, keep, "Keep their folders (as found under the searched folder)", ours);
         }

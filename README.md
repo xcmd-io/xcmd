@@ -1907,6 +1907,18 @@ and links are refused rather than left out, so a folder goes whole or not
 at all, and an archive can't go into a folder that is moved. Moved rows
 leave the panels at once.
 
+With several items, **Each into its own archive** (`Alt+E`) packs every
+item into an archive of its own, named as for one item (`docs.zip`,
+`notes.zip`; a GZ or XZ keeps the file's whole name, `notes.txt.gz`, and is
+offered when all the items are files). The name field gives way to a
+preview (`Archives: docs.zip, notes.zip and 3 more`), and names that would
+repeat are refused. Compression and Skip apply to each; **Without the top
+folder** to each folder; when moving, each item's originals go once its own
+archive is written. An archive that is there already is added to, and the
+preview says how many are. One window packs them all, saying which one it
+is on (`2 of 5 · docs.zip`); if it stops or fails midway, the archives made
+so far stay, and the window names them.
+
 Items of search results go in with their folders (when some are in folders
 below the searched one): each at its path from the searched folder (`src/app/pack.rs`), so files of the same name in
 different folders stay apart. A file inside a selected folder goes in once,
