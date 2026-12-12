@@ -1,6 +1,7 @@
 //! The dialog of an operation on items: Delete (F8 / Delete, Shift+Delete),
-//! Copy (F5), Move (F6) and Pack into archive (Alt+F5). It asks first (for
-//! Copy and Move: where to; for Pack: the archive and how), then
+//! Copy (F5), Move (F6), Pack into archive (Alt+F5) and Extract (Alt+F9).
+//! It asks first (for Copy, Move and Extract: where to; for Pack: the
+//! archive and how), then
 //! shows the operation's progress in the same window, asks the plugin's
 //! questions (a name clash, a read-only file, a file in use, a drive without
 //! a Recycle Bin) and closes when done. Like every dialog it is not modal,
@@ -37,6 +38,8 @@ pub enum Op {
     Move,
     /// Into a new archive (Alt+F5).
     Pack,
+    /// What archives hold, out of them (Alt+F9).
+    Extract,
 }
 
 impl Op {
@@ -47,6 +50,7 @@ impl Op {
             Op::Copy => "Copy",
             Op::Move => "Move",
             Op::Pack => "Pack",
+            Op::Extract => "Extract",
         }
     }
 
@@ -58,6 +62,7 @@ impl Op {
             Op::Copy => "copied".into(),
             Op::Move => "moved".into(),
             Op::Pack => "packed".into(),
+            Op::Extract => "extracted".into(),
         }
     }
 
@@ -498,6 +503,8 @@ pub struct OpDialog {
     pub dest: Option<Destination>,
     /// Pack: how.
     pub pack: Option<PackForm>,
+    /// Extract: how.
+    pub extract: Option<ExtractForm>,
     /// Copy and Move of search results: whether the items keep their
     /// folders (their paths from the searched folder); None elsewhere.
     pub keep_folders: Option<bool>,
@@ -532,6 +539,7 @@ impl OpDialog {
             several,
             dest: None,
             pack: None,
+            extract: None,
             keep_folders: None,
             clashes: Vec::new(),
             stage: Stage::Confirm,
@@ -572,6 +580,11 @@ impl OpDialog {
         self
     }
 
+    pub fn with_extract(mut self, extract: ExtractForm) -> Self {
+        self.extract = Some(extract);
+        self
+    }
+
     /// Delete of entries of plugin `of`'s list (its top level): asked and
     /// told as removing them from it, not as deleting folders.
     pub fn removing_entries(mut self, of: String) -> Self {
@@ -608,6 +621,7 @@ impl OpDialog {
                 Op::Copy => "copy".into(),
                 Op::Move => "move".into(),
                 Op::Pack => "pack".into(),
+                Op::Extract => "extract".into(),
             };
             return format!("Waiting to {what}");
         }
@@ -620,6 +634,7 @@ impl OpDialog {
             Op::Copy => "Copying".into(),
             Op::Move => "Moving".into(),
             Op::Pack => "Packing".into(),
+            Op::Extract => "Extracting".into(),
         }
     }
 
@@ -651,7 +666,7 @@ impl OpDialog {
             return Some(0.0);
         }
         let total = self.total?;
-        if self.op.is_transfer() {
+        if self.op.is_transfer() || self.op == Op::Extract {
             if let Some(tb) = self.total_bytes.filter(|&b| b > 0) {
                 return Some(self.bytes as f32 / tb as f32);
             }
@@ -845,7 +860,9 @@ impl OpDialog {
         let ctx = ui.ctx().clone();
         let verb = self.op.verb();
         let this = match &self.several {
+            Some(s) if self.op == Op::Extract => format!("these {} archives", s.files),
             Some(s) => format!("these {}", s.what()),
+            None if self.op == Op::Extract => "this archive".to_owned(),
             None if self.is_dir => "this folder".to_owned(),
             None => "this file".to_owned(),
         };
@@ -933,6 +950,11 @@ impl OpDialog {
                 d.error = None;
             }
         }
+        if let Some(extract) = &mut self.extract {
+            if extract_options(ui, theme, extract, ours) {
+                d.error = None;
+            }
+        }
         if let Some(keep) = &mut self.keep_folders {
             if keep_folders_box(ui, theme, keep, "Keep their folders (as found under the searched folder)", ours) {
                 d.error = None;
@@ -970,7 +992,7 @@ impl OpDialog {
         match &self.several {
             None => context_box(ui, theme, &self.path, self.is_dir),
             Some(s) => {
-                caption(ui, theme, if self.op.is_transfer() || self.op == Op::Pack { "From" } else { "In" });
+                caption(ui, theme, if matches!(self.op, Op::Delete { .. }) { "In" } else { "From" });
                 context_box(ui, theme, &self.path, true);
                 ui.add_space(6.0);
                 ui.add(egui::Label::new(RichText::new(&s.names).size(12.5).color(theme.muted)).wrap());
@@ -1026,6 +1048,74 @@ fn keep_folders_box(ui: &mut Ui, theme: &Theme, keep: &mut bool, label: &str, ou
     let r = ui.checkbox(keep, RichText::new(label).size(12.5).color(theme.text));
     key_badge(ui, theme, r.rect.left(), r.rect.center().y, 'k', Some(r.id));
     changed || r.changed()
+}
+
+/// Extract's choices besides where to.
+pub struct ExtractForm {
+    /// Each archive into a folder named after it (unless it holds one item).
+    pub own_folder: bool,
+    pub existing: crate::extract::Existing,
+    /// The folder the archive goes to with `own_folder`, for one archive
+    /// (for saying so).
+    pub folder: Option<String>,
+    /// What the extraction did, filled in by its worker.
+    pub outcome: std::sync::Arc<std::sync::Mutex<crate::extract::Outcome>>,
+}
+
+impl ExtractForm {
+    /// `folder`: where one archive goes with its own folder.
+    pub fn new(own_folder: bool, existing: crate::extract::Existing, folder: Option<String>) -> Self {
+        ExtractForm { own_folder, existing, folder, outcome: Default::default() }
+    }
+
+    /// What will happen, in a line under the fields.
+    pub fn preview(&self) -> String {
+        match (&self.folder, self.own_folder) {
+            (Some(folder), true) => format!("Goes into folder “{folder}”, or straight in if it holds a single item"),
+            (None, true) => "Each goes into a folder named after it, or straight in if it holds a single item".to_owned(),
+            (Some(_), false) => "What it holds goes straight into this folder".to_owned(),
+            (None, false) => "What they hold goes straight into this folder".to_owned(),
+        }
+    }
+}
+
+/// Extract's choices: into a folder of its own, and what to do with files
+/// already there. Whether something changed.
+fn extract_options(ui: &mut Ui, theme: &Theme, form: &mut ExtractForm, ours: bool) -> bool {
+    use crate::extract::Existing;
+    let mut changed = false;
+    ui.add_space(10.0);
+    // Alt+F: into a folder of its own.
+    if alt_key(ui, 'f', ours) {
+        form.own_folder = !form.own_folder;
+        changed = true;
+    }
+    let label = match &form.folder {
+        Some(folder) => format!("Into a folder of its own: {folder}"),
+        None => "Each into a folder of its own, named after it".to_owned(),
+    };
+    let r = ui.checkbox(&mut form.own_folder, RichText::new(label).size(12.5).color(theme.text));
+    key_badge(ui, theme, r.rect.left(), r.rect.center().y, 'f', Some(r.id));
+    changed |= r.changed();
+    ui.add_space(10.0);
+    // Alt+E: the other choice.
+    if alt_key(ui, 'e', ours) {
+        form.existing = if form.existing == Existing::Skip { Existing::Overwrite } else { Existing::Skip };
+        changed = true;
+    }
+    keyed_caption(ui, theme, "Files that are there already", 'e');
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+        for (choice, label) in [(Existing::Skip, "Keep them"), (Existing::Overwrite, "Overwrite")] {
+            let on = form.existing == choice;
+            let spoken = format!("Files that are there already: {label}");
+            if segment(ui, theme, label, on, true, spoken).clicked() && !on {
+                form.existing = choice;
+                changed = true;
+            }
+        }
+    });
+    changed
 }
 
 /// Pack's choices: the kind of archive, compression, names to skip, and

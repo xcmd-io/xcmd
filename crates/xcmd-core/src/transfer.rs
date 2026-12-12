@@ -289,6 +289,27 @@ pub fn create_local(
     mtime: Option<i64>,
     cancelled: &AtomicBool,
 ) -> io::Result<()> {
+    write_local(path, source, mtime, false, cancelled)
+}
+
+/// Like [`create_local`], but a file already at `path` is replaced (at
+/// once, when the new one is complete; until then it is left as it is).
+pub fn replace_local(
+    path: &Path,
+    source: &mut dyn ByteSource,
+    mtime: Option<i64>,
+    cancelled: &AtomicBool,
+) -> io::Result<()> {
+    write_local(path, source, mtime, true, cancelled)
+}
+
+fn write_local(
+    path: &Path,
+    source: &mut dyn ByteSource,
+    mtime: Option<i64>,
+    replace: bool,
+    cancelled: &AtomicBool,
+) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Destination has no parent"))?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     let mut offset = 0;
@@ -313,7 +334,11 @@ pub fn create_local(
         // Best effort: the bytes matter more than their date.
         let _ = staged.as_file().set_modified(time);
     }
-    staged.persist_noclobber(path).map_err(|error| error.error)?;
+    if replace {
+        staged.persist(path).map_err(|error| error.error)?;
+    } else {
+        staged.persist_noclobber(path).map_err(|error| error.error)?;
+    }
     Ok(())
 }
 

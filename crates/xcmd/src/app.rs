@@ -44,6 +44,7 @@ mod folder_sizes;
 mod multi_rename;
 mod properties;
 mod pack;
+mod extract;
 
 use multi_rename::OpenMultiRename;
 use properties::{OpenProperties, UndoProps};
@@ -809,6 +810,9 @@ pub struct XcmdApp {
     /// The kinds the plugins make, once asked; and the answer on its way.
     pack_formats: Option<Vec<crate::op_dlg::PackFormat>>,
     pack_formats_rx: Option<Receiver<Vec<crate::op_dlg::PackFormat>>>,
+    /// Extract's choices of last time (this session).
+    extract_own_folder: bool,
+    extract_existing: crate::extract::Existing,
     /// The Settings window, while open (there is at most one).
     settings_win: Option<SettingsWindow>,
     /// The plugin (id) and column set the Columns setting shows, once one
@@ -1154,6 +1158,8 @@ impl XcmdApp {
             pack_format: "zip".into(),
             pack_formats: None,
             pack_formats_rx: None,
+            extract_own_folder: true,
+            extract_existing: crate::extract::Existing::Skip,
             settings_win: None,
             settings_columns: None,
             settings_top: false,
@@ -4259,7 +4265,7 @@ impl XcmdApp {
                 }
             }
             CommandId::Copy | CommandId::Move | CommandId::CopyHere | CommandId::MoveHere | CommandId::Pack
-            | CommandId::CalcSizes | CommandId::CopyToClipboard | CommandId::CutToClipboard | CommandId::Paste
+            | CommandId::Extract | CommandId::CalcSizes | CommandId::CopyToClipboard | CommandId::CutToClipboard | CommandId::Paste
             | CommandId::View | CommandId::QuickView | CommandId::CompareFiles | CommandId::CompareFilesInPanels
             | CommandId::Edit | CommandId::EditNew | CommandId::FindFiles | CommandId::RevealItem
             | CommandId::MultiRename | CommandId::OpenContainer | CommandId::Compare | CommandId::Properties
@@ -6344,7 +6350,14 @@ impl XcmdApp {
                 ((!p.loading()).then(|| p.extensions()), p.single_file(), p.clash())
             });
             let transfer_clash = o.dlg.clash();
+            let extract_preview = o.dlg.extract.as_ref().map(|e| e.preview());
             let check = |to: &str, name: Option<&str>| {
+                if op == Op::Extract {
+                    if to.trim().is_empty() && !empty_root {
+                        return Err("Type the folder to extract to".to_owned());
+                    }
+                    return Ok(extract_preview.clone());
+                }
                 if op == Op::Pack {
                     let preview = pack::check(&rules, empty_root, to, name, pack_extensions.as_deref(), pack_one_file)?;
                     return pack_clash.clone().map_or(Ok(preview), Err);
@@ -6403,6 +6416,10 @@ impl XcmdApp {
         // Pack works on all its items at once, in a worker of its own.
         if self.ops[k].dlg.op == Op::Pack && matches!(action, OpAction::Start) {
             return self.start_pack_op(k);
+        }
+        // So does Extract.
+        if self.ops[k].dlg.op == Op::Extract && matches!(action, OpAction::Start) {
+            return self.start_extract_op(k);
         }
         // Into a folder compare mode showed as missing: created first.
         if matches!(action, OpAction::Start) && self.compare_create_first(k) {
@@ -6716,6 +6733,9 @@ impl XcmdApp {
         if self.ops[k].dlg.op == Op::Pack {
             return self.pack_finished(k, to, error);
         }
+        if self.ops[k].dlg.op == Op::Extract {
+            return self.extract_finished(k, to, error);
+        }
         // Items in several folders: on to the next one.
         if error.is_none() && self.ops[k].group + 1 < self.ops[k].groups.len() {
             self.ops[k].group += 1;
@@ -6961,6 +6981,7 @@ impl XcmdApp {
             CommandId::CopyHere => self.start_transfer(ctx, Op::Copy, true),
             CommandId::MoveHere => self.start_transfer(ctx, Op::Move, true),
             CommandId::Pack => self.start_pack(ctx),
+            CommandId::Extract => self.start_extract(ctx),
             CommandId::CalcSizes => self.calculate_sizes_command(),
             CommandId::Compare => self.toggle_compare(),
             CommandId::CompareOnlyDifferences | CommandId::CompareIgnoreHour | CommandId::SelectDifferences => {
@@ -9653,6 +9674,8 @@ fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
             Key::F7 if !m.shift && !m.command => Some(R(C::FindFiles)),
             // Pack into archive, as in Total Commander.
             Key::F5 if !m.shift && !m.command => Some(R(C::Pack)),
+            // Extract, as in Total Commander.
+            Key::F9 if !m.shift && !m.command => Some(R(C::Extract)),
             _ => None,
         };
     }
@@ -12120,6 +12143,112 @@ mod key_tests {
     }
 
     #[test]
+    fn extracts_archives_into_folders_of_their_own() {
+        use crate::extract::{extract, Existing, Extract, Outcome};
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.zip");
+        std::fs::write(&a, zip_data(&[("x/", b""), ("x/1.txt", b"one"), ("x/2.txt", b"two"), ("top.txt", b"top")])).unwrap();
+        let one = dir.path().join("notes.zip");
+        std::fs::write(&one, zip_data(&[("only.txt", b"only")])).unwrap();
+        let dst = dir.path().join("out");
+        std::fs::create_dir_all(dst.join("a")).unwrap();
+        std::fs::write(dst.join("a").join("top.txt"), b"old").unwrap();
+        let host = Arc::new(fixture_host("local"));
+        let run = |archives: &[&std::path::Path], dst: &std::path::Path, own_folder, existing| {
+            let outcome = std::sync::Mutex::new(Outcome::default());
+            let request = Extract {
+                id: 1,
+                source: host.clone(),
+                archives: archives.iter().map(|a| a.to_str().unwrap().to_owned()).collect(),
+                destination: host.clone(),
+                dst: dst.to_str().unwrap().to_owned(),
+                own_folder,
+                existing,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            };
+            let progress = std::sync::Mutex::new(Vec::new());
+            extract(&request, &outcome, |r| progress.lock().unwrap().push(r)).unwrap();
+            let last = progress.into_inner().unwrap().pop();
+            assert!(matches!(last, Some(Response::Progress { done, total: Some(total), .. }) if done == total));
+            outcome.into_inner().unwrap()
+        };
+        let read = |p: std::path::PathBuf| std::fs::read_to_string(p).unwrap();
+        // Into a folder named after it (there already: extracted into,
+        // its file kept); one item: straight in.
+        let outcome = run(&[&a, &one], &dst, true, Existing::Skip);
+        assert_eq!(outcome, Outcome { files: 3, replaced: 0, skipped: 1, links: 0, first: Some("a".into()) });
+        assert_eq!(read(dst.join("a").join("x").join("1.txt")), "one");
+        assert_eq!(read(dst.join("a").join("x").join("2.txt")), "two");
+        assert_eq!(read(dst.join("a").join("top.txt")), "old");
+        assert_eq!(read(dst.join("only.txt")), "only");
+        assert!(!dst.join("notes").exists());
+        // Overwrite: all of them replaced.
+        let outcome = run(&[&a], &dst, true, Existing::Overwrite);
+        assert_eq!((outcome.files, outcome.replaced, outcome.skipped), (3, 3, 0));
+        assert_eq!(read(dst.join("a").join("top.txt")), "top");
+        // Not into a folder of its own: straight in.
+        let flat = dir.path().join("flat");
+        std::fs::create_dir(&flat).unwrap();
+        let outcome = run(&[&a], &flat, false, Existing::Skip);
+        assert_eq!((outcome.files, outcome.first.as_deref()), (3, Some("top.txt")));
+        assert_eq!(read(flat.join("x").join("2.txt")), "two");
+        assert_eq!(read(flat.join("top.txt")), "top");
+        // Not an archive: said, and nothing written.
+        let plain = dir.path().join("plain.bin");
+        std::fs::write(&plain, b"plain").unwrap();
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let request = Extract {
+            id: 2,
+            source: host.clone(),
+            archives: vec![plain.to_str().unwrap().to_owned()],
+            destination: host.clone(),
+            dst: empty.to_str().unwrap().to_owned(),
+            own_folder: true,
+            existing: Existing::Skip,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let error = extract(&request, &std::sync::Mutex::default(), |_| {}).unwrap_err();
+        assert!(error.to_string().starts_with("plain.bin: "), "{error}");
+        assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn alt_f9_extracts_into_the_other_panel_with_the_cursor_on_the_result() {
+        let temp = tempfile::tempdir().unwrap();
+        let (from, to) = (temp.path().join("from"), temp.path().join("to"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("site.zip"), zip_data(&[("index.html", b"<p>"), ("css/a.css", b"a{}")])).unwrap();
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local-files")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        app.navigate(0, from.to_str().unwrap().into(), None);
+        app.navigate(1, to.to_str().unwrap().into(), None);
+        finish_requests(&mut app);
+        let panel = app.panel_mut(0);
+        panel.cursor = panel.listing.position_of("site.zip").unwrap() + usize::from(panel.has_up());
+        app.active = 0;
+        app.start_extract(&ctx);
+        assert_eq!(app.ops.len(), 1);
+        assert_eq!(app.ops[0].dlg.dest.as_ref().unwrap().dir, to.to_str().unwrap());
+        assert_eq!(app.ops[0].dlg.extract.as_ref().unwrap().folder.as_deref(), Some("site"));
+        app.op_action(0, OpAction::Start);
+        finish_requests(&mut app);
+        assert!(app.ops.is_empty(), "done");
+        assert_eq!(std::fs::read(to.join("site").join("css").join("a.css")).unwrap(), b"a{}");
+        assert_eq!(app.toast.as_ref().unwrap().0, "Extracted “site.zip”: 2 files");
+        finish_requests(&mut app);
+        assert_eq!(app.panel(1).cursor_name().as_deref(), Some("site"));
+        // Folders aren't archives.
+        let panel = app.panel_mut(1);
+        panel.cursor = panel.listing.position_of("site").unwrap() + usize::from(panel.has_up());
+        app.active = 1;
+        app.start_extract(&ctx);
+        assert!(app.ops.is_empty());
+    }
+
+    #[test]
     fn mounts_local_and_nested_zip_sources() {
         let inner = zip_data(&[("file.txt", b"nested")]);
         let outer = zip_data(&[("inner.zip", &inner)]);
@@ -13291,6 +13420,7 @@ mod key_tests {
         assert!(matches!(key_action(Key::F7, none), Some(KeyAction::Run(CommandId::NewFolder))));
         assert!(matches!(key_action(Key::F7, Modifiers::ALT), Some(KeyAction::Run(CommandId::FindFiles))));
         assert!(matches!(key_action(Key::F5, Modifiers::ALT), Some(KeyAction::Run(CommandId::Pack))));
+        assert!(matches!(key_action(Key::F9, Modifiers::ALT), Some(KeyAction::Run(CommandId::Extract))));
         assert!(matches!(key_action(Key::ArrowDown, Modifiers::ALT), Some(KeyAction::Run(CommandId::NextChangedFile))));
         assert!(matches!(key_action(Key::ArrowUp, Modifiers::ALT), Some(KeyAction::Run(CommandId::PrevChangedFile))));
         assert!(matches!(key_action(Key::Enter, Modifiers::SHIFT), Some(KeyAction::Run(CommandId::RevealItem))));

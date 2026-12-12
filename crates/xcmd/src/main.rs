@@ -7,6 +7,7 @@ mod containers;
 mod container_rewrite;
 mod caret;
 mod cross_transfer;
+mod extract;
 mod local_move;
 mod container_writeback;
 mod op_dlg;

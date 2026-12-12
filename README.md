@@ -1896,6 +1896,33 @@ folder are read again with the cursor on the archive.
 Files copied into a ZIP archive with `F5` are compressed the same way (at
 Normal), and keep their modification times too.
 
+### Extracting archives
+
+`Alt+F9` (or **Extract archives…** in the command palette) extracts the
+selected archives, or the one under the cursor, into the other panel's
+folder. Any archive that opens with Enter can be extracted: ZIP, TAR,
+TAR.GZ, TAR.XZ, GZ, XZ, 7z and RAR, and archives inside other archives.
+Selected folders are left out. Its window asks for the folder and two
+things, which it remembers for next time:
+
+* **Into a folder of its own** (`Alt+F`, on at first): each archive goes
+  into a new folder named after it without its extension (`xcmd.zip` →
+  `xcmd`, `src.tar.gz` → `src`), unless it holds a single item, which then
+  goes straight into the folder (`notes.txt.gz` → `notes.txt`, an archive
+  of one folder → that folder). Off: what it holds goes straight in.
+* **Files that are there already** (`Alt+E`): **Keep them** (the default)
+  leaves them as they are and extracts the rest; **Overwrite** replaces
+  them. A folder that is there already is extracted into.
+
+The archives can be on any plugin that can read files and the folder on any
+that can write (not into an open archive). Files keep their modification
+times. Each file is written in full before it is put in place, so Stop (or
+`Esc`) never leaves half a file; what was extracted before stays. Symbolic
+links inside archives are left out, and the message at the end says how
+many files were extracted, kept and left out. When done, the panels showing
+the folder are read again with the cursor on what came out of the first
+archive.
+
 ### 7z archives
 
 The bundled 7z provider opens `.7z` files and recognizes the 7z signature.
@@ -1985,6 +2012,7 @@ terminal's ``Ctrl+` `` and `Ctrl+O`, which use Control there too. Settings →
 | `Shift+F5`                  | Copy within the folder (new name) |
 | `Shift+F6`                  | Rename / move from the item's folder |
 | `Alt+F5`                    | Pack into a new archive (ZIP, TAR, TAR.GZ, TAR.XZ…) in the other panel's folder |
+| `Alt+F9`                    | Extract the archives into the other panel's folder |
 | `F3`                        | View the file in a window (with the quick view open: its file) |
 | `Shift+F3`                  | Quick view in the other panel, following the cursor (again: close) |
 | `Ctrl+F3` / `Ctrl+Shift+F3` | Compare two files (selected, or the one under the cursor with the file of its name in the other panel) in a window / in the panels |

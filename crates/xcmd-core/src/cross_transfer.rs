@@ -36,6 +36,8 @@ pub struct TreeEntry {
     /// Windows).
     pub mode: Option<u32>,
     pub hidden: bool,
+    /// A file's size in bytes, if known.
+    pub size: Option<u64>,
 }
 
 pub enum Removal {
@@ -253,14 +255,15 @@ pub fn tree_with(
                 ));
             }
         }
-        let (modified, mode) = if host.info.local {
+        let (modified, mode, size) = if host.info.local {
             let metadata = std::fs::symlink_metadata(&source).ok();
             (
                 metadata.as_ref().and_then(|metadata| metadata.modified().ok()).and_then(crate::transfer::unix_seconds),
                 metadata.as_ref().and_then(unix_mode),
+                metadata.as_ref().filter(|metadata| metadata.is_file()).map(|metadata| metadata.len()),
             )
         } else {
-            (slots.modified(&entry), None)
+            (slots.modified(&entry), None, if directory { None } else { slots.size(&entry) })
         };
         tree.push(TreeEntry {
             source,
@@ -269,6 +272,7 @@ pub fn tree_with(
             modified,
             mode,
             hidden: entry.hidden,
+            size,
         });
     }
     Ok(tree)
@@ -287,7 +291,7 @@ fn unix_mode(_: &std::fs::Metadata) -> Option<u32> {
 
 /// Best effort: a folder keeps the copy's time if its time can't be set;
 /// only cancellation stops the transfer.
-fn set_folder_time(
+pub fn set_folder_time(
     host: &Arc<PluginHost>,
     path: &str,
     modified: i64,
@@ -306,9 +310,28 @@ fn set_folder_time(
 }
 
 fn create_directory(host: &Arc<PluginHost>, path: &str, cancel: &AtomicBool) -> io::Result<()> {
+    make_directory(host, path, false, cancel)
+}
+
+/// Creates folder `path` of `host`, or finds it there already (an item
+/// there that isn't a folder is an error).
+pub fn ensure_directory(host: &Arc<PluginHost>, path: &str, cancel: &AtomicBool) -> io::Result<()> {
+    make_directory(host, path, true, cancel)
+}
+
+fn make_directory(host: &Arc<PluginHost>, path: &str, existing: bool, cancel: &AtomicBool) -> io::Result<()> {
     cancelled(cancel)?;
     if host.info.local {
-        return std::fs::create_dir(path);
+        return match std::fs::create_dir(path) {
+            Err(error) if existing && error.kind() == io::ErrorKind::AlreadyExists => {
+                if std::fs::symlink_metadata(path)?.is_dir() {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("A file is in the way of folder {path}")))
+                }
+            }
+            result => result,
+        };
     }
     if !host.info.supports(op::MKDIR) {
         return Err(io::Error::new(
@@ -343,6 +366,10 @@ fn create_directory(host: &Arc<PluginHost>, path: &str, cancel: &AtomicBool) -> 
         }
         match replies.recv_timeout(Duration::from_millis(100)) {
             Ok(Response::Done { .. }) => return Ok(()),
+            // There already: fine when asked so (the plugin's mkdir answers
+            // `exists` whatever is in the way; a file there makes the
+            // writes into it fail).
+            Ok(Response::Error { code, .. }) if existing && code.as_deref() == Some(code::EXISTS) => return Ok(()),
             Ok(Response::Error { message, .. }) => return Err(io::Error::other(message)),
             Ok(Response::Items { .. }) => {}
             Ok(_) => return Err(io::Error::other("Unexpected create-folder response")),
