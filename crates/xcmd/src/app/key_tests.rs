@@ -2144,7 +2144,10 @@ fn plugins_can_be_turned_off_and_on() {
     finish_requests(&mut app);
     app.set_plugin_enabled("local", false);
     assert!(app.settings.disabled_plugins.is_empty(), "Local files is always on");
+    // Pack's formats are asked again when one is turned off (or on).
+    app.pack_formats = Some(Vec::new());
     app.set_plugin_enabled("rar", false);
+    assert!(app.pack_formats.is_none(), "asked again");
     app.set_plugin_enabled("sftp", false);
     assert_eq!(app.settings.disabled_plugins, ["rar", "sftp"]);
     assert_eq!(Settings::load().disabled_plugins, ["rar", "sftp"], "saved");
@@ -2158,6 +2161,45 @@ fn plugins_can_be_turned_off_and_on() {
     app.set_plugin_enabled("rar", true);
     assert!(app.settings.disabled_plugins.is_empty());
     crate::containers::set_disabled(&[]);
+}
+
+#[test]
+fn disabled_plugins_are_not_offered() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None, None];
+    let mut settings = Settings::default();
+    settings.bookmarks = vec![Bookmark { name: "box".into(), plugin: "sftp".into(), path: "/srv".into() }];
+    let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None, None]);
+    finish_requests(&mut app);
+    app.select_plugin_place(1, S3, "/".into(), false);
+    finish_requests(&mut app);
+    app.active = 0;
+    // Turned off here only: not saved, and archives aren't affected.
+    app.settings.disabled_plugins = vec!["s3".into(), "sftp".into(), "zip".into()];
+
+    // The bookmark form offers Local files only; editing a bookmark of
+    // SFTP keeps SFTP.
+    let keys = |choices: Vec<crate::bookmark_dlg::PluginChoice>| choices.into_iter().map(|c| c.key).collect::<Vec<_>>();
+    assert_eq!(keys(app.plugin_choices(None)), ["local"]);
+    assert_eq!(keys(app.plugin_choices(Some(SFTP))), ["local", "sftp"]);
+    // Add bookmark… in a tab of S3: in Local files, with no folder.
+    app.ask_new_bookmark(&ctx, 1);
+    let form = &app.bookmark_forms.last().unwrap().form;
+    assert_eq!((form.plugin, form.path.as_str()), (LOCAL, ""));
+
+    // The SFTP bookmark says why it can't be opened.
+    let rows = app.bookmark_rows();
+    assert_eq!(rows[0].unavailable.as_deref(), Some("The SFTP plugin is disabled in Settings → Plugins"));
+    assert_eq!(rows[0].plugin, None);
+
+    // Settings → Columns: not S3 (though it runs here) nor ZIP...
+    let ids = |app: &XcmdApp| app.column_plugins().into_iter().map(|(id, ..)| id).collect::<Vec<_>>();
+    assert_eq!(ids(&app), ["local", "bookmarks"]);
+    // ...unless the setting shows it (its tab is active): saying why.
+    app.active = 1;
+    let plugins = app.column_plugins();
+    let s3 = plugins.iter().find(|(id, ..)| id == "s3").unwrap();
+    assert_eq!(s3.2.as_deref(), Some("is disabled in Settings → Plugins"));
 }
 
 #[test]

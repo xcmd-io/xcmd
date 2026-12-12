@@ -1325,6 +1325,11 @@ impl XcmdApp {
         }
     }
 
+    /// Plugin `key` is turned off in Settings → Plugins.
+    fn plugin_disabled(&self, key: &str) -> bool {
+        self.settings.disabled_plugins.iter().any(|k| k == key)
+    }
+
     fn plugin_name(&self, key: &str) -> String {
         let running = (0..self.hosts.len().min(self.plugin_keys.len()))
             .find_map(|j| if self.plugin_keys[j] == key { self.hosts[j].as_ref() } else { None });
@@ -1485,6 +1490,9 @@ impl XcmdApp {
         self.settings.save();
         crate::containers::set_disabled(&self.settings.disabled_plugins);
         crate::containers::inspect_again();
+        // Pack's formats are asked again: the plugin's are offered, or not.
+        self.pack_formats = None;
+        self.pack_formats_rx = None;
         let name = self.plugin_name(key);
         let Some(plugin) = [S3, SFTP].into_iter().find(|&p| self.plugin_keys[p] == key) else {
             return self.toast(format!("{name} {}", if on { "enabled" } else { "disabled" }));

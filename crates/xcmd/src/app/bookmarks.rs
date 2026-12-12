@@ -23,6 +23,9 @@ impl XcmdApp {
             let plugin = self.plugin_by_key(&b.plugin);
             let unavailable = match plugin {
                 None => Some(format!("The “{}” plugin isn't installed", b.plugin)),
+                Some(_) if self.plugin_disabled(&b.plugin) => {
+                    Some(format!("The {} plugin is disabled in Settings → Plugins", self.plugin_name(&b.plugin)))
+                }
                 Some(j) if self.hosts[j].is_none() => Some(
                     self.plugin_errors[j].clone().unwrap_or_else(|| format!("The {} plugin isn't running", self.plugin_name(&b.plugin))),
                 ),
@@ -241,10 +244,13 @@ impl XcmdApp {
     }
 
     /// The plugins a bookmark can be in, as the bookmark form offers them:
-    /// named and drawn as Settings' Columns lists plugins.
-    pub(super) fn plugin_choices(&self) -> Vec<crate::bookmark_dlg::PluginChoice> {
+    /// named and drawn as Settings' Columns lists plugins. Not the ones
+    /// turned off in Settings → Plugins, except `keep` (the plugin of the
+    /// bookmark edited, so that it stays where it is).
+    pub(super) fn plugin_choices(&self, keep: Option<usize>) -> Vec<crate::bookmark_dlg::PluginChoice> {
         [LOCAL, S3, SFTP]
             .into_iter()
+            .filter(|&plugin| Some(plugin) == keep || !self.plugin_disabled(&self.plugin_keys[plugin]))
             .map(|plugin| {
                 let key = self.plugin_keys[plugin].clone();
                 let label = self.plugin_name(&key);
@@ -263,10 +269,13 @@ impl XcmdApp {
             return o.win.focus(ctx);
         }
         let from = if self.panel(side).plugin == BOOKMARKS { 1 - side } else { side };
-        // Inside an archive: no folder to offer, in the local plugin.
-        let (key, path) = self.bookmark_target(from).unwrap_or_else(|| (self.plugin_keys[LOCAL].clone(), String::new()));
+        // Inside an archive, or in a plugin turned off: no folder to offer,
+        // in the local plugin.
+        let (key, path) = self.bookmark_target(from)
+            .filter(|(key, _)| !self.plugin_disabled(key))
+            .unwrap_or_else(|| (self.plugin_keys[LOCAL].clone(), String::new()));
         let plugin = self.plugin_by_key(&key).unwrap_or(LOCAL);
-        let form = crate::bookmark_dlg::BookmarkForm::add(self.plugin_choices(), plugin, path);
+        let form = crate::bookmark_dlg::BookmarkForm::add(self.plugin_choices(None), plugin, path);
         let win = self.new_window(ctx, form.title().to_owned());
         self.bookmark_forms.push(OpenBookmarkForm { form, win });
     }
@@ -280,7 +289,7 @@ impl XcmdApp {
         }
         let Some(b) = self.settings.bookmarks.get(i).cloned() else { return };
         let plugin = self.plugin_by_key(&b.plugin).unwrap_or(LOCAL);
-        let form = crate::bookmark_dlg::BookmarkForm::edit(self.plugin_choices(), i, b.name, plugin, b.path);
+        let form = crate::bookmark_dlg::BookmarkForm::edit(self.plugin_choices(Some(plugin)), i, b.name, plugin, b.path);
         let win = self.new_window(ctx, format!("Edit bookmark {}", self.settings.bookmarks[i].name));
         self.bookmark_forms.push(OpenBookmarkForm { form, win });
     }

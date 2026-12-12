@@ -83,6 +83,7 @@ impl XcmdApp {
     /// then others with column settings saved; each with its name and why
     /// its columns aren't known, if they aren't. A plugin that isn't
     /// installed is left out, unless it has column settings saved or the
+    /// setting shows it; one turned off in Settings → Plugins, unless the
     /// setting shows it.
     pub(super) fn column_plugins(&self) -> Vec<(String, String, Option<String>, crate::tabs::RootIcon)> {
         let shown = self.settings_columns_target().0;
@@ -94,7 +95,11 @@ impl XcmdApp {
         }
         keys.into_iter()
             .map(|key| {
-                let why = self.declared_columns(&key).is_none().then(|| {
+                let off = self.plugin_disabled(&key);
+                let why = (off || self.declared_columns(&key).is_none()).then(|| {
+                    if off {
+                        return "is disabled in Settings → Plugins".to_owned();
+                    }
                     let index = (0..self.plugin_keys.len()).find(|&j| self.plugin_keys[j] == key);
                     match index.and_then(|j| self.plugin_errors.get(j).cloned().flatten()) {
                         Some(_) => "didn't start".to_owned(),
@@ -104,7 +109,11 @@ impl XcmdApp {
                 (key.clone(), self.plugin_name(&key), why, self.plugin_icon(&key))
             })
             .filter(|(key, _, why, _)| {
-                why.as_deref() != Some("isn't installed") || self.settings.columns.contains_key(key) || *key == shown
+                *key == shown || match why.as_deref() {
+                    Some("isn't installed") => self.settings.columns.contains_key(key),
+                    Some(w) => !w.starts_with("is disabled"),
+                    None => true,
+                }
             })
             .collect()
     }
