@@ -46,10 +46,13 @@ impl Provider {
     }
 }
 
+/// The plugins found, and why any of them couldn't be asked (key, message).
+type Found = (Vec<Provider>, Vec<(String, String)>);
+
 /// The bundled container providers (or their standalone overrides) and
 /// standalone container-capable plugins, with what they advertise; and
 /// why any of them couldn't be asked.
-fn providers(cancelled: &AtomicBool) -> io::Result<(Vec<Provider>, Vec<(String, String)>)> {
+fn providers(cancelled: &AtomicBool) -> io::Result<Found> {
     let exe = std::env::current_exe()?;
     let directory = exe
         .parent()
@@ -212,7 +215,7 @@ fn choose_creator<'a>(providers: &'a [Provider], name: &str) -> io::Result<&'a P
 fn discover(
     commands: Vec<(String, PathBuf, Vec<String>)>,
     cancelled: &AtomicBool,
-) -> io::Result<(Vec<Provider>, Vec<(String, String)>)> {
+) -> io::Result<Found> {
     let mut providers = Vec::new();
     let mut failures = Vec::new();
     for (key, executable, args) in commands {

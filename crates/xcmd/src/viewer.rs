@@ -988,7 +988,7 @@ impl Viewer {
         self.lang_menu = None;
         let label = self.language.as_deref().map_or_else(
             || "Automatic".to_owned(),
-            |language| language_label(language),
+            language_label,
         );
         self.say(format!("Highlight as {label}"));
     }
@@ -2927,21 +2927,21 @@ impl Viewer {
                     if mb > row && ma < row + u64::from(lay.len) {
                         let (a, b) = (index(ma).max(start), index(mb).min(stop));
                         if a < b {
-                            theme.text_band(&p, Rect::from_min_max(pos2(x_of(a), y), pos2(x_of(b), y + LINE_H)), 2.0, mark_color);
+                            theme.text_band(p, Rect::from_min_max(pos2(x_of(a), y), pos2(x_of(b), y + LINE_H)), 2.0, mark_color);
                         }
                     }
                 }
                 let (a, b) = (sa.max(start), sb.min(stop));
                 if a < b {
                     let r = Rect::from_min_max(pos2(x_of(a), y), pos2(x_of(b), y + LINE_H));
-                    theme.text_band(&p, r, if is_match { 2.0 } else { 0.0 }, sel_color);
+                    theme.text_band(p, r, if is_match { 2.0 } else { 0.0 }, sel_color);
                     if is_match {
                         p.rect_stroke(r, 2.0, match_stroke(theme), egui::StrokeKind::Inside);
                     }
                 }
                 if end_selected && k + 1 == count {
                     let x = x_of(n);
-                    theme.text_band(&p, Rect::from_min_max(pos2(x, y), pos2(x + char_w * 0.6, y + LINE_H)), 0.0, sel_color);
+                    theme.text_band(p, Rect::from_min_max(pos2(x, y), pos2(x + char_w * 0.6, y + LINE_H)), 0.0, sel_color);
                 }
                 let cells = &lay.cells[start..stop];
                 match &spans {
@@ -3541,17 +3541,17 @@ impl Viewer {
                     let joined = i + 1 < n && marks.iter().any(|&(ma, mb)| b + 1 >= ma && b + 1 < mb) && (i + 1) % 8 != 0;
                     let w = if joined { 3.0 } else { 2.0 };
                     let x = hex_x + hex_col(i) as f32 * char_w;
-                    theme.text_band(&p, Rect::from_min_size(pos2(x, y), vec2(w * char_w, LINE_H)), 0.0, mark_color);
+                    theme.text_band(p, Rect::from_min_size(pos2(x, y), vec2(w * char_w, LINE_H)), 0.0, mark_color);
                     let x = chars_x + i as f32 * char_w;
-                    theme.text_band(&p, Rect::from_min_size(pos2(x, y), vec2(char_w, LINE_H)), 0.0, mark_color);
+                    theme.text_band(p, Rect::from_min_size(pos2(x, y), vec2(char_w, LINE_H)), 0.0, mark_color);
                 }
                 if b >= sel_from && b < sel_to {
                     let joined = i + 1 < n && b + 1 < sel_to && (i + 1) % 8 != 0;
                     let w = if joined { 3.0 } else { 2.0 };
                     let x = hex_x + hex_col(i) as f32 * char_w;
-                    theme.text_band(&p, Rect::from_min_size(pos2(x, y), vec2(w * char_w, LINE_H)), 0.0, sel_color);
+                    theme.text_band(p, Rect::from_min_size(pos2(x, y), vec2(w * char_w, LINE_H)), 0.0, sel_color);
                     let x = chars_x + i as f32 * char_w;
-                    theme.text_band(&p, Rect::from_min_size(pos2(x, y), vec2(char_w, LINE_H)), 0.0, sel_color);
+                    theme.text_band(p, Rect::from_min_size(pos2(x, y), vec2(char_w, LINE_H)), 0.0, sel_color);
                 }
             }
             // The current match: outlined, in both columns.

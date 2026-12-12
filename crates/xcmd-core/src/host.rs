@@ -42,8 +42,9 @@ enum Subscriber {
 }
 
 impl Subscriber {
-    fn send(&self, response: Response) -> Result<(), mpsc::SendError<Response>> {
-        match self { Self::Worker(tx) => tx.send(response), Self::Shell(tx) => tx.send(response) }
+    /// Sends `response`; none is listening any more if the receiver is gone.
+    fn send(&self, response: Response) {
+        let _ = match self { Self::Worker(tx) => tx.send(response), Self::Shell(tx) => tx.send(response) };
     }
 }
 
@@ -211,7 +212,7 @@ impl PluginHost {
                             let wake = finished || matches!(r, Response::ShellData { .. } | Response::ShellCwd { .. });
                             let id = r.id();
                             drop(subscriptions);
-                            let _ = sender.send(r);
+                            sender.send(r);
                             if finished {
                                 let _ = tx.send(HostEvent::RequestFinished(id));
                             }

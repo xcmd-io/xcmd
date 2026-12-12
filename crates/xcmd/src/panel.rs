@@ -2030,7 +2030,7 @@ impl Panel {
                 let c = if g < name { g } else { g + 1 };
                 def_of(&cells[c]).filter(|d| can_resize(d))?;
                 let r = Rect::from_x_y_ranges(at(cells[g].x1)..=at(cells[g + 1].x0), cols_rect.y_range());
-                Some((c, r)).filter(|_| cols_rect.contains_rect(r))
+                cols_rect.contains_rect(r).then_some((c, r))
             })
             .collect();
         let over = |r: &Rect| free && pointer.is_some_and(|p| r.contains(p)) && ui.rect_contains_pointer(*r);
@@ -2106,12 +2106,10 @@ impl Panel {
                     actions.push(PanelAction::ResizeColumn { key: key.clone(), width: Some(w.round()) });
                 }
             }
-            (Some(ColDrag::Move { from_x, moving, .. }), Some(p)) => {
-                if !*moving && (p.x - *from_x).abs() > AUTOSCROLL_DRAG {
-                    *moving = true;
-                    // The slides start from where the headers are.
-                    self.col_gen += 1;
-                }
+            (Some(ColDrag::Move { from_x, moving, .. }), Some(p)) if !*moving && (p.x - *from_x).abs() > AUTOSCROLL_DRAG => {
+                *moving = true;
+                // The slides start from where the headers are.
+                self.col_gen += 1;
             }
             _ => {}
         }

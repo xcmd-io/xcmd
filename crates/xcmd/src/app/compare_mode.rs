@@ -125,6 +125,10 @@ pub(super) enum BarAction {
     Close,
 }
 
+/// Folder sizes found by comparing contents: (folder, name, what is in it
+/// and whether that is all of it); None: not known after all.
+type FolderSizes = Vec<(String, String, Option<(compare_content::Totals, bool)>)>;
+
 impl XcmdApp {
     /// Shift+F2: starts compare mode, or ends it.
     pub(super) fn toggle_compare(&mut self) {
@@ -435,7 +439,7 @@ impl XcmdApp {
         let pairs = c.pairs.clone();
         let mut undecided = 0;
         let mut picked = [0, 0];
-        for s in 0..2 {
+        for (s, picked) in picked.iter_mut().enumerate() {
             let side = CompareSide::of(s);
             let p = self.panel_mut(s);
             p.selected.clear();
@@ -449,7 +453,7 @@ impl XcmdApp {
                 if take {
                     let name = row.entry.name.clone();
                     p.selected.insert(name);
-                    picked[s] += 1;
+                    *picked += 1;
                 } else if s == 0 && pair.state == compare::State::Changed && pair.newer.is_none() {
                     undecided += 1;
                 }
@@ -786,7 +790,7 @@ impl XcmdApp {
         let mut changed = false;
         // Folder sizes: (folder, name, what is in it, whole); None: not
         // known after all (the comparison failed or stopped).
-        let mut sizes: Vec<(String, String, Option<(compare_content::Totals, bool)>)> = Vec::new();
+        let mut sizes: FolderSizes = Vec::new();
         // Every folder walked to the end, for the folder size cache.
         let mut walked: Vec<compare_content::FolderTotal> = Vec::new();
         c.runs.retain_mut(|run| {
@@ -836,8 +840,8 @@ impl XcmdApp {
             }
             running
         });
-        for s in 0..2 {
-            self.cache_compared_sizes(c.roots[s].0, s, &walked);
+        for (s, (plugin, _)) in c.roots.iter().enumerate() {
+            self.cache_compared_sizes(*plugin, s, &walked);
         }
         self.show_folder_sizes(sizes);
         changed
@@ -845,7 +849,7 @@ impl XcmdApp {
 
     /// Folder sizes found by comparing contents, in the compared panels
     /// that still show the folders they are in.
-    fn show_folder_sizes(&mut self, sizes: Vec<(String, String, Option<(compare_content::Totals, bool)>)>) {
+    fn show_folder_sizes(&mut self, sizes: FolderSizes) {
         for (dir, name, size) in sizes {
             for s in 0..2 {
                 let p = self.panel_mut(s);
@@ -887,8 +891,8 @@ impl XcmdApp {
                 }
             }
         }
-        for s in 0..2 {
-            self.cache_compared_sizes(c.roots[s].0, s, &walked);
+        for (s, (plugin, _)) in c.roots.iter().enumerate() {
+            self.cache_compared_sizes(*plugin, s, &walked);
         }
         self.show_folder_sizes(sizes);
     }
@@ -933,15 +937,15 @@ impl XcmdApp {
     pub(super) fn compare_history(&mut self, back: bool) -> bool {
         let Some(c) = &self.compare else { return false };
         let mut found = Vec::new();
-        for s in 0..2 {
+        for (s, (plugin, root)) in c.roots.iter().enumerate() {
             let p = self.panel(s);
             let here = p.visit();
             let stack = if back { &p.back } else { &p.forward };
             let Some(v) = stack.iter().rev().find(|v| !v.same(&here)) else { return false };
-            if v.search.is_some() || v.plugin != c.roots[s].0 {
+            if v.search.is_some() || v.plugin != *plugin {
                 return false;
             }
-            let Some(rel) = below_root(&c.roots[s].1, &v.path, &p.sep) else { return false };
+            let Some(rel) = below_root(root, &v.path, &p.sep) else { return false };
             found.push((rel, v.select.clone()));
         }
         let key = |n: &str| compare::name_key(n, c.opts.case_sensitive);

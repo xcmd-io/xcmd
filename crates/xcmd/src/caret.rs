@@ -89,7 +89,7 @@ fn visible_with(ctx: &Context, at: impl Hash, blink: Option<Blink>) -> bool {
         wait = wait.min(out - t);
     }
     ctx.request_repaint_after(Duration::from_secs_f64(wait.max(0.001)));
-    phase as u64 % 2 == 0
+    (phase as u64).is_multiple_of(2)
 }
 
 /// egui's own text fields (in dialogs) blink at the same rate.

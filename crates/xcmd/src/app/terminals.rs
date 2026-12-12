@@ -55,10 +55,8 @@ impl XcmdApp {
         let mut completed = Vec::new();
         for (terminal_key, terminal) in &mut self.plugin_terminals {
             let path = terminal.poll();
-            if Some(terminal_key) == key.as_ref() {
-                if self.settings.interactive_terminal || self.terminal_expanded {
-                    changed = path.filter(|_| terminal.pending.is_none() && !terminal.buffered_command_active());
-                }
+            if Some(terminal_key) == key.as_ref() && (self.settings.interactive_terminal || self.terminal_expanded) {
+                changed = path.filter(|_| terminal.pending.is_none() && !terminal.buffered_command_active());
             }
             if Some(terminal_key) == key.as_ref() || terminal.has_buffered_command() {
                 if let Err(error) = terminal.sync() {

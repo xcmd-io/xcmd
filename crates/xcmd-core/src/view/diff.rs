@@ -426,6 +426,8 @@ pub fn snapshot(
 }
 
 #[cfg(test)]
+// Lists of changed ranges with one range in them are meant.
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::super::source::LocalFile;
     use super::*;

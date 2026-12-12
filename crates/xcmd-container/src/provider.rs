@@ -371,6 +371,7 @@ fn with_progress<T>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read<A: ContainerArchive>(
     archive: &A,
     id: u64,

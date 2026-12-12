@@ -60,7 +60,7 @@ pub fn level_setting(level: Option<&str>, fast: u32, normal: u32, best: u32) -> 
 }
 
 enum Content {
-    Tar(xcmd_plugin_tar::Archive),
+    Tar(Box<xcmd_plugin_tar::Archive>),
     Single {
         name: String,
         data: Mutex<std::fs::File>,
@@ -114,7 +114,7 @@ fn open<C: Codec>(name: &str, mut source: Box<dyn Source>) -> io::Result<Archive
     // Empty: a new stream (`container.create`), of a TAR or of one file.
     if source.seek(SeekFrom::End(0))? == 0 {
         let content = if C::named_tar(&name.to_ascii_lowercase()) {
-            Content::Tar(xcmd_plugin_tar::open(tempfile::tempfile()?)?)
+            Content::Tar(Box::new(xcmd_plugin_tar::open(tempfile::tempfile()?)?))
         } else {
             Content::NewSingle { identity: Arc::new(()) }
         };
@@ -131,7 +131,7 @@ fn open<C: Codec>(name: &str, mut source: Box<dyn Source>) -> io::Result<Archive
     let lower = name.to_ascii_lowercase();
     let is_tar = C::named_tar(&lower) || (count >= 263 && &prefix[257..262] == b"ustar");
     let content = if is_tar {
-        Content::Tar(xcmd_plugin_tar::open(data)?)
+        Content::Tar(Box::new(xcmd_plugin_tar::open(data)?))
     } else {
         let name = name
             .rsplit_once('.')

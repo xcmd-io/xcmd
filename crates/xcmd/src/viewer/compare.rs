@@ -284,613 +284,6 @@ impl Comparison {
         Ok(Some(keys))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn target(path: &std::path::Path) -> Target {
-        Target::File { path: path.to_string_lossy().into_owned(), name: path.file_name().unwrap().to_string_lossy().into_owned() }
-    }
-
-    fn frame(compare: &mut Comparison, left: &mut Viewer, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
-        ctx.run_ui(
-            egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 620.0))), events, ..Default::default() },
-            |ui| {
-                ui.input_mut(|i| i.events.retain(|e| compare.input(left, e).is_none()));
-                compare.show(left, ui, &Theme::light());
-            },
-        )
-    }
-
-    fn ready(compare: &mut Comparison, left: &mut Viewer, ctx: &egui::Context) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            frame(compare, left, ctx, vec![]).drop_without_applying_deltas();
-            assert!(compare.error.is_none(), "{:?}", compare.error);
-            if compare.result.is_some() && compare.job.is_none() {
-                break;
-            }
-            assert!(Instant::now() < deadline, "comparison did not finish");
-            std::thread::sleep(Duration::from_millis(3));
-        }
-    }
-
-    fn click(compare: &mut Comparison, left: &mut Viewer, ctx: &egui::Context, label: &str) {
-        let output = frame(compare, left, ctx, vec![]);
-        let pos = output
-            .shapes
-            .iter()
-            .find_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() / 2.0),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("missing button {label}"));
-        output.drop_without_applying_deltas();
-        for pressed in [true, false] {
-            frame(
-                compare,
-                left,
-                ctx,
-                vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
-                ],
-            )
-            .drop_without_applying_deltas();
-        }
-    }
-
-    fn key(key: Key, modifiers: Modifiers) -> egui::Event {
-        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
-    }
-
-    #[test]
-    fn diff_uses_one_header_with_layouts_on_the_left_and_the_active_file_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let (before, after) = (dir.path().join("before"), dir.path().join("after"));
-        std::fs::create_dir(&before).unwrap();
-        std::fs::create_dir(&after).unwrap();
-        let (a, b) = (before.join("before.json"), after.join("after.json"));
-        std::fs::write(&a, "{\"a\":1}\n").unwrap();
-        std::fs::write(&b, "{\"a\":2}\n").unwrap();
-        let ctx = egui::Context::default();
-        ctx.enable_accesskit();
-        let mut left = Viewer::new(&ctx);
-        left.follow(target(&a));
-        let mut compare = Comparison::new(&ctx, target(&b));
-        ready(&mut compare, &mut left, &ctx);
-        let mut diff = frame(&mut compare, &mut left, &ctx, vec![]);
-        let normal_ctx = egui::Context::default();
-        let normal = normal_ctx.run_ui(
-            egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 620.0))), ..Default::default() },
-            |ui| {
-                let outer = ui.available_rect_before_wrap();
-                let header = Rect::from_min_size(outer.min, vec2(outer.width(), HEADER_H));
-                left.header(
-                    ui,
-                    header,
-                    &Look { theme: &Theme::light(), focused: true, in_window: true, attached: None, joined: false },
-                    true,
-                    false,
-                    &mut Vec::new(),
-                );
-            },
-        );
-        let labels = |output: &egui::FullOutput| {
-            let mut labels: Vec<_> = output
-                .shapes
-                .iter()
-                .filter_map(|s| match &s.shape {
-                    egui::Shape::Text(t) if ["Text", "Hex", "Format", "Wrap"].contains(&t.galley.text()) => {
-                        let format = &t.galley.job.sections[0].format;
-                        Some((t.pos.x, t.galley.text().to_owned(), format.font_id.clone(), format.color, t.galley.size()))
-                    }
-                    _ => None,
-                })
-                .collect();
-            labels.sort_by(|a, b| a.0.total_cmp(&b.0));
-            labels.into_iter().map(|(_, label, font, color, size)| (label, font, color, size)).collect::<Vec<_>>()
-        };
-        assert_eq!(labels(&diff), labels(&normal), "button order, fonts, colors and label dimensions must match");
-        let text: Vec<_> = diff
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::Text(t) => Some(t.galley.text()),
-                _ => None,
-            })
-            .collect();
-        for absent in ["Image", "Search (/)", "Close"] {
-            assert!(!text.contains(&absent), "{absent} must not appear in a text comparison window");
-        }
-        // Both names, the active one standing out (folders, shortened to
-        // fit, follow them in a window).
-        let name_color = |output: &egui::FullOutput, name: &str| {
-            output.shapes.iter().find_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.text() == name => Some(t.galley.job.sections[0].format.color),
-                _ => None,
-            })
-        };
-        assert_eq!(text.iter().filter(|&&s| s == "before.json").count(), 1);
-        assert_eq!(text.iter().filter(|&&s| s == "after.json").count(), 1);
-        assert!(text.contains(&"↔"));
-        assert_eq!(name_color(&diff, "before.json"), Some(Theme::light().text));
-        assert_eq!(name_color(&diff, "after.json"), Some(Theme::light().muted));
-        let header_id = egui::Id::unique(("xcmd-viewer-header", left.uid));
-        assert!(ctx.read_response(header_id.with("close")).is_none());
-        assert!(ctx.read_response(header_id.with("pop")).is_none());
-        let layout_id = egui::Id::unique(("xcmd-diff-header", left.uid));
-        let side_by_side = ctx.read_response(layout_id.with("side-by-side")).unwrap().rect;
-        let inline = ctx.read_response(layout_id.with("inline")).unwrap().rect;
-        let text_button = ctx.read_response(header_id.with("text")).unwrap().rect;
-        let path = ctx.read_response(egui::Id::unique(("xcmd-diff-names", left.uid))).unwrap().rect;
-        assert!(path.right() < side_by_side.left() && side_by_side.right() < inline.left() && inline.right() < text_button.left());
-        let row_id = egui::Id::unique(("diff-line", left.uid, 0_usize, 0_usize, 0_usize));
-        let row = ctx.read_response(row_id).unwrap().rect;
-        assert_eq!(row.top(), text_button.center().y + HEADER_H / 2.0 + 1.0, "body starts directly below the only header");
-        let tree = diff.platform_output.accesskit_update.take().unwrap();
-        for tip in ["Text (1)", "Hex (2)", "Wrap long lines (W)", "Format JSON, XML, HTML, CSS, JS/JSX or TS/TSX (display only) (F)"] {
-            assert!(tree.nodes.iter().any(|(_, node)| node.label() == Some(tip)), "missing shared tooltip: {tip}");
-        }
-        diff.drop_without_applying_deltas();
-        normal.drop_without_applying_deltas();
-        let switched = frame(&mut compare, &mut left, &ctx, vec![key(Key::Tab, Modifiers::NONE)]);
-        let colors = [name_color(&switched, "before.json"), name_color(&switched, "after.json")];
-        switched.drop_without_applying_deltas();
-        assert_eq!(colors, [Some(Theme::light().muted), Some(Theme::light().text)], "now the right file stands out");
-        assert_eq!(compare.active, 1);
-        assert!(compare.right.enc_button.is_positive(), "encoding uses the active side's ordinary footer button");
-        assert!(compare.right.lang_button.is_positive(), "language uses the active side's ordinary footer button");
-        frame(&mut compare, &mut left, &ctx, vec![key(Key::E, Modifiers::NONE)]).drop_without_applying_deltas();
-        assert!(compare.right.enc_menu.is_some() && left.enc_menu.is_none());
-        frame(&mut compare, &mut left, &ctx, vec![key(Key::Escape, Modifiers::NONE)]).drop_without_applying_deltas();
-        frame(&mut compare, &mut left, &ctx, vec![key(Key::L, Modifiers::NONE), egui::Event::Text("l".into())]).drop_without_applying_deltas();
-        assert!(compare.right.lang_menu.is_some() && left.lang_menu.is_none());
-        assert!(compare.right.lang_query.is_empty(), "the shortcut must not become search text");
-        frame(&mut compare, &mut left, &ctx, vec![egui::Event::Text("no such language".into())]).drop_without_applying_deltas();
-        frame(&mut compare, &mut left, &ctx, vec![key(Key::Enter, Modifiers::NONE)]).drop_without_applying_deltas();
-        assert!(compare.right.lang_menu.is_some(), "no match must not select a language");
-        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
-        frame(&mut compare, &mut left, &ctx, vec![key(Key::A, ctrl), egui::Event::Text("smithy".into())]).drop_without_applying_deltas();
-        assert_eq!(compare.right.lang_query.text(), "smithy");
-        frame(&mut compare, &mut left, &ctx, vec![key(Key::Enter, Modifiers::NONE)]).drop_without_applying_deltas();
-        assert_eq!(compare.right.language.as_deref(), Some("smithy"));
-        frame(&mut compare, &mut left, &ctx, vec![key(Key::L, Modifiers::NONE)]).drop_without_applying_deltas();
-        frame(&mut compare, &mut left, &ctx, vec![egui::Event::Text("c#".into())]).drop_without_applying_deltas();
-        frame(&mut compare, &mut left, &ctx, vec![key(Key::Enter, Modifiers::NONE)]).drop_without_applying_deltas();
-        assert_eq!(compare.right.language.as_deref(), Some("csharp"));
-        let output = frame(&mut compare, &mut left, &ctx, vec![]);
-        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "C# •")));
-        output.drop_without_applying_deltas();
-    }
-
-    #[test]
-    fn language_menu_scrolls_without_moving_the_comparison() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("before.json");
-        let b = dir.path().join("after.json");
-        std::fs::write(&a, "{\"a\":1}\n").unwrap();
-        std::fs::write(&b, "{\"a\":2}\n").unwrap();
-        let ctx = egui::Context::default();
-        let mut left = Viewer::new(&ctx);
-        left.follow(target(&a));
-        let mut compare = Comparison::new(&ctx, target(&b));
-        ready(&mut compare, &mut left, &ctx);
-        frame(&mut compare, &mut left, &ctx, vec![key(Key::L, Modifiers::NONE)]).drop_without_applying_deltas();
-        for _ in 0..3 {
-            frame(&mut compare, &mut left, &ctx, vec![]).drop_without_applying_deltas();
-        }
-        let search = ctx.read_response(egui::Id::unique(("xcmd-viewer-language-search", left.uid))).unwrap().rect;
-        let position = |output: &egui::FullOutput| {
-            output.shapes.iter().find_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.text() == "Automatic" => Some(t.pos.y),
-                _ => None,
-            }).unwrap()
-        };
-        let before = frame(&mut compare, &mut left, &ctx, vec![]);
-        let initial = position(&before);
-        before.drop_without_applying_deltas();
-        let top = compare.top;
-        frame(&mut compare, &mut left, &ctx, vec![
-            egui::Event::PointerMoved(pos2(search.center().x, search.bottom() + 40.0)),
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: vec2(0.0, -180.0),
-                phase: egui::TouchPhase::Move,
-                source: egui::MouseWheelSource::Unknown,
-                modifiers: Modifiers::NONE,
-            },
-        ]).drop_without_applying_deltas();
-        let mut scrolled = initial;
-        for _ in 0..5 {
-            let output = frame(&mut compare, &mut left, &ctx, vec![]);
-            scrolled = position(&output);
-            output.drop_without_applying_deltas();
-        }
-        assert!(scrolled < initial - 20.0, "menu should stay scrolled: {initial} -> {scrolled}");
-        assert_eq!(compare.top, top, "the comparison must not scroll under the menu");
-        frame(&mut compare, &mut left, &ctx, vec![
-            key(Key::PageDown, Modifiers::NONE),
-            key(Key::PageDown, Modifiers::NONE),
-            key(Key::PageDown, Modifiers::NONE),
-            key(Key::PageDown, Modifiers::NONE),
-        ]).drop_without_applying_deltas();
-        let lit = left.lang_menu.unwrap();
-        assert!(lit >= 36, "Page Down should move through the language list");
-        let mut after_keys = scrolled;
-        for _ in 0..5 {
-            let output = frame(&mut compare, &mut left, &ctx, vec![]);
-            after_keys = position(&output);
-            output.drop_without_applying_deltas();
-        }
-        assert!(after_keys < scrolled - 20.0, "keyboard navigation should scroll to the selected language");
-    }
-
-    #[test]
-    fn hex_says_from_which_byte_the_files_differ() {
-        let row = |from: u64, bytes: &[u8]| {
-            let mut text = bytes.iter().map(|b| format!("{b:02X} ")).collect::<String>();
-            text.push_str(&" ".repeat((16 - bytes.len()) * 3));
-            text.push_str(" ....");
-            diff::Line { chars: text.chars().count(), text, pos: Default::default(), from, to: from + bytes.len() as u64, terminated: false, ending: 0 }
-        };
-        let same = [0u8; 16];
-        let mut other = [0u8; 16];
-        other[5] = 7;
-        let diff = Diff::new([vec![row(0, &same), row(16, &same)], vec![row(0, &same), row(16, &other)]]);
-        assert_eq!(first_difference(&diff), Some(21));
-        // One a prefix of the other: from where the shorter one ends.
-        let diff = Diff::new([vec![row(0, &same), row(16, &same[..4])], vec![row(0, &same), row(16, &same)]]);
-        assert_eq!(first_difference(&diff), Some(20));
-        let diff = Diff::new([vec![row(0, &same)], vec![row(0, &same)]]);
-        assert_eq!(first_difference(&diff), None);
-    }
-
-    #[test]
-    fn a_change_at_the_very_start_is_already_in_view() {
-        let dir = tempfile::tempdir().unwrap();
-        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
-        let ctx = egui::Context::default();
-        for (left_text, right_text, expect) in [("x\n1\ny\n", "X\n1\nY\n", Some(1)), ("x\n1\n", "X\n1\n", None)] {
-            std::fs::write(&a, left_text).unwrap();
-            std::fs::write(&b, right_text).unwrap();
-            let mut left = Viewer::new(&ctx);
-            left.follow(target(&a));
-            let mut compare = Comparison::new(&ctx, target(&b));
-            ready(&mut compare, &mut left, &ctx);
-            assert_eq!(compare.changes[0].start, 0);
-            frame(&mut compare, &mut left, &ctx, vec![key(Key::ArrowDown, Modifiers::ALT)]).drop_without_applying_deltas();
-            // The second change, or (with only one) none later.
-            assert_eq!(compare.current.map(|c| c.0), expect);
-            if expect.is_none() {
-                assert_eq!(compare.note.map(|n| n.0), Some("No later change"));
-            }
-        }
-    }
-
-    #[test]
-    fn no_changes_to_go_to_in_the_same_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
-        std::fs::write(&a, "same\n").unwrap();
-        std::fs::write(&b, "same\n").unwrap();
-        let ctx = egui::Context::default();
-        let mut left = Viewer::new(&ctx);
-        left.follow(target(&a));
-        let mut compare = Comparison::new(&ctx, target(&b));
-        ready(&mut compare, &mut left, &ctx);
-        frame(&mut compare, &mut left, &ctx, vec![key(Key::ArrowDown, Modifiers::ALT)]).drop_without_applying_deltas();
-        assert!(compare.changes.is_empty());
-        assert!(compare.note.is_none(), "the bar already says there are no differences");
-    }
-
-    #[test]
-    fn next_and_previous_change() {
-        let dir = tempfile::tempdir().unwrap();
-        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
-        std::fs::write(&a, "1\n2\nx\n4\n5\ny\n7\n").unwrap();
-        std::fs::write(&b, "1\n2\nX\n4\n5\nY\n7\n").unwrap();
-        let ctx = egui::Context::default();
-        let mut left = Viewer::new(&ctx);
-        left.follow(target(&a));
-        let mut compare = Comparison::new(&ctx, target(&b));
-        ready(&mut compare, &mut left, &ctx);
-        let press = |compare: &mut Comparison, left: &mut Viewer, k: Key, m: Modifiers| {
-            frame(compare, left, &ctx, vec![key(k, m)]).drop_without_applying_deltas();
-        };
-        assert_eq!(compare.changes, [2..3, 5..6]);
-        // From the cursor at the top: nothing before it (↑ grayed out).
-        assert_eq!(compare.cursor_row, Some(0));
-        assert!(compare.change_from_here(false).is_none() && compare.change_from_here(true) == Some(0));
-        press(&mut compare, &mut left, Key::ArrowUp, Modifiers::ALT);
-        assert_eq!((compare.current, compare.note.map(|n| n.0)), (None, Some("No earlier change")));
-        // A plain ↑ is the cursor's.
-        compare.note = None;
-        press(&mut compare, &mut left, Key::ArrowUp, Modifiers::NONE);
-        assert!(compare.note.is_none());
-        // Alt+↓: the first change, the cursor on its line (after "1\n2\n").
-        press(&mut compare, &mut left, Key::ArrowDown, Modifiers::ALT);
-        assert_eq!(compare.current.map(|c| c.0), Some(0));
-        assert_eq!(left.caret, 4);
-        // N: the next one; again: there is none.
-        press(&mut compare, &mut left, Key::N, Modifiers::NONE);
-        assert_eq!(compare.current.map(|c| c.0), Some(1));
-        assert_eq!(left.caret, 10);
-        press(&mut compare, &mut left, Key::N, Modifiers::NONE);
-        assert_eq!(compare.current.map(|c| c.0), Some(1));
-        assert_eq!(compare.note.map(|n| n.0), Some("No later change"));
-        // Shift+N and Alt+↑: back.
-        press(&mut compare, &mut left, Key::N, Modifiers::SHIFT);
-        assert_eq!(compare.current.map(|c| c.0), Some(0));
-        press(&mut compare, &mut left, Key::ArrowUp, Modifiers::ALT);
-        assert_eq!(compare.current.map(|c| c.0), Some(0), "no change before the first");
-        assert_eq!(compare.note.map(|n| n.0), Some("No earlier change"));
-        // The cursor moved: from where it is, both ways (after "1\n2\nx\n",
-        // on the line "4" between the changes).
-        left.caret = 6;
-        press(&mut compare, &mut left, Key::ArrowDown, Modifiers::ALT);
-        assert_eq!(compare.current.map(|c| c.0), Some(1));
-        left.caret = 6;
-        press(&mut compare, &mut left, Key::ArrowUp, Modifiers::ALT);
-        assert_eq!(compare.current.map(|c| c.0), Some(0));
-        left.caret = 0;
-        press(&mut compare, &mut left, Key::ArrowDown, Modifiers::ALT);
-        assert_eq!(compare.current.map(|c| c.0), Some(0));
-        // Inline: a removed line and the added one are one change.
-        compare.inline = true;
-        press(&mut compare, &mut left, Key::ArrowDown, Modifiers::ALT);
-        assert_eq!(compare.changes, [2..4, 6..8]);
-        assert_eq!(compare.current.map(|c| c.0), Some(1));
-    }
-
-    #[test]
-    fn ctrl_r_reads_both_files_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
-        std::fs::write(&a, "same\nold\n").unwrap();
-        std::fs::write(&b, "same\nnew\n").unwrap();
-        let ctx = egui::Context::default();
-        let mut left = Viewer::new(&ctx);
-        left.follow(target(&a));
-        let mut compare = Comparison::new(&ctx, target(&b));
-        ready(&mut compare, &mut left, &ctx);
-        let before = left.shown.clone().unwrap();
-        let before_right = compare.right.shown.clone().unwrap();
-        // (Small files may already be read, and shown, in this same frame:
-        // what is checked is what is shown in the end.)
-        frame(&mut compare, &mut left, &ctx, vec![key(Key::R, Modifiers::COMMAND)]).drop_without_applying_deltas();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while left.next.is_some() || compare.right.next.is_some() {
-            frame(&mut compare, &mut left, &ctx, vec![]).drop_without_applying_deltas();
-            assert!(Instant::now() < deadline, "the files were not read again");
-            std::thread::sleep(Duration::from_millis(3));
-        }
-        assert!(!Arc::ptr_eq(&before, left.shown.as_ref().unwrap()), "the left file was read again");
-        assert!(!Arc::ptr_eq(&before_right, compare.right.shown.as_ref().unwrap()), "the right file was read again");
-        ready(&mut compare, &mut left, &ctx);
-        assert_eq!(compare.result.as_ref().unwrap().pairs.len(), 2, "and compared again");
-    }
-
-    #[test]
-    fn ctrl_u_swaps_the_sides() {
-        let dir = tempfile::tempdir().unwrap();
-        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
-        std::fs::write(&a, "same\nold\n").unwrap();
-        std::fs::write(&b, "same\nnew\nmore\n").unwrap();
-        let ctx = egui::Context::default();
-        let mut left = Viewer::new(&ctx);
-        left.follow(target(&a));
-        let mut compare = Comparison::new(&ctx, target(&b));
-        ready(&mut compare, &mut left, &ctx);
-        assert_eq!(compare.result.as_ref().unwrap().lines.each_ref().map(|l| l.len()), [2, 3]);
-        assert_eq!(compare.active, 0);
-        frame(&mut compare, &mut left, &ctx, vec![key(Key::U, Modifiers::COMMAND)]).drop_without_applying_deltas();
-        assert_eq!(left.target(), &target(&b));
-        assert_eq!(compare.right.target(), &target(&a));
-        assert_eq!(compare.active, 1, "the active file stays active");
-        ready(&mut compare, &mut left, &ctx);
-        assert_eq!(compare.result.as_ref().unwrap().lines.each_ref().map(|l| l.len()), [3, 2], "compared again, the other way round");
-    }
-
-    #[test]
-    fn paired_text_controls_compare_formatted_content_wrap_and_copy_originals() {
-        let dir = tempfile::tempdir().unwrap();
-        let (a, b) = (dir.path().join("a.json"), dir.path().join("b.json"));
-        let value = "long text ".repeat(40);
-        let original = format!("{{\"a\":\"{value}\",\"b\":1}}\n");
-        std::fs::write(&a, &original).unwrap();
-        std::fs::write(&b, format!("{{\n  \"a\":\"{value}\",\n  \"b\":1\n}}\n")).unwrap();
-        let ctx = egui::Context::default();
-        let mut left = Viewer::new(&ctx);
-        left.follow(target(&a));
-        let mut compare = Comparison::new(&ctx, target(&b));
-        ready(&mut compare, &mut left, &ctx);
-        assert!(compare.changed > 0);
-        click(&mut compare, &mut left, &ctx, "Format");
-        ready(&mut compare, &mut left, &ctx);
-        assert!(left.format && compare.right.format);
-        assert_eq!(compare.changed, 0, "formatting-only differences must disappear");
-        frame(&mut compare, &mut left, &ctx, vec![key(Key::ArrowRight, Modifiers::NONE); 200]).drop_without_applying_deltas();
-        assert!(compare.hscroll > 0, "keyboard navigation must reveal the caret on long unwrapped lines");
-        click(&mut compare, &mut left, &ctx, "Wrap");
-        assert!(left.wrap && compare.right.wrap);
-        assert!(compare.starts.last().unwrap() > &(compare.rows.len() as u64));
-        click(&mut compare, &mut left, &ctx, "Inline");
-        assert!(compare.inline);
-        assert_eq!(compare.rows.len(), compare.result.as_ref().unwrap().pairs.len());
-        let command = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
-        frame(&mut compare, &mut left, &ctx, vec![key(Key::A, command)]).drop_without_applying_deltas();
-        frame(&mut compare, &mut left, &ctx, vec![egui::Event::Copy]).drop_without_applying_deltas();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let output = frame(&mut compare, &mut left, &ctx, vec![]);
-            let copied = output.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == &original));
-            output.drop_without_applying_deltas();
-            if copied {
-                break;
-            }
-            assert!(Instant::now() < deadline, "copy must return the original source");
-            std::thread::sleep(Duration::from_millis(3));
-        }
-        frame(&mut compare, &mut left, &ctx, vec![egui::Event::Text("/".into()), egui::Event::Text("long".into())])
-            .drop_without_applying_deltas();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            frame(&mut compare, &mut left, &ctx, vec![]).drop_without_applying_deltas();
-            if left.current_match().is_some() {
-                break;
-            }
-            assert!(Instant::now() < deadline, "search must find original source bytes");
-            std::thread::sleep(Duration::from_millis(3));
-        }
-        left.close_find();
-        click(&mut compare, &mut left, &ctx, "Hex");
-        ready(&mut compare, &mut left, &ctx);
-        assert_eq!((left.mode, compare.right.mode), (Mode::Hex, Mode::Hex));
-        assert!(compare.inline && compare.changed > 0);
-        assert!(compare.result.as_ref().unwrap().lines[0][0].text.starts_with("7B 22 61"));
-        click(&mut compare, &mut left, &ctx, "Side by side");
-        assert!(!compare.inline);
-        assert_eq!(std::fs::read_to_string(a).unwrap(), original);
-    }
-
-    #[test]
-    fn image_pairs_remain_side_by_side_and_can_switch_back_to_text() {
-        let dir = tempfile::tempdir().unwrap();
-        let (a, b) = (dir.path().join("a.png"), dir.path().join("b.png"));
-        for path in [&a, &b] {
-            image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])).save(path).unwrap();
-        }
-        let ctx = egui::Context::default();
-        let mut left = Viewer::new(&ctx);
-        left.follow(target(&a));
-        let mut compare = Comparison::new(&ctx, target(&b));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            frame(&mut compare, &mut left, &ctx, vec![]).drop_without_applying_deltas();
-            if matches!(left.picture, Some(Picture::Ready(_))) && matches!(compare.right.picture, Some(Picture::Ready(_))) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "both images must decode");
-            std::thread::sleep(Duration::from_millis(3));
-        }
-        assert_eq!((left.mode, compare.right.mode), (Mode::Image, Mode::Image));
-        click(&mut compare, &mut left, &ctx, "Inline");
-        assert!(!compare.inline, "inline is disabled for images");
-        click(&mut compare, &mut left, &ctx, "Text");
-        ready(&mut compare, &mut left, &ctx);
-        assert_eq!((left.mode, compare.right.mode), (Mode::Text, Mode::Text));
-        assert_eq!(compare.changed, 0);
-        click(&mut compare, &mut left, &ctx, "Inline");
-        assert!(compare.inline);
-        click(&mut compare, &mut left, &ctx, "Image");
-        assert_eq!((left.mode, compare.right.mode), (Mode::Image, Mode::Image));
-        assert!(!compare.inline, "image mode must show the side-by-side layout as selected");
-    }
-
-    #[test]
-    fn remote_pairs_refresh_when_the_local_side_changes() {
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
-        command.env("XCMD_TEST_PLUGIN", "remote");
-        let host = Arc::new(PluginHost::spawn(command, Arc::new(|| {})).unwrap());
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("hello.txt");
-        std::fs::write(&path, "hello\n").unwrap();
-        let ctx = egui::Context::default();
-        let mut left = Viewer::new(&ctx);
-        left.follow(target(&path));
-        let mut compare =
-            Comparison::new(&ctx, Target::RemoteFile { path: "/notes.txt".into(), name: "notes.txt".into(), host: RemoteHost(host) });
-        ready(&mut compare, &mut left, &ctx);
-        assert_eq!(compare.changed, 0);
-        std::fs::write(&path, "changed\n").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
-            frame(&mut compare, &mut left, &ctx, vec![]).drop_without_applying_deltas();
-            assert!(compare.error.is_none(), "{:?}", compare.error);
-            if compare.result.is_some() && compare.changed > 0 {
-                break;
-            }
-            assert!(Instant::now() < deadline, "changed files must rebuild their comparison");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(compare.result.as_ref().unwrap().lines[0][0].text, "changed");
-    }
-
-    #[test]
-    fn selecting_inline_additions_copies_from_the_correct_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let (a, b) = (dir.path().join("old.txt"), dir.path().join("new.txt"));
-        std::fs::write(&a, "same\nold\n").unwrap();
-        std::fs::write(&b, "same\nnew\n").unwrap();
-        let ctx = egui::Context::default();
-        let mut left = Viewer::new(&ctx);
-        left.follow(target(&a));
-        let mut compare = Comparison::new(&ctx, target(&b));
-        ready(&mut compare, &mut left, &ctx);
-        click(&mut compare, &mut left, &ctx, "Inline");
-        let row = compare.rows.iter().position(|p| p.sides == [None, Some(1)]).unwrap();
-        let id = egui::Id::unique(("diff-line", left.uid, 1_usize, row, 0_usize));
-        let rect = ctx.read_response(id).expect("inline added row").rect;
-        let font = FontId::monospace(FONT_SIZE);
-        let char_w = ctx.fonts_mut(|f| f.layout_no_wrap("0".into(), font, Color32::WHITE)).size().x;
-        let pos = pos2(rect.left() + PAD + 3.0 * char_w, rect.center().y);
-        for pressed in [true, false] {
-            frame(
-                &mut compare,
-                &mut left,
-                &ctx,
-                vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
-                ],
-            )
-            .drop_without_applying_deltas();
-        }
-        assert_eq!(compare.active, 1);
-        assert_eq!(compare.right.caret, 5);
-        frame(&mut compare, &mut left, &ctx, vec![key(Key::ArrowRight, Modifiers::SHIFT)]).drop_without_applying_deltas();
-        assert_eq!(compare.right.selection(), (5, 6));
-        frame(&mut compare, &mut left, &ctx, vec![egui::Event::Copy]).drop_without_applying_deltas();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let output = frame(&mut compare, &mut left, &ctx, vec![]);
-            let copied = output.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "n"));
-            output.drop_without_applying_deltas();
-            if copied {
-                break;
-            }
-            assert!(Instant::now() < deadline, "copy must use the right file, not the left replacement");
-            std::thread::sleep(Duration::from_millis(3));
-        }
-    }
-
-    #[test]
-    fn one_sided_files_are_added_but_unreadable_files_are_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("only.txt");
-        std::fs::write(&path, "only on right\n").unwrap();
-        let ctx = egui::Context::default();
-        let mut left = Viewer::new(&ctx);
-        let mut compare = Comparison::new(&ctx, target(&path));
-        ready(&mut compare, &mut left, &ctx);
-        assert_eq!(compare.active, 1);
-        assert_eq!(compare.result.as_ref().unwrap().pairs[0].sides, [None, Some(0)]);
-        compare.right.follow(target(&dir.path().join("missing.txt")));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            frame(&mut compare, &mut left, &ctx, vec![]).drop_without_applying_deltas();
-            if compare.error.is_some() {
-                break;
-            }
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(3));
-        }
-        assert!(compare.result.is_none(), "read errors must not become an empty side");
-    }
-}
 impl Comparison {
     fn start(&mut self, left: &Viewer, keys: [Option<SourceKey>; 2], ctx: &egui::Context) {
         let key = (left.mode, keys.clone(), self.opts);
@@ -1354,13 +747,13 @@ impl Comparison {
                 pieces.push((folders[side].clone(), folder_font.clone(), theme.muted, true, side));
             }
         };
-        for side in 0..2 {
+        for (side, name) in names.iter().enumerate() {
             if side == 1 && !(same && one_folder) {
                 pieces.push(("↔".to_owned(), name_font.clone(), theme.muted, false, 2));
             }
             if !(same && side == 1) {
                 let color = if same { theme.text } else { name_color(side) };
-                pieces.push((names[side].clone(), name_font.clone(), color, false, side));
+                pieces.push((name.clone(), name_font.clone(), color, false, side));
             }
             if !one_folder || side == 1 {
                 folder(side, &mut pieces);
@@ -1981,9 +1374,9 @@ impl Comparison {
                 let byte = line.from + if col < 49 { col / 3 } else { col - 49 } as u64;
                 let x = at.x + (col - start) as f32 * char_w;
                 if byte >= from && byte < to && byte < line.to {
-                    theme.text_band(&painter, Rect::from_min_size(pos2(x, at.y), vec2(char_w, LINE_H)), 0.0, color);
+                    theme.text_band(painter, Rect::from_min_size(pos2(x, at.y), vec2(char_w, LINE_H)), 0.0, color);
                 } else if current.is_some_and(|(a, b)| byte >= a && byte < b) {
-                    theme.text_band(&painter, Rect::from_min_size(pos2(x, at.y), vec2(char_w, LINE_H)), 0.0, mark_color(theme));
+                    theme.text_band(painter, Rect::from_min_size(pos2(x, at.y), vec2(char_w, LINE_H)), 0.0, mark_color(theme));
                 }
             }
             let piece: String = line.text.chars().skip(start).take(columns).collect();
@@ -2012,7 +1405,7 @@ impl Comparison {
                             let first = index(a).max(begin);
                             let last = index(b).min(end);
                             if first < last {
-                                theme.text_band(&painter, Rect::from_min_max(pos2(x(first), at.y), pos2(x(last), at.y + LINE_H)), 0.0, color);
+                                theme.text_band(painter, Rect::from_min_max(pos2(x(first), at.y), pos2(x(last), at.y + LINE_H)), 0.0, color);
                             }
                         };
                         for (a, b) in viewer.marks(doc, line.from, line.to.saturating_sub(line.from)) {
@@ -2048,5 +1441,612 @@ impl Comparison {
         }
         let piece: String = line.text.chars().skip(start).take(columns).collect();
         painter.text(at + vec2(0.0, TEXT_MID), Align2::LEFT_CENTER, piece, font.clone(), theme.text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(path: &std::path::Path) -> Target {
+        Target::File { path: path.to_string_lossy().into_owned(), name: path.file_name().unwrap().to_string_lossy().into_owned() }
+    }
+
+    fn frame(compare: &mut Comparison, left: &mut Viewer, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        ctx.run_ui(
+            egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 620.0))), events, ..Default::default() },
+            |ui| {
+                ui.input_mut(|i| i.events.retain(|e| compare.input(left, e).is_none()));
+                compare.show(left, ui, &Theme::light());
+            },
+        )
+    }
+
+    fn ready(compare: &mut Comparison, left: &mut Viewer, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            frame(compare, left, ctx, vec![]).drop_without_applying_deltas();
+            assert!(compare.error.is_none(), "{:?}", compare.error);
+            if compare.result.is_some() && compare.job.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "comparison did not finish");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    fn click(compare: &mut Comparison, left: &mut Viewer, ctx: &egui::Context, label: &str) {
+        let output = frame(compare, left, ctx, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() / 2.0),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing button {label}"));
+        output.drop_without_applying_deltas();
+        for pressed in [true, false] {
+            frame(
+                compare,
+                left,
+                ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+                ],
+            )
+            .drop_without_applying_deltas();
+        }
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    #[test]
+    fn diff_uses_one_header_with_layouts_on_the_left_and_the_active_file_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (before, after) = (dir.path().join("before"), dir.path().join("after"));
+        std::fs::create_dir(&before).unwrap();
+        std::fs::create_dir(&after).unwrap();
+        let (a, b) = (before.join("before.json"), after.join("after.json"));
+        std::fs::write(&a, "{\"a\":1}\n").unwrap();
+        std::fs::write(&b, "{\"a\":2}\n").unwrap();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut left = Viewer::new(&ctx);
+        left.follow(target(&a));
+        let mut compare = Comparison::new(&ctx, target(&b));
+        ready(&mut compare, &mut left, &ctx);
+        let mut diff = frame(&mut compare, &mut left, &ctx, vec![]);
+        let normal_ctx = egui::Context::default();
+        let normal = normal_ctx.run_ui(
+            egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 620.0))), ..Default::default() },
+            |ui| {
+                let outer = ui.available_rect_before_wrap();
+                let header = Rect::from_min_size(outer.min, vec2(outer.width(), HEADER_H));
+                left.header(
+                    ui,
+                    header,
+                    &Look { theme: &Theme::light(), focused: true, in_window: true, attached: None, joined: false },
+                    true,
+                    false,
+                    &mut Vec::new(),
+                );
+            },
+        );
+        let labels = |output: &egui::FullOutput| {
+            let mut labels: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if ["Text", "Hex", "Format", "Wrap"].contains(&t.galley.text()) => {
+                        let format = &t.galley.job.sections[0].format;
+                        Some((t.pos.x, t.galley.text().to_owned(), format.font_id.clone(), format.color, t.galley.size()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            labels.sort_by(|a, b| a.0.total_cmp(&b.0));
+            labels.into_iter().map(|(_, label, font, color, size)| (label, font, color, size)).collect::<Vec<_>>()
+        };
+        assert_eq!(labels(&diff), labels(&normal), "button order, fonts, colors and label dimensions must match");
+        let text: Vec<_> = diff
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        for absent in ["Image", "Search (/)", "Close"] {
+            assert!(!text.contains(&absent), "{absent} must not appear in a text comparison window");
+        }
+        // Both names, the active one standing out (folders, shortened to
+        // fit, follow them in a window).
+        let name_color = |output: &egui::FullOutput, name: &str| {
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == name => Some(t.galley.job.sections[0].format.color),
+                _ => None,
+            })
+        };
+        assert_eq!(text.iter().filter(|&&s| s == "before.json").count(), 1);
+        assert_eq!(text.iter().filter(|&&s| s == "after.json").count(), 1);
+        assert!(text.contains(&"↔"));
+        assert_eq!(name_color(&diff, "before.json"), Some(Theme::light().text));
+        assert_eq!(name_color(&diff, "after.json"), Some(Theme::light().muted));
+        let header_id = egui::Id::unique(("xcmd-viewer-header", left.uid));
+        assert!(ctx.read_response(header_id.with("close")).is_none());
+        assert!(ctx.read_response(header_id.with("pop")).is_none());
+        let layout_id = egui::Id::unique(("xcmd-diff-header", left.uid));
+        let side_by_side = ctx.read_response(layout_id.with("side-by-side")).unwrap().rect;
+        let inline = ctx.read_response(layout_id.with("inline")).unwrap().rect;
+        let text_button = ctx.read_response(header_id.with("text")).unwrap().rect;
+        let path = ctx.read_response(egui::Id::unique(("xcmd-diff-names", left.uid))).unwrap().rect;
+        assert!(path.right() < side_by_side.left() && side_by_side.right() < inline.left() && inline.right() < text_button.left());
+        let row_id = egui::Id::unique(("diff-line", left.uid, 0_usize, 0_usize, 0_usize));
+        let row = ctx.read_response(row_id).unwrap().rect;
+        assert_eq!(row.top(), text_button.center().y + HEADER_H / 2.0 + 1.0, "body starts directly below the only header");
+        let tree = diff.platform_output.accesskit_update.take().unwrap();
+        for tip in ["Text (1)", "Hex (2)", "Wrap long lines (W)", "Format JSON, XML, HTML, CSS, JS/JSX or TS/TSX (display only) (F)"] {
+            assert!(tree.nodes.iter().any(|(_, node)| node.label() == Some(tip)), "missing shared tooltip: {tip}");
+        }
+        diff.drop_without_applying_deltas();
+        normal.drop_without_applying_deltas();
+        let switched = frame(&mut compare, &mut left, &ctx, vec![key(Key::Tab, Modifiers::NONE)]);
+        let colors = [name_color(&switched, "before.json"), name_color(&switched, "after.json")];
+        switched.drop_without_applying_deltas();
+        assert_eq!(colors, [Some(Theme::light().muted), Some(Theme::light().text)], "now the right file stands out");
+        assert_eq!(compare.active, 1);
+        assert!(compare.right.enc_button.is_positive(), "encoding uses the active side's ordinary footer button");
+        assert!(compare.right.lang_button.is_positive(), "language uses the active side's ordinary footer button");
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::E, Modifiers::NONE)]).drop_without_applying_deltas();
+        assert!(compare.right.enc_menu.is_some() && left.enc_menu.is_none());
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::Escape, Modifiers::NONE)]).drop_without_applying_deltas();
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::L, Modifiers::NONE), egui::Event::Text("l".into())]).drop_without_applying_deltas();
+        assert!(compare.right.lang_menu.is_some() && left.lang_menu.is_none());
+        assert!(compare.right.lang_query.is_empty(), "the shortcut must not become search text");
+        frame(&mut compare, &mut left, &ctx, vec![egui::Event::Text("no such language".into())]).drop_without_applying_deltas();
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::Enter, Modifiers::NONE)]).drop_without_applying_deltas();
+        assert!(compare.right.lang_menu.is_some(), "no match must not select a language");
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::A, ctrl), egui::Event::Text("smithy".into())]).drop_without_applying_deltas();
+        assert_eq!(compare.right.lang_query.text(), "smithy");
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::Enter, Modifiers::NONE)]).drop_without_applying_deltas();
+        assert_eq!(compare.right.language.as_deref(), Some("smithy"));
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::L, Modifiers::NONE)]).drop_without_applying_deltas();
+        frame(&mut compare, &mut left, &ctx, vec![egui::Event::Text("c#".into())]).drop_without_applying_deltas();
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::Enter, Modifiers::NONE)]).drop_without_applying_deltas();
+        assert_eq!(compare.right.language.as_deref(), Some("csharp"));
+        let output = frame(&mut compare, &mut left, &ctx, vec![]);
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "C# •")));
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn language_menu_scrolls_without_moving_the_comparison() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("before.json");
+        let b = dir.path().join("after.json");
+        std::fs::write(&a, "{\"a\":1}\n").unwrap();
+        std::fs::write(&b, "{\"a\":2}\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut left = Viewer::new(&ctx);
+        left.follow(target(&a));
+        let mut compare = Comparison::new(&ctx, target(&b));
+        ready(&mut compare, &mut left, &ctx);
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::L, Modifiers::NONE)]).drop_without_applying_deltas();
+        for _ in 0..3 {
+            frame(&mut compare, &mut left, &ctx, vec![]).drop_without_applying_deltas();
+        }
+        let search = ctx.read_response(egui::Id::unique(("xcmd-viewer-language-search", left.uid))).unwrap().rect;
+        let position = |output: &egui::FullOutput| {
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Automatic" => Some(t.pos.y),
+                _ => None,
+            }).unwrap()
+        };
+        let before = frame(&mut compare, &mut left, &ctx, vec![]);
+        let initial = position(&before);
+        before.drop_without_applying_deltas();
+        let top = compare.top;
+        frame(&mut compare, &mut left, &ctx, vec![
+            egui::Event::PointerMoved(pos2(search.center().x, search.bottom() + 40.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -180.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]).drop_without_applying_deltas();
+        let mut scrolled = initial;
+        for _ in 0..5 {
+            let output = frame(&mut compare, &mut left, &ctx, vec![]);
+            scrolled = position(&output);
+            output.drop_without_applying_deltas();
+        }
+        assert!(scrolled < initial - 20.0, "menu should stay scrolled: {initial} -> {scrolled}");
+        assert_eq!(compare.top, top, "the comparison must not scroll under the menu");
+        frame(&mut compare, &mut left, &ctx, vec![
+            key(Key::PageDown, Modifiers::NONE),
+            key(Key::PageDown, Modifiers::NONE),
+            key(Key::PageDown, Modifiers::NONE),
+            key(Key::PageDown, Modifiers::NONE),
+        ]).drop_without_applying_deltas();
+        let lit = left.lang_menu.unwrap();
+        assert!(lit >= 36, "Page Down should move through the language list");
+        let mut after_keys = scrolled;
+        for _ in 0..5 {
+            let output = frame(&mut compare, &mut left, &ctx, vec![]);
+            after_keys = position(&output);
+            output.drop_without_applying_deltas();
+        }
+        assert!(after_keys < scrolled - 20.0, "keyboard navigation should scroll to the selected language");
+    }
+
+    #[test]
+    fn hex_says_from_which_byte_the_files_differ() {
+        let row = |from: u64, bytes: &[u8]| {
+            let mut text = bytes.iter().map(|b| format!("{b:02X} ")).collect::<String>();
+            text.push_str(&" ".repeat((16 - bytes.len()) * 3));
+            text.push_str(" ....");
+            diff::Line { chars: text.chars().count(), text, pos: Default::default(), from, to: from + bytes.len() as u64, terminated: false, ending: 0 }
+        };
+        let same = [0u8; 16];
+        let mut other = [0u8; 16];
+        other[5] = 7;
+        let diff = Diff::new([vec![row(0, &same), row(16, &same)], vec![row(0, &same), row(16, &other)]]);
+        assert_eq!(first_difference(&diff), Some(21));
+        // One a prefix of the other: from where the shorter one ends.
+        let diff = Diff::new([vec![row(0, &same), row(16, &same[..4])], vec![row(0, &same), row(16, &same)]]);
+        assert_eq!(first_difference(&diff), Some(20));
+        let diff = Diff::new([vec![row(0, &same)], vec![row(0, &same)]]);
+        assert_eq!(first_difference(&diff), None);
+    }
+
+    #[test]
+    fn a_change_at_the_very_start_is_already_in_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        let ctx = egui::Context::default();
+        for (left_text, right_text, expect) in [("x\n1\ny\n", "X\n1\nY\n", Some(1)), ("x\n1\n", "X\n1\n", None)] {
+            std::fs::write(&a, left_text).unwrap();
+            std::fs::write(&b, right_text).unwrap();
+            let mut left = Viewer::new(&ctx);
+            left.follow(target(&a));
+            let mut compare = Comparison::new(&ctx, target(&b));
+            ready(&mut compare, &mut left, &ctx);
+            assert_eq!(compare.changes[0].start, 0);
+            frame(&mut compare, &mut left, &ctx, vec![key(Key::ArrowDown, Modifiers::ALT)]).drop_without_applying_deltas();
+            // The second change, or (with only one) none later.
+            assert_eq!(compare.current.map(|c| c.0), expect);
+            if expect.is_none() {
+                assert_eq!(compare.note.map(|n| n.0), Some("No later change"));
+            }
+        }
+    }
+
+    #[test]
+    fn no_changes_to_go_to_in_the_same_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        std::fs::write(&a, "same\n").unwrap();
+        std::fs::write(&b, "same\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut left = Viewer::new(&ctx);
+        left.follow(target(&a));
+        let mut compare = Comparison::new(&ctx, target(&b));
+        ready(&mut compare, &mut left, &ctx);
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::ArrowDown, Modifiers::ALT)]).drop_without_applying_deltas();
+        assert!(compare.changes.is_empty());
+        assert!(compare.note.is_none(), "the bar already says there are no differences");
+    }
+
+    #[test]
+    fn next_and_previous_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        std::fs::write(&a, "1\n2\nx\n4\n5\ny\n7\n").unwrap();
+        std::fs::write(&b, "1\n2\nX\n4\n5\nY\n7\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut left = Viewer::new(&ctx);
+        left.follow(target(&a));
+        let mut compare = Comparison::new(&ctx, target(&b));
+        ready(&mut compare, &mut left, &ctx);
+        let press = |compare: &mut Comparison, left: &mut Viewer, k: Key, m: Modifiers| {
+            frame(compare, left, &ctx, vec![key(k, m)]).drop_without_applying_deltas();
+        };
+        assert_eq!(compare.changes, [2..3, 5..6]);
+        // From the cursor at the top: nothing before it (↑ grayed out).
+        assert_eq!(compare.cursor_row, Some(0));
+        assert!(compare.change_from_here(false).is_none() && compare.change_from_here(true) == Some(0));
+        press(&mut compare, &mut left, Key::ArrowUp, Modifiers::ALT);
+        assert_eq!((compare.current, compare.note.map(|n| n.0)), (None, Some("No earlier change")));
+        // A plain ↑ is the cursor's.
+        compare.note = None;
+        press(&mut compare, &mut left, Key::ArrowUp, Modifiers::NONE);
+        assert!(compare.note.is_none());
+        // Alt+↓: the first change, the cursor on its line (after "1\n2\n").
+        press(&mut compare, &mut left, Key::ArrowDown, Modifiers::ALT);
+        assert_eq!(compare.current.map(|c| c.0), Some(0));
+        assert_eq!(left.caret, 4);
+        // N: the next one; again: there is none.
+        press(&mut compare, &mut left, Key::N, Modifiers::NONE);
+        assert_eq!(compare.current.map(|c| c.0), Some(1));
+        assert_eq!(left.caret, 10);
+        press(&mut compare, &mut left, Key::N, Modifiers::NONE);
+        assert_eq!(compare.current.map(|c| c.0), Some(1));
+        assert_eq!(compare.note.map(|n| n.0), Some("No later change"));
+        // Shift+N and Alt+↑: back.
+        press(&mut compare, &mut left, Key::N, Modifiers::SHIFT);
+        assert_eq!(compare.current.map(|c| c.0), Some(0));
+        press(&mut compare, &mut left, Key::ArrowUp, Modifiers::ALT);
+        assert_eq!(compare.current.map(|c| c.0), Some(0), "no change before the first");
+        assert_eq!(compare.note.map(|n| n.0), Some("No earlier change"));
+        // The cursor moved: from where it is, both ways (after "1\n2\nx\n",
+        // on the line "4" between the changes).
+        left.caret = 6;
+        press(&mut compare, &mut left, Key::ArrowDown, Modifiers::ALT);
+        assert_eq!(compare.current.map(|c| c.0), Some(1));
+        left.caret = 6;
+        press(&mut compare, &mut left, Key::ArrowUp, Modifiers::ALT);
+        assert_eq!(compare.current.map(|c| c.0), Some(0));
+        left.caret = 0;
+        press(&mut compare, &mut left, Key::ArrowDown, Modifiers::ALT);
+        assert_eq!(compare.current.map(|c| c.0), Some(0));
+        // Inline: a removed line and the added one are one change.
+        compare.inline = true;
+        press(&mut compare, &mut left, Key::ArrowDown, Modifiers::ALT);
+        assert_eq!(compare.changes, [2..4, 6..8]);
+        assert_eq!(compare.current.map(|c| c.0), Some(1));
+    }
+
+    #[test]
+    fn ctrl_r_reads_both_files_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        std::fs::write(&a, "same\nold\n").unwrap();
+        std::fs::write(&b, "same\nnew\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut left = Viewer::new(&ctx);
+        left.follow(target(&a));
+        let mut compare = Comparison::new(&ctx, target(&b));
+        ready(&mut compare, &mut left, &ctx);
+        let before = left.shown.clone().unwrap();
+        let before_right = compare.right.shown.clone().unwrap();
+        // (Small files may already be read, and shown, in this same frame:
+        // what is checked is what is shown in the end.)
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::R, Modifiers::COMMAND)]).drop_without_applying_deltas();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while left.next.is_some() || compare.right.next.is_some() {
+            frame(&mut compare, &mut left, &ctx, vec![]).drop_without_applying_deltas();
+            assert!(Instant::now() < deadline, "the files were not read again");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert!(!Arc::ptr_eq(&before, left.shown.as_ref().unwrap()), "the left file was read again");
+        assert!(!Arc::ptr_eq(&before_right, compare.right.shown.as_ref().unwrap()), "the right file was read again");
+        ready(&mut compare, &mut left, &ctx);
+        assert_eq!(compare.result.as_ref().unwrap().pairs.len(), 2, "and compared again");
+    }
+
+    #[test]
+    fn ctrl_u_swaps_the_sides() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        std::fs::write(&a, "same\nold\n").unwrap();
+        std::fs::write(&b, "same\nnew\nmore\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut left = Viewer::new(&ctx);
+        left.follow(target(&a));
+        let mut compare = Comparison::new(&ctx, target(&b));
+        ready(&mut compare, &mut left, &ctx);
+        assert_eq!(compare.result.as_ref().unwrap().lines.each_ref().map(|l| l.len()), [2, 3]);
+        assert_eq!(compare.active, 0);
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::U, Modifiers::COMMAND)]).drop_without_applying_deltas();
+        assert_eq!(left.target(), &target(&b));
+        assert_eq!(compare.right.target(), &target(&a));
+        assert_eq!(compare.active, 1, "the active file stays active");
+        ready(&mut compare, &mut left, &ctx);
+        assert_eq!(compare.result.as_ref().unwrap().lines.each_ref().map(|l| l.len()), [3, 2], "compared again, the other way round");
+    }
+
+    #[test]
+    fn paired_text_controls_compare_formatted_content_wrap_and_copy_originals() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.json"), dir.path().join("b.json"));
+        let value = "long text ".repeat(40);
+        let original = format!("{{\"a\":\"{value}\",\"b\":1}}\n");
+        std::fs::write(&a, &original).unwrap();
+        std::fs::write(&b, format!("{{\n  \"a\":\"{value}\",\n  \"b\":1\n}}\n")).unwrap();
+        let ctx = egui::Context::default();
+        let mut left = Viewer::new(&ctx);
+        left.follow(target(&a));
+        let mut compare = Comparison::new(&ctx, target(&b));
+        ready(&mut compare, &mut left, &ctx);
+        assert!(compare.changed > 0);
+        click(&mut compare, &mut left, &ctx, "Format");
+        ready(&mut compare, &mut left, &ctx);
+        assert!(left.format && compare.right.format);
+        assert_eq!(compare.changed, 0, "formatting-only differences must disappear");
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::ArrowRight, Modifiers::NONE); 200]).drop_without_applying_deltas();
+        assert!(compare.hscroll > 0, "keyboard navigation must reveal the caret on long unwrapped lines");
+        click(&mut compare, &mut left, &ctx, "Wrap");
+        assert!(left.wrap && compare.right.wrap);
+        assert!(compare.starts.last().unwrap() > &(compare.rows.len() as u64));
+        click(&mut compare, &mut left, &ctx, "Inline");
+        assert!(compare.inline);
+        assert_eq!(compare.rows.len(), compare.result.as_ref().unwrap().pairs.len());
+        let command = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::A, command)]).drop_without_applying_deltas();
+        frame(&mut compare, &mut left, &ctx, vec![egui::Event::Copy]).drop_without_applying_deltas();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let output = frame(&mut compare, &mut left, &ctx, vec![]);
+            let copied = output.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == &original));
+            output.drop_without_applying_deltas();
+            if copied {
+                break;
+            }
+            assert!(Instant::now() < deadline, "copy must return the original source");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        frame(&mut compare, &mut left, &ctx, vec![egui::Event::Text("/".into()), egui::Event::Text("long".into())])
+            .drop_without_applying_deltas();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            frame(&mut compare, &mut left, &ctx, vec![]).drop_without_applying_deltas();
+            if left.current_match().is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "search must find original source bytes");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        left.close_find();
+        click(&mut compare, &mut left, &ctx, "Hex");
+        ready(&mut compare, &mut left, &ctx);
+        assert_eq!((left.mode, compare.right.mode), (Mode::Hex, Mode::Hex));
+        assert!(compare.inline && compare.changed > 0);
+        assert!(compare.result.as_ref().unwrap().lines[0][0].text.starts_with("7B 22 61"));
+        click(&mut compare, &mut left, &ctx, "Side by side");
+        assert!(!compare.inline);
+        assert_eq!(std::fs::read_to_string(a).unwrap(), original);
+    }
+
+    #[test]
+    fn image_pairs_remain_side_by_side_and_can_switch_back_to_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.png"), dir.path().join("b.png"));
+        for path in [&a, &b] {
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])).save(path).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut left = Viewer::new(&ctx);
+        left.follow(target(&a));
+        let mut compare = Comparison::new(&ctx, target(&b));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            frame(&mut compare, &mut left, &ctx, vec![]).drop_without_applying_deltas();
+            if matches!(left.picture, Some(Picture::Ready(_))) && matches!(compare.right.picture, Some(Picture::Ready(_))) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "both images must decode");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert_eq!((left.mode, compare.right.mode), (Mode::Image, Mode::Image));
+        click(&mut compare, &mut left, &ctx, "Inline");
+        assert!(!compare.inline, "inline is disabled for images");
+        click(&mut compare, &mut left, &ctx, "Text");
+        ready(&mut compare, &mut left, &ctx);
+        assert_eq!((left.mode, compare.right.mode), (Mode::Text, Mode::Text));
+        assert_eq!(compare.changed, 0);
+        click(&mut compare, &mut left, &ctx, "Inline");
+        assert!(compare.inline);
+        click(&mut compare, &mut left, &ctx, "Image");
+        assert_eq!((left.mode, compare.right.mode), (Mode::Image, Mode::Image));
+        assert!(!compare.inline, "image mode must show the side-by-side layout as selected");
+    }
+
+    #[test]
+    fn remote_pairs_refresh_when_the_local_side_changes() {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
+        command.env("XCMD_TEST_PLUGIN", "remote");
+        let host = Arc::new(PluginHost::spawn(command, Arc::new(|| {})).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hello.txt");
+        std::fs::write(&path, "hello\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut left = Viewer::new(&ctx);
+        left.follow(target(&path));
+        let mut compare =
+            Comparison::new(&ctx, Target::RemoteFile { path: "/notes.txt".into(), name: "notes.txt".into(), host: RemoteHost(host) });
+        ready(&mut compare, &mut left, &ctx);
+        assert_eq!(compare.changed, 0);
+        std::fs::write(&path, "changed\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            frame(&mut compare, &mut left, &ctx, vec![]).drop_without_applying_deltas();
+            assert!(compare.error.is_none(), "{:?}", compare.error);
+            if compare.result.is_some() && compare.changed > 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "changed files must rebuild their comparison");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(compare.result.as_ref().unwrap().lines[0][0].text, "changed");
+    }
+
+    #[test]
+    fn selecting_inline_additions_copies_from_the_correct_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("old.txt"), dir.path().join("new.txt"));
+        std::fs::write(&a, "same\nold\n").unwrap();
+        std::fs::write(&b, "same\nnew\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut left = Viewer::new(&ctx);
+        left.follow(target(&a));
+        let mut compare = Comparison::new(&ctx, target(&b));
+        ready(&mut compare, &mut left, &ctx);
+        click(&mut compare, &mut left, &ctx, "Inline");
+        let row = compare.rows.iter().position(|p| p.sides == [None, Some(1)]).unwrap();
+        let id = egui::Id::unique(("diff-line", left.uid, 1_usize, row, 0_usize));
+        let rect = ctx.read_response(id).expect("inline added row").rect;
+        let font = FontId::monospace(FONT_SIZE);
+        let char_w = ctx.fonts_mut(|f| f.layout_no_wrap("0".into(), font, Color32::WHITE)).size().x;
+        let pos = pos2(rect.left() + PAD + 3.0 * char_w, rect.center().y);
+        for pressed in [true, false] {
+            frame(
+                &mut compare,
+                &mut left,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+                ],
+            )
+            .drop_without_applying_deltas();
+        }
+        assert_eq!(compare.active, 1);
+        assert_eq!(compare.right.caret, 5);
+        frame(&mut compare, &mut left, &ctx, vec![key(Key::ArrowRight, Modifiers::SHIFT)]).drop_without_applying_deltas();
+        assert_eq!(compare.right.selection(), (5, 6));
+        frame(&mut compare, &mut left, &ctx, vec![egui::Event::Copy]).drop_without_applying_deltas();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let output = frame(&mut compare, &mut left, &ctx, vec![]);
+            let copied = output.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(s) if s == "n"));
+            output.drop_without_applying_deltas();
+            if copied {
+                break;
+            }
+            assert!(Instant::now() < deadline, "copy must use the right file, not the left replacement");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    #[test]
+    fn one_sided_files_are_added_but_unreadable_files_are_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("only.txt");
+        std::fs::write(&path, "only on right\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut left = Viewer::new(&ctx);
+        let mut compare = Comparison::new(&ctx, target(&path));
+        ready(&mut compare, &mut left, &ctx);
+        assert_eq!(compare.active, 1);
+        assert_eq!(compare.result.as_ref().unwrap().pairs[0].sides, [None, Some(0)]);
+        compare.right.follow(target(&dir.path().join("missing.txt")));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            frame(&mut compare, &mut left, &ctx, vec![]).drop_without_applying_deltas();
+            if compare.error.is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert!(compare.result.is_none(), "read errors must not become an empty side");
     }
 }

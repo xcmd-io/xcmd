@@ -15,7 +15,7 @@ impl Fenwick {
         let mut i = i + 1;
         while i < self.t.len() {
             self.t[i] += v;
-            i += i & i.wrapping_neg();
+            i += i.isolate_lowest_one();
         }
     }
 
@@ -25,7 +25,7 @@ impl Fenwick {
         let mut s = 0;
         while i > 0 {
             s += self.t[i];
-            i -= i & i.wrapping_neg();
+            i -= i.isolate_lowest_one();
         }
         s
     }

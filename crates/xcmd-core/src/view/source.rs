@@ -151,6 +151,7 @@ impl PluginFile {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn request(
         host: &Arc<PluginHost>, path: &str, offset: u64, length: u64,
         revision: Option<&str>, cancelled: &AtomicBool,

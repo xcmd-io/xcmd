@@ -487,11 +487,13 @@ mod tests {
     #[test]
     fn bookmarks_round_trip_and_tolerate_hand_edits() {
         use super::*;
-        let mut s = Settings::default();
-        s.bookmarks = vec![
-            Bookmark { name: "Projects".into(), plugin: "local".into(), path: r"C:\Home\dev".into() },
-            Bookmark { name: "Web root".into(), plugin: "sftp".into(), path: "/My server/var/www".into() },
-        ];
+        let s = Settings {
+            bookmarks: vec![
+                Bookmark { name: "Projects".into(), plugin: "local".into(), path: r"C:\Home\dev".into() },
+                Bookmark { name: "Web root".into(), plugin: "sftp".into(), path: "/My server/var/www".into() },
+            ],
+            ..Settings::default()
+        };
         let mut table = toml::Table::new();
         table.insert("app".into(), s.to_table().into());
         assert_eq!(Settings::from_config(&table).unwrap().bookmarks, s.bookmarks, "kept in order");
@@ -515,8 +517,10 @@ mod tests {
 
     #[test]
     fn diff_options_round_trip() {
-        let mut s = Settings::default();
-        s.diff_options = xcmd_core::view::diff::Options { ignore_line_ends: false, ignore_whitespace: true, ignore_case: true };
+        let s = Settings {
+            diff_options: xcmd_core::view::diff::Options { ignore_line_ends: false, ignore_whitespace: true, ignore_case: true },
+            ..Settings::default()
+        };
         let mut table = toml::Table::new();
         table.insert("app".into(), s.to_table().into());
         assert_eq!(Settings::from_config(&table).unwrap().diff_options, s.diff_options);

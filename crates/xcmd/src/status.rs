@@ -376,7 +376,7 @@ fn menu_ui(ui: &mut Ui, theme: &Theme, focus_first: bool) -> Option<CommandId> {
             let p = ui.painter();
             let lit = resp.hovered() || resp.has_focus();
             if lit {
-                theme.fill(&p, rect, 6.0, theme.selection);
+                theme.fill(p, rect, 6.0, theme.selection);
             }
             if resp.has_focus() {
                 p.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);

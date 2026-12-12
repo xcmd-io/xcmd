@@ -436,6 +436,10 @@ fn keep_search(cache: &mut DirCache<CacheKey>, kept_searches: &mut HashMap<u64, 
     kept_searches.retain(|&id, (plugin, _)| cache.contains(&search_key_of(*plugin, id)));
 }
 
+/// An operation's `dir`, `names` and `folders`, and the folder it goes to,
+/// while one of its groups is worked on.
+type WholeOp = (String, Vec<String>, Vec<String>, Option<String>);
+
 /// The dialog of a Delete, Copy or Move of one item or several:
 /// confirmation, then progress.
 struct OpenOp {
@@ -467,7 +471,7 @@ struct OpenOp {
     /// While a group's request is made: `dir`, `names` and `folders` of the
     /// whole operation (they are the group's meanwhile), and the folder it
     /// goes to (the group's own while its items keep their folders).
-    whole: Option<(String, Vec<String>, Vec<String>, Option<String>)>,
+    whole: Option<WholeOp>,
     /// Search results keeping their folders: the group whose folder at the
     /// destination is asked for (with the request) or made (None).
     group_folder: Option<(usize, Option<u64>)>,
@@ -1133,8 +1137,8 @@ impl XcmdApp {
 
         let mut app = XcmdApp {
             hosts: hosts.into_iter().map(|host| host.map(Arc::new)).collect(),
-            plugin_errors: plugin_errors.into(),
-            columns: columns.into(),
+            plugin_errors,
+            columns,
             plugin_keys: plugin_keys.map(String::from).into(),
             mount_parents: vec![None; 5],
             mount_tx,

@@ -164,12 +164,14 @@ pub fn decode_bytes(bytes: &[u8], max_side: u32) -> Answer {
 
 fn decode_svg(bytes: &[u8], max_side: u32) -> Answer {
     static FONTS: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
-    let mut options = resvg::usvg::Options::default();
-    options.fontdb = FONTS.get_or_init(|| {
-        let mut fonts = resvg::usvg::fontdb::Database::new();
-        fonts.load_system_fonts();
-        Arc::new(fonts)
-    }).clone();
+    let mut options = resvg::usvg::Options {
+        fontdb: FONTS.get_or_init(|| {
+            let mut fonts = resvg::usvg::fontdb::Database::new();
+            fonts.load_system_fonts();
+            Arc::new(fonts)
+        }).clone(),
+        ..resvg::usvg::Options::default()
+    };
     // SVGs from plugins must not read arbitrary files from the local machine.
     options.image_href_resolver.resolve_string = Box::new(|_, _| None);
     let tree = Arc::new(resvg::usvg::Tree::from_data(bytes, &options)

@@ -136,6 +136,12 @@ impl LocalMove {
     }
 }
 
+impl Default for LocalMove {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Renames a source to a unique sibling without replacing an existing entry.
 pub fn stage_source(source: &Path) -> io::Result<PathBuf> {
     let parent = source

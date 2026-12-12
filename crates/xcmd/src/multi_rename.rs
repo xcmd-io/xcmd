@@ -27,6 +27,9 @@ use crate::dialog::{self, Button};
 use crate::find_dlg;
 use crate::theme::Theme;
 
+/// An item to rename, with its lazy values if known.
+pub type Item = (Entry, Option<Vec<(String, Value)>>);
+
 /// The window's size when it opens, and the least.
 pub const SIZE: egui::Vec2 = egui::Vec2::new(820.0, 620.0);
 pub const MIN_SIZE: egui::Vec2 = egui::Vec2::new(600.0, 440.0);
@@ -216,7 +219,7 @@ pub struct Setup<'a> {
     pub dir: String,
     pub info: &'a PluginInfo,
     /// The items, in order, with their lazy values if known.
-    pub items: Vec<(Entry, Option<Vec<(String, Value)>>)>,
+    pub items: Vec<Item>,
     pub others: Vec<String>,
     pub opts: Options,
 }

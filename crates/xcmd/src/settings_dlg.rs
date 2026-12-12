@@ -601,7 +601,7 @@ fn section_row(ui: &mut Ui, theme: &Theme, label: &str, selected: bool, dim: boo
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), SECTION_H), Sense::click());
     let p = ui.painter();
     if selected {
-        theme.fill(&p, rect, 6.0, theme.selection);
+        theme.fill(p, rect, 6.0, theme.selection);
         let bar = Rect::from_min_size(pos2(rect.left(), rect.top() + 7.0), vec2(3.0, rect.height() - 14.0));
         p.rect_filled(bar, 1.5, theme.accent);
     } else if resp.hovered() {
@@ -875,6 +875,7 @@ fn system_preview(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>) -> Response 
 /// `more`); `current` is ringed and checked,
 /// `cursor` (while the group has the keyboard) has the focus ring. Returns
 /// whether one was clicked, and where the row is.
+#[allow(clippy::too_many_arguments)]
 fn theme_row(
     ui: &mut Ui,
     theme: &Theme,

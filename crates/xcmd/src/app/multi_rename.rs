@@ -74,7 +74,7 @@ impl XcmdApp {
         }
         let in_batch: HashSet<&str> = rows.iter().map(|r| r.entry.name.as_str()).collect();
         let others: Vec<String> = p.listing.all_rows().map(|r| &r.entry.name).filter(|n| !in_batch.contains(n.as_str())).cloned().collect();
-        let items: Vec<(Entry, Option<Vec<(String, xcmd_protocol::Value)>>)> = rows.iter().map(|r| (r.entry.clone(), r.details.clone())).collect();
+        let items: Vec<crate::multi_rename::Item> = rows.iter().map(|r| (r.entry.clone(), r.details.clone())).collect();
         let Some(host) = self.hosts[plugin].clone() else {
             return self.toast("The plugin is not available");
         };
@@ -407,12 +407,13 @@ impl XcmdApp {
         };
         let ended = matches!(resp, Response::Done { .. } | Response::Error { .. });
         let pending = if ended { self.pending.remove(&id) } else { None };
-        let Some(k) = self.multi_renames.iter().position(|o| o.mr.id == mr_id) else { return None };
+        let k = self.multi_renames.iter().position(|o| o.mr.id == mr_id)?;
         match resp {
-            Response::Items { items, .. } => match self.pending.get_mut(&id) {
-                Some(Pending::MrStep { items: got, .. } | Pending::MrList { items: got, .. }) => got.extend(items),
-                _ => {}
-            },
+            Response::Items { items, .. } => {
+                if let Some(Pending::MrStep { items: got, .. } | Pending::MrList { items: got, .. }) = self.pending.get_mut(&id) {
+                    got.extend(items);
+                }
+            }
             Response::Details { items, .. } => self.multi_renames[k].mr.got_details(items),
             Response::Item { name, to, .. } => {
                 let to = to.unwrap_or_else(|| name.clone());

@@ -162,7 +162,7 @@ impl XcmdApp {
                     waker();
                 }
             };
-            let result = crate::extract::extract(&request, &outcome, &send);
+            let result = crate::extract::extract(&request, &outcome, send);
             let first = outcome.lock().ok().and_then(|o| o.first.clone());
             send(match result {
                 Ok(()) => Response::Done { id, path: Some(dst), parent: None, name: first },

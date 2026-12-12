@@ -76,7 +76,7 @@ impl XcmdApp {
                 }
                 DialogAction::Find { criteria, names, description, selected, form } => {
                     let o = self.finds.remove(k);
-                    self.find_in_tab(o.plugin, criteria, names, description, selected, *form);
+                    self.find_in_tab(o.plugin, *criteria, names, description, selected, *form);
                 }
             }
         }

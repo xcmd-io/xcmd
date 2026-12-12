@@ -29,17 +29,6 @@ mod imp {
         TPM_RIGHTBUTTON, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
     };
 
-    #[cfg(test)]
-    mod tests {
-        #[test]
-        fn missing_item_reports_a_shell_error() {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("missing-item");
-            let error = super::show(Some(1), path.to_str().unwrap()).unwrap_err();
-            assert!(error.contains("can't resolve the item"), "{error}");
-        }
-    }
-
     struct Com;
     impl Drop for Com {
         fn drop(&mut self) {
@@ -155,5 +144,16 @@ mod imp {
         };
         unsafe { menu.InvokeCommand(&info) }.map_err(|e| format!("can't run the selected command: {e}"))?;
         Ok(true)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn missing_item_reports_a_shell_error() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("missing-item");
+            let error = super::show(Some(1), path.to_str().unwrap()).unwrap_err();
+            assert!(error.contains("can't resolve the item"), "{error}");
+        }
     }
 }

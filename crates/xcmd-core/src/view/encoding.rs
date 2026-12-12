@@ -200,7 +200,7 @@ impl Encoding {
             | Encoding::Koi8R => bytes.iter().map(|&b| self.char_of(b).unwrap_or('\u{FFFD}')).collect(),
             Encoding::Utf16Le | Encoding::Utf16Be => {
                 let le = self == Encoding::Utf16Le;
-                let units = bytes.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) });
+                let units = bytes.as_chunks::<2>().0.iter().map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) });
                 char::decode_utf16(units).map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
             }
         }
@@ -252,7 +252,7 @@ impl Encoding {
             }
             Encoding::Utf16Le | Encoding::Utf16Be => {
                 let le = self == Encoding::Utf16Le;
-                let units = bytes.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) });
+                let units = bytes.as_chunks::<2>().0.iter().map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) });
                 let mut at = 0;
                 for r in char::decode_utf16(units) {
                     let (c, n) = match r {

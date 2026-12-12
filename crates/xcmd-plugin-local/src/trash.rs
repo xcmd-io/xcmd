@@ -69,7 +69,7 @@ mod imp {
     }
 
     fn wide(s: &str, extra_nuls: usize) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::repeat(0).take(1 + extra_nuls)).collect()
+        s.encode_utf16().chain(std::iter::repeat_n(0, 1 + extra_nuls)).collect()
     }
 
     pub fn available(path: &Path) -> bool {

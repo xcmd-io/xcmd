@@ -226,7 +226,7 @@ pub fn scroll(doc: &mut Doc, mut pos: TextPos, mut delta: i64, cols: Option<usiz
     while delta > 0 {
         let lines = match row_lines(doc, pos.row, cols) {
             Ok(n) => n,
-            Err(m) => return stop(pos, delta, m.into()),
+            Err(m) => return stop(pos, delta, m),
         };
         if pos.sub + 1 < lines {
             pos.sub += 1;
@@ -246,7 +246,7 @@ pub fn scroll(doc: &mut Doc, mut pos: TextPos, mut delta: i64, cols: Option<usiz
             match doc.prev_row(pos.row) {
                 Ok(Some(prev)) => match row_lines(doc, prev, cols) {
                     Ok(n) => pos = TextPos { row: prev, sub: n - 1 },
-                    Err(m) => return stop(pos, delta, m.into()),
+                    Err(m) => return stop(pos, delta, m),
                 },
                 Ok(None) => break, // the first line
                 Err(m) => return stop(pos, delta, m.into()),

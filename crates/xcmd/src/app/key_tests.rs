@@ -2269,8 +2269,10 @@ fn plugins_can_be_turned_off_and_on() {
 fn disabled_plugins_are_not_offered() {
     let ctx = egui::Context::default();
     let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None, None];
-    let mut settings = Settings::default();
-    settings.bookmarks = vec![Bookmark { name: "box".into(), plugin: "sftp".into(), path: "/srv".into() }];
+    let settings = Settings {
+        bookmarks: vec![Bookmark { name: "box".into(), plugin: "sftp".into(), path: "/srv".into() }],
+        ..Settings::default()
+    };
     let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None, None]);
     finish_requests(&mut app);
     app.select_plugin_place(1, S3, "/".into(), false);
@@ -3727,11 +3729,13 @@ fn the_name_header_cycles_back_to_the_bookmarks_order_only_in_bookmarks() {
 fn bookmarks_location_lists_opens_and_removes_bookmarks() {
     let ctx = egui::Context::default();
     let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
-    let mut settings = Settings::default();
-    settings.bookmarks = vec![
-        Bookmark { name: "src".into(), plugin: "s3".into(), path: "/".into() },
-        Bookmark { name: "src".into(), plugin: "local".into(), path: "/".into() },
-    ];
+    let settings = Settings {
+        bookmarks: vec![
+            Bookmark { name: "src".into(), plugin: "s3".into(), path: "/".into() },
+            Bookmark { name: "src".into(), plugin: "local".into(), path: "/".into() },
+        ],
+        ..Settings::default()
+    };
     let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None]);
     finish_requests(&mut app);
     app.select_plugin_place(0, BOOKMARKS, String::new(), false);
@@ -4593,10 +4597,8 @@ fn compare_mode_compares_contents() {
     std::fs::write(after.path().join("grew.bin"), "ab").unwrap();
     let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
     std::fs::File::options().write(true).open(before.path().join("copied.bin")).unwrap().set_modified(old).unwrap();
-    for f in ["edited.bin"] {
-        let t = std::fs::metadata(before.path().join(f)).unwrap().modified().unwrap();
-        std::fs::File::options().write(true).open(after.path().join(f)).unwrap().set_modified(t).unwrap();
-    }
+    let t = std::fs::metadata(before.path().join("edited.bin")).unwrap().modified().unwrap();
+    std::fs::File::options().write(true).open(after.path().join("edited.bin")).unwrap().set_modified(t).unwrap();
     let ctx = egui::Context::default();
     let hosts = [Some(fixture_host("local-files")), None, None];
     let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);

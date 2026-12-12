@@ -90,7 +90,7 @@ fn utf16_without_bom(head: &[u8]) -> Option<Encoding> {
         return None;
     }
     let (mut even, mut odd) = (0, 0);
-    for p in head.chunks_exact(2) {
+    for p in head.as_chunks::<2>().0 {
         even += usize::from(p[0] == 0);
         odd += usize::from(p[1] == 0);
     }

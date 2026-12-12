@@ -220,10 +220,8 @@ mod imp {
 
     pub fn set(paths: &[String], cut: bool) -> bool {
         let formats = super::formats(paths, cut);
-        if wayland::usable() {
-            if wayland::set(&formats) {
-                return true;
-            }
+        if wayland::usable() && wayland::set(&formats) {
+            return true;
         }
         x11::set(formats)
     }
@@ -354,12 +352,14 @@ mod imp {
         }
 
         /// What xcmd offers while it owns the clipboard: (atom, bytes).
+        type Offered = Vec<(Atom, Vec<u8>)>;
+
         struct Owner {
             conn: Arc<RustConnection>,
             window: Window,
             clipboard: Atom,
             targets: Atom,
-            data: Arc<Mutex<Vec<(Atom, Vec<u8>)>>>,
+            data: Arc<Mutex<Offered>>,
         }
 
         static OWNER: OnceLock<Option<Owner>> = OnceLock::new();
@@ -385,7 +385,7 @@ mod imp {
                 .as_ref()
         }
 
-        fn serve(conn: &RustConnection, data: &Mutex<Vec<(Atom, Vec<u8>)>>, targets: Atom) {
+        fn serve(conn: &RustConnection, data: &Mutex<Offered>, targets: Atom) {
             while let Ok(event) = conn.wait_for_event() {
                 match event {
                     Event::SelectionRequest(req) => {
@@ -529,7 +529,7 @@ mod imp {
 
             fn offered(&self) -> Option<Vec<String>> {
                 let (_, bytes) = self.read(self.atoms.targets)?;
-                let atoms = bytes.chunks_exact(4).map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]));
+                let atoms = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]));
                 Some(atoms.filter_map(|a| atom_name(&self.conn, a)).collect())
             }
         }

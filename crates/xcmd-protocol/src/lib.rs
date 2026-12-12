@@ -825,9 +825,9 @@ impl ContainerRules {
                 && offset.checked_add(hex.len() / 2)
                     .and_then(|end| bytes.get(offset..end))
                     .is_some_and(|bytes| {
-                        hex.as_bytes().chunks_exact(2).zip(bytes).all(|(hex, byte)| {
+                        hex.as_bytes().as_chunks::<2>().0.iter().zip(bytes).all(|(&[hi, lo], byte)| {
                             let digit = |c: u8| (c as char).to_digit(16);
-                            digit(hex[0]).zip(digit(hex[1]))
+                            digit(hi).zip(digit(lo))
                                 .is_some_and(|(hi, lo)| (hi * 16 + lo) == u32::from(*byte))
                         })
                     })

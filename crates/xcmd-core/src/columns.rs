@@ -608,8 +608,7 @@ mod tests {
         assert_eq!(sets.prefs_at(Some("Compact"), true).to_setting(), "name -free");
         assert_eq!(sets.prefs_at(Some("Compact"), false).to_setting(), "name -ext");
         // Only they set: not nothing.
-        let mut only = ColumnSets::default();
-        only.top = ColumnPrefs::parse("free name");
+        let only = ColumnSets { top: ColumnPrefs::parse("free name"), ..ColumnSets::default() };
         assert!(!only.is_empty());
     }
 }

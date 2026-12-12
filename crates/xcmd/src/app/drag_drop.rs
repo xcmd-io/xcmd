@@ -24,7 +24,7 @@ impl XcmdApp {
         let pos = owner::cursor_pos(self.main_window)
             .map(|(x, y)| egui::pos2(x / ppp, y / ppp))
             .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
-        if pos.map_or(true, |p| ctx.viewport_rect().contains(p)) {
+        if pos.is_none_or(|p| ctx.viewport_rect().contains(p)) {
             return false;
         }
         self.dragged_out = true; // once per drag, also where unsupported

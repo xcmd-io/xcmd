@@ -240,7 +240,7 @@ pub fn tab_bar(
     let live = drag.clone().filter(|d| !d.cancelled);
     let near = |r: Rect| pointer.is_some_and(|p| r.expand2(vec2(0.0, BAR_H / 2.0)).contains(p));
     let over_this = near(outer);
-    let over_other = ctx.data(|m| m.get_temp::<Rect>(strip_id(1 - side))).is_some_and(|r| near(r));
+    let over_other = ctx.data(|m| m.get_temp::<Rect>(strip_id(1 - side))).is_some_and(near);
     // No hover highlights under a dragged tab.
     let hover = hover && live.is_none();
     let drag_here = live.as_ref().is_some_and(|d| if d.side == side { !over_other } else { over_this });

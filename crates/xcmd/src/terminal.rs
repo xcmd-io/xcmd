@@ -73,10 +73,9 @@ impl Write for PtyWriter {
                     io::Error::new(io::ErrorKind::BrokenPipe, "terminal input closed")
                 }
             })
-            .map_err(|error| {
+            .inspect_err(|error| {
                 let _ = self.output.send(Output::WriteError(error.to_string()));
                 self.ctx.request_repaint();
-                error
             })?;
         Ok(data.len())
     }
@@ -198,6 +197,7 @@ impl CmdPrompt {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)] // PowerShell is its name.
 enum Shell {
     Plugin,
     PowerShell,
@@ -1443,6 +1443,7 @@ impl LocalTerminal {
     /// size. `reserve_right`: room for inline buttons at the right edge.
     /// When filling the space, buttons get a top toolbar instead, leaving
     /// the terminal's full width available below it.
+    #[allow(clippy::too_many_arguments)]
     pub fn show_lines(
         &mut self,
         ui: &mut egui::Ui,
@@ -3103,7 +3104,7 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         };
-        term.input(&[enter.clone()]).unwrap();
+        term.input(std::slice::from_ref(&enter)).unwrap();
         term.sync().unwrap();
         assert!(!term.ready);
         assert!(term.sent.is_none());

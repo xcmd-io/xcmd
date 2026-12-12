@@ -52,7 +52,7 @@ pub enum DialogAction {
     /// what is searched for, in words (for the footer). `selected`: only
     /// the items selected in the tab; `form`: the dialog as filled in, to
     /// open it with again.
-    Find { criteria: Criteria, names: String, description: String, selected: bool, form: Box<FindDialog> },
+    Find { criteria: Box<Criteria>, names: String, description: String, selected: bool, form: Box<FindDialog> },
     /// Cancel, Esc or the window's close button.
     Cancel,
     /// Shift+Del in the list of names searched before: take this one out
@@ -774,7 +774,7 @@ impl FindDialog {
                     self.error = None;
                     let description = self.describe(&criteria);
                     let selected = self.searches_selection();
-                    action = Some(DialogAction::Find { criteria, names, description, selected, form: Box::new(self.clone()) });
+                    action = Some(DialogAction::Find { criteria: Box::new(criteria), names, description, selected, form: Box::new(self.clone()) });
                 }
                 Err(e) => {
                     // What is wrong is said under its field: open Size and
@@ -1219,7 +1219,7 @@ fn list_row(ui: &mut Ui, theme: &Theme, text: &str, chosen: bool, icon: Option<c
     let text_x = if icon.is_some() { LIST_ICON_TEXT_X } else { LIST_TEXT_X };
     let p = ui.painter();
     if chosen || resp.hovered() {
-        theme.fill(&p, row, 4.0, if chosen { theme.selection } else { theme.hover });
+        theme.fill(p, row, 4.0, if chosen { theme.selection } else { theme.hover });
     }
     if let Some(icon) = icon {
         crate::tabs::root_icon(p, pos2(row.left() + 18.0, row.center().y), theme.file_icon, icon);
@@ -1244,7 +1244,7 @@ fn command_row(ui: &mut Ui, theme: &Theme, text: &str, lit: bool, width: f32) ->
     let (row, resp) = ui.allocate_exact_size(vec2(width, LIST_ROW_H), Sense::click());
     let p = ui.painter();
     if lit || resp.hovered() {
-        theme.fill(&p, row, 4.0, if lit { theme.selection } else { theme.hover });
+        theme.fill(p, row, 4.0, if lit { theme.selection } else { theme.hover });
     }
     crate::drives::plus_mark(p, pos2(row.left() + LIST_TEXT_X + 5.0, row.center().y), theme);
     let galley = crate::panel::elide_end(ui, text, FontId::proportional(FONT), theme.text, (width - COMMAND_TEXT_X - 8.0).max(0.0));
@@ -1623,9 +1623,7 @@ fn dropdown_at<T: Copy + PartialEq>(
         if let Some(v) = picked {
             *value = v;
             open = false;
-        } else if command.is_some() {
-            open = false;
-        } else if ui.input(|i| i.pointer.any_click()) && !area.response.contains_pointer() && !r.clicked() {
+        } else if command.is_some() || (ui.input(|i| i.pointer.any_click()) && !area.response.contains_pointer() && !r.clicked()) {
             open = false;
         }
     }

@@ -133,11 +133,11 @@ pub fn dependents(steps: &[Step], failed: usize, rules: &NameRules) -> Vec<usize
     while k < skipped.len() {
         let s = &steps[skipped[k]];
         let (freed, moved) = (key(rules, &s.from), key(rules, &s.to));
-        for j in failed + 1..steps.len() {
+        for (j, step) in steps.iter().enumerate().skip(failed + 1) {
             if out.contains(&j) {
                 continue;
             }
-            if key(rules, &steps[j].to) == freed || key(rules, &steps[j].from) == moved {
+            if key(rules, &step.to) == freed || key(rules, &step.from) == moved {
                 out.push(j);
                 skipped.push(j);
             }
