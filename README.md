@@ -751,6 +751,8 @@ Delete and Properties. Right-click a marked item to act on the marked items;
 right-click an unmarked item to clear the marks and act on that item. Open,
 View, Edit and Rename use the clicked item. Right-click empty list space for
 panel commands, including New folder, Paste and Refresh.
+On Windows, Shift+right-click a local file or folder to open its system
+context menu for that item. Shift+click still selects a range.
 
 * **New folder (`F7`):** opens a small window showing the full path of the
   folder it will create in. Type a name and press Enter. Use `/` (or `\` on

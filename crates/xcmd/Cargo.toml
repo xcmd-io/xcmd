@@ -42,6 +42,7 @@ irosashi = "0.3.2"
 # Windows' list of installed programs, to find editors (editors.rs).
 [target.'cfg(windows)'.dependencies]
 winreg = "0.10"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(unix)'.dependencies]
 flate2 = "1"

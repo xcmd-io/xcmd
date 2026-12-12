@@ -3712,6 +3712,18 @@ impl eframe::App for XcmdApp {
                     self.active = i;
                     self.run(ctx, command);
                 }
+                PanelAction::SystemContextMenu { name } => {
+                    self.active = i;
+                    let panel = self.panel(i);
+                    let plugin = panel.plugin;
+                    let dir = panel.listing.path.clone();
+                    let full = path::join(&dir, &name, &panel.sep);
+                    match crate::os_context_menu::show(self.main_window, &full) {
+                        Ok(true) => self.reread_folder(plugin, &dir),
+                        Ok(false) => {}
+                        Err(error) => self.toast(format!("Can't open the system context menu: {error}")),
+                    }
+                }
                 PanelAction::OpenInNewTab { switch } => {
                     self.active = i;
                     // Background, like a browser; Shift: switched to.

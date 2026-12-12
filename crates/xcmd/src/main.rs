@@ -19,6 +19,7 @@ mod plugin_form;
 mod os_clip;
 mod os_drag;
 mod os_open;
+mod os_context_menu;
 mod dialog;
 mod editors;
 mod drives;

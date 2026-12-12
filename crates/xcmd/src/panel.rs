@@ -96,6 +96,7 @@ pub enum PanelAction {
     Drop { dst: String, items: Arc<DragItems> },
     Activate,
     Command(CommandId),
+    SystemContextMenu { name: String },
     /// Middle-click on a folder: open it in a new tab, in the background
     /// (like a browser), or switched to with Shift held.
     OpenInNewTab { switch: bool },
@@ -2752,6 +2753,9 @@ impl Panel {
             return;
         }
         if name != UP_NAME {
+            let system_menu = resp.secondary_clicked() && ui.input(|input| input.modifiers.shift)
+                && cfg!(windows) && self.local_paths && !self.listing.path.is_empty()
+                && !self.results.as_ref().is_some_and(|results| results.archive_of(&name).is_some());
             if resp.secondary_clicked() {
                 if !marked {
                     self.selected.clear();
@@ -2760,8 +2764,14 @@ impl Panel {
                 self.anchor = None;
                 self.pending_select = None;
                 actions.push(PanelAction::Focus);
+                if system_menu {
+                    egui::Popup::close_all(ui.ctx());
+                    actions.push(PanelAction::SystemContextMenu { name: name.clone() });
+                }
             }
-            resp.context_menu(|ui| crate::menu_keys::keyboard(ui, |ui| item_context_menu(ui, is_dir, actions)));
+            if !system_menu {
+                resp.context_menu(|ui| crate::menu_keys::keyboard(ui, |ui| item_context_menu(ui, is_dir, actions)));
+            }
         }
         if resp.clicked() || resp.double_clicked() {
             let m = ui.input(|i| i.modifiers);
@@ -3937,6 +3947,54 @@ mod tests {
         listing.finish(Some("/".to_owned()));
         listing.refresh_view();
         Panel::new(1, listing, "/".to_owned())
+    }
+
+    #[test]
+    fn shift_right_click_uses_system_menu_only_for_local_items_when_supported() {
+        for (local, kind) in [(true, Kind::File), (true, Kind::Dir), (false, Kind::File)] {
+            let mut panel = panel_with(&["a", "b"]);
+            panel.listing.apply_items(vec![Entry {
+                name: "b".into(), kind, hidden: false, link: false, values: Vec::new(),
+            }]);
+            panel.listing.refresh_view();
+            panel.local_paths = local;
+            let ctx = egui::Context::default();
+            let shift = egui::Modifiers { shift: true, ..Default::default() };
+            let input = |time, events| egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))),
+                time: Some(time), events, ..Default::default()
+            };
+            ctx.run_ui(input(0.0, vec![]), |ui| {
+                panel.show(ui, 1, None, None, true, true, false, &Theme::light());
+            }).drop_without_applying_deltas();
+            let pos = ctx.read_response(Id::unique(("xcmd-row", 1usize, panel.uid, "b"))).unwrap().rect.center();
+            let press = |pressed| egui::Event::PointerButton {
+                pos, button: PointerButton::Secondary, pressed, modifiers: shift,
+            };
+            let mut actions = Vec::new();
+            for (step, events) in [
+                vec![egui::Event::ModifiersChanged(shift), egui::Event::PointerMoved(pos)],
+                vec![press(true)],
+                vec![press(false)],
+            ].into_iter().enumerate() {
+                ctx.run_ui(input(1.0 + step as f64 * 0.05, events), |ui| {
+                    actions.extend(panel.show(ui, 1, None, None, true, true, false, &Theme::light()));
+                }).drop_without_applying_deltas();
+            }
+            assert_eq!(panel.cursor_name().as_deref(), Some("b"));
+            assert_eq!(
+                actions.iter().any(|action| matches!(action, PanelAction::SystemContextMenu { name } if name == "b")),
+                cfg!(windows) && local,
+            );
+            let output = ctx.run_ui(input(1.3, vec![]), |ui| {
+                panel.show(ui, 1, None, None, true, true, false, &Theme::light());
+            });
+            let has_menu = output.shapes.iter().any(|shape| matches!(
+                &shape.shape, Shape::Text(text) if text.galley.text() == "Copy to other panel…"
+            ));
+            output.drop_without_applying_deltas();
+            assert_eq!(has_menu, !(cfg!(windows) && local));
+        }
     }
 
     #[test]
