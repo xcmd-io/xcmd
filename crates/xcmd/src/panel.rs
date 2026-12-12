@@ -1857,7 +1857,8 @@ impl Panel {
             }
             None => {
                 if mid_pressed && !self.swallow_click {
-                    if let Some(p) = pos.filter(|p| list_rect.contains(*p)) {
+                    // Not under a menu or dialog over the list.
+                    if let Some(p) = pos.filter(|p| list_rect.contains(*p) && ui.rect_contains_pointer(list_rect)) {
                         self.autoscroll = Some(Autoscroll { origin: p, sticky: false, dragged: false });
                     }
                 }
