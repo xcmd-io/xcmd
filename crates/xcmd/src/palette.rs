@@ -6,6 +6,7 @@ use eframe::egui::{
     self, text::LayoutJob, Align2, Color32, FontId, Id, Key, LayerId, Margin, Modifiers, Order, Sense, TextFormat,
 };
 
+use crate::keymap::Keymap;
 use crate::theme::{Theme, ThemeMode};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -198,7 +199,6 @@ pub enum CommandId {
 
 /// Every command with a fixed name (see [`CommandId::name`]), apart from
 /// those with a parameter (tabs, themes).
-#[cfg_attr(not(test), expect(dead_code, reason = "used once settings save key bindings (custom key bindings, step 3)"))]
 const NAMED: &[CommandId] = {
     use CommandId as C;
     &[
@@ -297,7 +297,6 @@ const NAMED: &[CommandId] = {
     ]
 };
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used once settings save key bindings (custom key bindings, step 3)"))]
 impl CommandId {
     /// The command's stable name, as settings save it (the keys of
     /// `[app.keys]`): kebab-case, such as `copy`, `go-to-tab-3` or
@@ -425,15 +424,22 @@ impl CommandId {
 pub struct Command {
     pub id: CommandId,
     pub title: &'static str,
-    pub keys: &'static str,
+    /// What else runs it, as the keyboard settings list it after its keys
+    /// in the keymap: keys the panels take apart from the keymap (the
+    /// clipboard's, zoom, typed `+`…), the mouse, or words ("or start
+    /// typing"). "Ctrl" is the command key (Cmd on macOS).
+    pub hints: &'static str,
 }
 
 impl Command {
-    /// Its keys as they are pressed on this system: on macOS, Cmd where the
-    /// list says Ctrl (egui's command key), except for the terminal's, which
-    /// take Control there too.
-    pub fn shown_keys(&self) -> std::borrow::Cow<'static, str> {
-        shown_keys(self.id, self.keys)
+    /// Its keys in `keymap`, then its hints, as they are pressed on this
+    /// system (Cmd on macOS): "Alt+←, Mouse back".
+    pub fn shown_keys(&self, keymap: &Keymap) -> String {
+        let mut keys: Vec<String> = keymap.keys_of(self.id).map(|k| k.label()).collect();
+        if !self.hints.is_empty() {
+            keys.push(if cfg!(target_os = "macos") { self.hints.replace("Ctrl", "Cmd") } else { self.hints.to_owned() });
+        }
+        keys.join(", ")
     }
 
     /// Where the Keyboard settings list it (see [`SHORTCUT_GROUPS`]).
@@ -463,17 +469,6 @@ impl Command {
 pub const SHORTCUT_GROUPS: [&str; 9] =
     ["Navigation", "Files", "Selection", "Search and filter", "Tabs", "Panels", "View and compare", "Terminal", "Window"];
 
-/// `keys` of command `id` as they are pressed on this system (see
-/// [`Command::shown_keys`]).
-fn shown_keys(id: CommandId, keys: &'static str) -> std::borrow::Cow<'static, str> {
-    let control_too = matches!(id, CommandId::ToggleTerminal | CommandId::ExpandTerminal);
-    if cfg!(target_os = "macos") && !control_too && keys.contains("Ctrl") {
-        keys.replace("Ctrl", "Cmd").into()
-    } else {
-        keys.into()
-    }
-}
-
 /// A command made at run time (e.g. "Sort by version" from a plugin column).
 pub struct DynCommand {
     pub id: CommandId,
@@ -488,105 +483,101 @@ struct Entry<'a> {
     keys: &'a str,
 }
 
-/// The keys that show or hide hidden files: on macOS Finder's, since
-/// Cmd+H hides the app there.
-pub const HIDDEN_KEYS: &str = if cfg!(target_os = "macos") { "Cmd+Shift+., Alt+." } else { "Ctrl+H, Alt+." };
-
 pub const COMMANDS: &[Command] = &[
-    Command { id: CommandId::ToggleTerminal, title: "Show or hide terminal line", keys: "Ctrl+`" },
-    Command { id: CommandId::ExpandTerminal, title: "Expand or collapse terminal", keys: "Ctrl+O" },
-    Command { id: CommandId::RestartTerminal, title: "Restart terminal shell", keys: "" },
-    Command { id: CommandId::Open, title: "Open selected item", keys: "Enter" },
-    Command { id: CommandId::OpenContainer, title: "Open folder or container", keys: "Ctrl+PgDn" },
-    Command { id: CommandId::GoUp, title: "Go to parent folder", keys: "Backspace, Ctrl+PgUp" },
-    Command { id: CommandId::GoTo, title: "Go to path…", keys: "Ctrl+L" },
-    Command { id: CommandId::GoHome, title: "Go to home folder", keys: "" },
-    Command { id: CommandId::Back, title: "Back (previous folder)", keys: "Alt+←, Mouse back" },
-    Command { id: CommandId::Forward, title: "Forward", keys: "Alt+→, Mouse forward" },
-    Command { id: CommandId::Refresh, title: "Refresh", keys: "Ctrl+R" },
-    Command { id: CommandId::Copy, title: "Copy to other panel…", keys: "F5" },
-    Command { id: CommandId::Move, title: "Move to other panel…", keys: "F6" },
-    Command { id: CommandId::CopyHere, title: "Copy within this folder…", keys: "Shift+F5" },
-    Command { id: CommandId::MoveHere, title: "Move or rename in this folder…", keys: "Shift+F6" },
-    Command { id: CommandId::Pack, title: "Pack into archive…", keys: "Alt+F5" },
-    Command { id: CommandId::PackMove, title: "Move into archive…", keys: "Alt+Shift+F5" },
-    Command { id: CommandId::Extract, title: "Extract archives…", keys: "Alt+F9" },
-    Command { id: CommandId::CalcSizes, title: "Calculate folder sizes", keys: "Alt+Shift+Enter, Space" },
-    Command { id: CommandId::Compare, title: "Compare folders (compare mode on or off)", keys: "Shift+F2" },
-    Command { id: CommandId::CompareOnlyDifferences, title: "Compare: show only differences (or all items)", keys: "" },
-    Command { id: CommandId::CompareIgnoreHour, title: "Compare: ignore time differences of exactly one hour (or not)", keys: "" },
-    Command { id: CommandId::SelectDifferences, title: "Compare: select differences", keys: "" },
-    Command { id: CommandId::NextChangedFile, title: "Compare: next changed file", keys: "Alt+↓" },
-    Command { id: CommandId::PrevChangedFile, title: "Compare: previous changed file", keys: "Alt+↑" },
-    Command { id: CommandId::CopyToClipboard, title: "Copy to clipboard", keys: "Ctrl+C" },
-    Command { id: CommandId::CutToClipboard, title: "Cut to clipboard", keys: "Ctrl+X" },
-    Command { id: CommandId::Paste, title: "Paste files from clipboard", keys: "Ctrl+V" },
-    Command { id: CommandId::View, title: "View file", keys: "F3" },
-    Command { id: CommandId::QuickView, title: "Quick view in the other panel", keys: "Shift+F3" },
-    Command { id: CommandId::CompareFiles, title: "Compare files in a window", keys: "Ctrl+F3" },
-    Command { id: CommandId::CompareFilesInPanels, title: "Compare files in the panels", keys: "Ctrl+Shift+F3" },
-    Command { id: CommandId::Edit, title: "Edit file", keys: "F4" },
-    Command { id: CommandId::EditNew, title: "Edit new file…", keys: "Shift+F4" },
-    Command { id: CommandId::NewFolder, title: "New folder…", keys: "F7" },
-    Command { id: CommandId::FindFiles, title: "Find files…", keys: "Alt+F7" },
-    Command { id: CommandId::RevealItem, title: "Go to the folder of the item found", keys: "Shift+Enter" },
-    Command { id: CommandId::Rename, title: "Rename…", keys: "F2" },
-    Command { id: CommandId::MultiRename, title: "Multi-rename…", keys: "Ctrl+M" },
-    Command { id: CommandId::UndoMultiRename, title: "Undo last multi-rename…", keys: "Ctrl+Shift+M" },
-    Command { id: CommandId::Properties, title: "Properties…", keys: "Alt+Enter" },
-    Command { id: CommandId::ChangeAttributes, title: "Change attributes…", keys: "" },
-    Command { id: CommandId::OpenSystemProperties, title: "Open system properties", keys: "" },
-    Command { id: CommandId::UndoProperties, title: "Undo last property change", keys: "Ctrl+Z" },
-    Command { id: CommandId::Delete, title: "Delete (to the Recycle Bin / Trash)…", keys: "F8, Del" },
-    Command { id: CommandId::DeletePermanently, title: "Delete permanently…", keys: "Shift+F8, Shift+Del" },
-    Command { id: CommandId::SelectAll, title: "Select all", keys: "Ctrl+A" },
-    Command { id: CommandId::DeselectAll, title: "Deselect all", keys: "Ctrl+Shift+A, Esc" },
-    Command { id: CommandId::InvertSelection, title: "Invert selection", keys: "*" },
-    Command { id: CommandId::SelectPattern, title: "Select by pattern…", keys: "+" },
-    Command { id: CommandId::DeselectPattern, title: "Deselect by pattern…", keys: "-" },
-    Command { id: CommandId::Search, title: "Search the list…", keys: "Ctrl+S, or start typing" },
-    Command { id: CommandId::RegexSearch, title: "Search with a regular expression…", keys: "/" },
-    Command { id: CommandId::Filter, title: "Filter the list…", keys: "Ctrl+F" },
-    Command { id: CommandId::ClearFilter, title: "Clear the filter", keys: "Esc" },
-    Command { id: CommandId::SwitchPanel, title: "Switch to other panel", keys: "Tab" },
-    Command { id: CommandId::DrivesLeft, title: "Drives and places: left panel…", keys: "Alt+F1" },
-    Command { id: CommandId::DrivesRight, title: "Drives and places: right panel…", keys: "Alt+F2" },
-    Command { id: CommandId::Bookmarks, title: "Bookmarks…", keys: "Ctrl+D" },
-    Command { id: CommandId::ToggleBookmark, title: "Add bookmark…", keys: "Ctrl+Shift+D" },
-    Command { id: CommandId::MirrorPanel, title: "Show this folder in other panel", keys: "" },
-    Command { id: CommandId::FolderToLeft, title: "Open folder in the left panel", keys: "Ctrl+←" },
-    Command { id: CommandId::FolderToRight, title: "Open folder in the right panel", keys: "Ctrl+→" },
-    Command { id: CommandId::SwapPanels, title: "Swap panels", keys: "Ctrl+U" },
-    Command { id: CommandId::NewTab, title: "New tab", keys: "Ctrl+T" },
-    Command { id: CommandId::OpenInNewTab, title: "Open folder in new tab", keys: "Ctrl+↑" },
-    Command { id: CommandId::CloseTab, title: "Close tab", keys: "Ctrl+W" },
-    Command { id: CommandId::ReopenTab, title: "Reopen closed tab", keys: "Ctrl+Shift+T" },
-    Command { id: CommandId::NextTab, title: "Next tab", keys: "Ctrl+Tab" },
-    Command { id: CommandId::PrevTab, title: "Previous tab", keys: "Ctrl+Shift+Tab" },
-    Command { id: CommandId::MoveTabLeft, title: "Move tab left", keys: "Ctrl+Shift+PgUp" },
-    Command { id: CommandId::MoveTabRight, title: "Move tab right", keys: "Ctrl+Shift+PgDn" },
-    Command { id: CommandId::MoveTabToOtherPanel, title: "Move tab to other panel", keys: "" },
-    Command { id: CommandId::ToggleHidden, title: "Toggle hidden files", keys: HIDDEN_KEYS },
-    Command { id: CommandId::ToggleTheme, title: "Toggle light / dark theme", keys: "" },
-    Command { id: CommandId::SetTheme(ThemeMode::System), title: "Theme: follow system", keys: "" },
-    Command { id: CommandId::SetTheme(ThemeMode::Light), title: "Theme: light", keys: "" },
-    Command { id: CommandId::SetTheme(ThemeMode::Dark), title: "Theme: dark", keys: "" },
-    Command { id: CommandId::ZoomIn, title: "Zoom in (larger text)", keys: "Ctrl++, Ctrl+Mouse wheel" },
-    Command { id: CommandId::ZoomOut, title: "Zoom out (smaller text)", keys: "Ctrl+-, Ctrl+Mouse wheel" },
-    Command { id: CommandId::ZoomReset, title: "Reset zoom", keys: "Ctrl+0" },
-    Command { id: CommandId::OpenSettings, title: "Settings…", keys: "Ctrl+," },
-    Command { id: CommandId::DownloadUpdate, title: "Download update", keys: "" },
-    Command { id: CommandId::InstallUpdate, title: "Install update and restart", keys: "" },
-    Command { id: CommandId::ToggleAutoRestartUpdates, title: "Automatically install updates (on or off)", keys: "" },
-    Command { id: CommandId::ShowShortcuts, title: "Keyboard shortcuts", keys: "" },
-    Command { id: CommandId::ColumnSettings, title: "Column settings…", keys: "" },
-    Command { id: CommandId::ResetColumns, title: "Reset columns", keys: "" },
-    Command { id: CommandId::NewColumnSet, title: "New column set…", keys: "" },
-    Command { id: CommandId::RenameColumnSet, title: "Rename column set…", keys: "" },
-    Command { id: CommandId::DeleteColumnSet, title: "Delete column set", keys: "" },
-    Command { id: CommandId::ShowTasks, title: "Show background tasks", keys: "" },
-    Command { id: CommandId::CancelAllTasks, title: "Cancel all background tasks", keys: "" },
-    Command { id: CommandId::Quit, title: "Quit", keys: "Ctrl+Q" },
+    Command { id: CommandId::ToggleTerminal, title: "Show or hide terminal line", hints: "" },
+    Command { id: CommandId::ExpandTerminal, title: "Expand or collapse terminal", hints: "" },
+    Command { id: CommandId::RestartTerminal, title: "Restart terminal shell", hints: "" },
+    Command { id: CommandId::Open, title: "Open selected item", hints: "" },
+    Command { id: CommandId::OpenContainer, title: "Open folder or container", hints: "" },
+    Command { id: CommandId::GoUp, title: "Go to parent folder", hints: "" },
+    Command { id: CommandId::GoTo, title: "Go to path…", hints: "" },
+    Command { id: CommandId::GoHome, title: "Go to home folder", hints: "" },
+    Command { id: CommandId::Back, title: "Back (previous folder)", hints: "Mouse back" },
+    Command { id: CommandId::Forward, title: "Forward", hints: "Mouse forward" },
+    Command { id: CommandId::Refresh, title: "Refresh", hints: "" },
+    Command { id: CommandId::Copy, title: "Copy to other panel…", hints: "" },
+    Command { id: CommandId::Move, title: "Move to other panel…", hints: "" },
+    Command { id: CommandId::CopyHere, title: "Copy within this folder…", hints: "" },
+    Command { id: CommandId::MoveHere, title: "Move or rename in this folder…", hints: "" },
+    Command { id: CommandId::Pack, title: "Pack into archive…", hints: "" },
+    Command { id: CommandId::PackMove, title: "Move into archive…", hints: "" },
+    Command { id: CommandId::Extract, title: "Extract archives…", hints: "" },
+    Command { id: CommandId::CalcSizes, title: "Calculate folder sizes", hints: "Space" },
+    Command { id: CommandId::Compare, title: "Compare folders (compare mode on or off)", hints: "" },
+    Command { id: CommandId::CompareOnlyDifferences, title: "Compare: show only differences (or all items)", hints: "" },
+    Command { id: CommandId::CompareIgnoreHour, title: "Compare: ignore time differences of exactly one hour (or not)", hints: "" },
+    Command { id: CommandId::SelectDifferences, title: "Compare: select differences", hints: "" },
+    Command { id: CommandId::NextChangedFile, title: "Compare: next changed file", hints: "" },
+    Command { id: CommandId::PrevChangedFile, title: "Compare: previous changed file", hints: "" },
+    Command { id: CommandId::CopyToClipboard, title: "Copy to clipboard", hints: "Ctrl+C" },
+    Command { id: CommandId::CutToClipboard, title: "Cut to clipboard", hints: "Ctrl+X" },
+    Command { id: CommandId::Paste, title: "Paste files from clipboard", hints: "Ctrl+V" },
+    Command { id: CommandId::View, title: "View file", hints: "" },
+    Command { id: CommandId::QuickView, title: "Quick view in the other panel", hints: "" },
+    Command { id: CommandId::CompareFiles, title: "Compare files in a window", hints: "" },
+    Command { id: CommandId::CompareFilesInPanels, title: "Compare files in the panels", hints: "" },
+    Command { id: CommandId::Edit, title: "Edit file", hints: "" },
+    Command { id: CommandId::EditNew, title: "Edit new file…", hints: "" },
+    Command { id: CommandId::NewFolder, title: "New folder…", hints: "" },
+    Command { id: CommandId::FindFiles, title: "Find files…", hints: "" },
+    Command { id: CommandId::RevealItem, title: "Go to the folder of the item found", hints: "" },
+    Command { id: CommandId::Rename, title: "Rename…", hints: "" },
+    Command { id: CommandId::MultiRename, title: "Multi-rename…", hints: "" },
+    Command { id: CommandId::UndoMultiRename, title: "Undo last multi-rename…", hints: "" },
+    Command { id: CommandId::Properties, title: "Properties…", hints: "" },
+    Command { id: CommandId::ChangeAttributes, title: "Change attributes…", hints: "" },
+    Command { id: CommandId::OpenSystemProperties, title: "Open system properties", hints: "" },
+    Command { id: CommandId::UndoProperties, title: "Undo last property change", hints: "" },
+    Command { id: CommandId::Delete, title: "Delete (to the Recycle Bin / Trash)…", hints: "" },
+    Command { id: CommandId::DeletePermanently, title: "Delete permanently…", hints: "" },
+    Command { id: CommandId::SelectAll, title: "Select all", hints: "" },
+    Command { id: CommandId::DeselectAll, title: "Deselect all", hints: "Esc" },
+    Command { id: CommandId::InvertSelection, title: "Invert selection", hints: "*" },
+    Command { id: CommandId::SelectPattern, title: "Select by pattern…", hints: "+" },
+    Command { id: CommandId::DeselectPattern, title: "Deselect by pattern…", hints: "-" },
+    Command { id: CommandId::Search, title: "Search the list…", hints: "or start typing" },
+    Command { id: CommandId::RegexSearch, title: "Search with a regular expression…", hints: "/" },
+    Command { id: CommandId::Filter, title: "Filter the list…", hints: "" },
+    Command { id: CommandId::ClearFilter, title: "Clear the filter", hints: "Esc" },
+    Command { id: CommandId::SwitchPanel, title: "Switch to other panel", hints: "" },
+    Command { id: CommandId::DrivesLeft, title: "Drives and places: left panel…", hints: "" },
+    Command { id: CommandId::DrivesRight, title: "Drives and places: right panel…", hints: "" },
+    Command { id: CommandId::Bookmarks, title: "Bookmarks…", hints: "" },
+    Command { id: CommandId::ToggleBookmark, title: "Add bookmark…", hints: "" },
+    Command { id: CommandId::MirrorPanel, title: "Show this folder in other panel", hints: "" },
+    Command { id: CommandId::FolderToLeft, title: "Open folder in the left panel", hints: "" },
+    Command { id: CommandId::FolderToRight, title: "Open folder in the right panel", hints: "" },
+    Command { id: CommandId::SwapPanels, title: "Swap panels", hints: "" },
+    Command { id: CommandId::NewTab, title: "New tab", hints: "" },
+    Command { id: CommandId::OpenInNewTab, title: "Open folder in new tab", hints: "" },
+    Command { id: CommandId::CloseTab, title: "Close tab", hints: "" },
+    Command { id: CommandId::ReopenTab, title: "Reopen closed tab", hints: "" },
+    Command { id: CommandId::NextTab, title: "Next tab", hints: "" },
+    Command { id: CommandId::PrevTab, title: "Previous tab", hints: "" },
+    Command { id: CommandId::MoveTabLeft, title: "Move tab left", hints: "" },
+    Command { id: CommandId::MoveTabRight, title: "Move tab right", hints: "" },
+    Command { id: CommandId::MoveTabToOtherPanel, title: "Move tab to other panel", hints: "" },
+    Command { id: CommandId::ToggleHidden, title: "Toggle hidden files", hints: "" },
+    Command { id: CommandId::ToggleTheme, title: "Toggle light / dark theme", hints: "" },
+    Command { id: CommandId::SetTheme(ThemeMode::System), title: "Theme: follow system", hints: "" },
+    Command { id: CommandId::SetTheme(ThemeMode::Light), title: "Theme: light", hints: "" },
+    Command { id: CommandId::SetTheme(ThemeMode::Dark), title: "Theme: dark", hints: "" },
+    Command { id: CommandId::ZoomIn, title: "Zoom in (larger text)", hints: "Ctrl++, Ctrl+Mouse wheel" },
+    Command { id: CommandId::ZoomOut, title: "Zoom out (smaller text)", hints: "Ctrl+-, Ctrl+Mouse wheel" },
+    Command { id: CommandId::ZoomReset, title: "Reset zoom", hints: "Ctrl+0" },
+    Command { id: CommandId::OpenSettings, title: "Settings…", hints: "" },
+    Command { id: CommandId::DownloadUpdate, title: "Download update", hints: "" },
+    Command { id: CommandId::InstallUpdate, title: "Install update and restart", hints: "" },
+    Command { id: CommandId::ToggleAutoRestartUpdates, title: "Automatically install updates (on or off)", hints: "" },
+    Command { id: CommandId::ShowShortcuts, title: "Keyboard shortcuts", hints: "" },
+    Command { id: CommandId::ColumnSettings, title: "Column settings…", hints: "" },
+    Command { id: CommandId::ResetColumns, title: "Reset columns", hints: "" },
+    Command { id: CommandId::NewColumnSet, title: "New column set…", hints: "" },
+    Command { id: CommandId::RenameColumnSet, title: "Rename column set…", hints: "" },
+    Command { id: CommandId::DeleteColumnSet, title: "Delete column set", hints: "" },
+    Command { id: CommandId::ShowTasks, title: "Show background tasks", hints: "" },
+    Command { id: CommandId::CancelAllTasks, title: "Cancel all background tasks", hints: "" },
+    Command { id: CommandId::Quit, title: "Quit", hints: "" },
 ];
 
 pub enum Outcome {
@@ -621,7 +612,7 @@ impl Palette {
         self.open = false;
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, theme: &Theme, extra: &[DynCommand]) -> Option<Outcome> {
+    pub fn show(&mut self, ctx: &egui::Context, theme: &Theme, keymap: &Keymap, extra: &[DynCommand]) -> Option<Outcome> {
         if !self.open {
             return None;
         }
@@ -644,7 +635,7 @@ impl Palette {
 
         // The keys as pressed on this system (Cmd on macOS), kept for the
         // entries to borrow.
-        let shown: Vec<std::borrow::Cow<'static, str>> = COMMANDS.iter().map(Command::shown_keys).collect();
+        let shown: Vec<String> = COMMANDS.iter().map(|c| c.shown_keys(keymap)).collect();
         let all: Vec<Entry<'_>> = COMMANDS
             .iter()
             .zip(&shown)
@@ -853,6 +844,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shown_keys_are_the_keymaps_then_the_hints() {
+        let command = |id| COMMANDS.iter().find(|c| c.id == id).unwrap();
+        let ctrl = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+        let keymap = Keymap::default();
+        assert_eq!(command(CommandId::Copy).shown_keys(&keymap), "F5");
+        assert_eq!(command(CommandId::Back).shown_keys(&keymap), "Alt+←, Mouse back");
+        assert_eq!(command(CommandId::Search).shown_keys(&keymap), format!("{ctrl}+S, or start typing"));
+        assert_eq!(command(CommandId::Paste).shown_keys(&keymap), format!("{ctrl}+V"));
+        assert_eq!(command(CommandId::GoHome).shown_keys(&keymap), "");
+        let user = [("edit".to_owned(), vec!["F4".to_owned(), "Ctrl+E".to_owned()]), ("search".to_owned(), Vec::new())].into();
+        let (keymap, _) = Keymap::new(&user);
+        assert_eq!(command(CommandId::Edit).shown_keys(&keymap), format!("F4, {ctrl}+E"));
+        assert_eq!(command(CommandId::Search).shown_keys(&keymap), "or start typing");
+    }
+
+    #[test]
     fn command_names_round_trip_and_are_unique() {
         let mut ids: Vec<CommandId> = NAMED.to_vec();
         ids.extend(COMMANDS.iter().map(|c| c.id));
@@ -909,7 +916,7 @@ mod tests {
                     key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
                 }],
                 ..Default::default()
-            }, |_| outcome = palette.show(&ctx, &Theme::dark(), &[])).drop_without_applying_deltas();
+            }, |_| outcome = palette.show(&ctx, &Theme::dark(), &Keymap::default(), &[])).drop_without_applying_deltas();
             assert!(matches!(outcome, Some(Outcome::Run(command)) if command == expected), "{query}");
             assert!(!palette.is_open());
         }
@@ -930,7 +937,7 @@ mod tests {
             };
             crate::autoscroll::filter_input(&ctx, &mut raw);
             let out = ctx.run_ui(raw, |ui| {
-                palette.show(&ctx, &theme, &[]);
+                palette.show(&ctx, &theme, &Keymap::default(), &[]);
                 crate::autoscroll::finish(ui.ctx(), &theme);
             });
             let texts: Vec<(String, egui::Pos2, egui::Rect)> = out

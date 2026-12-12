@@ -12,7 +12,9 @@ use eframe::egui::{
 };
 
 use crate::dialog::{focus_ring, DialogWindow, WindowEnv};
+use crate::keymap::Keymap;
 use crate::palette::{CommandId, COMMANDS};
+use std::borrow::Cow;
 use crate::theme::{Theme, ThemeChoice, ThemeId, ThemeMode, ThemeSource};
 
 /// A theme's tile in the Theme setting: its miniature, and its name below.
@@ -195,6 +197,8 @@ pub struct SettingsView<'a> {
     pub plugins: Vec<PluginView>,
     pub columns: ColumnsView,
     pub update: &'a crate::updater::Updater,
+    /// What keys do (the Keyboard section lists them).
+    pub keymap: &'a Keymap,
 }
 
 pub enum SettingsAction {
@@ -267,94 +271,94 @@ struct Entry {
     section: Section,
     title: &'static str,
     /// More words it is found by.
-    words: &'static str,
+    words: Cow<'static, str>,
 }
 
-fn entries() -> Vec<Entry> {
+fn entries(keymap: &Keymap) -> Vec<Entry> {
     let mut v = vec![
         Entry {
             item: Item::SettingsFile,
             section: Section::General,
             title: "Settings file",
-            words: "config ini saved location folder path",
+            words: Cow::Borrowed("config ini saved location folder path"),
         },
         Entry {
             item: Item::Editor,
             section: Section::General,
             title: "Editor",
-            words: "edit f4 text program notepad command open",
+            words: Cow::Borrowed("edit f4 text program notepad command open"),
         },
         Entry {
             item: Item::ThemesFolder,
             section: Section::Appearance,
             title: "Themes folder",
-            words: "custom theme files toml location folder path backup",
+            words: Cow::Borrowed("custom theme files toml location folder path backup"),
         },
         Entry {
             item: Item::Theme,
             section: Section::Appearance,
             title: "Theme",
-            words: "dark light system colour color mode palette custom file toml folder editor midnight graphite forest norton commander daylight sand mint",
+            words: Cow::Borrowed("dark light system colour color mode palette custom file toml folder editor midnight graphite forest norton commander daylight sand mint"),
         },
         Entry {
             item: Item::Contrast,
             section: Section::Appearance,
             title: "More contrast",
-            words: "high contrast increase accessibility readable stronger borders text aaa system",
+            words: Cow::Borrowed("high contrast increase accessibility readable stronger borders text aaa system"),
         },
         Entry {
             item: Item::Zoom,
             section: Section::Text,
             title: "Zoom",
-            words: "scale size text font larger smaller everything",
+            words: Cow::Borrowed("scale size text font larger smaller everything"),
         },
         Entry {
             item: Item::FileFont,
             section: Section::Text,
             title: "File-list font",
-            words: "font family size files filename panel list text monospace preview",
+            words: Cow::Borrowed("font family size files filename panel list text monospace preview"),
         },
-        Entry { item: Item::Hidden, section: Section::Panels, title: "Show hidden files", words: "dot files system" },
-        Entry { item: Item::Terminal, section: Section::Panels, title: "Show terminal line", words: "shell console command prompt" },
-        Entry { item: Item::InteractiveTerminal, section: Section::Panels, title: "Interactive terminal line", words: "shell command input buffered non-interactive" },
+        Entry { item: Item::Hidden, section: Section::Panels, title: "Show hidden files", words: Cow::Borrowed("dot files system") },
+        Entry { item: Item::Terminal, section: Section::Panels, title: "Show terminal line", words: Cow::Borrowed("shell console command prompt") },
+        Entry { item: Item::InteractiveTerminal, section: Section::Panels, title: "Interactive terminal line", words: Cow::Borrowed("shell command input buffered non-interactive") },
         Entry {
             item: Item::Columns,
             section: Section::Panels,
             title: "Columns",
-            words: "column show hide order move width resize reset set view name ext extension size modified date version",
+            words: Cow::Borrowed("column show hide order move width resize reset set view name ext extension size modified date version"),
         },
     ];
     // By group (see `palette::SHORTCUT_GROUPS`), in the palette's order
     // within each.
-    let mut shortcuts: Vec<usize> = (0..COMMANDS.len()).filter(|&k| !COMMANDS[k].keys.is_empty()).collect();
-    shortcuts.sort_by_key(|&k| COMMANDS[k].group());
-    for k in shortcuts {
-        let c = &COMMANDS[k];
-        v.push(Entry { item: Item::Shortcut(k), section: Section::Keyboard, title: c.title, words: c.keys });
+    let mut shortcuts: Vec<(usize, String)> =
+        COMMANDS.iter().enumerate().map(|(k, c)| (k, c.shown_keys(keymap))).filter(|(_, keys)| !keys.is_empty()).collect();
+    shortcuts.sort_by_key(|&(k, _)| COMMANDS[k].group());
+    for (k, keys) in shortcuts {
+        v.push(Entry { item: Item::Shortcut(k), section: Section::Keyboard, title: COMMANDS[k].title, words: Cow::Owned(keys) });
     }
     v.push(Entry {
         item: Item::Plugin,
         section: Section::Plugins,
         title: "Plugins",
-        words: "local file system s3 cloud plugin columns protocol",
+        words: Cow::Borrowed("local file system s3 cloud plugin columns protocol"),
     });
     v.push(Entry {
         item: Item::About,
         section: Section::About,
         title: "Cross Commander",
-        words: "about version copy bug report",
+        words: Cow::Borrowed("about version copy bug report"),
     });
     v.push(Entry {
         item: Item::Updates,
         section: Section::About,
         title: "Updates",
-        words: "update check release prerelease channel new version download install automatic automatically restart",
+        words: Cow::Borrowed("update check release prerelease channel new version download install automatic automatically restart"),
     });
     v.push(Entry {
         item: Item::Links,
         section: Section::About,
         title: "Website and licenses",
-        words: "website github licence license third-party open source",
+        words: Cow::Borrowed("website github licence license third-party open source"),
     });
     v
 }
@@ -452,7 +456,7 @@ impl State {
         close: &mut bool,
     ) {
         let ctx = ui.ctx().clone();
-        let entries = entries();
+        let entries = entries(v.keymap);
         let query = self.query.trim().to_owned();
         let found: Vec<&Entry> =
             if query.is_empty() { Vec::new() } else { entries.iter().filter(|e| matches(e, &query)).collect() };
@@ -1265,7 +1269,7 @@ fn draw_items(
                 group = Some(g);
                 first = true;
             }
-            shortcut_row(ui, theme, &COMMANDS[k], first);
+            shortcut_row(ui, theme, &COMMANDS[k], &COMMANDS[k].shown_keys(v.keymap), first);
         } else {
             item(ui, theme, v, e, first, icon, actions);
         }
@@ -2881,7 +2885,7 @@ fn archive_plugins(ui: &Ui, disabled: &[String]) -> Vec<PluginView> {
 /// A command and its keys: each key in a cap of its own (`[Ctrl] [T]`),
 /// "or" between alternatives, and what isn't a key (the mouse, typing) as
 /// plain text after.
-fn shortcut_row(ui: &mut Ui, theme: &Theme, c: &crate::palette::Command, first: bool) {
+fn shortcut_row(ui: &mut Ui, theme: &Theme, c: &crate::palette::Command, keys: &str, first: bool) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), SHORTCUT_H), Sense::hover());
     let p = ui.painter();
     if !first {
@@ -2890,7 +2894,6 @@ fn shortcut_row(ui: &mut Ui, theme: &Theme, c: &crate::palette::Command, first: 
     // The "opens a dialog" dots mean nothing in a list of keys.
     let title = c.title.trim_end_matches('…');
     p.text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, title, FontId::proportional(13.0), theme.text);
-    let keys = c.shown_keys();
     let font = FontId::proportional(11.5);
     let text_font = FontId::proportional(12.0);
     // Laid out from the right: alternatives last to first, each's parts
@@ -3022,7 +3025,7 @@ mod tests {
         // A command given keys but no group would land under Window.
         let window: Vec<&str> = COMMANDS
             .iter()
-            .filter(|c| !c.keys.is_empty() && crate::palette::SHORTCUT_GROUPS[c.group()] == "Window")
+            .filter(|c| !c.shown_keys(&Keymap::default()).is_empty() && crate::palette::SHORTCUT_GROUPS[c.group()] == "Window")
             .map(|c| c.title)
             .collect();
         for title in &window {

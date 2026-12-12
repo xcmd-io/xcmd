@@ -1033,6 +1033,7 @@ impl XcmdApp {
         let mut hosts: Vec<_> = hosts.into_iter().collect();
         let mut plugin_errors: Vec<_> = plugin_errors.into_iter().collect();
         crate::containers::set_disabled(&settings.disabled_plugins);
+        let (keymap, key_problems) = Keymap::new(&settings.keys);
         hosts.resize_with(5, || None);
         plugin_errors.resize_with(5, || None);
         let mut fonts = crate::fonts::install(ctx);
@@ -1231,7 +1232,7 @@ impl XcmdApp {
             settings_dirty: None,
             opener: crate::os_open::Opener::new(ctx.clone()),
             after_alt_key: false,
-            keymap: Keymap::default(),
+            keymap,
             drives: Default::default(),
             popup_open: false,
             cut_from: None,
@@ -1265,6 +1266,9 @@ impl XcmdApp {
         }
         if let Some(error) = app.font_error.clone() {
             app.toast(error);
+        }
+        if !key_problems.is_empty() {
+            app.long_toast(format!("Keys in settings skipped: {}", key_problems.join("; ")));
         }
         app
     }
@@ -3274,7 +3278,7 @@ impl eframe::App for XcmdApp {
             let undo = self.undo_commands();
             sort_commands.extend(undo.into_iter().map(|(n, title)| DynCommand { id: CommandId::UndoMultiRenameBatch(n), title }));
         }
-        if let Some(outcome) = self.palette.show(ctx, &theme, &sort_commands) {
+        if let Some(outcome) = self.palette.show(ctx, &theme, &self.keymap, &sort_commands) {
             match outcome {
                 Outcome::Run(cmd) => self.run(ctx, cmd),
             }

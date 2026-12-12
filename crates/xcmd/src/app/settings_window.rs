@@ -124,6 +124,7 @@ impl XcmdApp {
             plugins,
             columns,
             update: &self.updater,
+            keymap: &self.keymap,
         };
         let Some(w) = &mut self.settings_win else { return };
         let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };

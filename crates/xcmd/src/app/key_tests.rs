@@ -4855,3 +4855,41 @@ fn legacy_key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
         _ => return None,
     })
 }
+
+#[test]
+fn keys_from_settings_run_their_commands() {
+    // Toggling hidden files saves the settings: in a child process with its
+    // own configuration folder.
+    const CHILD: &str = "XCMD_TEST_KEYS_FROM_SETTINGS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let config = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::key_tests::keys_from_settings_run_their_commands", "--nocapture"])
+            .env(CHILD, "1")
+            .env("APPDATA", config.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .env("HOME", config.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+
+    let ctx = egui::Context::default();
+    let keys = [("toggle-hidden".to_owned(), vec!["Ctrl+J".to_owned()]), ("frobnicate".to_owned(), vec!["F9".to_owned()])];
+    let settings = Settings { keys: keys.into(), ..Settings::default() };
+    let hosts = [Some(fixture_host("local")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None]);
+    let toast = app.toast.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
+    assert!(toast.contains("frobnicate"), "what was skipped is said: {toast:?}");
+    let press = |app: &mut XcmdApp, key: Key| {
+        let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: ctrl() };
+        ctx.run_ui(egui::RawInput { events: vec![event(true), event(false)], ..Default::default() }, |_| app.handle_keys(&ctx))
+            .drop_without_applying_deltas();
+    };
+    let shown = app.settings.show_hidden;
+    press(&mut app, Key::J);
+    assert_eq!(app.settings.show_hidden, !shown, "the user's key runs it");
+    press(&mut app, Key::H);
+    assert_eq!(app.settings.show_hidden, !shown, "its default key no longer does");
+}

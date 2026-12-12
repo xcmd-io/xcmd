@@ -1,8 +1,8 @@
 //! The key map: what each key does in the file panels, and which keys run
-//! a command. Built from [`defaults`]; settings will add the user's own
-//! keys (see the custom key bindings proposal).
+//! a command. Built from [`defaults`] and the user's keys in settings
+//! (`[app.keys]`, see the custom key bindings proposal).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use eframe::egui::{Key, Modifiers};
 
@@ -67,7 +67,6 @@ const KEY_LABELS: &[(Key, &str)] = &[
     (Key::Num9, "9"),
 ];
 
-#[cfg_attr(not(test), expect(dead_code, reason = "shown once the palette and settings list keys from the map (custom key bindings, step 3)"))]
 fn key_label(key: Key) -> &'static str {
     KEY_LABELS.iter().find(|(k, _)| *k == key).map_or_else(|| key.name(), |(_, l)| l)
 }
@@ -122,7 +121,6 @@ impl Chord {
 
     /// As the keyboard settings show it on this system: `Cmd` for the
     /// command key on macOS, `Ctrl` for Control there and everywhere else.
-    #[cfg_attr(not(test), expect(dead_code, reason = "shown once the palette and settings list keys from the map (custom key bindings, step 3)"))]
     pub fn label(&self) -> String {
         let mut s = String::new();
         if self.mac_ctrl {
@@ -302,16 +300,68 @@ impl Default for Keymap {
 }
 
 impl Keymap {
+    /// The default keys with the user's: by command name, the keys that
+    /// replace the command's defaults (none: it has no keys). A key the
+    /// user gives one command is taken from any other. What can't be used
+    /// is skipped and said in the problems returned.
+    pub fn new(user: &BTreeMap<String, Vec<String>>) -> (Keymap, Vec<String>) {
+        let defaults = Keymap::default();
+        let mut bindings = defaults.bindings.clone();
+        let mut problems = Vec::new();
+        let mut claimed: HashMap<Chord, &str> = HashMap::new();
+        for (name, keys) in user {
+            let Some(cmd) = CommandId::from_name(name) else {
+                problems.push(format!("\"{name}\" is not a command"));
+                continue;
+            };
+            bindings.retain(|(_, a)| *a != KeyAction::Run(cmd));
+            for key in keys {
+                let Some(chord) = Chord::parse(key) else {
+                    problems.push(format!("{name}: \"{key}\" is not a key"));
+                    continue;
+                };
+                if let Some(why) = unbindable(&defaults, chord) {
+                    problems.push(format!("{name}: {} {why}", chord.label()));
+                    continue;
+                }
+                if let Some(other) = claimed.insert(chord, name) {
+                    problems.push(format!("{} is set for both {other} and {name}; {name} gets it", chord.label()));
+                }
+                bindings.retain(|(c, _)| *c != chord);
+                bindings.push((chord, KeyAction::Run(cmd)));
+            }
+        }
+        let actions = bindings.iter().copied().collect();
+        (Keymap { bindings, actions }, problems)
+    }
+
     /// What `key` pressed with `m` does.
     pub fn action(&self, key: Key, m: Modifiers) -> Option<KeyAction> {
         self.actions.get(&Chord::from_event(key, m)).copied()
     }
 
     /// The keys that run `cmd`, in order.
-    #[cfg_attr(not(test), expect(dead_code, reason = "shown once the palette and settings list keys from the map (custom key bindings, step 3)"))]
     pub fn keys_of(&self, cmd: CommandId) -> impl Iterator<Item = Chord> + '_ {
         self.bindings.iter().filter(move |(_, a)| *a == KeyAction::Run(cmd)).map(|(c, _)| *c)
     }
+}
+
+/// Why `chord` can't run a command, if it can't: it moves or selects in
+/// the lists, or types text (which starts a quick search), or is AltGr.
+fn unbindable(defaults: &Keymap, chord: Chord) -> Option<&'static str> {
+    if defaults.actions.get(&chord).is_some_and(|a| !matches!(a, KeyAction::Run(_))) {
+        return Some("moves or selects in the lists and can't be changed");
+    }
+    let plain = !chord.command && !chord.alt && !chord.mac_ctrl;
+    let named = matches!(chord.key, Key::Enter | Key::Tab | Key::Backspace | Key::Delete)
+        || chord.key.name().strip_prefix('F').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    if plain && !named {
+        return Some("types text (it starts a quick search)");
+    }
+    if !MAC && chord.command && chord.alt {
+        return Some("is AltGr, which types characters");
+    }
+    None
 }
 
 #[cfg(test)]
@@ -372,29 +422,61 @@ mod tests {
         assert_eq!((c.command, c.mac_ctrl), (!MAC, MAC));
     }
 
-    /// The keys the palette and the keyboard settings list are the map's,
-    /// in its order, apart from those the panels don't take through the map.
-    /// (macOS lists fewer: Cmd+I isn't shown.)
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn listed_keys_are_the_maps() {
-        const ELSEWHERE: &[&str] = &[
-            // Selection and Esc (not commands), the clipboard and zoom
-            // (egui's events), typed characters, the mouse.
-            "Space", "Esc", "Ctrl+C", "Ctrl+X", "Ctrl+V", "Ctrl++", "Ctrl+-", "Ctrl+0", "*", "+", "-", "/",
-            "start typing", "Mouse back", "Mouse forward", "Ctrl+Mouse wheel",
-        ];
-        let keymap = Keymap::default();
-        for c in crate::palette::COMMANDS {
-            let listed: Vec<String> = c
-                .keys
-                .split(", ")
-                .map(|k| k.strip_prefix("or ").unwrap_or(k))
-                .filter(|k| !k.is_empty() && !ELSEWHERE.contains(k))
-                .map(|k| Chord::parse(k).unwrap_or_else(|| panic!("{:?}: {k}", c.id)).label())
-                .collect();
-            let mapped: Vec<String> = keymap.keys_of(c.id).map(|k| k.label()).collect();
-            assert_eq!(listed, mapped, "{:?}", c.id);
-        }
+    fn user(entries: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+        entries.iter().map(|(n, keys)| (n.to_string(), keys.iter().map(|k| k.to_string()).collect())).collect()
     }
+
+    fn run(keymap: &Keymap, key: Key, command: bool, alt: bool, shift: bool) -> Option<KeyAction> {
+        let m = Modifiers { alt, shift, command, ctrl: command && !MAC, mac_cmd: command && MAC };
+        keymap.action(key, m)
+    }
+
+    #[test]
+    fn user_keys_replace_a_commands_defaults() {
+        let (keymap, problems) = Keymap::new(&user(&[("edit", &["F4", "Ctrl+E"]), ("refresh", &[]), ("go-home", &["Alt+Home"])]));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(run(&keymap, Key::E, true, false, false), Some(KeyAction::Run(CommandId::Edit)));
+        assert_eq!(run(&keymap, Key::F4, false, false, false), Some(KeyAction::Run(CommandId::Edit)));
+        assert_eq!(run(&keymap, Key::R, true, false, false), None, "refresh has no keys");
+        assert_eq!(keymap.keys_of(CommandId::Refresh).count(), 0);
+        assert_eq!(run(&keymap, Key::Home, false, true, false), Some(KeyAction::Run(CommandId::GoHome)));
+        let edit: Vec<Chord> = keymap.keys_of(CommandId::Edit).collect();
+        assert_eq!(edit, [Chord::parse("F4").unwrap(), Chord::parse("Ctrl+E").unwrap()]);
+        // Untouched commands keep theirs.
+        assert_eq!(run(&keymap, Key::F5, false, false, false), Some(KeyAction::Run(CommandId::Copy)));
+    }
+
+    #[test]
+    fn a_user_key_is_taken_from_its_default_command() {
+        let (keymap, problems) = Keymap::new(&user(&[("go-home", &["Ctrl+D"])]));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(run(&keymap, Key::D, true, false, false), Some(KeyAction::Run(CommandId::GoHome)));
+        assert_eq!(keymap.keys_of(CommandId::Bookmarks).count(), 0);
+        let (keymap, problems) = Keymap::new(&user(&[("edit", &["Ctrl+E"]), ("view", &["Ctrl+E"])]));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("edit") && problems[0].contains("view"), "{problems:?}");
+        assert_eq!(run(&keymap, Key::E, true, false, false), Some(KeyAction::Run(CommandId::View)));
+        assert_eq!(keymap.keys_of(CommandId::Edit).count(), 0);
+    }
+
+    #[test]
+    fn what_cant_be_used_is_skipped_and_said() {
+        let (keymap, problems) = Keymap::new(&user(&[
+            ("frobnicate", &["Ctrl+E"]),
+            ("copy", &["Ctrl+Hyper", "↑", "Space", "A", "Shift+A", "Ctrl+Alt+Q", "F9", "Ctrl+K"]),
+        ]));
+        assert_eq!(problems.len(), 7 - usize::from(MAC), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("frobnicate")), "{problems:?}");
+        let copy: Vec<Chord> = keymap.keys_of(CommandId::Copy).collect();
+        let mut expected = vec![Chord::parse("F9").unwrap(), Chord::parse("Ctrl+K").unwrap()];
+        if MAC {
+            expected.insert(0, Chord::parse("Ctrl+Alt+Q").unwrap());
+        }
+        assert_eq!(copy, expected);
+        // The fixed keys still do what they did.
+        assert!(matches!(run(&keymap, Key::ArrowUp, false, false, false), Some(KeyAction::Move(Move::Up))));
+        assert_eq!(run(&keymap, Key::Space, false, false, false), Some(KeyAction::Toggle(false)));
+        assert_eq!(run(&keymap, Key::E, true, false, false), None);
+    }
+
 }

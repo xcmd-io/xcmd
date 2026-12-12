@@ -63,6 +63,11 @@ pub struct Settings {
     /// Multi-rename (Ctrl+M): the fields as last used, and presets by name.
     pub multi_rename: Option<RenameOptions>,
     pub multi_rename_presets: Vec<(String, RenameOptions)>,
+    /// The user's keys (`[app.keys]`), by command name: each list replaces
+    /// that command's default keys (empty: no keys). Kept as written, so
+    /// names this version doesn't know survive; the keymap says what it
+    /// can't use.
+    pub keys: BTreeMap<String, Vec<String>>,
 }
 
 /// A name for a location: a plugin (by id) and a path in it, as the
@@ -233,6 +238,7 @@ impl Default for Settings {
             diff_options: Default::default(),
             multi_rename: None,
             multi_rename_presets: Vec::new(),
+            keys: BTreeMap::new(),
         }
     }
 }
@@ -372,6 +378,20 @@ impl Settings {
         if let Some(values) = app.get("disabled_plugins").and_then(toml::Value::as_array) {
             s.disabled_plugins = values.iter().filter_map(toml::Value::as_str).filter(|k| *k != "local").map(str::to_owned).collect();
         }
+        // A command's keys: a list, or one key as a string.
+        if let Some(keys) = app.get("keys").and_then(toml::Value::as_table) {
+            s.keys = keys
+                .iter()
+                .filter_map(|(name, v)| {
+                    let keys = match v {
+                        toml::Value::String(k) => vec![k.clone()],
+                        toml::Value::Array(a) => a.iter().filter_map(toml::Value::as_str).map(str::to_owned).collect(),
+                        _ => return None,
+                    };
+                    Some((name.clone(), keys))
+                })
+                .collect();
+        }
         if let Some(values) = app.get("find_names").and_then(toml::Value::as_array) {
             s.find_names = values.iter().filter_map(toml::Value::as_str).filter(|n| !n.is_empty()).map(str::to_owned).collect();
             s.find_names.truncate(crate::find_dlg::HISTORY);
@@ -445,6 +465,14 @@ impl Settings {
         } else {
             let keys = self.disabled_plugins.iter().map(|k| toml::Value::from(k.as_str())).collect();
             app.insert("disabled_plugins".into(), toml::Value::Array(keys));
+        }
+        if !self.keys.is_empty() {
+            let keys: toml::Table = self
+                .keys
+                .iter()
+                .map(|(name, keys)| (name.clone(), toml::Value::Array(keys.iter().map(|k| k.as_str().into()).collect())))
+                .collect();
+            app.insert("keys".into(), toml::Value::Table(keys));
         }
         if !self.find_names.is_empty() {
             let names = self.find_names.iter().map(|n| toml::Value::from(n.as_str())).collect();
@@ -629,6 +657,28 @@ mod tests {
     }
 
     #[test]
+    fn keys_are_lists_or_one_key() {
+        let app: toml::Table = r#"
+            [keys]
+            edit = ["F4", "Ctrl+E"]
+            view = "Ctrl+Shift+V"
+            refresh = []
+            copy = 5
+        "#
+        .parse()
+        .unwrap();
+        let s = Settings::from_table(&app);
+        let expected: BTreeMap<String, Vec<String>> = [
+            ("edit".to_owned(), vec!["F4".to_owned(), "Ctrl+E".to_owned()]),
+            ("refresh".to_owned(), Vec::new()),
+            ("view".to_owned(), vec!["Ctrl+Shift+V".to_owned()]),
+        ]
+        .into();
+        assert_eq!(s.keys, expected, "a value that isn't a key or a list is left out");
+        assert!(!Settings::default().to_table().contains_key("keys"), "nothing written without keys of the user's");
+    }
+
+    #[test]
     fn roundtrip_and_tolerance() {
         let window = WindowGeometry::parse("10,20,1216,799,1200,760,1.5");
         assert!(window.is_some());
@@ -674,6 +724,13 @@ mod tests {
             diff_options: Default::default(),
             multi_rename: None,
             multi_rename_presets: Vec::new(),
+            // Kept as written, a name this version doesn't know too.
+            keys: [
+                ("edit".to_owned(), vec!["F4".to_owned(), "Ctrl+E".to_owned()]),
+                ("refresh".to_owned(), Vec::new()),
+                ("not-yet-a-command".to_owned(), vec!["Ctrl+J".to_owned()]),
+            ]
+            .into(),
         };
         let mut table = toml::Table::new();
         table.insert("app".into(), s.to_table().into());
