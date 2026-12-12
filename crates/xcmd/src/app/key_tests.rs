@@ -2262,7 +2262,9 @@ fn extracts_archives_into_folders_of_their_own() {
     let dst = dir.path().join("out");
     std::fs::create_dir_all(dst.join("a")).unwrap();
     std::fs::write(dst.join("a").join("top.txt"), b"old").unwrap();
-    let host = Arc::new(fixture_host("local"));
+    // The real local plugin: its separator is the system's (`\\` on
+    // Windows), as the paths here are.
+    let host = Arc::new(fixture_host("local-files"));
     let run = |archives: &[&std::path::Path], dst: &std::path::Path, own_folder, existing| {
         let outcome = std::sync::Mutex::new(Outcome::default());
         let request = Extract {
