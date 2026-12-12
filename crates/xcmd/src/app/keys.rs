@@ -1,4 +1,4 @@
-//! The keyboard: the key map (key_action), keys in the panels and the
+//! The keyboard: keys in the panels (through the `Keymap`) and the
 //! fields over them, and typing that starts a quick search.
 
 use super::*;
@@ -70,21 +70,22 @@ impl XcmdApp {
         let terminal_shortcuts = ctx.input_mut(|input| {
             let mut shortcuts = Vec::new();
             input.events.retain(|event| {
-                match event {
-                    egui::Event::Key { key, pressed: true, repeat, modifiers, .. }
-                        if matches!(key, Key::O | Key::Backtick) && modifiers.ctrl && !modifiers.alt && !modifiers.shift => {
-                            if *key == Key::O || !repeat {
-                                shortcuts.push(*key);
-                            }
-                            false
+                let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = event else { return true };
+                match self.keymap.action(*key, *modifiers) {
+                    Some(KeyAction::Run(cmd @ (CommandId::ToggleTerminal | CommandId::ExpandTerminal))) => {
+                        // Held down, expanding repeats; showing doesn't.
+                        if cmd == CommandId::ExpandTerminal || !repeat {
+                            shortcuts.push(cmd);
                         }
+                        false
+                    }
                     _ => true,
                 }
             });
             shortcuts
         });
-        for key in terminal_shortcuts {
-            if key == Key::O {
+        for cmd in terminal_shortcuts {
+            if cmd == CommandId::ExpandTerminal {
                 self.run(ctx, CommandId::ExpandTerminal);
             } else if self.terminal_expanded {
                 self.terminal_expanded = false;
@@ -167,7 +168,7 @@ impl XcmdApp {
             && (!self.settings.interactive_terminal || self.active_terminal().is_some())
         {
             let after_alt_key = self.after_alt_key;
-            if let Some(at) = ctx.input(|i| first_typed(&i.events, i.modifiers, after_alt_key)) {
+            if let Some(at) = ctx.input(|i| first_typed(&self.keymap, &i.events, i.modifiers, after_alt_key)) {
                 self.terminal_focus = true;
                 self.after_alt_key = false;
                 typed_from = at;
@@ -268,6 +269,7 @@ impl XcmdApp {
             ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
         }
         let mut after_alt_key = self.after_alt_key;
+        let keymap = &self.keymap;
         ctx.input_mut(|i| {
             let held = i.modifiers;
             i.events.retain(|e| {
@@ -280,11 +282,11 @@ impl XcmdApp {
                         return false;
                     }
                     egui::Event::Key { pressed: true, modifiers: m, .. } => {
-                        after_alt_key = m.alt && !m.command && event_action(e, held).is_some();
+                        after_alt_key = m.alt && !m.command && event_action(keymap, e, held).is_some();
                     }
                     _ => {}
                 }
-                let (action, typed) = (event_action(e, held), box_input(e));
+                let (action, typed) = (event_action(keymap, e, held), box_input(e));
                 // Ours: what acts in a list, any text (it may start a
                 // search), and while a box takes typing what it uses. Other
                 // keys (zoom…) stay with egui.
@@ -550,7 +552,7 @@ pub(super) fn box_key(key: Key, m: Modifiers) -> BoxInput {
 /// as the first key.
 /// Where in `events` the first text typed is that would start a quick
 /// search (not the text an Alt shortcut sends after its key).
-pub(super) fn first_typed(events: &[egui::Event], held: Modifiers, mut after_alt_key: bool) -> Option<usize> {
+pub(super) fn first_typed(keymap: &Keymap, events: &[egui::Event], held: Modifiers, mut after_alt_key: bool) -> Option<usize> {
     for (i, e) in events.iter().enumerate() {
         match e {
             egui::Event::Text(t) => {
@@ -560,7 +562,7 @@ pub(super) fn first_typed(events: &[egui::Event], held: Modifiers, mut after_alt
                 after_alt_key = false;
             }
             egui::Event::Key { pressed: true, modifiers: m, .. } => {
-                after_alt_key = m.alt && !m.command && event_action(e, held).is_some();
+                after_alt_key = m.alt && !m.command && event_action(keymap, e, held).is_some();
             }
             _ => {}
         }
@@ -572,17 +574,18 @@ pub(super) fn starts_search(t: &str) -> bool {
     !t.is_empty() && !t.chars().any(char::is_control) && !matches!(t, "+" | "-" | "*" | " ")
 }
 
-/// What an input event does: keys through [`key_action`]. On Windows,
+/// What an input event does: keys through the [`Keymap`]. On Windows,
 /// egui turns Shift+Delete (the old Cut shortcut) into a Cut event instead of
 /// a key, so a Cut with Shift held (and not Ctrl, which is Ctrl+X) is
 /// Shift+Delete here: there is no text to cut in the panels.
-pub(super) fn event_action(e: &egui::Event, held: Modifiers) -> Option<KeyAction> {
+pub(super) fn event_action(keymap: &Keymap, e: &egui::Event, held: Modifiers) -> Option<KeyAction> {
     match e {
         // With Shift, "." can arrive as ">", which has no key of its own:
         // Cmd+Shift+. (macOS) is found by the key's place instead.
-        egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => key_action(*key, *modifiers)
-            .or_else(|| physical_key.filter(|k| *k == Key::Period).and_then(|k| key_action(k, *modifiers))),
-        egui::Event::Cut if held.shift && !held.command => key_action(Key::Delete, held),
+        egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => keymap
+            .action(*key, *modifiers)
+            .or_else(|| physical_key.filter(|k| *k == Key::Period).and_then(|k| keymap.action(k, *modifiers))),
+        egui::Event::Cut if held.shift && !held.command => keymap.action(Key::Delete, held),
         // Ctrl+X, Ctrl+C (and Ctrl+Insert): egui sends these instead of keys.
         egui::Event::Cut if held.command => Some(KeyAction::Run(CommandId::CutToClipboard)),
         egui::Event::Copy => Some(KeyAction::Run(CommandId::CopyToClipboard)),
@@ -621,136 +624,3 @@ pub(super) fn keeps_diff(cmd: CommandId) -> bool {
     )
 }
 
-/// The keyboard map. `command` is Ctrl on Windows/Linux and Cmd on macOS.
-pub(super) fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
-    use CommandId as C;
-    use KeyAction::{Move as M, Run as R};
-    if m.alt {
-        return match key {
-            // In compare mode: the previous / next changed file (else Alt+↑
-            // goes up, as in Explorer).
-            Key::ArrowUp if !m.command => Some(R(C::PrevChangedFile)),
-            Key::ArrowDown if !m.command => Some(R(C::NextChangedFile)),
-            Key::ArrowLeft if !m.command => Some(R(C::Back)),
-            Key::ArrowRight if !m.command => Some(R(C::Forward)),
-            // The drive menus, as in Total Commander.
-            Key::F1 if !m.command => Some(R(C::DrivesLeft)),
-            Key::F2 if !m.command => Some(R(C::DrivesRight)),
-            // As in Dolphin and Midnight Commander.
-            Key::Period if !m.command => Some(R(C::ToggleHidden)),
-            // As in Total Commander.
-            Key::Enter if m.shift && !m.command => Some(R(C::CalcSizes)),
-            // As in Explorer and Total Commander.
-            Key::Enter if !m.command => Some(R(C::Properties)),
-            Key::F7 if !m.shift && !m.command => Some(R(C::FindFiles)),
-            // Pack into archive, as in Total Commander.
-            Key::F5 if !m.shift && !m.command => Some(R(C::Pack)),
-            Key::F5 if !m.command => Some(R(C::PackMove)),
-            // Extract, as in Total Commander.
-            Key::F9 if !m.shift && !m.command => Some(R(C::Extract)),
-            _ => None,
-        };
-    }
-    if m.command {
-        return Some(match key {
-            Key::P => R(C::ShowPalette), // Ctrl+P and Ctrl+Shift+P
-            Key::L => R(C::GoTo),
-            Key::R => R(C::Refresh),
-            // Ctrl+H, as in GNOME, KDE and others. On macOS Cmd+H hides the
-            // app, so there it is Cmd+Shift+., as in Finder.
-            Key::H if !cfg!(target_os = "macos") => R(C::ToggleHidden),
-            Key::Period if m.shift && cfg!(target_os = "macos") => R(C::ToggleHidden),
-            Key::U => R(C::SwapPanels),
-            Key::T if m.shift => R(C::ReopenTab),
-            Key::A if m.shift => R(C::DeselectAll),
-            Key::A => R(C::SelectAll),
-            Key::T => R(C::NewTab),
-            Key::W => R(C::CloseTab),
-            Key::Tab if m.shift => R(C::PrevTab),
-            Key::Tab => R(C::NextTab),
-            Key::ArrowUp => R(C::OpenInNewTab),
-            Key::ArrowLeft => R(C::FolderToLeft),
-            Key::ArrowRight => R(C::FolderToRight),
-            Key::Num1 => R(C::GoToTab(1)),
-            Key::Num2 => R(C::GoToTab(2)),
-            Key::Num3 => R(C::GoToTab(3)),
-            Key::Num4 => R(C::GoToTab(4)),
-            Key::Num5 => R(C::GoToTab(5)),
-            Key::Num6 => R(C::GoToTab(6)),
-            Key::Num7 => R(C::GoToTab(7)),
-            Key::Num8 => R(C::GoToTab(8)),
-            Key::Num9 => R(C::GoToTab(9)),
-            Key::Q => R(C::Quit),
-            // As in Total Commander; with Shift: undo the last one.
-            Key::M if m.shift => R(C::UndoMultiRename),
-            Key::M => R(C::MultiRename),
-            // Finder's Get Info.
-            Key::I if cfg!(target_os = "macos") && !m.shift => R(C::Properties),
-            Key::Z if !m.shift => R(C::UndoProperties),
-            Key::Comma => R(C::OpenSettings),
-            Key::F if !m.shift => R(C::Filter),
-            // Total Commander's directory hotlist key.
-            Key::D if m.shift => R(C::ToggleBookmark),
-            Key::D => R(C::Bookmarks),
-            Key::S if !m.shift => R(C::Search),
-            // Like browsers.
-            Key::PageUp if m.shift => R(C::MoveTabLeft),
-            Key::PageDown if m.shift => R(C::MoveTabRight),
-            Key::PageUp => R(C::GoUp),
-            Key::PageDown => R(C::OpenContainer),
-            Key::F3 if m.shift => R(C::CompareFilesInPanels),
-            Key::F3 => R(C::CompareFiles),
-            Key::Home => M(Move::Home),
-            Key::End => M(Move::End),
-            _ => return None,
-        });
-    }
-    use KeyAction::{Extend as E, Toggle as T};
-    if m.shift {
-        let extend = match key {
-            Key::ArrowUp => Some(Move::Up),
-            Key::ArrowDown => Some(Move::Down),
-            Key::PageUp => Some(Move::PageUp),
-            Key::PageDown => Some(Move::PageDown),
-            Key::Home => Some(Move::Home),
-            Key::End => Some(Move::End),
-            _ => None,
-        };
-        if let Some(mv) = extend {
-            return Some(E(mv));
-        }
-    }
-    Some(match key {
-        Key::Insert => T(true),
-        Key::Space => T(false),
-        Key::Escape => KeyAction::Escape,
-        Key::F1 => R(C::ShowPalette),
-        Key::F2 if m.shift => R(C::Compare),
-        Key::F2 => R(C::Rename),
-        Key::F3 if m.shift => R(C::QuickView),
-        Key::F3 => R(C::View),
-        Key::F4 if m.shift => R(C::EditNew),
-        Key::F4 => R(C::Edit),
-        Key::F5 if m.shift => R(C::CopyHere),
-        Key::F5 => R(C::Copy),
-        Key::F6 if m.shift => R(C::MoveHere),
-        Key::F6 => R(C::Move),
-        Key::F7 => R(C::NewFolder),
-        Key::F8 | Key::Delete if m.shift => R(C::DeletePermanently),
-        Key::F8 | Key::Delete => R(C::Delete),
-        Key::Backspace => R(C::GoUp),
-        Key::Enter if m.shift => R(C::RevealItem),
-        Key::Enter => R(C::Open),
-        Key::Tab => R(C::SwitchPanel),
-        Key::ArrowUp => M(Move::Up),
-        Key::ArrowDown => M(Move::Down),
-        Key::PageUp => M(Move::PageUp),
-        Key::PageDown => M(Move::PageDown),
-        Key::Home => M(Move::Home),
-        Key::End => M(Move::End),
-        // As in Total Commander, when the columns don't fit.
-        Key::ArrowLeft => KeyAction::ScrollColumns(-1.0),
-        Key::ArrowRight => KeyAction::ScrollColumns(1.0),
-        _ => return None,
-    })
-}

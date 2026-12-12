@@ -1,0 +1,400 @@
+//! The key map: what each key does in the file panels, and which keys run
+//! a command. Built from [`defaults`]; settings will add the user's own
+//! keys (see the custom key bindings proposal).
+
+use std::collections::HashMap;
+
+use eframe::egui::{Key, Modifiers};
+
+use crate::palette::CommandId;
+use crate::panel::Move;
+
+/// What a key does in a file panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum KeyAction {
+    Move(Move),
+    /// ← / →: the columns scrolled sideways (-1 / 1), if wider than the panel.
+    ScrollColumns(f32),
+    /// Shift+movement: move and select the range.
+    Extend(Move),
+    /// Insert (true: also move down) / Space.
+    Toggle(bool),
+    /// Deselects all, or with nothing selected clears the filter.
+    Escape,
+    Run(CommandId),
+}
+
+const MAC: bool = cfg!(target_os = "macos");
+
+/// One key press: a key and the modifiers held with it. `command` is Ctrl
+/// on Windows and Linux and Cmd on macOS (egui's command key); `mac_ctrl`
+/// is macOS's Control key, apart from Cmd (always false elsewhere).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Chord {
+    pub key: Key,
+    pub command: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub mac_ctrl: bool,
+}
+
+/// Keys named otherwise than egui names them.
+const KEY_LABELS: &[(Key, &str)] = &[
+    (Key::ArrowLeft, "←"),
+    (Key::ArrowRight, "→"),
+    (Key::ArrowUp, "↑"),
+    (Key::ArrowDown, "↓"),
+    (Key::PageUp, "PgUp"),
+    (Key::PageDown, "PgDn"),
+    (Key::Delete, "Del"),
+    (Key::Escape, "Esc"),
+    (Key::Insert, "Ins"),
+    (Key::Backtick, "`"),
+    (Key::Period, "."),
+    (Key::Comma, ","),
+    (Key::Plus, "+"),
+    (Key::Minus, "-"),
+    (Key::Slash, "/"),
+    (Key::Num0, "0"),
+    (Key::Num1, "1"),
+    (Key::Num2, "2"),
+    (Key::Num3, "3"),
+    (Key::Num4, "4"),
+    (Key::Num5, "5"),
+    (Key::Num6, "6"),
+    (Key::Num7, "7"),
+    (Key::Num8, "8"),
+    (Key::Num9, "9"),
+];
+
+#[cfg_attr(not(test), expect(dead_code, reason = "shown once the palette and settings list keys from the map (custom key bindings, step 3)"))]
+fn key_label(key: Key) -> &'static str {
+    KEY_LABELS.iter().find(|(k, _)| *k == key).map_or_else(|| key.name(), |(_, l)| l)
+}
+
+fn key_from_label(s: &str) -> Option<Key> {
+    KEY_LABELS
+        .iter()
+        .find(|(_, l)| l.eq_ignore_ascii_case(s))
+        .map(|(k, _)| *k)
+        .or_else(|| Key::from_name(s))
+        .or_else(|| Key::from_name(&s.to_ascii_uppercase()))
+}
+
+impl Chord {
+    /// The chord of a key event. Outside macOS, Ctrl is the command key
+    /// whether egui says `ctrl` or `command` (it sets both). On macOS,
+    /// Control held with Cmd counts as Cmd alone.
+    pub fn from_event(key: Key, m: Modifiers) -> Chord {
+        let command = m.command || (!MAC && m.ctrl);
+        Chord { key, command, alt: m.alt, shift: m.shift, mac_ctrl: MAC && m.ctrl && !m.command }
+    }
+
+    /// A chord as written: `Ctrl+Shift+F5`, `Alt+←`, `F3`, `Ctrl++`, in any
+    /// case. Ctrl (or Cmd) is the command key, Cmd on macOS; Control is
+    /// macOS's Control key, and Ctrl elsewhere.
+    pub fn parse(s: &str) -> Option<Chord> {
+        let s = s.trim();
+        let (mods, key) = match s.strip_suffix("++") {
+            Some(mods) => (mods, "+"),
+            None => match s.rsplit_once('+') {
+                Some((mods, key)) if !key.is_empty() => (mods, key),
+                _ => ("", s),
+            },
+        };
+        let mut c = Chord { key: key_from_label(key.trim())?, command: false, alt: false, shift: false, mac_ctrl: false };
+        for m in mods.split('+').filter(|_| !mods.is_empty()) {
+            let held = match m.trim().to_ascii_lowercase().as_str() {
+                "ctrl" | "cmd" => &mut c.command,
+                "control" if MAC => &mut c.mac_ctrl,
+                "control" => &mut c.command,
+                "alt" | "option" => &mut c.alt,
+                "shift" => &mut c.shift,
+                _ => return None,
+            };
+            if *held {
+                return None;
+            }
+            *held = true;
+        }
+        Some(c)
+    }
+
+    /// As the keyboard settings show it on this system: `Cmd` for the
+    /// command key on macOS, `Ctrl` for Control there and everywhere else.
+    #[cfg_attr(not(test), expect(dead_code, reason = "shown once the palette and settings list keys from the map (custom key bindings, step 3)"))]
+    pub fn label(&self) -> String {
+        let mut s = String::new();
+        if self.mac_ctrl {
+            s += "Ctrl+";
+        }
+        if self.command {
+            s += if MAC { "Cmd+" } else { "Ctrl+" };
+        }
+        if self.alt {
+            s += "Alt+";
+        }
+        if self.shift {
+            s += "Shift+";
+        }
+        s + key_label(self.key)
+    }
+}
+
+/// The keys as xcmd comes with them. A command's keys are listed in this
+/// order. Cursor and selection keys keep working with Shift held (as
+/// Shift+Space selects while extending a range); commands run on their own
+/// keys only.
+fn defaults() -> Vec<(&'static str, KeyAction)> {
+    use CommandId as C;
+    use KeyAction::{Extend as E, Move as M, Run as R, Toggle as T};
+    let mut keys = vec![
+        // The terminal's take Control on macOS too.
+        ("Control+`", R(C::ToggleTerminal)),
+        ("Control+O", R(C::ExpandTerminal)),
+        // Navigation.
+        ("Enter", R(C::Open)),
+        ("Ctrl+PgDn", R(C::OpenContainer)),
+        ("Backspace", R(C::GoUp)),
+        ("Ctrl+PgUp", R(C::GoUp)),
+        ("Ctrl+L", R(C::GoTo)),
+        // As in Explorer.
+        ("Alt+←", R(C::Back)),
+        ("Alt+→", R(C::Forward)),
+        ("Ctrl+R", R(C::Refresh)),
+        // The drive menus, as in Total Commander.
+        ("Alt+F1", R(C::DrivesLeft)),
+        ("Alt+F2", R(C::DrivesRight)),
+        // Total Commander's directory hotlist key.
+        ("Ctrl+D", R(C::Bookmarks)),
+        ("Ctrl+Shift+D", R(C::ToggleBookmark)),
+        // Files.
+        ("F5", R(C::Copy)),
+        ("F6", R(C::Move)),
+        ("Shift+F5", R(C::CopyHere)),
+        ("Shift+F6", R(C::MoveHere)),
+        // Pack and extract, as in Total Commander.
+        ("Alt+F5", R(C::Pack)),
+        ("Alt+Shift+F5", R(C::PackMove)),
+        ("Alt+F9", R(C::Extract)),
+        ("Alt+Shift+Enter", R(C::CalcSizes)),
+        ("F4", R(C::Edit)),
+        ("Shift+F4", R(C::EditNew)),
+        ("F7", R(C::NewFolder)),
+        ("F2", R(C::Rename)),
+        // As in Total Commander; with Shift: undo the last one.
+        ("Ctrl+M", R(C::MultiRename)),
+        ("Ctrl+Shift+M", R(C::UndoMultiRename)),
+        ("F8", R(C::Delete)),
+        ("Del", R(C::Delete)),
+        ("Shift+F8", R(C::DeletePermanently)),
+        ("Shift+Del", R(C::DeletePermanently)),
+        // As in Explorer and Total Commander.
+        ("Alt+Enter", R(C::Properties)),
+        ("Ctrl+Z", R(C::UndoProperties)),
+        // Selection.
+        ("Ctrl+A", R(C::SelectAll)),
+        ("Ctrl+Shift+A", R(C::DeselectAll)),
+        // Search and filter.
+        ("Ctrl+S", R(C::Search)),
+        ("Ctrl+F", R(C::Filter)),
+        ("Shift+Enter", R(C::RevealItem)),
+        ("Alt+F7", R(C::FindFiles)),
+        // Tabs, like browsers.
+        ("Ctrl+T", R(C::NewTab)),
+        ("Ctrl+↑", R(C::OpenInNewTab)),
+        ("Ctrl+W", R(C::CloseTab)),
+        ("Ctrl+Shift+T", R(C::ReopenTab)),
+        ("Ctrl+Tab", R(C::NextTab)),
+        ("Ctrl+Shift+Tab", R(C::PrevTab)),
+        ("Ctrl+Shift+PgUp", R(C::MoveTabLeft)),
+        ("Ctrl+Shift+PgDn", R(C::MoveTabRight)),
+        ("Ctrl+1", R(C::GoToTab(1))),
+        ("Ctrl+2", R(C::GoToTab(2))),
+        ("Ctrl+3", R(C::GoToTab(3))),
+        ("Ctrl+4", R(C::GoToTab(4))),
+        ("Ctrl+5", R(C::GoToTab(5))),
+        ("Ctrl+6", R(C::GoToTab(6))),
+        ("Ctrl+7", R(C::GoToTab(7))),
+        ("Ctrl+8", R(C::GoToTab(8))),
+        ("Ctrl+9", R(C::GoToTab(9))),
+        // Panels.
+        ("Tab", R(C::SwitchPanel)),
+        ("Ctrl+←", R(C::FolderToLeft)),
+        ("Ctrl+→", R(C::FolderToRight)),
+        ("Ctrl+U", R(C::SwapPanels)),
+    ];
+    // Ctrl+H, as in GNOME, KDE and others. On macOS Cmd+H hides the app, so
+    // there it is Cmd+Shift+., as in Finder. Alt+. as in Dolphin and
+    // Midnight Commander.
+    keys.push((if MAC { "Ctrl+Shift+." } else { "Ctrl+H" }, R(C::ToggleHidden)));
+    keys.push(("Alt+.", R(C::ToggleHidden)));
+    keys.extend([
+        // View and compare.
+        ("F3", R(C::View)),
+        ("Shift+F3", R(C::QuickView)),
+        ("Ctrl+F3", R(C::CompareFiles)),
+        ("Ctrl+Shift+F3", R(C::CompareFilesInPanels)),
+        ("Shift+F2", R(C::Compare)),
+        // In compare mode (else Alt+↑ goes up, as in Explorer: see
+        // `handle_keys`).
+        ("Alt+↓", R(C::NextChangedFile)),
+        ("Alt+↑", R(C::PrevChangedFile)),
+        // Window.
+        ("F1", R(C::ShowPalette)),
+        ("Ctrl+P", R(C::ShowPalette)),
+        ("Ctrl+Shift+P", R(C::ShowPalette)),
+        ("Ctrl+,", R(C::OpenSettings)),
+        ("Ctrl+Q", R(C::Quit)),
+    ]);
+    if MAC {
+        // Finder's Get Info.
+        keys.push(("Ctrl+I", R(C::Properties)));
+    }
+    for (key, mv) in
+        [("↑", Move::Up), ("↓", Move::Down), ("PgUp", Move::PageUp), ("PgDn", Move::PageDown), ("Home", Move::Home), ("End", Move::End)]
+    {
+        keys.push((key, M(mv)));
+    }
+    // Shift+movement selects; Shift with ← / → scrolls as without it.
+    keys.extend([
+        ("Shift+↑", E(Move::Up)),
+        ("Shift+↓", E(Move::Down)),
+        ("Shift+PgUp", E(Move::PageUp)),
+        ("Shift+PgDn", E(Move::PageDown)),
+        ("Shift+Home", E(Move::Home)),
+        ("Shift+End", E(Move::End)),
+        ("Ctrl+Home", M(Move::Home)),
+        ("Ctrl+End", M(Move::End)),
+        ("Ctrl+Shift+Home", M(Move::Home)),
+        ("Ctrl+Shift+End", M(Move::End)),
+        // As in Total Commander, when the columns don't fit.
+        ("←", KeyAction::ScrollColumns(-1.0)),
+        ("→", KeyAction::ScrollColumns(1.0)),
+        ("Shift+←", KeyAction::ScrollColumns(-1.0)),
+        ("Shift+→", KeyAction::ScrollColumns(1.0)),
+        ("Ins", T(true)),
+        ("Shift+Ins", T(true)),
+        ("Space", T(false)),
+        ("Shift+Space", T(false)),
+        ("Esc", KeyAction::Escape),
+        ("Shift+Esc", KeyAction::Escape),
+    ]);
+    keys
+}
+
+/// What keys do in the file panels.
+pub struct Keymap {
+    /// In order: a command's keys are listed so.
+    bindings: Vec<(Chord, KeyAction)>,
+    actions: HashMap<Chord, KeyAction>,
+}
+
+impl Default for Keymap {
+    fn default() -> Keymap {
+        let bindings: Vec<(Chord, KeyAction)> = defaults()
+            .into_iter()
+            .map(|(key, action)| (Chord::parse(key).unwrap_or_else(|| panic!("default key {key}")), action))
+            .collect();
+        let actions = bindings.iter().copied().collect();
+        Keymap { bindings, actions }
+    }
+}
+
+impl Keymap {
+    /// What `key` pressed with `m` does.
+    pub fn action(&self, key: Key, m: Modifiers) -> Option<KeyAction> {
+        self.actions.get(&Chord::from_event(key, m)).copied()
+    }
+
+    /// The keys that run `cmd`, in order.
+    #[cfg_attr(not(test), expect(dead_code, reason = "shown once the palette and settings list keys from the map (custom key bindings, step 3)"))]
+    pub fn keys_of(&self, cmd: CommandId) -> impl Iterator<Item = Chord> + '_ {
+        self.bindings.iter().filter(move |(_, a)| *a == KeyAction::Run(cmd)).map(|(c, _)| *c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chord(key: Key, command: bool, alt: bool, shift: bool) -> Chord {
+        Chord { key, command, alt, shift, mac_ctrl: false }
+    }
+
+    #[test]
+    fn defaults_parse_and_bind_each_key_once() {
+        let mut seen = HashMap::new();
+        for (key, action) in defaults() {
+            let c = Chord::parse(key).unwrap_or_else(|| panic!("{key}"));
+            if let Some(before) = seen.insert(c, action) {
+                panic!("{key} bound twice: {before:?} and {action:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn chords_parse() {
+        assert_eq!(Chord::parse("Ctrl+Shift+F5"), Some(chord(Key::F5, true, false, true)));
+        assert_eq!(Chord::parse("Alt+←"), Some(chord(Key::ArrowLeft, false, true, false)));
+        assert_eq!(Chord::parse("F3"), Some(chord(Key::F3, false, false, false)));
+        assert_eq!(Chord::parse("Ctrl++"), Some(chord(Key::Plus, true, false, false)));
+        assert_eq!(Chord::parse("+"), Some(chord(Key::Plus, false, false, false)));
+        assert_eq!(Chord::parse(" ctrl + shift + a "), Some(chord(Key::A, true, false, true)));
+        assert_eq!(Chord::parse("Cmd+PageDown"), Some(chord(Key::PageDown, true, false, false)));
+        assert_eq!(Chord::parse("Option+Delete"), Some(chord(Key::Delete, false, true, false)));
+        assert_eq!(Chord::parse("Ctrl+`"), Some(chord(Key::Backtick, true, false, false)));
+        let control = Chord::parse("Control+O").unwrap();
+        assert_eq!((control.command, control.mac_ctrl), (!MAC, MAC));
+        for bad in ["", "Ctrl+", "Ctrl+Ctrl+A", "Hyper+A", "F99", "Ctrl+Shift", "AB"] {
+            assert_eq!(Chord::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn labels_read_back() {
+        assert_eq!(chord(Key::PageUp, true, false, true).label(), if MAC { "Cmd+Shift+PgUp" } else { "Ctrl+Shift+PgUp" });
+        assert_eq!(chord(Key::Enter, false, true, true).label(), "Alt+Shift+Enter");
+        if !MAC {
+            for (key, _) in defaults() {
+                let c = Chord::parse(key).unwrap();
+                assert_eq!(Chord::parse(&c.label()), Some(c), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn control_with_cmd_is_cmd() {
+        let m = Modifiers { ctrl: true, command: true, ..Default::default() };
+        assert_eq!(Chord::from_event(Key::A, m), chord(Key::A, true, false, false));
+        // Ctrl alone is the command key outside macOS, Control on macOS.
+        let c = Chord::from_event(Key::O, Modifiers::CTRL);
+        assert_eq!((c.command, c.mac_ctrl), (!MAC, MAC));
+    }
+
+    /// The keys the palette and the keyboard settings list are the map's,
+    /// in its order, apart from those the panels don't take through the map.
+    /// (macOS lists fewer: Cmd+I isn't shown.)
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn listed_keys_are_the_maps() {
+        const ELSEWHERE: &[&str] = &[
+            // Selection and Esc (not commands), the clipboard and zoom
+            // (egui's events), typed characters, the mouse.
+            "Space", "Esc", "Ctrl+C", "Ctrl+X", "Ctrl+V", "Ctrl++", "Ctrl+-", "Ctrl+0", "*", "+", "-", "/",
+            "start typing", "Mouse back", "Mouse forward", "Ctrl+Mouse wheel",
+        ];
+        let keymap = Keymap::default();
+        for c in crate::palette::COMMANDS {
+            let listed: Vec<String> = c
+                .keys
+                .split(", ")
+                .map(|k| k.strip_prefix("or ").unwrap_or(k))
+                .filter(|k| !k.is_empty() && !ELSEWHERE.contains(k))
+                .map(|k| Chord::parse(k).unwrap_or_else(|| panic!("{:?}: {k}", c.id)).label())
+                .collect();
+            let mapped: Vec<String> = keymap.keys_of(c.id).map(|k| k.label()).collect();
+            assert_eq!(listed, mapped, "{:?}", c.id);
+        }
+    }
+}

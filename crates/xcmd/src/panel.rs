@@ -205,7 +205,7 @@ struct Anchor {
     select: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Move {
     Up,
     Down,

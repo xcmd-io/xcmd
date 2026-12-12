@@ -4068,19 +4068,19 @@ fn key_map() {
     assert!(matches!(key_action(Key::Delete, shift), Some(KeyAction::Run(CommandId::DeletePermanently))));
     assert!(matches!(key_action(Key::F8, shift), Some(KeyAction::Run(CommandId::DeletePermanently))));
     // Windows: Shift+Delete arrives as a Cut event; Ctrl+X too, but isn't ours.
-    assert!(matches!(event_action(&egui::Event::Cut, shift), Some(KeyAction::Run(CommandId::DeletePermanently))));
-    assert!(matches!(event_action(&egui::Event::Cut, ctrl()), Some(KeyAction::Run(CommandId::CutToClipboard))));
-    assert!(matches!(event_action(&egui::Event::Copy, ctrl()), Some(KeyAction::Run(CommandId::CopyToClipboard))));
-    assert!(event_action(&egui::Event::Cut, none).is_none(), "a keyboard's own Cut key");
+    assert!(matches!(event_action(&Keymap::default(), &egui::Event::Cut, shift), Some(KeyAction::Run(CommandId::DeletePermanently))));
+    assert!(matches!(event_action(&Keymap::default(), &egui::Event::Cut, ctrl()), Some(KeyAction::Run(CommandId::CutToClipboard))));
+    assert!(matches!(event_action(&Keymap::default(), &egui::Event::Copy, ctrl()), Some(KeyAction::Run(CommandId::CopyToClipboard))));
+    assert!(event_action(&Keymap::default(), &egui::Event::Cut, none).is_none(), "a keyboard's own Cut key");
     assert!(matches!(key_action(Key::ArrowDown, shift), Some(KeyAction::Extend(Move::Down))));
     assert!(matches!(key_action(Key::End, shift), Some(KeyAction::Extend(Move::End))));
     assert!(matches!(key_action(Key::Insert, none), Some(KeyAction::Toggle(true))));
     assert!(matches!(key_action(Key::Space, none), Some(KeyAction::Toggle(false))));
     assert!(matches!(key_action(Key::A, ctrl()), Some(KeyAction::Run(CommandId::SelectAll))));
     let text = |t: &str| egui::Event::Text(t.into());
-    assert!(matches!(event_action(&text("+"), none), Some(KeyAction::Run(CommandId::SelectPattern))));
-    assert!(matches!(event_action(&text("*"), none), Some(KeyAction::Run(CommandId::InvertSelection))));
-    assert!(event_action(&text("a"), none).is_none());
+    assert!(matches!(event_action(&Keymap::default(), &text("+"), none), Some(KeyAction::Run(CommandId::SelectPattern))));
+    assert!(matches!(event_action(&Keymap::default(), &text("*"), none), Some(KeyAction::Run(CommandId::InvertSelection))));
+    assert!(event_action(&Keymap::default(), &text("a"), none).is_none());
     assert!(matches!(key_action(Key::F, ctrl()), Some(KeyAction::Run(CommandId::Filter))));
     assert!(matches!(key_action(Key::Period, alt), Some(KeyAction::Run(CommandId::ToggleHidden))));
     let ctrl_shift_period = Modifiers { shift: true, ..ctrl() };
@@ -4683,4 +4683,175 @@ fn compare_mode_goes_on_in_the_parents_of_folders_of_the_same_name() {
     app.go_up(0);
     assert!(app.compare.is_none());
     assert_eq!(app.panel(0).listing.path, parents[0]);
+}
+
+/// What `key` with `m` does with the default keys.
+fn key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
+    Keymap::default().action(key, m)
+}
+
+/// The modifiers as egui sets them for the command key, Alt and Shift.
+fn held(command: bool, alt: bool, shift: bool) -> Modifiers {
+    let mac = cfg!(target_os = "macos");
+    Modifiers { alt, shift, command, ctrl: command && !mac, mac_cmd: command && mac }
+}
+
+#[test]
+fn keymap_does_what_the_old_map_did() {
+    let keymap = Keymap::default();
+    for &key in Key::ALL {
+        for bits in 0..8 {
+            let (command, alt, shift) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            let (old, new) = (legacy_key_action(key, held(command, alt, shift)), keymap.action(key, held(command, alt, shift)));
+            if old == new {
+                continue;
+            }
+            // The terminal's keys were caught before the old map.
+            let terminal =
+                old.is_none() && matches!(new, Some(KeyAction::Run(CommandId::ToggleTerminal | CommandId::ExpandTerminal)));
+            // The old map ran some commands with Shift too, only by ignoring
+            // Shift (Ctrl+Shift+Q quit); commands run on their own keys now.
+            let shift_ignored = shift
+                && new.is_none()
+                && matches!(old, Some(KeyAction::Run(_)))
+                && old == legacy_key_action(key, held(command, alt, false));
+            assert!(terminal || shift_ignored, "{key:?} command={command} alt={alt} shift={shift}: {old:?} became {new:?}");
+        }
+    }
+}
+
+/// The key map as it was before keys could be changed (`key_action` in
+/// keys.rs): the default keymap must do the same, apart from what
+/// [`keymap_does_what_the_old_map_did`] allows.
+fn legacy_key_action(key: Key, m: Modifiers) -> Option<KeyAction> {
+    use CommandId as C;
+    use KeyAction::{Move as M, Run as R};
+    if m.alt {
+        return match key {
+            // In compare mode: the previous / next changed file (else Alt+↑
+            // goes up, as in Explorer).
+            Key::ArrowUp if !m.command => Some(R(C::PrevChangedFile)),
+            Key::ArrowDown if !m.command => Some(R(C::NextChangedFile)),
+            Key::ArrowLeft if !m.command => Some(R(C::Back)),
+            Key::ArrowRight if !m.command => Some(R(C::Forward)),
+            // The drive menus, as in Total Commander.
+            Key::F1 if !m.command => Some(R(C::DrivesLeft)),
+            Key::F2 if !m.command => Some(R(C::DrivesRight)),
+            // As in Dolphin and Midnight Commander.
+            Key::Period if !m.command => Some(R(C::ToggleHidden)),
+            // As in Total Commander.
+            Key::Enter if m.shift && !m.command => Some(R(C::CalcSizes)),
+            // As in Explorer and Total Commander.
+            Key::Enter if !m.command => Some(R(C::Properties)),
+            Key::F7 if !m.shift && !m.command => Some(R(C::FindFiles)),
+            // Pack into archive, as in Total Commander.
+            Key::F5 if !m.shift && !m.command => Some(R(C::Pack)),
+            Key::F5 if !m.command => Some(R(C::PackMove)),
+            // Extract, as in Total Commander.
+            Key::F9 if !m.shift && !m.command => Some(R(C::Extract)),
+            _ => None,
+        };
+    }
+    if m.command {
+        return Some(match key {
+            Key::P => R(C::ShowPalette), // Ctrl+P and Ctrl+Shift+P
+            Key::L => R(C::GoTo),
+            Key::R => R(C::Refresh),
+            // Ctrl+H, as in GNOME, KDE and others. On macOS Cmd+H hides the
+            // app, so there it is Cmd+Shift+., as in Finder.
+            Key::H if !cfg!(target_os = "macos") => R(C::ToggleHidden),
+            Key::Period if m.shift && cfg!(target_os = "macos") => R(C::ToggleHidden),
+            Key::U => R(C::SwapPanels),
+            Key::T if m.shift => R(C::ReopenTab),
+            Key::A if m.shift => R(C::DeselectAll),
+            Key::A => R(C::SelectAll),
+            Key::T => R(C::NewTab),
+            Key::W => R(C::CloseTab),
+            Key::Tab if m.shift => R(C::PrevTab),
+            Key::Tab => R(C::NextTab),
+            Key::ArrowUp => R(C::OpenInNewTab),
+            Key::ArrowLeft => R(C::FolderToLeft),
+            Key::ArrowRight => R(C::FolderToRight),
+            Key::Num1 => R(C::GoToTab(1)),
+            Key::Num2 => R(C::GoToTab(2)),
+            Key::Num3 => R(C::GoToTab(3)),
+            Key::Num4 => R(C::GoToTab(4)),
+            Key::Num5 => R(C::GoToTab(5)),
+            Key::Num6 => R(C::GoToTab(6)),
+            Key::Num7 => R(C::GoToTab(7)),
+            Key::Num8 => R(C::GoToTab(8)),
+            Key::Num9 => R(C::GoToTab(9)),
+            Key::Q => R(C::Quit),
+            // As in Total Commander; with Shift: undo the last one.
+            Key::M if m.shift => R(C::UndoMultiRename),
+            Key::M => R(C::MultiRename),
+            // Finder's Get Info.
+            Key::I if cfg!(target_os = "macos") && !m.shift => R(C::Properties),
+            Key::Z if !m.shift => R(C::UndoProperties),
+            Key::Comma => R(C::OpenSettings),
+            Key::F if !m.shift => R(C::Filter),
+            // Total Commander's directory hotlist key.
+            Key::D if m.shift => R(C::ToggleBookmark),
+            Key::D => R(C::Bookmarks),
+            Key::S if !m.shift => R(C::Search),
+            // Like browsers.
+            Key::PageUp if m.shift => R(C::MoveTabLeft),
+            Key::PageDown if m.shift => R(C::MoveTabRight),
+            Key::PageUp => R(C::GoUp),
+            Key::PageDown => R(C::OpenContainer),
+            Key::F3 if m.shift => R(C::CompareFilesInPanels),
+            Key::F3 => R(C::CompareFiles),
+            Key::Home => M(Move::Home),
+            Key::End => M(Move::End),
+            _ => return None,
+        });
+    }
+    use KeyAction::{Extend as E, Toggle as T};
+    if m.shift {
+        let extend = match key {
+            Key::ArrowUp => Some(Move::Up),
+            Key::ArrowDown => Some(Move::Down),
+            Key::PageUp => Some(Move::PageUp),
+            Key::PageDown => Some(Move::PageDown),
+            Key::Home => Some(Move::Home),
+            Key::End => Some(Move::End),
+            _ => None,
+        };
+        if let Some(mv) = extend {
+            return Some(E(mv));
+        }
+    }
+    Some(match key {
+        Key::Insert => T(true),
+        Key::Space => T(false),
+        Key::Escape => KeyAction::Escape,
+        Key::F1 => R(C::ShowPalette),
+        Key::F2 if m.shift => R(C::Compare),
+        Key::F2 => R(C::Rename),
+        Key::F3 if m.shift => R(C::QuickView),
+        Key::F3 => R(C::View),
+        Key::F4 if m.shift => R(C::EditNew),
+        Key::F4 => R(C::Edit),
+        Key::F5 if m.shift => R(C::CopyHere),
+        Key::F5 => R(C::Copy),
+        Key::F6 if m.shift => R(C::MoveHere),
+        Key::F6 => R(C::Move),
+        Key::F7 => R(C::NewFolder),
+        Key::F8 | Key::Delete if m.shift => R(C::DeletePermanently),
+        Key::F8 | Key::Delete => R(C::Delete),
+        Key::Backspace => R(C::GoUp),
+        Key::Enter if m.shift => R(C::RevealItem),
+        Key::Enter => R(C::Open),
+        Key::Tab => R(C::SwitchPanel),
+        Key::ArrowUp => M(Move::Up),
+        Key::ArrowDown => M(Move::Down),
+        Key::PageUp => M(Move::PageUp),
+        Key::PageDown => M(Move::PageDown),
+        Key::Home => M(Move::Home),
+        Key::End => M(Move::End),
+        // As in Total Commander, when the columns don't fit.
+        Key::ArrowLeft => KeyAction::ScrollColumns(-1.0),
+        Key::ArrowRight => KeyAction::ScrollColumns(1.0),
+        _ => return None,
+    })
 }

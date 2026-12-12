@@ -28,6 +28,7 @@ mod fmt;
 mod fonts;
 mod multi_rename;
 mod highlight;
+mod keymap;
 mod palette;
 mod panel;
 mod picture;

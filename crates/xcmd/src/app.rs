@@ -64,7 +64,8 @@ mod themes;
 mod viewing;
 
 use drag_drop::{drag_cursor, drag_label};
-use keys::{keeps_diff, key_action};
+use crate::keymap::{KeyAction, Keymap};
+use keys::keeps_diff;
 use multi_rename::OpenMultiRename;
 use properties::{OpenProperties, UndoProps};
 
@@ -931,6 +932,8 @@ pub struct XcmdApp {
     /// The last key pressed was an Alt shortcut (Alt+., Alt+←…): the text
     /// Windows makes of it (a ".") is not typing.
     after_alt_key: bool,
+    /// What keys do in the panels.
+    keymap: Keymap,
     /// The quick view, while open.
     pane: Option<Pane>,
     /// The quick view has the keyboard (Tab switches between it and the list).
@@ -1228,6 +1231,7 @@ impl XcmdApp {
             settings_dirty: None,
             opener: crate::os_open::Opener::new(ctx.clone()),
             after_alt_key: false,
+            keymap: Keymap::default(),
             drives: Default::default(),
             popup_open: false,
             cut_from: None,
@@ -3810,19 +3814,6 @@ impl eframe::App for XcmdApp {
         // Middle-button autoscroll outside the panels and the viewer.
         crate::autoscroll::finish(ctx, &theme);
     }
-}
-
-enum KeyAction {
-    Move(Move),
-    /// ← / →: the columns scrolled sideways (-1 / 1), if wider than the panel.
-    ScrollColumns(f32),
-    /// Shift+movement: move and select the range.
-    Extend(Move),
-    /// Insert (true: also move down) / Space.
-    Toggle(bool),
-    /// Deselects all, or with nothing selected clears the filter.
-    Escape,
-    Run(CommandId),
 }
 
 /// A key or text while the active panel's search box (searching or

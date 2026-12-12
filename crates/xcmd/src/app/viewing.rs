@@ -199,33 +199,38 @@ impl XcmdApp {
     /// The keys while files are compared in the panels: the comparison's
     /// own, and those of commands that don't need a list.
     pub(super) fn diff_keys(&mut self, ctx: &egui::Context) {
+        let keymap = &self.keymap;
         let Some(d) = &mut self.diff else { return };
         let mut actions = Vec::new();
         let mut commands = Vec::new();
         ctx.input_mut(|i| {
             i.events.retain(|e| {
-                // Ctrl+Shift+F3 closes it, Ctrl+F3 moves it into a window
-                // (before the viewer takes F3 for itself).
-                if let egui::Event::Key { key: Key::F3, pressed: true, modifiers, .. } = e {
-                    if modifiers.command && !modifiers.alt {
-                        commands.push(if modifiers.shift { CommandId::CompareFilesInPanels } else { CommandId::CompareFiles });
-                        return false;
-                    }
-                }
+                let action = match e {
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => keymap.action(*key, *modifiers),
+                    _ => None,
+                };
+                // Before the viewer takes their keys for itself (F3): Ctrl+Shift+F3
+                // closes the comparison, Ctrl+F3 moves it into a window, and
                 // Ctrl+U swaps the panels, and the files with them.
-                if let egui::Event::Key { key: Key::U, pressed: true, modifiers, .. } = e {
-                    if modifiers.command && !modifiers.shift && !modifiers.alt {
-                        commands.push(CommandId::SwapPanels);
-                        return false;
-                    }
+                if let Some(KeyAction::Run(
+                    cmd @ (CommandId::CompareFiles | CommandId::CompareFilesInPanels | CommandId::SwapPanels),
+                )) = action
+                {
+                    commands.push(cmd);
+                    return false;
                 }
                 if let Some(a) = d.input(e) {
                     actions.extend(a);
                     return false;
                 }
                 match e {
-                    egui::Event::Key { key, pressed: true, modifiers, .. } => match key_action(*key, *modifiers) {
-                        Some(KeyAction::Run(cmd)) if keeps_diff(cmd) || cmd == CommandId::QuickView => {
+                    // Not the terminal's keys: `handle_keys` takes those, as
+                    // it knows where the keyboard is.
+                    egui::Event::Key { pressed: true, .. } => match action {
+                        Some(KeyAction::Run(cmd))
+                            if (keeps_diff(cmd) || cmd == CommandId::QuickView)
+                                && !matches!(cmd, CommandId::ToggleTerminal | CommandId::ExpandTerminal) =>
+                        {
                             commands.push(cmd);
                             false
                         }
