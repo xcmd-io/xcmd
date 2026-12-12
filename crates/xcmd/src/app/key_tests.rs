@@ -242,6 +242,30 @@ fn clicking_active_panel_takes_keyboard_back_from_terminal() {
 }
 
 #[test]
+fn bulk_tab_close_actions_preserve_the_clicked_tab() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+
+    app.new_tab_at(0, "/one".into(), None, true, true);
+    app.new_tab_at(0, "/two".into(), None, true, true);
+    app.new_tab_at(0, "/three".into(), None, true, true);
+    assert_eq!(app.sides[0].tabs.len(), 4);
+
+    let keep = app.sides[0].tabs[1].uid;
+    app.close_tabs_to_the_right(0, 1);
+    assert_eq!(app.sides[0].tabs.len(), 2);
+    assert_eq!(app.sides[0].current, 1);
+    assert_eq!(app.sides[0].tabs[1].uid, keep);
+
+    app.close_other_tabs(0, 1);
+    assert_eq!(app.sides[0].tabs.len(), 1);
+    assert_eq!(app.sides[0].current, 0);
+    assert_eq!(app.sides[0].tabs[0].uid, keep);
+}
+
+#[test]
 fn file_and_list_context_menus_target_the_clicked_panel_and_items() {
     let ctx = egui::Context::default();
     let hosts = [Some(fixture_host("local")), None, None];

@@ -2014,6 +2014,32 @@ impl XcmdApp {
         self.mark_settings_dirty();
     }
 
+    fn close_other_tabs(&mut self, side: usize, keep: usize) {
+        if keep >= self.sides[side].tabs.len() {
+            return;
+        }
+        self.activate_tab(side, keep);
+        let keep_uid = self.sides[side].tabs[keep].uid;
+        loop {
+            let tabs = &mut self.sides[side].tabs;
+            let to_close = tabs.iter().rposition(|tab| tab.uid != keep_uid);
+            let Some(to_close) = to_close else {
+                break;
+            };
+            self.close_tab(side, to_close);
+        }
+    }
+
+    fn close_tabs_to_the_right(&mut self, side: usize, from: usize) {
+        if from >= self.sides[side].tabs.len() {
+            return;
+        }
+        self.activate_tab(side, from);
+        while self.sides[side].tabs.len() > from + 1 {
+            self.close_tab(side, self.sides[side].tabs.len() - 1);
+        }
+    }
+
     fn reopen_tab(&mut self) {
         match self.closed_tabs.pop() {
             Some((side, tab, plugin)) => {
@@ -3612,6 +3638,8 @@ impl eframe::App for XcmdApp {
             match a {
                 TabAction::Activate(t) => self.activate_tab(i, t),
                 TabAction::Close(t) => self.close_tab(i, t),
+                TabAction::CloseOthers(t) => self.close_other_tabs(i, t),
+                TabAction::CloseRight(t) => self.close_tabs_to_the_right(i, t),
                 TabAction::Reopen => self.reopen_tab(),
                 TabAction::MoveLeft(t) => {
                     if t > 0 {

@@ -163,6 +163,8 @@ pub(crate) fn shifts_gap(widths: &[f32], from: Option<usize>, to: Option<usize>,
 pub enum TabAction {
     Activate(usize),
     Close(usize),
+    CloseOthers(usize),
+    CloseRight(usize),
     New,
     Reopen,
     MoveLeft(usize),
@@ -776,6 +778,14 @@ fn tab(
         }
         if closable && ui.button("Close tab").clicked() {
             actions.push(TabAction::Close(i));
+            ui.close();
+        }
+        if closable && ui.button("Close all other tabs").clicked() {
+            actions.push(TabAction::CloseOthers(i));
+            ui.close();
+        }
+        if i + 1 < count && ui.button("Close all tabs to the right").clicked() {
+            actions.push(TabAction::CloseRight(i));
             ui.close();
         }
         if ui.button("Reopen closed tab").clicked() {
