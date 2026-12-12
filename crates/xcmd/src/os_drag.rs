@@ -1,7 +1,8 @@
 //! Handing items to other programs and taking them from them: dragging
 //! out of xcmd (into Explorer, the desktop, an e-mail…) and the clipboard
-//! (Ctrl+C, Ctrl+X and Ctrl+V with Explorer). Dragging out is Windows
-//! only for now; the clipboard elsewhere is in `os_clip.rs`.
+//! (Ctrl+C, Ctrl+X and Ctrl+V with Explorer). Dragging out works on
+//! Windows and macOS (`os_drag_mac.rs`); the clipboard elsewhere is in
+//! `os_clip.rs`.
 //!
 //! When items dragged inside xcmd leave its window, the drag is handed to
 //! Windows: the shell builds the same data object Explorer itself would
@@ -21,15 +22,38 @@ pub enum Outcome {
     Copied,
     /// Moved (or possibly moved: the source folder should be read again).
     Moved,
+    /// Handed to the system, which goes on with it (macOS): how it ended
+    /// comes later from [`drag_finished`].
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Started,
 }
 
 /// Hands a drag of `paths` (full paths of local items, all in one folder)
 /// to the system and waits for it to end. `window`: the main window's
-/// handle. None where this is not supported (other systems, or the items
-/// couldn't be described to the shell).
+/// handle (unused on macOS). None where this is not supported (Linux, or
+/// the items couldn't be described to the system).
 pub fn drag_out(window: Option<isize>, paths: &[String]) -> Option<Outcome> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = window;
+        mac::drag_out(paths)
+    }
+    #[cfg(not(target_os = "macos"))]
     imp::drag_out(window?, paths)
 }
+
+/// How a drag that was [`Outcome::Started`] ended, once it has (macOS);
+/// None while it goes on, and always elsewhere.
+pub fn drag_finished() -> Option<Outcome> {
+    #[cfg(target_os = "macos")]
+    return mac::finished();
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+#[cfg(target_os = "macos")]
+#[path = "os_drag_mac.rs"]
+mod mac;
 
 /// Puts `paths` (full paths of local items, all in one folder) on the
 /// clipboard as files, the way Explorer (Finder, file managers) does:
@@ -396,9 +420,8 @@ mod imp {
 
 #[cfg(not(all(windows, target_pointer_width = "64")))]
 mod imp {
-    use super::Outcome;
-
-    pub fn drag_out(_window: isize, _paths: &[String]) -> Option<Outcome> {
+    #[cfg(not(target_os = "macos"))]
+    pub fn drag_out(_window: isize, _paths: &[String]) -> Option<super::Outcome> {
         None
     }
 

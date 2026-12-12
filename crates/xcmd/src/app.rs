@@ -829,6 +829,9 @@ pub struct XcmdApp {
     /// The current drag already left the window (and was handed to the
     /// system, where it can be).
     dragged_out: bool,
+    /// A drag out of xcmd that the system goes on with (macOS): the plugin
+    /// and folder the items came from, and how many there are.
+    drag_out_pending: Option<(usize, String, usize)>,
     status: StatusBar,
     show_hidden: bool,
     /// Palette for the theme in effect (follows the OS in System mode).
@@ -1158,6 +1161,7 @@ impl XcmdApp {
             main_window: None,
             focus_viewport: None,
             dragged_out: false,
+            drag_out_pending: None,
             last_pattern: "*.*".to_owned(),
             icon: Arc::new(crate::app_icon()),
             status: StatusBar::new(),
@@ -6038,10 +6042,11 @@ impl XcmdApp {
     }
 
     /// Items dragged from a panel left the window: the drag goes on in the
-    /// system (Windows), so they can be dropped into Explorer or any other
-    /// program that takes files. Returns true if it did (the drag is over
-    /// then). The folder they came from is read again afterwards, in case
-    /// they were moved.
+    /// system (Windows, macOS), so they can be dropped into Explorer,
+    /// Finder or any other program that takes files. Returns true if it did
+    /// (the drag is over for egui then). The folder they came from is read
+    /// again afterwards, in case they were moved: on Windows when this
+    /// returns, on macOS when the system says the drag ended.
     fn drag_out(&mut self, ctx: &egui::Context, d: &DragItems) -> bool {
         if self.dragged_out || d.dir.is_empty() || !self.hosts[d.plugin].as_ref().is_some_and(|h| h.info.local) {
             return false;
@@ -6063,16 +6068,32 @@ impl XcmdApp {
         let Some((s, t)) = self.tab_index(d.uid) else { return false };
         let sep = self.sides[s].tabs[t].sep.clone();
         let paths: Vec<String> = d.items.iter().map(|(n, _)| path::join(&d.dir, n, &sep)).collect();
-        let Some(outcome) = crate::os_drag::drag_out(self.main_window, &paths) else { return false };
+        let Some(outcome) = crate::os_drag::drag_out(self.main_window, &paths) else {
+            // macOS can start one only while it handles a mouse event: tried
+            // again in the next frame.
+            if cfg!(target_os = "macos") {
+                self.dragged_out = false;
+            }
+            return false;
+        };
         egui::DragAndDrop::clear_payload(ctx);
-        // Whatever happened, the folder may have changed (a move, or a copy
-        // dropped back into it): read it again wherever it is shown.
         let plugin = self.sides[s].tabs[t].plugin;
-        self.reread_folder(plugin, &d.dir);
-        if outcome == crate::os_drag::Outcome::Moved {
-            self.toast(format!("Moved {}", fmt::plural(d.items.len(), "item", "items")));
+        if outcome == crate::os_drag::Outcome::Started {
+            self.drag_out_pending = Some((plugin, d.dir.clone(), d.items.len()));
+        } else {
+            self.dragged_out_ended(plugin, &d.dir, d.items.len(), outcome);
         }
         true
+    }
+
+    /// A drag out of xcmd ended. Whatever happened, the folder may have
+    /// changed (a move, or a copy dropped back into it): it is read again
+    /// wherever it is shown.
+    fn dragged_out_ended(&mut self, plugin: usize, dir: &str, count: usize, outcome: crate::os_drag::Outcome) {
+        self.reread_folder(plugin, dir);
+        if outcome == crate::os_drag::Outcome::Moved {
+            self.toast(format!("Moved {}", fmt::plural(count, "item", "items")));
+        }
     }
 
     /// Files dragged in from another program (Explorer…): the panel under
@@ -9301,6 +9322,11 @@ impl eframe::App for XcmdApp {
             }
         }
 
+        if let Some(outcome) = crate::os_drag::drag_finished() {
+            if let Some((plugin, dir, count)) = self.drag_out_pending.take() {
+                self.dragged_out_ended(plugin, &dir, count, outcome);
+            }
+        }
         if let Some(d) = &dragged {
             if !self.drag_out(ctx, d) {
                 drag_label(ctx, d, &theme);

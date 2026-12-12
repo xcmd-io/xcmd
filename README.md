@@ -863,11 +863,12 @@ panels are drawn joined, as one, with both their tabs active.
   label at the pointer says what will happen; `Esc` cancels the drag, so
   nothing is dropped when you let go. Files dragged in from
   Explorer or another program can be dropped onto a panel to copy them
-  into its folder. On Windows, items dragged out of the xcmd window go on
-  as a normal Windows drag: drop them into Explorer, onto the desktop or
-  into any program that takes files. That copies too, unless you hold
-  `Shift` (a move); the program you drop into does the work and shows its
-  own progress, and xcmd reads the folder again afterwards.
+  into its folder. On Windows and macOS, items dragged out of the xcmd
+  window go on as a normal drag of the system: drop them into Explorer or
+  Finder, onto the desktop or into any program that takes files. That
+  copies too, unless you hold `Shift` (a move); the program you drop into
+  does the work and shows its own progress, and xcmd reads the folder
+  again afterwards. (Not yet on Linux.)
 * **Folder sizes:** `Alt+Shift+Enter` (or *Calculate folder sizes* in the
   command palette) adds up what is in the selected folders, or in every
   folder shown if none are selected; `Space` does it for the folder under

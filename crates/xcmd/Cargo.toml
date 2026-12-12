@@ -49,8 +49,16 @@ tar = "0.4"
 
 # The system's "reduce motion" setting (system.rs). Both crates are already
 # in the build: objc2-app-kit through eframe, zbus through AccessKit.
+# Also dragging items out of xcmd (os_drag_mac.rs): objc2 and
+# objc2-foundation are in the build through winit as well.
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace", "NSAccessibility"] }
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSObject", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std", "NSWorkspace", "NSAccessibility",
+    "NSApplication", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSGraphicsContext",
+    "NSImage", "NSPasteboard", "NSResponder", "NSView", "NSWindow",
+] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
