@@ -859,6 +859,9 @@ pub struct PluginInfo {
     /// drives), if they aren't `columns` (empty: they are). Their values are
     /// sent with the top level's items as `columns`' are with a folder's.
     pub root_columns: Vec<ColumnDef>,
+    /// Other sets of columns, for folders whose `location` names them
+    /// (a database's tables, a table's columns), in declared order.
+    pub layouts: Vec<Layout>,
     /// Optional operations the plugin implements (see [`op`]); empty for a
     /// read-only plugin.
     pub ops: Vec<String>,
@@ -874,6 +877,50 @@ pub struct PluginInfo {
     pub props: Vec<PropDecl>,
 }
 
+/// A set of columns a plugin declares for some of its folders (`layouts`
+/// in `hello`); a folder uses it when its `location` names it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layout {
+    /// What `location` names it by, and the user's settings are kept under.
+    pub key: String,
+    /// What menus call it (`key` if the plugin gives none).
+    pub label: String,
+    pub columns: Vec<ColumnDef>,
+}
+
+impl Layout {
+    fn from_json(v: &Json) -> Option<Layout> {
+        let key = v.get("key")?.as_str()?.to_owned();
+        // `""` is the top level's (`root_columns`).
+        if key.is_empty() {
+            return None;
+        }
+        let label = v.get("label").and_then(Json::as_str).filter(|l| !l.is_empty()).map_or_else(|| key.clone(), str::to_owned);
+        let columns = v.get("columns").and_then(Json::as_array).unwrap_or_default().iter().filter_map(ColumnDef::from_json).collect();
+        Some(Layout { key, label, columns })
+    }
+
+    fn write_json(&self, out: &mut String) {
+        let mut o = ObjWriter::new(std::mem::take(out));
+        o.str("key", &self.key);
+        o.str("label", &self.label);
+        let cols = o.key("columns");
+        cols.push('[');
+        for (i, c) in self.columns.iter().enumerate() {
+            if i > 0 {
+                cols.push(',');
+            }
+            c.write_json(cols);
+        }
+        cols.push(']');
+        *out = o.finish();
+    }
+}
+
+/// The layout of a plugin's top level (`root_columns`), as
+/// [`PluginInfo::layout_at`] names it.
+pub const TOP_LAYOUT: &str = "";
+
 impl PluginInfo {
     /// Does the plugin implement this operation (see [`op`])?
     pub fn supports(&self, op: &str) -> bool {
@@ -888,7 +935,36 @@ impl PluginInfo {
     /// The columns of folder `path`: its top level's (`""`), if it has its
     /// own, else `columns`.
     pub fn columns_of(&self, path: &str) -> &[ColumnDef] {
-        if path.is_empty() && !self.root_columns.is_empty() { &self.root_columns } else { &self.columns }
+        self.columns_in(self.layout_at(path, None).as_deref()).unwrap_or(&self.columns)
+    }
+
+    /// The layout folder `path` uses, its `location` having named `named`:
+    /// that one, if declared; else at the top level ([`TOP_LAYOUT`]) its
+    /// own columns, if it has them; else none (`columns`).
+    pub fn layout_at(&self, path: &str, named: Option<&str>) -> Option<String> {
+        match named {
+            Some(key) if self.layouts.iter().any(|l| l.key == key) => Some(key.to_owned()),
+            _ if path.is_empty() && !self.root_columns.is_empty() => Some(TOP_LAYOUT.to_owned()),
+            _ => None,
+        }
+    }
+
+    /// The columns of layout `layout` (None: `columns`); None if it doesn't
+    /// declare it.
+    pub fn columns_in(&self, layout: Option<&str>) -> Option<&[ColumnDef]> {
+        match layout {
+            None => Some(&self.columns),
+            Some(TOP_LAYOUT) => Some(&self.root_columns).filter(|c| !c.is_empty()).map(Vec::as_slice),
+            Some(key) => self.layouts.iter().find(|l| l.key == key).map(|l| l.columns.as_slice()),
+        }
+    }
+
+    /// What menus call layout `layout`.
+    pub fn layout_label(&self, layout: &str) -> String {
+        match layout {
+            TOP_LAYOUT => "Top level".to_owned(),
+            key => self.layouts.iter().find(|l| l.key == key).map_or_else(|| key.to_owned(), |l| l.label.clone()),
+        }
     }
 
     /// Index into `Entry::values` for each column (None for derived and lazy ones).
@@ -1698,7 +1774,9 @@ pub enum Response {
     /// normalized form of a `list` request's path, sent once before any
     /// items (and before an `error`, if the path itself could be normalized).
     /// Clients use this path from then on. `parent` is `null` at the top.
-    Location { id: u64, path: String, parent: Option<String> },
+    /// `layout`: which of `hello`'s `layouts` the folder's items carry the
+    /// values of (none: `columns`).
+    Location { id: u64, path: String, parent: Option<String>, layout: Option<String> },
     /// `{"id":1,"type":"items","items":[{"n":"a.txt","k":"f","s":12,"m":1700000000}]}`
     Items { id: u64, items: Vec<Entry> },
     /// `{"id":2,"type":"details","items":[{"n":"a.dll","v":{"version":"1.2.3.4"}}]}`
@@ -1910,13 +1988,27 @@ impl Response {
                     }
                     out.push(']');
                 }
+                if !info.layouts.is_empty() {
+                    let out = o.key("layouts");
+                    out.push('[');
+                    for (i, l) in info.layouts.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        l.write_json(out);
+                    }
+                    out.push(']');
+                }
             }
-            Response::Location { path, parent, .. } => {
+            Response::Location { path, parent, layout, .. } => {
                 o.str("type", "location");
                 o.str("path", path);
                 match parent {
                     Some(p) => o.str("parent", p),
                     None => o.raw("parent", "null"),
+                }
+                if let Some(layout) = layout {
+                    o.str("layout", layout);
                 }
             }
             Response::Items { items, .. } => {
@@ -2190,6 +2282,13 @@ impl Response {
                         .iter()
                         .filter_map(ColumnDef::from_json)
                         .collect(),
+                    layouts: v
+                        .get("layouts")
+                        .and_then(Json::as_array)
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(Layout::from_json)
+                        .collect(),
                     props: v
                         .get("props")
                         .and_then(Json::as_array)
@@ -2239,7 +2338,7 @@ impl Response {
                     })
                     .collect(),
             },
-            "location" => Response::Location { id, path: s("path").ok_or("missing \"path\"")?, parent: s("parent") },
+            "location" => Response::Location { id, path: s("path").ok_or("missing \"path\"")?, parent: s("parent"), layout: s("layout") },
             "progress" => {
                 let n = |k: &str| v.get(k).and_then(Json::as_u64);
                 Response::Progress {
@@ -2667,6 +2766,11 @@ mod tests {
                 id: 0,
                 info: Box::new(PluginInfo {
                     props: Vec::new(),
+                    layouts: vec![Layout {
+                        key: "tables".into(),
+                        label: "Tables".into(),
+                        columns: vec![ColumnDef::new("name", "Name", ColumnType::Name), ColumnDef::new("rows", "Rows", ColumnType::Number)],
+                    }],
                     root_columns: vec![
                         ColumnDef::new("name", "Name", ColumnType::Name),
                         ColumnDef { width: Some(80.0), lazy: true, folders: true, ..ColumnDef::new("free", "Free", ColumnType::Size) },
@@ -2710,8 +2814,8 @@ mod tests {
                     values: vec![("version".into(), Value::Text("1.2.3.4".into())), ("n".into(), Value::Int(7))],
                 }],
             },
-            Response::Location { id: 1, path: "C:\\Users".into(), parent: Some("C:\\".into()) },
-            Response::Location { id: 1, path: "/".into(), parent: None },
+            Response::Location { id: 1, path: "C:\\Users".into(), parent: Some("C:\\".into()), layout: None },
+            Response::Location { id: 1, path: "/".into(), parent: None, layout: Some("tables".into()) },
             Response::Data { id: 11, size: 3, revision: "\"etag\"".into(), data: "AP8=".into() },
             Response::WriteReady { id: 12, offset: 3 },
             Response::Done { id: 1, path: Some("/".into()), parent: None, name: None },
@@ -2829,6 +2933,36 @@ mod tests {
         let Response::Hello { info, .. } = Response::from_line(line).unwrap() else { panic!() };
         assert!(info.root_columns.is_empty());
         assert_eq!(keys(info.columns_of("")), ["name"]);
+    }
+
+    #[test]
+    fn layouts_are_the_folders_that_name_them() {
+        let line = r#"{"id":0,"type":"hello","sep":"/","columns":[{"key":"name","type":"name"}],
+            "root_columns":[{"key":"name","type":"name"},{"key":"server"}],
+            "layouts":[{"key":"tables","label":"Tables","columns":[{"key":"name","type":"name"},{"key":"rows","type":"number"}]},
+                       {"key":"columns","columns":[{"key":"name","type":"name"},{"key":"type"}]},
+                       {"key":"","columns":[{"key":"name","type":"name"}]}]}"#.replace('\n', "");
+        let Response::Hello { info, .. } = Response::from_line(&line).unwrap() else { panic!() };
+        let keys = |c: &[ColumnDef]| c.iter().map(|c| c.key.clone()).collect::<Vec<_>>();
+        // `""` is the top level's and can't be declared as a layout.
+        assert_eq!(info.layouts.iter().map(|l| l.key.as_str()).collect::<Vec<_>>(), ["tables", "columns"]);
+        assert_eq!(info.layout_label("columns"), "columns");
+        assert_eq!(info.layout_label("tables"), "Tables");
+        assert_eq!(info.layout_label(TOP_LAYOUT), "Top level");
+        assert_eq!(info.layout_at("/db/Sales/Tables", Some("tables")).as_deref(), Some("tables"));
+        // A layout it didn't declare: its folders' columns, or the top level's.
+        assert_eq!(info.layout_at("/db", Some("views")), None);
+        assert_eq!(info.layout_at("", Some("views")).as_deref(), Some(TOP_LAYOUT));
+        assert_eq!(info.layout_at("", None).as_deref(), Some(TOP_LAYOUT));
+        assert_eq!(keys(info.columns_in(Some("tables")).unwrap()), ["name", "rows"]);
+        assert_eq!(keys(info.columns_in(Some(TOP_LAYOUT)).unwrap()), ["name", "server"]);
+        assert_eq!(keys(info.columns_in(None).unwrap()), ["name"]);
+        assert!(info.columns_in(Some("views")).is_none());
+        let line = r#"{"id":3,"type":"location","path":"/db/Sales/Tables","parent":"/db/Sales","layout":"tables"}"#;
+        assert_eq!(
+            Response::from_line(line).unwrap(),
+            Response::Location { id: 3, path: "/db/Sales/Tables".into(), parent: Some("/db/Sales".into()), layout: Some("tables".into()) }
+        );
     }
 
     #[test]
@@ -2982,6 +3116,7 @@ mod tests {
     fn value_slots_skip_derived_and_lazy_columns() {
         let info = PluginInfo {
             props: Vec::new(),
+            layouts: Vec::new(),
             root_columns: Vec::new(),
             name: "p".into(),
             version: None,

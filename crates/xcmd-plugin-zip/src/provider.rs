@@ -9,6 +9,7 @@ use crate::Archive;
 pub fn info() -> PluginInfo {
     PluginInfo {
         props: xcmd_container::props_decls(true, true, true),
+        layouts: Vec::new(),
         root_columns: Vec::new(),
         name: "ZIP archive".into(),
         version: Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into()),

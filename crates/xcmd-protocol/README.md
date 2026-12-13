@@ -87,6 +87,7 @@ The plugin may send `progress` while initializing before its response:
 | root_icon | Optional icon for the empty root's tab and places heading: `drive`, `bucket`, or `terminal`. Unknown or omitted icons use `drive`. |
 | columns  | The columns, in display order (see below)                      |
 | root_columns | Optional columns of the top level (`""`: drives, saved connections, profiles) when they differ from `columns`; same form. Omitted or empty: the top level shows `columns` |
+| layouts  | Optional other sets of columns, for folders whose `location` names them (a database's tables, a table's columns); see below |
 | ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for revision-conditional writes, `write_compare` for byte-conditional writes, `container_rewrite` for rewriting a mounted container, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `renames` for renaming many items in one request, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots`, `reorder` if it keeps the order the user gives its top level's items, `shell`, `size`, `size_subfolders` if `size` can also report subfolders' totals, `mtime` for setting modification times, `props` and `set_props` for reading and changing the properties it declares in `props`, and `principals` for listing users and groups |
 | names    | Which names it accepts for new and renamed items (see below)    |
 | local    | `true`: its paths are paths in this computer's file system (default `false`). xcmd then opens and edits files in place, with the system's default app or the editor, and lets items be dragged into other programs. Files of other plugins are opened and edited in temporary copies (see [How xcmd uses the protocol](#how-xcmd-uses-the-protocol)) |
@@ -213,6 +214,30 @@ columns need `"folders":true`. Examples: the local plugin on Windows declares
 Name, Label, Type, Size and Free for its drives, with only Type inline; SFTP,
 Name, Address and Server key; S3, Name, Region and Endpoint.
 
+**Other folders can have columns of their own too** (`layouts`), when what
+a plugin lists differs from folder to folder: a database plugin's databases,
+tables and a table's columns are worth different columns. Each layout has a
+`key`, a `label` for menus (the key if omitted) and `columns`, in the same
+form as `columns`; a folder uses one when its `location` names it by `key`:
+
+```json
+"layouts":[{"key":"tables","label":"Tables","columns":[
+              {"key":"name","label":"Name","type":"name"},
+              {"key":"rows","label":"Rows","type":"number"},
+              {"key":"size","label":"Size","type":"size"}]},
+           {"key":"columns","label":"Columns","columns":[
+              {"key":"name","label":"Name","type":"name"},
+              {"key":"type","label":"Type","width":120}]}]
+{"id":7,"type":"location","path":"/prod/Sales/Tables","parent":"/prod/Sales","layout":"tables"}
+```
+
+That folder's items then carry the values of the layout's inline columns.
+Like the top level's, a layout's columns are set up by the user apart from
+the others, and have no column sets; xcmd keeps them by `key`, so keep keys
+the same from one version to the next. A `location` naming no layout, or
+one not declared, gets `columns` (or `root_columns` at the top level). The
+key `""` is the top level's and can't be declared as a layout.
+
 Unknown types are shown as text. The name column takes the room the others
 leave, at least 100 points, and can't be hidden; when the columns are wider
 than the panel, it scrolls them sideways. Folders always sort before files.
@@ -250,7 +275,9 @@ The inline columns are those that are neither derived (`name`, `ext`) nor
 modified, attrs]` (and at its top level on Windows, `[type]`). Missing or trailing values may be omitted and are read as
 `null`; a `null` cell is shown empty.
 
-`parent` is `null` when `path` is the top. If the path can't be normalized
+`parent` is `null` when `path` is the top. `layout` (optional) names the
+layout whose columns the folder's items carry values of (see
+[Columns](#columns)). If the path can't be normalized
 at all (for example a relative path with no `base`), the plugin sends only an
 `error` with code `invalid_path`. If it can be normalized but not read, the
 plugin sends `location` and then `error`. Plugins should send the first batch

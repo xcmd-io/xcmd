@@ -586,7 +586,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             .iter()
             .all(|(group, path, _)| group == "SFTP" && path.as_deref() == Some("")));
         let responses: Vec<_> = stdout.lines().filter_map(|line| Response::from_line(line).ok()).collect();
-        assert!(responses.iter().any(|r| matches!(r, Response::Location { id: 50, path, parent: None } if path.is_empty())));
+        assert!(responses.iter().any(|r| matches!(r, Response::Location { id: 50, path, parent: None, .. } if path.is_empty())));
         assert!(responses.iter().any(|r| matches!(r, Response::Items { id: 50, items } if items.iter().any(|entry| entry.name == "server"))));
         assert!(responses.iter().any(|r| matches!(r, Response::ShellContext { id: 50, path, key: None } if path.is_empty())));
         assert!(responses.iter().any(|r| matches!(r, Response::Done { id: 50, path: Some(path), parent: None, .. } if path.is_empty())));

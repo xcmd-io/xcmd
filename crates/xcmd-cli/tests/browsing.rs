@@ -637,6 +637,7 @@ fn plugin_fixture() {
                     id,
                     path: String::new(),
                     parent: None,
+                    layout: None,
                 },
                 Response::Items {
                     id,
@@ -695,6 +696,7 @@ fn plugin_fixture() {
                             id: target,
                             path: "/server".into(),
                             parent: Some(String::new()),
+                            layout: None,
                         },
                         Response::Done {
                             id: target,

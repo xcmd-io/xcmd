@@ -22,13 +22,14 @@ impl XcmdApp {
     /// the sets and the plugin's folder columns, and says whether it
     /// changed anything.
     pub(super) fn edit_plugin_column_sets(&mut self, key: &str, edit: impl FnOnce(&mut ColumnSets, &[ColumnDef]) -> bool) -> bool {
-        self.edit_plugin_column_sets_at(key, false, edit)
+        self.edit_plugin_column_sets_at(key, None, edit)
     }
 
-    /// The same; `top`: with the columns of its top level, if it declares
-    /// its own (whose settings are `ColumnSets::top`).
-    pub(super) fn edit_plugin_column_sets_at(&mut self, key: &str, top: bool, edit: impl FnOnce(&mut ColumnSets, &[ColumnDef]) -> bool) -> bool {
-        let declared = if top { self.declared_top_columns(key) } else { self.declared_columns(key) };
+    /// The same; `layout`: with the columns of its top level or of that
+    /// layout, if it declares them (whose settings are in
+    /// `ColumnSets::layouts`).
+    pub(super) fn edit_plugin_column_sets_at(&mut self, key: &str, layout: Option<&str>, edit: impl FnOnce(&mut ColumnSets, &[ColumnDef]) -> bool) -> bool {
+        let declared = self.declared_layout_columns(key, layout);
         let Some(declared) = declared else { return false };
         let mut sets = self.settings.columns.get(key).cloned().unwrap_or_default();
         if !edit(&mut sets, &declared) {
@@ -50,9 +51,27 @@ impl XcmdApp {
         Some(self.plugin_info_by_key(key)?.columns.clone())
     }
 
-    /// The columns it declares for its top level, if it has its own.
-    pub(super) fn declared_top_columns(&self, key: &str) -> Option<Vec<ColumnDef>> {
-        Some(self.plugin_info_by_key(key)?.root_columns.clone()).filter(|c| !c.is_empty())
+    /// The columns it declares for layout `layout` (None: for its
+    /// folders), if it declares it.
+    pub(super) fn declared_layout_columns(&self, key: &str, layout: Option<&str>) -> Option<Vec<ColumnDef>> {
+        Some(self.plugin_info_by_key(key)?.columns_in(layout)?.to_vec())
+    }
+
+    /// Its other sets of columns, by key and label: its top level's, if it
+    /// has its own, then its layouts.
+    pub(super) fn declared_layouts(&self, key: &str) -> Vec<(String, String)> {
+        let Some(info) = self.plugin_info_by_key(key) else { return Vec::new() };
+        let top = (!info.root_columns.is_empty()).then(|| xcmd_protocol::TOP_LAYOUT.to_owned());
+        top.into_iter().chain(info.layouts.iter().map(|l| l.key.clone())).map(|k| { let label = info.layout_label(&k); (k, label) }).collect()
+    }
+
+    /// What is said when column sets are asked for where the columns of
+    /// layout `layout` of plugin `key` are shown (which have none).
+    pub(super) fn no_column_sets(&self, key: &str, layout: &str) -> String {
+        match self.plugin_info_by_key(key) {
+            Some(info) if layout != xcmd_protocol::TOP_LAYOUT => format!("The {} columns have no column sets", info.layout_label(layout)),
+            _ => "The top level has no column sets".to_owned(),
+        }
     }
 
     /// The plugin (id) and column set (None: the default set) the Columns
@@ -71,11 +90,12 @@ impl XcmdApp {
         }
     }
 
-    /// The Columns setting shows the top level's columns of its plugin.
-    pub(super) fn settings_columns_on_top(&self) -> bool {
+    /// The layout whose columns the Columns setting shows (its plugin's
+    /// top level's or another; None: the set's).
+    pub(super) fn settings_columns_layout(&self) -> Option<String> {
         match &self.settings_columns {
-            Some((key, _)) => self.settings_top && self.declared_top_columns(key).is_some(),
-            None => self.at_top_level(self.active),
+            Some((key, _)) => self.settings_layout.clone().filter(|l| self.declared_layout_columns(key, Some(l)).is_some()),
+            None => self.layout_at(self.active),
         }
     }
 
@@ -121,22 +141,24 @@ impl XcmdApp {
     /// Applies a change made in the Columns setting.
     pub(super) fn settings_columns_action(&mut self, ctx: &egui::Context, action: ColumnsAction) {
         let (key, set) = self.settings_columns_target();
-        let top = self.settings_columns_on_top();
+        let layout = self.settings_columns_layout();
+        let top = layout.as_deref();
         match action {
             ColumnsAction::Plugin(key) => {
                 self.settings_columns = Some((key, None));
-                self.settings_top = false;
+                self.settings_layout = None;
             }
             ColumnsAction::Set(set) => {
                 self.settings_columns = Some((key, set));
-                self.settings_top = false;
+                self.settings_layout = None;
             }
-            ColumnsAction::Top => {
+            ColumnsAction::Layout(layout) => {
                 self.settings_columns = Some((key, set));
-                self.settings_top = true;
+                self.settings_layout = Some(layout);
             }
-            ColumnsAction::RenameSet | ColumnsAction::DeleteSet if top => {
-                self.toast("The top level has no column sets");
+            ColumnsAction::RenameSet | ColumnsAction::DeleteSet if top.is_some() => {
+                let message = self.no_column_sets(&key, top.unwrap_or_default());
+                self.toast(message);
             }
             ColumnsAction::Toggle(col) => {
                 let mut done = None;
@@ -206,20 +228,21 @@ impl XcmdApp {
                 continue;
             }
             if matches!(self.hosts.get(p.plugin), Some(Some(_))) || p.plugin == BOOKMARKS {
-                // A folder's columns, or the top level's.
-                let columns = columns_at(&self.settings, key, &info, &p.listing.path, p.column_set.as_deref());
+                // A folder's columns, or its layout's (the top level's).
+                let columns = columns_at(&self.settings, key, &info, &p.listing.path, p.listing.layout.as_deref(), p.column_set.as_deref());
                 p.listing.set_columns(Arc::new(columns));
             }
         }
     }
 
     /// Changes the columns of the set the panel on `side` shows (at the
-    /// top level, the top level's); every tab showing it shows the change.
+    /// top level or in a layout's folder, the layout's); every tab showing it
+    /// shows the change.
     pub(super) fn edit_columns(&mut self, side: usize, edit: impl FnOnce(&mut ColumnPrefs, &[ColumnDef]) -> bool) -> bool {
-        let top = self.at_top_level(side);
+        let layout = self.layout_at(side);
         let p = self.panel(side);
         let (key, set) = (self.plugin_keys[p.plugin].clone(), p.column_set.clone());
-        self.edit_plugin_column_sets_at(&key, top, |sets, declared| edit(sets.prefs_at_mut(set.as_deref(), top), declared))
+        self.edit_plugin_column_sets_at(&key, layout.as_deref(), |sets, declared| edit(sets.prefs_at_mut(set.as_deref(), layout.as_deref()), declared))
     }
 
     /// Shows column set `name` (None: the plugin's default set) in the panel
@@ -237,8 +260,9 @@ impl XcmdApp {
     /// Asks for the name of a new column set for the panel on `side`, or a
     /// new name for the set it shows (`rename`).
     pub(super) fn ask_column_set_name(&mut self, ctx: &egui::Context, side: usize, rename: bool) {
-        if self.at_top_level(side) {
-            return self.toast("The top level has no column sets");
+        if let Some(layout) = self.layout_at(side) {
+            let message = self.no_column_sets(&self.panel(side).plugin_key, &layout);
+            return self.toast(message);
         }
         let old = self.shown_column_set(side);
         if rename && old.is_none() {
@@ -302,9 +326,9 @@ impl XcmdApp {
         // A plugin: its icon, as in the Plugin menu.
         .plugin_context(self.plugin_icon(&key));
         let plugin = (0..self.hosts.len().min(self.plugin_keys.len())).find(|&j| self.plugin_keys[j] == key).unwrap_or(UNKNOWN);
-        // A new set: a copy of the one shown; with the top level's columns
-        // shown (which aren't a set), of the default set.
-        let from = if self.settings_columns_on_top() { None } else { set.clone() };
+        // A new set: a copy of the one shown; with a layout's columns shown
+        // (the top level's, which aren't a set), of the default set.
+        let from = if self.settings_columns_layout().is_some() { None } else { set.clone() };
         let what = PromptFor::ColumnSet { tab: None, key, rename: if rename { set } else { None }, from };
         self.open_prompt_for(ctx, what, plugin, "/".into(), prompt);
     }
@@ -346,7 +370,7 @@ impl XcmdApp {
                 }
                 None => {
                     self.settings_columns = Some((key.to_owned(), Some(name.clone())));
-                    self.settings_top = false;
+                    self.settings_layout = None;
                 }
             },
             // Every tab showing it keeps showing it.
@@ -384,8 +408,9 @@ impl XcmdApp {
     /// Asks before deleting the column set the panel on `side` shows; tabs
     /// showing it then show the default set.
     pub(super) fn delete_column_set(&mut self, ctx: &egui::Context, side: usize) {
-        if self.at_top_level(side) {
-            return self.toast("The top level has no column sets");
+        if let Some(layout) = self.layout_at(side) {
+            let message = self.no_column_sets(&self.panel(side).plugin_key, &layout);
+            return self.toast(message);
         }
         let Some(name) = self.shown_column_set(side) else {
             return self.toast("The default column set can't be deleted");
@@ -441,8 +466,9 @@ impl XcmdApp {
     /// What the column header's menu offers about column sets.
     pub(super) fn update_column_set_menus(&mut self) {
         for side in 0..2 {
-            // The top level's columns have no sets: none offered there.
-            if self.at_top_level(side) {
+            // A layout's columns (the top level's) have no sets: none
+            // offered there.
+            if self.layout_at(side).is_some() {
                 self.panel_mut(side).column_sets = ColumnSetMenu::default();
                 continue;
             }

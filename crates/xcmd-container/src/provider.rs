@@ -240,6 +240,7 @@ fn list<A: ContainerArchive>(
         id,
         path: path.clone(),
         parent: parent.clone(),
+        layout: None,
     });
     let relative = path.trim_start_matches('/');
     if !relative.is_empty()

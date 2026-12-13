@@ -427,6 +427,7 @@ async fn list(
         id,
         path: path.clone(),
         parent: parent.clone(),
+        layout: None,
     });
     if path.is_empty() {
         let items = profile_rows().await?;

@@ -1430,6 +1430,14 @@ fn plugin_fixture() {
                 ..xcmd_protocol::ColumnDef::new("version", "Version", xcmd_protocol::ColumnType::Version)
             },
         ]);
+        info.layouts = vec![xcmd_protocol::Layout {
+            key: "tables".into(),
+            label: "Tables".into(),
+            columns: vec![
+                xcmd_protocol::ColumnDef::new("name", "Name", xcmd_protocol::ColumnType::Name),
+                xcmd_protocol::ColumnDef::new("rows", "Rows", xcmd_protocol::ColumnType::Number),
+            ],
+        }];
     }
     info.ops = vec![op::ROOTS.into(), op::MKDIR.into(), op::COPY.into(), op::MOVE.into()];
     if name == "root-fixture" { info.ops.extend([op::RENAME.into(), op::DELETE.into()]); }
@@ -1499,7 +1507,7 @@ fn plugin_fixture() {
                 fields: vec![], choices: vec![xcmd_protocol::Choice::new("trust", "Trust")],
             }],
             Request::List { path, .. } if name.starts_with("conditional-") => vec![
-                Response::Location { id, path: path.clone(), parent: None },
+                Response::Location { id, path: path.clone(), parent: None, layout: None },
                 Response::Items { id, items: if path == "/" {
                     vec![item("folder".into())]
                 } else if path == "/folder" {
@@ -1513,17 +1521,26 @@ fn plugin_fixture() {
                 done(),
             ],
             Request::List { path, .. } if name == "shell-fixture" => vec![
-                Response::Location { id, path: path.clone(), parent: None },
+                Response::Location { id, path: path.clone(), parent: None, layout: None },
                 Response::ShellContext { id, key: path.split('/').find(|s| !s.is_empty()).map(|s| format!("opaque:{s}")), path },
                 done(),
             ],
             Request::List { path, .. } if name == "root-fixture" => vec![
-                Response::Location { id, parent: (!path.is_empty()).then(String::new), path: path.clone() },
+                Response::Location { id, parent: (!path.is_empty()).then(String::new), path: path.clone(), layout: None },
                 Response::Items { id, items: if path.is_empty() { vec![item("server".into())] } else { vec![] } },
                 Response::Done { id, parent: (!path.is_empty()).then(String::new), path: Some(path), name: None },
             ],
+            // A folder naming a layout: its items carry the layout's values.
+            Request::List { path, .. } if name == "columns" && path.ends_with("/Tables") => vec![
+                Response::Location { id, path, parent: Some("/db".into()), layout: Some("tables".into()) },
+                Response::Items { id, items: vec![Entry {
+                    name: "dbo.Customers".into(), kind: xcmd_protocol::Kind::Dir, hidden: false, link: false,
+                    values: vec![xcmd_protocol::Value::Int(1250)],
+                }] },
+                done(),
+            ],
             Request::List { path, .. } => vec![
-                Response::Location { id, path, parent: None },
+                Response::Location { id, path, parent: None, layout: None },
                 Response::Items { id, items: vec![
                     item(format!("{name}-item")),
                     Entry { name: "notes.txt".into(), kind: xcmd_protocol::Kind::File, hidden: false, link: false, values: vec![] },
@@ -2073,6 +2090,57 @@ fn column_settings_apply_to_every_tab_of_the_plugin_and_are_saved() {
     assert_eq!(shown(&app, 0), "version ext name");
     app.reset_columns(1);
     assert_eq!(shown(&app, 0), "name ext -version");
+    assert!(app.settings.columns.is_empty(), "the plugin's own columns: nothing saved");
+}
+
+#[test]
+fn folders_naming_a_layout_show_its_columns_with_settings_of_their_own() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("columns")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    let shown = |app: &XcmdApp, side: usize| {
+        let defs = &app.panel(side).listing.columns().defs;
+        defs.iter().map(|d| format!("{}{}", if d.visible { "" } else { "-" }, d.key)).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(shown(&app, 0), "name ext -version");
+    app.navigate(0, "/db/Tables".into(), None);
+    finish_requests(&mut app);
+    // The location named the layout: its columns, and the item's value in
+    // its Rows column.
+    assert_eq!(app.layout_at(0).as_deref(), Some("tables"));
+    assert_eq!(shown(&app, 0), "name rows");
+    let listing = &app.panel(0).listing;
+    let row = listing.row_by_name("dbo.Customers").unwrap();
+    let rows = listing.columns().find("rows").unwrap();
+    assert_eq!(listing.columns().value(row, rows), Some(&xcmd_protocol::Value::Int(1250)));
+    // Changed there: saved as the layout's, not the folders' columns.
+    app.settings_columns_action(&ctx, ColumnsAction::Move("rows".into(), -1));
+    assert_eq!(shown(&app, 0), "rows name");
+    assert_eq!(app.settings.columns["local"].layouts["tables"].to_setting(), "rows name");
+    assert!(app.settings.columns["local"].default.is_empty());
+    assert_eq!(shown(&app, 1), "name ext -version", "the other panel's folder isn't one");
+    // No column sets there.
+    app.ask_column_set_name(&ctx, 0, false);
+    assert_eq!(app.toast.as_ref().unwrap().0, "The Tables columns have no column sets");
+    // Elsewhere, the folders' columns; back, from the cache before the
+    // plugin answers, the layout's again.
+    app.navigate(0, "/".into(), None);
+    finish_requests(&mut app);
+    assert_eq!(shown(&app, 0), "name ext -version");
+    app.navigate(0, "/db/Tables".into(), None);
+    assert_eq!(shown(&app, 0), "rows name", "cached rows keep their layout");
+    finish_requests(&mut app);
+    assert_eq!(shown(&app, 0), "rows name");
+    // The Columns setting offers it, as it does the top level.
+    app.open_column_settings(&ctx, 0);
+    assert_eq!(app.settings_columns_layout().as_deref(), Some("tables"));
+    assert_eq!(app.declared_layouts("local"), [("tables".to_owned(), "Tables".to_owned())]);
+    app.settings_columns_action(&ctx, ColumnsAction::Set(None));
+    assert_eq!(app.settings_columns_layout(), None);
+    app.settings_columns_action(&ctx, ColumnsAction::Layout("tables".into()));
+    app.settings_columns_action(&ctx, ColumnsAction::Reset);
+    assert_eq!(shown(&app, 0), "name rows");
     assert!(app.settings.columns.is_empty(), "the plugin's own columns: nothing saved");
 }
 

@@ -302,6 +302,7 @@ fn remote_fixture() {
                             id,
                             path: path.clone(),
                             parent: (path != "/").then_some("/".into()),
+                            layout: None,
                         },
                         Response::ShellContext {
                             id,

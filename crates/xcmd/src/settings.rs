@@ -288,7 +288,8 @@ impl Settings {
     }
 
     /// `[plugin.<id>]`: `columns`, the default set, `column_sets`, the
-    /// named ones (name = columns), and `top_columns`, those of its top level.
+    /// named ones (name = columns), `top_columns`, those of its top level,
+    /// and `layout_columns`, those of its layouts (key = columns).
     fn read_columns(table: &toml::Table) -> io::Result<BTreeMap<String, ColumnSets>> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid plugin configuration: expected tables and column strings");
         let mut columns = BTreeMap::new();
@@ -300,7 +301,15 @@ impl Settings {
                 sets.default = ColumnPrefs::parse(value.as_str().ok_or_else(invalid)?);
             }
             if let Some(value) = config.get("top_columns") {
-                sets.top = ColumnPrefs::parse(value.as_str().ok_or_else(invalid)?);
+                sets.layouts.insert(xcmd_protocol::TOP_LAYOUT.to_owned(), ColumnPrefs::parse(value.as_str().ok_or_else(invalid)?));
+            }
+            if let Some(value) = config.get("layout_columns") {
+                for (key, value) in value.as_table().ok_or_else(invalid)? {
+                    // The top level's are `top_columns`.
+                    if !key.is_empty() {
+                        sets.layouts.insert(key.clone(), ColumnPrefs::parse(value.as_str().ok_or_else(invalid)?));
+                    }
+                }
             }
             if let Some(value) = config.get("column_sets") {
                 for (name, value) in value.as_table().ok_or_else(invalid)? {
@@ -325,6 +334,7 @@ impl Settings {
             config.remove("columns");
             config.remove("column_sets");
             config.remove("top_columns");
+            config.remove("layout_columns");
         }
         for (id, sets) in self.columns.iter().filter(|(id, sets)| !id.is_empty() && !sets.is_empty()) {
             let config = plugins.entry(id.clone()).or_insert_with(|| toml::Value::Table(toml::Table::new()))
@@ -332,8 +342,17 @@ impl Settings {
             if !sets.default.is_empty() {
                 config.insert("columns".into(), sets.default.to_setting().into());
             }
-            if !sets.top.is_empty() {
-                config.insert("top_columns".into(), sets.top.to_setting().into());
+            let layouts = sets.layouts.iter().filter(|(_, prefs)| !prefs.is_empty());
+            let mut others = toml::Table::new();
+            for (key, prefs) in layouts {
+                if key == xcmd_protocol::TOP_LAYOUT {
+                    config.insert("top_columns".into(), prefs.to_setting().into());
+                } else {
+                    others.insert(key.clone(), prefs.to_setting().into());
+                }
+            }
+            if !others.is_empty() {
+                config.insert("layout_columns".into(), toml::Value::Table(others));
             }
             let named: toml::Table = sets.named().map(|(name, prefs)| (name.to_owned(), prefs.to_setting().into())).collect();
             if !named.is_empty() {
@@ -809,21 +828,26 @@ mod tests {
         let path = dir.path().join("settings.toml");
         let mut settings = Settings::default();
         let mut sets = ColumnSets::with_default(ColumnPrefs::parse("name -ext"));
-        sets.top = ColumnPrefs::parse("name -address server_key");
+        sets.layouts.insert(String::new(), ColumnPrefs::parse("name -address server_key"));
+        sets.layouts.insert("tables".into(), ColumnPrefs::parse("rows name"));
         settings.columns.insert("sftp".into(), sets);
         settings.save_at(&path).unwrap();
         let saved = xcmd_core::config::load_from(&path).unwrap();
         assert_eq!(saved["plugin"]["sftp"]["columns"].as_str(), Some("name -ext"));
         assert_eq!(saved["plugin"]["sftp"]["top_columns"].as_str(), Some("name -address server_key"));
+        assert_eq!(saved["plugin"]["sftp"]["layout_columns"]["tables"].as_str(), Some("rows name"));
         let loaded = Settings::load_at(&path).unwrap();
-        assert_eq!(loaded.columns["sftp"].top, ColumnPrefs::parse("name -address server_key"));
+        assert_eq!(loaded.columns["sftp"].layouts[""], ColumnPrefs::parse("name -address server_key"));
+        assert_eq!(loaded.columns["sftp"].layouts["tables"], ColumnPrefs::parse("rows name"));
         // Only the top level's set: still saved.
         let mut settings = Settings::default();
         let mut sets = ColumnSets::default();
-        sets.top = ColumnPrefs::parse("free name");
+        sets.layouts.insert(String::new(), ColumnPrefs::parse("free name"));
         settings.columns.insert("local".into(), sets);
         settings.save_at(&path).unwrap();
-        assert_eq!(Settings::load_at(&path).unwrap().columns["local"].top, ColumnPrefs::parse("free name"));
+        let loaded = Settings::load_at(&path).unwrap();
+        assert_eq!(loaded.columns["local"].layouts[""], ColumnPrefs::parse("free name"));
+        assert!(!loaded.columns["local"].layouts.contains_key("tables"));
     }
 
     #[test]

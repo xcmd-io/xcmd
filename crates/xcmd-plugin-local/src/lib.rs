@@ -249,6 +249,7 @@ fn spawn_job(jobs: &Jobs, id: u64, f: impl FnOnce(&AtomicBool) + Send + 'static)
 pub fn info() -> PluginInfo {
     PluginInfo {
         props: props::decls(),
+        layouts: Vec::new(),
         root_columns: roots::columns(),
         name: "Local files".into(),
         version: Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into()),
@@ -421,7 +422,7 @@ fn list(id: u64, path: &str, base: Option<&str>, cancel: &AtomicBool) {
     // case is already right), e.g. `\\server\share\` becomes `\\server\share`.
     let parent = parent_of(&dir).map(|p| paths::normalize(&p, None, &home_dir(), Style::native()).unwrap_or(p));
     // Tell the client where it really is before anything else.
-    send(&Response::Location { id, path: dir.clone(), parent: parent.clone() });
+    send(&Response::Location { id, path: dir.clone(), parent: parent.clone(), layout: None });
 
     #[cfg(windows)]
     {

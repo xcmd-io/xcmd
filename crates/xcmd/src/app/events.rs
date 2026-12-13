@@ -117,22 +117,26 @@ impl XcmdApp {
                     }
                 }
             }
-            Response::Location { id, path, parent } => {
+            Response::Location { id, path, parent, layout } => {
                 // The plugin's normalized form of the requested path.
                 if let Some(&Pending::List(uid)) = self.pending.get(&id) {
-                    // Normalized to or from the top level (whose columns may
-                    // be others): its columns, before any items come.
-                    let info = self.hosts[plugin].as_ref().map(|h| &h.info).filter(|i| !i.root_columns.is_empty());
+                    // Another layout than the rows shown have (normalized to
+                    // or from the top level, a folder naming another): its
+                    // columns, before any items come.
+                    let info = self.hosts[plugin].as_ref().map(|h| &h.info);
                     let key = &self.plugin_keys[plugin];
                     let columns = info.zip(self.sides.iter().flat_map(|s| s.tabs.iter()).find(|p| p.uid == uid))
-                        .filter(|(_, p)| p.listing.path.is_empty() != path.is_empty())
-                        .map(|(info, p)| Arc::new(columns_at(&self.settings, key, info, &path, p.column_set.as_deref())));
+                        .filter(|(info, p)| {
+                            info.layout_at(&p.listing.path, p.listing.layout.as_deref()) != info.layout_at(&path, layout.as_deref())
+                        })
+                        .map(|(info, p)| Arc::new(columns_at(&self.settings, key, info, &path, layout.as_deref(), p.column_set.as_deref())));
                     if let Some(p) = self.tab_by_uid(uid) {
                         if let Some(columns) = columns {
                             p.listing.set_columns(columns);
                         }
                         p.listing.path = path;
                         p.listing.parent = parent;
+                        p.listing.layout = layout;
                     }
                     self.mark_settings_dirty();
                 }

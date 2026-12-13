@@ -66,6 +66,9 @@ fn clamp_width(w: f32) -> Option<f32> {
 }
 
 impl ColumnPrefs {
+    /// No settings: the plugin's own columns.
+    pub const EMPTY: ColumnPrefs = ColumnPrefs { entries: Vec::new() };
+
     /// Reads a saved line. Malformed parts are skipped; a key given twice
     /// counts once (the first time).
     pub fn parse(text: &str) -> ColumnPrefs {
@@ -265,35 +268,45 @@ pub const MAX_SET_NAME: usize = 40;
 /// picks another, and named ones. A name is never empty or "Default" (in
 /// any letter case), nor "Top level", and no two differ only in letter case.
 ///
-/// Besides them, `top`: the columns of the plugin's top level, if it
-/// declares its own (drives, connections). Every tab there shows them,
-/// whatever set it picked; they have no sets.
+/// Besides them, `layouts`: the settings of the other sets of columns the
+/// plugin declares, by layout key: its top level's (`""`, drives,
+/// connections) and those its `location` names for some folders (a
+/// database's tables). Every tab in such a folder shows them, whatever set
+/// it picked; they have no sets.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ColumnSets {
     pub default: ColumnPrefs,
     named: BTreeMap<String, ColumnPrefs>,
-    pub top: ColumnPrefs,
+    pub layouts: BTreeMap<String, ColumnPrefs>,
 }
 
 impl ColumnSets {
     pub fn with_default(default: ColumnPrefs) -> Self {
-        ColumnSets { default, named: BTreeMap::new(), top: ColumnPrefs::default() }
+        ColumnSets { default, ..ColumnSets::default() }
     }
 
     /// Nothing set: the plugin's own columns, and no named sets.
     pub fn is_empty(&self) -> bool {
-        self.default.is_empty() && self.named.is_empty() && self.top.is_empty()
+        self.default.is_empty() && self.named.is_empty() && self.layouts.values().all(ColumnPrefs::is_empty)
     }
 
-    /// The columns a tab asking for set `name` shows: at the top level
-    /// (`top`), the top level's, whatever the set.
-    pub fn prefs_at(&self, name: Option<&str>, top: bool) -> &ColumnPrefs {
-        if top { &self.top } else { self.prefs(name) }
+    /// The columns a tab asking for set `name` shows: in a folder of layout
+    /// `layout` (see `PluginInfo::layout_at`), the layout's, whatever the
+    /// set.
+    pub fn prefs_at(&self, name: Option<&str>, layout: Option<&str>) -> &ColumnPrefs {
+        static NONE: ColumnPrefs = ColumnPrefs::EMPTY;
+        match layout {
+            Some(key) => self.layouts.get(key).unwrap_or(&NONE),
+            None => self.prefs(name),
+        }
     }
 
     /// The same, to change it.
-    pub fn prefs_at_mut(&mut self, name: Option<&str>, top: bool) -> &mut ColumnPrefs {
-        if top { &mut self.top } else { self.prefs_mut(name) }
+    pub fn prefs_at_mut(&mut self, name: Option<&str>, layout: Option<&str>) -> &mut ColumnPrefs {
+        match layout {
+            Some(key) => self.layouts.entry(key.to_owned()).or_default(),
+            None => self.prefs_mut(name),
+        }
     }
 
     /// The named sets, by name (in no particular order).
@@ -603,12 +616,18 @@ mod tests {
     fn top_level_columns_have_no_sets() {
         let mut sets = ColumnSets::with_default(ColumnPrefs::parse("name -ext"));
         sets.create("Compact", None).unwrap();
-        *sets.prefs_at_mut(None, true) = ColumnPrefs::parse("name -free");
-        // Whatever set a tab picked, the top level shows its own.
-        assert_eq!(sets.prefs_at(Some("Compact"), true).to_setting(), "name -free");
-        assert_eq!(sets.prefs_at(Some("Compact"), false).to_setting(), "name -ext");
+        *sets.prefs_at_mut(None, Some("")) = ColumnPrefs::parse("name -free");
+        *sets.prefs_at_mut(Some("Compact"), Some("tables")) = ColumnPrefs::parse("rows name");
+        // Whatever set a tab picked, the top level and layouts show their own.
+        assert_eq!(sets.prefs_at(Some("Compact"), Some("")).to_setting(), "name -free");
+        assert_eq!(sets.prefs_at(None, Some("tables")).to_setting(), "rows name");
+        assert_eq!(sets.prefs_at(Some("Compact"), None).to_setting(), "name -ext");
+        assert!(sets.prefs_at(None, Some("columns")).is_empty());
         // Only they set: not nothing.
-        let only = ColumnSets { top: ColumnPrefs::parse("free name"), ..ColumnSets::default() };
+        let only = ColumnSets { layouts: [("".to_owned(), ColumnPrefs::parse("free name"))].into(), ..ColumnSets::default() };
         assert!(!only.is_empty());
+        // A layout set back to the plugin's own: nothing.
+        let reset = ColumnSets { layouts: [("tables".to_owned(), ColumnPrefs::default())].into(), ..ColumnSets::default() };
+        assert!(reset.is_empty());
     }
 }

@@ -30,6 +30,7 @@ pub fn info() -> PluginInfo {
         props: props_decls(),
         // The saved connections: where each goes, and whether its server's
         // key is trusted yet (it's asked on the first connection).
+        layouts: Vec::new(),
         root_columns: vec![
             ColumnDef::new("name", "Name", ColumnType::Name),
             ColumnDef { width: Some(160.0), ..ColumnDef::new("address", "Address", ColumnType::Text) },
@@ -1011,6 +1012,7 @@ pub async fn handle(
                 id,
                 path: String::new(),
                 parent: None,
+                layout: None,
             });
             send(Response::ShellContext {
                 id,
@@ -1238,6 +1240,7 @@ pub async fn handle(
                     id,
                     path: normalized.clone(),
                     parent: parent(&normalized),
+                    layout: None,
                 });
                 send(Response::ShellContext {
                     id,

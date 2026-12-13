@@ -31,6 +31,7 @@ impl Columns {
     pub fn new(defs: Vec<ColumnDef>) -> Self {
         let info = PluginInfo {
             props: Vec::new(),
+            layouts: Vec::new(),
             root_columns: Vec::new(),
             name: String::new(),
             version: None,
@@ -219,6 +220,10 @@ pub struct Listing {
     pub path: String,
     /// Parent as reported by the plugin (authoritative once known).
     pub parent: Option<String>,
+    /// The layout (set of columns) its `location` named, as named: what it
+    /// means depends on the plugin (see `PluginInfo::layout_at`). Kept with
+    /// the rows, whose values are that layout's.
+    pub layout: Option<String>,
     pub state: LoadState,
     rows: Vec<Row>,
     index: HashMap<String, usize>,
@@ -248,6 +253,7 @@ pub struct Listing {
 impl Listing {
     pub fn new(path: String, cached: Option<CachedDir>, sort: Sort, show_hidden: bool, columns: Arc<Columns>) -> Self {
         let cached_flag = cached.as_ref().map(|c| c.complete);
+        let layout = cached.as_ref().and_then(|c| c.layout.clone());
         let (rows, parent) = match cached {
             Some(c) => (
                 c.rows
@@ -264,6 +270,7 @@ impl Listing {
         let mut l = Listing {
             path,
             parent,
+            layout,
             state: LoadState::Loading,
             rows,
             index: HashMap::new(),
@@ -648,7 +655,7 @@ impl Listing {
     pub fn to_cached(&self) -> CachedDir {
         let mut rows = self.rows.clone();
         drop_unfinished_sizes(&mut rows);
-        CachedDir { rows, parent: self.parent.clone(), complete: self.state == LoadState::Complete }
+        CachedDir { rows, parent: self.parent.clone(), complete: self.state == LoadState::Complete, layout: self.layout.clone() }
     }
 
     /// Turns the listing into a cache entry without copying rows.
@@ -656,7 +663,7 @@ impl Listing {
         let complete = self.state == LoadState::Complete;
         let mut rows = self.rows;
         drop_unfinished_sizes(&mut rows);
-        CachedDir { rows, parent: self.parent, complete }
+        CachedDir { rows, parent: self.parent, complete, layout: self.layout }
     }
 }
 

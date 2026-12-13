@@ -22,6 +22,10 @@ pub struct CachedDir {
     pub parent: Option<String>,
     /// The listing was read to the end (otherwise it is a partial snapshot).
     pub complete: bool,
+    /// The layout its `location` named (see [`Listing::layout`]).
+    ///
+    /// [`Listing::layout`]: crate::listing::Listing::layout
+    pub layout: Option<String>,
 }
 
 impl CachedDir {
@@ -146,7 +150,7 @@ mod tests {
                 }
             })
             .collect();
-        CachedDir { rows, parent: None, complete: true }
+        CachedDir { rows, parent: None, complete: true, layout: None }
     }
 
     #[test]

@@ -128,13 +128,14 @@ pub struct ColumnsView {
     pub plugin: String,
     /// Its named column sets, as menus list them.
     pub sets: Vec<String>,
-    /// The set shown (None: the default set), unless `top`.
+    /// The set shown (None: the default set), unless `layout`.
     pub set: Option<String>,
-    /// The plugin's top level has columns of its own ("Top level", offered
-    /// first in the menu, before its sets).
-    pub has_top: bool,
-    /// Those are shown, not the set's.
-    pub top: bool,
+    /// The plugin's other sets of columns, by key and label: its top
+    /// level's ("Top level") and its layouts ("Tables"), offered first in
+    /// the menu, before its sets.
+    pub layouts: Vec<(String, String)>,
+    /// The one of those shown (by key), not the set's.
+    pub layout: Option<String>,
     /// Its columns in that set, in display order: key, label, shown, can be
     /// hidden. None while they aren't known (the plugin isn't running).
     pub columns: Option<Vec<(String, String, bool, bool)>>,
@@ -149,8 +150,9 @@ pub enum ColumnsAction {
     Plugin(String),
     /// Show this column set (None: the default set).
     Set(Option<String>),
-    /// Show the columns of the plugin's top level.
-    Top,
+    /// Show the columns of the plugin's top level or one of its layouts
+    /// (by key).
+    Layout(String),
     /// Show the column with this key if hidden, hide it if shown.
     Toggle(String),
     /// Move the column with this key by this many places.
@@ -2137,8 +2139,8 @@ fn columns_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, 
     let menu_w = (ui.available_width() - 92.0).clamp(140.0, 220.0);
     let one_line = ui.available_width() >= 92.0 + menu_w + 8.0 + 200.0;
     let buttons = |ui: &mut Ui, actions: &mut Vec<SettingsAction>| {
-        let named = c.set.is_some() && !c.top;
-        let why = if c.top { "The top level has no column sets" } else { "The default column set can't be renamed or deleted" };
+        let named = c.set.is_some() && c.layout.is_none();
+        let why = if c.layout.is_some() { "These columns have no column sets" } else { "The default column set can't be renamed or deleted" };
         for (text, name, a) in [
             ("Rename…", "Rename the column set", ColumnsAction::RenameSet),
             ("Delete", "Delete the column set", ColumnsAction::DeleteSet),
@@ -2150,7 +2152,7 @@ fn columns_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, 
             }
         }
         let id = ui.make_persistent_id("xcmd-settings-columns-reset");
-        let tip = if c.top { "Back to the plugin's own top-level columns" } else { "Back to the plugin's own columns in this set" };
+        let tip = if c.layout.is_some() { "Back to the plugin's own columns here" } else { "Back to the plugin's own columns in this set" };
         if crate::dialog::reset_button(ui, theme, id, c.customized, "Reset the columns", tip) {
             act(actions, ColumnsAction::Reset);
         }
@@ -2158,32 +2160,37 @@ fn columns_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, e: &Entry, 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         picker_label(ui, "Column set");
-        // Top level (if it has columns of its own), a line, Default, the
-        // named sets, New column set….
+        // The top level and layouts (if it has columns of their own), a
+        // line, Default, the named sets, New column set….
         use crate::find_dlg::DropItem;
-        const TOP: usize = usize::MAX;
+        // Layouts are numbered after the sets.
+        let first_layout = c.sets.len() + 1;
         let mut items = Vec::new();
-        if c.has_top {
-            items.push(DropItem::Option(TOP, "Top level"));
+        items.extend(c.layouts.iter().enumerate().map(|(i, (_, label))| DropItem::Option(first_layout + i, label.as_str())));
+        if !c.layouts.is_empty() {
             items.push(DropItem::Separator);
         }
         items.push(DropItem::Option(0, "Default"));
         items.extend(c.sets.iter().enumerate().map(|(i, s)| DropItem::Option(i + 1, s.as_str())));
         items.push(DropItem::Command("New column set…"));
-        let current = if c.top {
-            TOP
-        } else {
-            c.set.as_ref().and_then(|s| c.sets.iter().position(|n| n == s)).map_or(0, |i| i + 1)
+        let current = match &c.layout {
+            Some(layout) => c.layouts.iter().position(|(k, _)| k == layout).map_or(0, |i| first_layout + i),
+            None => c.set.as_ref().and_then(|s| c.sets.iter().position(|n| n == s)).map_or(0, |i| i + 1),
         };
         let mut pick = current;
         let (r, command) = crate::find_dlg::dropdown_items(ui, theme, ui.make_persistent_id("xcmd-settings-column-set"), &mut pick, &items, menu_w);
-        let shown = if c.top { "Top level" } else { c.set.as_deref().unwrap_or("Default") };
+        let shown = match &c.layout {
+            Some(layout) => c.layouts.iter().find(|(k, _)| k == layout).map_or(layout.as_str(), |(_, label)| label.as_str()),
+            None => c.set.as_deref().unwrap_or("Default"),
+        };
         ui.ctx().accesskit_node_builder(r.id, |b| b.set_label(format!("Column set, {shown}")));
         if command.is_some() {
             act(actions, ColumnsAction::NewSet);
         } else if pick != current {
-            if pick == TOP {
-                act(actions, ColumnsAction::Top);
+            if pick >= first_layout {
+                if let Some((key, _)) = c.layouts.get(pick - first_layout) {
+                    act(actions, ColumnsAction::Layout(key.clone()));
+                }
             } else if pick == 0 {
                 act(actions, ColumnsAction::Set(None));
             } else if let Some(name) = c.sets.get(pick - 1) {

@@ -79,6 +79,7 @@ struct Archive<C> {
 fn info<C: Codec>() -> PluginInfo {
     PluginInfo {
         props: xcmd_container::props_decls(true, true, false),
+        layouts: Vec::new(),
         root_columns: Vec::new(),
         name: C::NAME.into(),
         version: Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into()),

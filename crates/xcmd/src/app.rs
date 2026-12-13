@@ -99,6 +99,7 @@ const HISTORY: usize = 100;
 fn bookmarks_info() -> xcmd_protocol::PluginInfo {
     xcmd_protocol::PluginInfo {
         props: Vec::new(),
+        layouts: Vec::new(),
         root_columns: Vec::new(),
         name: "Bookmarks".into(),
         version: None,
@@ -706,19 +707,15 @@ fn plugin_columns(settings: &Settings, key: &str, declared: Vec<ColumnDef>, set:
     }
 }
 
-/// Whether `path` is the top level of a plugin that declares columns of its
-/// own for it (its drives, connections): those, with the top level's
-/// settings, are shown there, whatever column set the tab picked.
-fn is_top_level(info: &xcmd_protocol::PluginInfo, path: &str) -> bool {
-    path.is_empty() && !info.root_columns.is_empty()
-}
-
 /// The columns a tab of plugin `key` (described by `info`) shows at `path`,
-/// in column set `set`: the top level's own, or its folders'.
-fn columns_at(settings: &Settings, key: &str, info: &xcmd_protocol::PluginInfo, path: &str, set: Option<&str>) -> Columns {
-    let declared = info.columns_of(path).to_vec();
+/// whose `location` named layout `named`, in column set `set`: the
+/// layout's (the top level's, a database's tables'), with its settings,
+/// whatever set the tab picked; or its folders'.
+fn columns_at(settings: &Settings, key: &str, info: &xcmd_protocol::PluginInfo, path: &str, named: Option<&str>, set: Option<&str>) -> Columns {
+    let layout = info.layout_at(path, named);
+    let declared = info.columns_in(layout.as_deref()).unwrap_or(&info.columns).to_vec();
     match settings.columns.get(key) {
-        Some(sets) => Columns::with_prefs(declared, sets.prefs_at(set, is_top_level(info, path))),
+        Some(sets) => Columns::with_prefs(declared, sets.prefs_at(set, layout.as_deref())),
         None => Columns::new(declared),
     }
 }
@@ -852,9 +849,10 @@ pub struct XcmdApp {
     /// was picked there or "Column settings…" was chosen in a tab (else the
     /// active tab's).
     settings_columns: Option<(String, Option<String>)>,
-    /// It shows the plugin's top level's columns (if it has its own)
-    /// instead of the set; with no plugin picked, as the active tab is.
-    settings_top: bool,
+    /// It shows the columns of the plugin's top level or of one of its
+    /// layouts (by key; see `PluginInfo::layout_at`) instead of the set;
+    /// with no plugin picked, as the active tab is.
+    settings_layout: Option<String>,
     next_prompt: u64,
     /// The last pattern used to select items (offered again).
     last_pattern: String,
@@ -1107,7 +1105,7 @@ impl XcmdApp {
                         Some(m) => Listing::failed(path, m.clone()),
                         None => {
                             let columns = match &info {
-                                Some(info) => columns_at(&settings, &plugin, info, &path, column_set.as_deref()),
+                                Some(info) => columns_at(&settings, &plugin, info, &path, None, column_set.as_deref()),
                                 None => plugin_columns(&settings, &plugin, Vec::new(), column_set.as_deref()),
                             };
                             Listing::new(path, None, sort.clone(), settings.show_hidden, Arc::new(columns))
@@ -1201,7 +1199,7 @@ impl XcmdApp {
             extract_existing: crate::extract::Existing::Skip,
             settings_win: None,
             settings_columns: None,
-            settings_top: false,
+            settings_layout: None,
             next_prompt: 0,
             main_window: None,
             focus_viewport: None,
@@ -1305,11 +1303,13 @@ impl XcmdApp {
         self.settings_dirty.get_or_insert_with(Instant::now);
     }
 
-    /// The panel on `side` is at its plugin's top level, which has columns
-    /// of its own (with settings of their own, and no column sets).
-    fn at_top_level(&self, side: usize) -> bool {
+    /// The layout of the folder the panel on `side` shows, if it has one:
+    /// its plugin's top level, or a folder whose `location` named one
+    /// (columns of their own, with settings of their own, and no column
+    /// sets).
+    fn layout_at(&self, side: usize) -> Option<String> {
         let p = self.panel(side);
-        self.hosts.get(p.plugin).and_then(Option::as_ref).is_some_and(|h| is_top_level(&h.info, &p.listing.path))
+        self.hosts.get(p.plugin).and_then(Option::as_ref).and_then(|h| h.info.layout_at(&p.listing.path, p.listing.layout.as_deref()))
     }
 
     /// Plugin `key`'s description: as a plugin with that id that is running
@@ -1720,7 +1720,7 @@ impl XcmdApp {
         // default set (the name stays, for when the tab is back in a
         // plugin that has it).
         let columns =
-            Arc::new(columns_at(&self.settings, &self.plugin_keys[plugin], &info, &path, panel.column_set.as_deref()));
+            Arc::new(columns_at(&self.settings, &self.plugin_keys[plugin], &info, &path, None, panel.column_set.as_deref()));
         // Rows move between panel and cache instead of being copied.
         let placeholder = Listing::new(path.clone(), None, panel.sort.clone(), self.show_hidden, columns.clone());
         let old = std::mem::replace(&mut panel.listing, placeholder);
@@ -1795,6 +1795,12 @@ impl XcmdApp {
             self.mark_settings_dirty();
             return;
         }
+        // Rows kept from a folder whose `location` named a layout: their
+        // values are that layout's.
+        let columns = match cached.as_ref().and_then(|c| c.layout.as_deref()) {
+            Some(named) => Arc::new(columns_at(&self.settings, &self.plugin_keys[plugin], &info, &path, Some(named), panel.column_set.as_deref())),
+            None => columns,
+        };
         let mut listing = Listing::new(path.clone(), cached, panel.sort.clone(), self.show_hidden, columns);
         // The Bookmarks location: its rows, at once, before the panel shows
         // it (rows dropped later would leave its view pointing past them).
@@ -1875,7 +1881,7 @@ impl XcmdApp {
             }
         });
         self.next_uid += 1;
-        let columns = columns_at(&self.settings, &self.plugin_keys[plugin], &info, &path, set.as_deref());
+        let columns = columns_at(&self.settings, &self.plugin_keys[plugin], &info, &path, None, set.as_deref());
         let listing = Listing::new(path.clone(), None, sort.clone(), self.show_hidden, Arc::new(columns));
         let mut tab = Panel::new(self.next_uid, listing, sep);
         tab.column_set = set;
@@ -1937,7 +1943,7 @@ impl XcmdApp {
             }
             self.next_uid += 1;
             let sort = Sort::default();
-            let columns = columns_at(&self.settings, &self.plugin_keys[plugin], &host.info, &path, set.as_deref());
+            let columns = columns_at(&self.settings, &self.plugin_keys[plugin], &host.info, &path, None, set.as_deref());
             let listing = Listing::new(path.clone(), None, sort, self.show_hidden, Arc::new(columns));
             let mut replacement = Panel::new(self.next_uid, listing, sep);
             replacement.column_set = set;

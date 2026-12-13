@@ -33,11 +33,11 @@ impl XcmdApp {
     /// Opens the Settings window at the Columns setting, showing the plugin
     /// and column set of the panel on `side`.
     pub(super) fn open_column_settings(&mut self, ctx: &egui::Context, side: usize) {
-        let (plugin, shown, top) = (self.panel(side).plugin, self.shown_column_set(side), self.at_top_level(side));
+        let (plugin, shown, layout) = (self.panel(side).plugin, self.shown_column_set(side), self.layout_at(side));
         self.open_settings(ctx, Some(Section::Panels));
         if plugin != UNKNOWN {
             self.settings_columns = Some((self.plugin_keys[plugin].clone(), shown));
-            self.settings_top = top;
+            self.settings_layout = layout;
         }
     }
 
@@ -73,15 +73,14 @@ impl XcmdApp {
         }).collect();
         // The Columns setting: one plugin's columns, in one of its sets.
         let (key, set) = self.settings_columns_target();
-        let top = self.settings_columns_on_top();
+        let layout = self.settings_columns_layout();
         let sets = self.settings.columns.get(&key);
-        let declared = if top { self.declared_top_columns(&key) } else { self.declared_columns(&key) };
+        let declared = self.declared_layout_columns(&key, layout.as_deref());
         let columns = ColumnsView {
             plugins: self.column_plugins(),
-            has_top: self.declared_top_columns(&key).is_some(),
-            top,
+            layouts: self.declared_layouts(&key),
             columns: declared.map(|declared| {
-                let prefs = sets.map(|sets| sets.prefs_at(set.as_deref(), top).clone()).unwrap_or_default();
+                let prefs = sets.map(|sets| sets.prefs_at(set.as_deref(), layout.as_deref()).clone()).unwrap_or_default();
                 Columns::with_prefs(declared, &prefs)
                     .defs
                     .into_iter()
@@ -92,7 +91,8 @@ impl XcmdApp {
                     })
                     .collect()
             }),
-            customized: sets.is_some_and(|sets| !sets.prefs_at(set.as_deref(), top).is_empty()),
+            customized: sets.is_some_and(|sets| !sets.prefs_at(set.as_deref(), layout.as_deref()).is_empty()),
+            layout,
             sets: sets.map_or_else(Vec::new, |sets| sets.names().into_iter().map(str::to_owned).collect()),
             plugin: key,
             set,
