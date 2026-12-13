@@ -121,6 +121,8 @@ pub enum PanelAction {
     SearchAgain,
     /// Start the tab's plugin again, which failed.
     RestartPlugin,
+    /// The folder's error was copied (to say so).
+    ErrorCopied,
 }
 
 /// Compare mode (Shift+F2): this tab is one side of the comparison, and
@@ -1739,7 +1741,22 @@ impl Panel {
         painter.galley(pos2(footer.left() + 12.0, footer.center().y - footer_galley.size().y / 2.0), footer_galley, footer_color);
         // With a filter on and the box closed (or searching), a click on
         // the footer opens the filter to change it.
-        if self.filter.is_some() && !self.filtering() {
+        if let LoadState::Failed(message) = self.listing.state.clone() {
+            // The error, cut to a line: whole on hover, copied from its menu.
+            let resp = ui.interact(footer, Id::unique(("xcmd-footer-error", idx, self.uid)), CLICK);
+            let resp = resp.on_hover_ui(|ui| {
+                ui.set_max_width(560.0);
+                ui.label(&message);
+                ui.label(egui::RichText::new("Right-click to copy it").color(theme.muted).size(11.0));
+            });
+            resp.context_menu(|ui| {
+                if ui.button("Copy error").clicked() {
+                    ui.ctx().copy_text(message.clone());
+                    actions.push(PanelAction::ErrorCopied);
+                    ui.close();
+                }
+            });
+        } else if self.filter.is_some() && !self.filtering() {
             let resp = ui.interact(footer, Id::unique(("xcmd-footer-filter", idx, self.uid)), CLICK);
             if hover && resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -1808,6 +1825,9 @@ impl Panel {
         // runs it again goes (drawn over the list, after it).
         let mut search_again = None;
         let mut restart = None;
+        // A folder that couldn't be read: its error, whole, under the
+        // heading (where it is drawn, and the button that copies it).
+        let mut error_box: Option<(Rect, String, Rect)> = None;
         // Compare mode lists the pairs: a message only when there are none.
         let nothing = match &self.compare {
             Some(c) => c.pairs.is_empty(),
@@ -1833,8 +1853,35 @@ impl Panel {
             if self.results.as_ref().is_some_and(|r| r.expired) {
                 search_again = Some(Rect::from_center_size(pos2(list_rect.center().x, y + 32.0), vec2(170.0, 28.0)));
             }
-            if let Some(label) = self.restartable.filter(|_| matches!(self.listing.state, LoadState::Failed(_))) {
-                restart = Some((Rect::from_center_size(pos2(list_rect.center().x, y + 32.0), vec2(150.0, 28.0)), label));
+            // The error itself: wrapped at about 80 characters, as tall as
+            // the list leaves room for (then it scrolls), selectable.
+            let failed = match &self.listing.state {
+                LoadState::Failed(m) if !(self.compare.is_some() && self.listing.missing) && !m.is_empty() => Some(m.clone()),
+                _ => None,
+            };
+            let mut buttons_y = y + 32.0;
+            if let Some(message) = failed {
+                let width = (list_rect.width() - 32.0).clamp(80.0, 560.0);
+                let font = FontId::proportional(13.0);
+                let text_h = ui.fonts_mut(|f| f.layout(message.clone(), font.clone(), theme.text, width).size().y);
+                let line_h = ui.fonts_mut(|f| f.row_height(&font));
+                let top = y + 18.0;
+                let room = (list_rect.bottom() - top - 28.0 - 28.0).max(line_h);
+                let rect = Rect::from_min_size(pos2(list_rect.center().x - width / 2.0, top), vec2(width, text_h.min(room) + 2.0));
+                buttons_y = rect.bottom() + 26.0;
+                let copy_w = 110.0;
+                let restart_w = 150.0;
+                let both = self.restartable.is_some();
+                let row_w = if both { restart_w + 8.0 + copy_w } else { copy_w };
+                let left = list_rect.center().x - row_w / 2.0;
+                let copy = Rect::from_min_size(pos2(left + row_w - copy_w, buttons_y - 14.0), vec2(copy_w, 28.0));
+                if let Some(label) = self.restartable {
+                    restart = Some((Rect::from_min_size(pos2(left, buttons_y - 14.0), vec2(restart_w, 28.0)), label));
+                }
+                error_box = Some((rect, message, copy));
+            }
+            if let Some(label) = self.restartable.filter(|_| restart.is_none() && matches!(self.listing.state, LoadState::Failed(_))) {
+                restart = Some((Rect::from_center_size(pos2(list_rect.center().x, buttons_y), vec2(150.0, 28.0)), label));
             }
         }
 
@@ -1913,6 +1960,23 @@ impl Panel {
             if ui.put(at, button).clicked() {
                 actions.push(PanelAction::Focus);
                 actions.push(PanelAction::SearchAgain);
+            }
+        }
+        if let Some((rect, message, copy)) = error_box {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("xcmd-error", self.uid)));
+            egui::ScrollArea::vertical().id_salt(("xcmd-error-scroll", self.uid)).max_height(rect.height()).auto_shrink([false, true]).show(
+                &mut child,
+                |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(&message).size(13.0).color(theme.text)).selectable(true).wrap());
+                },
+            );
+            let button = egui::Button::new(egui::RichText::new("Copy error").color(theme.text))
+                .fill(theme.raised)
+                .stroke(Stroke::new(1.0_f32, theme.border))
+                .corner_radius(5);
+            if ui.put(copy, button).clicked() {
+                ui.ctx().copy_text(message);
+                actions.push(PanelAction::ErrorCopied);
             }
         }
         if let Some((at, label)) = restart {
@@ -3946,6 +4010,58 @@ mod tests {
         listing.finish(Some("/".to_owned()));
         listing.refresh_view();
         Panel::new(1, listing, "/".to_owned())
+    }
+
+    #[test]
+    fn a_folders_error_is_shown_whole_and_can_be_copied() {
+        let mut panel = panel_with(&[]);
+        let message = format!("Can't reach OMEN: invalid peer certificate: UnknownIssuer. {}", "More detail. ".repeat(40));
+        panel.listing.fail(message.clone());
+        let ctx = egui::Context::default();
+        let input = |size: egui::Vec2, time, events| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            time: Some(time), events, ..Default::default()
+        };
+        let output = ctx.run_ui(input(vec2(700.0, 500.0), 0.0, vec![]), |ui| {
+            panel.show(ui, 1, None, None, true, true, false, &Theme::light());
+        });
+        // The whole of it, wrapped over lines, and its button.
+        let texts: Vec<String> = output.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        }).collect();
+        output.drop_without_applying_deltas();
+        let shown = texts.iter().find(|t| t.starts_with("Can't reach OMEN")).expect("the message");
+        assert_eq!(shown, &message, "whole, not cut");
+        assert!(texts.iter().any(|t| t == "Copy error"));
+        // Its button copies it.
+        let at = {
+            let out = ctx.run_ui(input(vec2(700.0, 500.0), 0.1, vec![]), |ui| {
+                panel.show(ui, 1, None, None, true, true, false, &Theme::light());
+            });
+            let rect = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "Copy error" => Some(Rect::from_min_size(t.pos, t.galley.size())),
+                _ => None,
+            });
+            out.drop_without_applying_deltas();
+            rect.unwrap().center()
+        };
+        let click = |pressed| egui::Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let mut actions = Vec::new();
+        let mut copied = false;
+        for (i, events) in [vec![egui::Event::PointerMoved(at)], vec![click(true)], vec![click(false)]].into_iter().enumerate() {
+            let out = ctx.run_ui(input(vec2(700.0, 500.0), 0.2 + i as f64 * 0.05, events), |ui| {
+                actions.extend(panel.show(ui, 1, None, None, true, true, false, &Theme::light()));
+            });
+            copied |= out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if *t == message));
+            out.drop_without_applying_deltas();
+        }
+        assert!(copied, "copied to the clipboard");
+        assert!(actions.iter().any(|a| matches!(a, PanelAction::ErrorCopied)));
+        // A panel too small for it: no panic.
+        ctx.run_ui(input(vec2(120.0, 90.0), 1.0, vec![]), |ui| {
+            panel.show(ui, 1, None, None, true, true, false, &Theme::light());
+        }).drop_without_applying_deltas();
     }
 
     #[test]

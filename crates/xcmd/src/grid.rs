@@ -705,8 +705,21 @@ impl Grid {
             (None, Some(m)) => (format!("{} · {m}", self.summary()), theme.muted),
             (None, None) => (self.summary(), theme.muted),
         };
-        painter.with_clip_rect(rect.shrink(4.0)).text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, text, FontId::proportional(12.0), color);
-        let _ = ui;
+        painter.with_clip_rect(rect.shrink(4.0)).text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, text.clone(), FontId::proportional(12.0), color);
+        // Cut to a line: whole on hover, copied from its menu.
+        let resp = ui.interact(rect, ui.scope_id().with("grid-footer"), Sense::click());
+        let resp = resp.on_hover_ui(|ui| {
+            ui.set_max_width(560.0);
+            ui.label(&text);
+            ui.label(egui::RichText::new("Right-click to copy it").color(theme.muted).size(11.0));
+        });
+        resp.context_menu(|ui| {
+            let what = if self.error.is_some() { "Copy error" } else { "Copy" };
+            if ui.button(what).clicked() {
+                ui.ctx().copy_text(text.clone());
+                ui.close();
+            }
+        });
     }
 
     /// The footer: where the cursor is, how far reading got, the sort.

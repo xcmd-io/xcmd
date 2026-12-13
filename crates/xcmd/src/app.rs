@@ -3816,6 +3816,7 @@ impl eframe::App for XcmdApp {
                     self.active = i;
                     self.refresh(i);
                 }
+                PanelAction::ErrorCopied => self.toast("Error copied"),
                 PanelAction::RestartPlugin => {
                     self.active = i;
                     let plugin = self.panel(i).plugin;
