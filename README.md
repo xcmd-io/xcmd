@@ -1843,7 +1843,9 @@ whatever its size: the plugin keeps one query open and reads only as far
 as the grid needs (and 10,000 rows ahead), on a connection of its own.
 Click a column's header to sort by it on the server (again: descending,
 then not sorted), **Shift**+click to add a column; drag a header's edge
-to resize it. **Ctrl+End** reads every row and goes to the last (**Esc**
+to resize it, or the header to move its column. Right-click a header to
+hide or show columns, or put them back as the table has them (**Reset
+columns**). That layout is kept for the table while xcmd runs, not saved. **Ctrl+End** reads every row and goes to the last (**Esc**
 stops). **Shift** with the arrow keys selects; **Ctrl+C** copies the
 selection as tab-separated text, **Ctrl+Shift+C** with the column names.
 Long values (`nvarchar(max)`, `xml`, binary) are cut short in the grid.

@@ -16,7 +16,11 @@ pub struct Scratch;
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(root());
+        // (Tests run many apps in one process at once: one ending would
+        // take the others' files.)
+        if cfg!(not(test)) {
+            let _ = std::fs::remove_dir_all(root());
+        }
     }
 }
 

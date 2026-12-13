@@ -2203,6 +2203,7 @@ fn f3_on_a_table_opens_its_rows_in_a_grid() {
     panel.cursor = panel.listing.position_of("dbo.T").unwrap() + usize::from(panel.has_up());
     app.view_command(&ctx);
     assert_eq!(app.grids.len(), 1);
+    let grid_host = app.hosts[0].clone().unwrap();
     let grid = &mut app.grids[0].grid;
     assert_eq!(grid.path, "/db/Tables/dbo.T");
     let wait = |grid: &mut crate::grid::Grid, what: &str, done: &dyn Fn(&crate::grid::Grid) -> bool| {
@@ -2224,6 +2225,29 @@ fn f3_on_a_table_opens_its_rows_in_a_grid() {
     grid.move_to(2, 0, false);
     grid.move_to(3, 2, true);
     assert_eq!(grid.copy(true), ("Id\tName\tBlob\n2\tn2\t\n3\tn3\t\n".to_owned(), 0));
+    // Columns hidden and moved: what is shown and copied follows, and
+    // the table keeps them while the app runs (a new grid of it too).
+    grid.toggle_column(1);
+    let select = |grid: &mut crate::grid::Grid, to: usize| {
+        grid.move_to(2, 0, false);
+        grid.move_to(3, to, true);
+    };
+    select(grid, 1);
+    assert_eq!(grid.copy(true).0, "Id\tBlob\n2\t\n3\t\n", "Name hidden");
+    grid.move_column(1, 0);
+    select(grid, 1);
+    assert_eq!(grid.copy(true).0, "Blob\tId\n\t2\n\t3\n");
+    let mut again = crate::grid::Grid::new(grid_host.clone(), grid.path.clone(), grid.name.clone());
+    wait(&mut again, "the same table again", &|g| g.schema.is_some());
+    again.want(0, 5);
+    wait(&mut again, "its rows", &|g| g.row(3).is_some());
+    again.move_to(2, 0, false);
+    again.move_to(3, 1, true);
+    assert_eq!(again.copy(true).0, "Blob\tId\n\t2\n\t3\n", "kept");
+    grid.reset_columns();
+    grid.move_to(2, 0, false);
+    grid.move_to(3, 2, true);
+    assert_eq!(grid.copy(true).0, "Id\tName\tBlob\n2\tn2\t\n3\tn3\t\n", "as the table has them");
     // Enter: the cursor's cell in the viewer below the rows, read whole
     // if it was cut short; it follows the cursor.
     let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
@@ -2287,6 +2311,35 @@ fn f3_on_a_table_opens_its_rows_in_a_grid() {
     grid.move_to(at, 0, false);
     draw(grid);
     assert_eq!(grid.scrolled(), 0.0, "the first again");
+    // Dragging a header, as in the file list: it moves on release, to
+    // where it was dropped; a click without dragging sorts.
+    let frame = |grid: &mut crate::grid::Grid, events: Vec<egui::Event>| {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 500.0))), events, ..Default::default() };
+        let output = ctx.run_ui(input, |ui| {
+            grid.show(ui, viewer::Look { theme: &theme, focused: true, in_window: true, attached: None, joined: false });
+        });
+        let heads: Vec<(String, egui::Pos2)> = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if ["Id", "Name", "Blob"].contains(&t.galley.text()) && t.pos.y < 80.0 => Some((t.galley.text().to_owned(), t.pos + t.galley.rect.center().to_vec2())),
+            _ => None,
+        }).collect();
+        output.drop_without_applying_deltas();
+        heads
+    };
+    let heads = frame(grid, vec![]);
+    let at = |name: &str| heads.iter().find(|(n, _)| n == name).map(|(_, p)| *p).unwrap();
+    let (id, blob) = (at("Id"), at("Blob"));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    frame(grid, vec![egui::Event::PointerMoved(id), button(id, true)]);
+    for step in 1..=10 {
+        let p = id + (blob + vec2(60.0, 0.0) - id) * (step as f32 / 10.0);
+        frame(grid, vec![egui::Event::PointerMoved(p)]);
+    }
+    frame(grid, vec![button(blob + vec2(60.0, 0.0), false)]);
+    frame(grid, vec![]);
+    grid.move_to(2, 0, false);
+    grid.move_to(3, 2, true);
+    assert_eq!(grid.copy(true).0.lines().next(), Some("Name\tBlob\tId"), "Id moved last");
+    grid.reset_columns();
     let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
     grid.input(&ctx, &escape, true);
     assert_eq!(grid.input(&ctx, &escape, true), Some(Some(viewer::Action::Close)), "the cell's pane first, then the window");

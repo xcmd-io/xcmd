@@ -93,6 +93,99 @@ enum Content {
     Missing,
 }
 
+/// A table's columns as they were left (by name, so they survive the
+/// table changing): those shown in their order, those hidden, the widths.
+#[derive(Clone, Debug, Default)]
+struct Layout {
+    shown: Vec<String>,
+    hidden: Vec<String>,
+    widths: Vec<(String, f32)>,
+}
+
+impl Layout {
+    /// Lays out `columns` so: the shown in their order, then any new ones;
+    /// true if it had widths.
+    fn apply(&self, columns: &[GridColumn], view: &mut Vec<usize>, widths: &mut [f32]) -> bool {
+        let place = |name: &str| columns.iter().position(|c| c.name == name);
+        let mut shown: Vec<usize> = self.shown.iter().filter_map(|n| place(n)).collect();
+        for (c, column) in columns.iter().enumerate() {
+            if !shown.contains(&c) && !self.hidden.contains(&column.name) {
+                shown.push(c);
+            }
+        }
+        if !shown.is_empty() {
+            *view = shown;
+        }
+        for (name, w) in &self.widths {
+            if let Some(c) = place(name) {
+                widths[c] = *w;
+            }
+        }
+        !self.widths.is_empty()
+    }
+}
+
+/// The column layouts left, by table (see [`Grid::layout_key`]): kept
+/// while the app runs, not saved.
+static LAYOUTS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Layout>>> = std::sync::LazyLock::new(Default::default);
+
+fn kept_layout(key: &str) -> Option<Layout> {
+    LAYOUTS.lock().ok()?.get(key).cloned()
+}
+
+/// A header pressed (see `Grid::col_move`): its column (its place in the
+/// table), where it was grabbed from its left edge, where the pointer was
+/// pressed, and whether it has moved far enough to be a move.
+struct ColMove {
+    column: usize,
+    grab_dx: f32,
+    from_x: f32,
+    moving: bool,
+}
+
+/// How far a pressed header is dragged before it moves (as in the file
+/// list).
+const MOVE_DRAG: f32 = 6.0;
+
+/// A header being moved (`m`), with the pointer at `x` and the columns
+/// shown (`view`, their widths `ws`, starting at `origin`): its place
+/// shown, its left edge from the first column's now, and the place it
+/// would go to.
+fn plan_move(view: &[usize], ws: &[f32], origin: f32, m: &ColMove, x: f32) -> Option<(usize, f32, usize)> {
+    let from = view.iter().position(|&c| c == m.column)?;
+    let w = ws[from];
+    let end: f32 = ws.iter().sum();
+    let left = (x - origin - m.grab_dx).clamp(0.0, (end - w).max(0.0));
+    let to = crate::tabs::drop_index_gap(ws, Some(from), w, left + w / 2.0, 0.0);
+    Some((from, left, to))
+}
+
+/// What the columns' menu was asked.
+enum ColumnsMenu {
+    /// Show or hide the table's column (its place).
+    Toggle(usize),
+    Reset,
+}
+
+/// The columns' menu (right-click on a header): each column, ticked if
+/// shown; then putting them back as the table has them.
+fn columns_menu(ui: &mut Ui, columns: &[GridColumn], view: &[usize]) -> Option<ColumnsMenu> {
+    let mut choice = None;
+    for (c, column) in columns.iter().enumerate() {
+        let mut shown = view.contains(&c);
+        let last = shown && view.len() == 1;
+        if ui.add_enabled(!last, egui::Checkbox::new(&mut shown, &column.name)).clicked() {
+            choice = Some(ColumnsMenu::Toggle(c));
+        }
+    }
+    ui.separator();
+    if ui.button("Reset columns").clicked() {
+        choice = Some(ColumnsMenu::Reset);
+        ui.close();
+    }
+    choice
+}
+
 /// Bytes from hex digits (`0x` first or not); what isn't a pair of hex
 /// digits ends them.
 fn unhex(text: &str) -> Vec<u8> {
@@ -127,7 +220,15 @@ pub struct Grid {
     /// The first row shown, and how far the columns are scrolled.
     pub top: u64,
     left: f32,
+    /// Each column's width, by its place in the table.
     widths: Vec<f32>,
+    /// The columns shown, in the order shown (their places in the table);
+    /// the cursor's and the selection's columns are places in this.
+    view: Vec<usize>,
+    /// A header pressed, perhaps being dragged to move its column; and a
+    /// count that gives the slides new ids when a move starts or ends.
+    col_move: Option<ColMove>,
+    col_gen: u64,
     /// Whether the widths were fitted to the first rows read (or set by
     /// the user), so they stay as they are.
     fitted: bool,
@@ -168,6 +269,9 @@ impl Grid {
             top: 0,
             left: 0.0,
             widths: Vec::new(),
+            view: Vec::new(),
+            col_move: None,
+            col_gen: 0,
             fitted: false,
             pane: None,
             window_fetch: None,
@@ -209,6 +313,7 @@ impl Grid {
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         let next = |r: &mut Replies| r.recv_timeout(Duration::ZERO).ok();
+        let key = self.layout_key();
         if let Some(open) = &mut self.open {
             while let Some(response) = next(open) {
                 changed = true;
@@ -216,8 +321,14 @@ impl Grid {
                     Response::Schema { columns, rows_estimate, cells, note, .. } => {
                         if self.widths.len() != columns.len() {
                             self.widths = columns.iter().map(default_width).collect();
+                            self.view = (0..columns.len()).collect();
+                            // As the columns were left the last time this
+                            // table was shown (while the app runs).
+                            if let Some(kept) = kept_layout(&key) {
+                                self.fitted |= kept.apply(&columns, &mut self.view, &mut self.widths);
+                            }
                         }
-                        self.cursor.1 = self.cursor.1.min(columns.len().saturating_sub(1));
+                        self.cursor.1 = self.cursor.1.min(self.view.len().saturating_sub(1));
                         self.schema = Some(Schema { columns, estimate: rows_estimate, cells, note });
                     }
                     Response::RowsStatus { read, complete, sorting, reopened, .. } => {
@@ -312,8 +423,86 @@ impl Grid {
         }
     }
 
+    /// The columns shown.
     fn columns(&self) -> usize {
-        self.schema.as_ref().map_or(0, |s| s.columns.len())
+        self.schema.as_ref().map_or(0, |_| self.view.len())
+    }
+
+    /// Where this table's column layout is kept while the app runs.
+    fn layout_key(&self) -> String {
+        format!("{}\n{}", self.host.info.name, self.path)
+    }
+
+    /// Keeps the columns' layout for this table (while the app runs).
+    fn keep_layout(&self) {
+        let Some(schema) = &self.schema else { return };
+        let names = |places: &mut dyn Iterator<Item = usize>| places.filter_map(|c| schema.columns.get(c).map(|c| c.name.clone())).collect::<Vec<_>>();
+        let layout = Layout {
+            shown: names(&mut self.view.iter().copied()),
+            hidden: names(&mut (0..schema.columns.len()).filter(|c| !self.view.contains(c))),
+            widths: schema.columns.iter().map(|c| c.name.clone()).zip(self.widths.iter().copied()).collect(),
+        };
+        if let Ok(mut kept) = LAYOUTS.lock() {
+            kept.insert(self.layout_key(), layout);
+        }
+    }
+
+    /// The column shown at place `at` (its place in the table).
+    fn column_at(&self, at: usize) -> Option<usize> {
+        self.view.get(at).copied()
+    }
+
+    /// Moves the column shown at place `from` to place `to`.
+    pub fn move_column(&mut self, from: usize, to: usize) {
+        if from >= self.view.len() || to >= self.view.len() {
+            return;
+        }
+        let under = self.column_at(self.cursor.1);
+        let column = self.view.remove(from);
+        self.view.insert(to, column);
+        self.keep_cursor(under);
+        self.keep_layout();
+    }
+
+    /// Shows or hides the table's column `column`; the last one shown
+    /// stays.
+    pub fn toggle_column(&mut self, column: usize) {
+        let under = self.column_at(self.cursor.1);
+        match self.view.iter().position(|&c| c == column) {
+            Some(_) if self.view.len() == 1 => return,
+            Some(at) => {
+                self.view.remove(at);
+            }
+            // Back where it is in the table, among those shown.
+            None => {
+                let at = self.view.iter().position(|&c| c > column).unwrap_or(self.view.len());
+                self.view.insert(at, column);
+            }
+        }
+        self.keep_cursor(under);
+        self.keep_layout();
+    }
+
+    /// All the table's columns shown, in its order, as wide as fit them.
+    pub fn reset_columns(&mut self) {
+        let under = self.column_at(self.cursor.1);
+        let n = self.schema.as_ref().map_or(0, |s| s.columns.len());
+        self.view = (0..n).collect();
+        if let (Some(schema), Some(rows)) = (&self.schema, self.pages.get(&0)) {
+            self.widths = fit_widths(&schema.columns, rows);
+        }
+        self.keep_cursor(under);
+        if let Ok(mut kept) = LAYOUTS.lock() {
+            kept.remove(&self.layout_key());
+        }
+    }
+
+    /// The cursor stays on column `column` where it is now shown (or the
+    /// nearest place); the selection ends.
+    fn keep_cursor(&mut self, column: Option<usize>) {
+        let at = column.and_then(|c| self.view.iter().position(|&v| v == c)).unwrap_or(self.cursor.1);
+        self.cursor.1 = at.min(self.view.len().saturating_sub(1));
+        self.anchor = None;
     }
 
     /// Row `row`'s values, if they are here.
@@ -432,7 +621,7 @@ impl Grid {
         let (rows, columns) = self.selection();
         let mut out = String::new();
         if header {
-            let names: Vec<&str> = columns.clone().filter_map(|c| schema.columns.get(c).map(|c| c.name.as_str())).collect();
+            let names: Vec<&str> = columns.clone().filter_map(|c| self.column_at(c).and_then(|c| schema.columns.get(c)).map(|c| c.name.as_str())).collect();
             out.push_str(&names.join("\t"));
             out.push('\n');
         }
@@ -442,7 +631,7 @@ impl Grid {
                 missing += 1;
                 continue;
             };
-            let cells: Vec<String> = columns.clone().map(|c| row.get(c).map(copied).unwrap_or_default()).collect();
+            let cells: Vec<String> = columns.clone().map(|c| self.column_at(c).and_then(|c| row.get(c)).map(copied).unwrap_or_default()).collect();
             out.push_str(&cells.join("\t"));
             out.push('\n');
         }
@@ -526,10 +715,11 @@ impl Grid {
     /// The cell's viewer follows the cursor (each frame).
     fn follow_cell(&mut self) {
         let Some(pane) = &self.pane else { return };
-        if pane.at == Some(self.cursor) {
+        let (row, at) = self.cursor;
+        let Some(column) = self.column_at(at) else { return };
+        if pane.at == Some((row, column)) {
             return;
         }
-        let (row, column) = self.cursor;
         let content = self.content(row, column);
         if matches!(content, Content::Missing) {
             return;
@@ -568,11 +758,12 @@ impl Grid {
     /// F3: the cursor's cell in a viewer window (the app opens it).
     fn view_cell_in_window(&mut self) {
         // The viewer below the rows, showing it: moved into the window.
-        if self.pane.as_ref().is_some_and(|p| p.at == Some(self.cursor) && p.fetch.is_none()) {
+        let (row, at) = self.cursor;
+        let Some(column) = self.column_at(at) else { return };
+        if self.pane.as_ref().is_some_and(|p| p.at == Some((row, column)) && p.fetch.is_none()) {
             return self.pane_action(Action::PopOut);
         }
         self.close_cell_pane();
-        let (row, column) = self.cursor;
         match self.content(row, column) {
             Content::Missing => self.message = Some("That row isn't read yet".into()),
             Content::Fetch(replies) => self.window_fetch = Some((row, column, replies)),
@@ -735,7 +926,6 @@ impl Grid {
             crate::panel::outline(&painter, outer, look.attached, theme.panel, Stroke::new(1.0_f32, border));
         }
         let title = Rect::from_min_size(outer.min, vec2(outer.width(), TITLE_H));
-        painter.hline(outer.left() + 1.0..=outer.right() - 1.0, title.bottom(), Stroke::new(1.0_f32, theme.border));
         let mut x = title.right() - 8.0;
         let y = title.center().y;
         if !look.in_window {
@@ -752,7 +942,9 @@ impl Grid {
             }
         }
         self.title(ui, title, &look, x);
-        let body = Rect::from_min_max(pos2(outer.left() + 1.0, title.bottom() + 1.0), pos2(outer.right() - 1.0, outer.bottom() - 1.0));
+        // (No line under the title: the column headers line up with the
+        // file list's beside it.)
+        let body = Rect::from_min_max(pos2(outer.left() + 1.0, title.bottom()), pos2(outer.right() - 1.0, outer.bottom() - 1.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
         self.rows_ui(&mut child, theme, look.focused);
         actions
@@ -820,7 +1012,9 @@ impl Grid {
         let rows = self.rows();
         let digits = rows.max(1).to_string().len() as f32;
         let gutter = 16.0 + digits * 8.0;
-        let content_w: f32 = self.widths.iter().sum();
+        // The widths of the columns shown, in the order shown.
+        let ws: Vec<f32> = self.view.iter().map(|&c| self.widths.get(c).copied().unwrap_or(80.0)).collect();
+        let content_w: f32 = ws.iter().sum();
         let body = Rect::from_min_max(pos2(area.left() + gutter, area.top() + HEADER_H), pos2(area.right() - BAR, area.bottom() - BAR));
         self.fit = ((body.height() / row_h).floor() as u64).max(1);
         // Scrolling: by rows (the wheel, the bar), and sideways in points.
@@ -851,9 +1045,9 @@ impl Grid {
         // The cursor's column, after it moved: whole in view (its start, if
         // it is wider than the view).
         if std::mem::take(&mut self.reveal) {
-            let c = self.cursor.1.min(self.widths.len());
-            let x0: f32 = self.widths[..c].iter().sum();
-            let x1 = x0 + self.widths.get(c).copied().unwrap_or(0.0);
+            let c = self.cursor.1.min(ws.len());
+            let x0: f32 = ws[..c].iter().sum();
+            let x1 = x0 + ws.get(c).copied().unwrap_or(0.0);
             if x0 < self.left || x1 - x0 > body.width() {
                 self.left = x0;
             } else if x1 > self.left + body.width() {
@@ -864,12 +1058,79 @@ impl Grid {
         self.want(self.top, self.fit);
         let (sel_rows, sel_cols) = self.selection();
         // Columns: where each is.
-        let mut xs = Vec::with_capacity(self.widths.len());
-        let mut x = body.left() - self.left;
-        for w in &self.widths {
-            xs.push(x);
-            x += w;
+        let origin = body.left() - self.left;
+        let place = |ws: &[f32]| {
+            let mut xs = Vec::with_capacity(ws.len());
+            let mut x = origin;
+            for w in ws {
+                xs.push(x);
+                x += w;
+            }
+            xs
+        };
+        let mut ws = ws;
+        let mut xs = place(&ws);
+        let header = Rect::from_min_max(area.min, pos2(area.right(), area.top() + HEADER_H));
+        let head_clip = Rect::from_min_max(pos2(body.left(), header.top()), pos2(body.right(), header.bottom()));
+        // Moving a column, as in the file list: the header pressed follows
+        // the pointer and the others slide aside to make room; released,
+        // it goes to the place its middle is nearest.
+        let (latest, pressed, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_pressed(), i.pointer.primary_down()));
+        // Where a header can be pressed: its width but the edges (which
+        // resize).
+        let hit = |xs: &[f32], ws: &[f32], c: usize| {
+            let x0 = xs[c] + if c > 0 { 4.0 } else { 0.0 };
+            Rect::from_min_max(pos2(x0, header.top()), pos2(xs[c] + ws[c] - 4.0, header.bottom())).intersect(head_clip)
+        };
+        let mut moved = false;
+        if !down {
+            if let Some(m) = self.col_move.take() {
+                if m.moving {
+                    moved = true;
+                    // New ids for the slides: the new order shows as it is.
+                    self.col_gen += 1;
+                    if let Some((from, _, to)) = latest.and_then(|p| plan_move(&self.view, &ws, origin, &m, p.x)) {
+                        if from != to {
+                            self.move_column(from, to);
+                            ws = self.view.iter().map(|&c| self.widths.get(c).copied().unwrap_or(80.0)).collect();
+                            xs = place(&ws);
+                        }
+                    }
+                }
+            }
         }
+        if pressed && self.resizing.is_none() && self.col_move.is_none() {
+            if let Some(p) = latest.filter(|&p| head_clip.contains(p) && ui.rect_contains_pointer(head_clip)) {
+                if let Some(c) = (0..ws.len()).find(|&c| hit(&xs, &ws, c).contains(p)) {
+                    self.col_move = Some(ColMove { column: self.view[c], grab_dx: p.x - xs[c], from_x: p.x, moving: false });
+                }
+            }
+        }
+        if let (Some(m), Some(p)) = (&mut self.col_move, latest) {
+            if !m.moving && (p.x - m.from_x).abs() > MOVE_DRAG {
+                m.moving = true;
+                // The slides start from where the headers are.
+                self.col_gen += 1;
+            }
+        }
+        let moving = self.col_move.as_ref().filter(|m| m.moving).and_then(|m| latest.and_then(|p| plan_move(&self.view, &ws, origin, m, p.x)));
+        let mut offsets = vec![0.0; ws.len()];
+        if let Some((from, left, to)) = moving {
+            let shift = crate::tabs::shifts_gap(&ws, Some(from), Some(to), ws[from], 0.0);
+            for (c, offset) in offsets.iter_mut().enumerate() {
+                *offset = if c == from {
+                    left - (xs[from] - origin)
+                } else {
+                    let id = ui.scope_id().with(("grid-col-shift", self.col_gen, c));
+                    ui.ctx().animate_value_with_time(id, shift[c], crate::system::motion(crate::tabs::SLIDE_TIME))
+                };
+            }
+            ui.ctx().request_repaint();
+        }
+        // Where each is drawn, and in what order: the one moved last, on top.
+        let floating = moving.map(|(from, _, _)| from);
+        let drawn: Vec<f32> = xs.iter().zip(&offsets).map(|(x, o)| x + o).collect();
+        let order: Vec<usize> = (0..ws.len()).filter(|&c| Some(c) != floating).chain(floating).collect();
         // Rows. (A value cut short in the cell under the pointer: its tip.)
         let pointer = ui.ctx().pointer_hover_pos().filter(|_| ui.rect_contains_pointer(body));
         let mut tip: Option<String> = None;
@@ -878,6 +1139,10 @@ impl Grid {
         let rows_focused = focused && !self.pane.as_ref().is_some_and(|p| p.focused);
         // Cells scrolled to the left go under the row numbers, not over them.
         let cells = painter.with_clip_rect(body.intersect(painter.clip_rect()));
+        // The column being moved: see-through, so the values under it stay
+        // readable.
+        let mut faded = cells.clone();
+        faded.set_opacity(0.55);
         for i in 0..=self.fit {
             let r = self.top + i;
             if r >= rows {
@@ -890,54 +1155,65 @@ impl Grid {
             }
             clip.text(pos2(area.left() + gutter - 6.0, line.center().y), Align2::RIGHT_CENTER, (r + 1).to_string(), font.clone(), theme.faint);
             let values = self.row(r);
-            for (c, (&cx, &w)) in xs.iter().zip(&self.widths).enumerate() {
+            for &c in &order {
+                let (cx, w) = (drawn[c], ws[c]);
                 if cx + w < body.left() || cx > body.right() {
                     continue;
                 }
+                let paint = if Some(c) == floating { &faded } else { &cells };
+                // (`c`: its place shown; `s`: in the table.)
+                let s = self.view[c];
                 let cell = Rect::from_min_size(pos2(cx, y), vec2(w, row_h));
                 let selected = sel_rows.contains(&r) && sel_cols.contains(&c);
                 let at_cursor = (r, c) == self.cursor;
                 if selected || (at_cursor && !rows_focused) {
-                    cells.rect_filled(cell, CornerRadius::ZERO, theme.selection_inactive);
+                    paint.rect_filled(cell, CornerRadius::ZERO, theme.selection_inactive);
                 }
                 if at_cursor && rows_focused {
-                    cells.rect_stroke(cell.shrink(0.5), CornerRadius::ZERO, Stroke::new(1.5, theme.accent), StrokeKind::Inside);
+                    paint.rect_stroke(cell.shrink(0.5), CornerRadius::ZERO, Stroke::new(1.5, theme.accent), StrokeKind::Inside);
                 }
-                let column = &schema.columns[c];
-                let (text, color) = match values.and_then(|v| v.get(c)) {
+                let column = &schema.columns[s];
+                let (text, color) = match values.and_then(|v| v.get(s)) {
                     None => ("…".to_owned(), theme.faint),
                     Some(RowValue::Null) => ("NULL".to_owned(), theme.faint),
                     Some(v) => (shown(v), theme.text),
                 };
                 let inner = cell.shrink2(vec2(6.0, 0.0));
-                let cell_painter = cells.with_clip_rect(inner.intersect(cells.clip_rect()));
-                let right = column.kind == "number" && values.and_then(|v| v.get(c)).is_some_and(|v| !matches!(v, RowValue::Null));
+                let cell_painter = paint.with_clip_rect(inner.intersect(paint.clip_rect()));
+                let right = column.kind == "number" && values.and_then(|v| v.get(s)).is_some_and(|v| !matches!(v, RowValue::Null));
                 // Too long for the column: cut with …, whole when hovered.
                 let galley = crate::panel::elide_end(ui, &text, font.clone(), color, inner.width().max(8.0));
                 let cut = galley.text() != text;
                 let x = if right { inner.right() - galley.size().x } else { inner.left() };
                 cell_painter.galley(pos2(x, inner.center().y - galley.size().y / 2.0), galley, color);
-                if cut && pointer.is_some_and(|p| cell.contains(p) && body.contains(p)) {
+                if cut && floating.is_none() && pointer.is_some_and(|p| cell.contains(p) && body.contains(p)) {
                     tip = Some(text);
                 }
             }
         }
-        // The header, over the rows.
-        let header = Rect::from_min_max(area.min, pos2(area.right(), area.top() + HEADER_H));
-        // As the file list's column headers: plain, a line under them.
+        // The header, over the rows: as the file list's column headers,
+        // plain, a line under them.
         painter.hline(header.x_range(), header.bottom() - 0.5, Stroke::new(1.0, theme.border));
-        let head = painter.with_clip_rect(Rect::from_min_max(pos2(body.left(), header.top()), pos2(body.right(), header.bottom())));
-        for c in 0..self.widths.len() {
-            let (cx, w) = (xs[c], self.widths[c]);
-            let column = &schema.columns[c];
-            let cell = Rect::from_min_size(pos2(cx, header.top()), vec2(w, HEADER_H));
-            if cell.right() < body.left() || cell.left() > body.right() {
+        let head = painter.with_clip_rect(head_clip.intersect(painter.clip_rect()));
+        let mut menu: Option<ColumnsMenu> = None;
+        for &c in &order {
+            let (w, s) = (ws[c], self.view[c]);
+            let column = &schema.columns[s];
+            let cell = Rect::from_min_size(pos2(drawn[c], header.top()), vec2(w, HEADER_H));
+            let home = Rect::from_min_size(pos2(xs[c], header.top()), vec2(w, HEADER_H));
+            if (cell.right() < body.left() || cell.left() > body.right()) && (home.right() < body.left() || home.left() > body.right()) {
                 continue;
             }
-            // Clicking sorts (Shift: by one more column); the edge resizes.
-            let click = Rect::from_min_max(cell.min, pos2(cell.right() - 4.0, cell.bottom())).intersect(head.clip_rect());
-            let resp = ui.interact(click, ui.scope_id().with(("grid-head", c)), Sense::click());
-            if resp.hovered() && column.sortable && self.resizing.is_none() {
+            // Clicking sorts (Shift: by one more column); dragging moves the
+            // column (above); the edge resizes; right-click: the columns' menu.
+            let resp = ui.interact(hit(&xs, &ws, c), ui.scope_id().with(("grid-head", s)), Sense::click());
+            let still = self.resizing.is_none() && self.col_move.as_ref().is_none_or(|m| !m.moving);
+            if Some(c) == floating {
+                // Drawn as when hovered, over what is under it.
+                let rect = cell.shrink2(vec2(2.0, 2.0));
+                head.rect_filled(rect, 4.0, theme.panel);
+                head.rect_filled(rect, 4.0, theme.hover);
+            } else if resp.hovered() && column.sortable && still {
                 head.rect_filled(cell.shrink2(vec2(2.0, 2.0)), 4.0, theme.hover);
             }
             // The label as the file list's: muted, the sorted column's in
@@ -964,29 +1240,50 @@ impl Grid {
                     label.text(pos2(tx + 5.0, cell.center().y), Align2::LEFT_CENTER, n, small, theme.muted);
                 }
             }
-            // Its edge resizes it; elsewhere a click sorts.
-            let edge = Rect::from_min_max(pos2(cell.right() - 4.0, cell.top()), pos2(cell.right() + 4.0, cell.bottom())).intersect(head.clip_rect());
-            let edge_resp = ui.interact(edge, ui.scope_id().with(("grid-edge", c)), Sense::drag());
-            if edge_resp.hovered() || edge_resp.dragged() {
+            // Its edge resizes it.
+            let edge = Rect::from_min_max(pos2(home.right() - 4.0, home.top()), pos2(home.right() + 4.0, home.bottom())).intersect(head_clip);
+            let edge_resp = ui.interact(edge, ui.scope_id().with(("grid-edge", s)), Sense::drag());
+            if (edge_resp.hovered() && self.col_move.is_none()) || edge_resp.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
-            if edge_resp.drag_started() {
-                self.resizing = Some((c, edge_resp.interact_pointer_pos().map_or(0.0, |p| p.x), w));
+            if edge_resp.drag_started() && self.col_move.is_none() {
+                self.resizing = Some((s, edge_resp.interact_pointer_pos().map_or(0.0, |p| p.x), w));
                 self.fitted = true;
             }
             if let (Some((rc, start, from)), Some(p)) = (self.resizing, edge_resp.interact_pointer_pos()) {
-                if rc == c && edge_resp.dragged() {
-                    self.widths[c] = (from + p.x - start).max(40.0);
+                if rc == s && edge_resp.dragged() {
+                    self.widths[s] = (from + p.x - start).max(40.0);
                 }
             }
-            if edge_resp.drag_stopped() {
+            if edge_resp.drag_stopped() && self.resizing.is_some() {
                 self.resizing = None;
+                self.keep_layout();
             }
-            let tip = format!("{} · {}{}", column.name, column.sql, if column.key { " · key" } else { "" });
-            if resp.on_hover_text(tip).clicked() {
+            let tip = format!("{} · {}{} — drag to move, right-click to hide", column.name, column.sql, if column.key { " · key" } else { "" });
+            let resp = if still && self.col_move.is_none() { resp.on_hover_text(tip) } else { resp };
+            if resp.clicked() && !moved {
                 let more = ui.input(|i| i.modifiers.shift);
-                self.sort_by(c, more);
+                self.sort_by(s, more);
             }
+            resp.context_menu(|ui| {
+                if let Some(choice) = columns_menu(ui, &schema.columns, &self.view) {
+                    menu = Some(choice);
+                }
+            });
+        }
+        // Right of the last column: the same menu.
+        let rest = Rect::from_min_max(pos2(xs.last().map_or(body.left(), |x| x + ws.last().copied().unwrap_or(0.0)).max(body.left()), header.top()), pos2(body.right(), header.bottom()));
+        if rest.width() > 1.0 {
+            ui.interact(rest, ui.scope_id().with("grid-head-rest"), Sense::click()).context_menu(|ui| {
+                if let Some(choice) = columns_menu(ui, &schema.columns, &self.view) {
+                    menu = Some(choice);
+                }
+            });
+        }
+        match menu {
+            Some(ColumnsMenu::Toggle(column)) => self.toggle_column(column),
+            Some(ColumnsMenu::Reset) => self.reset_columns(),
+            None => {}
         }
         // Clicking a cell puts the cursor on it (Shift: selects to it).
         let body_resp = ui.interact(body, ui.scope_id().with("grid-body"), Sense::click());
@@ -1004,7 +1301,7 @@ impl Grid {
         }
         if let Some(p) = body_resp.interact_pointer_pos().filter(|_| body_resp.clicked() || body_resp.double_clicked()) {
             let r = self.top + ((p.y - body.top()) / row_h) as u64;
-            if let Some(c) = xs.iter().zip(&self.widths).position(|(&cx, &w)| p.x >= cx && p.x < cx + w) {
+            if let Some(c) = xs.iter().zip(&ws).position(|(&cx, &w)| p.x >= cx && p.x < cx + w) {
                 let select = ui.input(|i| i.modifiers.shift);
                 self.move_to(r, c, select);
                 if body_resp.double_clicked() {
