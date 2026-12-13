@@ -2810,6 +2810,8 @@ impl Panel {
         let name_cut: std::cell::Cell<Option<Rect>> = std::cell::Cell::new(None);
         // Where a cached folder size is drawn: its age shows on hover there.
         let cached_cell: std::cell::Cell<Option<Rect>> = std::cell::Cell::new(None);
+        // Other values cut short (…): each whole on hover over it.
+        let cut_cells: std::cell::RefCell<Vec<(Rect, String)>> = std::cell::RefCell::new(Vec::new());
         let sep = self.sep.clone();
         let object = self.object_icon();
         let draw_cell = |painter: &Painter, c: usize, cell: &Cell| {
@@ -2839,6 +2841,9 @@ impl Panel {
                 cached_cell.set(Some(Rect::from_min_max(pos2(x0, rect.top()), pos2(x1, rect.bottom()))));
             }
             let g = layout_line_styled(ui, text, meta_font.clone(), color, cached_size, x1 - x0);
+            if g.elided {
+                cut_cells.borrow_mut().push((Rect::from_min_max(pos2(x0, rect.top()), pos2(x1, rect.bottom())), text.clone()));
+            }
             let x = if cell.kind.right_aligned() { x1 - g.size().x } else { x0 };
             painter.galley(pos2(x, cy - g.size().y / 2.0), g, color);
         };
@@ -2854,13 +2859,19 @@ impl Panel {
             faded.set_opacity(0.55);
             draw_cell(&faded, c, &layout.cells[c]);
         }
+        // Each under its own cell, not under the row's start.
         let resp = match name_cut.get() {
-            Some(cut) if resp.hover_pos().is_some_and(|p| cut.contains(p)) => resp.on_hover_text(name.clone()),
+            Some(cut) if resp.hover_pos().is_some_and(|p| cut.contains(p)) => hover_text_at(resp, cut, name.clone()),
             _ => resp,
+        };
+        let hovered_cut = resp.hover_pos().and_then(|p| cut_cells.borrow().iter().find(|(r, _)| r.contains(p)).cloned());
+        let resp = match hovered_cut {
+            Some((cell, text)) => hover_text_at(resp, cell, text),
+            None => resp,
         };
         let resp = match (cached, cached_cell.get()) {
             (Some(at), Some(cell)) if resp.hover_pos().is_some_and(|p| cell.contains(p)) => {
-                resp.on_hover_text(format!("Calculated {}; Space calculates it again", ago(at)))
+                hover_text_at(resp, cell, format!("Calculated {}; Space calculates it again", ago(at)))
             }
             _ => resp,
         };
@@ -3350,6 +3361,15 @@ pub(crate) fn format_value(kind: ColumnType, v: &Value) -> String {
         (_, Value::Float(f)) => format!("{f}"),
         (_, Value::Text(t)) => t.clone(),
     }
+}
+
+/// `resp`'s hover text, under `part` of it (a cell of a row) instead of
+/// under the whole of it, as `on_hover_text` puts it.
+pub(crate) fn hover_text_at(resp: egui::Response, part: Rect, text: impl Into<egui::WidgetText>) -> egui::Response {
+    let mut tip = egui::Tooltip::for_enabled(&resp);
+    tip.popup = tip.popup.anchor(part);
+    tip.show(|ui| ui.label(text));
+    resp
 }
 
 fn layout_line(ui: &Ui, text: &str, font: FontId, color: Color32, max_width: f32) -> Arc<Galley> {
@@ -4157,6 +4177,49 @@ fn border_shape(outer: Rect, attached: Option<(f32, f32)>, stroke: Stroke) -> eg
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cells_tip_shows_under_the_cell_not_the_rows_start() {
+        let ctx = egui::Context::default();
+        let row = Rect::from_min_size(pos2(10.0, 50.0), vec2(600.0, 20.0));
+        let cell = Rect::from_min_max(pos2(400.0, 50.0), pos2(520.0, 70.0));
+        let mut id = None;
+        for i in 0..12 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0))),
+                time: Some(i as f64 * 0.2),
+                // Moved there once, then resting (as tips wait for).
+                events: if i == 0 { vec![egui::Event::PointerMoved(pos2(450.0, 60.0))] } else { vec![] },
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let resp = ui.interact(row, egui::Id::unique("row"), Sense::click());
+                id = Some(resp.id);
+                hover_text_at(resp, cell, "(NEXT VALUE FOR [dbo].[seqAspNetRoleClaims])");
+            })
+            .drop_without_applying_deltas();
+        }
+        let tip = ctx.memory(|m| m.area_rect(egui::Tooltip::tooltip_id(id.unwrap(), 0))).expect("a tip shown");
+        assert!((tip.left() - cell.left()).abs() < 2.0, "{tip:?}: from the cell's left edge");
+        assert!(tip.top() >= cell.bottom(), "{tip:?}: below it");
+    }
+
+    #[test]
+    fn a_value_too_wide_for_its_column_is_known_as_cut() {
+        // (So the row shows it whole on hover.)
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = FontId::proportional(12.0);
+            assert!(layout_line(ui, "Default schema of a user", font.clone(), Color32::WHITE, 30.0).elided);
+            assert!(!layout_line(ui, "dbo", font.clone(), Color32::WHITE, 300.0).elided);
+            // As the grid cuts its cells, and a cut galley still holds the
+            // whole text: only `elided` tells.
+            let g = elide_end(ui, "0x1F8B0800000000000400EDBD07601C", font, Color32::WHITE, 40.0);
+            assert!(g.elided);
+            assert_eq!(g.text(), "0x1F8B0800000000000400EDBD07601C");
+        })
+        .drop_without_applying_deltas();
+    }
 
     #[test]
     fn every_object_icon_draws_in_light_and_dark_themes() {

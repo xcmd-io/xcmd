@@ -1156,7 +1156,7 @@ impl Grid {
         let order: Vec<usize> = (0..ws.len()).filter(|&c| Some(c) != floating).chain(floating).collect();
         // Rows. (A value cut short in the cell under the pointer: its tip.)
         let pointer = ui.ctx().pointer_hover_pos().filter(|_| ui.rect_contains_pointer(body));
-        let mut tip: Option<String> = None;
+        let mut tip: Option<(String, Rect)> = None;
         let clip = painter.with_clip_rect(Rect::from_min_max(pos2(area.left(), body.top()), body.max));
         // The rows have the keyboard, not the cell's viewer below them.
         let rows_focused = focused && !self.pane.as_ref().is_some_and(|p| p.focused);
@@ -1206,11 +1206,12 @@ impl Grid {
                 let right = column.kind == "number" && values.and_then(|v| v.get(s)).is_some_and(|v| !matches!(v, RowValue::Null));
                 // Too long for the column: cut with …, whole when hovered.
                 let galley = crate::panel::elide_end(ui, &text, font.clone(), color, inner.width().max(8.0));
-                let cut = galley.text() != text;
+                // (A cut galley still holds the whole text: `elided` says.)
+                let cut = galley.elided;
                 let x = if right { inner.right() - galley.size().x } else { inner.left() };
                 cell_painter.galley(pos2(x, inner.center().y - galley.size().y / 2.0), galley, color);
                 if cut && floating.is_none() && pointer.is_some_and(|p| cell.contains(p) && body.contains(p)) {
-                    tip = Some(text);
+                    tip = Some((text, cell.intersect(body)));
                 }
             }
         }
@@ -1311,10 +1312,16 @@ impl Grid {
         // Clicking a cell puts the cursor on it (Shift: selects to it).
         let body_resp = ui.interact(body, ui.scope_id().with("grid-body"), Sense::click());
         let body_resp = match tip {
-            Some(tip) => body_resp.on_hover_ui(|ui| {
-                ui.set_max_width(560.0);
-                ui.label(tip);
-            }),
+            // Under the cell, not under the whole table.
+            Some((tip, cell)) => {
+                let mut tooltip = egui::Tooltip::for_enabled(&body_resp);
+                tooltip.popup = tooltip.popup.anchor(cell);
+                tooltip.show(|ui| {
+                    ui.set_max_width(560.0);
+                    ui.label(tip);
+                });
+                body_resp
+            }
             None => body_resp,
         };
         if body_resp.clicked() || body_resp.double_clicked() {
