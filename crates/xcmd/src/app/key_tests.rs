@@ -2099,9 +2099,13 @@ fn remote_file_opens_in_quick_view_and_window() {
     assert!(matches!(app.cursor_target(0), viewer::Target::RemoteFile { .. }));
     app.toggle_quick_view(&ctx);
     assert!(matches!(app.pane.as_ref().unwrap().viewer.target(), viewer::Target::RemoteFile { .. }));
+    let quick = app.pane.as_ref().unwrap().viewer.uid();
     app.view_command(&ctx);
     assert!(app.pane.is_none());
-    assert!(matches!(app.viewers.last().unwrap().viewer.target(), viewer::Target::RemoteFile { .. }));
+    let window = &app.viewers.last().unwrap().viewer;
+    assert!(matches!(window.target(), viewer::Target::RemoteFile { .. }));
+    // The quick view's viewer itself, moved: what was done in it stays.
+    assert_eq!(window.uid(), quick);
 }
 
 #[test]
@@ -2267,12 +2271,15 @@ fn f3_on_a_table_opens_its_rows_in_a_grid() {
     // F3: in a window of its own (the app opens it); the viewer below the
     // rows moves there.
     let f3 = egui::Event::Key { key: egui::Key::F3, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    let below = grid.cell_uid();
     assert_eq!(grid.input(&ctx, &f3, true), Some(None));
-    assert_eq!(file(grid.take_cell_window()).0, "n3");
+    let moved = grid.take_cell_window(&ctx).unwrap();
+    assert_eq!(file(Some(moved.target().clone())).0, "n3");
+    assert_eq!(Some(moved.uid()), below, "the viewer itself, as it was");
     assert!(grid.cell_shown().is_none(), "moved, not copied");
     // Without it: the cursor's cell, read for the window.
     assert_eq!(grid.input(&ctx, &f3, true), Some(None));
-    assert_eq!(file(grid.take_cell_window()).0, "n3");
+    assert_eq!(file(grid.take_cell_window(&ctx).map(|v| v.target().clone())).0, "n3");
     // Sorting opens it again, sorted on the plugin's side.
     grid.sort_by(0, false);
     wait(grid, "sorted", &|g| g.schema.as_ref().is_some_and(|s| s.note.as_deref() == Some("Id asc")));

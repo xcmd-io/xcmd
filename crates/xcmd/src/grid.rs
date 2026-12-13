@@ -67,6 +67,13 @@ pub struct Status {
 }
 
 /// The cursor's cell in the viewer, below the rows (Shift+F3, Enter).
+/// A cell for a viewer window (F3): the viewer below the rows, moved there
+/// as it is, or a value read for a new one.
+enum CellWindow {
+    Moved(Box<Viewer>),
+    Read(Target),
+}
+
 struct CellPane {
     viewer: Viewer,
     /// The cell shown, or being read to be shown (None: none yet, or the
@@ -236,7 +243,7 @@ pub struct Grid {
     /// A cell's value being read to be viewed in a window (F3), and the
     /// viewer's target once it is: the app opens the window.
     window_fetch: Option<(u64, usize, Replies)>,
-    cell_window: Option<Target>,
+    cell_window: Option<CellWindow>,
     /// Rows that fit (as last drawn).
     fit: u64,
     /// Rows of wheel scrolling not yet whole.
@@ -398,7 +405,7 @@ impl Grid {
                 changed = true;
                 let (row, column) = (*row, *column);
                 self.window_fetch = None;
-                self.cell_window = Some(self.cell_target(row, column, content));
+                self.cell_window = Some(CellWindow::Read(self.cell_target(row, column, content)));
             }
         }
         changed
@@ -769,7 +776,7 @@ impl Grid {
         match self.content(row, column) {
             Content::Missing => self.message = Some("That row isn't read yet".into()),
             Content::Fetch(replies) => self.window_fetch = Some((row, column, replies)),
-            content => self.cell_window = Some(self.cell_target(row, column, content)),
+            content => self.cell_window = Some(CellWindow::Read(self.cell_target(row, column, content))),
         }
     }
 
@@ -785,6 +792,12 @@ impl Grid {
         self.pane.as_ref().map(|p| p.viewer.target().clone())
     }
 
+    /// Which viewer shows the cell (tests).
+    #[cfg(test)]
+    pub fn cell_uid(&self) -> Option<u64> {
+        self.pane.as_ref().map(|p| p.viewer.uid())
+    }
+
     /// The cell's viewer follows the cursor, as drawing does (tests).
     #[cfg(test)]
     pub fn poll_cell(&mut self) {
@@ -798,9 +811,18 @@ impl Grid {
         self.pane.as_mut()?.viewer.take_archive_request()
     }
 
-    /// A cell to view in a window of its own (F3), once its value is read.
-    pub fn take_cell_window(&mut self) -> Option<Target> {
-        self.cell_window.take()
+    /// A cell to view in a window of its own (F3), once its value is
+    /// read: the viewer below the rows as it was (its mode, scroll,
+    /// selection…), or a new one.
+    pub fn take_cell_window(&mut self, ctx: &egui::Context) -> Option<Viewer> {
+        Some(match self.cell_window.take()? {
+            CellWindow::Moved(viewer) => *viewer,
+            CellWindow::Read(target) => {
+                let mut viewer = Viewer::new(ctx);
+                viewer.follow(target);
+                viewer
+            }
+        })
     }
 
     /// What the cell's viewer asks for.
@@ -820,9 +842,8 @@ impl Grid {
             // Moved into a window, as the quick view's file is: the pane
             // closes, its file goes with the window's viewer.
             Action::PopOut => {
-                if let Some(mut pane) = self.pane.take() {
-                    pane.file = None;
-                    self.cell_window = Some(pane.viewer.target().clone());
+                if let Some(pane) = self.pane.take() {
+                    self.cell_window = Some(CellWindow::Moved(Box::new(pane.viewer)));
                 }
             }
         }

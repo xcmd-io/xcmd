@@ -329,6 +329,14 @@ enum ScrollTo {
     Page(i64),
 }
 
+impl Viewer {
+    /// Which viewer it is (tests: one moved, not made again).
+    #[cfg(test)]
+    pub fn uid(&self) -> u64 {
+        self.uid
+    }
+}
+
 impl Drop for Viewer {
     fn drop(&mut self) {
         self.end_packed();
@@ -4782,15 +4790,19 @@ impl PanelComparison {
 }
 
 impl ViewerWindow {
-    pub fn new(ctx: &egui::Context, n: u64, target: Target) -> Self {
-        let title = match &target {
+    /// A viewer that was elsewhere (the quick view, below a table's
+    /// rows), in a window of its own as it was: its mode, encoding, scroll,
+    /// selection and search stay.
+    pub fn of(ctx: &egui::Context, n: u64, viewer: Viewer) -> Self {
+        let win = DialogWindow::new(ctx, n, Self::title(viewer.target())).resizable(vec2(920.0, 660.0), vec2(420.0, 240.0)).standalone();
+        ViewerWindow { win, viewer, comparison: None }
+    }
+
+    fn title(target: &Target) -> String {
+        match target {
             Target::File { name, .. } | Target::RemoteFile { name, .. } | Target::Note { title: name, .. } => format!("{name} — Cross Commander"),
             Target::Nothing => "Cross Commander".to_owned(),
-        };
-        let win = DialogWindow::new(ctx, n, title).resizable(vec2(920.0, 660.0), vec2(420.0, 240.0)).standalone();
-        let mut viewer = Viewer::new(ctx);
-        viewer.follow(target);
-        ViewerWindow { win, viewer, comparison: None }
+        }
     }
 
     pub fn comparing(ctx: &egui::Context, n: u64, targets: [Target; 2], opts: xcmd_core::view::diff::Options) -> Self {

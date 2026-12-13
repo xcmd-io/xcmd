@@ -319,6 +319,14 @@ impl XcmdApp {
                 return self.open_grid(ctx, host, path, &name);
             }
         }
+        // The quick view's file: its viewer in a window, as it is.
+        if self.pane.as_ref().is_some_and(|p| matches!(p.viewer.target(), viewer::Target::File { .. } | viewer::Target::RemoteFile { .. })) {
+            if let Some(pane) = self.pane.take() {
+                self.viewer_focus = false;
+                self.move_to_window(ctx, pane.viewer);
+            }
+            return;
+        }
         let target = match self.pane.as_ref() {
             Some(p) => p.viewer.target().clone(),
             None => self.cursor_target(self.active),
@@ -367,10 +375,10 @@ impl XcmdApp {
     /// Draws the grid windows; closes those that were closed.
     pub(super) fn show_grids(&mut self, ctx: &egui::Context, theme: &Theme) {
         // Cells to view in windows of their own (F3 in a grid).
-        let mut cells: Vec<viewer::Target> = self.grids.iter_mut().filter_map(|w| w.grid.take_cell_window()).collect();
-        cells.extend(self.pane.as_mut().and_then(|p| p.grid.as_mut()).and_then(|g| g.take_cell_window()));
-        for target in cells {
-            self.open_viewer_window(ctx, target);
+        let mut cells: Vec<Viewer> = self.grids.iter_mut().filter_map(|w| w.grid.take_cell_window(ctx)).collect();
+        cells.extend(self.pane.as_mut().and_then(|p| p.grid.as_mut()).and_then(|g| g.take_cell_window(ctx)));
+        for viewer in cells {
+            self.move_to_window(ctx, viewer);
         }
         // Archives Enter asked to open as folders, in any viewer.
         let mut archives: Vec<viewer::Target> = Vec::new();
@@ -425,13 +433,20 @@ impl XcmdApp {
     }
 
     pub(super) fn open_viewer_window(&mut self, ctx: &egui::Context, target: viewer::Target) {
+        let mut viewer = Viewer::new(ctx);
+        viewer.follow(target);
+        self.move_to_window(ctx, viewer);
+    }
+
+    /// `viewer` in a window of its own, as it is (see `ViewerWindow::of`).
+    pub(super) fn move_to_window(&mut self, ctx: &egui::Context, viewer: Viewer) {
         self.next_prompt += 1;
         self.palette.close();
         self.status.close();
-        if let viewer::Target::File { name, .. } | viewer::Target::RemoteFile { name, .. } = &target {
+        if let viewer::Target::File { name, .. } | viewer::Target::RemoteFile { name, .. } = viewer.target() {
             self.announce(format!("Viewing {name}"));
         }
-        self.viewers.push(ViewerWindow::new(ctx, self.next_prompt, target));
+        self.viewers.push(ViewerWindow::of(ctx, self.next_prompt, viewer));
     }
 
     /// Shift+F3: opens the quick view in the other side, or closes it.
