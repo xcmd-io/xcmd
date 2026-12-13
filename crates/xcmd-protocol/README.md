@@ -240,6 +240,12 @@ one not declared, gets `columns` (or `root_columns` at the top level). The
 key `""` is the top level's and can't be declared as a layout. A layout
 with `"rows":true` says that the folders listed in its folders can be
 viewed as tables (a database's tables, see [`rows_open`](#rows_open--a-folders-rows-as-a-table)).
+A layout with `"ordered":true` says that its folders' items come in an
+order of the plugin's, which means more than their names (a database's
+kinds of objects, as SQL Server Management Studio shows them): xcmd shows
+such a folder in that order, with no column sorted, whenever it is
+entered; a sort the user picks there lasts until it is left, and a click
+on Name sorts A to Z, Z to A, then back to the plugin's order.
 
 A layout's `icon` says how its folders' items are drawn instead of as
 folders and files, and `root_item_icon` (in `hello`) does the same for the

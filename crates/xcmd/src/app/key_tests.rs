@@ -1435,6 +1435,7 @@ fn plugin_fixture() {
             label: "Tables".into(),
             rows: false,
             icon: None,
+            ordered: false,
             columns: vec![
                 xcmd_protocol::ColumnDef::new("name", "Name", xcmd_protocol::ColumnType::Name),
                 xcmd_protocol::ColumnDef::new("rows", "Rows", xcmd_protocol::ColumnType::Number),
@@ -1449,6 +1450,14 @@ fn plugin_fixture() {
             columns: vec![xcmd_protocol::ColumnDef::new("name", "Name", xcmd_protocol::ColumnType::Name)],
             rows: true,
             icon: None,
+            ordered: false,
+        }, xcmd_protocol::Layout {
+            key: "database".into(),
+            label: "Database".into(),
+            columns: vec![xcmd_protocol::ColumnDef::new("name", "Name", xcmd_protocol::ColumnType::Name)],
+            rows: false,
+            icon: None,
+            ordered: true,
         }];
     }
     info.ops = vec![op::ROOTS.into(), op::MKDIR.into(), op::COPY.into(), op::MOVE.into()];
@@ -1542,6 +1551,12 @@ fn plugin_fixture() {
                 Response::Location { id, parent: (!path.is_empty()).then(String::new), path: path.clone(), layout: None },
                 Response::Items { id, items: if path.is_empty() { vec![item("server".into())] } else { vec![] } },
                 Response::Done { id, parent: (!path.is_empty()).then(String::new), path: Some(path), name: None },
+            ],
+            // A database: its kinds of objects, in the plugin's order.
+            Request::List { path, .. } if name == "rows" && path == "/db" => vec![
+                Response::Location { id, path, parent: Some(String::new()), layout: Some("database".into()) },
+                Response::Items { id, items: ["Tables", "Views", "Synonyms", "Procedures"].map(|n| item(n.into())).to_vec() },
+                done(),
             ],
             // A table of 450 rows: Id (the key), Name (cut from row 7).
             Request::List { path, .. } if name == "rows" && path == "/db/Tables" => vec![
@@ -2190,6 +2205,37 @@ fn folders_naming_a_layout_show_its_columns_with_settings_of_their_own() {
     app.settings_columns_action(&ctx, ColumnsAction::Reset);
     assert_eq!(shown(&app, 0), "name rows");
     assert!(app.settings.columns.is_empty(), "the plugin's own columns: nothing saved");
+}
+
+#[test]
+fn a_folder_of_an_ordered_layout_is_shown_as_listed() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("rows")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    let shown = |app: &XcmdApp| {
+        let l = &app.panel(0).listing;
+        (0..l.len()).filter_map(|i| l.get(i)).map(|r| r.entry.name.clone()).collect::<Vec<_>>().join(" ")
+    };
+    app.navigate(0, "/db".into(), None);
+    finish_requests(&mut app);
+    assert_eq!(shown(&app), "Tables Views Synonyms Procedures", "in the plugin's order");
+    assert_eq!(app.panel(0).sort, Sort::as_listed());
+    // Sorted by the user: kept when read again.
+    app.panel_mut(0).set_sort(Sort::default());
+    app.navigate(0, "/db".into(), None);
+    finish_requests(&mut app);
+    assert_eq!(shown(&app), "Procedures Synonyms Tables Views");
+    // Name: A to Z, Z to A, then the plugin's order again.
+    assert!(app.listed_in_order(0));
+    assert!(!app.orderable_list(0), "but not moved with Alt+arrows");
+    // Elsewhere by name; entered again, as listed again.
+    app.navigate(0, "/db/Tables".into(), None);
+    finish_requests(&mut app);
+    assert_eq!(app.panel(0).sort, Sort::default());
+    app.navigate(0, "/db".into(), None);
+    finish_requests(&mut app);
+    assert_eq!(shown(&app), "Tables Views Synonyms Procedures");
 }
 
 #[test]

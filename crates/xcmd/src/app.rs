@@ -1705,9 +1705,15 @@ impl XcmdApp {
         // A list the user orders (Bookmarks, SFTP's saved connections)
         // opens in that order; elsewhere, as listed means nothing much (by
         // name, as a new tab).
-        if orderable && (old_plugin != plugin || panel.listing.path != path) {
+        // A folder whose layout lists its items in the plugin's order (a
+        // database's kinds of objects) is shown so once its `location`
+        // says so; read again, it keeps the user's sort.
+        let entering = old_plugin != plugin || panel.listing.path != path;
+        let ordered_here = !entering && info.ordered_in(panel.listing.layout.as_deref());
+        panel.entering = entering;
+        if orderable && entering {
             panel.sort = bookmark_order();
-        } else if !orderable && panel.sort.column == xcmd_core::listing::AS_LISTED {
+        } else if !orderable && !ordered_here && panel.sort.column == xcmd_core::listing::AS_LISTED {
             panel.sort = Sort::default();
         }
 
@@ -2402,6 +2408,15 @@ impl XcmdApp {
     /// The panel on `side` shows a list the user puts in order: the
     /// Bookmarks location, or a plugin's list that keeps an order (SFTP's
     /// saved connections; `reorder`).
+    /// The panel on `side` shows a list with an order of its own: one the
+    /// user orders, or a folder its plugin lists in order (`ordered`
+    /// layouts). Name sorts A to Z, Z to A, then as listed again.
+    fn listed_in_order(&self, side: usize) -> bool {
+        let p = self.panel(side);
+        self.orderable_list(side)
+            || self.hosts.get(p.plugin).and_then(Option::as_ref).is_some_and(|h| h.info.ordered_in(p.listing.layout.as_deref()))
+    }
+
     fn orderable_list(&self, side: usize) -> bool {
         let p = self.panel(side);
         p.plugin == BOOKMARKS
@@ -2979,7 +2994,7 @@ impl XcmdApp {
             CommandId::ColumnSettings => self.open_column_settings(ctx, a),
             CommandId::SortBy(c) => {
                 if let Some(key) = self.panel(a).listing.columns().defs.get(c).map(|d| d.key.clone()) {
-                    let orderable = self.orderable_list(a);
+                    let orderable = self.listed_in_order(a);
                     let p = self.panel_mut(a);
                     let sort = next_sort(&p.sort, &key, orderable);
                     p.set_sort(sort);
@@ -3806,7 +3821,7 @@ impl eframe::App for XcmdApp {
                 }
                 PanelAction::Drop { dst, items } => self.drop_items(ctx, i, dst, items),
                 PanelAction::Sort(key) => {
-                    let orderable = self.orderable_list(i);
+                    let orderable = self.listed_in_order(i);
                     let p = self.panel_mut(i);
                     let sort = next_sort(&p.sort, &key, orderable);
                     p.set_sort(sort);

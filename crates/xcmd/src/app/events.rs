@@ -130,9 +130,15 @@ impl XcmdApp {
                             info.layout_at(&p.listing.path, p.listing.layout.as_deref()) != info.layout_at(&path, layout.as_deref())
                         })
                         .map(|(info, p)| Arc::new(columns_at(&self.settings, key, info, &path, layout.as_deref(), p.column_set.as_deref())));
+                    let ordered = info.is_some_and(|i| i.ordered_in(layout.as_deref()));
                     if let Some(p) = self.tab_by_uid(uid) {
                         if let Some(columns) = columns {
                             p.listing.set_columns(columns);
+                        }
+                        // A folder entered whose items come in an order:
+                        // shown in it.
+                        if std::mem::take(&mut p.entering) && ordered {
+                            p.set_sort(Sort::as_listed());
                         }
                         p.listing.path = path;
                         p.listing.parent = parent;

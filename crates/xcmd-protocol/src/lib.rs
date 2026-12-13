@@ -919,6 +919,10 @@ pub struct Layout {
     /// How its folders' items are drawn (see [`item_icon`]); None: as
     /// files and folders are.
     pub icon: Option<String>,
+    /// Its folders' items come in an order of the plugin's (a database's
+    /// kinds of objects): shown in it, with no column sorted, until the
+    /// user sorts them.
+    pub ordered: bool,
 }
 
 impl Layout {
@@ -932,7 +936,8 @@ impl Layout {
         let columns = v.get("columns").and_then(Json::as_array).unwrap_or_default().iter().filter_map(ColumnDef::from_json).collect();
         let rows = v.get("rows").and_then(Json::as_bool).unwrap_or(false);
         let icon = v.get("icon").and_then(Json::as_str).map(str::to_owned);
-        Some(Layout { key, label, columns, rows, icon })
+        let ordered = v.get("ordered").and_then(Json::as_bool).unwrap_or(false);
+        Some(Layout { key, label, columns, rows, icon, ordered })
     }
 
     fn write_json(&self, out: &mut String) {
@@ -953,6 +958,9 @@ impl Layout {
         }
         if let Some(icon) = &self.icon {
             o.str("icon", icon);
+        }
+        if self.ordered {
+            o.raw("ordered", "true");
         }
         *out = o.finish();
     }
@@ -992,6 +1000,12 @@ impl PluginInfo {
 
     /// The columns of layout `layout` (None: `columns`); None if it doesn't
     /// declare it.
+    /// Whether layout `layout`'s folders list their items in an order of
+    /// the plugin's (see [`Layout::ordered`]).
+    pub fn ordered_in(&self, layout: Option<&str>) -> bool {
+        layout.is_some_and(|key| self.layouts.iter().any(|l| l.key == key && l.ordered))
+    }
+
     pub fn columns_in(&self, layout: Option<&str>) -> Option<&[ColumnDef]> {
         match layout {
             None => Some(&self.columns),
@@ -3119,6 +3133,14 @@ mod tests {
                         columns: vec![ColumnDef::new("name", "Name", ColumnType::Name), ColumnDef::new("rows", "Rows", ColumnType::Number)],
                         rows: true,
                         icon: Some("table".into()),
+                        ordered: false,
+                    }, Layout {
+                        key: "database".into(),
+                        label: "Database".into(),
+                        columns: vec![ColumnDef::new("name", "Name", ColumnType::Name)],
+                        rows: false,
+                        icon: None,
+                        ordered: true,
                     }],
                     root_item_icon: Some("server".into()),
                     root_columns: vec![

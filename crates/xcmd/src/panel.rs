@@ -272,6 +272,9 @@ pub struct Panel {
     pub uid: u64,
     /// Restored at start-up but not shown yet: read the folder on first view.
     pub needs_load: bool,
+    /// A folder entered (not read again) whose layout isn't known yet: if
+    /// its `location` names an ordered one, it is shown as listed.
+    pub entering: bool,
     /// Its plugin failed or is turned off and can be started: the list
     /// offers this button under its error ("Restart the plugin", "Enable
     /// the plugin"); the app sets it before each frame.
@@ -409,6 +412,7 @@ impl Panel {
         Panel {
             uid,
             needs_load: false,
+            entering: false,
             plugin: 0,
             plugin_key: "local".into(),
             root_name: "Drives".into(),
