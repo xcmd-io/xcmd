@@ -312,6 +312,35 @@ enum ScrollTo {
     Page(i64),
 }
 
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        self.end_packed();
+    }
+}
+
+/// What decompressing a stream (or listing an archive) came to.
+type Unpacking = io::Result<crate::unpack::Unpacked>;
+
+/// The file shown is a compressed stream or an archive (see `unpack`):
+/// being decompressed (or listed), or decompressed. Hex shows the
+/// original's bytes; Text and Image what it holds (an archive: what files
+/// it holds; Enter opens it as a folder).
+struct Packed {
+    /// Decompressing it, on a thread of its own.
+    job: Option<(Receiver<Unpacking>, Arc<std::sync::atomic::AtomicBool>)>,
+    unpacked: Option<crate::unpack::Unpacked>,
+    /// The original is open (Hex), not what it holds.
+    original: bool,
+    /// Why it couldn't be decompressed.
+    failed: Option<String>,
+}
+
+impl Packed {
+    fn is_archive(&self) -> bool {
+        self.unpacked.as_ref().is_some_and(|u| u.archive.is_some())
+    }
+}
+
 pub struct Viewer {
     /// Makes its widget ids unique (several viewers can be open).
     uid: u64,
@@ -445,6 +474,14 @@ pub struct Viewer {
     /// Text mode: the colors of the code (see `highlight`).
     syntax: Highlight,
     ctx: egui::Context,
+    /// The file shown was looked at for being a compressed stream, and
+    /// what came of it.
+    sniffed: bool,
+    packed: Option<Packed>,
+    /// The mode the next file opened takes (the original of a stream: Hex).
+    force_mode: Option<Mode>,
+    /// Enter on an archive asked for it to be opened as a folder.
+    archive_request: bool,
 }
 
 impl Viewer {
@@ -526,6 +563,10 @@ impl Viewer {
             just_typed: None,
             syntax: Highlight::new(&own),
             ctx: own,
+            sniffed: false,
+            packed: None,
+            force_mode: None,
+            archive_request: false,
         }
     }
 
@@ -538,6 +579,7 @@ impl Viewer {
         if target == self.target {
             return;
         }
+        self.end_packed();
         if !same_file(&self.target, &target) {
             self.lang_menu = None;
         }
@@ -566,6 +608,7 @@ impl Viewer {
     /// Reads the file shown again (`Ctrl+R` in a comparison), changed or
     /// not; it takes the place of the one shown once it has opened.
     pub(super) fn reopen(&mut self) {
+        self.end_packed();
         match self.target.clone() {
             Target::File { path, .. } => self.next = Some((self.loader.open(PathBuf::from(path)), Instant::now())),
             Target::RemoteFile { path, host, .. } => self.next = Some((self.loader.open_remote(path, host.0), Instant::now())),
@@ -682,6 +725,16 @@ impl Viewer {
         if mode == self.mode {
             return;
         }
+        // A compressed stream: Hex shows its bytes, the others what it holds.
+        if let Some(p) = self.packed.as_mut().filter(|p| p.unpacked.is_some()) {
+            let original = mode == Mode::Hex;
+            if original != p.original {
+                p.original = original;
+                self.mode = mode;
+                self.open_packed();
+                return;
+            }
+        }
         if mode == Mode::Image && kind.is_some_and(|(_, image)| !image) {
             return self.say("This is not an image");
         }
@@ -694,9 +747,131 @@ impl Viewer {
         self.pending = 0;
         self.autoscroll = None;
         self.mode = mode;
-        if let Some(kind) = kind {
+        // (Not for a stream's two sides: they are one file.)
+        if let (Some(kind), None) = (kind, &self.packed) {
             self.chosen = Some((kind, mode));
         }
+    }
+
+    /// Opens the side of the compressed stream wanted: the original (Hex)
+    /// or what it holds.
+    fn open_packed(&mut self) {
+        let Some(p) = &self.packed else { return };
+        let view = match (&p.unpacked, p.original, &self.target) {
+            (Some(u), false, _) => self.loader.open(u.path.clone()),
+            (_, true, Target::File { path, .. }) => self.loader.open(PathBuf::from(path)),
+            (_, true, Target::RemoteFile { path, host, .. }) => self.loader.open_remote(path.clone(), host.0.clone()),
+            _ => return,
+        };
+        self.force_mode = p.original.then_some(Mode::Hex);
+        self.next = Some((view, Instant::now()));
+    }
+
+    /// The file shown changes: decompressing stops, its file goes.
+    fn end_packed(&mut self) {
+        self.sniffed = false;
+        self.force_mode = None;
+        if let Some(p) = self.packed.take() {
+            if let Some((_, cancelled)) = &p.job {
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
+            }
+            if let Some(u) = &p.unpacked {
+                crate::scratch::remove(&u.path);
+            }
+        }
+    }
+
+    /// Looks at the first bytes of the file shown, once: a stream of one
+    /// file an archive plugin opens (gzip, xz) is decompressed, to show
+    /// what it holds.
+    fn sniff(&mut self) {
+        if self.sniffed || self.packed.is_some() || self.next.is_some() {
+            return;
+        }
+        let Some(view) = &self.shown else { return };
+        let head = match &mut *view.state() {
+            FileState::Open { doc, detected, .. } if detected.kind == Kind::Binary => {
+                doc.bytes(0, doc.len().min(xcmd_protocol::MAX_CONTAINER_PROBE_BYTES as u64))
+            }
+            FileState::Opening => return,
+            _ => Ok(Vec::new()),
+        };
+        // Not read yet: again next frame.
+        let Ok(head) = head else { return };
+        // The archive plugins haven't said what they open yet: again soon.
+        if !head.is_empty() && crate::containers::inspected().is_none() {
+            self.ctx.request_repaint_after(Duration::from_millis(200));
+            return;
+        }
+        self.sniffed = true;
+        if head.is_empty() {
+            return;
+        }
+        let (packed, name) = match &self.target {
+            Target::File { path, name } => (crate::unpack::Packed::Local(PathBuf::from(path)), name.clone()),
+            Target::RemoteFile { path, host, name } => (crate::unpack::Packed::Remote(host.0.clone(), path.clone()), name.clone()),
+            _ => return,
+        };
+        let Some(found) = crate::containers::sniff(&head, &name) else { return };
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = self.ctx.clone();
+        let stop = cancelled.clone();
+        let spawned = std::thread::Builder::new().name("xcmd-unpack".into()).spawn(move || {
+            let _ = tx.send(crate::unpack::unpack(packed, found, stop));
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+        if spawned.is_ok() {
+            self.packed = Some(Packed { job: Some((rx, cancelled)), unpacked: None, original: true, failed: None });
+        }
+    }
+
+    /// Decompressing finished: what it holds is shown.
+    fn poll_packed(&mut self) {
+        let Some(p) = &mut self.packed else { return };
+        let Some((rx, _)) = &p.job else { return };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(io::Error::other("Decompressing stopped")),
+        };
+        p.job = None;
+        match result {
+            Ok(unpacked) => {
+                p.unpacked = Some(unpacked);
+                p.original = false;
+                self.open_packed();
+            }
+            Err(e) => p.failed = Some(e.to_string()),
+        }
+    }
+
+    /// Enter on an archive: the app opens it as a folder (it takes the
+    /// target with [`Viewer::take_archive_request`]).
+    fn request_archive(&mut self) -> bool {
+        let archive = self.packed.as_ref().is_some_and(Packed::is_archive);
+        if archive {
+            self.archive_request = true;
+            self.ctx.request_repaint();
+        }
+        archive
+    }
+
+    /// The archive shown, if Enter asked for it to be opened as a folder.
+    pub fn take_archive_request(&mut self) -> Option<Target> {
+        std::mem::take(&mut self.archive_request).then(|| self.target.clone())
+    }
+
+    /// What the header says of a compressed stream.
+    fn packed_note(&self) -> Option<String> {
+        let p = self.packed.as_ref()?;
+        Some(match (&p.unpacked, &p.failed) {
+            (Some(u), _) if p.original && u.archive.is_some() => format!("{}: its bytes", u.note()),
+            (Some(u), _) if p.original => format!("{}: the compressed bytes", u.note()),
+            (Some(u), _) => u.note(),
+            (None, Some(e)) => format!("couldn't be decompressed: {e}"),
+            (None, None) => "decompressing…".into(),
+        })
     }
 
     fn shown_kind(&self) -> Option<(Kind, bool)> {
@@ -1680,6 +1855,7 @@ impl Viewer {
                     self.lang_shortcut = self.lang_menu.is_some();
                     None
                 }
+                Key::Enter if self.request_archive() => None,
                 // Esc drops the selection first.
                 Key::Escape if self.caret != self.anchor => {
                     self.anchor = self.caret;
@@ -1823,14 +1999,19 @@ impl Viewer {
             _ => None,
         });
         if let (Some(d), false) = (detected, self.mode_set) {
-            self.mode = match self.chosen {
+            self.mode = match (self.force_mode.take(), self.chosen) {
+                (Some(mode), _) => mode,
+                (None, chosen) => match chosen {
                 Some((kind, mode)) if kind == (d.kind, d.image.is_some()) => mode,
                 _ if d.image.is_some() => Mode::Image,
                 _ if d.kind == Kind::Text => Mode::Text,
                 _ => Mode::Hex,
+                },
             };
             self.mode_set = true;
         }
+        self.sniff();
+        self.poll_packed();
 
         let is_image = detected.is_some_and(|d| d.image.is_some());
         // The encoding chosen by hand, or (back to) the one detected.
@@ -2248,8 +2429,20 @@ impl Viewer {
             _ => std::path::MAIN_SEPARATOR_STR,
         };
         let (galley, cut) = crate::panel::elide_name(ui, name, FontId::proportional(15.0), color, false, max_w, sep);
-        let name_rect = Rect::from_min_size(pos2(header.left() + 12.0, y - galley.size().y / 2.0), galley.size());
+        let mut name_rect = Rect::from_min_size(pos2(header.left() + 12.0, y - galley.size().y / 2.0), galley.size());
         painter.galley(name_rect.min, galley, color);
+        // A compressed stream: what it is, after the name.
+        if let Some(note) = self.packed_note() {
+            let room = max_w - name_rect.width() - 14.0;
+            if room > 40.0 {
+                let galley = crate::panel::elide_end(ui, &note, FontId::proportional(12.5), theme.muted, room);
+                let at = pos2(name_rect.right() + 14.0, y - galley.size().y / 2.0);
+                let rect = Rect::from_min_size(at, galley.size());
+                painter.galley(at, galley, theme.muted);
+                ui.interact(rect, id.with("packed"), Sense::hover()).on_hover_text(&note);
+                name_rect = name_rect.union(rect);
+            }
+        }
         // The folder it is in: in a window nothing else says (the quick
         // view has its list beside it). Shortened from the left if need be;
         // the whole path shows when hovered, in both.
@@ -4657,6 +4850,110 @@ impl ViewerWindow {
 mod tests {
     use super::*;
     use crate::theme::ThemeId;
+
+    #[test]
+    fn a_compressed_stream_shows_what_it_holds_and_hex_its_bytes() {
+        use std::io::Write;
+        fn frame(viewer: &mut Viewer, ctx: &egui::Context) {
+            ctx.run_ui(
+                egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0))), ..Default::default() },
+                |ui| {
+                    viewer.show(ui, Look { theme: &Theme::light(), focused: true, in_window: true, attached: None, joined: false });
+                },
+            ).drop_without_applying_deltas();
+        }
+        fn wait(viewer: &mut Viewer, ctx: &egui::Context, what: &str, done: impl Fn(&Viewer) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done(viewer) {
+                frame(viewer, ctx);
+                assert!(Instant::now() < deadline, "no {what}: mode {:?}, note {:?}", viewer.mode, viewer.packed_note());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // The archive plugins say what they open (in the background).
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while crate::containers::inspected().is_none() {
+            assert!(Instant::now() < deadline, "the archive plugins didn't answer");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // Named as if it weren't compressed: it's the bytes that tell.
+        let path = dir.path().join("notes.log");
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&b"first line\nsecond line\n".repeat(50)).unwrap();
+        std::fs::write(&path, gz.finish().unwrap()).unwrap();
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx);
+        viewer.follow(Target::File { path: path.to_string_lossy().into_owned(), name: "notes.log".into() });
+        let open_text = |v: &Viewer| {
+            v.next.is_none()
+                && v.mode == Mode::Text
+                && v.shown.as_ref().is_some_and(|s| matches!(&*s.state(), FileState::Open { doc, .. } if doc.len() == 1150))
+        };
+        wait(&mut viewer, &ctx, "the text it holds", open_text);
+        let note = viewer.packed_note().unwrap();
+        assert!(note.starts_with("Gzip stream, ") && note.ends_with(" → 1.1 KB"), "{note}");
+        // Hex: the compressed bytes, as stored.
+        viewer.key(Key::H, Modifiers::NONE, true);
+        wait(&mut viewer, &ctx, "the compressed bytes", |v| {
+            v.next.is_none() && v.mode == Mode::Hex && v.shown.as_ref().is_some_and(|s| s.path == path)
+        });
+        assert!(viewer.packed_note().unwrap().ends_with("the compressed bytes"));
+        viewer.key(Key::T, Modifiers::NONE, true);
+        wait(&mut viewer, &ctx, "the text again", open_text);
+        // Another file: the decompressed one goes.
+        let unpacked = viewer.packed.as_ref().and_then(|p| p.unpacked.as_ref()).unwrap().path.clone();
+        assert!(unpacked.exists());
+        viewer.follow(Target::Nothing);
+        assert!(viewer.packed.is_none());
+    }
+
+    #[test]
+    fn an_archive_shows_what_it_holds_and_enter_asks_to_open_it() {
+        fn frame(viewer: &mut Viewer, ctx: &egui::Context) {
+            ctx.run_ui(
+                egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0))), ..Default::default() },
+                |ui| {
+                    viewer.show(ui, Look { theme: &Theme::light(), focused: true, in_window: true, attached: None, joined: false });
+                },
+            ).drop_without_applying_deltas();
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while crate::containers::inspected().is_none() {
+            assert!(Instant::now() < deadline, "the archive plugins didn't answer");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("backup.bin");
+        let mut tar = tar::Builder::new(Vec::new());
+        for (name, data) in [("notes.txt", &b"hello"[..]), ("docs/readme.txt", &b"read me"[..])] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, name, data).unwrap();
+        }
+        std::fs::write(&path, tar.into_inner().unwrap()).unwrap();
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx);
+        let target = Target::File { path: path.to_string_lossy().into_owned(), name: "backup.bin".into() };
+        viewer.follow(target.clone());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !(viewer.next.is_none() && viewer.mode == Mode::Text && viewer.packed.as_ref().is_some_and(|p| !p.original)) {
+            frame(&mut viewer, &ctx);
+            assert!(Instant::now() < deadline, "no listing: mode {:?}, note {:?}", viewer.mode, viewer.packed_note());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let listed = viewer.packed.as_ref().and_then(|p| p.unpacked.as_ref()).unwrap();
+        assert_eq!(std::fs::read_to_string(&listed.path).unwrap(), "docs/\nnotes.txt\ndocs/readme.txt\n", "folders first, then what they hold");
+        let note = viewer.packed_note().unwrap();
+        assert!(note.ends_with(", 2 files, 1 folder · Enter opens it as a folder"), "{note}");
+        // Enter: the app is asked to open it as a folder.
+        assert_eq!(viewer.take_archive_request(), None);
+        viewer.key(Key::Enter, Modifiers::NONE, true);
+        assert_eq!(viewer.take_archive_request(), Some(target));
+        assert_eq!(viewer.take_archive_request(), None, "once");
+    }
 
     #[test]
     fn language_override_is_only_for_the_current_file() {

@@ -5259,3 +5259,30 @@ fn links_go_to_the_other_panel_or_beside_the_item() {
     assert!(std::fs::symlink_metadata(from.join("docs (link)")).unwrap().file_type().is_symlink());
     assert_eq!(app.panel(0).cursor_name().as_deref(), Some("docs (link)"));
 }
+
+#[test]
+fn enter_on_an_archive_in_the_viewer_opens_it_as_a_folder() {
+    let mut bytes = Vec::new();
+    {
+        let mut archive = tar::Builder::new(&mut bytes);
+        let mut header = tar::Header::new_ustar();
+        header.set_mode(0o644);
+        header.set_size(5);
+        archive.append_data(&mut header, "hello.txt", &b"hello"[..]).unwrap();
+        archive.finish().unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("mystery.bin");
+    std::fs::write(&archive, bytes).unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    // Viewed in a window (from anywhere): opened in the side with the list,
+    // in its folder.
+    let target = viewer::Target::File { path: archive.to_string_lossy().into_owned(), name: "mystery.bin".into() };
+    app.open_archive(&ctx, target);
+    finish_mount(&mut app);
+    let panel = app.panel(0);
+    assert!(panel.mounted, "opened as a folder");
+    assert!(panel.listing.row_by_name("hello.txt").is_some());
+}

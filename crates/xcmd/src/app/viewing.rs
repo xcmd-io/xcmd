@@ -371,6 +371,17 @@ impl XcmdApp {
         for target in cells {
             self.open_viewer_window(ctx, target);
         }
+        // Archives Enter asked to open as folders, in any viewer.
+        let mut archives: Vec<viewer::Target> = Vec::new();
+        if let Some(pane) = &mut self.pane {
+            archives.extend(pane.viewer.take_archive_request());
+            archives.extend(pane.grid.as_mut().and_then(|g| g.take_archive_request()));
+        }
+        archives.extend(self.viewers.iter_mut().filter_map(|w| w.viewer.take_archive_request()));
+        archives.extend(self.grids.iter_mut().filter_map(|w| w.grid.take_archive_request()));
+        for target in archives {
+            self.open_archive(ctx, target);
+        }
         if self.grids.is_empty() {
             return;
         }
@@ -380,6 +391,36 @@ impl XcmdApp {
         if self.grids.len() < before {
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
         }
+    }
+
+    /// An archive the viewer showed (Enter there): opened as a folder in
+    /// the side with the list, as Enter on it there does.
+    pub(super) fn open_archive(&mut self, ctx: &egui::Context, target: viewer::Target) {
+        let (plugin, dir, name) = match &target {
+            viewer::Target::File { path, .. } => {
+                let path = std::path::Path::new(path);
+                let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return };
+                (LOCAL, dir.to_string_lossy().into_owned(), name.to_string_lossy().into_owned())
+            }
+            viewer::Target::RemoteFile { path, host, .. } => {
+                let Some(plugin) = self.hosts.iter().position(|h| h.as_ref().is_some_and(|h| Arc::ptr_eq(h, &host.0))) else {
+                    return self.toast("The archive's plugin isn't open any more");
+                };
+                let sep = host.0.info.sep.clone();
+                let (dir, name) = path.rsplit_once(sep.as_str()).map_or((String::new(), path.clone()), |(d, n)| (d.to_owned(), n.to_owned()));
+                // (The top of a path that starts with the separator.)
+                let dir = if dir.is_empty() && path.starts_with(sep.as_str()) { sep } else { dir };
+                (plugin, dir, name)
+            }
+            _ => return,
+        };
+        // In the side with the list: the quick view (which may be showing
+        // it) closes.
+        self.close_quick_view();
+        let idx = self.active;
+        self.go_to_crumb(idx, plugin, dir.clone(), Some(name.clone()));
+        self.open_container(idx, dir, name.clone(), Some(name));
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
     }
 
     pub(super) fn open_viewer_window(&mut self, ctx: &egui::Context, target: viewer::Target) {

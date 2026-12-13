@@ -38,6 +38,8 @@ mod placement;
 mod prompt;
 mod properties;
 mod remote_edit;
+mod scratch;
+mod unpack;
 mod settings;
 mod settings_dlg;
 mod status;

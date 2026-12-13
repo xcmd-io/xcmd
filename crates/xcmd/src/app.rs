@@ -954,8 +954,9 @@ pub struct XcmdApp {
     viewers: Vec<ViewerWindow>,
     /// Tables' rows (F3 on a table of a database).
     grids: Vec<crate::grid::GridWindow>,
-    /// Removes the files cells were viewed from, when the app ends.
-    _cell_files: crate::grid::CellFiles,
+    /// Removes the files made to view cells and streams decompressed,
+    /// when the app ends.
+    _scratch: crate::scratch::Scratch,
     /// Two files compared in the panels (Shift+F3 in compare mode): each
     /// where its panel's list was, until it closes.
     diff: Option<viewer::PanelComparison>,
@@ -1056,6 +1057,9 @@ impl XcmdApp {
         let mut hosts: Vec<_> = hosts.into_iter().collect();
         let mut plugin_errors: Vec<_> = plugin_errors.into_iter().collect();
         crate::containers::set_disabled(&settings.disabled_plugins);
+        // What the archive plugins open, asked now (in the background), so
+        // the viewer knows a compressed stream from the first file shown.
+        crate::containers::inspected();
         let (keymap, key_problems) = Keymap::new(&settings.keys);
         hosts.resize_with(6, || None);
         plugin_errors.resize_with(6, || None);
@@ -1265,7 +1269,7 @@ impl XcmdApp {
             viewer_focus: false,
             viewers: Vec::new(),
             grids: Vec::new(),
-            _cell_files: crate::grid::CellFiles,
+            _scratch: crate::scratch::Scratch,
             diff: None,
             diff_tabs: [true, true],
             terminal: None,

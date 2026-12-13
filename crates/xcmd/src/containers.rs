@@ -39,7 +39,7 @@ impl Provider {
         let mut command = Command::new(&self.executable);
         command.args(&self.args);
         #[cfg(test)]
-        if self.key == "zip" || self.key == "tar" {
+        if self.key == "zip" || self.key == "tar" || self.key == "gz" {
             command.env("XCMD_TEST_PLUGIN", format!("{}-fixture", self.key));
         }
         command
@@ -68,7 +68,7 @@ fn providers(cancelled: &AtomicBool) -> io::Result<Found> {
     }).collect();
     #[cfg(test)]
     let mut commands: Vec<_> = {
-        ["zip", "tar"].into_iter().map(|key| (
+        ["zip", "tar", "gz"].into_iter().map(|key| (
             key.to_owned(),
             exe.clone(),
             vec![
@@ -225,7 +225,7 @@ fn discover(
         let mut command = Command::new(&executable);
         command.args(&args);
         #[cfg(test)]
-        if key == "zip" || key == "tar" {
+        if key == "zip" || key == "tar" || key == "gz" {
             command.env("XCMD_TEST_PLUGIN", format!("{key}-fixture"));
         }
         let host = match PluginHost::spawn_cancellable(command, Arc::new(|| {}), cancelled) {
@@ -279,6 +279,10 @@ pub fn changes(name: &str) -> bool {
 pub struct Inspected {
     pub key: String,
     pub result: Result<About, String>,
+    /// What it opens, and how it is started (for the viewer, which finds
+    /// compressed content by its first bytes without starting them all).
+    rules: Option<ContainerRules>,
+    command: Option<(PathBuf, Vec<String>)>,
 }
 
 /// What an archive plugin reported about itself.
@@ -308,13 +312,15 @@ pub fn inspected() -> Option<Arc<Vec<Inspected>>> {
                         .map(|p| Inspected {
                             key: p.key,
                             result: Ok(About { name: p.name, version: p.version, read_only: p.read_only }),
+                            rules: Some(p.rules),
+                            command: Some((p.executable, p.args)),
                         })
-                        .chain(failures.into_iter().map(|(key, message)| Inspected { key, result: Err(message) }))
+                        .chain(failures.into_iter().map(|(key, message)| Inspected { key, result: Err(message), rules: None, command: None }))
                         .collect();
                     all.sort_by(|a, b| a.key.cmp(&b.key));
                     all
                 }
-                Err(error) => vec![Inspected { key: "archives".into(), result: Err(error.to_string()) }],
+                Err(error) => vec![Inspected { key: "archives".into(), result: Err(error.to_string()), rules: None, command: None }],
             };
             if let Ok(mut slot) = INSPECTED.lock() {
                 *slot = Some(Arc::new(found));
@@ -323,6 +329,38 @@ pub fn inspected() -> Option<Arc<Vec<Inspected>>> {
         });
     }
     None
+}
+
+/// The archive plugin whose signature `prefix` (a file's first bytes)
+/// has, as [`inspected`] knows them: its key, its name, and whether its
+/// files hold one file each (a compressed stream: gzip, xz); started with
+/// `XCMD_CONTAINER_NAME` set to `name`. None: none has it (or the plugins
+/// haven't answered yet), or more than one.
+pub fn sniff(prefix: &[u8], name: &str) -> Option<Sniffed> {
+    let inspected = inspected()?;
+    let mut found = inspected.iter().filter(|i| i.rules.as_ref().is_some_and(|r| r.matches_content(prefix)));
+    let plugin = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    let rules = plugin.rules.as_ref()?;
+    let (executable, args) = plugin.command.clone()?;
+    let mut command = Command::new(executable);
+    command.args(args);
+    #[cfg(test)]
+    command.env("XCMD_TEST_PLUGIN", format!("{}-fixture", plugin.key));
+    command.env("XCMD_CONTAINER_NAME", name);
+    let one_file = rules.create.as_ref().is_some_and(|c| !c.one_file.is_empty());
+    let label = plugin.result.as_ref().map_or_else(|_| plugin.key.clone(), |a| a.name.clone());
+    Some(Sniffed { name: label, one_file, command })
+}
+
+/// What [`sniff`] found.
+pub struct Sniffed {
+    /// The plugin's name (`gzip`).
+    pub name: String,
+    pub one_file: bool,
+    pub command: Command,
 }
 
 /// Forgets what the archive plugins said: the next [`inspected`] asks them

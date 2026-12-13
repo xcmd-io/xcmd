@@ -411,6 +411,17 @@ without a byte order mark) or Windows-1252, and anything else as hex. A
 mode you pick stays for the files of the same kind that follow. `W` wraps
 long lines.
 
+A compressed stream (gzip, xz: whatever an archive plugin opens that holds
+one file), recognized by its first bytes whatever its name, shows what it
+holds: decompressed by that plugin, at most 256 MB of it, and then shown
+as text or a picture as any file would be. The header says so (*Gzip
+stream, 1.2 KB → 14 KB*). **Hex** shows the compressed bytes as stored;
+**Text** or **Image** goes back to what they hold. An archive of several files
+(ZIP, 7z, RAR, TAR, or a TAR in a stream) shows what files it holds, a line
+each (at most 5,000), and **Enter** opens it as a folder in the side with
+the list, as Enter on it there would. This works for a table's cells too:
+a value made with SQL Server's `COMPRESS()` is gzip.
+
 Next to **Wrap**, **Format** (`F`) pretty-prints JSON, XML, HTML, CSS,
 JavaScript/JSX and TypeScript/TSX in Text mode.
 It adds display-only line breaks and two-space indentation, keeping existing

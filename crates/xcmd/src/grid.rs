@@ -12,11 +12,10 @@
 //!
 //! A cell's whole value is shown in the standard viewer: below the rows
 //! (Shift+F3 or Enter, following the cursor) or in a window (F3). It is
-//! written to a file of its own for that (see [`CellFiles`]).
+//! written to a file of its own for that (see `scratch`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -90,32 +89,6 @@ enum Content {
     Fetch(Replies),
     /// Its row isn't read yet.
     Missing,
-}
-
-/// Where cells' values are written to be viewed: a folder for the
-/// process, removed when the app holding the [`CellFiles`] ends.
-fn cells_root() -> PathBuf {
-    std::env::temp_dir().join(format!("xcmd-cells-{}", std::process::id()))
-}
-
-/// Removes the files of cells viewed when dropped (the app holds one).
-#[derive(Default)]
-pub struct CellFiles;
-
-impl Drop for CellFiles {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(cells_root());
-    }
-}
-
-/// Writes a cell's value to a file of its own.
-fn write_cell(bytes: &[u8]) -> std::io::Result<PathBuf> {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let root = cells_root();
-    std::fs::create_dir_all(&root)?;
-    let path = root.join(format!("cell-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
-    std::fs::write(&path, bytes)?;
-    Ok(path)
 }
 
 /// Bytes from hex digits (`0x` first or not); what isn't a pair of hex
@@ -520,7 +493,7 @@ impl Grid {
                 if let Some(note) = note {
                     name = format!("{name} ({note})");
                 }
-                match write_cell(&bytes) {
+                match crate::scratch::write("cell", &bytes) {
                     Ok(path) => Target::File { path: path.to_string_lossy().into_owned(), name },
                     Err(e) => Target::Note { title: name, text: format!("The value couldn't be written to a file to view: {e}") },
                 }
@@ -539,8 +512,7 @@ impl Grid {
         };
         pane.viewer.follow(target);
         if let Some(old) = std::mem::replace(&mut pane.file, file) {
-            // Still open on some systems: then it goes with the folder.
-            let _ = std::fs::remove_file(old);
+            crate::scratch::remove(&old);
         }
     }
 
@@ -582,7 +554,7 @@ impl Grid {
 
     fn close_cell_pane(&mut self) {
         if let Some(file) = self.pane.take().and_then(|p| p.file) {
-            let _ = std::fs::remove_file(file);
+            crate::scratch::remove(&file);
         }
     }
 
@@ -609,6 +581,12 @@ impl Grid {
         self.follow_cell();
     }
 
+    /// The cell's value, if it is an archive Enter asked to open as a
+    /// folder (see `Viewer::take_archive_request`).
+    pub fn take_archive_request(&mut self) -> Option<Target> {
+        self.pane.as_mut()?.viewer.take_archive_request()
+    }
+
     /// A cell to view in a window of its own (F3), once its value is read.
     pub fn take_cell_window(&mut self) -> Option<Target> {
         self.cell_window.take()
@@ -632,7 +610,7 @@ impl Grid {
             Action::PopOut => {
                 let target = self.pane.as_ref().map(|p| p.viewer.target().clone());
                 self.cell_window = match target {
-                    Some(Target::File { path, name }) => match std::fs::read(&path).and_then(|b| write_cell(&b)) {
+                    Some(Target::File { path, name }) => match std::fs::read(&path).and_then(|b| crate::scratch::write("cell", &b)) {
                         Ok(copy) => Some(Target::File { path: copy.to_string_lossy().into_owned(), name }),
                         Err(_) => None,
                     },
