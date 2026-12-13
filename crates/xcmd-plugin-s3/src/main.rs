@@ -54,6 +54,7 @@ fn info() -> PluginInfo {
         props: s3::props::decls(),
         // The AWS profiles: where each one's buckets are.
         layouts: Vec::new(),
+        root_item_icon: None,
         root_columns: vec![
             ColumnDef::new("name", "Name", ColumnType::Name),
             ColumnDef { width: Some(110.0), ..ColumnDef::new("region", "Region", ColumnType::Text) },

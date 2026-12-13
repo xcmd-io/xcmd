@@ -15,6 +15,7 @@ pub fn info() -> PluginInfo {
     PluginInfo {
         props: xcmd_container::props_decls(true, true, true),
         layouts: Vec::new(),
+        root_item_icon: None,
         root_columns: Vec::new(),
         name: "7z archive".into(),
         version: Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into()),

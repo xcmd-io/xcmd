@@ -33,6 +33,7 @@ pub fn info() -> PluginInfo {
         columns: vec![ColumnDef::new("name", "Name", xcmd_protocol::ColumnType::Name)],
         root_columns: catalog::root_columns(),
         layouts: catalog::layouts(),
+        root_item_icon: Some(xcmd_protocol::item_icon::SERVER.into()),
         ops: [op::ROOTS, op::REORDER, op::READ, op::RENAME, op::DELETE, op::ROWS].map(String::from).to_vec(),
         names: NameRules::basic("/"),
         local: false,

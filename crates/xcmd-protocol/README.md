@@ -87,6 +87,7 @@ The plugin may send `progress` while initializing before its response:
 | root_icon | Optional icon for the empty root's tab and places heading: `drive`, `bucket`, `terminal`, or `database`. Unknown or omitted icons use `drive`. |
 | columns  | The columns, in display order (see below)                      |
 | root_columns | Optional columns of the top level (`""`: drives, saved connections, profiles) when they differ from `columns`; same form. Omitted or empty: the top level shows `columns` |
+| root_item_icon | Optional icon of the top level's items (saved connections); see layouts below |
 | layouts  | Optional other sets of columns, for folders whose `location` names them (a database's tables, a table's columns); see below |
 | ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for revision-conditional writes, `write_compare` for byte-conditional writes, `container_rewrite` for rewriting a mounted container, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `renames` for renaming many items in one request, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots`, `reorder` if it keeps the order the user gives its top level's items, `shell`, `size`, `size_subfolders` if `size` can also report subfolders' totals, `mtime` for setting modification times, `props` and `set_props` for reading and changing the properties it declares in `props`, and `principals` for listing users and groups |
 | names    | Which names it accepts for new and renamed items (see below)    |
@@ -240,7 +241,15 @@ key `""` is the top level's and can't be declared as a layout. A layout
 with `"rows":true` says that the folders listed in its folders can be
 viewed as tables (a database's tables, see [`rows_open`](#rows_open--a-folders-rows-as-a-table)).
 
-Unknown types are shown as text. The name column takes the room the others
+A layout's `icon` says how its folders' items are drawn instead of as
+folders and files, and `root_item_icon` (in `hello`) does the same for the
+top level's: `server`, `database`, `table`, `view`, `procedure`,
+`function`, `synonym`, `type`, `schema`, `user`, `column`, `key`, `index`,
+`constraint` or `trigger`, drawn the way SQL Server Management Studio draws
+them. Unknown or omitted icons are drawn as usual.
+
+Unknown types are shown as text. A text column given no `width` is as wide as its
+longest value and its label need, within 40–320 points. The name column takes the room the others
 leave, at least 100 points, and can't be hidden; when the columns are wider
 than the panel, it scrolls them sideways. Folders always sort before files.
 

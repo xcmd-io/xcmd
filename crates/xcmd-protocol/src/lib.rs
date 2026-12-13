@@ -162,6 +162,27 @@ pub mod root {
     pub const FOLDER: &str = "folder";
 }
 
+/// Icons a plugin can give the items of a folder (`icon` of a layout,
+/// `root_item_icon`): database objects, as SQL Server Management Studio
+/// draws them. Unknown icons are drawn as usual.
+pub mod item_icon {
+    pub const SERVER: &str = "server";
+    pub const DATABASE: &str = "database";
+    pub const TABLE: &str = "table";
+    pub const VIEW: &str = "view";
+    pub const PROCEDURE: &str = "procedure";
+    pub const FUNCTION: &str = "function";
+    pub const SYNONYM: &str = "synonym";
+    pub const TYPE: &str = "type";
+    pub const SCHEMA: &str = "schema";
+    pub const USER: &str = "user";
+    pub const COLUMN: &str = "column";
+    pub const KEY: &str = "key";
+    pub const INDEX: &str = "index";
+    pub const CONSTRAINT: &str = "constraint";
+    pub const TRIGGER: &str = "trigger";
+}
+
 /// Icons for a plugin's root heading and root tab.
 pub mod root_icon {
     pub const DRIVE: &str = "drive";
@@ -866,6 +887,8 @@ pub struct PluginInfo {
     /// Other sets of columns, for folders whose `location` names them
     /// (a database's tables, a table's columns), in declared order.
     pub layouts: Vec<Layout>,
+    /// How the top level's items are drawn (see [`item_icon`]).
+    pub root_item_icon: Option<String>,
     /// Optional operations the plugin implements (see [`op`]); empty for a
     /// read-only plugin.
     pub ops: Vec<String>,
@@ -893,6 +916,9 @@ pub struct Layout {
     /// Its folders' folders can be viewed as tables (`rows_open`): a
     /// database's tables (with [`op::ROWS`]).
     pub rows: bool,
+    /// How its folders' items are drawn (see [`item_icon`]); None: as
+    /// files and folders are.
+    pub icon: Option<String>,
 }
 
 impl Layout {
@@ -905,7 +931,8 @@ impl Layout {
         let label = v.get("label").and_then(Json::as_str).filter(|l| !l.is_empty()).map_or_else(|| key.clone(), str::to_owned);
         let columns = v.get("columns").and_then(Json::as_array).unwrap_or_default().iter().filter_map(ColumnDef::from_json).collect();
         let rows = v.get("rows").and_then(Json::as_bool).unwrap_or(false);
-        Some(Layout { key, label, columns, rows })
+        let icon = v.get("icon").and_then(Json::as_str).map(str::to_owned);
+        Some(Layout { key, label, columns, rows, icon })
     }
 
     fn write_json(&self, out: &mut String) {
@@ -923,6 +950,9 @@ impl Layout {
         cols.push(']');
         if self.rows {
             o.raw("rows", "true");
+        }
+        if let Some(icon) = &self.icon {
+            o.str("icon", icon);
         }
         *out = o.finish();
     }
@@ -968,6 +998,16 @@ impl PluginInfo {
             Some(TOP_LAYOUT) => Some(&self.root_columns).filter(|c| !c.is_empty()).map(Vec::as_slice),
             Some(key) => self.layouts.iter().find(|l| l.key == key).map(|l| l.columns.as_slice()),
         }
+    }
+
+    /// How the items of folder `path` (whose `location` named layout
+    /// `named`) are drawn, if the plugin says (see [`item_icon`]).
+    pub fn item_icon(&self, path: &str, named: Option<&str>) -> Option<&str> {
+        if path.is_empty() {
+            return self.root_item_icon.as_deref();
+        }
+        let key = named?;
+        self.layouts.iter().find(|l| l.key == key)?.icon.as_deref()
     }
 
     /// What menus call layout `layout`.
@@ -2179,6 +2219,9 @@ impl Response {
                     }
                     out.push(']');
                 }
+                if let Some(icon) = &info.root_item_icon {
+                    o.str("root_item_icon", icon);
+                }
                 if !info.layouts.is_empty() {
                     let out = o.key("layouts");
                     out.push('[');
@@ -2520,6 +2563,7 @@ impl Response {
                         .iter()
                         .filter_map(ColumnDef::from_json)
                         .collect(),
+                    root_item_icon: s("root_item_icon"),
                     layouts: v
                         .get("layouts")
                         .and_then(Json::as_array)
@@ -3074,7 +3118,9 @@ mod tests {
                         label: "Tables".into(),
                         columns: vec![ColumnDef::new("name", "Name", ColumnType::Name), ColumnDef::new("rows", "Rows", ColumnType::Number)],
                         rows: true,
+                        icon: Some("table".into()),
                     }],
+                    root_item_icon: Some("server".into()),
                     root_columns: vec![
                         ColumnDef::new("name", "Name", ColumnType::Name),
                         ColumnDef { width: Some(80.0), lazy: true, folders: true, ..ColumnDef::new("free", "Free", ColumnType::Size) },
@@ -3421,6 +3467,7 @@ mod tests {
         let info = PluginInfo {
             props: Vec::new(),
             layouts: Vec::new(),
+            root_item_icon: None,
             root_columns: Vec::new(),
             name: "p".into(),
             version: None,

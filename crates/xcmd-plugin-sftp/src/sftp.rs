@@ -31,6 +31,7 @@ pub fn info() -> PluginInfo {
         // The saved connections: where each goes, and whether its server's
         // key is trusted yet (it's asked on the first connection).
         layouts: Vec::new(),
+        root_item_icon: None,
         root_columns: vec![
             ColumnDef::new("name", "Name", ColumnType::Name),
             ColumnDef { width: Some(160.0), ..ColumnDef::new("address", "Address", ColumnType::Text) },

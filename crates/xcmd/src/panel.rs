@@ -282,6 +282,13 @@ pub struct Panel {
     pub plugin_key: String,
     root_name: String,
     root_icon: Option<String>,
+    /// How its plugin draws the items of a folder of each layout (by key),
+    /// and of its top level (see `item_icon` in the protocol).
+    layout_icons: Vec<(String, String)>,
+    root_item_icon: Option<String>,
+    /// Widths that fit their values, of text columns given none (column
+    /// index, width), and for which listing and columns they were measured.
+    fits: Option<((u64, usize), Vec<(usize, f32)>)>,
     local_paths: bool,
     pub listing: Listing,
     pub sep: String,
@@ -406,6 +413,9 @@ impl Panel {
             plugin_key: "local".into(),
             root_name: "Drives".into(),
             root_icon: None,
+            layout_icons: Vec::new(),
+            root_item_icon: None,
+            fits: None,
             local_paths: true,
             listing,
             sep,
@@ -1094,7 +1104,59 @@ impl Panel {
     pub fn set_plugin_info(&mut self, info: &xcmd_protocol::PluginInfo) {
         self.root_name = root_name(info);
         self.root_icon = info.root_icon.clone();
+        self.layout_icons = info.layouts.iter().filter_map(|l| Some((l.key.clone(), l.icon.clone()?))).collect();
+        self.root_item_icon = info.root_item_icon.clone();
         self.local_paths = info.local;
+    }
+
+    /// How the items here are drawn, if its plugin says (a database's
+    /// tables, a table's columns).
+    fn object_icon(&self) -> Option<ObjectIcon> {
+        let name = if self.listing.path.is_empty() {
+            self.root_item_icon.as_deref()
+        } else {
+            let layout = self.listing.layout.as_deref()?;
+            self.layout_icons.iter().find(|(k, _)| k == layout).map(|(_, i)| i.as_str())
+        };
+        name.and_then(ObjectIcon::from_name)
+    }
+
+    /// Widths of text columns the plugin and the user gave none: as wide
+    /// as their longest value (of the first 5,000 rows) and their name,
+    /// within 40–320 points. Measured again when the rows or columns change.
+    fn column_fits(&mut self, ui: &Ui, columns: &Arc<Columns>) -> Vec<(usize, f32)> {
+        let key = (self.listing.generation(), Arc::as_ptr(columns) as usize);
+        if let Some((k, fits)) = &self.fits {
+            if *k == key {
+                return fits.clone();
+            }
+        }
+        let measure = |text: &str, font: &FontId| ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x);
+        let mut fits = Vec::new();
+        for (i, def) in columns.defs.iter().enumerate() {
+            if def.kind != ColumnType::Text || def.width.is_some() || !def.visible {
+                continue;
+            }
+            let mut longest = String::new();
+            let mut chars = 0;
+            for r in 0..self.listing.len().min(5000) {
+                let Some(row) = self.listing.get(r) else { break };
+                if let Some(v) = columns.value(row, i) {
+                    let text = format_value(def.kind, v);
+                    let n = text.chars().count();
+                    if n > chars {
+                        chars = n;
+                        longest = text;
+                    }
+                }
+            }
+            // Its name in the header, with room for the sort arrow.
+            let label = measure(&def.label, &FontId::proportional(12.0)) + 16.0;
+            let value = if longest.is_empty() { 0.0 } else { measure(&longest, &self.file_font) + 4.0 };
+            fits.push((i, label.max(value).ceil().clamp(40.0, 320.0)));
+        }
+        self.fits = Some((key, fits.clone()));
+        fits
     }
 
     /// It shows a plugin's top level (SFTP's saved connections, S3's
@@ -1715,7 +1777,8 @@ impl Panel {
         // Compare mode: room at the left for the rows' markers.
         let gutter = if self.compare.is_some() { GUTTER } else { 0.0 };
         let avail = cols_rect.width() - gutter;
-        let layout = ColLayout::new(avail, &columns);
+        let fits = self.column_fits(ui, &columns);
+        let layout = ColLayout::new(avail, &columns, &fits);
         // Wider than the panel: scrolled sideways (the wheel with Shift, a
         // touchpad, ←/→, the bar under the rows).
         self.h_max = (layout.content_width() - avail).max(0.0);
@@ -2744,10 +2807,15 @@ impl Panel {
         // Where a cached folder size is drawn: its age shows on hover there.
         let cached_cell: std::cell::Cell<Option<Rect>> = std::cell::Cell::new(None);
         let sep = self.sep.clone();
+        let object = self.object_icon();
         let draw_cell = |painter: &Painter, c: usize, cell: &Cell| {
             let (x0, x1) = (left + cell.x0, left + cell.x1);
             if cell.kind == ColumnType::Name {
-                item_icon(painter, pos2(x0 + 7.0, cy), theme, &name, is_dir);
+                // ".." is the folder above, whatever this one holds.
+                match object.filter(|_| name != UP_NAME) {
+                    Some(icon) => object_icon(painter, pos2(x0 + 7.0, cy), theme, icon),
+                    None => item_icon(painter, pos2(x0 + 7.0, cy), theme, &name, is_dir),
+                }
                 let text = cells.get(c).map_or(name.as_str(), String::as_str);
                 let name_x = x0 + 22.0;
                 let (galley, cut) = elide_name(ui, text, self.file_font.clone(), text_color, hidden, (x1 - name_x).max(10.0), &sep);
@@ -3179,7 +3247,8 @@ impl ColLayout {
         }
     }
 
-    fn new(width: f32, columns: &Columns) -> Self {
+    /// `fits`: widths of text columns that have none, fitting their values.
+    fn new(width: f32, columns: &Columns, fits: &[(usize, f32)]) -> Self {
         let defs = &columns.defs;
         let name_col = defs.iter().position(|c| c.kind == ColumnType::Name && c.visible);
         // Other visible columns, in declared order, with their widths.
@@ -3187,7 +3256,10 @@ impl ColLayout {
             .iter()
             .enumerate()
             .filter(|(i, c)| c.visible && Some(*i) != name_col && c.kind != ColumnType::Name)
-            .map(|(i, c)| (i, c.width.unwrap_or_else(|| Self::default_width(c.kind))))
+            .map(|(i, c)| {
+                let fit = fits.iter().find(|(f, _)| *f == i).map(|&(_, w)| w);
+                (i, c.width.or(fit).unwrap_or_else(|| Self::default_width(c.kind)))
+            })
             .collect();
         let needed = 2.0 * Self::PAD + Self::NAME_MIN + others.iter().map(|(_, w)| w + Self::GAP).sum::<f32>();
         // The room the others leave, but no less than its minimum: then
@@ -3576,6 +3648,105 @@ pub fn folder_icon(p: &Painter, c: Pos2, color: Color32, edge: Option<Color32>) 
             );
             p.rect_filled(seam, 0.0, color);
         }
+    }
+}
+
+/// A database object, as SQL Server Management Studio draws it (see
+/// `item_icon` in the protocol).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ObjectIcon {
+    Server, Database, Table, View, Procedure, Function, Synonym, Type, Schema, User, Column, Key, Index, Constraint, Trigger,
+}
+
+impl ObjectIcon {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        use xcmd_protocol::item_icon as i;
+        use ObjectIcon::*;
+        Some(match name {
+            i::SERVER => Server,
+            i::DATABASE => Database,
+            i::TABLE => Table,
+            i::VIEW => View,
+            i::PROCEDURE => Procedure,
+            i::FUNCTION => Function,
+            i::SYNONYM => Synonym,
+            i::TYPE => Type,
+            i::SCHEMA => Schema,
+            i::USER => User,
+            i::COLUMN => Column,
+            i::KEY => Key,
+            i::INDEX => Index,
+            i::CONSTRAINT => Constraint,
+            i::TRIGGER => Trigger,
+            _ => return None,
+        })
+    }
+}
+
+impl ObjectIcon {
+    /// Its picture, drawn as SQL Server Management Studio draws it, in the
+    /// colors of Visual Studio's image library.
+    fn svg(self) -> &'static str {
+        use ObjectIcon::*;
+        match self {
+            Server => include_str!("../../../assets/sql-icons/server.svg"),
+            Database => include_str!("../../../assets/sql-icons/database.svg"),
+            Table => include_str!("../../../assets/sql-icons/table.svg"),
+            View => include_str!("../../../assets/sql-icons/view.svg"),
+            Procedure => include_str!("../../../assets/sql-icons/procedure.svg"),
+            Function => include_str!("../../../assets/sql-icons/function.svg"),
+            Synonym => include_str!("../../../assets/sql-icons/synonym.svg"),
+            Type => include_str!("../../../assets/sql-icons/type.svg"),
+            Schema => include_str!("../../../assets/sql-icons/schema.svg"),
+            User => include_str!("../../../assets/sql-icons/user.svg"),
+            Column => include_str!("../../../assets/sql-icons/column.svg"),
+            Key => include_str!("../../../assets/sql-icons/key.svg"),
+            Index => include_str!("../../../assets/sql-icons/index.svg"),
+            Constraint => include_str!("../../../assets/sql-icons/constraint.svg"),
+            Trigger => include_str!("../../../assets/sql-icons/trigger.svg"),
+        }
+    }
+}
+
+/// Object icons drawn so far, by icon, size in pixels and dark theme.
+#[derive(Clone, Default)]
+struct ObjectIcons(std::collections::HashMap<(ObjectIcon, u32, bool), Option<egui::TextureHandle>>);
+
+/// The side of an object icon, in points.
+const OBJECT_ICON: f32 = 16.0;
+
+/// `icon` drawn `side` pixels square; on a dark theme with its outline and
+/// background colors swapped as Visual Studio swaps them.
+fn object_image(icon: ObjectIcon, side: u32, dark: bool) -> Option<egui::ColorImage> {
+    let mut svg = icon.svg().to_owned();
+    if dark {
+        for (light, dark) in [("#424242", "#C8C8C8"), ("#F6F6F6", "#2D2D30"), ("#00539C", "#3794FF"), ("#652D90", "#B180D7")] {
+            svg = svg.replace(light, dark);
+        }
+    }
+    let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).ok()?;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(side, side)?;
+    let scale = side as f32 / tree.size().width().max(tree.size().height());
+    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    Some(egui::ColorImage::from_rgba_premultiplied([side as usize, side as usize], pixmap.data()))
+}
+
+/// Draws `icon` centered on `c`, `OBJECT_ICON` points square.
+pub(crate) fn object_icon(p: &Painter, c: Pos2, theme: &Theme, icon: ObjectIcon) {
+    let ctx = p.ctx();
+    let side = (OBJECT_ICON * ctx.pixels_per_point()).round().max(1.0) as u32;
+    let key = (icon, side, theme.dark);
+    let id = Id::unique("object-icons");
+    let texture = ctx.data_mut(|d| d.get_temp::<ObjectIcons>(id).and_then(|icons| icons.0.get(&key).cloned()));
+    let texture = texture.unwrap_or_else(|| {
+        let texture = object_image(icon, side, theme.dark)
+            .map(|image| ctx.load_texture(format!("object-icon-{icon:?}-{side}-{}", theme.dark), image, egui::TextureOptions::LINEAR));
+        ctx.data_mut(|d| d.get_temp_mut_or_default::<ObjectIcons>(id).0.insert(key, texture.clone()));
+        texture
+    });
+    if let Some(texture) = texture {
+        let rect = Rect::from_center_size(c, vec2(OBJECT_ICON, OBJECT_ICON));
+        p.image(texture.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
 }
 
@@ -3980,6 +4151,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_object_icon_draws_in_light_and_dark_themes() {
+        use ObjectIcon::*;
+        for icon in [Server, Database, Table, View, Procedure, Function, Synonym, Type, Schema, User, Column, Key, Index, Constraint, Trigger] {
+            for dark in [false, true] {
+                let image = object_image(icon, 32, dark).unwrap_or_else(|| panic!("{icon:?} doesn't draw"));
+                let drawn = image.pixels.iter().filter(|p| p.a() > 0).count();
+                assert!(drawn > 60, "{icon:?} (dark {dark}): {drawn} pixels");
+            }
+        }
+    }
+
+    #[test]
+    fn text_columns_without_a_width_take_the_width_that_fits_them() {
+        let columns = Columns::new(vec![
+            ColumnDef::new("name", "Name", ColumnType::Name),
+            ColumnDef::new("type", "Type", ColumnType::Text),
+        ]);
+        let width = |l: &ColLayout| l.cells.iter().find(|c| c.kind == ColumnType::Text).map(|c| c.x1 - c.x0).unwrap();
+        let fitted = ColLayout::new(800.0, &columns, &[(1, 52.0)]);
+        assert_eq!(width(&fitted), 52.0);
+        let unfitted = ColLayout::new(800.0, &columns, &[]);
+        assert!(width(&unfitted) > 52.0);
+    }
+
+    #[test]
     fn narrow_panels_scroll_columns_instead_of_dropping_them() {
         let columns = Columns::new(vec![
             ColumnDef::new("name", "Name", ColumnType::Name),
@@ -3989,12 +4185,12 @@ mod tests {
         ]);
         let name_w = |l: &ColLayout| l.cells.iter().find(|c| c.kind == ColumnType::Name).map(|c| c.x1 - c.x0).unwrap();
         // Room enough: Name takes what the others leave; nothing to scroll.
-        let wide = ColLayout::new(800.0, &columns);
+        let wide = ColLayout::new(800.0, &columns, &[]);
         assert_eq!(wide.cells.len(), 4);
         assert!(name_w(&wide) > ColLayout::NAME_MIN);
         assert!((wide.content_width() - 800.0).abs() < 0.5);
         // Too narrow: every column stays, Name at its minimum, wider than the panel.
-        let narrow = ColLayout::new(250.0, &columns);
+        let narrow = ColLayout::new(250.0, &columns, &[]);
         assert_eq!(narrow.cells.len(), 4, "no column is dropped");
         assert_eq!(name_w(&narrow), ColLayout::NAME_MIN);
         assert!(narrow.content_width() > 250.0);

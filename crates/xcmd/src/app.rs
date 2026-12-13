@@ -105,6 +105,7 @@ fn bookmarks_info() -> xcmd_protocol::PluginInfo {
     xcmd_protocol::PluginInfo {
         props: Vec::new(),
         layouts: Vec::new(),
+        root_item_icon: None,
         root_columns: Vec::new(),
         name: "Bookmarks".into(),
         version: None,

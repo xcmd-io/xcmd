@@ -310,6 +310,7 @@ mod tests {
                 Request::Hello { id, .. } => emit(Response::Hello { id, info: Box::new(PluginInfo {
                     props: Vec::new(),
                     layouts: Vec::new(),
+                    root_item_icon: None,
                     root_columns: Vec::new(),
                     name: "Form fixture".into(), protocol: PROTOCOL_VERSION, sep: "/".into(),
                     version: None,

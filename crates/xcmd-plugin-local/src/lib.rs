@@ -253,6 +253,7 @@ pub fn info() -> PluginInfo {
     PluginInfo {
         props: props::decls(),
         layouts: Vec::new(),
+        root_item_icon: None,
         root_columns: roots::columns(),
         name: "Local files".into(),
         version: Some(option_env!("XCMD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into()),

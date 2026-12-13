@@ -32,6 +32,7 @@ impl Columns {
         let info = PluginInfo {
             props: Vec::new(),
             layouts: Vec::new(),
+            root_item_icon: None,
             root_columns: Vec::new(),
             name: String::new(),
             version: None,

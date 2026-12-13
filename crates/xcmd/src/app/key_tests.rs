@@ -1434,6 +1434,7 @@ fn plugin_fixture() {
             key: "tables".into(),
             label: "Tables".into(),
             rows: false,
+            icon: None,
             columns: vec![
                 xcmd_protocol::ColumnDef::new("name", "Name", xcmd_protocol::ColumnType::Name),
                 xcmd_protocol::ColumnDef::new("rows", "Rows", xcmd_protocol::ColumnType::Number),
@@ -1447,6 +1448,7 @@ fn plugin_fixture() {
             label: "Tables".into(),
             columns: vec![xcmd_protocol::ColumnDef::new("name", "Name", xcmd_protocol::ColumnType::Name)],
             rows: true,
+            icon: None,
         }];
     }
     info.ops = vec![op::ROOTS.into(), op::MKDIR.into(), op::COPY.into(), op::MOVE.into()];

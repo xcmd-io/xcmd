@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use eframe::egui::{self, pos2, vec2, Align2, CornerRadius, Event, FontId, Key, Rect, Sense, Stroke, StrokeKind, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, CornerRadius, Event, FontId, Key, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use xcmd_core::host::{PluginHost, Replies};
 use xcmd_protocol::{GridColumn, Request, Response, RowValue, SortKey};
 
@@ -30,7 +30,7 @@ const KEEP: u64 = 30;
 const IN_FLIGHT: usize = 3;
 /// The header with the table's name, as the viewer's.
 const TITLE_H: f32 = 38.0;
-const HEADER_H: f32 = 26.0;
+const HEADER_H: f32 = 24.0;
 const FOOTER_H: f32 = 24.0;
 const BAR: f32 = 12.0;
 const PANE_H: f32 = 170.0;
@@ -90,6 +90,9 @@ pub struct Grid {
     pub top: u64,
     left: f32,
     widths: Vec<f32>,
+    /// Whether the widths were fitted to the first rows read (or set by
+    /// the user), so they stay as they are.
+    fitted: bool,
     pane: Option<CellPane>,
     /// Rows that fit (as last drawn).
     fit: u64,
@@ -121,6 +124,7 @@ impl Grid {
             top: 0,
             left: 0.0,
             widths: Vec::new(),
+            fitted: false,
             pane: None,
             fit: 20,
             wheel: 0.0,
@@ -180,6 +184,12 @@ impl Grid {
                 changed = true;
                 match response {
                     Response::Rows { rows, .. } => {
+                        if !self.fitted && page == 0 {
+                            if let Some(schema) = &self.schema {
+                                self.widths = fit_widths(&schema.columns, &rows);
+                                self.fitted = true;
+                            }
+                        }
                         self.pages.insert(page, rows);
                     }
                     Response::Done { .. } => done.push(page),
@@ -583,6 +593,16 @@ impl Grid {
                 self.top = (self.top as i64 + whole as i64).max(0) as u64;
             }
         }
+        // Middle-button autoscroll, as in the panels and the viewer.
+        let axes = egui::Vec2b::new(content_w > body.width(), rows > self.fit);
+        let auto = crate::autoscroll::delta(ui, ui.scope_id().with("grid-body"), body, axes);
+        if auto != Vec2::ZERO {
+            self.left += auto.x;
+            self.wheel += auto.y / row_h;
+            let whole = self.wheel.trunc();
+            self.wheel -= whole;
+            self.top = (self.top as i64 + whole as i64).max(0) as u64;
+        }
         self.top = self.top.min(rows.saturating_sub(self.fit));
         self.left = self.left.clamp(0.0, (content_w - body.width()).max(0.0));
         self.want(self.top, self.fit);
@@ -603,8 +623,8 @@ impl Grid {
             }
             let y = body.top() + i as f32 * row_h;
             let line = Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), row_h));
-            if i % 2 == 1 {
-                clip.rect_filled(line, CornerRadius::ZERO, theme.panel);
+            if r % 2 == 1 {
+                clip.rect_filled(line, CornerRadius::ZERO, theme.text.gamma_multiply(0.035));
             }
             clip.text(pos2(area.left() + gutter - 6.0, line.center().y), Align2::RIGHT_CENTER, (r + 1).to_string(), font.clone(), theme.faint);
             let values = self.row(r);
@@ -635,7 +655,7 @@ impl Grid {
         }
         // The header, over the rows.
         let header = Rect::from_min_max(area.min, pos2(area.right(), area.top() + HEADER_H));
-        painter.rect_filled(header, CornerRadius::ZERO, theme.raised);
+        // As the file list's column headers: plain, a line under them.
         painter.hline(header.x_range(), header.bottom() - 0.5, Stroke::new(1.0, theme.border));
         let head = painter.with_clip_rect(Rect::from_min_max(pos2(body.left(), header.top()), pos2(body.right(), header.bottom())));
         for c in 0..self.widths.len() {
@@ -645,22 +665,36 @@ impl Grid {
             if cell.right() < body.left() || cell.left() > body.right() {
                 continue;
             }
-            let mut label = column.name.clone();
-            if let Some(i) = self.sort.iter().position(|k| k.column == column.name) {
-                label.push_str(if self.sort[i].desc { " ▼" } else { " ▲" });
-                if self.sort.len() > 1 {
-                    label.push_str(&(i + 1).to_string());
+            // Clicking sorts (Shift: by one more column); the edge resizes.
+            let click = Rect::from_min_max(cell.min, pos2(cell.right() - 4.0, cell.bottom())).intersect(head.clip_rect());
+            let resp = ui.interact(click, ui.scope_id().with(("grid-head", c)), Sense::click());
+            if resp.hovered() && column.sortable && self.resizing.is_none() {
+                head.rect_filled(cell.shrink2(vec2(2.0, 2.0)), 4.0, theme.hover);
+            }
+            // The label as the file list's: muted, the sorted column's in
+            // text color with an arrow after it (before it, right-aligned),
+            // and a key column's in the accent color.
+            let sorted = self.sort.iter().position(|k| k.column == column.name);
+            let color = if column.key { theme.accent } else if sorted.is_some() { theme.text } else { theme.muted };
+            let number = (sorted.is_some() && self.sort.len() > 1).then(|| sorted.map_or(0, |i| i + 1).to_string());
+            let small = FontId::proportional(10.0);
+            let number_w = number.as_ref().map_or(0.0, |n| ui.fonts_mut(|f| f.layout_no_wrap(n.clone(), small.clone(), color).size().x) + 2.0);
+            let arrow = if sorted.is_some() { 13.0 + number_w } else { 0.0 };
+            let inner = cell.shrink2(vec2(6.0, 0.0));
+            let galley = crate::panel::elide_end(ui, &column.name, FontId::proportional(12.0), color, (inner.width() - arrow).max(8.0));
+            let size = galley.size();
+            let right = column.kind == "number";
+            let left = if right { inner.right() - size.x } else { inner.left() };
+            let text = Rect::from_min_size(pos2(left, cell.center().y - size.y / 2.0), size);
+            let label = head.with_clip_rect(inner.intersect(head.clip_rect()));
+            label.galley(text.min, galley, color);
+            if let Some(i) = sorted {
+                let tx = if right { text.left() - 9.0 - number_w } else { text.right() + 6.0 };
+                crate::panel::triangle(&label, pos2(tx, cell.center().y), self.sort[i].desc, theme.muted);
+                if let Some(n) = number {
+                    label.text(pos2(tx + 5.0, cell.center().y), Align2::LEFT_CENTER, n, small, theme.muted);
                 }
             }
-            let color = if column.key { theme.accent } else { theme.text };
-            head.with_clip_rect(cell.shrink2(vec2(6.0, 0.0)).intersect(head.clip_rect())).text(
-                cell.left_center() + vec2(6.0, 0.0),
-                Align2::LEFT_CENTER,
-                label,
-                font.clone(),
-                color,
-            );
-            head.vline(cell.right() - 0.5, cell.y_range(), Stroke::new(1.0, theme.border));
             // Its edge resizes it; elsewhere a click sorts.
             let edge = Rect::from_min_max(pos2(cell.right() - 4.0, cell.top()), pos2(cell.right() + 4.0, cell.bottom())).intersect(head.clip_rect());
             let edge_resp = ui.interact(edge, ui.scope_id().with(("grid-edge", c)), Sense::drag());
@@ -669,6 +703,7 @@ impl Grid {
             }
             if edge_resp.drag_started() {
                 self.resizing = Some((c, edge_resp.interact_pointer_pos().map_or(0.0, |p| p.x), w));
+                self.fitted = true;
             }
             if let (Some((rc, start, from)), Some(p)) = (self.resizing, edge_resp.interact_pointer_pos()) {
                 if rc == c && edge_resp.dragged() {
@@ -678,8 +713,6 @@ impl Grid {
             if edge_resp.drag_stopped() {
                 self.resizing = None;
             }
-            let click = Rect::from_min_max(cell.min, pos2(cell.right() - 4.0, cell.bottom())).intersect(head.clip_rect());
-            let resp = ui.interact(click, ui.scope_id().with(("grid-head", c)), Sense::click());
             let tip = format!("{} · {}{}", column.name, column.sql, if column.key { " · key" } else { "" });
             if resp.on_hover_text(tip).clicked() {
                 let more = ui.input(|i| i.modifiers.shift);
@@ -849,6 +882,30 @@ fn default_width(c: &GridColumn) -> f32 {
     by_kind.max(name).min(360.0)
 }
 
+/// Widths that fit the columns' names and their values in `rows` (the
+/// first page), within 50–360 points.
+fn fit_widths(columns: &[GridColumn], rows: &[Vec<RowValue>]) -> Vec<f32> {
+    let px = |chars: usize| chars as f32 * 7.2 + 16.0;
+    columns
+        .iter()
+        .enumerate()
+        .map(|(c, column)| {
+            // The name, with room for the sort arrow and the key mark.
+            let name = px(column.name.chars().count()) + 14.0;
+            let longest = rows
+                .iter()
+                .filter_map(|row| row.get(c))
+                .map(|v| match v {
+                    RowValue::Null => 4,
+                    v => shown(v).chars().count(),
+                })
+                .max()
+                .unwrap_or(0);
+            name.max(px(longest)).clamp(50.0, 360.0).ceil()
+        })
+        .collect()
+}
+
 /// A value in one line, as a cell shows it.
 fn shown(v: &RowValue) -> String {
     let text = match v {
@@ -938,5 +995,21 @@ mod tests {
         let w = |kind: &str, name: &str| default_width(&GridColumn { name: name.into(), kind: kind.into(), sql: String::new(), null: false, key: false, sortable: true });
         assert_eq!(w("number", "Id"), 90.0);
         assert!(w("text", &"x".repeat(80)) <= 360.0);
+    }
+
+    #[test]
+    fn widths_fit_the_first_rows() {
+        let col = |name: &str, kind: &str| GridColumn { name: name.into(), kind: kind.into(), sql: String::new(), null: true, key: false, sortable: true };
+        let columns = [col("Id", "number"), col("Type", "text"), col("Notes", "text")];
+        let rows = vec![
+            vec![RowValue::Int(7), RowValue::Text("U".into()), RowValue::Text("y".repeat(500))],
+            vec![RowValue::Int(12345), RowValue::Null, RowValue::Null],
+        ];
+        let w = fit_widths(&columns, &rows);
+        // Short values: as wide as the name needs, not a default of 200.
+        assert!(w[1] < 100.0, "{w:?}");
+        assert!(w[0] >= 50.0 && w[0] < 100.0, "{w:?}");
+        // Long ones: no wider than 360.
+        assert_eq!(w[2], 360.0);
     }
 }

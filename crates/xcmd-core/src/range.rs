@@ -189,6 +189,7 @@ mod tests {
                     info: Box::new(PluginInfo {
                         props: Vec::new(),
                         layouts: Vec::new(),
+                        root_item_icon: None,
                         root_columns: Vec::new(),
                         name: "Progress fixture".into(),
                         version: None,
