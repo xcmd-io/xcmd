@@ -2267,6 +2267,21 @@ fn f3_on_a_table_opens_its_rows_in_a_grid() {
     }
     assert_eq!(grid.cursor.1, 2, "End: the last column");
     assert!(grid.cursor.0 < 449, "moved up");
+    // Narrow: the columns scroll so the cursor's is in view, and back.
+    let draw = |grid: &mut crate::grid::Grid| {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(160.0, 400.0))), ..Default::default() };
+        ctx.run_ui(input, |ui| {
+            grid.show(ui, viewer::Look { theme: &theme, focused: true, in_window: true, attached: None, joined: false });
+        })
+        .drop_without_applying_deltas();
+    };
+    let at = grid.cursor.0;
+    grid.move_to(at, 2, false);
+    draw(grid);
+    assert!(grid.scrolled() > 0.0, "the last column in view");
+    grid.move_to(at, 0, false);
+    draw(grid);
+    assert_eq!(grid.scrolled(), 0.0, "the first again");
     let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
     grid.input(&ctx, &escape, true);
     assert_eq!(grid.input(&ctx, &escape, true), Some(Some(viewer::Action::Close)), "the cell's pane first, then the window");

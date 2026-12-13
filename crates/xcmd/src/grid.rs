@@ -42,6 +42,8 @@ const BAR: f32 = 12.0;
 /// least room either part keeps.
 const PANE_SHARE: f32 = 0.45;
 const PANE_MIN: f32 = 80.0;
+/// The widest a binary column is made to fit its values.
+const BINARY_W: f32 = 140.0;
 /// Characters of a value shown in a cell.
 const SHOWN: usize = 300;
 
@@ -138,6 +140,8 @@ pub struct Grid {
     fit: u64,
     /// Rows of wheel scrolling not yet whole.
     wheel: f32,
+    /// The cursor moved: its column is scrolled into view when drawn.
+    reveal: bool,
     resizing: Option<(usize, f32, f32)>,
     /// What to tell the user once (a copy that missed rows…).
     pub message: Option<String>,
@@ -170,6 +174,7 @@ impl Grid {
             cell_window: None,
             fit: 20,
             wheel: 0.0,
+            reveal: false,
             resizing: None,
             message: None,
         };
@@ -405,6 +410,7 @@ impl Grid {
             self.anchor = None;
         }
         self.cursor = (row, column);
+        self.reveal = true;
         let fit = self.fit.max(1);
         if row < self.top {
             self.top = row;
@@ -566,6 +572,12 @@ impl Grid {
             Content::Fetch(replies) => self.window_fetch = Some((row, column, replies)),
             content => self.cell_window = Some(self.cell_target(row, column, content)),
         }
+    }
+
+    /// How far the columns are scrolled (tests).
+    #[cfg(test)]
+    pub fn scrolled(&self) -> f32 {
+        self.left
     }
 
     /// What the cell's viewer shows (tests).
@@ -831,6 +843,18 @@ impl Grid {
             self.top = (self.top as i64 + whole as i64).max(0) as u64;
         }
         self.top = self.top.min(rows.saturating_sub(self.fit));
+        // The cursor's column, after it moved: whole in view (its start, if
+        // it is wider than the view).
+        if std::mem::take(&mut self.reveal) {
+            let c = self.cursor.1.min(self.widths.len());
+            let x0: f32 = self.widths[..c].iter().sum();
+            let x1 = x0 + self.widths.get(c).copied().unwrap_or(0.0);
+            if x0 < self.left || x1 - x0 > body.width() {
+                self.left = x0;
+            } else if x1 > self.left + body.width() {
+                self.left = x1 - body.width();
+            }
+        }
         self.left = self.left.clamp(0.0, (content_w - body.width()).max(0.0));
         self.want(self.top, self.fit);
         let (sel_rows, sel_cols) = self.selection();
@@ -841,7 +865,9 @@ impl Grid {
             xs.push(x);
             x += w;
         }
-        // Rows.
+        // Rows. (A value cut short in the cell under the pointer: its tip.)
+        let pointer = ui.ctx().pointer_hover_pos().filter(|_| ui.rect_contains_pointer(body));
+        let mut tip: Option<String> = None;
         let clip = painter.with_clip_rect(Rect::from_min_max(pos2(area.left(), body.top()), body.max));
         // The rows have the keyboard, not the cell's viewer below them.
         let rows_focused = focused && !self.pane.as_ref().is_some_and(|p| p.focused);
@@ -881,8 +907,14 @@ impl Grid {
                 let inner = cell.shrink2(vec2(6.0, 0.0));
                 let cell_painter = cells.with_clip_rect(inner.intersect(cells.clip_rect()));
                 let right = column.kind == "number" && values.and_then(|v| v.get(c)).is_some_and(|v| !matches!(v, RowValue::Null));
-                let (anchor, at) = if right { (Align2::RIGHT_CENTER, inner.right_center()) } else { (Align2::LEFT_CENTER, inner.left_center()) };
-                cell_painter.text(at, anchor, text, font.clone(), color);
+                // Too long for the column: cut with …, whole when hovered.
+                let galley = crate::panel::elide_end(ui, &text, font.clone(), color, inner.width().max(8.0));
+                let cut = galley.text() != text;
+                let x = if right { inner.right() - galley.size().x } else { inner.left() };
+                cell_painter.galley(pos2(x, inner.center().y - galley.size().y / 2.0), galley, color);
+                if cut && pointer.is_some_and(|p| cell.contains(p) && body.contains(p)) {
+                    tip = Some(text);
+                }
             }
         }
         // The header, over the rows.
@@ -953,6 +985,13 @@ impl Grid {
         }
         // Clicking a cell puts the cursor on it (Shift: selects to it).
         let body_resp = ui.interact(body, ui.scope_id().with("grid-body"), Sense::click());
+        let body_resp = match tip {
+            Some(tip) => body_resp.on_hover_ui(|ui| {
+                ui.set_max_width(560.0);
+                ui.label(tip);
+            }),
+            None => body_resp,
+        };
         if body_resp.clicked() || body_resp.double_clicked() {
             if let Some(pane) = &mut self.pane {
                 pane.focused = false;
@@ -1111,7 +1150,7 @@ fn default_width(c: &GridColumn) -> f32 {
         "number" => 90.0,
         "bool" => 60.0,
         "date" => 170.0,
-        "binary" => 180.0,
+        "binary" => BINARY_W,
         _ => 200.0,
     };
     by_kind.max(name).min(360.0)
@@ -1136,7 +1175,10 @@ fn fit_widths(columns: &[GridColumn], rows: &[Vec<RowValue>]) -> Vec<f32> {
                 })
                 .max()
                 .unwrap_or(0);
-            name.max(px(longest)).clamp(50.0, 360.0).ceil()
+            // Binary as hex says little past its start (a signature):
+            // narrower, with the rest on hover or in the cell's viewer.
+            let max = if column.kind == "binary" { BINARY_W } else { 360.0 };
+            name.max(px(longest).min(max)).clamp(50.0, 360.0).ceil()
         })
         .collect()
 }
@@ -1256,5 +1298,8 @@ mod tests {
         assert!(w[0] >= 50.0 && w[0] < 100.0, "{w:?}");
         // Long ones: no wider than 360.
         assert_eq!(w[2], 360.0);
+        // Binary: its start is enough.
+        let w = fit_widths(&[col("Photo", "binary")], &[vec![RowValue::Text(format!("0x{}", "89".repeat(500)))]]);
+        assert_eq!(w[0], BINARY_W);
     }
 }
