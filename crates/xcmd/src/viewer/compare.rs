@@ -523,7 +523,7 @@ impl Comparison {
                     if viewer.mode == Mode::Text {
                         fmt::size(len)
                     } else {
-                        describe(&detected, encoding, viewer.mode, len, None)
+                        describe(&detected, encoding, viewer.mode, &fmt::size(len), None)
                     }
                 },
             );
@@ -1449,7 +1449,7 @@ mod tests {
     use super::*;
 
     fn target(path: &std::path::Path) -> Target {
-        Target::File { path: path.to_string_lossy().into_owned(), name: path.file_name().unwrap().to_string_lossy().into_owned() }
+        Target::File { path: path.to_string_lossy().into_owned(), name: path.file_name().unwrap().to_string_lossy().into_owned(), place: None }
     }
 
     fn frame(compare: &mut Comparison, left: &mut Viewer, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {

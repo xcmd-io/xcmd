@@ -493,14 +493,15 @@ impl Grid {
     /// (bytes, or NULL).
     fn cell_target(&self, row: u64, column: usize, content: Content) -> Target {
         let column = self.schema.as_ref().and_then(|s| s.columns.get(column)).map_or("", |c| c.name.as_str());
-        let mut name = format!("{} · {column} · row {}", self.name, row + 1);
+        // The table is where it is shown as being (the header's path).
+        let mut name = format!("{column} · row {}", row + 1);
         match content {
             Content::Bytes(bytes, note) => {
                 if let Some(note) = note {
                     name = format!("{name} ({note})");
                 }
                 match crate::scratch::write("cell", &bytes) {
-                    Ok(path) => Target::File { path: path.to_string_lossy().into_owned(), name },
+                    Ok(path) => Target::File { path: path.to_string_lossy().into_owned(), name, place: Some(self.path.clone()) },
                     Err(e) => Target::Note { title: name, text: format!("The value couldn't be written to a file to view: {e}") },
                 }
             }
@@ -566,6 +567,11 @@ impl Grid {
 
     /// F3: the cursor's cell in a viewer window (the app opens it).
     fn view_cell_in_window(&mut self) {
+        // The viewer below the rows, showing it: moved into the window.
+        if self.pane.as_ref().is_some_and(|p| p.at == Some(self.cursor) && p.fetch.is_none()) {
+            return self.pane_action(Action::PopOut);
+        }
+        self.close_cell_pane();
         let (row, column) = self.cursor;
         match self.content(row, column) {
             Content::Missing => self.message = Some("That row isn't read yet".into()),
@@ -618,16 +624,13 @@ impl Grid {
                 }
             }
             Action::Close => self.close_cell_pane(),
-            // Its own copy: the pane's goes when the cursor moves.
+            // Moved into a window, as the quick view's file is: the pane
+            // closes, its file goes with the window's viewer.
             Action::PopOut => {
-                let target = self.pane.as_ref().map(|p| p.viewer.target().clone());
-                self.cell_window = match target {
-                    Some(Target::File { path, name }) => match std::fs::read(&path).and_then(|b| crate::scratch::write("cell", &b)) {
-                        Ok(copy) => Some(Target::File { path: copy.to_string_lossy().into_owned(), name }),
-                        Err(_) => None,
-                    },
-                    other => other,
-                };
+                if let Some(mut pane) = self.pane.take() {
+                    pane.file = None;
+                    self.cell_window = Some(pane.viewer.target().clone());
+                }
             }
         }
     }

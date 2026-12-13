@@ -2231,15 +2231,20 @@ fn f3_on_a_table_opens_its_rows_in_a_grid() {
     assert_eq!(grid.input(&ctx, &enter, true), Some(None));
     wait(grid, "the whole value", &|g| !g.busy());
     let file = |target: Option<viewer::Target>| match target {
-        Some(viewer::Target::File { path, name }) => (std::fs::read_to_string(path).unwrap(), name),
+        Some(viewer::Target::File { path, name, .. }) => (std::fs::read_to_string(path).unwrap(), name),
         other => panic!("{other:?}"),
     };
-    assert_eq!(file(grid.cell_shown()), ("the whole value of row 7".to_owned(), "dbo.T · Name · row 8".to_owned()));
+    assert_eq!(file(grid.cell_shown()), ("the whole value of row 7".to_owned(), "Name · row 8".to_owned()));
     grid.move_to(3, 1, false);
     grid.poll_cell();
     assert_eq!(file(grid.cell_shown()).0, "n3");
-    // F3: in a window of its own (the app opens it).
+    // F3: in a window of its own (the app opens it); the viewer below the
+    // rows moves there.
     let f3 = egui::Event::Key { key: egui::Key::F3, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    assert_eq!(grid.input(&ctx, &f3, true), Some(None));
+    assert_eq!(file(grid.take_cell_window()).0, "n3");
+    assert!(grid.cell_shown().is_none(), "moved, not copied");
+    // Without it: the cursor's cell, read for the window.
     assert_eq!(grid.input(&ctx, &f3, true), Some(None));
     assert_eq!(file(grid.take_cell_window()).0, "n3");
     // Sorting opens it again, sorted on the plugin's side.
@@ -5294,7 +5299,7 @@ fn enter_on_an_archive_in_the_viewer_opens_it_as_a_folder() {
     let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
     // Viewed in a window (from anywhere): opened in the side with the list,
     // in its folder.
-    let target = viewer::Target::File { path: archive.to_string_lossy().into_owned(), name: "mystery.bin".into() };
+    let target = viewer::Target::File { path: archive.to_string_lossy().into_owned(), name: "mystery.bin".into(), place: None };
     app.open_archive(&ctx, target);
     finish_mount(&mut app);
     let panel = app.panel(0);

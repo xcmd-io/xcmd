@@ -78,7 +78,9 @@ pub enum Mode {
 /// What the viewer shows.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Target {
-    File { path: String, name: String },
+    /// `place`: where it is shown as being, instead of its folder (a
+    /// table's cell, viewed from a file made for it).
+    File { path: String, name: String, place: Option<String> },
     RemoteFile { path: String, name: String, host: RemoteHost },
     /// Something that isn't viewed: a folder, a file of a plugin that can't
     /// be read from here.
@@ -808,7 +810,7 @@ impl Viewer {
             return;
         }
         let (packed, name) = match &self.target {
-            Target::File { path, name } => (crate::unpack::Packed::Local(PathBuf::from(path)), name.clone()),
+            Target::File { path, name, .. } => (crate::unpack::Packed::Local(PathBuf::from(path)), name.clone()),
             Target::RemoteFile { path, host, name } => (crate::unpack::Packed::Remote(host.0.clone(), path.clone()), name.clone()),
             _ => return,
         };
@@ -862,12 +864,16 @@ impl Viewer {
         std::mem::take(&mut self.archive_request).then(|| self.target.clone())
     }
 
-    /// What the header says of a compressed stream.
+    /// The size in the footer: of a compressed stream, its format and
+    /// both sizes; of an archive, what it holds.
+    fn size_label(&self, len: u64) -> String {
+        self.packed_note().unwrap_or_else(|| fmt::size(len))
+    }
+
+    /// What the footer says of a compressed stream or an archive.
     fn packed_note(&self) -> Option<String> {
         let p = self.packed.as_ref()?;
         Some(match (&p.unpacked, &p.failed) {
-            (Some(u), _) if p.original && u.archive.is_some() => format!("{}: its bytes", u.note()),
-            (Some(u), _) if p.original => format!("{}: the compressed bytes", u.note()),
             (Some(u), _) => u.note(),
             (None, Some(e)) => format!("couldn't be decompressed: {e}"),
             (None, None) => "decompressing…".into(),
@@ -2429,24 +2435,18 @@ impl Viewer {
             _ => std::path::MAIN_SEPARATOR_STR,
         };
         let (galley, cut) = crate::panel::elide_name(ui, name, FontId::proportional(15.0), color, false, max_w, sep);
-        let mut name_rect = Rect::from_min_size(pos2(header.left() + 12.0, y - galley.size().y / 2.0), galley.size());
+        let name_rect = Rect::from_min_size(pos2(header.left() + 12.0, y - galley.size().y / 2.0), galley.size());
         painter.galley(name_rect.min, galley, color);
-        // A compressed stream: what it is, after the name.
-        if let Some(note) = self.packed_note() {
-            let room = max_w - name_rect.width() - 14.0;
-            if room > 40.0 {
-                let galley = crate::panel::elide_end(ui, &note, FontId::proportional(12.5), theme.muted, room);
-                let at = pos2(name_rect.right() + 14.0, y - galley.size().y / 2.0);
-                let rect = Rect::from_min_size(at, galley.size());
-                painter.galley(at, galley, theme.muted);
-                ui.interact(rect, id.with("packed"), Sense::hover()).on_hover_text(&note);
-                name_rect = name_rect.union(rect);
-            }
-        }
         // The folder it is in: in a window nothing else says (the quick
         // view has its list beside it). Shortened from the left if need be;
         // the whole path shows when hovered, in both.
+        // A value viewed from a file made for it: where it is from instead.
+        let place = match &self.target {
+            Target::File { place: Some(place), .. } => Some(place.as_str()),
+            _ => None,
+        };
         let path = match &self.target {
+            _ if place.is_some() => place.unwrap_or_default(),
             Target::File { path, .. } | Target::RemoteFile { path, .. } => path.as_str(),
             _ => {
                 if cut {
@@ -2457,7 +2457,7 @@ impl Viewer {
         };
         let mut hover = name_rect;
         if look.in_window {
-            let folder = parent_of(path);
+            let folder = if place.is_some() { path } else { parent_of(path) };
             let room = max_w - name_rect.width() - 14.0;
             if !folder.is_empty() && room > 40.0 {
                 let galley = crate::panel::elide_start(ui, folder, FontId::proportional(12.5), theme.muted, room);
@@ -2584,13 +2584,13 @@ impl Viewer {
         let mut left = match self.mode {
             // "Text · <encoding button>" come first (see `show`).
             Mode::Text => {
-                let mut l = fmt::size(doc.len());
+                let mut l = self.size_label(doc.len());
                 if let Some(e) = error.as_deref() {
                     l.push_str(&format!("  ·  {e}"));
                 }
                 l
             }
-            _ => describe(&detected, doc.encoding(), self.mode, doc.len(), error.as_deref()),
+            _ => describe(&detected, doc.encoding(), self.mode, &self.size_label(doc.len()), error.as_deref()),
         };
         let (s, e) = self.selection();
         if s < e {
@@ -2664,7 +2664,7 @@ impl Viewer {
     ) -> (String, String) {
         let ctx = ui.ctx().clone();
         let painter = ui.painter().with_clip_rect(body.intersect(ui.clip_rect()));
-        let mut left = format!("Image  ·  {}  ·  {}", detected.image.unwrap_or("Unknown format"), fmt::size(len));
+        let mut left = format!("Image  ·  {}  ·  {}", detected.image.unwrap_or("Unknown format"), self.size_label(len));
         let key = (view.path.clone(), modified);
         if self.picture.is_none() {
             if let Some(i) = (!view.is_remote()).then(|| self.pictures.iter().position(|(k, _)| *k == key)).flatten() {
@@ -4418,7 +4418,7 @@ fn known_language_label(language: &str) -> Option<&'static str> {
     }
 }
 
-fn describe(d: &Detected, encoding: Encoding, mode: Mode, len: u64, error: Option<&str>) -> String {
+fn describe(d: &Detected, encoding: Encoding, mode: Mode, size: &str, error: Option<&str>) -> String {
     let what = match (d.kind, d.image) {
         (_, Some(format)) => format!("{format} image"),
         (Kind::Binary, None) if mode != Mode::Text || encoding == d.encoding => "Binary".to_owned(),
@@ -4429,7 +4429,7 @@ fn describe(d: &Detected, encoding: Encoding, mode: Mode, len: u64, error: Optio
         Mode::Hex => "Hex",
         Mode::Image => "Image",
     };
-    let mut s = format!("{mode}  ·  {what}  ·  {}", fmt::size(len));
+    let mut s = format!("{mode}  ·  {what}  ·  {size}");
     if let Some(e) = error {
         s.push_str(&format!("  ·  {e}"));
     }
@@ -4884,7 +4884,7 @@ mod tests {
         std::fs::write(&path, gz.finish().unwrap()).unwrap();
         let ctx = egui::Context::default();
         let mut viewer = Viewer::new(&ctx);
-        viewer.follow(Target::File { path: path.to_string_lossy().into_owned(), name: "notes.log".into() });
+        viewer.follow(Target::File { path: path.to_string_lossy().into_owned(), name: "notes.log".into(), place: None });
         let open_text = |v: &Viewer| {
             v.next.is_none()
                 && v.mode == Mode::Text
@@ -4892,13 +4892,12 @@ mod tests {
         };
         wait(&mut viewer, &ctx, "the text it holds", open_text);
         let note = viewer.packed_note().unwrap();
-        assert!(note.starts_with("Gzip stream, ") && note.ends_with(" → 1.1 KB"), "{note}");
+        assert!(note.starts_with("Gzip stream  ·  ") && note.ends_with(" → 1.1 KB"), "{note}");
         // Hex: the compressed bytes, as stored.
         viewer.key(Key::H, Modifiers::NONE, true);
         wait(&mut viewer, &ctx, "the compressed bytes", |v| {
             v.next.is_none() && v.mode == Mode::Hex && v.shown.as_ref().is_some_and(|s| s.path == path)
         });
-        assert!(viewer.packed_note().unwrap().ends_with("the compressed bytes"));
         viewer.key(Key::T, Modifiers::NONE, true);
         wait(&mut viewer, &ctx, "the text again", open_text);
         // Another file: the decompressed one goes.
@@ -4936,7 +4935,7 @@ mod tests {
         std::fs::write(&path, tar.into_inner().unwrap()).unwrap();
         let ctx = egui::Context::default();
         let mut viewer = Viewer::new(&ctx);
-        let target = Target::File { path: path.to_string_lossy().into_owned(), name: "backup.bin".into() };
+        let target = Target::File { path: path.to_string_lossy().into_owned(), name: "backup.bin".into(), place: None };
         viewer.follow(target.clone());
         let deadline = Instant::now() + Duration::from_secs(20);
         while !(viewer.next.is_none() && viewer.mode == Mode::Text && viewer.packed.as_ref().is_some_and(|p| !p.original)) {
@@ -4947,7 +4946,7 @@ mod tests {
         let listed = viewer.packed.as_ref().and_then(|p| p.unpacked.as_ref()).unwrap();
         assert_eq!(std::fs::read_to_string(&listed.path).unwrap(), "docs/\nnotes.txt\ndocs/readme.txt\n", "folders first, then what they hold");
         let note = viewer.packed_note().unwrap();
-        assert!(note.ends_with(", 2 files, 1 folder · Enter opens it as a folder"), "{note}");
+        assert!(note.ends_with("  ·  2 files, 1 folder  ·  Enter opens it as a folder"), "{note}");
         // Enter: the app is asked to open it as a folder.
         assert_eq!(viewer.take_archive_request(), None);
         viewer.key(Key::Enter, Modifiers::NONE, true);
@@ -4986,6 +4985,7 @@ mod tests {
         let target = |path: &std::path::Path| Target::File {
             path: path.to_string_lossy().into_owned(),
             name: "script".to_owned(),
+            place: None,
         };
         let ctx = egui::Context::default();
         let mut viewer = Viewer::new(&ctx);
@@ -5200,7 +5200,7 @@ mod tests {
             std::fs::write(&path, source).unwrap();
             let ctx = egui::Context::default();
             let mut viewer = Viewer::new(&ctx);
-            viewer.follow(Target::File { path: path.to_string_lossy().into_owned(), name: name.into() });
+            viewer.follow(Target::File { path: path.to_string_lossy().into_owned(), name: name.into(), place: None });
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 let output = frame(&mut viewer, &ctx, vec![]);
@@ -5254,7 +5254,7 @@ mod tests {
         let ctx = egui::Context::default();
         let theme = Theme::current(&ctx, &ThemeId::Midnight.palette(), &ThemeId::Daylight.palette());
         let mut viewer = Viewer::new(&ctx);
-        viewer.follow(Target::File { path: path.to_string_lossy().into_owned(), name: "main.rs".into() });
+        viewer.follow(Target::File { path: path.to_string_lossy().into_owned(), name: "main.rs".into(), place: None });
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {

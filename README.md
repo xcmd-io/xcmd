@@ -414,11 +414,11 @@ long lines.
 A compressed stream (gzip, xz: whatever an archive plugin opens that holds
 one file), recognized by its first bytes whatever its name, shows what it
 holds: decompressed by that plugin, at most 256 MB of it, and then shown
-as text or a picture as any file would be. The header says so (*Gzip
-stream, 1.2 KB → 14 KB*). **Hex** shows the compressed bytes as stored;
+as text or a picture as any file would be. The status bar says so, in
+place of the size (*Gzip stream · 1.2 KB → 14 KB*). **Hex** shows the compressed bytes as stored;
 **Text** or **Image** goes back to what they hold. An archive of several files
 (ZIP, 7z, RAR, TAR, or a TAR in a stream) shows what files it holds, a line
-each (at most 5,000), and **Enter** opens it as a folder in the side with
+each (at most 5,000; the status bar counts them), and **Enter** opens it as a folder in the side with
 the list, as Enter on it there would. This works for a table's cells too:
 a value made with SQL Server's `COMPRESS()` is gzip.
 

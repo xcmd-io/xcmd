@@ -40,6 +40,7 @@ impl XcmdApp {
             Some(Item::Row(r)) => viewer::Target::File {
                 path: path::join(&p.listing.path, &r.entry.name, &p.sep),
                 name: r.entry.name.clone(),
+                place: None,
             },
             Some(Item::Up) | None => viewer::Target::Nothing,
         }
@@ -265,7 +266,7 @@ impl XcmdApp {
         }
         let path = path::join(&p.listing.path, &r.entry.name, &p.sep);
         match &self.hosts[p.plugin] {
-            Some(host) if host.info.local => viewer::Target::File { path, name: r.entry.name.clone() },
+            Some(host) if host.info.local => viewer::Target::File { path, name: r.entry.name.clone(), place: None },
             Some(host) if host.info.ops.iter().any(|op| op == xcmd_protocol::op::READ) => {
                 viewer::Target::RemoteFile { path, name: r.entry.name.clone(), host: viewer::RemoteHost(host.clone()) }
             }

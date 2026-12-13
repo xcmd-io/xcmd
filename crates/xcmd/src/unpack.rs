@@ -46,17 +46,17 @@ pub struct Unpacked {
 }
 
 impl Unpacked {
-    /// For the viewer's header: `gzip, 1.2 KB → 14 KB`, or an archive's
-    /// `ZIP archive, 12 files · Enter opens it as a folder`.
+    /// For the viewer's footer: `Gzip stream · 1.2 KB → 14 KB`, or an
+    /// archive's `ZIP archive · 12 files · Enter opens it as a folder`.
     pub fn note(&self) -> String {
         let size = crate::fmt::size;
         if let Some((files, folders, all)) = self.archive {
             let more = if all { "" } else { " (and more)" };
             let folders = if folders > 0 { format!(", {}", crate::fmt::plural(folders, "folder", "folders")) } else { String::new() };
-            return format!("{}, {}{folders}{more} · Enter opens it as a folder", self.format, crate::fmt::plural(files, "file", "files"));
+            return format!("{}  ·  {}{folders}{more}  ·  Enter opens it as a folder", self.format, crate::fmt::plural(files, "file", "files"));
         }
         let cut = if self.written < self.size { format!(", the first {} shown", size(self.written)) } else { String::new() };
-        format!("{}, {} → {}{cut}", self.format, size(self.packed), size(self.size))
+        format!("{}  ·  {} → {}{cut}", self.format, size(self.packed), size(self.size))
     }
 }
 
