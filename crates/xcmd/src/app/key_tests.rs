@@ -2243,17 +2243,58 @@ fn f3_on_a_table_opens_its_rows_in_a_grid() {
     for (size, key) in [(vec2(900.0, 500.0), egui::Key::ArrowUp), (vec2(900.0, 500.0), egui::Key::PageUp), (vec2(60.0, 40.0), egui::Key::End)] {
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)), ..Default::default() };
         ctx.run_ui(input, |ui| {
-            grid.show(ui, &theme);
+            grid.show(ui, viewer::Look { theme: &theme, focused: true, in_window: true, attached: None, joined: false });
         })
         .drop_without_applying_deltas();
         let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
-        assert_eq!(grid.input(&ctx, &event), Some(None));
+        assert_eq!(grid.input(&ctx, &event, true), Some(None));
     }
     assert_eq!(grid.cursor.1, 2, "End: the last column");
     assert!(grid.cursor.0 < 449, "moved up");
     let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
-    grid.input(&ctx, &escape);
-    assert_eq!(grid.input(&ctx, &escape), Some(Some(crate::grid::Action::Close)), "the cell's pane first, then the window");
+    grid.input(&ctx, &escape, true);
+    assert_eq!(grid.input(&ctx, &escape, true), Some(Some(viewer::Action::Close)), "the cell's pane first, then the window");
+}
+
+#[test]
+fn shift_f3_on_a_table_shows_its_rows_in_the_quick_view() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("rows")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    app.navigate(0, "/db/Tables".into(), None);
+    finish_requests(&mut app);
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("dbo.T").unwrap() + usize::from(panel.has_up());
+    app.toggle_quick_view(&ctx);
+    let pane = app.pane.as_ref().unwrap();
+    assert_eq!((pane.side, pane.grid.as_ref().map(|g| g.path.as_str())), (1, Some("/db/Tables/dbo.T")));
+    // The cursor off the table: the viewer again (the grid closes).
+    app.panel_mut(0).cursor = 0;
+    assert!(app.follow_cursor());
+    assert!(app.pane.as_ref().unwrap().grid.is_none());
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("dbo.T").unwrap() + usize::from(panel.has_up());
+    assert!(app.follow_cursor());
+    assert!(!app.follow_cursor(), "the same table: not opened again");
+    // In the pane, keys as in the viewer's: F3 opens it in a window, as it is.
+    let grid = app.pane.as_mut().unwrap().grid.as_mut().unwrap();
+    let theme = crate::theme::Theme::light();
+    let output = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 400.0))), ..Default::default() }, |ui| {
+        grid.show(ui, viewer::Look { theme: &theme, focused: true, in_window: false, attached: None, joined: true });
+    });
+    let shown = output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "dbo.T"));
+    output.drop_without_applying_deltas();
+    assert!(shown, "its name in the header");
+    let key = |key, shift| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: if shift { Modifiers::SHIFT } else { Modifiers::NONE } };
+    assert_eq!(grid.input(&ctx, &key(egui::Key::Tab, false), false), Some(Some(viewer::Action::ToList)));
+    assert_eq!(grid.input(&ctx, &key(egui::Key::F3, true), false), Some(Some(viewer::Action::Close)));
+    assert_eq!(grid.input(&ctx, &key(egui::Key::F3, false), false), Some(Some(viewer::Action::PopOut)));
+    app.pane_action(&ctx, viewer::Action::PopOut);
+    assert!(app.pane.is_none());
+    assert_eq!(app.grids.len(), 1);
+    assert_eq!(app.grids[0].grid.path, "/db/Tables/dbo.T");
+    assert!(app.grids[0].win.title.starts_with("dbo.T"));
 }
 
 #[test]

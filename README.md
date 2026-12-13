@@ -1822,7 +1822,11 @@ reordered with `Alt+↑` / `Alt+↓`, renamed with **F2** and removed with
 **F8** (which forgets the password too, unless another connection uses
 it). Nothing in the server can be changed from the panels yet.
 
-**F3 on a table or view** opens its rows in a grid window, at once
+**F3 on a table or view** opens its rows in a grid window (with its name
+and folder in the header, as the viewer's), and **Shift+F3** shows them in
+the quick view beside the list, following the cursor from table to table
+(**F3** there opens the same grid in a window; **Tab** goes back to the
+list; **Shift+F3** or **Esc** closes it). Either opens at once
 whatever its size: the plugin keeps one query open and reads only as far
 as the grid needs (and 10,000 rows ahead), on a connection of its own.
 Click a column's header to sort by it on the server (again: descending,

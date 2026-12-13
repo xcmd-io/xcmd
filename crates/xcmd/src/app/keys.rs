@@ -240,7 +240,11 @@ impl XcmdApp {
                 ctx.input_mut(|i| {
                     // Ctrl+C copies the viewer's selection, not files;
                     // text typed goes to its search field, if open.
-                    i.events.retain(|e| match pane.viewer.input(e, false) {
+                    let mut input = |e: &egui::Event| match &mut pane.grid {
+                        Some(grid) => grid.input(ctx, e, false),
+                        None => pane.viewer.input(e, false),
+                    };
+                    i.events.retain(|e| match input(e) {
                         Some(a) => {
                             actions.extend(a);
                             false

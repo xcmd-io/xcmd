@@ -1,4 +1,5 @@
-//! A table's rows in a grid (F3 on a table of a database): the plugin
+//! A table's rows in a grid (F3 on a table of a database, in a window;
+//! Shift+F3, in the quick view beside the list): the plugin
 //! keeps one query open (`rows_open`) and the grid asks for the pages it
 //! shows (`rows_fetch`), so a table of any size opens at once and only
 //! what is looked at is read.
@@ -19,6 +20,7 @@ use xcmd_protocol::{GridColumn, Request, Response, RowValue, SortKey};
 
 use crate::dialog::{DialogWindow, WindowEnv};
 use crate::theme::Theme;
+use crate::viewer::{cross, header_button, pop_out_icon, Action, Ak, Look};
 
 /// Rows per fetch.
 pub const PAGE: u64 = 200;
@@ -26,6 +28,8 @@ pub const PAGE: u64 = 200;
 const KEEP: u64 = 30;
 /// Fetches at once.
 const IN_FLIGHT: usize = 3;
+/// The header with the table's name, as the viewer's.
+const TITLE_H: f32 = 38.0;
 const HEADER_H: f32 = 26.0;
 const FOOTER_H: f32 = 24.0;
 const BAR: f32 = 12.0;
@@ -61,15 +65,11 @@ struct CellPane {
     replies: Option<Replies>,
 }
 
-/// What the grid asks of its window.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Action {
-    Close,
-}
-
 pub struct Grid {
     host: Arc<PluginHost>,
     pub path: String,
+    /// The table's name, as its folder's item is named.
+    pub name: String,
     open: Option<Replies>,
     /// The open table's request id.
     open_id: u64,
@@ -101,10 +101,11 @@ pub struct Grid {
 }
 
 impl Grid {
-    pub fn new(host: Arc<PluginHost>, path: String) -> Self {
+    pub fn new(host: Arc<PluginHost>, path: String, name: String) -> Self {
         let mut grid = Grid {
             host,
             path,
+            name,
             open: None,
             open_id: 0,
             schema: None,
@@ -411,8 +412,10 @@ impl Grid {
     }
 
     /// A key for the grid; None if it isn't one (it stays for others),
-    /// Some(action) if it was used.
-    pub fn input(&mut self, ctx: &egui::Context, e: &Event) -> Option<Option<Action>> {
+    /// Some(action) if it was used. As in the viewer: in a window F3 and
+    /// Esc close it; in the quick view F3 opens it in a window, Shift+F3
+    /// and Esc close it, Tab goes back to the list.
+    pub fn input(&mut self, ctx: &egui::Context, e: &Event, in_window: bool) -> Option<Option<Action>> {
         let Event::Key { key, pressed: true, modifiers: m, .. } = e else {
             return match e {
                 Event::Copy => {
@@ -429,6 +432,9 @@ impl Grid {
             Key::Escape if self.pane.is_some() => self.pane = None,
             Key::Escape if self.stop() => self.message = Some("Stopped reading".into()),
             Key::Escape => return Some(Some(Action::Close)),
+            Key::F3 if in_window || m.shift => return Some(Some(Action::Close)),
+            Key::F3 => return Some(Some(Action::PopOut)),
+            Key::Tab if !in_window => return Some(Some(Action::ToList)),
             Key::ArrowDown => self.move_to(row + 1, column, select),
             Key::ArrowUp => self.move_to(row.saturating_sub(1), column, select),
             Key::ArrowRight => self.move_to(row, column + 1, select),
@@ -471,8 +477,75 @@ impl Grid {
         });
     }
 
-    /// Draws the grid in `ui`'s space.
-    pub fn show(&mut self, ui: &mut Ui, theme: &Theme) -> Vec<Action> {
+    /// Draws it in `ui`'s space, as the viewer is drawn: a header with the
+    /// table's name (in a window, and the folder it is in; in the quick
+    /// view, buttons to open it in a window and to close it), then the rows.
+    pub fn show(&mut self, ui: &mut Ui, look: Look<'_>) -> Vec<Action> {
+        let theme = look.theme;
+        let mut actions = Vec::new();
+        let outer = ui.available_rect_before_wrap();
+        ui.allocate_rect(outer, Sense::hover());
+        if ui.rect_contains_pointer(outer) && ui.input(|i| i.pointer.any_pressed()) {
+            actions.push(Action::Focus);
+        }
+        let painter = ui.painter().clone();
+        if look.in_window {
+            painter.rect_filled(outer, 0.0, theme.panel);
+        } else if !look.joined {
+            let border = if look.focused { theme.border_active } else { theme.border };
+            crate::panel::outline(&painter, outer, look.attached, theme.panel, Stroke::new(1.0_f32, border));
+        }
+        let title = Rect::from_min_size(outer.min, vec2(outer.width(), TITLE_H));
+        painter.hline(outer.left() + 1.0..=outer.right() - 1.0, title.bottom(), Stroke::new(1.0_f32, theme.border));
+        let mut x = title.right() - 8.0;
+        let y = title.center().y;
+        if !look.in_window {
+            let id = ui.scope_id().with("grid-title");
+            let (r, close) = header_button(ui, theme, id.with("close"), &mut x, y, 26.0, false, true, "Close (Esc, Shift+F3)", Ak::Button);
+            cross(&painter, r.center(), theme.muted);
+            if close {
+                actions.push(Action::Close);
+            }
+            let (r, pop) = header_button(ui, theme, id.with("pop"), &mut x, y, 26.0, false, true, "Open in a window (F3)", Ak::Button);
+            pop_out_icon(&painter, r.center(), theme.muted);
+            if pop {
+                actions.push(Action::PopOut);
+            }
+        }
+        self.title(ui, title, &look, x);
+        let body = Rect::from_min_max(pos2(outer.left() + 1.0, title.bottom() + 1.0), pos2(outer.right() - 1.0, outer.bottom() - 1.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
+        self.rows_ui(&mut child, theme);
+        actions
+    }
+
+    /// The table's name; in a window, the folder it is in after it (the
+    /// quick view has its list beside it). The whole path on hover.
+    fn title(&self, ui: &mut Ui, header: Rect, look: &Look<'_>, right: f32) {
+        let theme = look.theme;
+        let color = if look.focused || look.in_window { theme.text } else { theme.muted };
+        let sep = self.host.info.sep.clone();
+        let max_w = (right - header.left() - 20.0).max(30.0);
+        let (galley, _) = crate::panel::elide_name(ui, &self.name, FontId::proportional(15.0), color, false, max_w, &sep);
+        let y = header.center().y;
+        let name_rect = Rect::from_min_size(pos2(header.left() + 12.0, y - galley.size().y / 2.0), galley.size());
+        ui.painter().galley(name_rect.min, galley, color);
+        let mut hover = name_rect;
+        if look.in_window {
+            let folder = xcmd_core::path::parent(&self.path, &sep).unwrap_or_default();
+            let room = max_w - name_rect.width() - 14.0;
+            if !folder.is_empty() && room > 40.0 {
+                let galley = crate::panel::elide_start(ui, &folder, FontId::proportional(12.5), theme.muted, room);
+                let at = pos2(name_rect.right() + 14.0, y - galley.size().y / 2.0);
+                hover = hover.union(Rect::from_min_size(at, galley.size()));
+                ui.painter().galley(at, galley, theme.muted);
+            }
+        }
+        ui.interact(hover, ui.scope_id().with("grid-path"), Sense::hover()).on_hover_text(&self.path);
+    }
+
+    /// The rows, their header, the value pane and the footer, in `ui`'s space.
+    fn rows_ui(&mut self, ui: &mut Ui, theme: &Theme) {
         self.poll();
         let font = FontId::proportional(13.0);
         let row_h = (ui.fonts_mut(|f| f.row_height(&font)) + 8.0).ceil();
@@ -488,7 +561,7 @@ impl Grid {
             let color = if self.error.is_some() { theme.error } else { theme.muted };
             painter.text(area.center(), Align2::CENTER_CENTER, text, font, color);
             self.footer(ui, &painter, footer, theme);
-            return Vec::new();
+            return;
         };
         let rows = self.rows();
         let digits = rows.max(1).to_string().len() as f32;
@@ -633,7 +706,6 @@ impl Grid {
         if self.busy() || !self.status.complete && self.status.read < self.top + self.fit {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
-        Vec::new()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -807,8 +879,13 @@ pub struct GridWindow {
 
 impl GridWindow {
     pub fn new(ctx: &egui::Context, n: u64, host: Arc<PluginHost>, path: String, name: &str) -> Self {
-        let win = DialogWindow::new(ctx, n, format!("{name} — Cross Commander")).resizable(vec2(1000.0, 640.0), vec2(480.0, 260.0)).standalone();
-        GridWindow { win, grid: Grid::new(host, path) }
+        Self::of(ctx, n, Grid::new(host, path, name.to_owned()))
+    }
+
+    /// A grid (the quick view's) in a window of its own, as it is.
+    pub fn of(ctx: &egui::Context, n: u64, grid: Grid) -> Self {
+        let win = DialogWindow::new(ctx, n, format!("{} — Cross Commander", grid.name)).resizable(vec2(1000.0, 640.0), vec2(480.0, 260.0)).standalone();
+        GridWindow { win, grid }
     }
 
     /// Shows the window for this frame; false when it is to close.
@@ -821,7 +898,7 @@ impl GridWindow {
             let mut close = false;
             let ctx = ui.ctx().clone();
             ui.input_mut(|i| {
-                i.events.retain(|e| match grid.input(&ctx, e) {
+                i.events.retain(|e| match grid.input(&ctx, e, true) {
                     Some(action) => {
                         close |= action == Some(Action::Close);
                         false
@@ -829,7 +906,7 @@ impl GridWindow {
                     None => true,
                 })
             });
-            grid.show(ui, theme);
+            close |= grid.show(ui, Look { theme, focused: true, in_window: true, attached: None, joined: false }).contains(&Action::Close);
             close
         });
         !(shown.close_requested || shown.inner.unwrap_or(false))

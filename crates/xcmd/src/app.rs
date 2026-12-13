@@ -590,6 +590,8 @@ struct Side {
 struct Pane {
     side: usize,
     viewer: Viewer,
+    /// A table's rows instead, when the cursor is on a table.
+    grid: Option<crate::grid::Grid>,
 }
 
 #[derive(Clone)]
@@ -3626,7 +3628,10 @@ impl eframe::App for XcmdApp {
                         // The quick view covers this side's list.
                         if let Some(pane) = pane.as_mut().filter(|p| p.side == i) {
                             let look = Look { theme: &theme, focused: viewer_focus, in_window: false, attached: None, joined: true };
-                            pane_actions.extend(pane.viewer.show(col, look));
+                            match &mut pane.grid {
+                                Some(grid) => pane_actions.extend(grid.show(col, look)),
+                                None => pane_actions.extend(pane.viewer.show(col, look)),
+                            }
                             continue;
                         }
                         let pos = (n > 1).then_some((side.current + 1, n));

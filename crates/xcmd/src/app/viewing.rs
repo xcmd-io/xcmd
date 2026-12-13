@@ -304,6 +304,14 @@ impl XcmdApp {
                 return;
             }
         }
+        // The quick view's table: its grid in a window, as it is.
+        if let Some(grid) = self.pane.as_mut().and_then(|p| p.grid.take()) {
+            self.close_quick_view();
+            self.next_prompt += 1;
+            self.announce(format!("Viewing the rows of {}", grid.name));
+            self.grids.push(crate::grid::GridWindow::of(ctx, self.next_prompt, grid));
+            return;
+        }
         // A table (a folder its plugin can show as rows): a grid.
         if self.pane.is_none() {
             if let Some((host, path, name)) = self.cursor_table(self.active) {
@@ -387,7 +395,8 @@ impl XcmdApp {
         self.status.close();
         let mut viewer = Viewer::new(ctx);
         viewer.follow(self.cursor_target(self.active));
-        self.pane = Some(Pane { side: 1 - self.active, viewer });
+        let grid = self.cursor_table(self.active).map(|(host, path, name)| crate::grid::Grid::new(host, path, name));
+        self.pane = Some(Pane { side: 1 - self.active, viewer, grid });
         self.viewer_focus = false;
         self.announce("Quick view");
     }
@@ -411,11 +420,21 @@ impl XcmdApp {
             return true;
         }
         let Some(pane) = &self.pane else { return false };
+        // A table: its rows (opened again only for another table).
+        let table = self.cursor_table(self.active);
+        let grid_changed = match (&pane.grid, &table) {
+            (Some(g), Some((_, path, _))) => g.path != *path,
+            (None, None) => false,
+            _ => true,
+        };
         let target = self.cursor_target(self.active);
-        if *pane.viewer.target() == target {
+        if *pane.viewer.target() == target && !grid_changed {
             return false;
         }
         if let Some(pane) = &mut self.pane {
+            if grid_changed {
+                pane.grid = table.map(|(host, path, name)| crate::grid::Grid::new(host, path, name));
+            }
             pane.viewer.follow(target);
         }
         true
