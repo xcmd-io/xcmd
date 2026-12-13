@@ -525,7 +525,7 @@ impl Grid {
         self.title(ui, title, &look, x);
         let body = Rect::from_min_max(pos2(outer.left() + 1.0, title.bottom() + 1.0), pos2(outer.right() - 1.0, outer.bottom() - 1.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
-        self.rows_ui(&mut child, theme);
+        self.rows_ui(&mut child, theme, look.focused);
         actions
     }
 
@@ -554,15 +554,18 @@ impl Grid {
         ui.interact(hover, ui.scope_id().with("grid-path"), Sense::hover()).on_hover_text(&self.path);
     }
 
-    /// The rows, their header, the value pane and the footer, in `ui`'s space.
-    fn rows_ui(&mut self, ui: &mut Ui, theme: &Theme) {
+    /// The rows, their header, the value pane and the footer, in `ui`'s
+    /// space. The cursor's cell has the accent border only while the grid
+    /// has the keyboard (`focused`); otherwise it is shaded as selected.
+    fn rows_ui(&mut self, ui: &mut Ui, theme: &Theme, focused: bool) {
         self.poll();
         let font = FontId::proportional(13.0);
         let row_h = (ui.fonts_mut(|f| f.row_height(&font)) + 8.0).ceil();
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
         let painter = ui.painter_at(full);
-        painter.rect_filled(full, CornerRadius::ZERO, theme.bg);
+        // The viewer's background (white in the light theme).
+        painter.rect_filled(full, CornerRadius::ZERO, theme.panel);
         let footer = Rect::from_min_max(pos2(full.left(), full.bottom() - FOOTER_H), full.max);
         let pane_rect = self.pane.as_ref().map(|_| Rect::from_min_max(pos2(full.left(), footer.top() - PANE_H), pos2(full.right(), footer.top())));
         let area = Rect::from_min_max(full.min, pos2(full.right(), pane_rect.map_or(footer.top(), |r| r.top())));
@@ -616,6 +619,8 @@ impl Grid {
         }
         // Rows.
         let clip = painter.with_clip_rect(Rect::from_min_max(pos2(area.left(), body.top()), body.max));
+        // Cells scrolled to the left go under the row numbers, not over them.
+        let cells = painter.with_clip_rect(body.intersect(painter.clip_rect()));
         for i in 0..=self.fit {
             let r = self.top + i;
             if r >= rows {
@@ -624,7 +629,7 @@ impl Grid {
             let y = body.top() + i as f32 * row_h;
             let line = Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), row_h));
             if r % 2 == 1 {
-                clip.rect_filled(line, CornerRadius::ZERO, theme.text.gamma_multiply(0.035));
+                clip.rect_filled(line, CornerRadius::ZERO, theme.text.gamma_multiply(0.025));
             }
             clip.text(pos2(area.left() + gutter - 6.0, line.center().y), Align2::RIGHT_CENTER, (r + 1).to_string(), font.clone(), theme.faint);
             let values = self.row(r);
@@ -634,11 +639,12 @@ impl Grid {
                 }
                 let cell = Rect::from_min_size(pos2(cx, y), vec2(w, row_h));
                 let selected = sel_rows.contains(&r) && sel_cols.contains(&c);
-                if selected {
-                    clip.rect_filled(cell, CornerRadius::ZERO, theme.selection_inactive);
+                let at_cursor = (r, c) == self.cursor;
+                if selected || (at_cursor && !focused) {
+                    cells.rect_filled(cell, CornerRadius::ZERO, theme.selection_inactive);
                 }
-                if (r, c) == self.cursor {
-                    clip.rect_stroke(cell.shrink(0.5), CornerRadius::ZERO, Stroke::new(1.5, theme.accent), StrokeKind::Inside);
+                if at_cursor && focused {
+                    cells.rect_stroke(cell.shrink(0.5), CornerRadius::ZERO, Stroke::new(1.5, theme.accent), StrokeKind::Inside);
                 }
                 let column = &schema.columns[c];
                 let (text, color) = match values.and_then(|v| v.get(c)) {
@@ -647,7 +653,7 @@ impl Grid {
                     Some(v) => (shown(v), theme.text),
                 };
                 let inner = cell.shrink2(vec2(6.0, 0.0));
-                let cell_painter = clip.with_clip_rect(inner.intersect(clip.clip_rect()));
+                let cell_painter = cells.with_clip_rect(inner.intersect(cells.clip_rect()));
                 let right = column.kind == "number" && values.and_then(|v| v.get(c)).is_some_and(|v| !matches!(v, RowValue::Null));
                 let (anchor, at) = if right { (Align2::RIGHT_CENTER, inner.right_center()) } else { (Align2::LEFT_CENTER, inner.left_center()) };
                 cell_painter.text(at, anchor, text, font.clone(), color);
