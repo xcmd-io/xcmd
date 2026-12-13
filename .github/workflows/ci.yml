@@ -53,16 +53,21 @@ jobs:
             target: x86_64-pc-windows-msvc
             exe: .exe
             archive: zip
+            # Windows sign-in to SQL Server uses SSPI, built in.
+            features: ""
           - name: Linux x64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             exe: ""
             archive: tar.gz
+            # Windows sign-in to SQL Server as yourself, through Kerberos.
+            features: xcmd-plugin-mssql/kerberos
           - name: macOS Apple Silicon
             os: macos-latest
             target: aarch64-apple-darwin
             exe: ""
             archive: tar.gz
+            features: xcmd-plugin-mssql/kerberos
     steps:
       - uses: actions/checkout@v6
 
@@ -73,7 +78,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libgl1-mesa-dev libwayland-dev libx11-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxi-dev \
-            libxkbcommon-dev libxrandr-dev
+            libxkbcommon-dev libxrandr-dev libkrb5-dev
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -86,10 +91,12 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build
+        shell: bash
         env:
           XCMD_BUILD_VERSION: ${{ needs.version.outputs.version }}
           XCMD_BUILD_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/release/') && 'release' || 'prerelease' }}
-        run: cargo build --release --workspace --locked --target ${{ matrix.target }} --timings
+          FEATURES: ${{ matrix.features }}
+        run: cargo build --release --workspace --locked --target ${{ matrix.target }} ${FEATURES:+--features "$FEATURES"} --timings
 
       - name: Upload build timings
         uses: actions/upload-artifact@v6
@@ -109,6 +116,8 @@ jobs:
       # Also runs for pull requests so a dependency with an unaccepted or
       # unresolvable license fails before it reaches a release.
       - name: Third-party licenses
+        env:
+          FEATURES: ${{ matrix.features }}
         run: python scripts/third-party-licenses.py ${{ matrix.target }} target/THIRD-PARTY-LICENSES.txt
 
       - name: Package
@@ -119,7 +128,7 @@ jobs:
         run: |
           name="xcmd-${VERSION}-${{ matrix.target }}"
           mkdir -p "dist/$name"
-          for bin in xcmd xcmd-plugin-local xcmd-plugin-zip xcmd-plugin-s3 xcmd-plugin-sftp xcmd-plugin-tar xcmd-plugin-gz xcmd-plugin-xz xcmd-plugin-7z xcmd-plugin-rar; do
+          for bin in xcmd xcmd-plugin-local xcmd-plugin-zip xcmd-plugin-s3 xcmd-plugin-sftp xcmd-plugin-mssql xcmd-plugin-tar xcmd-plugin-gz xcmd-plugin-xz xcmd-plugin-7z xcmd-plugin-rar; do
             cp "target/${{ matrix.target }}/release/${bin}${{ matrix.exe }}" "dist/$name/"
           done
           cp README.md LICENSE target/THIRD-PARTY-LICENSES.txt "dist/$name/"

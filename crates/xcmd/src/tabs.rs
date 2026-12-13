@@ -852,6 +852,8 @@ pub(crate) enum RootIcon {
     Drive,
     Bucket,
     Terminal,
+    /// A database server's (SQL Server's).
+    Database,
     /// The drive menu's Bookmarks group.
     Bookmark,
     /// An archive plugin's (ZIP's), where Settings lists plugins.
@@ -863,6 +865,7 @@ impl RootIcon {
         match name {
             Some(xcmd_protocol::root_icon::BUCKET) => Self::Bucket,
             Some(xcmd_protocol::root_icon::TERMINAL) => Self::Terminal,
+            Some(xcmd_protocol::root_icon::DATABASE) => Self::Database,
             Some(BOOKMARK_ICON) => Self::Bookmark,
             _ => Self::Drive,
         }
@@ -881,6 +884,19 @@ pub(crate) fn root_icon(p: &egui::Painter, c: egui::Pos2, color: egui::Color32, 
             p.rect_stroke(Rect::from_center_size(c, vec2(14.0, 11.0)), 1.5, stroke, egui::StrokeKind::Middle);
             p.add(egui::Shape::line(vec![c + vec2(-4.5, -2.0), c + vec2(-1.5, 0.0), c + vec2(-4.5, 2.0)], stroke));
             p.hline(c.x..=c.x + 4.0, c.y + 2.5, stroke);
+        }
+        // A cylinder: its top, sides, a band and its bottom's front.
+        RootIcon::Database => {
+            let (rx, ry) = (5.5, 2.0);
+            let arc = |y: f32, from: f32, to: f32| -> Vec<egui::Pos2> {
+                (0..=16).map(|i| from + (to - from) * i as f32 / 16.0).map(|a| c + vec2(rx * a.cos(), y + ry * a.sin())).collect()
+            };
+            let pi = std::f32::consts::PI;
+            p.add(egui::Shape::closed_line(arc(-4.5, 0.0, 2.0 * pi), stroke));
+            p.add(egui::Shape::line(arc(0.0, 0.0, pi), stroke));
+            p.add(egui::Shape::line(arc(4.5, 0.0, pi), stroke));
+            p.vline(c.x - rx, c.y - 4.5..=c.y + 4.5, stroke);
+            p.vline(c.x + rx, c.y - 4.5..=c.y + 4.5, stroke);
         }
         // A ribbon with a notch at the bottom.
         RootIcon::Bookmark => {

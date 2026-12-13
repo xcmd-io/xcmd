@@ -1,0 +1,32 @@
+[package]
+name = "xcmd-plugin-mssql"
+description = "Microsoft SQL Server plugin for Cross Commander: browse databases and their objects"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[features]
+# Windows sign-in as the current user on Linux and macOS (Kerberos, through
+# the system's GSSAPI library). Release builds turn it on there; building it
+# needs the Kerberos headers (libkrb5-dev) and libclang.
+kerberos = ["tiberius/integrated-auth-gssapi"]
+
+[dependencies]
+xcmd-protocol = { path = "../xcmd-protocol" }
+xcmd-plugin-kit = { path = "../xcmd-plugin-kit" }
+tiberius = { package = "tiberius-ng", version = "0.13.2", default-features = false, features = ["tds80", "rustls", "sql-browser-tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+base64 = "0.22"
+sha2 = "0.10"
+zeroize = "1"
+
+# Windows sign-in through SSPI, as the current user or with a DOMAIN\name
+# and password. (Elsewhere tiberius would use sspi-rs for the latter, whose
+# pinned crypto-bigint can't share the workspace with russh's.)
+[target.'cfg(windows)'.dependencies]
+tiberius = { package = "tiberius-ng", version = "0.13.2", default-features = false, features = ["winauth"] }

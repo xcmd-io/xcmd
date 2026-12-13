@@ -8,7 +8,7 @@ impl XcmdApp {
     /// id and its path. None inside an archive, or with no plugin.
     pub(super) fn bookmark_target(&self, side: usize) -> Option<(String, String)> {
         let p = self.panel(side);
-        [LOCAL, S3, SFTP].contains(&p.plugin).then(|| (self.plugin_keys[p.plugin].clone(), p.listing.path.clone()))
+        NAMED.contains(&p.plugin).then(|| (self.plugin_keys[p.plugin].clone(), p.listing.path.clone()))
     }
 
     /// The bookmark of the folder `side` shows, if it has one.
@@ -248,7 +248,7 @@ impl XcmdApp {
     /// turned off in Settings → Plugins, except `keep` (the plugin of the
     /// bookmark edited, so that it stays where it is).
     pub(super) fn plugin_choices(&self, keep: Option<usize>) -> Vec<crate::bookmark_dlg::PluginChoice> {
-        [LOCAL, S3, SFTP]
+        NAMED
             .into_iter()
             .filter(|&plugin| Some(plugin) == keep || !self.plugin_disabled(&self.plugin_keys[plugin]))
             .map(|plugin| {

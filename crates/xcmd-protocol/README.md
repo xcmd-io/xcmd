@@ -84,7 +84,7 @@ The plugin may send `progress` while initializing before its response:
 | sep      | Path separator                                                  |
 | home     | Path to open first                                              |
 | root_name | Optional label for the empty root's tab and panel title; defaults to `Drives` for local plugins and the plugin's name otherwise. Use the same name as the `roots` group. |
-| root_icon | Optional icon for the empty root's tab and places heading: `drive`, `bucket`, or `terminal`. Unknown or omitted icons use `drive`. |
+| root_icon | Optional icon for the empty root's tab and places heading: `drive`, `bucket`, `terminal`, or `database`. Unknown or omitted icons use `drive`. |
 | columns  | The columns, in display order (see below)                      |
 | root_columns | Optional columns of the top level (`""`: drives, saved connections, profiles) when they differ from `columns`; same form. Omitted or empty: the top level shows `columns` |
 | layouts  | Optional other sets of columns, for folders whose `location` names them (a database's tables, a table's columns); see below |

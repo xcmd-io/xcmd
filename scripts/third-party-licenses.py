@@ -17,6 +17,7 @@ its own copyright lines. A component whose text differs in more than that
 
 import difflib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -107,8 +108,10 @@ def crates(target):
     with tempfile.TemporaryDirectory() as tmp:
         # cargo-about refuses to write to a redirected stdout on Windows.
         path = Path(tmp) / "about.json"
+        # The features the release is built with (FEATURES, as in CI).
+        features = ["--features", os.environ["FEATURES"]] if os.environ.get("FEATURES") else []
         run("cargo", "about", "generate", "--workspace", "--locked", "--fail",
-            "--target", target, "--format", "json", "-o", str(path))
+            "--target", target, "--format", "json", "-o", str(path), *features)
         licenses = json.loads(path.read_text("utf-8"))["licenses"]
     for license in licenses:
         for use in license["used_by"]:

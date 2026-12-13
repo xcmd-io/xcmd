@@ -9,6 +9,8 @@ members = [
     "crates/xcmd-plugin-local",
     "crates/xcmd-plugin-s3",
     "crates/xcmd-plugin-sftp",
+    "crates/xcmd-plugin-kit",
+    "crates/xcmd-plugin-mssql",
     "crates/xcmd-plugin-tar",
     "crates/xcmd-compressed",
     "crates/xcmd-plugin-gz",

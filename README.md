@@ -1762,6 +1762,75 @@ time before and after reading; SFTP's seconds-resolution metadata cannot
 detect a same-size rewrite that preserves that timestamp. Terminal support
 for remote plugins remains disabled.
 
+### SQL Server plugin (in development)
+
+Build `xcmd-plugin-mssql` next to xcmd to browse Microsoft SQL Server and
+Azure SQL (SQL Server 2017 or later). It talks to the server directly: no
+ODBC driver, sqlcmd or SSMS is needed.
+
+```powershell
+cargo build --release -p xcmd-plugin-mssql
+cargo run --release
+```
+
+Open **Alt+F1** or **Alt+F2** and choose **New connection…** in the **SQL
+Server** node (or **F7** in its list): a form asks for a name, the server
+(`host`, `host\instance` or `host,port`, as in SSMS), a user and,
+optionally, the database to open first. The user decides how you sign in:
+
+* empty: Windows sign-in as yourself (on Windows; on Linux and macOS
+  through Kerberos, after `kinit`, in release builds);
+* `DOMAIN\name`: Windows sign-in with that account and its password
+  (Windows only);
+* anything else: a SQL Server login and its password.
+
+A password is asked for when connecting; **Connect and save password**
+keeps it in the OS credential store, never in a file. If the server's
+certificate isn't trusted (often a server's own, self-signed one), you are
+asked once whether to trust that server; the answer is kept with the
+connection. The connection is always encrypted (`encryption = "strict"`
+in its settings for TDS 8, `"optional"` to allow servers that can't).
+SQL Server Express doesn't accept TCP/IP connections until it is turned on
+in SQL Server Configuration Manager.
+
+The tree, with columns of its own at each level:
+
+```
+/prod                                  databases: Size, State, Recovery, Level, Created
+/prod/Sales                            Tables, Views, Procedures, Functions, Synonyms, Types, Schemas, Users
+/prod/Sales/Tables                     dbo.Customers …: Rows, Size, Created, Modified
+/prod/Sales/Tables/dbo.Customers       Columns, Keys, Indexes, Constraints, Triggers, Create.sql
+/prod/Sales/Tables/dbo.Customers/Columns   Id, Name …: #, Type, Null, Default, Identity / computed
+/prod/Sales/Procedures                 dbo.usp_Refresh.sql …: Type, Created, Modified
+```
+
+Objects are named `schema.name` (in brackets only when needed:
+`[my.schema].[odd]]name]`); a `/` in a name shows as `∕`. System objects
+are hidden items. **F3** shows a `.sql` file: a procedure's, function's,
+view's or trigger's definition, a table's `CREATE TABLE` script built from
+the catalog, or a synonym's, type's, schema's or user's. Row counts and
+sizes come from the catalog (no `COUNT(*)`). Saved connections are
+reordered with `Alt+↑` / `Alt+↓`, renamed with **F2** and removed with
+**F8** (which forgets the password too, unless another connection uses
+it). Nothing in the server can be changed from the panels yet.
+
+Connections are saved in the settings file:
+
+```toml
+[plugin.mssql.connections.prod]
+server = "db.example.com,1433"
+user = "reporting"
+database = "Sales"            # opened first (optional)
+encryption = "mandatory"      # or "strict", "optional"
+trust_server_certificate = false
+read_only = true              # browsing only (the default)
+```
+
+Set `XCMD_MSSQL_PLUGIN` to the executable's full path to load it from
+somewhere else. Release builds for Linux and macOS have the `kerberos`
+feature on; building it needs the Kerberos headers (`libkrb5-dev`) and
+libclang.
+
 ### S3 plugin
 
 Build `xcmd-plugin-s3` next to xcmd to browse Amazon S3 or an S3-compatible
@@ -2153,6 +2222,8 @@ crates/
   xcmd-plugin-local  local file system plugin (lib + standalone binary); PE version reader
   xcmd-plugin-s3     S3 and compatible object-store plugin
   xcmd-plugin-sftp   SSH/SFTP plugin with saved connections and OS credentials
+  xcmd-plugin-mssql  Microsoft SQL Server plugin: databases and objects as folders, scripts to view
+  xcmd-plugin-kit    what network plugins share: request loop, forms, saved connections, passwords
   xcmd-plugin-zip    ZIP archive engine and container provider (in development)
   xcmd-plugin-7z     7z archive engine and container provider
   xcmd-plugin-rar    RAR archive engine and container provider

@@ -81,6 +81,11 @@ const SFTP: usize = 3;
 /// behind it (the bookmarks, each going to its folder in its plugin).
 const BOOKMARKS: usize = 4;
 const UNKNOWN: usize = 2;
+const MSSQL: usize = 5;
+/// The plugins xcmd starts itself (archives' come and go).
+const NAMED: [usize; 4] = [LOCAL, S3, SFTP, MSSQL];
+/// Those of them that can be turned off in Settings → Plugins.
+const OPTIONAL: [usize; 3] = [S3, SFTP, MSSQL];
 
 /// Cache key: (plugin index, path in that plugin's path space).
 type CacheKey = (usize, String);
@@ -1022,7 +1027,14 @@ impl XcmdApp {
         let off = |id: &str| settings.disabled_plugins.iter().any(|k| k == id);
         let (s3, s3_error) = if off("s3") { (None, None) } else { spawn("s3") };
         let (sftp, sftp_error) = if off("sftp") { (None, None) } else { spawn("sftp") };
-        let mut app = Self::with_hosts(&cc.egui_ctx, settings, restorer, [local, s3, None, sftp], [local_error, s3_error, None, sftp_error]);
+        let (mssql, mssql_error) = if off("mssql") { (None, None) } else { spawn("mssql") };
+        let mut app = Self::with_hosts(
+            &cc.egui_ctx,
+            settings,
+            restorer,
+            [local, s3, None, sftp, None, mssql],
+            [local_error, s3_error, None, sftp_error, None, mssql_error],
+        );
         app.updater = crate::updater::Updater::new();
         app
     }
@@ -1038,8 +1050,8 @@ impl XcmdApp {
         let mut plugin_errors: Vec<_> = plugin_errors.into_iter().collect();
         crate::containers::set_disabled(&settings.disabled_plugins);
         let (keymap, key_problems) = Keymap::new(&settings.keys);
-        hosts.resize_with(5, || None);
-        plugin_errors.resize_with(5, || None);
+        hosts.resize_with(6, || None);
+        plugin_errors.resize_with(6, || None);
         let mut fonts = crate::fonts::install(ctx);
         let mut font_error = None;
         let file_font = fonts.file_list_font(ctx, &settings.file_font_family, settings.file_font_size)
@@ -1072,7 +1084,7 @@ impl XcmdApp {
         ctx.set_zoom_factor(settings.zoom);
         let theme = Theme::current(ctx, &shown.0, &shown.1);
         let home = hosts[LOCAL].as_ref().map(|h| h.info.home.clone()).unwrap_or_default();
-        let plugin_keys = ["local", "s3", "unknown", "sftp", "bookmarks"];
+        let plugin_keys = ["local", "s3", "unknown", "sftp", "bookmarks", "mssql"];
         // The plugin's own description; the Bookmarks location's is the app's.
         let info_of = |i: usize| hosts[i].as_ref().map(|h| h.info.clone()).or_else(|| (i == BOOKMARKS).then(bookmarks_info));
         let columns: Vec<Arc<Columns>> = (0..plugin_keys.len()).map(|i| {
@@ -1148,7 +1160,7 @@ impl XcmdApp {
             plugin_errors,
             columns,
             plugin_keys: plugin_keys.map(String::from).into(),
-            mount_parents: vec![None; 5],
+            mount_parents: vec![None; 6],
             mount_tx,
             mount_rx,
             transfer_tx,
@@ -1339,6 +1351,7 @@ impl XcmdApp {
             (Some(host), _) => crate::tabs::RootIcon::from_name(host.info.root_icon.as_deref()),
             (None, "s3") => crate::tabs::RootIcon::Bucket,
             (None, "sftp") => crate::tabs::RootIcon::Terminal,
+            (None, "mssql") => crate::tabs::RootIcon::Database,
             (None, _) => crate::tabs::RootIcon::Drive,
         }
     }
@@ -1356,18 +1369,19 @@ impl XcmdApp {
             (None, "local") => "Local files".into(),
             (None, "s3") => "Amazon S3".into(),
             (None, "sftp") => "SFTP".into(),
+            (None, "mssql") => "SQL Server".into(),
             (None, "zip") => xcmd_plugin_zip::plugin_info().name,
             (None, "bookmarks") => "Bookmarks".into(),
             (None, other) => other.to_owned(),
         }
     }
 
-    /// Starts plugin `plugin` (Local files, S3 or SFTP) again after it
+    /// Starts plugin `plugin` (Local files, S3, SFTP or SQL Server) again after it
     /// failed to start or stopped: as at startup; then its tabs are read
     /// again (the others when first shown), and the drive menu asks it for
     /// its places when next opened.
     fn restart_plugin(&mut self, plugin: usize) {
-        if !matches!(plugin, LOCAL | S3 | SFTP) || self.hosts[plugin].is_some() {
+        if !NAMED.contains(&plugin) || self.hosts[plugin].is_some() {
             return;
         }
         if self.settings.disabled_plugins.contains(&self.plugin_keys[plugin]) {
@@ -1512,7 +1526,7 @@ impl XcmdApp {
         self.pack_formats = None;
         self.pack_formats_rx = None;
         let name = self.plugin_name(key);
-        let Some(plugin) = [S3, SFTP].into_iter().find(|&p| self.plugin_keys[p] == key) else {
+        let Some(plugin) = OPTIONAL.into_iter().find(|&p| self.plugin_keys[p] == key) else {
             return self.toast(format!("{name} {}", if on { "enabled" } else { "disabled" }));
         };
         if on {
@@ -2312,7 +2326,7 @@ impl XcmdApp {
         if self.panel(side).plugin == BOOKMARKS && !on_bookmarks {
             self.drives.in_bookmarks();
         }
-        for plugin in [LOCAL, S3, SFTP] {
+        for plugin in NAMED {
             if let Some(host) = &self.hosts[plugin] {
                 if !host.info.supports(op::ROOTS) {
                     continue;
@@ -2444,7 +2458,7 @@ impl XcmdApp {
     /// The plugin with id `key`: one of those xcmd starts (not one opened
     /// for an archive).
     fn plugin_by_key(&self, key: &str) -> Option<usize> {
-        [LOCAL, S3, SFTP].into_iter().find(|&j| self.plugin_keys.get(j).is_some_and(|k| k == key))
+        NAMED.into_iter().find(|&j| self.plugin_keys.get(j).is_some_and(|k| k == key))
     }
 
     /// What plugin `plugin` is, as it said in `hello`, or the Bookmarks
@@ -3461,8 +3475,8 @@ impl eframe::App for XcmdApp {
                     for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
                         let off = self.settings.disabled_plugins.iter().any(|k| *k == self.plugin_keys[p.plugin]);
                         p.restartable = match p.plugin {
-                            S3 | SFTP if off => Some("Enable the plugin"),
-                            LOCAL | S3 | SFTP if self.plugin_errors[p.plugin].is_some() => Some("Restart the plugin"),
+                            p if off && OPTIONAL.contains(&p) => Some("Enable the plugin"),
+                            p if NAMED.contains(&p) && self.plugin_errors[p].is_some() => Some("Restart the plugin"),
                             _ => None,
                         };
                     }

@@ -2347,7 +2347,7 @@ fn disabled_plugins_are_not_offered() {
     finish_requests(&mut app);
     app.active = 0;
     // Turned off here only: not saved, and archives aren't affected.
-    app.settings.disabled_plugins = vec!["s3".into(), "sftp".into(), "zip".into()];
+    app.settings.disabled_plugins = vec!["s3".into(), "sftp".into(), "mssql".into(), "zip".into()];
 
     // The bookmark form offers Local files only; editing a bookmark of
     // SFTP keeps SFTP.
@@ -2588,7 +2588,7 @@ fn cursor_movement_cancels_even_a_completed_archive_open() {
     assert_eq!(app.panel(0).cursor_name(), original_cursor);
     assert!(flag.load(Ordering::Acquire));
     assert_eq!(app.panel(0).plugin, LOCAL);
-    assert_eq!(app.hosts.len(), 5);
+    assert_eq!(app.hosts.len(), 6);
 
 }
 
@@ -2621,7 +2621,7 @@ fn archive_completion_waits_for_a_pending_panel_click() {
     }).drop_without_applying_deltas();
     assert!(flag.load(Ordering::Acquire));
     assert_eq!(app.panel(0).plugin, LOCAL);
-    assert_eq!(app.hosts.len(), 5);
+    assert_eq!(app.hosts.len(), 6);
 
     let next = Arc::new(AtomicBool::new(false));
     app.mounting.insert(uid, Mounting {
@@ -3774,7 +3774,7 @@ fn failed_and_stale_mounts_do_not_change_the_panel() {
     app.process_events();
     finish_requests(&mut app);
     assert_eq!(app.panel(0).plugin, LOCAL);
-    assert_eq!(app.hosts.len(), 5);
+    assert_eq!(app.hosts.len(), 6);
 }
 
 #[test]

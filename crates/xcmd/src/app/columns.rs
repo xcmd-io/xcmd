@@ -99,7 +99,7 @@ impl XcmdApp {
         }
     }
 
-    /// Every plugin the Columns setting offers: Local, S3, SFTP and ZIP,
+    /// Every plugin the Columns setting offers: Local, S3, SFTP, SQL Server and ZIP,
     /// then others with column settings saved; each with its name and why
     /// its columns aren't known, if they aren't. A plugin that isn't
     /// installed is left out, unless it has column settings saved or the
@@ -107,7 +107,7 @@ impl XcmdApp {
     /// setting shows it.
     pub(super) fn column_plugins(&self) -> Vec<(String, String, Option<String>, crate::tabs::RootIcon)> {
         let shown = self.settings_columns_target().0;
-        let mut keys: Vec<String> = ["local", "s3", "sftp", "zip"].map(String::from).into();
+        let mut keys: Vec<String> = ["local", "s3", "sftp", "mssql", "zip"].map(String::from).into();
         for key in self.plugin_keys.iter().chain(self.settings.columns.keys()) {
             if key != "unknown" && !keys.contains(key) {
                 keys.push(key.clone());

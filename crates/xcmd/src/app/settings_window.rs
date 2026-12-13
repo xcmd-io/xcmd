@@ -48,7 +48,7 @@ impl XcmdApp {
         }
         self.refresh_themes(ctx, false);
         // The plugins xcmd starts itself (the archive plugins, Settings asks).
-        let plugins = [LOCAL, SFTP, S3].into_iter().map(|index| {
+        let plugins = [LOCAL, SFTP, S3, MSSQL].into_iter().map(|index| {
             let key = self.plugin_keys[index].clone();
             let host = self.hosts[index].as_ref();
             let off = self.settings.disabled_plugins.contains(&key);
