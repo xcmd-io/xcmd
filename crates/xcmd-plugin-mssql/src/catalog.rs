@@ -474,6 +474,18 @@ fn modified() -> ColumnDef {
     ColumnDef::new("modified", "Modified", ColumnType::DateTime)
 }
 
+/// A text column that can hold long values (expressions, lists of
+/// columns, names in other databases): `width` wide, not as wide as its
+/// longest value.
+fn long(key: &str, label: &str, width: f32) -> ColumnDef {
+    ColumnDef { width: Some(width), ..text(key, label) }
+}
+
+/// `column`, not shown until the user turns it on.
+fn off(column: ColumnDef) -> ColumnDef {
+    ColumnDef { visible: false, ..column }
+}
+
 /// The top level's columns: the saved connections'.
 pub fn root_columns() -> Vec<ColumnDef> {
     vec![name(), text("server", "Server"), text("sign_in", "Sign-in"), text("database", "Database")]
@@ -495,7 +507,12 @@ pub fn layouts() -> Vec<Layout> {
     };
     // Objects that are `.sql` files show the extension apart, as files do.
     let ext = || ColumnDef::new("ext", "Ext", ColumnType::Ext);
-    let modules = |type_label: &str| vec![name(), ext(), text("type", type_label), created(), modified()];
+    // Dates shown: when a module was last changed (a deployment), not when
+    // it was created; for types neither, which rarely change.
+    let modules = |type_label: &str, changes: bool| {
+        let modified = if changes { modified() } else { off(modified()) };
+        vec![name(), ext(), text("type", type_label), off(created()), modified]
+    };
     vec![
         layout(
             DATABASES,
@@ -518,18 +535,18 @@ pub fn layouts() -> Vec<Layout> {
                 name(),
                 ColumnDef::new("rows", "Rows", ColumnType::Number),
                 ColumnDef::new("size", "Size", ColumnType::Size),
-                created(),
+                off(created()),
                 modified(),
             ],
         ),
-        layout("views", "Views", icon::VIEW, vec![name(), created(), modified()]),
-        layout("procedures", "Procedures", icon::PROCEDURE, modules("Type")),
-        layout("functions", "Functions", icon::FUNCTION, modules("Type")),
-        layout("types", "Types", icon::TYPE, modules("Base type")),
-        layout("triggers", "Triggers", icon::TRIGGER, modules("Fires")),
-        layout("synonyms", "Synonyms", icon::SYNONYM, vec![name(), ext(), text("target", "Target"), created(), modified()]),
+        layout("views", "Views", icon::VIEW, vec![name(), off(created()), modified()]),
+        layout("procedures", "Procedures", icon::PROCEDURE, modules("Type", true)),
+        layout("functions", "Functions", icon::FUNCTION, modules("Type", true)),
+        layout("types", "Types", icon::TYPE, modules("Base type", false)),
+        layout("triggers", "Triggers", icon::TRIGGER, modules("Fires", true)),
+        layout("synonyms", "Synonyms", icon::SYNONYM, vec![name(), ext(), long("target", "Target", 180.0), off(created()), off(modified())]),
         layout("schemas", "Schemas", icon::SCHEMA, vec![name(), ext(), text("owner", "Owner")]),
-        layout("users", "Users", icon::USER, vec![name(), ext(), text("type", "Type"), text("schema", "Default schema"), created(), modified()]),
+        layout("users", "Users", icon::USER, vec![name(), ext(), text("type", "Type"), text("schema", "Default schema"), off(created()), off(modified())]),
         layout(
             "columns",
             "Table columns",
@@ -539,11 +556,11 @@ pub fn layouts() -> Vec<Layout> {
                 ColumnDef { width: Some(36.0), ..ColumnDef::new("position", "#", ColumnType::Number) },
                 text("type", "Type"),
                 text("null", "Null"),
-                text("default", "Default"),
-                text("extra", "Identity / computed"),
+                long("default", "Default", 120.0),
+                long("extra", "Identity / computed", 140.0),
             ],
         ),
-        layout("keys", "Keys", icon::KEY, vec![name(), text("type", "Type"), text("columns", "Columns"), text("references", "References")]),
+        layout("keys", "Keys", icon::KEY, vec![name(), text("type", "Type"), long("columns", "Columns", 140.0), long("references", "References", 180.0)]),
         layout(
             "indexes",
             "Indexes",
@@ -552,12 +569,12 @@ pub fn layouts() -> Vec<Layout> {
                 name(),
                 text("type", "Type"),
                 text("unique", "Unique"),
-                text("columns", "Columns"),
-                text("included", "Included"),
+                long("columns", "Columns", 140.0),
+                long("included", "Included", 120.0),
                 ColumnDef::new("size", "Size", ColumnType::Size),
             ],
         ),
-        layout("constraints", "Constraints", icon::CONSTRAINT, vec![name(), text("type", "Type"), text("column", "Column"), text("definition", "Definition")]),
+        layout("constraints", "Constraints", icon::CONSTRAINT, vec![name(), text("type", "Type"), text("column", "Column"), long("definition", "Definition", 180.0)]),
     ]
 }
 

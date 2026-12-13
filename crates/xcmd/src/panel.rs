@@ -288,7 +288,7 @@ pub struct Panel {
     root_item_icon: Option<String>,
     /// Widths that fit their values, of text columns given none (column
     /// index, width), and for which listing and columns they were measured.
-    fits: Option<((u64, usize), Vec<(usize, f32)>)>,
+    fits: Option<(FitKey, Vec<(usize, f32)>)>,
     local_paths: bool,
     pub listing: Listing,
     pub sep: String,
@@ -3650,6 +3650,10 @@ pub fn folder_icon(p: &Painter, c: Pos2, color: Color32, edge: Option<Color32>) 
         }
     }
 }
+
+/// What column fits were measured for: a listing's generation, and its
+/// columns (by address).
+type FitKey = (u64, usize);
 
 /// A database object, as SQL Server Management Studio draws it (see
 /// `item_icon` in the protocol).

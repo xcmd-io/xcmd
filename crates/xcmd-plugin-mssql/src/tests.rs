@@ -801,3 +801,18 @@ fn the_console_runs_batches_follows_the_panel_and_is_followed() {
         assert!(sink.lock().unwrap().iter().any(|r| matches!(r, Response::Done { id: 80, .. })));
     });
 }
+
+#[test]
+fn modules_show_when_they_changed_and_hide_when_they_were_created() {
+    let shown = |key: &str| -> Vec<String> {
+        let layout = crate::catalog::layouts().into_iter().find(|l| l.key == key).unwrap();
+        layout.columns.iter().filter(|c| c.visible && ["created", "modified"].contains(&c.key.as_str())).map(|c| c.key.clone()).collect()
+    };
+    assert_eq!(shown("databases"), ["created"]);
+    for key in ["tables", "views", "procedures", "functions", "triggers"] {
+        assert_eq!(shown(key), ["modified"], "{key}");
+    }
+    for key in ["types", "synonyms", "users"] {
+        assert!(shown(key).is_empty(), "{key}");
+    }
+}
