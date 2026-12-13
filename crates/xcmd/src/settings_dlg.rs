@@ -3215,22 +3215,25 @@ fn new_key_button(ui: &mut Ui, theme: &Theme) -> Response {
 /// A key under an open row, as the row shows it (a cap, as high, its text
 /// placed as there), then a divider and ×, faint so the key reads alone
 /// ("Ctrl+I", not "Ctrl+I ×"): clicked, the key is removed. Under the
-/// pointer, × and the outline take the accent color.
+/// pointer, × and the outline turn the error color, as other removing
+/// controls do (a theme's ×, Danger buttons); with the keyboard on it, the
+/// × does, inside the usual accent focus ring.
 fn key_chip(ui: &mut Ui, theme: &Theme, label: &str) -> Response {
     const CROSS: f32 = 6.0;
     let key = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), FontId::proportional(11.5), theme.text));
     let size = vec2(6.0 + key.size().x + 6.0 + 1.0 + 6.0 + CROSS + 6.0, 20.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let hot = resp.hovered() || resp.has_focus();
+    let hovered = resp.hovered();
+    let hot = hovered || resp.has_focus();
     let p = ui.painter();
-    let stroke = Stroke::new(1.0_f32, if hot { theme.accent } else { theme.border });
+    let stroke = Stroke::new(1.0_f32, if hovered { theme.error } else { theme.border });
     p.rect(rect, 4.0, theme.raised, stroke, egui::StrokeKind::Middle);
     p.galley(pos2(rect.left() + 6.0, rect.center().y - key.size().y / 2.0), key, theme.text);
     let divider = rect.right() - 6.0 - CROSS - 6.0 - 0.5;
     p.vline(divider, rect.y_range().shrink(4.0), Stroke::new(1.0_f32, theme.border));
     // × as two strokes, centered exactly (a glyph sits by its font's metrics).
     let c = pos2(rect.right() - 6.0 - CROSS / 2.0, rect.center().y);
-    let ink = Stroke::new(1.1_f32, if hot { theme.accent } else { theme.disabled });
+    let ink = Stroke::new(1.1_f32, if hot { theme.error } else { theme.disabled });
     let d = CROSS / 2.0;
     p.line_segment([c + vec2(-d, -d), c + vec2(d, d)], ink);
     p.line_segment([c + vec2(-d, d), c + vec2(d, -d)], ink);
