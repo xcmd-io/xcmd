@@ -854,7 +854,6 @@ impl Viewer {
         let archive = self.packed.as_ref().is_some_and(Packed::is_archive);
         if archive {
             self.archive_request = true;
-            self.ctx.request_repaint();
         }
         archive
     }
@@ -1967,6 +1966,11 @@ impl Viewer {
         self.menu_node = None;
         self.promote(ui.ctx());
         self.finish_copy(ui.ctx());
+        // Enter on an archive: the app opens it next frame. (Not asked for
+        // where keys are handled: egui's input is locked there.)
+        if self.archive_request {
+            ui.ctx().request_repaint();
+        }
         let outer = ui.available_rect_before_wrap();
         ui.allocate_rect(outer, Sense::hover());
         let over = ui.rect_contains_pointer(outer);

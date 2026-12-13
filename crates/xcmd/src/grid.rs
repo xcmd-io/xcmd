@@ -667,10 +667,7 @@ impl Grid {
             Key::Escape if self.stop() => self.message = Some("Stopped reading".into()),
             Key::Escape => return Some(Some(Action::Close)),
             Key::F3 if m.shift => self.toggle_cell_pane(ctx, true),
-            Key::F3 => {
-                self.view_cell_in_window();
-                ctx.request_repaint();
-            }
+            Key::F3 => self.view_cell_in_window(),
             Key::Tab if self.pane.is_some() => {
                 if let Some(pane) = &mut self.pane {
                     pane.focused = true;
@@ -792,6 +789,11 @@ impl Grid {
     fn rows_ui(&mut self, ui: &mut Ui, theme: &Theme, focused: bool) {
         self.poll();
         self.follow_cell();
+        // A cell for a window: the app opens it next frame. (Not asked for
+        // where keys are handled: egui's input is locked there.)
+        if self.cell_window.is_some() {
+            ui.ctx().request_repaint();
+        }
         let font = FontId::proportional(13.0);
         let row_h = (ui.fonts_mut(|f| f.row_height(&font)) + 8.0).ceil();
         let full = ui.available_rect_before_wrap();
@@ -1232,22 +1234,48 @@ impl GridWindow {
         let shown = self.win.show(ctx, env, |ui, _own_window| {
             // Its keys: its own window's, or (drawn inside the main window)
             // the main window's, which then leaves them to it.
+            // (Handled outside egui's lock on the input: a key may copy,
+            // or ask for a repaint, which take it too.)
             let mut close = false;
             let ctx = ui.ctx().clone();
-            ui.input_mut(|i| {
-                i.events.retain(|e| match grid.input(&ctx, e, true) {
+            let events = ui.input(|i| i.events.clone());
+            let used: Vec<bool> = events
+                .iter()
+                .map(|e| match grid.input(&ctx, e, true) {
                     Some(action) => {
                         close |= action == Some(Action::Close);
-                        false
+                        true
                     }
-                    None => true,
+                    None => false,
                 })
-            });
+                .collect();
+            take_events(ui.ctx(), &events, &used);
             close |= grid.show(ui, Look { theme, focused: true, in_window: true, attached: None, joined: false }).contains(&Action::Close);
             close
         });
         !(shown.close_requested || shown.inner.unwrap_or(false))
     }
+}
+
+/// Takes the events `used` (of `events`, this frame's as they were) out of
+/// the input, so nothing else gets them.
+pub fn take_events(ctx: &egui::Context, events: &[Event], used: &[bool]) {
+    if !used.contains(&true) {
+        return;
+    }
+    ctx.input_mut(|i| {
+        let mut n = 0;
+        i.events.retain(|e| {
+            // (The same events, in the same order, unless something else
+            // took some meanwhile: then by what they are.)
+            let at = (n..events.len()).find(|&k| events[k] == *e);
+            let keep = at.is_none_or(|k| !used[k]);
+            if let Some(k) = at {
+                n = k + 1;
+            }
+            keep
+        });
+    });
 }
 
 impl Drop for Grid {

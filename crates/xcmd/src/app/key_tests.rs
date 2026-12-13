@@ -5306,3 +5306,62 @@ fn enter_on_an_archive_in_the_viewer_opens_it_as_a_folder() {
     assert!(panel.mounted, "opened as a folder");
     assert!(panel.listing.row_by_name("hello.txt").is_some());
 }
+
+#[test]
+fn f3_on_a_cell_opens_it_in_a_viewer_window_and_the_app_goes_on() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("rows")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    app.navigate(0, "/db/Tables".into(), None);
+    finish_requests(&mut app);
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("dbo.T").unwrap() + usize::from(panel.has_up());
+    app.view_command(&ctx);
+    let theme = app.theme.clone();
+    let frame = |app: &mut XcmdApp, events: Vec<egui::Event>| {
+        let started = Instant::now();
+        ctx.run_ui(
+            egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))), events, ..Default::default() },
+            |_| {
+                app.show_viewers(&ctx, &theme);
+                app.show_grids(&ctx, &theme);
+            },
+        )
+        .drop_without_applying_deltas();
+        assert!(started.elapsed() < Duration::from_secs(5), "a frame took {:?}", started.elapsed());
+    };
+    let key = |key, shift| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: if shift { Modifiers::SHIFT } else { Modifiers::NONE } };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.grids[0].grid.row(0).is_none() {
+        frame(&mut app, vec![]);
+        assert!(Instant::now() < deadline, "no rows");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Copying (keys are handled while egui's input is locked).
+    frame(&mut app, vec![egui::Event::Copy]);
+    frame(&mut app, vec![egui::Event::Key { key: egui::Key::C, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }]);
+    // A cell cut short (read whole), shown below the rows, then F3.
+    app.grids[0].grid.move_to(7, 1, false);
+    frame(&mut app, vec![key(egui::Key::F3, true)]);
+    for _ in 0..20 {
+        frame(&mut app, vec![]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.grids[0].grid.cell_shown().is_some());
+    frame(&mut app, vec![key(egui::Key::F3, false)]);
+    for _ in 0..20 {
+        frame(&mut app, vec![]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.viewers.len(), 1, "a viewer window");
+    assert!(app.grids[0].grid.cell_shown().is_none());
+    // And again, without the cell's viewer open.
+    app.grids[0].grid.move_to(3, 1, false);
+    frame(&mut app, vec![key(egui::Key::F3, false)]);
+    for _ in 0..20 {
+        frame(&mut app, vec![]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.viewers.len(), 2);
+}

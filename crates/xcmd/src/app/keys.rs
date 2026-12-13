@@ -237,21 +237,27 @@ impl XcmdApp {
         if self.viewer_focus {
             let mut actions = Vec::new();
             if let Some(pane) = &mut self.pane {
-                ctx.input_mut(|i| {
-                    // Ctrl+C copies the viewer's selection, not files;
-                    // text typed goes to its search field, if open.
-                    let mut input = |e: &egui::Event| match &mut pane.grid {
-                        Some(grid) => grid.input(ctx, e, false),
-                        None => pane.viewer.input(e, false),
-                    };
-                    i.events.retain(|e| match input(e) {
-                        Some(a) => {
-                            actions.extend(a);
-                            false
+                // Ctrl+C copies the viewer's selection, not files; text
+                // typed goes to its search field, if open. (Handled outside
+                // egui's lock on the input: a key may copy, which takes it.)
+                let events = ctx.input(|i| i.events.clone());
+                let used: Vec<bool> = events
+                    .iter()
+                    .map(|e| {
+                        let used = match &mut pane.grid {
+                            Some(grid) => grid.input(ctx, e, false),
+                            None => pane.viewer.input(e, false),
+                        };
+                        match used {
+                            Some(a) => {
+                                actions.extend(a);
+                                true
+                            }
+                            None => matches!(e, egui::Event::Text(_) | egui::Event::Paste(_)),
                         }
-                        None => !matches!(e, egui::Event::Text(_) | egui::Event::Paste(_)),
                     })
-                });
+                    .collect();
+                crate::grid::take_events(ctx, &events, &used);
             }
             for a in actions {
                 self.mouse_mode = false;
