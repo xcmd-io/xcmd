@@ -89,7 +89,7 @@ The plugin may send `progress` while initializing before its response:
 | root_columns | Optional columns of the top level (`""`: drives, saved connections, profiles) when they differ from `columns`; same form. Omitted or empty: the top level shows `columns` |
 | root_item_icon | Optional icon of the top level's items (saved connections); see layouts below |
 | layouts  | Optional other sets of columns, for folders whose `location` names them (a database's tables, a table's columns); see below |
-| ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for revision-conditional writes, `write_compare` for byte-conditional writes, `container_rewrite` for rewriting a mounted container, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `renames` for renaming many items in one request, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots`, `reorder` if it keeps the order the user gives its top level's items, `shell`, `size`, `size_subfolders` if `size` can also report subfolders' totals, `mtime` for setting modification times, `props` and `set_props` for reading and changing the properties it declares in `props`, and `principals` for listing users and groups |
+| ops      | Optional operations the plugin implements: `read` for viewing remote files, `write` for revision-conditional writes, `write_compare` for byte-conditional writes, `container_rewrite` for rewriting a mounted container, `remove_if_revision` for conditional file removal and empty-folder removal, `mkdir`, `rename`, `renames` for renaming many items in one request, `symlink` and `hardlink` for creating symbolic and hard links with `link`, `delete`, `trash` if `delete` can move items to the trash, `copy`, `move`, `roots`, `reorder` if it keeps the order the user gives its top level's items, `shell`, `size`, `size_subfolders` if `size` can also report subfolders' totals, `mtime` for setting modification times, `props` and `set_props` for reading and changing the properties it declares in `props`, and `principals` for listing users and groups |
 | names    | Which names it accepts for new and renamed items (see below)    |
 | local    | `true`: its paths are paths in this computer's file system (default `false`). xcmd then opens and edits files in place, with the system's default app or the editor, and lets items be dragged into other programs. Files of other plugins are opened and edited in temporary copies (see [How xcmd uses the protocol](#how-xcmd-uses-the-protocol)) |
 | container | Optional container-provider identification rules (see below). Absent for ordinary filesystem plugins. |
@@ -909,6 +909,33 @@ If the whole path already exists the answer is an `exists` error. (xcmd then
 puts the cursor on that folder.) A file in the way of a level is `exists`
 too.
 
+### `link` — create a symbolic or hard link
+
+```json
+{"id":14,"op":"link","path":"/home/me/bin","name":"tool","target":"/opt/tool/tool"}
+{"id":15,"op":"link","path":"C:\\Backup","name":"notes.txt","target":"C:\\Projects\\notes.txt","hard":true}
+```
+
+Only if the plugin announced `symlink` (symbolic links) or `hardlink`
+(`"hard":true`). Creates in folder `path` a link named `name` (one name,
+checked against the name rules) to `target`. A symbolic link stores
+`target` as given; a relative one is relative to `path`, and it may point to
+nothing (yet). A hard link's `target` (also possibly relative to `path`)
+must be an existing file. It **never replaces** an existing item.
+Responses as for `mkdir`: the new item as `items` (with `"l":true` for a
+symbolic link), then `done` with its `name`.
+
+Errors: `exists` (the name is taken), `invalid_name`, `not_found` (`path`,
+or a hard link's target, is gone), `invalid_path` (a hard link to a folder,
+or across drives), and `not_permitted` when the system refuses (the local
+plugin on Windows without Developer Mode or administrator rights).
+
+xcmd's *Create symbolic link* (`Ctrl+Shift+F5`) and *Create hard link*
+send the full path of the item under the cursor as `target`, and as `path`
+the other panel's folder if it shows a folder of the same plugin, else the
+item's own folder. `exists` and `invalid_name` keep the dialog open to
+change the name; other errors close it.
+
 ### Plugin-owned interactive shells
 
 Announce `"shell"` in the `hello` response's `ops`. During each `list`,
@@ -1166,7 +1193,7 @@ optional and lets xcmd react to the kind of failure:
 | `access_denied` | not allowed to read it      | shows the error, keeps cached rows visible       |
 | `invalid_path`  | not a usable path           | clears the list, shows the error                 |
 | `unsupported`   | unknown operation           | shows the error                                  |
-| `exists`        | `mkdir`/`rename`: the name is taken | keeps the dialog open to change the name (`mkdir` of an existing folder: goes to it) |
+| `exists`        | `mkdir`/`rename`/`link`: the name is taken | keeps the dialog open to change the name (`mkdir` of an existing folder: goes to it) |
 | `invalid_name`  | the name breaks the plugin's rules | keeps the dialog open to change the name |
 | `invalid_value` | `set_props`: a value or property the plugin refuses | shows the error in the Properties window; nothing was changed |
 | `not_permitted` | `set_props`: the change needs rights the user doesn't have | shows the error |
