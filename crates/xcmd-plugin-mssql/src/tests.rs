@@ -124,13 +124,22 @@ fn with_settings<T>(f: impl FnOnce() -> T) -> (T, tempfile_dir::Dir) {
 
 fn with_settings_file<T>(settings: &str, f: impl FnOnce() -> T) -> (T, tempfile_dir::Dir) {
     let dir = tempfile_dir::Dir::new();
-    std::fs::create_dir_all(dir.path().join("xcmd")).unwrap();
-    std::fs::write(dir.path().join("xcmd").join("settings.toml"), settings).unwrap();
     for var in ["APPDATA", "XDG_CONFIG_HOME", "HOME"] {
         std::env::set_var(var, dir.path());
     }
+    // Where the plugin reads it on this system (on macOS, under
+    // Library/Application Support).
+    let file = settings_file();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, settings).unwrap();
     let out = f();
     (out, dir)
+}
+
+/// The settings file, as the plugin finds it (with `with_settings`'s
+/// folder set).
+fn settings_file() -> std::path::PathBuf {
+    xcmd_core::config::config_file().expect("a settings folder")
 }
 
 /// Runs one request through the plugin; its responses.
@@ -363,7 +372,7 @@ fn a_tables_create_script_comes_from_its_parts() {
 #[test]
 fn saved_connections_are_reordered_renamed_and_deleted_at_the_top_only() {
     let _lock = xcmd_plugin_kit::capture_lock();
-    let ((), dir) = with_settings(|| {
+    let ((), _dir) = with_settings(|| {
         let (responses, _) = ask(Fake::default(), Request::Reorder { id: 1, path: String::new(), names: vec!["prod".into(), "Test".into()] });
         assert!(error(&responses).is_none(), "{responses:?}");
         let (responses, _) = ask(Fake::default(), Request::Rename { id: 2, path: String::new(), name: "Test".into(), to: "Local".into() });
@@ -374,7 +383,7 @@ fn saved_connections_are_reordered_renamed_and_deleted_at_the_top_only() {
         let (responses, _) = ask(Fake::default(), Request::Rename { id: 3, path: "/prod".into(), name: "Sales".into(), to: "X".into() });
         assert_eq!(error(&responses).unwrap().0.as_deref(), Some(code::UNSUPPORTED));
     });
-    let saved = std::fs::read_to_string(dir.path().join("xcmd").join("settings.toml")).unwrap();
+    let saved = std::fs::read_to_string(settings_file()).unwrap();
     assert!(saved.contains("[plugin.mssql.connections.Local]") && saved.contains("order = [\"prod\", \"Local\"]"), "{saved}");
 }
 
