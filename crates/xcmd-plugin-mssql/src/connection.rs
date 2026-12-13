@@ -103,6 +103,58 @@ pub struct Address {
     pub host: String,
     pub instance: Option<String>,
     pub port: Option<u16>,
+    /// How to reach it, as the server says (`tcp:`, `np:`) or else any.
+    pub transport: Transport,
+}
+
+/// How a server is reached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Transport {
+    /// This computer's servers by their local named pipe first (on
+    /// Windows; it works where TCP/IP is off, as for a new SQL Server
+    /// Express), then TCP; others by TCP.
+    Any,
+    /// `tcp:`: TCP only.
+    Tcp,
+    /// `np:`: this named pipe only (Windows).
+    Pipe(String),
+}
+
+/// A way to try, in order (see [`Address::routes`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Route {
+    Pipe(String),
+    Tcp,
+}
+
+/// The pipe of instance `instance` (None: the default one) on `host`
+/// (`.`: this computer): `\\.\pipe\sql\query`, `\\.\pipe\MSSQL$NAME\sql\query`.
+pub fn pipe_path(host: &str, instance: Option<&str>) -> String {
+    match instance {
+        None => format!(r"\\{host}\pipe\sql\query"),
+        Some(instance) => format!(r"\\{host}\pipe\MSSQL${instance}\sql\query"),
+    }
+}
+
+impl Address {
+    /// Whether it names this computer (`computer`: its name).
+    pub fn is_local(&self, computer: &str) -> bool {
+        let h = self.host.as_str();
+        h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1" || (!computer.is_empty() && h.eq_ignore_ascii_case(computer))
+    }
+
+    /// The ways to try, in order: on Windows (`windows`) a local server's
+    /// named pipe, then TCP; `np:` its pipe; `tcp:` and other servers TCP.
+    pub fn routes(&self, windows: bool, computer: &str) -> Vec<Route> {
+        match &self.transport {
+            Transport::Tcp => vec![Route::Tcp],
+            Transport::Pipe(path) => vec![Route::Pipe(path.clone())],
+            Transport::Any if windows && self.port.is_none() && self.is_local(computer) => {
+                vec![Route::Pipe(pipe_path(".", self.instance.as_deref())), Route::Tcp]
+            }
+            Transport::Any => vec![Route::Tcp],
+        }
+    }
 }
 
 impl Connection {
@@ -131,8 +183,12 @@ impl Connection {
             Failure::new(code::INVALID_VALUE, "Enter the server as host, host\\instance or host,port (for example db.example.com,1433)")
         };
         let text = self.server.trim();
-        // `tcp:` as connection strings write it.
-        let text = text.strip_prefix("tcp:").unwrap_or(text);
+        // `np:` and `tcp:`, as SSMS and connection strings write them.
+        let lower = text.to_ascii_lowercase();
+        if lower.starts_with("np:") {
+            return named_pipe(&text[3..]);
+        }
+        let (text, transport) = if lower.starts_with("tcp:") { (&text[4..], Transport::Tcp) } else { (text, Transport::Any) };
         let (rest, port) = match text.rsplit_once(',') {
             Some((rest, port)) => (rest, Some(port.trim().parse::<u16>().ok().filter(|&p| p > 0).ok_or_else(invalid)?)),
             None => (text, None),
@@ -146,7 +202,7 @@ impl Connection {
         if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) || instance.is_some_and(str::is_empty) {
             return Err(invalid());
         }
-        Ok(Address { host: host.to_owned(), instance: instance.map(str::to_owned), port })
+        Ok(Address { host: host.to_owned(), instance: instance.map(str::to_owned), port, transport })
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -171,6 +227,35 @@ impl Connection {
             SignIn::Sql(user) => user,
         }
     }
+}
+
+/// What follows `np:`: a pipe's path (`\\server\pipe\…`), or a server as
+/// usual (`.\SQLEXPRESS`), whose instance's usual pipe it means.
+fn named_pipe(text: &str) -> Result<Address> {
+    let invalid = || Failure::new(code::INVALID_VALUE, "After np: enter a pipe (\\\\server\\pipe\\sql\\query) or a server (.\\SQLEXPRESS)");
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix(r"\\") {
+        let host = rest.split('\\').next().unwrap_or_default();
+        if host.is_empty() || !rest[host.len()..].to_ascii_lowercase().starts_with(r"\pipe\") {
+            return Err(invalid());
+        }
+        let host = if host == "." { "localhost" } else { host };
+        return Ok(Address { host: host.to_owned(), instance: None, port: None, transport: Transport::Pipe(text.to_owned()) });
+    }
+    if text.contains(',') {
+        return Err(invalid());
+    }
+    let (host, instance) = match text.split_once('\\') {
+        Some((host, instance)) => (host.trim(), Some(instance.trim()).filter(|i| !i.is_empty())),
+        None => (text, None),
+    };
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(invalid());
+    }
+    let local = host == "." || host.eq_ignore_ascii_case("(local)") || host.eq_ignore_ascii_case("localhost");
+    let path = pipe_path(if local { "." } else { host }, instance);
+    let host = if local { "localhost" } else { host };
+    Ok(Address { host: host.to_owned(), instance: instance.map(str::to_owned), port: None, transport: Transport::Pipe(path) })
 }
 
 /// The saved connections, checked.
@@ -296,16 +381,41 @@ mod tests {
     #[test]
     fn servers_as_ssms_takes_them() {
         let address = |s: &str| Connection::new(s, "", "").address();
-        let a = |host: &str, instance: Option<&str>, port: Option<u16>| Address { host: host.into(), instance: instance.map(Into::into), port };
+        let a = |host: &str, instance: Option<&str>, port: Option<u16>| Address {
+            host: host.into(),
+            instance: instance.map(Into::into),
+            port,
+            transport: Transport::Any,
+        };
         assert_eq!(address("db.example.com").unwrap(), a("db.example.com", None, None));
         assert_eq!(address(r"db\SQLEXPRESS").unwrap(), a("db", Some("SQLEXPRESS"), None));
         assert_eq!(address("db,14330").unwrap(), a("db", None, Some(14330)));
-        assert_eq!(address(r"tcp:db\inst,1500").unwrap(), a("db", Some("inst"), Some(1500)));
+        assert_eq!(address(r"tcp:db\inst,1500").unwrap(), Address { transport: Transport::Tcp, ..a("db", Some("inst"), Some(1500)) });
         assert_eq!(address(r".\SQLEXPRESS").unwrap(), a("localhost", Some("SQLEXPRESS"), None));
         assert_eq!(address("(local)").unwrap(), a("localhost", None, None));
-        for bad in ["", "db,", "db,0", "db,70000", r"db\", "two words"] {
+        for bad in ["", "db,", "db,0", "db,70000", r"db\", "two words", "np:", "np:db,1433", r"np:\\db\share", "np:two words"] {
             assert!(address(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn local_servers_are_tried_by_their_named_pipe_first_on_windows() {
+        let routes = |s: &str, windows: bool| Connection::new(s, "", "").address().unwrap().routes(windows, "MYPC");
+        let pipe = |p: &str| Route::Pipe(p.to_owned());
+        assert_eq!(routes(r".\SQLEXPRESS", true), [pipe(r"\\.\pipe\MSSQL$SQLEXPRESS\sql\query"), Route::Tcp]);
+        assert_eq!(routes("(local)", true), [pipe(r"\\.\pipe\sql\query"), Route::Tcp]);
+        assert_eq!(routes(r"mypc\Dev", true), [pipe(r"\\.\pipe\MSSQL$Dev\sql\query"), Route::Tcp], "this computer by its name");
+        // A port, another server, tcp:, or not Windows: TCP.
+        assert_eq!(routes("localhost,1433", true), [Route::Tcp]);
+        assert_eq!(routes(r"db\SQLEXPRESS", true), [Route::Tcp]);
+        assert_eq!(routes(r"tcp:.\SQLEXPRESS", true), [Route::Tcp]);
+        assert_eq!(routes(r".\SQLEXPRESS", false), [Route::Tcp]);
+        // np: its pipe only (on any computer, where Windows shares it).
+        assert_eq!(routes(r"np:.\SQLEXPRESS", true), [pipe(r"\\.\pipe\MSSQL$SQLEXPRESS\sql\query")]);
+        assert_eq!(routes(r"np:db", true), [pipe(r"\\db\pipe\sql\query")]);
+        assert_eq!(routes(r"np:\\db\pipe\custom\query", true), [pipe(r"\\db\pipe\custom\query")]);
+        let address = Connection::new(r"NP:\\.\pipe\sql\query", "", "").address().unwrap();
+        assert_eq!(address.host, "localhost");
     }
 
     #[test]

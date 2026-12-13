@@ -1790,8 +1790,16 @@ certificate isn't trusted (often a server's own, self-signed one), you are
 asked once whether to trust that server; the answer is kept with the
 connection. The connection is always encrypted (`encryption = "strict"`
 in its settings for TDS 8, `"optional"` to allow servers that can't).
-SQL Server Express doesn't accept TCP/IP connections until it is turned on
-in SQL Server Configuration Manager.
+
+On Windows a server on this computer (`.`, `(local)`, `localhost` or the
+computer's name, without a port) is reached by its local named pipe first,
+then by TCP: a new SQL Server Express, which accepts neither TCP/IP nor
+remote named pipes, works as installed (as SSMS reaches it by shared
+memory, which isn't documented for other clients). `np:` forces a named
+pipe (`np:.\SQLEXPRESS`, `np:\\server\pipe\sql\query`), `tcp:` forces
+TCP. Elsewhere, and for other servers, it is TCP: SQL Server Express
+accepts TCP/IP connections once that is turned on in SQL Server
+Configuration Manager.
 
 The tree, with columns of its own at each level:
 

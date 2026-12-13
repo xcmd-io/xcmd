@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, SqlBrowser};
 use tokio::net::TcpStream;
-use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use xcmd_plugin_kit::{Failure, Job, Result};
 use xcmd_protocol::code;
 use zeroize::Zeroizing;
@@ -15,10 +14,11 @@ use zeroize::Zeroizing;
 use futures_util::StreamExt;
 
 use crate::catalog::{Cell, Query, RowStream, Rows, Server};
-use crate::connection::{self, Connection, Encryption, SignIn};
+use crate::connection::{self, Connection, Encryption, Route, SignIn};
+use crate::link::{self, Link};
 use crate::paths::quote;
 
-type Sql = Client<Compat<TcpStream>>;
+type Sql = Client<Link>;
 
 /// How long connecting may take.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -101,8 +101,28 @@ impl SqlServer {
                 }
             };
             let auth = auth(&sign_in, password.as_deref().map(String::as_str))?;
-            let config = config(&connection, auth, routed.as_ref())?;
-            match open(config, job).await {
+            // A local server by its named pipe, then TCP (see `Address::routes`).
+            let routes = match routed {
+                Some(_) => vec![Route::Tcp],
+                None => connection.address()?.routes(cfg!(windows), &computer_name()),
+            };
+            let mut pipe_failed: Option<String> = None;
+            let mut opened = Err(Opening::Cancelled);
+            for (i, route) in routes.iter().enumerate() {
+                let config = config(&connection, auth.clone(), routed.as_ref(), route)?;
+                opened = open(config, route, job).await;
+                match (&opened, route) {
+                    // Not there (pipes off, another instance's name): next.
+                    // (Its certificate not trusted: there, so asked about.)
+                    (Err(Opening::Failed(error @ tiberius::error::Error::Io { message, .. })), Route::Pipe(path))
+                        if i + 1 < routes.len() && untrusted_certificate(error).is_none() =>
+                    {
+                        pipe_failed = Some(format!("{path}: {message}"));
+                    }
+                    _ => break,
+                }
+            }
+            match opened {
                 Ok(client) => {
                     if let Some(password) = password {
                         if save {
@@ -118,12 +138,13 @@ impl SqlServer {
                     self.passwords.lock().unwrap().remove(&name);
                     problem = Some(format!("Sign-in failed: {}", e.message()));
                 }
-                Err(Opening::Failed(tiberius::error::Error::Tls(message)))
-                    if !connection.trust_server_certificate && message.to_lowercase().contains("certificate") =>
-                {
+                // rustls says so as a TLS error or (from inside the stream)
+                // as an I/O one: "invalid peer certificate: UnknownIssuer".
+                Err(Opening::Failed(ref error)) if !connection.trust_server_certificate && untrusted_certificate(error).is_some() => {
+                    let message = untrusted_certificate(error).unwrap_or_default();
                     connection = connection::ask_trust(&name, &connection, &message, job).await?;
                 }
-                Err(Opening::Failed(error)) => return Err(connect_failure(&connection, error)),
+                Err(Opening::Failed(error)) => return Err(connect_failure(&connection, error, pipe_failed.as_deref())),
             }
         }
     }
@@ -231,13 +252,35 @@ enum Opening {
     Failed(tiberius::error::Error),
 }
 
-/// Opens a TCP connection (finding a named instance's port through SQL
-/// Browser) and signs in.
-async fn open(config: Config, job: &mut Job) -> std::result::Result<Sql, Opening> {
+/// The server's certificate wasn't trusted: why (from rustls, as a TLS or
+/// an I/O error).
+fn untrusted_certificate(error: &tiberius::error::Error) -> Option<String> {
+    let message = match error {
+        tiberius::error::Error::Tls(message) | tiberius::error::Error::Io { message, .. } => message,
+        _ => return None,
+    };
+    let lower = message.to_lowercase();
+    (lower.contains("certificate") && !lower.contains("client certificate")).then(|| message.clone())
+}
+
+/// This computer's name (local servers can be named by it).
+fn computer_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
+/// Opens a connection by `route`, a named pipe or TCP (finding a named
+/// instance's port through SQL Browser), and signs in.
+async fn open(config: Config, route: &Route, job: &mut Job) -> std::result::Result<Sql, Opening> {
     let connect = async {
-        let tcp = TcpStream::connect_named(&config).await?;
-        tcp.set_nodelay(true)?;
-        Client::connect(config, tcp.compat_write()).await
+        let link = match route {
+            Route::Tcp => {
+                let tcp = TcpStream::connect_named(&config).await?;
+                tcp.set_nodelay(true)?;
+                Link::tcp(tcp)
+            }
+            Route::Pipe(path) => link::pipe(path).await?,
+        };
+        Client::connect(config, link).await
     };
     tokio::select! {
         result = tokio::time::timeout(TIMEOUT, connect) => match result {
@@ -251,10 +294,12 @@ async fn open(config: Config, job: &mut Job) -> std::result::Result<Sql, Opening
     }
 }
 
-fn config(connection: &Connection, auth: AuthMethod, routed: Option<&(String, u16)>) -> Result<Config> {
+fn config(connection: &Connection, auth: AuthMethod, routed: Option<&(String, u16)>, route: &Route) -> Result<Config> {
     let address = connection.address()?;
     let mut config = Config::new();
     match routed {
+        // By its pipe: the host names it for TLS, nothing else is needed.
+        _ if matches!(route, Route::Pipe(_)) => config.host(&address.host),
         // Azure SQL sends clients on to another node.
         Some((host, port)) => {
             config.host(host);
@@ -311,6 +356,7 @@ fn integrated() -> Result<AuthMethod> {
     Ok(AuthMethod::Integrated)
 }
 
+
 #[cfg(not(any(windows, feature = "kerberos")))]
 fn integrated() -> Result<AuthMethod> {
     Err(Failure::new(
@@ -320,10 +366,19 @@ Use a SQL Server login instead.",
     ))
 }
 
-/// Why connecting failed, said so that it can be fixed.
-fn connect_failure(connection: &Connection, error: tiberius::error::Error) -> Failure {
-    match &error {
-        tiberius::error::Error::Io { kind: std::io::ErrorKind::ConnectionRefused, .. } => Failure::new(
+/// Why connecting failed, said so that it can be fixed (`pipe_failed`: its
+/// named pipe was tried first, and why it failed).
+fn connect_failure(connection: &Connection, error: tiberius::error::Error, pipe_failed: Option<&str>) -> Failure {
+    match (&error, pipe_failed) {
+        (tiberius::error::Error::Io { message, .. }, Some(pipe)) => Failure::new(
+            "connect",
+            format!(
+                "Can't reach {}, neither by its named pipe ({pipe}) nor by TCP ({message}). Is SQL Server running? \
+If it is, turn on Named Pipes or TCP/IP for it in SQL Server Configuration Manager.",
+                connection.server
+            ),
+        ),
+        (tiberius::error::Error::Io { kind: std::io::ErrorKind::ConnectionRefused, .. }, None) => Failure::new(
             "connect",
             format!(
                 "{} refused the connection. Is SQL Server running there, and does it accept TCP/IP connections? \
@@ -331,7 +386,7 @@ fn connect_failure(connection: &Connection, error: tiberius::error::Error) -> Fa
                 connection.server
             ),
         ),
-        tiberius::error::Error::Io { message, .. } => Failure::new("connect", format!("Can't reach {}: {message}", connection.server)),
+        (tiberius::error::Error::Io { message, .. }, None) => Failure::new("connect", format!("Can't reach {}: {message}", connection.server)),
         _ => failure(error),
     }
 }
@@ -348,5 +403,19 @@ fn failure(error: tiberius::error::Error) -> Failure {
             Failure::new(code, format!("{} (SQL Server error {})", e.message(), e.code()))
         }
         error => Failure::new("sql", error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_untrusted_certificate_is_told_apart_from_other_failures() {
+        let io = |message: &str| tiberius::error::Error::Io { kind: std::io::ErrorKind::InvalidData, message: message.into() };
+        assert!(untrusted_certificate(&io("invalid peer certificate: UnknownIssuer")).is_some());
+        assert!(untrusted_certificate(&tiberius::error::Error::Tls("invalid peer certificate: Expired".into())).is_some());
+        assert!(untrusted_certificate(&io("connection refused")).is_none());
+        assert!(untrusted_certificate(&io("the server asked for a client certificate")).is_none());
     }
 }
