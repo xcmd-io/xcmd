@@ -1835,9 +1835,13 @@ then not sorted), **Shift**+click to add a column; drag a header's edge
 to resize it. **Ctrl+End** reads every row and goes to the last (**Esc**
 stops). **Shift** with the arrow keys selects; **Ctrl+C** copies the
 selection as tab-separated text, **Ctrl+Shift+C** with the column names.
-Long values (`nvarchar(max)`, `xml`, binary) are cut short in the grid;
-**Enter** shows one whole, read by the row's primary key (or another
-unique index). Reading takes no shared locks where the database allows it:
+Long values (`nvarchar(max)`, `xml`, binary) are cut short in the grid.
+**Shift+F3** (or **Enter**, or a double-click) shows the cursor's cell
+whole in the standard viewer below the rows, following the cursor: text
+with search and highlighting, hex, or a picture if it is one; **F3**
+opens it in a viewer window. Values cut short are read whole by the row's
+primary key (or another unique index). **Tab** goes between the rows and
+the cell's viewer, and its top edge can be dragged. Reading takes no shared locks where the database allows it:
 with read-committed snapshot on it reads as usual, else with snapshot
 isolation if allowed, else uncommitted data (the footer then says *Dirty
 read*). Set `grid_isolation = "read_committed"` on a connection to read

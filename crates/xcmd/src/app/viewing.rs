@@ -365,6 +365,12 @@ impl XcmdApp {
 
     /// Draws the grid windows; closes those that were closed.
     pub(super) fn show_grids(&mut self, ctx: &egui::Context, theme: &Theme) {
+        // Cells to view in windows of their own (F3 in a grid).
+        let mut cells: Vec<viewer::Target> = self.grids.iter_mut().filter_map(|w| w.grid.take_cell_window()).collect();
+        cells.extend(self.pane.as_mut().and_then(|p| p.grid.as_mut()).and_then(|g| g.take_cell_window()));
+        for target in cells {
+            self.open_viewer_window(ctx, target);
+        }
         if self.grids.is_empty() {
             return;
         }

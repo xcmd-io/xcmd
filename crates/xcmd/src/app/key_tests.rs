@@ -2224,10 +2224,24 @@ fn f3_on_a_table_opens_its_rows_in_a_grid() {
     grid.move_to(2, 0, false);
     grid.move_to(3, 2, true);
     assert_eq!(grid.copy(true), ("Id\tName\tBlob\n2\tn2\t\n3\tn3\t\n".to_owned(), 0));
-    // A value cut short is read whole.
+    // Enter: the cursor's cell in the viewer below the rows, read whole
+    // if it was cut short; it follows the cursor.
+    let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
     grid.move_to(7, 1, false);
-    grid.show_cell();
+    assert_eq!(grid.input(&ctx, &enter, true), Some(None));
     wait(grid, "the whole value", &|g| !g.busy());
+    let file = |target: Option<viewer::Target>| match target {
+        Some(viewer::Target::File { path, name }) => (std::fs::read_to_string(path).unwrap(), name),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(file(grid.cell_shown()), ("the whole value of row 7".to_owned(), "dbo.T · Name · row 8".to_owned()));
+    grid.move_to(3, 1, false);
+    grid.poll_cell();
+    assert_eq!(file(grid.cell_shown()).0, "n3");
+    // F3: in a window of its own (the app opens it).
+    let f3 = egui::Event::Key { key: egui::Key::F3, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    assert_eq!(grid.input(&ctx, &f3, true), Some(None));
+    assert_eq!(file(grid.take_cell_window()).0, "n3");
     // Sorting opens it again, sorted on the plugin's side.
     grid.sort_by(0, false);
     wait(grid, "sorted", &|g| g.schema.as_ref().is_some_and(|s| s.note.as_deref() == Some("Id asc")));
@@ -2279,7 +2293,8 @@ fn shift_f3_on_a_table_shows_its_rows_in_the_quick_view() {
     panel.cursor = panel.listing.position_of("dbo.T").unwrap() + usize::from(panel.has_up());
     assert!(app.follow_cursor());
     assert!(!app.follow_cursor(), "the same table: not opened again");
-    // In the pane, keys as in the viewer's: F3 opens it in a window, as it is.
+    // In the pane: Tab goes back to the list; Shift+F3 shows the cursor's
+    // cell below the rows (Esc closes that first).
     let grid = app.pane.as_mut().unwrap().grid.as_mut().unwrap();
     let theme = crate::theme::Theme::light();
     let output = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 400.0))), ..Default::default() }, |ui| {
@@ -2290,8 +2305,11 @@ fn shift_f3_on_a_table_shows_its_rows_in_the_quick_view() {
     assert!(shown, "its name in the header");
     let key = |key, shift| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: if shift { Modifiers::SHIFT } else { Modifiers::NONE } };
     assert_eq!(grid.input(&ctx, &key(egui::Key::Tab, false), false), Some(Some(viewer::Action::ToList)));
-    assert_eq!(grid.input(&ctx, &key(egui::Key::F3, true), false), Some(Some(viewer::Action::Close)));
-    assert_eq!(grid.input(&ctx, &key(egui::Key::F3, false), false), Some(Some(viewer::Action::PopOut)));
+    assert_eq!(grid.input(&ctx, &key(egui::Key::F3, true), false), Some(None));
+    assert!(grid.cell_shown().is_some());
+    assert_eq!(grid.input(&ctx, &key(egui::Key::Escape, false), false), Some(None));
+    assert!(grid.cell_shown().is_none());
+    // Its ⧉ button: the grid in a window, as it is.
     app.pane_action(&ctx, viewer::Action::PopOut);
     assert!(app.pane.is_none());
     assert_eq!(app.grids.len(), 1);

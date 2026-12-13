@@ -7,10 +7,16 @@
 //! Rows are fetched in pages of [`PAGE`]; only those near what is shown
 //! are kept. Scrolling is by row, not by pixel, so tables with billions of
 //! rows scroll as well as small ones. Clicking a header sorts on the
-//! server (Shift: by more columns); Ctrl+End reads to the end; Enter shows
-//! a value whole; Ctrl+C copies the selection as tab-separated text.
+//! server (Shift: by more columns); Ctrl+End reads to the end; Ctrl+C
+//! copies the selection as tab-separated text.
+//!
+//! A cell's whole value is shown in the standard viewer: below the rows
+//! (Shift+F3 or Enter, following the cursor) or in a window (F3). It is
+//! written to a file of its own for that (see [`CellFiles`]).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +26,7 @@ use xcmd_protocol::{GridColumn, Request, Response, RowValue, SortKey};
 
 use crate::dialog::{DialogWindow, WindowEnv};
 use crate::theme::Theme;
-use crate::viewer::{cross, header_button, pop_out_icon, Action, Ak, Look};
+use crate::viewer::{cross, header_button, pop_out_icon, Action, Ak, Look, Target, Viewer};
 
 /// Rows per fetch.
 pub const PAGE: u64 = 200;
@@ -33,7 +39,10 @@ const TITLE_H: f32 = 38.0;
 const HEADER_H: f32 = 24.0;
 const FOOTER_H: f32 = 24.0;
 const BAR: f32 = 12.0;
-const PANE_H: f32 = 170.0;
+/// The share of the height the cell's viewer takes at first, and the
+/// least room either part keeps.
+const PANE_SHARE: f32 = 0.45;
+const PANE_MIN: f32 = 80.0;
 /// Characters of a value shown in a cell.
 const SHOWN: usize = 300;
 
@@ -56,13 +65,67 @@ pub struct Status {
     pub reopened: bool,
 }
 
-/// A value shown whole, below the grid (Enter).
+/// The cursor's cell in the viewer, below the rows (Shift+F3, Enter).
 struct CellPane {
-    row: u64,
-    column: usize,
-    text: Option<String>,
-    note: Option<String>,
-    replies: Option<Replies>,
+    viewer: Viewer,
+    /// The cell shown, or being read to be shown (None: none yet, or the
+    /// rows were read again).
+    at: Option<(u64, usize)>,
+    /// Its whole value, being read.
+    fetch: Option<Replies>,
+    /// The file it is shown from, removed when another is shown.
+    file: Option<PathBuf>,
+    /// It has the keyboard (not the rows).
+    focused: bool,
+    /// The share of the height it takes.
+    share: f32,
+}
+
+/// What a cell holds, to be viewed.
+enum Content {
+    /// Its bytes (a text's in UTF-8), and a note for the title.
+    Bytes(Vec<u8>, Option<&'static str>),
+    Null,
+    /// Being read whole.
+    Fetch(Replies),
+    /// Its row isn't read yet.
+    Missing,
+}
+
+/// Where cells' values are written to be viewed: a folder for the
+/// process, removed when the app holding the [`CellFiles`] ends.
+fn cells_root() -> PathBuf {
+    std::env::temp_dir().join(format!("xcmd-cells-{}", std::process::id()))
+}
+
+/// Removes the files of cells viewed when dropped (the app holds one).
+#[derive(Default)]
+pub struct CellFiles;
+
+impl Drop for CellFiles {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(cells_root());
+    }
+}
+
+/// Writes a cell's value to a file of its own.
+fn write_cell(bytes: &[u8]) -> std::io::Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let root = cells_root();
+    std::fs::create_dir_all(&root)?;
+    let path = root.join(format!("cell-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+    std::fs::write(&path, bytes)?;
+    Ok(path)
+}
+
+/// Bytes from hex digits (`0x` first or not); what isn't a pair of hex
+/// digits ends them.
+fn unhex(text: &str) -> Vec<u8> {
+    let digits = text.trim().strip_prefix("0x").or_else(|| text.trim().strip_prefix("0X")).unwrap_or(text.trim()).as_bytes();
+    digits
+        .chunks(2)
+        .map_while(|pair| std::str::from_utf8(pair).ok().and_then(|p| u8::from_str_radix(p, 16).ok()).filter(|_| pair.len() == 2))
+        .collect()
 }
 
 pub struct Grid {
@@ -94,6 +157,10 @@ pub struct Grid {
     /// the user), so they stay as they are.
     fitted: bool,
     pane: Option<CellPane>,
+    /// A cell's value being read to be viewed in a window (F3), and the
+    /// viewer's target once it is: the app opens the window.
+    window_fetch: Option<(u64, usize, Replies)>,
+    cell_window: Option<Target>,
     /// Rows that fit (as last drawn).
     fit: u64,
     /// Rows of wheel scrolling not yet whole.
@@ -126,6 +193,8 @@ impl Grid {
             widths: Vec::new(),
             fitted: false,
             pane: None,
+            window_fetch: None,
+            cell_window: None,
             fit: 20,
             wheel: 0.0,
             resizing: None,
@@ -144,7 +213,12 @@ impl Grid {
         self.pages.clear();
         self.status = Status::default();
         self.error = None;
-        self.pane = None;
+        // The rows are read again: the cell's viewer reads its cell again.
+        if let Some(pane) = &mut self.pane {
+            pane.at = None;
+            pane.fetch = None;
+        }
+        self.window_fetch = None;
         self.open_id = self.host.next_id();
         let request = Request::RowsOpen { id: self.open_id, path: self.path.clone(), sort: self.sort.clone() };
         match self.host.request(&request) {
@@ -221,23 +295,21 @@ impl Grid {
             self.move_to(self.status.read.saturating_sub(1), self.cursor.1, false);
             changed = true;
         }
-        if let Some(pane) = &mut self.pane {
-            if let Some(replies) = &mut pane.replies {
-                while let Some(response) = next(replies) {
-                    changed = true;
-                    match response {
-                        Response::CellValue { text, binary, cut, .. } => {
-                            pane.note = cut.then(|| "Cut short: longer than can be shown".to_owned()).or(binary.then(|| "Binary, as hex".to_owned()));
-                            pane.text = Some(text);
-                        }
-                        Response::Error { message, .. } => pane.note = Some(message),
-                        _ => {}
-                    }
-                    if pane.text.is_some() || pane.note.is_some() {
-                        pane.replies = None;
-                        break;
-                    }
-                }
+        let fetched = self.pane.as_mut().and_then(|p| Some((p.at?, Self::fetched(p.fetch.as_mut()?)?)));
+        if let Some(((row, column), content)) = fetched {
+            changed = true;
+            let target = self.cell_target(row, column, content);
+            if let Some(pane) = &mut self.pane {
+                pane.fetch = None;
+                Self::show_in_pane(pane, target);
+            }
+        }
+        if let Some((row, column, replies)) = &mut self.window_fetch {
+            if let Some(content) = Self::fetched(replies) {
+                changed = true;
+                let (row, column) = (*row, *column);
+                self.window_fetch = None;
+                self.cell_window = Some(self.cell_target(row, column, content));
             }
         }
         changed
@@ -245,7 +317,11 @@ impl Grid {
 
     /// Something is still coming (repaint until it is).
     pub fn busy(&self) -> bool {
-        !self.fetching.is_empty() || self.to_end.is_some() || self.pane.as_ref().is_some_and(|p| p.replies.is_some()) || self.schema.is_none()
+        !self.fetching.is_empty()
+            || self.to_end.is_some()
+            || self.pane.as_ref().is_some_and(|p| p.fetch.is_some())
+            || self.window_fetch.is_some()
+            || self.schema.is_none()
     }
 
     /// Rows there are, as far as known: all read, or about as many as the
@@ -394,38 +470,193 @@ impl Grid {
         (out, missing)
     }
 
-    /// Enter: the cursor's value whole, below the grid (asked of the
-    /// plugin if it was cut short).
-    pub fn show_cell(&mut self) {
-        let (row, column) = self.cursor;
-        let Some(value) = self.row(row).and_then(|r| r.get(column)).cloned() else { return };
-        let mut pane = CellPane { row, column, text: None, note: None, replies: None };
+    /// A cell's value whole, as the plugin sent it: None while it is
+    /// still coming.
+    fn fetched(replies: &mut Replies) -> Option<Content> {
+        while let Ok(response) = replies.recv_timeout(Duration::ZERO) {
+            match response {
+                Response::CellValue { text, binary, cut, .. } => {
+                    let bytes = if binary { unhex(&text) } else { text.into_bytes() };
+                    return Some(Content::Bytes(bytes, cut.then_some("cut short: longer than can be shown")));
+                }
+                Response::Error { message, .. } => {
+                    return Some(Content::Bytes(message.into_bytes(), Some("couldn't be read")));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// What cell (`row`, `column`) holds: from the rows read, or asked of
+    /// the plugin whole if it was cut short.
+    fn content(&self, row: u64, column: usize) -> Content {
+        let Some(schema) = &self.schema else { return Content::Missing };
+        let Some(value) = self.row(row).and_then(|r| r.get(column)).cloned() else { return Content::Missing };
+        let binary = schema.columns.get(column).is_some_and(|c| c.kind == "binary");
+        let bytes = |text: &str| if binary { unhex(text) } else { text.as_bytes().to_vec() };
         match value {
-            RowValue::Cut { text, .. } if self.schema.as_ref().is_some_and(|s| s.cells) => {
+            RowValue::Null => Content::Null,
+            RowValue::Cut { text, .. } if schema.cells => {
                 let id = self.host.next_id();
-                let name = self.schema.as_ref().unwrap().columns[column].name.clone();
+                let name = schema.columns[column].name.clone();
                 match self.host.request(&Request::Cell { id, target: self.open_id, row, column: name }) {
-                    Ok(replies) => pane.replies = Some(replies),
-                    Err(_) => {
-                        pane.text = Some(text);
-                        pane.note = Some("Only its start (the plugin isn't answering)".into());
-                    }
+                    Ok(replies) => Content::Fetch(replies),
+                    Err(_) => Content::Bytes(bytes(&text), Some("only its start: the plugin isn't answering")),
                 }
             }
-            RowValue::Cut { text, .. } => {
-                pane.text = Some(text);
-                pane.note = Some("Only its start: the table has no key to find the row by".into());
-            }
-            value => pane.text = Some(copied(&value)),
+            RowValue::Cut { text, .. } => Content::Bytes(bytes(&text), Some("only its start: the table has no key to read it by")),
+            value => Content::Bytes(bytes(&copied(&value)), None),
         }
-        self.pane = Some(pane);
+    }
+
+    /// What the viewer shows for cell (`row`, `column`) holding `content`
+    /// (bytes, or NULL).
+    fn cell_target(&self, row: u64, column: usize, content: Content) -> Target {
+        let column = self.schema.as_ref().and_then(|s| s.columns.get(column)).map_or("", |c| c.name.as_str());
+        let mut name = format!("{} · {column} · row {}", self.name, row + 1);
+        match content {
+            Content::Bytes(bytes, note) => {
+                if let Some(note) = note {
+                    name = format!("{name} ({note})");
+                }
+                match write_cell(&bytes) {
+                    Ok(path) => Target::File { path: path.to_string_lossy().into_owned(), name },
+                    Err(e) => Target::Note { title: name, text: format!("The value couldn't be written to a file to view: {e}") },
+                }
+            }
+            Content::Null => Target::Note { title: name, text: "NULL".into() },
+            Content::Fetch(_) | Content::Missing => Target::Note { title: name, text: "Reading…".into() },
+        }
+    }
+
+    /// Shows `target` in the cell's viewer; the file of the one before is
+    /// removed.
+    fn show_in_pane(pane: &mut CellPane, target: Target) {
+        let file = match &target {
+            Target::File { path, .. } => Some(PathBuf::from(path)),
+            _ => None,
+        };
+        pane.viewer.follow(target);
+        if let Some(old) = std::mem::replace(&mut pane.file, file) {
+            // Still open on some systems: then it goes with the folder.
+            let _ = std::fs::remove_file(old);
+        }
+    }
+
+    /// The cell's viewer follows the cursor (each frame).
+    fn follow_cell(&mut self) {
+        let Some(pane) = &self.pane else { return };
+        if pane.at == Some(self.cursor) {
+            return;
+        }
+        let (row, column) = self.cursor;
+        let content = self.content(row, column);
+        if matches!(content, Content::Missing) {
+            return;
+        }
+        let pane = self.pane.as_mut().unwrap();
+        pane.at = Some((row, column));
+        pane.fetch = None;
+        match content {
+            Content::Fetch(replies) => pane.fetch = Some(replies),
+            content => {
+                let target = self.cell_target(row, column, content);
+                Self::show_in_pane(self.pane.as_mut().unwrap(), target);
+            }
+        }
+    }
+
+    /// Shift+F3 and Enter: the cursor's cell in the viewer below the rows
+    /// (Shift+F3 again closes it).
+    fn toggle_cell_pane(&mut self, ctx: &egui::Context, toggle: bool) {
+        if self.pane.is_some() {
+            if toggle {
+                self.close_cell_pane();
+            }
+            return;
+        }
+        self.pane = Some(CellPane { viewer: Viewer::new(ctx), at: None, fetch: None, file: None, focused: false, share: PANE_SHARE });
+        self.follow_cell();
+    }
+
+    fn close_cell_pane(&mut self) {
+        if let Some(file) = self.pane.take().and_then(|p| p.file) {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
+    /// F3: the cursor's cell in a viewer window (the app opens it).
+    fn view_cell_in_window(&mut self) {
+        let (row, column) = self.cursor;
+        match self.content(row, column) {
+            Content::Missing => self.message = Some("That row isn't read yet".into()),
+            Content::Fetch(replies) => self.window_fetch = Some((row, column, replies)),
+            content => self.cell_window = Some(self.cell_target(row, column, content)),
+        }
+    }
+
+    /// What the cell's viewer shows (tests).
+    #[cfg(test)]
+    pub fn cell_shown(&self) -> Option<Target> {
+        self.pane.as_ref().map(|p| p.viewer.target().clone())
+    }
+
+    /// The cell's viewer follows the cursor, as drawing does (tests).
+    #[cfg(test)]
+    pub fn poll_cell(&mut self) {
+        self.poll();
+        self.follow_cell();
+    }
+
+    /// A cell to view in a window of its own (F3), once its value is read.
+    pub fn take_cell_window(&mut self) -> Option<Target> {
+        self.cell_window.take()
+    }
+
+    /// What the cell's viewer asks for.
+    fn pane_action(&mut self, action: Action) {
+        match action {
+            Action::Focus => {
+                if let Some(pane) = &mut self.pane {
+                    pane.focused = true;
+                }
+            }
+            Action::ToList => {
+                if let Some(pane) = &mut self.pane {
+                    pane.focused = false;
+                }
+            }
+            Action::Close => self.close_cell_pane(),
+            // Its own copy: the pane's goes when the cursor moves.
+            Action::PopOut => {
+                let target = self.pane.as_ref().map(|p| p.viewer.target().clone());
+                self.cell_window = match target {
+                    Some(Target::File { path, name }) => match std::fs::read(&path).and_then(|b| write_cell(&b)) {
+                        Ok(copy) => Some(Target::File { path: copy.to_string_lossy().into_owned(), name }),
+                        Err(_) => None,
+                    },
+                    other => other,
+                };
+            }
+        }
     }
 
     /// A key for the grid; None if it isn't one (it stays for others),
-    /// Some(action) if it was used. As in the viewer: in a window F3 and
-    /// Esc close it; in the quick view F3 opens it in a window, Shift+F3
-    /// and Esc close it, Tab goes back to the list.
+    /// Some(action) if it was used. Esc closes the cell's viewer, then
+    /// stops reading, then closes the grid; Shift+F3 or Enter show the
+    /// cursor's cell below the rows, F3 in a window; Tab goes between the
+    /// rows and the cell's viewer, then (in the quick view) to the list.
+    /// The cell's viewer, while it has the keyboard, takes the keys first.
     pub fn input(&mut self, ctx: &egui::Context, e: &Event, in_window: bool) -> Option<Option<Action>> {
+        if let Some(pane) = self.pane.as_mut().filter(|p| p.focused) {
+            if let Some(action) = pane.viewer.input(e, false) {
+                if let Some(action) = action {
+                    self.pane_action(action);
+                }
+                return Some(None);
+            }
+        }
         let Event::Key { key, pressed: true, modifiers: m, .. } = e else {
             return match e {
                 Event::Copy => {
@@ -439,11 +670,19 @@ impl Grid {
         let fit = self.fit.max(1);
         let select = m.shift;
         match key {
-            Key::Escape if self.pane.is_some() => self.pane = None,
+            Key::Escape if self.pane.is_some() => self.close_cell_pane(),
             Key::Escape if self.stop() => self.message = Some("Stopped reading".into()),
             Key::Escape => return Some(Some(Action::Close)),
-            Key::F3 if in_window || m.shift => return Some(Some(Action::Close)),
-            Key::F3 => return Some(Some(Action::PopOut)),
+            Key::F3 if m.shift => self.toggle_cell_pane(ctx, true),
+            Key::F3 => {
+                self.view_cell_in_window();
+                ctx.request_repaint();
+            }
+            Key::Tab if self.pane.is_some() => {
+                if let Some(pane) = &mut self.pane {
+                    pane.focused = true;
+                }
+            }
             Key::Tab if !in_window => return Some(Some(Action::ToList)),
             Key::ArrowDown => self.move_to(row + 1, column, select),
             Key::ArrowUp => self.move_to(row.saturating_sub(1), column, select),
@@ -466,7 +705,7 @@ impl Grid {
             }
             Key::Home => self.move_to(row, 0, select),
             Key::End => self.move_to(row, usize::MAX, select),
-            Key::Enter => self.show_cell(),
+            Key::Enter => self.toggle_cell_pane(ctx, false),
             Key::C if m.command => self.copy_to(ctx, m.shift),
             Key::A if m.command => {
                 self.anchor = Some((0, 0));
@@ -559,6 +798,7 @@ impl Grid {
     /// has the keyboard (`focused`); otherwise it is shaded as selected.
     fn rows_ui(&mut self, ui: &mut Ui, theme: &Theme, focused: bool) {
         self.poll();
+        self.follow_cell();
         let font = FontId::proportional(13.0);
         let row_h = (ui.fonts_mut(|f| f.row_height(&font)) + 8.0).ceil();
         let full = ui.available_rect_before_wrap();
@@ -567,7 +807,13 @@ impl Grid {
         // The viewer's background (white in the light theme).
         painter.rect_filled(full, CornerRadius::ZERO, theme.panel);
         let footer = Rect::from_min_max(pos2(full.left(), full.bottom() - FOOTER_H), full.max);
-        let pane_rect = self.pane.as_ref().map(|_| Rect::from_min_max(pos2(full.left(), footer.top() - PANE_H), pos2(full.right(), footer.top())));
+        // The cell's viewer, below the rows, as tall as its share (both
+        // keep some room).
+        let pane_rect = self.pane.as_ref().map(|p| {
+            let room = footer.top() - full.top();
+            let h = (room * p.share).clamp(PANE_MIN.min(room / 2.0), (room - PANE_MIN).max(room / 2.0));
+            Rect::from_min_max(pos2(full.left(), footer.top() - h), pos2(full.right(), footer.top()))
+        });
         let area = Rect::from_min_max(full.min, pos2(full.right(), pane_rect.map_or(footer.top(), |r| r.top())));
         let Some(schema) = self.schema.clone() else {
             let text = self.error.clone().unwrap_or_else(|| "Opening…".into());
@@ -619,6 +865,8 @@ impl Grid {
         }
         // Rows.
         let clip = painter.with_clip_rect(Rect::from_min_max(pos2(area.left(), body.top()), body.max));
+        // The rows have the keyboard, not the cell's viewer below them.
+        let rows_focused = focused && !self.pane.as_ref().is_some_and(|p| p.focused);
         // Cells scrolled to the left go under the row numbers, not over them.
         let cells = painter.with_clip_rect(body.intersect(painter.clip_rect()));
         for i in 0..=self.fit {
@@ -640,10 +888,10 @@ impl Grid {
                 let cell = Rect::from_min_size(pos2(cx, y), vec2(w, row_h));
                 let selected = sel_rows.contains(&r) && sel_cols.contains(&c);
                 let at_cursor = (r, c) == self.cursor;
-                if selected || (at_cursor && !focused) {
+                if selected || (at_cursor && !rows_focused) {
                     cells.rect_filled(cell, CornerRadius::ZERO, theme.selection_inactive);
                 }
-                if at_cursor && focused {
+                if at_cursor && rows_focused {
                     cells.rect_stroke(cell.shrink(0.5), CornerRadius::ZERO, Stroke::new(1.5, theme.accent), StrokeKind::Inside);
                 }
                 let column = &schema.columns[c];
@@ -727,19 +975,24 @@ impl Grid {
         }
         // Clicking a cell puts the cursor on it (Shift: selects to it).
         let body_resp = ui.interact(body, ui.scope_id().with("grid-body"), Sense::click());
+        if body_resp.clicked() || body_resp.double_clicked() {
+            if let Some(pane) = &mut self.pane {
+                pane.focused = false;
+            }
+        }
         if let Some(p) = body_resp.interact_pointer_pos().filter(|_| body_resp.clicked() || body_resp.double_clicked()) {
             let r = self.top + ((p.y - body.top()) / row_h) as u64;
             if let Some(c) = xs.iter().zip(&self.widths).position(|(&cx, &w)| p.x >= cx && p.x < cx + w) {
                 let select = ui.input(|i| i.modifiers.shift);
                 self.move_to(r, c, select);
                 if body_resp.double_clicked() {
-                    self.show_cell();
+                    self.toggle_cell_pane(ui.ctx(), false);
                 }
             }
         }
         self.scrollbars(ui, &painter, area, body, rows, content_w, theme);
         if let Some(rect) = pane_rect {
-            self.pane(ui, rect, theme, &schema);
+            self.cell_pane(ui, rect, theme, focused, footer.top() - full.top());
         }
         self.footer(ui, &painter, footer, theme);
         if self.busy() || !self.status.complete && self.status.read < self.top + self.fit {
@@ -786,26 +1039,24 @@ impl Grid {
         }
     }
 
-    fn pane(&mut self, ui: &mut Ui, rect: Rect, theme: &Theme, schema: &Schema) {
-        let Some(pane) = &self.pane else { return };
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, CornerRadius::ZERO, theme.raised);
-        painter.hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, theme.border));
-        let name = schema.columns.get(pane.column).map_or("", |c| c.name.as_str());
-        let mut title = format!("{name}, row {} — Esc closes", pane.row + 1);
-        if let Some(note) = &pane.note {
-            title = format!("{title} · {note}");
+    /// The cell's viewer in `rect`, under a line that can be dragged to
+    /// share the height (`room`) differently.
+    fn cell_pane(&mut self, ui: &mut Ui, rect: Rect, theme: &Theme, focused: bool, room: f32) {
+        let Some(pane) = &mut self.pane else { return };
+        let line = Rect::from_min_max(pos2(rect.left(), rect.top() - 3.0), pos2(rect.right(), rect.top() + 3.0));
+        let resp = ui.interact(line, ui.scope_id().with("grid-split"), Sense::drag());
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         }
-        painter.text(rect.left_top() + vec2(8.0, 6.0), Align2::LEFT_TOP, title, FontId::proportional(12.0), theme.muted);
-        let mut text: &str = match &pane.text {
-            Some(t) => t,
-            None => "Reading…",
-        };
-        let inner = Rect::from_min_max(rect.min + vec2(8.0, 24.0), rect.max - vec2(8.0, 6.0));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-        egui::ScrollArea::vertical().id_salt("grid-cell").auto_shrink([false, false]).show(&mut child, |ui| {
-            ui.add(egui::TextEdit::multiline(&mut text).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE));
-        });
+        if resp.dragged() {
+            pane.share = (pane.share - resp.drag_delta().y / room.max(1.0)).clamp(0.1, 0.9);
+        }
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        let look = Look { theme, focused: focused && pane.focused, in_window: false, attached: None, joined: false };
+        let actions = pane.viewer.show(&mut child, look);
+        for action in actions {
+            self.pane_action(action);
+        }
     }
 
     fn footer(&mut self, ui: &mut Ui, painter: &egui::Painter, rect: Rect, theme: &Theme) {
@@ -983,12 +1234,22 @@ impl Drop for Grid {
         self.to_end = None;
         self.fetching.clear();
         self.open = None;
+        self.close_cell_pane();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_values_are_read_back_from_hex() {
+        assert_eq!(unhex("0x89504E47"), [0x89, 0x50, 0x4e, 0x47]);
+        assert_eq!(unhex("cafe"), [0xca, 0xfe]);
+        // What isn't hex ends it: the "… (2.4 MB)" of a value cut short.
+        assert_eq!(unhex("0xABC… (2 KB)"), [0xab]);
+        assert_eq!(unhex(""), Vec::<u8>::new());
+    }
 
     #[test]
     fn counts_and_values_as_shown_and_copied() {

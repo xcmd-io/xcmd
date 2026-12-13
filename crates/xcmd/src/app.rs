@@ -954,6 +954,8 @@ pub struct XcmdApp {
     viewers: Vec<ViewerWindow>,
     /// Tables' rows (F3 on a table of a database).
     grids: Vec<crate::grid::GridWindow>,
+    /// Removes the files cells were viewed from, when the app ends.
+    _cell_files: crate::grid::CellFiles,
     /// Two files compared in the panels (Shift+F3 in compare mode): each
     /// where its panel's list was, until it closes.
     diff: Option<viewer::PanelComparison>,
@@ -1263,6 +1265,7 @@ impl XcmdApp {
             viewer_focus: false,
             viewers: Vec::new(),
             grids: Vec::new(),
+            _cell_files: crate::grid::CellFiles,
             diff: None,
             diff_tabs: [true, true],
             terminal: None,
