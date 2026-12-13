@@ -6,11 +6,12 @@ use std::sync::Arc;
 use base64::Engine;
 use sha2::{Digest, Sha256};
 use xcmd_plugin_kit::{send, Failure, Job, Plugin, Result};
-use xcmd_protocol::{code, op, root, root_icon, ColumnDef, Entry, Kind as ItemKind, NameRules, PluginInfo, Request, Response, Root, RootAction, Value, PROTOCOL_VERSION};
+use xcmd_protocol::{code, op, root, root_icon, ColumnDef, Entry, Kind as ItemKind, NameRules, PluginInfo, Request, Response, Root, RootAction, SortKey, Value, PROTOCOL_VERSION};
 
 use crate::catalog::{self, Cell, Query, Rows, Server};
 use crate::connection::{self, Connection, STORE};
 use crate::paths::{self, Kind, ObjName, Part, Place, SCRIPT};
+use crate::rows::{self, Plan, Table};
 use crate::script;
 
 const NEW_CONNECTION: &str = "new-connection";
@@ -32,7 +33,7 @@ pub fn info() -> PluginInfo {
         columns: vec![ColumnDef::new("name", "Name", xcmd_protocol::ColumnType::Name)],
         root_columns: catalog::root_columns(),
         layouts: catalog::layouts(),
-        ops: [op::ROOTS, op::REORDER, op::READ, op::RENAME, op::DELETE].map(String::from).to_vec(),
+        ops: [op::ROOTS, op::REORDER, op::READ, op::RENAME, op::DELETE, op::ROWS].map(String::from).to_vec(),
         names: NameRules::basic("/"),
         local: false,
         container: None,
@@ -146,6 +147,7 @@ impl<S: Server> Mssql<S> {
                 Ok(())
             }
             Request::List { path, base, .. } => self.list(&mut job, &path, base.as_deref()).await,
+            Request::RowsOpen { path, sort, .. } => self.open_rows(job, &path, &sort).await,
             Request::Read { path, offset, length, revision, .. } => self.read(&mut job, &path, offset, length, revision).await,
             _ => Err(Failure::new(code::UNSUPPORTED, "SQL Server can't do that (yet)")),
         }
@@ -237,6 +239,34 @@ impl<S: Server> Mssql<S> {
         location(id, &here, layout);
         send(Response::Items { id, items });
         done(id, Some(here), None);
+        Ok(())
+    }
+
+    /// A table's or view's rows, open until the grid closes (see `rows`).
+    async fn open_rows(&self, mut job: Job, path: &str, sort: &[SortKey]) -> Result<()> {
+        let id = job.id;
+        let not_table = || Failure::new(code::UNSUPPORTED, "Only tables and views can be viewed as tables");
+        let Place::Object { conn, db, kind, name } = Place::parse(path, None)? else { return Err(not_table()) };
+        if !kind.has_parts() {
+            return Err(not_table());
+        }
+        let (conn, connection) = connection::find(&conn)?;
+        let db = self.database(&mut job, &conn, &db).await?;
+        let (object, name) = self.object(&mut job, &conn, &db, kind, &name).await?;
+        let in_db = Some(db.as_str());
+        let columns = self.query(&mut job, &conn, in_db, Query::GridColumns { id: object }).await?;
+        let indexes = self.query(&mut job, &conn, in_db, Query::Part { part: Part::Indexes, id: object }).await?;
+        let plan = Plan::new(name.quoted(), &columns, &indexes);
+        let flags = self.query(&mut job, &conn, in_db, Query::Isolation).await?;
+        let (level, note) = rows::isolation(connection.grid_isolation, &flags);
+        let rows_estimate = match kind {
+            Kind::Tables => self.query(&mut job, &conn, in_db, Query::RowCount { id: object }).await?.first().and_then(|r| r.first()).and_then(Cell::int),
+            _ => None,
+        };
+        let sql = plan.sql(sort, level)?;
+        send(Response::Schema { id, columns: plan.grid(), rows_estimate: rows_estimate.map(|n| n.max(0) as u64), cells: !plan.key.is_empty(), note });
+        rows::serve(&self.server, job, Table { conn, db, plan, sql, idle: rows::idle_close(connection.grid_isolation) }).await?;
+        done(id, None, None);
         Ok(())
     }
 

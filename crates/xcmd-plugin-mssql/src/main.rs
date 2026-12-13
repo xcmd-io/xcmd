@@ -6,6 +6,7 @@ mod catalog;
 mod connection;
 mod paths;
 mod plugin;
+mod rows;
 mod script;
 mod server;
 

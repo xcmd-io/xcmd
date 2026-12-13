@@ -34,6 +34,30 @@ pub struct Connection {
     /// (the console still runs anything). New connections are read-only.
     #[serde(default = "yes")]
     pub read_only: bool,
+    /// How tables' rows are read for viewing (see [`GridIsolation`]).
+    #[serde(default, skip_serializing_if = "GridIsolation::is_default")]
+    pub grid_isolation: GridIsolation,
+}
+
+/// How tables' rows are read for viewing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GridIsolation {
+    /// Without shared locks, which would hold up writers while a grid
+    /// waits: read-committed snapshot if the database has it on, else
+    /// snapshot isolation if it allows it, else READ UNCOMMITTED (a dirty
+    /// read).
+    #[default]
+    Auto,
+    /// READ COMMITTED with locks; a grid left alone closes its query
+    /// sooner.
+    ReadCommitted,
+}
+
+impl GridIsolation {
+    fn is_default(&self) -> bool {
+        *self == GridIsolation::Auto
+    }
 }
 
 fn is_false(b: &bool) -> bool {
@@ -90,6 +114,7 @@ impl Connection {
             encryption: Encryption::default(),
             trust_server_certificate: false,
             read_only: true,
+            grid_isolation: GridIsolation::Auto,
         }
     }
 

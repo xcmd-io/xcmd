@@ -2332,6 +2332,7 @@ pub async fn handle(
         | Request::ContainerBegin { .. } | Request::ContainerCommit { .. }
         | Request::ContainerRead { .. } | Request::ContainerAbort { .. }
         | Request::ShellOpen { .. } | Request::ShellInput { .. } | Request::ShellResize { .. } | Request::ShellCd { .. }
+        | Request::RowsOpen { .. } | Request::RowsFetch { .. } | Request::Cell { .. }
         | Request::SetMtime { .. } | Request::RootAction { .. } | Request::Reorder { .. } | Request::Principals { .. } => Err(Failure::new(
             code::UNSUPPORTED,
             "Operation is not supported",

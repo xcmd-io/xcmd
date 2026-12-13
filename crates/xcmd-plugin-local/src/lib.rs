@@ -208,6 +208,9 @@ pub fn run() {
             Request::RootAction { id, .. } => send(&Response::error(id, code::UNSUPPORTED, "unsupported operation \"root_action\"")),
             // Drives are in the system's order.
             Request::Reorder { id, .. } => send(&Response::error(id, code::UNSUPPORTED, "unsupported operation \"reorder\"")),
+            Request::RowsOpen { id, .. } | Request::RowsFetch { id, .. } | Request::Cell { id, .. } => {
+                send(&Response::error(id, code::UNSUPPORTED, "unsupported operation \"rows\""))
+            }
             Request::Unknown { id, op } => {
                 send(&Response::error(id, code::UNSUPPORTED, format!("unsupported operation {op:?}")))
             }

@@ -1814,6 +1814,24 @@ reordered with `Alt+↑` / `Alt+↓`, renamed with **F2** and removed with
 **F8** (which forgets the password too, unless another connection uses
 it). Nothing in the server can be changed from the panels yet.
 
+**F3 on a table or view** opens its rows in a grid window, at once
+whatever its size: the plugin keeps one query open and reads only as far
+as the grid needs (and 10,000 rows ahead), on a connection of its own.
+Click a column's header to sort by it on the server (again: descending,
+then not sorted), **Shift**+click to add a column; drag a header's edge
+to resize it. **Ctrl+End** reads every row and goes to the last (**Esc**
+stops). **Shift** with the arrow keys selects; **Ctrl+C** copies the
+selection as tab-separated text, **Ctrl+Shift+C** with the column names.
+Long values (`nvarchar(max)`, `xml`, binary) are cut short in the grid;
+**Enter** shows one whole, read by the row's primary key (or another
+unique index). Reading takes no shared locks where the database allows it:
+with read-committed snapshot on it reads as usual, else with snapshot
+isolation if allowed, else uncommitted data (the footer then says *Dirty
+read*). Set `grid_isolation = "read_committed"` on a connection to read
+committed data with locks instead. A query asked nothing for 10 minutes
+(2 with `read_committed`) is closed and run again when more rows are
+needed.
+
 Connections are saved in the settings file:
 
 ```toml

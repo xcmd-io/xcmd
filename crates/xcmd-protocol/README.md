@@ -236,7 +236,9 @@ Like the top level's, a layout's columns are set up by the user apart from
 the others, and have no column sets; xcmd keeps them by `key`, so keep keys
 the same from one version to the next. A `location` naming no layout, or
 one not declared, gets `columns` (or `root_columns` at the top level). The
-key `""` is the top level's and can't be declared as a layout.
+key `""` is the top level's and can't be declared as a layout. A layout
+with `"rows":true` says that the folders listed in its folders can be
+viewed as tables (a database's tables, see [`rows_open`](#rows_open--a-folders-rows-as-a-table)).
 
 Unknown types are shown as text. The name column takes the room the others
 leave, at least 100 points, and can't be hidden; when the columns are wider
@@ -467,6 +469,61 @@ and `folders` as `size`, once the whole of it was read; a subfolder with
 something it couldn't read isn't reported. They come deepest first, before
 the `size` of their named folder. Plugins that don't know `subfolders`
 ignore it.
+
+### `rows_open` — a folder's rows, as a table
+
+Only if the plugin announced `rows`. F3 on a folder listed in a folder of
+a layout with `"rows":true` (a table in a database) opens a grid, which
+sends `rows_open`. Like `shell_open` it stays active, until the grid closes
+(`cancel`); `rows_fetch` and `cell` name it as their `target`.
+
+```json
+{"id":50,"op":"rows_open","path":"/prod/Sales/Tables/dbo.Customers","sort":[{"column":"Name","desc":true}]}
+{"id":50,"type":"schema","columns":[
+   {"name":"Id","kind":"number","sql":"int","key":true},
+   {"name":"Notes","kind":"text","sql":"nvarchar(max)","null":true},
+   {"name":"Photo","kind":"binary","sql":"varbinary(max)","null":true,"sortable":false}],
+ "rows_estimate":1250000,"cells":true,"note":"Dirty read"}
+{"id":50,"type":"rows_status","read":10103,"complete":false}
+{"id":51,"op":"rows_fetch","target":50,"offset":100,"limit":200}
+{"id":51,"type":"rows","offset":100,"rows":[[100,"note",null],[101,{"cut":"long…","len":48213},null]]}
+{"id":51,"type":"done"}
+{"id":52,"op":"rows_fetch","target":50,"offset":0,"limit":0,"to_end":true}
+{"id":53,"op":"cell","target":50,"row":101,"column":"Notes"}
+{"id":53,"type":"cell","text":"the whole value…"}
+{"id":53,"type":"done"}
+{"id":54,"op":"cancel","target":50}
+```
+
+* `sort` (optional): the columns to sort by, in order; without it the rows
+  come as the source has them. A column the source can't sort by is
+  refused (`invalid_value`).
+* `schema` comes first: the columns, each with `kind` (how its values
+  look: `number`, right-aligned; `text`; `bool`; `date`; `binary`, as
+  hex text), `sql` (its type as the source writes it), and `null`, `key`
+  (part of what identifies rows) and `sortable` (default `true`).
+  `rows_estimate`: about how many rows there are; `cells`: full values can
+  be read with `cell`; `note`: shown with the rows (`Dirty read` when the
+  source reads uncommitted data).
+* `rows_status`, whenever it changes (at most ten times a second while
+  reading): `read`, the rows read so far; `complete`, all of them;
+  `sorting`, the source is still sorting before the first row; `reopened`,
+  the source was read again after it had been closed while idle.
+* `rows_fetch` answers with the rows `offset`… (at most `limit`) once they
+  are read, as `rows` then `done`; fewer at the end. With `to_end` it first
+  waits for all of them (limit 0: only `done`). A `cancel` of the fetch
+  stops waiting.
+* Values are `null`, numbers, strings, `true`/`false`, or a long value cut
+  short, `{"cut":"…","len":48213}` (`len`: its full size in bytes).
+* `cell` answers with a whole value, `{"type":"cell","text":"…"}`
+  (`"binary":true`: hex text; `"cut":true`: cut at the plugin's limit),
+  then `done`.
+
+The SQL Server plugin reads a table with one query, on a connection of its
+own, without shared locks where the database allows. It keeps the rows it
+read in a spool file, reads at most 10,000 rows past the last one asked for
+and then lets the query wait, and closes a query asked nothing for 10
+minutes (it is run again, skipping the rows read, when more are asked).
 
 ### `read` — read a remote file
 

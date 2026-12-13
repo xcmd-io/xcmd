@@ -209,7 +209,8 @@ impl PluginHost {
                         }
                         if let Some(sender) = subscriptions.get(&r.id()).cloned() {
                             let finished = matches!(r, Response::Done { .. } | Response::Error { .. });
-                            let wake = finished || matches!(r, Response::ShellData { .. } | Response::ShellCwd { .. });
+                            let wake = finished
+                                || matches!(r, Response::ShellData { .. } | Response::ShellCwd { .. } | Response::Schema { .. } | Response::RowsStatus { .. });
                             let id = r.id();
                             drop(subscriptions);
                             sender.send(r);

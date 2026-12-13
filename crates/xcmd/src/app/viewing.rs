@@ -304,6 +304,12 @@ impl XcmdApp {
                 return;
             }
         }
+        // A table (a folder its plugin can show as rows): a grid.
+        if self.pane.is_none() {
+            if let Some((host, path, name)) = self.cursor_table(self.active) {
+                return self.open_grid(ctx, host, path, &name);
+            }
+        }
         let target = match self.pane.as_ref() {
             Some(p) => p.viewer.target().clone(),
             None => self.cursor_target(self.active),
@@ -316,6 +322,49 @@ impl XcmdApp {
             viewer::Target::Note { text, .. } if self.pane.is_none() && text.contains("can't") => self.toast(text),
             _ if self.pane.is_none() => self.toast("Put the cursor on a file to view it (F3)"),
             _ => {}
+        }
+    }
+
+    /// The folder under side `side`'s cursor, if its plugin shows it as a
+    /// table (it is listed in a folder of a layout with `rows`): the
+    /// plugin, its path and name.
+    pub(super) fn cursor_table(&self, side: usize) -> Option<(Arc<PluginHost>, String, String)> {
+        let p = self.panel(side);
+        let host = self.hosts.get(p.plugin)?.as_ref()?;
+        if !host.info.supports(xcmd_protocol::op::ROWS) || p.in_search() {
+            return None;
+        }
+        let layout = host.info.layout_at(&p.listing.path, p.listing.layout.as_deref())?;
+        if !host.info.layouts.iter().any(|l| l.key == layout && l.rows) {
+            return None;
+        }
+        match p.item(p.cursor) {
+            Some(Item::Row(r)) if r.entry.is_dir() => {
+                Some((host.clone(), path::join(&p.listing.path, &r.entry.name, &p.sep), r.entry.name.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// A table's rows in a window of their own.
+    pub(super) fn open_grid(&mut self, ctx: &egui::Context, host: Arc<PluginHost>, path: String, name: &str) {
+        self.next_prompt += 1;
+        self.palette.close();
+        self.status.close();
+        self.announce(format!("Viewing the rows of {name}"));
+        self.grids.push(crate::grid::GridWindow::new(ctx, self.next_prompt, host, path, name));
+    }
+
+    /// Draws the grid windows; closes those that were closed.
+    pub(super) fn show_grids(&mut self, ctx: &egui::Context, theme: &Theme) {
+        if self.grids.is_empty() {
+            return;
+        }
+        let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
+        let before = self.grids.len();
+        self.grids.retain_mut(|w| w.show(ctx, &env));
+        if self.grids.len() < before {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
         }
     }
 

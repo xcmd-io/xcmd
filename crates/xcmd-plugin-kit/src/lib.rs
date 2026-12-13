@@ -73,12 +73,13 @@ pub struct Job {
 }
 
 impl Job {
-    /// A job no one answers or cancels (tests, and work done for another
-    /// request).
+    /// A job run without [`run`] (tests): its handle cancels it, answers
+    /// its forms and sends it requests as to a session.
     pub fn detached(id: u64) -> (Job, JobHandle) {
         let (cancel, cancelled) = watch::channel(false);
         let (answer, answers) = mpsc::unbounded_channel();
-        (Job { id, cancelled, answers, q: 0, commands: None }, JobHandle { cancel, answer })
+        let (command, commands) = mpsc::channel(64);
+        (Job { id, cancelled, answers, q: 0, commands: Some(commands) }, JobHandle { cancel, answer, command })
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -124,11 +125,17 @@ impl Job {
 pub struct JobHandle {
     cancel: watch::Sender<bool>,
     answer: mpsc::UnboundedSender<Answer>,
+    command: mpsc::Sender<Request>,
 }
 
 impl JobHandle {
     pub fn cancel(&self) {
         let _ = self.cancel.send(true);
+    }
+
+    /// Sends it a request, as [`run`] does to a session.
+    pub fn command(&self, request: Request) {
+        let _ = self.command.try_send(request);
     }
 
     pub fn answer(&self, q: u64, choice: &str, values: &[(&str, &str)]) {
@@ -191,15 +198,20 @@ pub trait Plugin: Send + Sync + 'static {
         Some(request)
     }
 
-    /// Requests that open a session, to which later requests with the same
-    /// id are sent (see [`Plugin::is_command`]).
+    /// Requests that open a session (a shell, an open table), to which
+    /// later requests are sent (see [`Plugin::session_of`]).
     fn is_session(&self, request: &Request) -> bool {
-        matches!(request, Request::ShellOpen { .. })
+        matches!(request, Request::ShellOpen { .. } | Request::RowsOpen { .. })
     }
 
-    /// Requests sent to the running session with their id.
-    fn is_command(&self, request: &Request) -> bool {
-        matches!(request, Request::ShellInput { .. } | Request::ShellResize { .. } | Request::ShellCd { .. })
+    /// The session a request is for: a shell's controls carry its id, a
+    /// table's fetches name it as `target`. None: not for a session.
+    fn session_of(&self, request: &Request) -> Option<u64> {
+        match *request {
+            Request::ShellInput { id, .. } | Request::ShellResize { id, .. } | Request::ShellCd { id, .. } => Some(id),
+            Request::RowsFetch { target, .. } | Request::Cell { target, .. } => Some(target),
+            _ => None,
+        }
     }
 
     /// Cancels something [`Plugin::immediate`] holds for request `target`
@@ -239,19 +251,20 @@ pub fn run<P: Plugin>(plugin: P) -> io::Result<()> {
             eprintln!("{program}: malformed protocol request");
             continue;
         };
-        if plugin.is_command(&request) {
+        if let Some(session) = plugin.session_of(&request) {
             let id = request.id();
-            match jobs.get(&id) {
+            match jobs.get(&session) {
                 Some(Running { commands: Some(commands), cancelled, .. }) => {
                     if commands.blocking_send(request).is_err() {
                         let _ = cancelled.send(true);
                         send(Response::error(id, "session", "The session's control channel closed"));
                     }
                 }
-                Some(running) => {
+                Some(running) if session == id => {
                     let _ = running.cancelled.send(true);
                     send(Response::error(id, code::UNSUPPORTED, "The request is not a session"));
                 }
+                Some(_) => send(Response::error(id, code::UNSUPPORTED, "The target is not a session")),
                 None => send(Response::error(id, code::NOT_FOUND, "Session not found")),
             }
             continue;
@@ -264,11 +277,17 @@ pub fn run<P: Plugin>(plugin: P) -> io::Result<()> {
                     send(Response::Hello { id, info: Box::new(plugin.info()) });
                 }
             }
-            Request::Cancel { target, .. } => {
+            Request::Cancel { id, target } => {
                 if let Some(running) = jobs.get(&target) {
                     let _ = running.cancelled.send(true);
                 } else if plugin.cancel_immediate(target) {
                     send(Failure::cancelled().response(target));
+                } else {
+                    // Perhaps something a session runs (a table's fetch):
+                    // the sessions are told; the one it is ends it.
+                    for commands in jobs.values().filter_map(|r| r.commands.as_ref()) {
+                        let _ = commands.try_send(Request::Cancel { id, target });
+                    }
                 }
             }
             Request::FormAnswer { target, q, choice, values, .. } => {

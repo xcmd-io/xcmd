@@ -12,7 +12,9 @@ use xcmd_plugin_kit::{Failure, Job, Result};
 use xcmd_protocol::code;
 use zeroize::Zeroizing;
 
-use crate::catalog::{Cell, Query, Rows, Server};
+use futures_util::StreamExt;
+
+use crate::catalog::{Cell, Query, RowStream, Rows, Server};
 use crate::connection::{self, Connection, Encryption, SignIn};
 use crate::paths::quote;
 
@@ -168,6 +170,32 @@ impl Server for SqlServer {
         Err(Failure::new("sql", "The connection to the server keeps closing"))
     }
 
+    async fn stream(&self, job: &mut Job, conn: &str, db: &str, sql: String) -> Result<RowStream> {
+        // Its own connection: it is busy while the rows are open.
+        let mut client = self.connect(job, conn).await?;
+        let sql = format!("USE {};\n{sql}", quote(db));
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move {
+            let stream = match client.simple_query(sql).await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    let _ = tx.send(Err(failure(error))).await;
+                    return;
+                }
+            };
+            let mut rows = stream.into_row_stream();
+            while let Some(row) = rows.next().await {
+                let item = row.map(|row| row.into_iter().map(cell).collect()).map_err(failure);
+                // Closed: the rows aren't wanted any more. Dropping the
+                // connection stops the query.
+                if tx.send(item).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(rx)
+    }
+
     async fn forget(&self, conn: &str) {
         self.idle.lock().unwrap().remove(conn);
         self.passwords.lock().unwrap().remove(conn);
@@ -191,6 +219,8 @@ fn cell(data: ColumnData<'static>) -> Cell {
         ColumnData::I16(v) => int(v.map(i64::from)),
         ColumnData::U8(v) => int(v.map(i64::from)),
         ColumnData::Bit(v) => v.map_or(Cell::Null, Cell::Bool),
+        ColumnData::F64(v) => v.map_or(Cell::Null, Cell::Float),
+        ColumnData::F32(v) => v.map_or(Cell::Null, |f| Cell::Float(f64::from(f))),
         ColumnData::String(v) => v.map_or(Cell::Null, |s| Cell::Text(s.into_owned())),
         _ => Cell::Null,
     }

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use xcmd_plugin_kit::{Failure, Job, Plugin, Result};
-use xcmd_protocol::{code, Request, Response, Value};
+use xcmd_protocol::{code, Request, Response, RowValue, Value};
 
 use crate::catalog::{Cell, Query, Rows, Server};
 use crate::paths::{Kind, ObjName, Part};
@@ -18,6 +18,11 @@ struct Fake {
     answers: HashMap<String, Rows>,
     errors: HashMap<String, Failure>,
     asked: Mutex<Vec<(Option<String>, String)>>,
+    /// What a stream sends, and the queries streamed.
+    stream_rows: Rows,
+    streamed: Arc<Mutex<Vec<String>>>,
+    /// Rows sent by streams so far (how far the server got).
+    sent: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Fake {
@@ -41,6 +46,24 @@ impl Server for Fake {
             return Err(failure.clone());
         }
         self.answers.get(&key).cloned().ok_or_else(|| Failure::new("sql", format!("no answer for {key}")))
+    }
+
+    async fn stream(&self, _job: &mut Job, conn: &str, db: &str, sql: String) -> Result<crate::catalog::RowStream> {
+        assert_eq!((conn, db), ("prod", "Sales"));
+        self.streamed.lock().unwrap().push(sql);
+        // As the real one: no more than its channel holds is read ahead.
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let rows = self.stream_rows.clone();
+        let sent = self.sent.clone();
+        tokio::spawn(async move {
+            for row in rows {
+                if tx.send(Ok(row)).await.is_err() {
+                    return;
+                }
+                sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        Ok(rx)
     }
 
     async fn forget(&self, _conn: &str) {}
@@ -313,6 +336,156 @@ fn saved_connections_are_reordered_renamed_and_deleted_at_the_top_only() {
     assert!(saved.contains("[plugin.mssql.connections.Local]") && saved.contains("order = [\"prod\", \"Local\"]"), "{saved}");
 }
 
+/// Waits until the responses sent so far have one that `found` picks.
+fn wait_for<T>(sink: &xcmd_plugin_kit::Sink, what: &str, found: impl Fn(&Response) -> Option<T>) -> T {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(t) = sink.lock().unwrap().iter().find_map(&found) {
+            return t;
+        }
+        assert!(std::time::Instant::now() < deadline, "no {what} in {:?}", sink.lock().unwrap().iter().rev().take(5).collect::<Vec<_>>());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// dbo.Customers with columns Id (the primary key) and Notes
+/// (nvarchar(max)), `rows` rows, in a database without row versions.
+fn customers_rows(rows: usize) -> Fake {
+    let index = vec![
+        Cell::Null, t("PK"), NO, t("clustered"), t("primary key"), Cell::Null, Cell::Null, Cell::Int(0), Cell::Int(1),
+        Cell::Bool(true), Cell::Bool(true), t("[Id]"), Cell::Null, Cell::Null,
+    ];
+    let mut fake = sales()
+        .answer(
+            Query::GridColumns { id: 42 },
+            vec![
+                vec![t("Id"), t("int"), t("int"), NO, Cell::Int(4), NO],
+                vec![t("Notes"), t("nvarchar"), t("nvarchar(max)"), Cell::Bool(true), Cell::Int(-1), NO],
+            ],
+        )
+        .answer(Query::Part { part: Part::Indexes, id: 42 }, vec![index])
+        .answer(Query::Isolation, vec![vec![NO, NO]])
+        .answer(Query::RowCount { id: 42 }, vec![vec![Cell::Int(rows as i64)]])
+        .answer(
+            Query::Raw {
+                sql: "SELECT CAST([Notes] AS nvarchar(max)) FROM [dbo].[Customers] WHERE [Id] = CAST(@P1 AS int)".into(),
+                params: vec!["7".into()],
+            },
+            vec![vec![t("the whole note")]],
+        );
+    fake.stream_rows = (0..rows).map(|i| vec![Cell::Int(i as i64), t(&format!("note {i}")), Cell::Int(12), t(&i.to_string())]).collect();
+    fake
+}
+
+#[test]
+fn a_tables_rows_are_read_as_far_as_asked_and_a_little_more() {
+    use std::sync::atomic::Ordering;
+    let _lock = xcmd_plugin_kit::capture_lock();
+    let ((), _dir) = with_settings(|| {
+        let fake = customers_rows(30_000);
+        let sent = fake.sent.clone();
+        let streamed = fake.streamed.clone();
+        let plugin = Arc::new(Mssql { server: fake });
+        let sink = xcmd_plugin_kit::capture();
+        let (job, handle) = Job::detached(50);
+        let open = Request::RowsOpen { id: 50, path: "/prod/Sales/Tables/dbo.Customers".into(), sort: vec![] };
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let session = runtime.spawn(plugin.clone().handle(open, job));
+
+        let (columns, estimate, cells, note) = wait_for(&sink, "schema", |r| match r {
+            Response::Schema { columns, rows_estimate, cells, note, .. } => Some((columns.clone(), *rows_estimate, *cells, note.clone())),
+            _ => None,
+        });
+        assert_eq!(columns.iter().map(|c| (c.name.as_str(), c.kind.as_str(), c.key)).collect::<Vec<_>>(), [("Id", "number", true), ("Notes", "text", false)]);
+        assert_eq!((estimate, cells, note.as_deref()), (Some(30_000), true, Some("Dirty read")));
+        assert!(streamed.lock().unwrap()[0].starts_with("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;\nSELECT [Id], LEFT([Notes], 1000)"));
+
+        handle.command(Request::RowsFetch { id: 51, target: 50, offset: 100, limit: 3, to_end: false });
+        let rows = wait_for(&sink, "rows", |r| match r {
+            Response::Rows { id: 51, offset: 100, rows } => Some(rows.clone()),
+            _ => None,
+        });
+        assert_eq!(rows[0], [RowValue::Int(100), RowValue::Text("note 100".into())]);
+        assert_eq!(rows.len(), 3);
+        // Read ahead past it, then the server is kept waiting.
+        let ahead = 103 + crate::rows::READ_AHEAD;
+        wait_for(&sink, "read ahead", |r| matches!(r, Response::RowsStatus { read, .. } if *read == ahead).then_some(()));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let read = sent.load(Ordering::Relaxed) as u64;
+        assert!(read < ahead + 100, "the server was read to {read}, past what was wanted");
+
+        // Its full value, by the row's key.
+        handle.command(Request::Cell { id: 52, target: 50, row: 7, column: "Notes".into() });
+        let text = wait_for(&sink, "cell", |r| match r {
+            Response::CellValue { id: 52, text, cut: false, .. } => Some(text.clone()),
+            _ => None,
+        });
+        assert_eq!(text, "the whole note");
+
+        // To the end: every row, then complete.
+        handle.command(Request::RowsFetch { id: 53, target: 50, offset: 29_990, limit: 100, to_end: true });
+        let rows = wait_for(&sink, "the last rows", |r| match r {
+            Response::Rows { id: 53, rows, .. } => Some(rows.len()),
+            _ => None,
+        });
+        assert_eq!(rows, 10);
+        wait_for(&sink, "complete", |r| matches!(r, Response::RowsStatus { read: 30_000, complete: true, .. }).then_some(()));
+
+        // Closed (the grid closed): cancelled.
+        handle.cancel();
+        let result = runtime.block_on(session).unwrap();
+        assert_eq!(result.unwrap_err().code, code::CANCELLED);
+    });
+}
+
+#[test]
+fn an_idle_query_is_closed_and_run_again_past_the_rows_read() {
+    let _lock = xcmd_plugin_kit::capture_lock();
+    let fake = customers_rows(30_000);
+    let streamed = fake.streamed.clone();
+    let columns = fake.answers[&format!("{:?}", Query::GridColumns { id: 42 })].clone();
+    let indexes = fake.answers[&format!("{:?}", Query::Part { part: Part::Indexes, id: 42 })].clone();
+    let plan = crate::rows::Plan::new("[dbo].[Customers]".into(), &columns, &indexes);
+    let sql = plan.sql(&[], "SNAPSHOT").unwrap();
+    let table = crate::rows::Table { conn: "prod".into(), db: "Sales".into(), plan, sql, idle: std::time::Duration::from_millis(50) };
+    let sink = xcmd_plugin_kit::capture();
+    let (job, handle) = Job::detached(50);
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let fake = Arc::new(fake);
+    let server = fake.clone();
+    let session = runtime.spawn(async move { crate::rows::serve(&*server, job, table).await });
+    handle.command(Request::RowsFetch { id: 51, target: 50, offset: 0, limit: 3, to_end: false });
+    wait_for(&sink, "rows", |r| matches!(r, Response::Rows { id: 51, .. }).then_some(()));
+    // Asked nothing for a while: closed. Then past what was read: run
+    // again, the rows read before skipped.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let past = 3 + crate::rows::READ_AHEAD + 5;
+    handle.command(Request::RowsFetch { id: 52, target: 50, offset: past, limit: 2, to_end: false });
+    let rows = wait_for(&sink, "rows past", |r| match r {
+        Response::Rows { id: 52, rows, .. } => Some(rows.clone()),
+        _ => None,
+    });
+    assert_eq!(rows[0][0], RowValue::Int(past as i64), "continues where it was");
+    assert_eq!(streamed.lock().unwrap().len(), 2, "run again");
+    wait_for(&sink, "reopened", |r| matches!(r, Response::RowsStatus { reopened: true, .. }).then_some(()));
+    handle.cancel();
+    assert_eq!(runtime.block_on(session).unwrap().unwrap_err().code, code::CANCELLED);
+}
+
+#[test]
+fn only_tables_and_views_open_as_rows_and_unsortable_columns_are_refused() {
+    let _lock = xcmd_plugin_kit::capture_lock();
+    let fake = || customers_rows(1);
+    let open = |path: &str, sort: Vec<xcmd_protocol::SortKey>| Request::RowsOpen { id: 50, path: path.into(), sort };
+    let ((responses, _), _dir) = with_settings(|| ask(fake(), open("/prod/Sales/Tables", vec![])));
+    assert_eq!(error(&responses).unwrap().0.as_deref(), Some(code::UNSUPPORTED));
+    let ((responses, _), _dir) = with_settings(|| ask(fake(), open("/prod/Sales/Procedures/dbo.p.sql", vec![])));
+    assert_eq!(error(&responses).unwrap().0.as_deref(), Some(code::UNSUPPORTED));
+    let sort = vec![xcmd_protocol::SortKey { column: "Missing".into(), desc: false }];
+    let ((responses, _), _dir) = with_settings(|| ask(fake(), open("/prod/Sales/Tables/dbo.Customers", sort)));
+    assert_eq!(error(&responses).unwrap().0.as_deref(), Some(code::INVALID_VALUE));
+}
+
 /// Walks a real server: its databases, every kind of object in one, the
 /// parts of the first table and view, and a script of each kind; fails on
 /// any error (an SQL mistake shows here). Set `XCMD_MSSQL_TEST` to
@@ -374,6 +547,45 @@ fn real_server_can_be_walked() {
                 get(Request::Read { id: 9, path: format!("{object}/Create.sql"), offset: 0, length: 0, revision: None });
             } else {
                 get(Request::Read { id: 9, path: object, offset: 0, length: 0, revision: None });
+            }
+        }
+        // The first table's rows, as F3 shows them, sorted by its first
+        // sortable column.
+        let tables = items(&get(list(&format!("/real/{db}/Tables"))));
+        if let Some((table, ..)) = tables.first() {
+            let sink = xcmd_plugin_kit::capture();
+            let path = format!("/real/{db}/Tables/{table}");
+            let (job, handle) = Job::detached(70);
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            let open = |sort| Request::RowsOpen { id: 70, path: path.clone(), sort };
+            let session = runtime.spawn(plugin.clone().handle(open(vec![]), job));
+            let columns = wait_for(&sink, "schema", |r| match r {
+                Response::Schema { columns, .. } => Some(columns.clone()),
+                Response::Error { message, .. } => panic!("{path}: {message}"),
+                _ => None,
+            });
+            handle.command(Request::RowsFetch { id: 71, target: 70, offset: 0, limit: 50, to_end: false });
+            let rows = wait_for(&sink, "rows", |r| match r {
+                Response::Rows { id: 71, rows, .. } => Some(rows.len()),
+                Response::Error { message, .. } => panic!("{path}: {message}"),
+                _ => None,
+            });
+            eprintln!("{path}: {} columns, {rows} rows", columns.len());
+            handle.cancel();
+            let _ = runtime.block_on(session);
+            if let Some(first) = columns.iter().find(|c| c.sortable) {
+                let sink = xcmd_plugin_kit::capture();
+                let (job, handle) = Job::detached(72);
+                let sort = vec![xcmd_protocol::SortKey { column: first.name.clone(), desc: true }];
+                let session = runtime.spawn(plugin.clone().handle(Request::RowsOpen { id: 72, path: path.clone(), sort }, job));
+                handle.command(Request::RowsFetch { id: 73, target: 72, offset: 0, limit: 50, to_end: false });
+                wait_for(&sink, "sorted rows", |r| match r {
+                    Response::Rows { id: 73, .. } => Some(()),
+                    Response::Error { message, .. } => panic!("{path} sorted by {}: {message}", first.name),
+                    _ => None,
+                });
+                handle.cancel();
+                let _ = runtime.block_on(session);
             }
         }
         eprintln!("{asked} requests, no errors");

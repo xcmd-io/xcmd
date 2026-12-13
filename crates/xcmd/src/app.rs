@@ -949,6 +949,8 @@ pub struct XcmdApp {
     viewer_focus: bool,
     /// Viewer windows (F3), each showing one file.
     viewers: Vec<ViewerWindow>,
+    /// Tables' rows (F3 on a table of a database).
+    grids: Vec<crate::grid::GridWindow>,
     /// Two files compared in the panels (Shift+F3 in compare mode): each
     /// where its panel's list was, until it closes.
     diff: Option<viewer::PanelComparison>,
@@ -1257,6 +1259,7 @@ impl XcmdApp {
             pane: None,
             viewer_focus: false,
             viewers: Vec::new(),
+            grids: Vec::new(),
             diff: None,
             diff_tabs: [true, true],
             terminal: None,
@@ -3026,6 +3029,7 @@ impl XcmdApp {
             || self.popup_open
             // A viewer window drawn inside the main window takes its keys.
             || self.viewers.iter().any(|w| w.win.embedded)
+            || self.grids.iter().any(|w| w.win.embedded)
     }
 
     /// The drive menu, while it is open: drawn, and given the keys before
@@ -3341,6 +3345,7 @@ impl eframe::App for XcmdApp {
         self.show_settings(ctx, &theme);
         self.show_theme_editor(ctx, &theme);
         self.show_viewers(ctx, &theme);
+        self.show_grids(ctx, &theme);
         if let Some(v) = self.focus_viewport.take() {
             ctx.send_viewport_cmd_to(v, egui::ViewportCommand::Focus);
         }

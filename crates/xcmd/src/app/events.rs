@@ -352,6 +352,8 @@ impl XcmdApp {
             Response::Hello { .. } | Response::Data { .. } | Response::WriteReady { .. } | Response::Form { .. }
             | Response::Props { .. } | Response::Principals { .. }
             | Response::ShellData { .. } | Response::ShellCwd { .. } => {}
+            // A table's rows: its grid takes them (see `grid`).
+            Response::Schema { .. } | Response::RowsStatus { .. } | Response::Rows { .. } | Response::CellValue { .. } => {}
         }
     }
 }

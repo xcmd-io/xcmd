@@ -26,6 +26,7 @@ mod drives;
 mod find_dlg;
 mod fmt;
 mod fonts;
+mod grid;
 mod multi_rename;
 mod highlight;
 mod keymap;

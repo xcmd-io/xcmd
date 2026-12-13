@@ -1433,13 +1433,24 @@ fn plugin_fixture() {
         info.layouts = vec![xcmd_protocol::Layout {
             key: "tables".into(),
             label: "Tables".into(),
+            rows: false,
             columns: vec![
                 xcmd_protocol::ColumnDef::new("name", "Name", xcmd_protocol::ColumnType::Name),
                 xcmd_protocol::ColumnDef::new("rows", "Rows", xcmd_protocol::ColumnType::Number),
             ],
         }];
     }
+    // A database's tables, which can be viewed as rows.
+    if name == "rows" {
+        info.layouts = vec![xcmd_protocol::Layout {
+            key: "tables".into(),
+            label: "Tables".into(),
+            columns: vec![xcmd_protocol::ColumnDef::new("name", "Name", xcmd_protocol::ColumnType::Name)],
+            rows: true,
+        }];
+    }
     info.ops = vec![op::ROOTS.into(), op::MKDIR.into(), op::COPY.into(), op::MOVE.into()];
+    if name == "rows" { info.ops.push(op::ROWS.into()); }
     if name == "root-fixture" { info.ops.extend([op::RENAME.into(), op::DELETE.into()]); }
     if name == "shell-fixture" { info.ops.push(op::SHELL.into()); }
     if !info.local {
@@ -1529,6 +1540,37 @@ fn plugin_fixture() {
                 Response::Location { id, parent: (!path.is_empty()).then(String::new), path: path.clone(), layout: None },
                 Response::Items { id, items: if path.is_empty() { vec![item("server".into())] } else { vec![] } },
                 Response::Done { id, parent: (!path.is_empty()).then(String::new), path: Some(path), name: None },
+            ],
+            // A table of 450 rows: Id (the key), Name (cut from row 7).
+            Request::List { path, .. } if name == "rows" && path == "/db/Tables" => vec![
+                Response::Location { id, path, parent: Some("/db".into()), layout: Some("tables".into()) },
+                Response::Items { id, items: vec![item("dbo.T".into())] },
+                done(),
+            ],
+            Request::RowsOpen { sort, .. } if name == "rows" => {
+                let column = |name: &str, kind: &str, key: bool| xcmd_protocol::GridColumn {
+                    name: name.into(), kind: kind.into(), sql: kind.into(), null: !key, key, sortable: name != "Blob",
+                };
+                // Sorted by Id descending, the rows come the other way round.
+                let note = sort.first().map(|k| format!("{} {}", k.column, if k.desc { "desc" } else { "asc" }));
+                vec![
+                    Response::Schema { id, columns: vec![column("Id", "number", true), column("Name", "text", false), column("Blob", "binary", false)], rows_estimate: Some(400), cells: true, note },
+                    Response::RowsStatus { id, read: 450, complete: true, sorting: false, reopened: false },
+                ]
+            }
+            Request::RowsFetch { offset, limit, .. } if name == "rows" => {
+                let rows = (offset..(offset + limit).min(450))
+                    .map(|i| vec![
+                        xcmd_protocol::RowValue::Int(i as i64),
+                        if i == 7 { xcmd_protocol::RowValue::Cut { text: "long".into(), len: 9000 } } else { xcmd_protocol::RowValue::Text(format!("n{i}")) },
+                        xcmd_protocol::RowValue::Null,
+                    ])
+                    .collect();
+                vec![Response::Rows { id, offset, rows }, done()]
+            }
+            Request::Cell { row, .. } if name == "rows" => vec![
+                Response::CellValue { id, text: format!("the whole value of row {row}"), binary: false, cut: false },
+                done(),
             ],
             // A folder naming a layout: its items carry the layout's values.
             Request::List { path, .. } if name == "columns" && path.ends_with("/Tables") => vec![
@@ -2142,6 +2184,76 @@ fn folders_naming_a_layout_show_its_columns_with_settings_of_their_own() {
     app.settings_columns_action(&ctx, ColumnsAction::Reset);
     assert_eq!(shown(&app, 0), "name rows");
     assert!(app.settings.columns.is_empty(), "the plugin's own columns: nothing saved");
+}
+
+#[test]
+fn f3_on_a_table_opens_its_rows_in_a_grid() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("rows")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    // A plain folder: no grid.
+    app.view_command(&ctx);
+    assert!(app.grids.is_empty());
+    app.navigate(0, "/db/Tables".into(), None);
+    finish_requests(&mut app);
+    let panel = app.panel_mut(0);
+    panel.cursor = panel.listing.position_of("dbo.T").unwrap() + usize::from(panel.has_up());
+    app.view_command(&ctx);
+    assert_eq!(app.grids.len(), 1);
+    let grid = &mut app.grids[0].grid;
+    assert_eq!(grid.path, "/db/Tables/dbo.T");
+    let wait = |grid: &mut crate::grid::Grid, what: &str, done: &dyn Fn(&crate::grid::Grid) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(grid) {
+            grid.poll();
+            assert!(Instant::now() < deadline, "no {what}: {:?}", grid.error);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(grid, "schema", &|g| g.schema.is_some() && g.status.complete);
+    assert_eq!(grid.rows(), 450, "all read: the count, not the estimate");
+    // The rows shown are fetched, a page at a time.
+    grid.want(0, 30);
+    wait(grid, "rows", &|g| g.row(29).is_some());
+    assert_eq!(grid.row(3).unwrap()[1], xcmd_protocol::RowValue::Text("n3".into()));
+    assert!(grid.row(crate::grid::PAGE + 1).is_some(), "and the next page");
+    // A selection copies as tab-separated text (NULL as nothing).
+    grid.move_to(2, 0, false);
+    grid.move_to(3, 2, true);
+    assert_eq!(grid.copy(true), ("Id\tName\tBlob\n2\tn2\t\n3\tn3\t\n".to_owned(), 0));
+    // A value cut short is read whole.
+    grid.move_to(7, 1, false);
+    grid.show_cell();
+    wait(grid, "the whole value", &|g| !g.busy());
+    // Sorting opens it again, sorted on the plugin's side.
+    grid.sort_by(0, false);
+    wait(grid, "sorted", &|g| g.schema.as_ref().is_some_and(|s| s.note.as_deref() == Some("Id asc")));
+    grid.sort_by(0, false);
+    wait(grid, "sorted down", &|g| g.schema.as_ref().is_some_and(|s| s.note.as_deref() == Some("Id desc")));
+    assert_eq!(grid.sort.len(), 1);
+    grid.sort_by(2, false);
+    assert_eq!(grid.message.as_deref(), Some("Blob (binary) can't be sorted by"));
+    // Ctrl+End: all read already, so straight to the last row.
+    grid.go_to_end();
+    assert_eq!(grid.cursor.0, 449);
+    assert!(grid.summary().starts_with("Row 450 of 450"), "{}", grid.summary());
+    // Drawn, with keys, a few times (and tiny): no panic, the cursor moves.
+    let theme = crate::theme::Theme::light();
+    for (size, key) in [(vec2(900.0, 500.0), egui::Key::ArrowUp), (vec2(900.0, 500.0), egui::Key::PageUp), (vec2(60.0, 40.0), egui::Key::End)] {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)), ..Default::default() };
+        ctx.run_ui(input, |ui| {
+            grid.show(ui, &theme);
+        })
+        .drop_without_applying_deltas();
+        let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        assert_eq!(grid.input(&ctx, &event), Some(None));
+    }
+    assert_eq!(grid.cursor.1, 2, "End: the last column");
+    assert!(grid.cursor.0 < 449, "moved up");
+    let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    grid.input(&ctx, &escape);
+    assert_eq!(grid.input(&ctx, &escape), Some(Some(crate::grid::Action::Close)), "the cell's pane first, then the window");
 }
 
 #[test]

@@ -1,0 +1,852 @@
+//! A table's rows in a grid (F3 on a table of a database): the plugin
+//! keeps one query open (`rows_open`) and the grid asks for the pages it
+//! shows (`rows_fetch`), so a table of any size opens at once and only
+//! what is looked at is read.
+//!
+//! Rows are fetched in pages of [`PAGE`]; only those near what is shown
+//! are kept. Scrolling is by row, not by pixel, so tables with billions of
+//! rows scroll as well as small ones. Clicking a header sorts on the
+//! server (Shift: by more columns); Ctrl+End reads to the end; Enter shows
+//! a value whole; Ctrl+C copies the selection as tab-separated text.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use eframe::egui::{self, pos2, vec2, Align2, CornerRadius, Event, FontId, Key, Rect, Sense, Stroke, StrokeKind, Ui};
+use xcmd_core::host::{PluginHost, Replies};
+use xcmd_protocol::{GridColumn, Request, Response, RowValue, SortKey};
+
+use crate::dialog::{DialogWindow, WindowEnv};
+use crate::theme::Theme;
+
+/// Rows per fetch.
+pub const PAGE: u64 = 200;
+/// Pages kept around what is shown.
+const KEEP: u64 = 30;
+/// Fetches at once.
+const IN_FLIGHT: usize = 3;
+const HEADER_H: f32 = 26.0;
+const FOOTER_H: f32 = 24.0;
+const BAR: f32 = 12.0;
+const PANE_H: f32 = 170.0;
+/// Characters of a value shown in a cell.
+const SHOWN: usize = 300;
+
+/// What the table is: its columns, about how many rows, whether whole
+/// values can be read, a note (`Dirty read`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Schema {
+    pub columns: Vec<GridColumn>,
+    pub estimate: Option<u64>,
+    pub cells: bool,
+    pub note: Option<String>,
+}
+
+/// How far reading the table got.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    pub read: u64,
+    pub complete: bool,
+    pub sorting: bool,
+    pub reopened: bool,
+}
+
+/// A value shown whole, below the grid (Enter).
+struct CellPane {
+    row: u64,
+    column: usize,
+    text: Option<String>,
+    note: Option<String>,
+    replies: Option<Replies>,
+}
+
+/// What the grid asks of its window.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    Close,
+}
+
+pub struct Grid {
+    host: Arc<PluginHost>,
+    pub path: String,
+    open: Option<Replies>,
+    /// The open table's request id.
+    open_id: u64,
+    pub schema: Option<Schema>,
+    pub status: Status,
+    pub error: Option<String>,
+    pub sort: Vec<SortKey>,
+    pages: HashMap<u64, Vec<Vec<RowValue>>>,
+    fetching: HashMap<u64, Replies>,
+    to_end: Option<Replies>,
+    /// Go to the last row once all are read (Ctrl+End).
+    go_end: bool,
+    /// The cell with the cursor (row, column), and where a selection
+    /// started.
+    pub cursor: (u64, usize),
+    pub anchor: Option<(u64, usize)>,
+    /// The first row shown, and how far the columns are scrolled.
+    pub top: u64,
+    left: f32,
+    widths: Vec<f32>,
+    pane: Option<CellPane>,
+    /// Rows that fit (as last drawn).
+    fit: u64,
+    /// Rows of wheel scrolling not yet whole.
+    wheel: f32,
+    resizing: Option<(usize, f32, f32)>,
+    /// What to tell the user once (a copy that missed rows…).
+    pub message: Option<String>,
+}
+
+impl Grid {
+    pub fn new(host: Arc<PluginHost>, path: String) -> Self {
+        let mut grid = Grid {
+            host,
+            path,
+            open: None,
+            open_id: 0,
+            schema: None,
+            status: Status::default(),
+            error: None,
+            sort: Vec::new(),
+            pages: HashMap::new(),
+            fetching: HashMap::new(),
+            to_end: None,
+            go_end: false,
+            cursor: (0, 0),
+            anchor: None,
+            top: 0,
+            left: 0.0,
+            widths: Vec::new(),
+            pane: None,
+            fit: 20,
+            wheel: 0.0,
+            resizing: None,
+            message: None,
+        };
+        grid.open();
+        grid
+    }
+
+    /// Opens the table (again, sorted as `sort` says): what was read goes.
+    fn open(&mut self) {
+        self.open = None;
+        self.fetching.clear();
+        self.to_end = None;
+        self.go_end = false;
+        self.pages.clear();
+        self.status = Status::default();
+        self.error = None;
+        self.pane = None;
+        self.open_id = self.host.next_id();
+        let request = Request::RowsOpen { id: self.open_id, path: self.path.clone(), sort: self.sort.clone() };
+        match self.host.request(&request) {
+            Ok(replies) => self.open = Some(replies),
+            Err(e) => self.error = Some(format!("The plugin isn't answering: {e}")),
+        }
+    }
+
+    /// Takes what the plugin sent; true if anything changed.
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        let next = |r: &mut Replies| r.recv_timeout(Duration::ZERO).ok();
+        if let Some(open) = &mut self.open {
+            while let Some(response) = next(open) {
+                changed = true;
+                match response {
+                    Response::Schema { columns, rows_estimate, cells, note, .. } => {
+                        if self.widths.len() != columns.len() {
+                            self.widths = columns.iter().map(default_width).collect();
+                        }
+                        self.cursor.1 = self.cursor.1.min(columns.len().saturating_sub(1));
+                        self.schema = Some(Schema { columns, estimate: rows_estimate, cells, note });
+                    }
+                    Response::RowsStatus { read, complete, sorting, reopened, .. } => {
+                        self.status = Status { read, complete, sorting, reopened };
+                    }
+                    Response::Error { message, code, .. } if code.as_deref() != Some(xcmd_protocol::code::CANCELLED) => {
+                        self.error = Some(message);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut done = Vec::new();
+        for (&page, replies) in &mut self.fetching {
+            while let Some(response) = next(replies) {
+                changed = true;
+                match response {
+                    Response::Rows { rows, .. } => {
+                        self.pages.insert(page, rows);
+                    }
+                    Response::Done { .. } => done.push(page),
+                    Response::Error { message, code, .. } => {
+                        if code.as_deref() != Some(xcmd_protocol::code::CANCELLED) {
+                            self.error = Some(message);
+                        }
+                        done.push(page);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for page in done {
+            self.fetching.remove(&page);
+        }
+        if let Some(replies) = &mut self.to_end {
+            while let Some(response) = next(replies) {
+                changed = true;
+                if matches!(response, Response::Done { .. } | Response::Error { .. }) {
+                    self.to_end = None;
+                    break;
+                }
+            }
+        }
+        if self.go_end && self.status.complete {
+            self.go_end = false;
+            self.to_end = None;
+            self.move_to(self.status.read.saturating_sub(1), self.cursor.1, false);
+            changed = true;
+        }
+        if let Some(pane) = &mut self.pane {
+            if let Some(replies) = &mut pane.replies {
+                while let Some(response) = next(replies) {
+                    changed = true;
+                    match response {
+                        Response::CellValue { text, binary, cut, .. } => {
+                            pane.note = cut.then(|| "Cut short: longer than can be shown".to_owned()).or(binary.then(|| "Binary, as hex".to_owned()));
+                            pane.text = Some(text);
+                        }
+                        Response::Error { message, .. } => pane.note = Some(message),
+                        _ => {}
+                    }
+                    if pane.text.is_some() || pane.note.is_some() {
+                        pane.replies = None;
+                        break;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Something is still coming (repaint until it is).
+    pub fn busy(&self) -> bool {
+        !self.fetching.is_empty() || self.to_end.is_some() || self.pane.as_ref().is_some_and(|p| p.replies.is_some()) || self.schema.is_none()
+    }
+
+    /// Rows there are, as far as known: all read, or about as many as the
+    /// table has (and at least as many as read).
+    pub fn rows(&self) -> u64 {
+        if self.status.complete {
+            self.status.read
+        } else {
+            self.schema.as_ref().and_then(|s| s.estimate).unwrap_or(0).max(self.status.read)
+        }
+    }
+
+    fn columns(&self) -> usize {
+        self.schema.as_ref().map_or(0, |s| s.columns.len())
+    }
+
+    /// Row `row`'s values, if they are here.
+    pub fn row(&self, row: u64) -> Option<&Vec<RowValue>> {
+        self.pages.get(&(row / PAGE))?.get((row % PAGE) as usize)
+    }
+
+    /// Asks for the pages of rows `first..first + count` (and the next) that
+    /// aren't here, a few at once; forgets pages far from them.
+    pub fn want(&mut self, first: u64, count: u64) {
+        if self.open.is_none() || self.schema.is_none() {
+            return;
+        }
+        let (from, to) = (first / PAGE, (first + count) / PAGE + 1);
+        self.pages.retain(|&p, _| p + KEEP >= from && p <= to + KEEP);
+        for page in from..=to {
+            if self.fetching.len() >= IN_FLIGHT {
+                break;
+            }
+            let past_end = self.status.complete && page * PAGE >= self.status.read;
+            if self.pages.contains_key(&page) || self.fetching.contains_key(&page) || past_end {
+                continue;
+            }
+            let id = self.host.next_id();
+            let request = Request::RowsFetch { id, target: self.open_id, offset: page * PAGE, limit: PAGE, to_end: false };
+            match self.host.request(&request) {
+                Ok(replies) => {
+                    self.fetching.insert(page, replies);
+                }
+                Err(e) => {
+                    self.error = Some(format!("The plugin isn't answering: {e}"));
+                    break;
+                }
+            }
+        }
+    }
+
+    /// A header clicked: sorts by that column (ascending, descending, not
+    /// at all); `more`: besides the columns sorted by already.
+    pub fn sort_by(&mut self, column: usize, more: bool) {
+        let Some(c) = self.schema.as_ref().and_then(|s| s.columns.get(column)) else { return };
+        if !c.sortable {
+            self.message = Some(format!("{} ({}) can't be sorted by", c.name, c.sql));
+            return;
+        }
+        let name = c.name.clone();
+        let at = self.sort.iter().position(|k| k.column == name);
+        match (at, more) {
+            (Some(i), _) if !self.sort[i].desc => self.sort[i].desc = true,
+            (Some(i), true) => {
+                self.sort.remove(i);
+            }
+            (Some(_), false) => self.sort.clear(),
+            (None, true) => self.sort.push(SortKey { column: name, desc: false }),
+            (None, false) => self.sort = vec![SortKey { column: name, desc: false }],
+        }
+        self.top = 0;
+        self.cursor.0 = 0;
+        self.anchor = None;
+        self.open();
+    }
+
+    /// Ctrl+End: reads every row, then goes to the last.
+    pub fn go_to_end(&mut self) {
+        if self.status.complete {
+            return self.move_to(self.status.read.saturating_sub(1), self.cursor.1, false);
+        }
+        if self.to_end.is_none() {
+            let id = self.host.next_id();
+            let request = Request::RowsFetch { id, target: self.open_id, offset: 0, limit: 0, to_end: true };
+            match self.host.request(&request) {
+                Ok(replies) => self.to_end = Some(replies),
+                Err(e) => self.error = Some(format!("The plugin isn't answering: {e}")),
+            }
+        }
+        self.go_end = true;
+    }
+
+    /// Stops reading to the end; true if it was.
+    pub fn stop(&mut self) -> bool {
+        self.go_end = false;
+        self.to_end.take().is_some()
+    }
+
+    /// Moves the cursor (selecting from where it was: `select`) and
+    /// scrolls it into view.
+    pub fn move_to(&mut self, row: u64, column: usize, select: bool) {
+        let rows = self.rows().max(1);
+        let row = row.min(rows - 1);
+        let column = column.min(self.columns().saturating_sub(1));
+        if select {
+            self.anchor.get_or_insert(self.cursor);
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = (row, column);
+        let fit = self.fit.max(1);
+        if row < self.top {
+            self.top = row;
+        } else if row >= self.top + fit {
+            self.top = row + 1 - fit;
+        }
+    }
+
+    /// The selected rows and columns (the cursor's cell if nothing else).
+    pub fn selection(&self) -> (std::ops::RangeInclusive<u64>, std::ops::RangeInclusive<usize>) {
+        let (a, b) = (self.anchor.unwrap_or(self.cursor), self.cursor);
+        (a.0.min(b.0)..=a.0.max(b.0), a.1.min(b.1)..=a.1.max(b.1))
+    }
+
+    /// The selection as tab-separated text (`header`: with the columns'
+    /// names first), and how many of its rows weren't here to copy.
+    pub fn copy(&self, header: bool) -> (String, u64) {
+        let Some(schema) = &self.schema else { return (String::new(), 0) };
+        let (rows, columns) = self.selection();
+        let mut out = String::new();
+        if header {
+            let names: Vec<&str> = columns.clone().filter_map(|c| schema.columns.get(c).map(|c| c.name.as_str())).collect();
+            out.push_str(&names.join("\t"));
+            out.push('\n');
+        }
+        let mut missing = 0;
+        for r in rows {
+            let Some(row) = self.row(r) else {
+                missing += 1;
+                continue;
+            };
+            let cells: Vec<String> = columns.clone().map(|c| row.get(c).map(copied).unwrap_or_default()).collect();
+            out.push_str(&cells.join("\t"));
+            out.push('\n');
+        }
+        (out, missing)
+    }
+
+    /// Enter: the cursor's value whole, below the grid (asked of the
+    /// plugin if it was cut short).
+    pub fn show_cell(&mut self) {
+        let (row, column) = self.cursor;
+        let Some(value) = self.row(row).and_then(|r| r.get(column)).cloned() else { return };
+        let mut pane = CellPane { row, column, text: None, note: None, replies: None };
+        match value {
+            RowValue::Cut { text, .. } if self.schema.as_ref().is_some_and(|s| s.cells) => {
+                let id = self.host.next_id();
+                let name = self.schema.as_ref().unwrap().columns[column].name.clone();
+                match self.host.request(&Request::Cell { id, target: self.open_id, row, column: name }) {
+                    Ok(replies) => pane.replies = Some(replies),
+                    Err(_) => {
+                        pane.text = Some(text);
+                        pane.note = Some("Only its start (the plugin isn't answering)".into());
+                    }
+                }
+            }
+            RowValue::Cut { text, .. } => {
+                pane.text = Some(text);
+                pane.note = Some("Only its start: the table has no key to find the row by".into());
+            }
+            value => pane.text = Some(copied(&value)),
+        }
+        self.pane = Some(pane);
+    }
+
+    /// A key for the grid; None if it isn't one (it stays for others),
+    /// Some(action) if it was used.
+    pub fn input(&mut self, ctx: &egui::Context, e: &Event) -> Option<Option<Action>> {
+        let Event::Key { key, pressed: true, modifiers: m, .. } = e else {
+            return match e {
+                Event::Copy => {
+                    self.copy_to(ctx, false);
+                    Some(None)
+                }
+                _ => None,
+            };
+        };
+        let (row, column) = self.cursor;
+        let fit = self.fit.max(1);
+        let select = m.shift;
+        match key {
+            Key::Escape if self.pane.is_some() => self.pane = None,
+            Key::Escape if self.stop() => self.message = Some("Stopped reading".into()),
+            Key::Escape => return Some(Some(Action::Close)),
+            Key::ArrowDown => self.move_to(row + 1, column, select),
+            Key::ArrowUp => self.move_to(row.saturating_sub(1), column, select),
+            Key::ArrowRight => self.move_to(row, column + 1, select),
+            Key::ArrowLeft => self.move_to(row, column.saturating_sub(1), select),
+            Key::PageDown => {
+                self.top = self.top.saturating_add(fit).min(self.rows().saturating_sub(fit));
+                self.move_to(row + fit, column, select);
+            }
+            Key::PageUp => {
+                self.top = self.top.saturating_sub(fit);
+                self.move_to(row.saturating_sub(fit), column, select);
+            }
+            Key::Home if m.command => self.move_to(0, column, select),
+            Key::End if m.command => {
+                if select {
+                    self.anchor.get_or_insert(self.cursor);
+                }
+                self.go_to_end();
+            }
+            Key::Home => self.move_to(row, 0, select),
+            Key::End => self.move_to(row, usize::MAX, select),
+            Key::Enter => self.show_cell(),
+            Key::C if m.command => self.copy_to(ctx, m.shift),
+            Key::A if m.command => {
+                self.anchor = Some((0, 0));
+                self.cursor = (self.rows().saturating_sub(1), self.columns().saturating_sub(1));
+            }
+            Key::F5 => self.open(),
+            _ => return None,
+        }
+        Some(None)
+    }
+
+    fn copy_to(&mut self, ctx: &egui::Context, header: bool) {
+        let (text, missing) = self.copy(header);
+        ctx.copy_text(text);
+        self.message = Some(match missing {
+            0 => "Copied".into(),
+            n => format!("Copied; {n} rows weren't read and were left out (select fewer, or scroll through them first)"),
+        });
+    }
+
+    /// Draws the grid in `ui`'s space.
+    pub fn show(&mut self, ui: &mut Ui, theme: &Theme) -> Vec<Action> {
+        self.poll();
+        let font = FontId::proportional(13.0);
+        let row_h = (ui.fonts_mut(|f| f.row_height(&font)) + 8.0).ceil();
+        let full = ui.available_rect_before_wrap();
+        ui.allocate_rect(full, Sense::hover());
+        let painter = ui.painter_at(full);
+        painter.rect_filled(full, CornerRadius::ZERO, theme.bg);
+        let footer = Rect::from_min_max(pos2(full.left(), full.bottom() - FOOTER_H), full.max);
+        let pane_rect = self.pane.as_ref().map(|_| Rect::from_min_max(pos2(full.left(), footer.top() - PANE_H), pos2(full.right(), footer.top())));
+        let area = Rect::from_min_max(full.min, pos2(full.right(), pane_rect.map_or(footer.top(), |r| r.top())));
+        let Some(schema) = self.schema.clone() else {
+            let text = self.error.clone().unwrap_or_else(|| "Opening…".into());
+            let color = if self.error.is_some() { theme.error } else { theme.muted };
+            painter.text(area.center(), Align2::CENTER_CENTER, text, font, color);
+            self.footer(ui, &painter, footer, theme);
+            return Vec::new();
+        };
+        let rows = self.rows();
+        let digits = rows.max(1).to_string().len() as f32;
+        let gutter = 16.0 + digits * 8.0;
+        let content_w: f32 = self.widths.iter().sum();
+        let body = Rect::from_min_max(pos2(area.left() + gutter, area.top() + HEADER_H), pos2(area.right() - BAR, area.bottom() - BAR));
+        self.fit = ((body.height() / row_h).floor() as u64).max(1);
+        // Scrolling: by rows (the wheel, the bar), and sideways in points.
+        let hovered = ui.rect_contains_pointer(area);
+        if hovered {
+            let (delta, shift) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.shift));
+            if shift || delta.x != 0.0 {
+                self.left -= if shift { delta.y } else { delta.x };
+            }
+            if !shift && delta.y != 0.0 {
+                self.wheel -= delta.y / row_h;
+                let whole = self.wheel.trunc();
+                self.wheel -= whole;
+                self.top = (self.top as i64 + whole as i64).max(0) as u64;
+            }
+        }
+        self.top = self.top.min(rows.saturating_sub(self.fit));
+        self.left = self.left.clamp(0.0, (content_w - body.width()).max(0.0));
+        self.want(self.top, self.fit);
+        let (sel_rows, sel_cols) = self.selection();
+        // Columns: where each is.
+        let mut xs = Vec::with_capacity(self.widths.len());
+        let mut x = body.left() - self.left;
+        for w in &self.widths {
+            xs.push(x);
+            x += w;
+        }
+        // Rows.
+        let clip = painter.with_clip_rect(Rect::from_min_max(pos2(area.left(), body.top()), body.max));
+        for i in 0..=self.fit {
+            let r = self.top + i;
+            if r >= rows {
+                break;
+            }
+            let y = body.top() + i as f32 * row_h;
+            let line = Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), row_h));
+            if i % 2 == 1 {
+                clip.rect_filled(line, CornerRadius::ZERO, theme.panel);
+            }
+            clip.text(pos2(area.left() + gutter - 6.0, line.center().y), Align2::RIGHT_CENTER, (r + 1).to_string(), font.clone(), theme.faint);
+            let values = self.row(r);
+            for (c, (&cx, &w)) in xs.iter().zip(&self.widths).enumerate() {
+                if cx + w < body.left() || cx > body.right() {
+                    continue;
+                }
+                let cell = Rect::from_min_size(pos2(cx, y), vec2(w, row_h));
+                let selected = sel_rows.contains(&r) && sel_cols.contains(&c);
+                if selected {
+                    clip.rect_filled(cell, CornerRadius::ZERO, theme.selection_inactive);
+                }
+                if (r, c) == self.cursor {
+                    clip.rect_stroke(cell.shrink(0.5), CornerRadius::ZERO, Stroke::new(1.5, theme.accent), StrokeKind::Inside);
+                }
+                let column = &schema.columns[c];
+                let (text, color) = match values.and_then(|v| v.get(c)) {
+                    None => ("…".to_owned(), theme.faint),
+                    Some(RowValue::Null) => ("NULL".to_owned(), theme.faint),
+                    Some(v) => (shown(v), theme.text),
+                };
+                let inner = cell.shrink2(vec2(6.0, 0.0));
+                let cell_painter = clip.with_clip_rect(inner.intersect(clip.clip_rect()));
+                let right = column.kind == "number" && values.and_then(|v| v.get(c)).is_some_and(|v| !matches!(v, RowValue::Null));
+                let (anchor, at) = if right { (Align2::RIGHT_CENTER, inner.right_center()) } else { (Align2::LEFT_CENTER, inner.left_center()) };
+                cell_painter.text(at, anchor, text, font.clone(), color);
+            }
+        }
+        // The header, over the rows.
+        let header = Rect::from_min_max(area.min, pos2(area.right(), area.top() + HEADER_H));
+        painter.rect_filled(header, CornerRadius::ZERO, theme.raised);
+        painter.hline(header.x_range(), header.bottom() - 0.5, Stroke::new(1.0, theme.border));
+        let head = painter.with_clip_rect(Rect::from_min_max(pos2(body.left(), header.top()), pos2(body.right(), header.bottom())));
+        for c in 0..self.widths.len() {
+            let (cx, w) = (xs[c], self.widths[c]);
+            let column = &schema.columns[c];
+            let cell = Rect::from_min_size(pos2(cx, header.top()), vec2(w, HEADER_H));
+            if cell.right() < body.left() || cell.left() > body.right() {
+                continue;
+            }
+            let mut label = column.name.clone();
+            if let Some(i) = self.sort.iter().position(|k| k.column == column.name) {
+                label.push_str(if self.sort[i].desc { " ▼" } else { " ▲" });
+                if self.sort.len() > 1 {
+                    label.push_str(&(i + 1).to_string());
+                }
+            }
+            let color = if column.key { theme.accent } else { theme.text };
+            head.with_clip_rect(cell.shrink2(vec2(6.0, 0.0)).intersect(head.clip_rect())).text(
+                cell.left_center() + vec2(6.0, 0.0),
+                Align2::LEFT_CENTER,
+                label,
+                font.clone(),
+                color,
+            );
+            head.vline(cell.right() - 0.5, cell.y_range(), Stroke::new(1.0, theme.border));
+            // Its edge resizes it; elsewhere a click sorts.
+            let edge = Rect::from_min_max(pos2(cell.right() - 4.0, cell.top()), pos2(cell.right() + 4.0, cell.bottom())).intersect(head.clip_rect());
+            let edge_resp = ui.interact(edge, ui.scope_id().with(("grid-edge", c)), Sense::drag());
+            if edge_resp.hovered() || edge_resp.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            if edge_resp.drag_started() {
+                self.resizing = Some((c, edge_resp.interact_pointer_pos().map_or(0.0, |p| p.x), w));
+            }
+            if let (Some((rc, start, from)), Some(p)) = (self.resizing, edge_resp.interact_pointer_pos()) {
+                if rc == c && edge_resp.dragged() {
+                    self.widths[c] = (from + p.x - start).max(40.0);
+                }
+            }
+            if edge_resp.drag_stopped() {
+                self.resizing = None;
+            }
+            let click = Rect::from_min_max(cell.min, pos2(cell.right() - 4.0, cell.bottom())).intersect(head.clip_rect());
+            let resp = ui.interact(click, ui.scope_id().with(("grid-head", c)), Sense::click());
+            let tip = format!("{} · {}{}", column.name, column.sql, if column.key { " · key" } else { "" });
+            if resp.on_hover_text(tip).clicked() {
+                let more = ui.input(|i| i.modifiers.shift);
+                self.sort_by(c, more);
+            }
+        }
+        // Clicking a cell puts the cursor on it (Shift: selects to it).
+        let body_resp = ui.interact(body, ui.scope_id().with("grid-body"), Sense::click());
+        if let Some(p) = body_resp.interact_pointer_pos().filter(|_| body_resp.clicked() || body_resp.double_clicked()) {
+            let r = self.top + ((p.y - body.top()) / row_h) as u64;
+            if let Some(c) = xs.iter().zip(&self.widths).position(|(&cx, &w)| p.x >= cx && p.x < cx + w) {
+                let select = ui.input(|i| i.modifiers.shift);
+                self.move_to(r, c, select);
+                if body_resp.double_clicked() {
+                    self.show_cell();
+                }
+            }
+        }
+        self.scrollbars(ui, &painter, area, body, rows, content_w, theme);
+        if let Some(rect) = pane_rect {
+            self.pane(ui, rect, theme, &schema);
+        }
+        self.footer(ui, &painter, footer, theme);
+        if self.busy() || !self.status.complete && self.status.read < self.top + self.fit {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+        Vec::new()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scrollbars(&mut self, ui: &mut Ui, painter: &egui::Painter, area: Rect, body: Rect, rows: u64, content_w: f32, theme: &Theme) {
+        // Vertical: the thumb's place is the first row's, by fraction (so
+        // any number of rows fits).
+        let track = Rect::from_min_max(pos2(area.right() - BAR, body.top()), pos2(area.right(), body.bottom()));
+        painter.rect_filled(track, CornerRadius::ZERO, theme.panel);
+        if rows > self.fit && track.height() > 0.0 {
+            let span = (rows - self.fit) as f64;
+            let thumb_h = (track.height() * (self.fit as f32 / rows as f32)).max(24.0).min(track.height().max(0.0));
+            let room = track.height() - thumb_h;
+            let y = track.top() + (self.top as f64 / span) as f32 * room;
+            let thumb = Rect::from_min_size(pos2(track.left() + 2.0, y), vec2(BAR - 4.0, thumb_h));
+            let resp = ui.interact(track, ui.scope_id().with("grid-vbar"), Sense::click_and_drag());
+            painter.rect_filled(thumb, CornerRadius::same(3), if resp.dragged() { theme.muted } else { theme.faint });
+            if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked()) {
+                let at = ((p.y - track.top() - thumb_h / 2.0) / room.max(1.0)).clamp(0.0, 1.0) as f64;
+                self.top = (at * span).round() as u64;
+                if !self.status.complete && self.status.read < self.top {
+                    self.message = Some(format!("Reading up to row {}…", self.top + 1));
+                }
+            }
+        }
+        // Sideways.
+        let track = Rect::from_min_max(pos2(body.left(), area.bottom() - BAR), pos2(body.right(), area.bottom()));
+        painter.rect_filled(track, CornerRadius::ZERO, theme.panel);
+        if content_w > body.width() && track.width() > 0.0 {
+            let thumb_w = (track.width() * body.width() / content_w).max(24.0).min(track.width().max(0.0));
+            let room = track.width() - thumb_w;
+            let x = track.left() + self.left / (content_w - body.width()) * room;
+            let thumb = Rect::from_min_size(pos2(x, track.top() + 2.0), vec2(thumb_w, BAR - 4.0));
+            let resp = ui.interact(track, ui.scope_id().with("grid-hbar"), Sense::click_and_drag());
+            painter.rect_filled(thumb, CornerRadius::same(3), if resp.dragged() { theme.muted } else { theme.faint });
+            if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked()) {
+                let at = ((p.x - track.left() - thumb_w / 2.0) / room.max(1.0)).clamp(0.0, 1.0);
+                self.left = at * (content_w - body.width());
+            }
+        }
+    }
+
+    fn pane(&mut self, ui: &mut Ui, rect: Rect, theme: &Theme, schema: &Schema) {
+        let Some(pane) = &self.pane else { return };
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, CornerRadius::ZERO, theme.raised);
+        painter.hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, theme.border));
+        let name = schema.columns.get(pane.column).map_or("", |c| c.name.as_str());
+        let mut title = format!("{name}, row {} — Esc closes", pane.row + 1);
+        if let Some(note) = &pane.note {
+            title = format!("{title} · {note}");
+        }
+        painter.text(rect.left_top() + vec2(8.0, 6.0), Align2::LEFT_TOP, title, FontId::proportional(12.0), theme.muted);
+        let mut text: &str = match &pane.text {
+            Some(t) => t,
+            None => "Reading…",
+        };
+        let inner = Rect::from_min_max(rect.min + vec2(8.0, 24.0), rect.max - vec2(8.0, 6.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+        egui::ScrollArea::vertical().id_salt("grid-cell").auto_shrink([false, false]).show(&mut child, |ui| {
+            ui.add(egui::TextEdit::multiline(&mut text).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE));
+        });
+    }
+
+    fn footer(&mut self, ui: &mut Ui, painter: &egui::Painter, rect: Rect, theme: &Theme) {
+        painter.rect_filled(rect, CornerRadius::ZERO, theme.panel);
+        painter.hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, theme.border));
+        let (text, color) = match (&self.error, &self.message) {
+            (Some(e), _) => (e.clone(), theme.error),
+            (None, Some(m)) => (format!("{} · {m}", self.summary()), theme.muted),
+            (None, None) => (self.summary(), theme.muted),
+        };
+        painter.with_clip_rect(rect.shrink(4.0)).text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, text, FontId::proportional(12.0), color);
+        let _ = ui;
+    }
+
+    /// The footer: where the cursor is, how far reading got, the sort.
+    pub fn summary(&self) -> String {
+        let Some(schema) = &self.schema else { return "Opening…".into() };
+        let rows = self.rows();
+        let of = if self.status.complete { fmt_count(rows) } else { format!("about {}", fmt_count(rows)) };
+        let mut parts = vec![format!("Row {} of {of}", fmt_count(self.cursor.0 + 1))];
+        if !self.status.complete {
+            parts.push(if self.status.sorting {
+                "sorting on the server…".to_owned()
+            } else if self.to_end.is_some() {
+                format!("reading: {} so far (Esc stops)", fmt_count(self.status.read))
+            } else {
+                format!("{} read", fmt_count(self.status.read))
+            });
+        }
+        if !self.sort.is_empty() {
+            let by: Vec<String> = self.sort.iter().map(|k| format!("{}{}", k.column, if k.desc { " ▼" } else { "" })).collect();
+            parts.push(format!("sorted by {}", by.join(", ")));
+        }
+        if let Some(note) = &schema.note {
+            parts.push(note.clone());
+        }
+        if self.status.reopened {
+            parts.push("read again after a pause".into());
+        }
+        parts.join(" · ")
+    }
+}
+
+/// A count with thousands separated: `1,250,000`.
+fn fmt_count(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
+}
+
+/// A column's width at first, by what it holds.
+fn default_width(c: &GridColumn) -> f32 {
+    let name = 24.0 + c.name.chars().count() as f32 * 7.5;
+    let by_kind: f32 = match c.kind.as_str() {
+        "number" => 90.0,
+        "bool" => 60.0,
+        "date" => 170.0,
+        "binary" => 180.0,
+        _ => 200.0,
+    };
+    by_kind.max(name).min(360.0)
+}
+
+/// A value in one line, as a cell shows it.
+fn shown(v: &RowValue) -> String {
+    let text = match v {
+        RowValue::Cut { text, len } => format!("{text}… ({})", crate::fmt::size(*len)),
+        v => copied(v),
+    };
+    let one_line: String = text.chars().take(SHOWN).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    one_line
+}
+
+/// A value as copied (and shown whole): as is; NULL as nothing.
+fn copied(v: &RowValue) -> String {
+    match v {
+        RowValue::Null => String::new(),
+        RowValue::Int(i) => i.to_string(),
+        RowValue::Float(f) => f.to_string(),
+        RowValue::Text(t) => t.clone(),
+        RowValue::Bool(b) => if *b { "1" } else { "0" }.to_owned(),
+        RowValue::Cut { text, .. } => text.clone(),
+    }
+}
+
+/// A grid in a window of its own (F3 on a table).
+pub struct GridWindow {
+    pub win: DialogWindow,
+    pub grid: Grid,
+}
+
+impl GridWindow {
+    pub fn new(ctx: &egui::Context, n: u64, host: Arc<PluginHost>, path: String, name: &str) -> Self {
+        let win = DialogWindow::new(ctx, n, format!("{name} — Cross Commander")).resizable(vec2(1000.0, 640.0), vec2(480.0, 260.0)).standalone();
+        GridWindow { win, grid: Grid::new(host, path) }
+    }
+
+    /// Shows the window for this frame; false when it is to close.
+    pub fn show(&mut self, ctx: &egui::Context, env: &WindowEnv<'_>) -> bool {
+        let grid = &mut self.grid;
+        let theme = env.theme;
+        let shown = self.win.show(ctx, env, |ui, _own_window| {
+            // Its keys: its own window's, or (drawn inside the main window)
+            // the main window's, which then leaves them to it.
+            let mut close = false;
+            let ctx = ui.ctx().clone();
+            ui.input_mut(|i| {
+                i.events.retain(|e| match grid.input(&ctx, e) {
+                    Some(action) => {
+                        close |= action == Some(Action::Close);
+                        false
+                    }
+                    None => true,
+                })
+            });
+            grid.show(ui, theme);
+            close
+        });
+        !(shown.close_requested || shown.inner.unwrap_or(false))
+    }
+}
+
+impl Drop for Grid {
+    fn drop(&mut self) {
+        // Dropping the open table's replies cancels it: the plugin stops
+        // its query.
+        self.to_end = None;
+        self.fetching.clear();
+        self.open = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_and_values_as_shown_and_copied() {
+        assert_eq!(fmt_count(0), "0");
+        assert_eq!(fmt_count(1_250_000), "1,250,000");
+        assert_eq!(shown(&RowValue::Text("a\nb\tc".into())), "a b c");
+        assert_eq!(copied(&RowValue::Bool(true)), "1");
+        assert_eq!(copied(&RowValue::Null), "");
+        assert!(shown(&RowValue::Cut { text: "abc".into(), len: 48_213 }).starts_with("abc… ("));
+        let w = |kind: &str, name: &str| default_width(&GridColumn { name: name.into(), kind: kind.into(), sql: String::new(), null: false, key: false, sortable: true });
+        assert_eq!(w("number", "Id"), 90.0);
+        assert!(w("text", &"x".repeat(80)) <= 360.0);
+    }
+}

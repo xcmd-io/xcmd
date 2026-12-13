@@ -20,6 +20,7 @@ use crate::paths::{item_name, Kind, ObjName, Part};
 pub enum Cell {
     Null,
     Int(i64),
+    Float(f64),
     Text(String),
     Bool(bool),
 }
@@ -48,6 +49,7 @@ impl Cell {
         match self {
             Cell::Null => Value::Null,
             Cell::Int(i) => Value::Int(*i),
+            Cell::Float(f) => Value::Float(*f),
             Cell::Text(t) => Value::Text(t.clone()),
             Cell::Bool(b) => Value::Text(if *b { "yes" } else { "" }.into()),
         }
@@ -56,11 +58,19 @@ impl Cell {
 
 pub type Rows = Vec<Vec<Cell>>;
 
+/// Rows as a query sends them, read only as fast as they are taken: the
+/// server waits while they aren't. Dropping it stops the query.
+pub type RowStream = tokio::sync::mpsc::Receiver<Result<Vec<Cell>>>;
+
 /// Runs queries: SQL Server, or a fake in tests.
 pub trait Server: Send + Sync + 'static {
     /// Runs `query` on connection `conn`, in database `db` (for queries
     /// about one); may ask to sign in through `job`'s forms.
     fn query(&self, job: &mut Job, conn: &str, db: Option<&str>, query: &Query) -> impl Future<Output = Result<Rows>> + Send;
+
+    /// Runs `sql` in database `db` on a connection of its own, kept for it,
+    /// and streams its rows.
+    fn stream(&self, job: &mut Job, conn: &str, db: &str, sql: String) -> impl Future<Output = Result<RowStream>> + Send;
 
     /// Forgets what it keeps of connection `conn` (renamed, removed).
     fn forget(&self, conn: &str) -> impl Future<Output = ()> + Send;
@@ -92,6 +102,17 @@ pub enum Query {
     Schema { id: i64 },
     /// A user: type, login, default schema, authentication.
     User { id: i64 },
+    /// The columns of table or view `id`, for reading its rows: name, type
+    /// as the server keeps it (the base of alias types), as written,
+    /// nullable, max length, CLR.
+    GridColumns { id: i64 },
+    /// About how many rows table `id` has (None for views).
+    RowCount { id: i64 },
+    /// Whether the database reads without locks: read-committed snapshot,
+    /// snapshot isolation allowed.
+    Isolation,
+    /// Generated T-SQL (a row's full value).
+    Raw { sql: String, params: Vec<String> },
 }
 
 /// Seconds since the Unix epoch of a `datetime` in the server's time.
@@ -226,6 +247,25 @@ WHERE t.user_type_id = {id}",
                 none,
             ),
             Query::Schema { id } => (format!("SELECT USER_NAME(principal_id) FROM sys.schemas WHERE schema_id = {id}"), none),
+            Query::GridColumns { id } => (
+                format!(
+                    "SELECT c.name, CASE WHEN c.system_type_id = 240 THEN TYPE_NAME(c.user_type_id) ELSE TYPE_NAME(c.system_type_id) END, {}, \
+CAST(c.is_nullable AS bit), CAST(c.max_length AS bigint), CAST(CASE WHEN c.system_type_id = 240 THEN 1 ELSE 0 END AS bit) \
+FROM sys.columns c JOIN sys.types ty ON ty.user_type_id = c.user_type_id WHERE c.object_id = {id} ORDER BY c.column_id",
+                    type_text("c", "ty")
+                ),
+                none,
+            ),
+            Query::RowCount { id } => {
+                (format!("SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = {id} AND p.index_id IN (0, 1)"), none)
+            }
+            Query::Isolation => (
+                "SELECT CAST(is_read_committed_snapshot_on AS bit), CAST(CASE WHEN snapshot_isolation_state = 1 THEN 1 ELSE 0 END AS bit) \
+FROM sys.databases WHERE name = DB_NAME()"
+                    .into(),
+                none,
+            ),
+            Query::Raw { sql, params } => (sql.clone(), params.clone()),
             Query::User { id } => (
                 format!(
                     "SELECT type, SUSER_SNAME(sid), default_schema_name, authentication_type_desc FROM sys.database_principals WHERE principal_id = {id}"
@@ -393,7 +433,8 @@ pub const DATABASES: &str = "databases";
 /// Every layout, by key: databases, each kind's objects, each part's
 /// items.
 pub fn layouts() -> Vec<Layout> {
-    let layout = |key: &str, label: &str, columns: Vec<ColumnDef>| Layout { key: key.into(), label: label.into(), columns };
+    // Tables and views can be viewed as tables (F3).
+    let layout = |key: &str, label: &str, columns: Vec<ColumnDef>| Layout { key: key.into(), label: label.into(), columns, rows: matches!(key, "tables" | "views") };
     vec![
         layout(
             DATABASES,

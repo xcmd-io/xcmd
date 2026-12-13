@@ -97,6 +97,9 @@ pub mod op {
     pub const SET_PROPS: &str = "set_props";
     /// List users and groups for owner fields (`principals`).
     pub const PRINCIPALS: &str = "principals";
+    /// Folders whose layout says `rows` can be viewed as tables (F3):
+    /// `rows_open`, `rows_fetch`, `cell`.
+    pub const ROWS: &str = "rows";
 }
 
 /// Which subfolder totals a `size` request asks for (`"subfolders":true`):
@@ -887,6 +890,9 @@ pub struct Layout {
     /// What menus call it (`key` if the plugin gives none).
     pub label: String,
     pub columns: Vec<ColumnDef>,
+    /// Its folders' folders can be viewed as tables (`rows_open`): a
+    /// database's tables (with [`op::ROWS`]).
+    pub rows: bool,
 }
 
 impl Layout {
@@ -898,7 +904,8 @@ impl Layout {
         }
         let label = v.get("label").and_then(Json::as_str).filter(|l| !l.is_empty()).map_or_else(|| key.clone(), str::to_owned);
         let columns = v.get("columns").and_then(Json::as_array).unwrap_or_default().iter().filter_map(ColumnDef::from_json).collect();
-        Some(Layout { key, label, columns })
+        let rows = v.get("rows").and_then(Json::as_bool).unwrap_or(false);
+        Some(Layout { key, label, columns, rows })
     }
 
     fn write_json(&self, out: &mut String) {
@@ -914,6 +921,9 @@ impl Layout {
             c.write_json(cols);
         }
         cols.push(']');
+        if self.rows {
+            o.raw("rows", "true");
+        }
         *out = o.finish();
     }
 }
@@ -1136,6 +1146,101 @@ impl ContainerChange {
     }
 }
 
+
+/// A column to sort a table's rows by (`rows_open`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SortKey {
+    pub column: String,
+    pub desc: bool,
+}
+
+/// A column of a table's rows (`schema`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridColumn {
+    pub name: String,
+    /// How values look: `number` (right-aligned), `text`, `bool`, `date`,
+    /// `binary` (hex text).
+    pub kind: String,
+    /// Its type as the source writes it (`nvarchar(200)`).
+    pub sql: String,
+    pub null: bool,
+    /// Part of the key that identifies rows.
+    pub key: bool,
+    /// The source can sort by it.
+    pub sortable: bool,
+}
+
+impl GridColumn {
+    fn write_json(&self, out: &mut String) {
+        let mut o = ObjWriter::new(std::mem::take(out));
+        o.str("name", &self.name);
+        o.str("kind", &self.kind);
+        o.str("sql", &self.sql);
+        if self.null {
+            o.raw("null", "true");
+        }
+        if self.key {
+            o.raw("key", "true");
+        }
+        if !self.sortable {
+            o.raw("sortable", "false");
+        }
+        *out = o.finish();
+    }
+
+    fn from_json(v: &Json) -> Option<GridColumn> {
+        let s = |k: &str| v.get(k).and_then(Json::as_str).map(str::to_owned);
+        let b = |k: &str, d: bool| v.get(k).and_then(Json::as_bool).unwrap_or(d);
+        Some(GridColumn {
+            name: s("name")?,
+            kind: s("kind").unwrap_or_else(|| "text".into()),
+            sql: s("sql").unwrap_or_default(),
+            null: b("null", false),
+            key: b("key", false),
+            sortable: b("sortable", true),
+        })
+    }
+}
+
+/// A value in a table's row: `null`, a number, a string, a bool, or a long
+/// value cut short, `{"cut":"…","len":48213}` (`len`: its full size).
+#[derive(Debug, Clone, PartialEq)]
+pub enum RowValue {
+    Null,
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Bool(bool),
+    Cut { text: String, len: u64 },
+}
+
+impl RowValue {
+    pub fn to_json(&self) -> Json {
+        match self {
+            RowValue::Null => Json::Null,
+            RowValue::Int(i) => Json::Int(*i),
+            RowValue::Float(f) => Json::Float(*f),
+            RowValue::Text(t) => Json::Str(t.clone()),
+            RowValue::Bool(b) => Json::Bool(*b),
+            RowValue::Cut { text, len } => Json::Obj(vec![("cut".into(), Json::Str(text.clone())), ("len".into(), Json::Int(*len as i64))]),
+        }
+    }
+
+    pub fn from_json(v: &Json) -> RowValue {
+        match v {
+            Json::Int(i) => RowValue::Int(*i),
+            Json::Float(f) => RowValue::Float(*f),
+            Json::Str(t) => RowValue::Text(t.clone()),
+            Json::Bool(b) => RowValue::Bool(*b),
+            Json::Obj(_) => RowValue::Cut {
+                text: v.get("cut").and_then(Json::as_str).unwrap_or_default().to_owned(),
+                len: v.get("len").and_then(Json::as_u64).unwrap_or(0),
+            },
+            _ => RowValue::Null,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     /// Starts a plugin-owned interactive PTY; its id identifies the shell.
@@ -1144,6 +1249,15 @@ pub enum Request {
     ShellInput { id: u64, data: String },
     ShellResize { id: u64, cols: u16, rows: u16 },
     ShellCd { id: u64, path: String },
+    /// Opens the rows of a table (a folder whose layout has `rows`), sorted
+    /// by `sort` (empty: as the source has them). Stays open, as a shell
+    /// does, until cancelled; `rows_fetch` and `cell` name it as `target`.
+    RowsOpen { id: u64, path: String, sort: Vec<SortKey> },
+    /// Rows `offset`… (at most `limit`) of open table `target`, once read;
+    /// `to_end`: read all of them first.
+    RowsFetch { id: u64, target: u64, offset: u64, limit: u64, to_end: bool },
+    /// The full value of column `column` of row `row` of open table `target`.
+    Cell { id: u64, target: u64, row: u64, column: String },
     /// `{"id":0,"op":"hello","protocol":1}`
     Hello { id: u64, protocol: i64 },
     /// `{"id":1,"op":"list","path":"../docs","base":"/home/me/src"}`
@@ -1264,6 +1378,9 @@ impl Request {
             | Request::ShellInput { id, .. }
             | Request::ShellResize { id, .. }
             | Request::ShellCd { id, .. }
+            | Request::RowsOpen { id, .. }
+            | Request::RowsFetch { id, .. }
+            | Request::Cell { id, .. }
             | Request::Hello { id, .. }
             | Request::List { id, .. }
             | Request::Details { id, .. }
@@ -1338,6 +1455,33 @@ impl Request {
             Request::Cancel { target, .. } => {
                 o.str("op", "cancel");
                 o.int("target", *target as i64);
+            }
+            Request::RowsOpen { path, sort, .. } => {
+                o.str("op", "rows_open");
+                o.str("path", path);
+                if !sort.is_empty() {
+                    let sort = Json::Arr(
+                        sort.iter()
+                            .map(|k| Json::Obj(vec![("column".into(), Json::Str(k.column.clone())), ("desc".into(), Json::Bool(k.desc))]))
+                            .collect(),
+                    );
+                    sort.write_to(o.key("sort"));
+                }
+            }
+            Request::RowsFetch { target, offset, limit, to_end, .. } => {
+                o.str("op", "rows_fetch");
+                o.int("target", *target as i64);
+                o.int("offset", *offset as i64);
+                o.int("limit", *limit as i64);
+                if *to_end {
+                    o.raw("to_end", "true");
+                }
+            }
+            Request::Cell { target, row, column, .. } => {
+                o.str("op", "cell");
+                o.int("target", *target as i64);
+                o.int("row", *row as i64);
+                o.str("column", column);
             }
             Request::Mkdir { path, name, .. } => {
                 o.str("op", "mkdir");
@@ -1572,6 +1716,35 @@ impl Request {
                 id,
                 target: v.get("target").and_then(Json::as_u64).ok_or("missing \"target\"")?,
             },
+            "rows_open" => Request::RowsOpen {
+                id,
+                path: s("path").ok_or("missing \"path\"")?,
+                sort: v
+                    .get("sort")
+                    .and_then(Json::as_array)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|k| {
+                        Some(SortKey {
+                            column: k.get("column")?.as_str()?.to_owned(),
+                            desc: k.get("desc").and_then(Json::as_bool).unwrap_or(false),
+                        })
+                    })
+                    .collect(),
+            },
+            "rows_fetch" => Request::RowsFetch {
+                id,
+                target: v.get("target").and_then(Json::as_u64).ok_or("missing \"target\"")?,
+                offset: v.get("offset").and_then(Json::as_u64).unwrap_or(0),
+                limit: v.get("limit").and_then(Json::as_u64).unwrap_or(0),
+                to_end: v.get("to_end").and_then(Json::as_bool).unwrap_or(false),
+            },
+            "cell" => Request::Cell {
+                id,
+                target: v.get("target").and_then(Json::as_u64).ok_or("missing \"target\"")?,
+                row: v.get("row").and_then(Json::as_u64).ok_or("missing \"row\"")?,
+                column: s("column").ok_or("missing \"column\"")?,
+            },
             "mkdir" => Request::Mkdir {
                 id,
                 path: s("path").ok_or("missing \"path\"")?,
@@ -1768,6 +1941,19 @@ pub enum Response {
     ShellData { id: u64, data: String },
     /// A prompt-ready shell's current directory, in plugin path syntax.
     ShellCwd { id: u64, path: String },
+    /// An open table's columns, first (`rows_open`). `rows_estimate`: about
+    /// how many rows it has; `cells`: full values can be read (`cell`);
+    /// `note`: shown with the rows (`Dirty read`).
+    Schema { id: u64, columns: Vec<GridColumn>, rows_estimate: Option<u64>, cells: bool, note: Option<String> },
+    /// How far reading an open table got: rows `read` so far, all of them
+    /// (`complete`), still sorting before the first, read again after
+    /// being closed while idle (`reopened`).
+    RowsStatus { id: u64, read: u64, complete: bool, sorting: bool, reopened: bool },
+    /// Rows from `offset` (`rows_fetch`), each a value per column.
+    Rows { id: u64, offset: u64, rows: Vec<Vec<RowValue>> },
+    /// A full value (`cell`): text, or for binary values hex text; `cut`:
+    /// longer than the plugin sends, and cut short there.
+    CellValue { id: u64, text: String, binary: bool, cut: bool },
     /// `{"id":0,"type":"hello","name":"Local","protocol":1,"sep":"/","home":"/home/me","columns":[...]}`
     /// (Boxed: it comes once, and keeps every other response small.)
     Hello { id: u64, info: Box<PluginInfo> },
@@ -1876,6 +2062,10 @@ impl Response {
             Response::ShellContext { id, .. }
             | Response::ShellData { id, .. }
             | Response::ShellCwd { id, .. }
+            | Response::Schema { id, .. }
+            | Response::RowsStatus { id, .. }
+            | Response::Rows { id, .. }
+            | Response::CellValue { id, .. }
             | Response::Hello { id, .. }
             | Response::Location { id, .. }
             | Response::Items { id, .. }
@@ -2180,6 +2370,53 @@ impl Response {
                 o.int("files", *files as i64);
                 o.int("folders", *folders as i64);
             }
+            Response::Schema { columns, rows_estimate, cells, note, .. } => {
+                o.str("type", "schema");
+                let out = o.key("columns");
+                out.push('[');
+                for (i, c) in columns.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    c.write_json(out);
+                }
+                out.push(']');
+                if let Some(n) = rows_estimate {
+                    o.int("rows_estimate", *n as i64);
+                }
+                if *cells {
+                    o.raw("cells", "true");
+                }
+                if let Some(note) = note {
+                    o.str("note", note);
+                }
+            }
+            Response::RowsStatus { read, complete, sorting, reopened, .. } => {
+                o.str("type", "rows_status");
+                o.int("read", *read as i64);
+                o.raw("complete", if *complete { "true" } else { "false" });
+                if *sorting {
+                    o.raw("sorting", "true");
+                }
+                if *reopened {
+                    o.raw("reopened", "true");
+                }
+            }
+            Response::Rows { offset, rows, .. } => {
+                o.str("type", "rows");
+                o.int("offset", *offset as i64);
+                Json::Arr(rows.iter().map(|r| Json::Arr(r.iter().map(RowValue::to_json).collect())).collect()).write_to(o.key("rows"));
+            }
+            Response::CellValue { text, binary, cut, .. } => {
+                o.str("type", "cell");
+                o.str("text", text);
+                if *binary {
+                    o.raw("binary", "true");
+                }
+                if *cut {
+                    o.raw("cut", "true");
+                }
+            }
             Response::Data { size, revision, data, .. } => {
                 o.str("type", "data");
                 o.int("size", *size as i64);
@@ -2427,6 +2664,37 @@ impl Response {
                 files: v.get("files").and_then(Json::as_u64).unwrap_or(0),
                 folders: v.get("folders").and_then(Json::as_u64).unwrap_or(0),
             },
+            "schema" => Response::Schema {
+                id,
+                columns: v.get("columns").and_then(Json::as_array).unwrap_or_default().iter().filter_map(GridColumn::from_json).collect(),
+                rows_estimate: v.get("rows_estimate").and_then(Json::as_u64),
+                cells: v.get("cells").and_then(Json::as_bool).unwrap_or(false),
+                note: s("note"),
+            },
+            "rows_status" => Response::RowsStatus {
+                id,
+                read: v.get("read").and_then(Json::as_u64).unwrap_or(0),
+                complete: v.get("complete").and_then(Json::as_bool).unwrap_or(false),
+                sorting: v.get("sorting").and_then(Json::as_bool).unwrap_or(false),
+                reopened: v.get("reopened").and_then(Json::as_bool).unwrap_or(false),
+            },
+            "rows" => Response::Rows {
+                id,
+                offset: v.get("offset").and_then(Json::as_u64).unwrap_or(0),
+                rows: v
+                    .get("rows")
+                    .and_then(Json::as_array)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|r| r.as_array().unwrap_or_default().iter().map(RowValue::from_json).collect())
+                    .collect(),
+            },
+            "cell" => Response::CellValue {
+                id,
+                text: s("text").unwrap_or_default(),
+                binary: v.get("binary").and_then(Json::as_bool).unwrap_or(false),
+                cut: v.get("cut").and_then(Json::as_bool).unwrap_or(false),
+            },
             "data" => Response::Data {
                 id,
                 size: v.get("size").and_then(Json::as_u64).ok_or("data without valid \"size\"")?,
@@ -2595,6 +2863,15 @@ mod tests {
             Request::Roots { id: 9 },
             Request::RootAction { id: 11, action: "new".into() },
             Request::Reorder { id: 13, path: String::new(), names: vec!["web".into(), "db".into()] },
+            Request::RowsOpen { id: 50, path: "/prod/Sales/Tables/dbo.Customers".into(), sort: vec![] },
+            Request::RowsOpen {
+                id: 50,
+                path: "/p".into(),
+                sort: vec![SortKey { column: "Name".into(), desc: true }, SortKey { column: "Id".into(), desc: false }],
+            },
+            Request::RowsFetch { id: 51, target: 50, offset: 2000, limit: 200, to_end: false },
+            Request::RowsFetch { id: 52, target: 50, offset: 0, limit: 0, to_end: true },
+            Request::Cell { id: 53, target: 50, row: 2001, column: "Photo".into() },
             Request::Size { id: 10, path: "/x".into(), names: vec!["a".into(), "b c".into()], subfolders: None },
             Request::Size { id: 10, path: "/x".into(), names: vec!["a".into()], subfolders: Some(SubSizes::default()) },
             Request::Size { id: 10, path: "/x".into(), names: vec![], subfolders: Some(SubSizes { max_depth: 0, min_bytes: 0, max_reported: 5 }) },
@@ -2763,6 +3040,31 @@ mod tests {
             Response::ShellContext { id: 1, path: "/host/dir".into(), key: Some("opaque-session-key".into()) },
             Response::ShellData { id: 80, data: "aGkN".into() },
             Response::ShellCwd { id: 80, path: "/host/dir".into() },
+            Response::Schema {
+                id: 50,
+                columns: vec![
+                    GridColumn { name: "Id".into(), kind: "number".into(), sql: "int".into(), null: false, key: true, sortable: true },
+                    GridColumn { name: "Photo".into(), kind: "binary".into(), sql: "varbinary(max)".into(), null: true, key: false, sortable: false },
+                ],
+                rows_estimate: Some(1_250_000),
+                cells: true,
+                note: Some("Dirty read".into()),
+            },
+            Response::Schema { id: 50, columns: vec![], rows_estimate: None, cells: false, note: None },
+            Response::RowsStatus { id: 50, read: 11000, complete: false, sorting: true, reopened: false },
+            Response::Rows {
+                id: 51,
+                offset: 2000,
+                rows: vec![vec![
+                    RowValue::Int(2001),
+                    RowValue::Text("Ann".into()),
+                    RowValue::Null,
+                    RowValue::Bool(true),
+                    RowValue::Float(1.5),
+                    RowValue::Cut { text: "0x89504E47".into(), len: 48213 },
+                ]],
+            },
+            Response::CellValue { id: 53, text: "long".into(), binary: false, cut: true },
             Response::Hello {
                 id: 0,
                 info: Box::new(PluginInfo {
@@ -2771,6 +3073,7 @@ mod tests {
                         key: "tables".into(),
                         label: "Tables".into(),
                         columns: vec![ColumnDef::new("name", "Name", ColumnType::Name), ColumnDef::new("rows", "Rows", ColumnType::Number)],
+                        rows: true,
                     }],
                     root_columns: vec![
                         ColumnDef::new("name", "Name", ColumnType::Name),
