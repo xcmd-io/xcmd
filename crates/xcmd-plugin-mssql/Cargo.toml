@@ -25,6 +25,8 @@ base64 = "0.22"
 sha2 = "0.10"
 zeroize = "1"
 futures-util = "0.3"
+unicode-width = "0.2"
+xcmd-core = { path = "../xcmd-core" }
 
 # Windows sign-in through SSPI, as the current user or with a DOMAIN\name
 # and password. (Elsewhere tiberius would use sspi-rs for the latter, whose

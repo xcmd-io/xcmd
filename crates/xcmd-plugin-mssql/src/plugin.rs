@@ -34,7 +34,7 @@ pub fn info() -> PluginInfo {
         root_columns: catalog::root_columns(),
         layouts: catalog::layouts(),
         root_item_icon: Some(xcmd_protocol::item_icon::SERVER.into()),
-        ops: [op::ROOTS, op::REORDER, op::READ, op::RENAME, op::DELETE, op::ROWS].map(String::from).to_vec(),
+        ops: [op::ROOTS, op::REORDER, op::READ, op::RENAME, op::DELETE, op::ROWS, op::SHELL].map(String::from).to_vec(),
         names: NameRules::basic("/"),
         local: false,
         container: None,
@@ -149,6 +149,11 @@ impl<S: Server> Mssql<S> {
             }
             Request::List { path, base, .. } => self.list(&mut job, &path, base.as_deref()).await,
             Request::RowsOpen { path, sort, .. } => self.open_rows(job, &path, &sort).await,
+            Request::ShellOpen { path, cols, .. } => {
+                crate::console::run(&self.server, job, &path, cols).await?;
+                done(id, None, None);
+                Ok(())
+            }
             Request::Read { path, offset, length, revision, .. } => self.read(&mut job, &path, offset, length, revision).await,
             _ => Err(Failure::new(code::UNSUPPORTED, "SQL Server can't do that (yet)")),
         }
@@ -177,11 +182,15 @@ impl<S: Server> Mssql<S> {
     async fn list(&self, job: &mut Job, path: &str, base: Option<&str>) -> Result<()> {
         let id = job.id;
         let place = Place::parse(path, base)?;
-        let conn = match place.conn() {
-            Some(conn) => Some(connection::find(conn)?.0),
-            None => None,
-        };
-        let conn = conn.as_deref().unwrap_or_default();
+        let found = place.conn().map(connection::find).transpose()?;
+        // The console's terminal: one per connection, a new one when its
+        // settings change.
+        let shell = found.as_ref().map(|(name, c)| {
+            let settings = toml::to_string(c).unwrap_or_default();
+            let hash: String = Sha256::digest(settings.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
+            format!("{name}:{hash}")
+        });
+        let conn = found.as_ref().map_or("", |(name, _)| name.as_str());
         let (here, layout, items) = match place {
             Place::Top => {
                 let saved = connection::load()?;
@@ -238,6 +247,7 @@ impl<S: Server> Mssql<S> {
         };
         let here = here.path();
         location(id, &here, layout);
+        send(Response::ShellContext { id, path: here.clone(), key: shell });
         send(Response::Items { id, items });
         done(id, Some(here), None);
         Ok(())

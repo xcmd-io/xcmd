@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use xcmd_plugin_kit::{Failure, Job, Plugin, Result};
 use xcmd_protocol::{code, Request, Response, RowValue, Value};
 
-use crate::catalog::{Cell, Query, Rows, Server};
+use crate::catalog::{Cell, ConsoleColumn, Event, Query, Ran, Rows, Server, Session};
 use crate::paths::{Kind, ObjName, Part};
 use crate::plugin::Mssql;
 
@@ -23,6 +23,35 @@ struct Fake {
     streamed: Arc<Mutex<Vec<String>>>,
     /// Rows sent by streams so far (how far the server got).
     sent: Arc<std::sync::atomic::AtomicUsize>,
+    /// What the console's batches send back, by their text; the batches
+    /// run.
+    console: Arc<HashMap<String, Vec<Event>>>,
+    ran: Arc<Mutex<Vec<String>>>,
+}
+
+/// The console's connection to the fake: answers batches as set; one
+/// holding WAITFOR runs until stopped.
+struct FakeSession {
+    answers: Arc<HashMap<String, Vec<Event>>>,
+    ran: Arc<Mutex<Vec<String>>>,
+}
+
+impl Session for FakeSession {
+    async fn run(&mut self, sql: &str, events: &tokio::sync::mpsc::Sender<Event>, stop: &mut tokio::sync::watch::Receiver<bool>) -> Result<Ran> {
+        self.ran.lock().unwrap().push(sql.to_owned());
+        if sql.to_ascii_lowercase().contains("waitfor") {
+            let _ = stop.wait_for(|&s| s).await;
+            return Ok(Ran::Stopped);
+        }
+        let mut answer = self.answers.get(sql).cloned().unwrap_or_default();
+        if let Some(db) = sql.strip_prefix("USE [").and_then(|s| s.strip_suffix(']')) {
+            answer.push(Event::Database(db.to_owned()));
+        }
+        for event in answer {
+            let _ = events.send(event).await;
+        }
+        Ok(Ran::Done)
+    }
 }
 
 impl Fake {
@@ -38,6 +67,13 @@ impl Fake {
 }
 
 impl Server for Fake {
+    type Session = FakeSession;
+
+    async fn session(&self, _job: &mut Job, conn: &str) -> Result<FakeSession> {
+        assert_eq!(conn, "prod");
+        Ok(FakeSession { answers: self.console.clone(), ran: self.ran.clone() })
+    }
+
     async fn query(&self, _job: &mut Job, conn: &str, db: Option<&str>, query: &Query) -> Result<Rows> {
         assert_eq!(conn, "prod", "connections are named as saved");
         let key = format!("{query:?}");
@@ -615,4 +651,153 @@ mod tempfile_dir {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+}
+
+#[test]
+fn each_connection_has_a_console_and_the_top_level_none() {
+    let _lock = xcmd_plugin_kit::capture_lock();
+    let ((), _dir) = with_settings(|| {
+        let context = |responses: &[Response]| {
+            responses.iter().find_map(|r| match r {
+                Response::ShellContext { path, key, .. } => Some((path.clone(), key.clone())),
+                _ => None,
+            })
+        };
+        let (top, plugin) = ask(sales(), list(""));
+        assert_eq!(context(&top), Some((String::new(), None)));
+        let db = ask_plugin(&plugin, list("/prod/Sales"));
+        let tables = ask_plugin(&plugin, list("/PROD/sales"));
+        let (db, tables) = (context(&db).unwrap(), context(&tables).unwrap());
+        assert_eq!(db.0, "/prod/Sales");
+        assert!(db.1.as_deref().is_some_and(|k| k.starts_with("prod:")), "{db:?}");
+        assert_eq!(db.1, tables.1, "one console for the whole connection");
+    });
+}
+
+/// What the console wrote so far, as text without colors.
+fn console_text(sink: &xcmd_plugin_kit::Sink) -> String {
+    use base64::Engine;
+    let bytes: Vec<u8> = sink
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|r| match r {
+            Response::ShellData { data, .. } => base64::engine::general_purpose::STANDARD.decode(data).ok(),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() || c == '~' {
+                    break;
+                }
+            }
+        } else if c != '\r' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn typing(id: u64, text: &str) -> Request {
+    use base64::Engine;
+    Request::ShellInput { id, data: base64::engine::general_purpose::STANDARD.encode(text) }
+}
+
+#[test]
+fn the_console_runs_batches_follows_the_panel_and_is_followed() {
+    let _lock = xcmd_plugin_kit::capture_lock();
+    let ((), _dir) = with_settings(|| {
+        let mut fake = sales();
+        let column = |name: &str, number: bool| ConsoleColumn { name: name.into(), number };
+        fake.console = Arc::new(HashMap::from([
+            ("SELECT DB_NAME(), @@TRANCOUNT".to_owned(), vec![Event::Columns(vec![column("", false), column("", true)]), Event::Row(vec![Some("Sales".into()), Some("0".into())])]),
+            (
+                "select name, id from t;".to_owned(),
+                vec![Event::Columns(vec![column("name", false), column("id", true)]), Event::Row(vec![Some("Ann".into()), Some("7".into())]), Event::Row(vec![None, Some("12".into())]), Event::Count(2)],
+            ),
+            (
+                "select 1\nselect x;".to_owned(),
+                vec![Event::Error { number: 207, class: 16, state: 1, line: 2, procedure: String::new(), message: "Invalid column name 'x'.".into() }],
+            ),
+            ("begin tran;".to_owned(), vec![Event::Transaction(true)]),
+            ("use Archive".to_owned(), vec![Event::Database("Archive".into())]),
+            ("print 'hello';".to_owned(), vec![Event::Message("hello".into())]),
+        ]));
+        let ran = fake.ran.clone();
+        let plugin = Arc::new(Mssql { server: fake });
+        let sink = xcmd_plugin_kit::capture();
+        let (job, handle) = Job::detached(80);
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let open = Request::ShellOpen { id: 80, path: "/prod/Sales/Tables".into(), cols: 80, rows: 24 };
+        let shell = runtime.spawn(plugin.clone().handle(open, job));
+        let cwd = |path: &'static str| move |r: &Response| matches!(r, Response::ShellCwd { path: p, .. } if p == path).then_some(());
+        let shown = |what: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !console_text(&sink).contains(what) {
+                assert!(std::time::Instant::now() < deadline, "no {what:?} in {}", console_text(&sink));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        // In the panel's database, which it then reports.
+        wait_for(&sink, "the first prompt", cwd("/prod/Sales/Tables"));
+        assert_eq!(ran.lock().unwrap()[..2], ["USE [Sales]".to_owned(), "SELECT DB_NAME(), @@TRANCOUNT".to_owned()]);
+        shown("prod/Sales> ");
+
+        // A trailing ; runs it: a table, the count, the time taken.
+        handle.command(typing(80, "select name, id from t;\r"));
+        shown("(2 rows affected)");
+        let text = console_text(&sink);
+        assert!(text.contains(" name │ id\n") && text.contains(" Ann  │  7\n") && text.contains(" NULL │ 12\n"), "{text}");
+        shown("Completed in ");
+
+        // Without one, Enter waits for more; errors give their line.
+        handle.command(typing(80, "select 1\rselect x;\r"));
+        shown("Msg 207, Level 16, State 1, Line 2\nInvalid column name 'x'.");
+        handle.command(typing(80, "print 'hello';\r"));
+        shown("hello\n");
+
+        // USE moves the panel; a transaction shows in the prompt.
+        handle.command(typing(80, "use Archive\rgo\r"));
+        wait_for(&sink, "the panel moved", cwd("/prod/Archive"));
+        handle.command(typing(80, "begin tran;\r"));
+        shown("prod/Archive*> ");
+
+        // The panel moved: so does the console.
+        handle.command(Request::ShellCd { id: 80, path: "/prod/Sales/Views".into() });
+        wait_for(&sink, "the console moved", cwd("/prod/Sales/Views"));
+        assert_eq!(ran.lock().unwrap().last().map(String::as_str), Some("USE [Sales]"));
+
+        // Ctrl+C stops a batch running.
+        handle.command(typing(80, "waitfor delay '1:00';\r"));
+        while !ran.lock().unwrap().iter().any(|s| s.starts_with("waitfor")) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        handle.command(typing(80, "\x03"));
+        shown("Cancelled after ");
+
+        // From xcmd's command line (Ctrl+Enter after it), or with F5: runs
+        // without a ;.
+        handle.command(typing(80, "\x1b[200~select @@version\x1b[201~\x1b[27;5;13~"));
+        handle.command(typing(80, "select 2\x1b[15~"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ran.lock().unwrap().iter().any(|s| s == "select 2") {
+            assert!(std::time::Instant::now() < deadline, "{:?}", ran.lock().unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(ran.lock().unwrap().iter().any(|s| s == "select @@version"));
+
+        // exit: warned first, with a transaction open.
+        handle.command(typing(80, "exit\r"));
+        shown("A transaction is open");
+        handle.command(typing(80, "exit\r"));
+        runtime.block_on(shell).unwrap().unwrap();
+        assert!(sink.lock().unwrap().iter().any(|r| matches!(r, Response::Done { id: 80, .. })));
+    });
 }

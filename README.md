@@ -1820,7 +1820,8 @@ the catalog, or a synonym's, type's, schema's or user's. Row counts and
 sizes come from the catalog (no `COUNT(*)`). Saved connections are
 reordered with `Alt+↑` / `Alt+↓`, renamed with **F2** and removed with
 **F8** (which forgets the password too, unless another connection uses
-it). Nothing in the server can be changed from the panels yet.
+it). Nothing in the server can be changed from the panels yet (the console
+runs anything).
 
 **F3 on a table or view** opens its rows in a grid window (with its name
 and folder in the header, as the viewer's), and **Shift+F3** shows them in
@@ -1844,6 +1845,28 @@ committed data with locks instead. A query asked nothing for 10 minutes
 (2 with `read_committed`) is closed and run again when more rows are
 needed.
 
+**The console.** The terminal (**Ctrl+`**) at a connection's places is a
+SQL console on a connection of its own, so temp tables, `SET` options and
+transactions last until it closes. Its prompt is `prod/Sales>`
+(`prod/Sales*>` in yellow while a transaction is open). A batch runs on a
+line holding only `GO` (`GO 3` runs it three times), on Enter after a
+trailing `;`, and always on **F5** or **Ctrl+E**, as in SSMS. A `;` inside
+`BEGIN … END` or in a `CREATE` or `ALTER` of a procedure, function,
+trigger or view doesn't run it (the continuation prompt shows `GO>`
+then); neither do `GO` and `;` in strings, comments or `[names]`.
+**Shift+Enter** starts a new line, **↑**/**↓** go through the lines and
+then the history (kept in `mssql-history.txt` next to the settings), and a
+paste is inserted, not run line by line. A query typed in xcmd's command
+line runs, `;` or not. Results are tables that fit the terminal (numbers
+right-aligned, `NULL` dimmed, at most `console_rows` rows, 500 by
+default), with `PRINT` messages, row counts, errors with their line, and
+the time taken. **Ctrl+C** cancels a running batch on the server. The
+console follows the panel's database (`USE`), and the panel follows the
+console's when you type `USE`. A few commands: `:r file.sql` runs a script
+(from your home folder, or a full path), stopping at its first error
+unless `:on error ignore`; `\x` shows rows one by one; `:help`; `exit`
+closes it (warning first if a transaction is open).
+
 Connections are saved in the settings file:
 
 ```toml
@@ -1854,6 +1877,9 @@ database = "Sales"            # opened first (optional)
 encryption = "mandatory"      # or "strict", "optional"
 trust_server_certificate = false
 read_only = true              # browsing only (the default)
+
+[plugin.mssql]
+console_rows = 500            # rows of a console result shown at most
 ```
 
 Set `XCMD_MSSQL_PLUGIN` to the executable's full path to load it from
@@ -2252,7 +2278,7 @@ crates/
   xcmd-plugin-local  local file system plugin (lib + standalone binary); PE version reader
   xcmd-plugin-s3     S3 and compatible object-store plugin
   xcmd-plugin-sftp   SSH/SFTP plugin with saved connections and OS credentials
-  xcmd-plugin-mssql  Microsoft SQL Server plugin: databases and objects as folders, scripts to view
+  xcmd-plugin-mssql  Microsoft SQL Server plugin: databases and objects as folders, scripts, rows, a SQL console
   xcmd-plugin-kit    what network plugins share: request loop, forms, saved connections, passwords
   xcmd-plugin-zip    ZIP archive engine and container provider (in development)
   xcmd-plugin-7z     7z archive engine and container provider

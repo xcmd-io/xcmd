@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 
 use futures_util::StreamExt;
 
-use crate::catalog::{Cell, Query, RowStream, Rows, Server};
+use crate::catalog::{Cell, ConsoleColumn, Event, Query, Ran, RowStream, Rows, Server, Session};
 use crate::connection::{self, Connection, Encryption, Route, SignIn};
 use crate::link::{self, Link};
 use crate::paths::quote;
@@ -157,6 +157,12 @@ impl Default for SqlServer {
 }
 
 impl Server for SqlServer {
+    type Session = SqlSession;
+
+    async fn session(&self, job: &mut Job, conn: &str) -> Result<SqlSession> {
+        Ok(SqlSession { client: self.connect(job, conn).await? })
+    }
+
     async fn query(&self, job: &mut Job, conn: &str, db: Option<&str>, query: &Query) -> Result<Rows> {
         let (sql, params) = query.sql();
         let sql = match db {
@@ -221,6 +227,156 @@ impl Server for SqlServer {
         self.idle.lock().unwrap().remove(conn);
         self.passwords.lock().unwrap().remove(conn);
     }
+}
+
+/// The console's connection.
+pub struct SqlSession {
+    client: Sql,
+}
+
+impl Session for SqlSession {
+    async fn run(&mut self, sql: &str, events: &tokio::sync::mpsc::Sender<Event>, stop: &mut tokio::sync::watch::Receiver<bool>) -> Result<Ran> {
+        use tiberius::BatchItem;
+        let client = &mut self.client;
+        let batch = async {
+            let mut items = client.batch(sql).await?;
+            while let Some(item) = futures_util::TryStreamExt::try_next(&mut items).await? {
+                let event = match item {
+                    BatchItem::Metadata(meta) => Event::Columns(
+                        meta.columns().iter().map(|c| ConsoleColumn { name: c.name().to_owned(), number: is_number(c.column_type()) }).collect(),
+                    ),
+                    BatchItem::Row(row) => Event::Row(row.into_iter().map(shown).collect()),
+                    BatchItem::Message(m) => Event::Message(m.message),
+                    BatchItem::Error(e) => Event::Error {
+                        number: e.code(),
+                        class: e.class(),
+                        state: e.state(),
+                        line: e.line(),
+                        procedure: e.procedure().to_owned(),
+                        message: e.message().to_owned(),
+                    },
+                    BatchItem::Count(n) => Event::Count(n),
+                    BatchItem::Database(db) => Event::Database(db),
+                    BatchItem::Transaction(open) => Event::Transaction(open),
+                };
+                // The console went away: the batch isn't wanted any more.
+                if events.send(event).await.is_err() {
+                    break;
+                }
+            }
+            tiberius::Result::Ok(())
+        };
+        let finished = tokio::select! {
+            result = batch => Some(result),
+            _ = stop.wait_for(|&s| s) => None,
+        };
+        match finished {
+            Some(result) => result.map(|()| Ran::Done).map_err(failure),
+            // The batch's future is dropped: a TDS attention cancels it on
+            // the server, which then answers what it was sending.
+            None => {
+                self.client.cancel_query().await.map_err(failure)?;
+                Ok(Ran::Stopped)
+            }
+        }
+    }
+}
+
+fn is_number(kind: tiberius::ColumnType) -> bool {
+    use tiberius::ColumnType::*;
+    matches!(kind, Int1 | Int2 | Int4 | Int8 | Intn | Float4 | Float8 | Floatn | Money | Money4 | Decimaln | Numericn)
+}
+
+/// Days from 0001-01-01 to 1970-01-01, and from 1900-01-01.
+const DAYS_TO_1970: i64 = 719_162;
+const DAYS_1900_TO_1970: i64 = 25_567;
+
+/// The date `days` after 1970-01-01 (proleptic Gregorian), as
+/// `YYYY-MM-DD` (Howard Hinnant's `civil_from_days`).
+fn date(days: i64) -> String {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// A time of day from `increments` of 10^-`scale` seconds, with `scale`
+/// decimals.
+fn time(increments: u64, scale: u8) -> String {
+    let unit = 10u64.pow(u32::from(scale));
+    let (secs, frac) = (increments / unit, increments % unit);
+    let hms = format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60);
+    if scale == 0 { hms } else { format!("{hms}.{frac:0width$}", width = usize::from(scale)) }
+}
+
+/// A value as the console shows it (None: NULL): as SQL Server Management
+/// Studio does, more or less.
+fn shown(data: ColumnData<'static>) -> Option<String> {
+    use tiberius::time::{DateTime2, Time};
+    let datetime2 = |dt: DateTime2| format!("{} {}", date(i64::from(dt.date().days()) - DAYS_TO_1970), time(dt.time().increments(), dt.time().scale()));
+    Some(match data {
+        ColumnData::U8(v) => v?.to_string(),
+        ColumnData::I16(v) => v?.to_string(),
+        ColumnData::I32(v) => v?.to_string(),
+        ColumnData::I64(v) => v?.to_string(),
+        ColumnData::F32(v) => v?.to_string(),
+        ColumnData::F64(v) => v?.to_string(),
+        ColumnData::Bit(v) => if v? { "1" } else { "0" }.to_owned(),
+        ColumnData::String(v) => v?.into_owned(),
+        ColumnData::Guid(v) => v?.to_string().to_uppercase(),
+        ColumnData::Binary(v) => {
+            let bytes = v?;
+            // Enough for the widest a console cell gets.
+            let mut hex: String = "0x".to_owned() + &bytes.iter().take(64).map(|b| format!("{b:02X}")).collect::<String>();
+            if bytes.len() > 64 {
+                hex.push('…');
+            }
+            hex
+        }
+        ColumnData::Numeric(v) => v?.to_string(),
+        ColumnData::Xml(v) => v?.to_string(),
+        ColumnData::DateTime(v) => {
+            let v = v?;
+            // 1/300 s.
+            let ms = (u64::from(v.seconds_fragments()) * 10).div_ceil(3);
+            let t = time(ms, 3);
+            format!("{} {t}", date(i64::from(v.days()) - DAYS_1900_TO_1970))
+        }
+        ColumnData::SmallDateTime(v) => {
+            let v = v?;
+            format!("{} {}", date(i64::from(v.days()) - DAYS_1900_TO_1970), time(u64::from(v.seconds_fragments()) * 60, 0))
+        }
+        ColumnData::Date(v) => date(i64::from(v?.days()) - DAYS_TO_1970),
+        ColumnData::Time(v) => {
+            let v: Time = v?;
+            time(v.increments(), v.scale())
+        }
+        ColumnData::DateTime2(v) => datetime2(v?),
+        ColumnData::DateTimeOffset(v) => {
+            let v = v?;
+            // Kept in UTC: shown at its offset, as written.
+            let dt = v.datetime2();
+            let offset = i64::from(v.offset());
+            let unit = 10u64.pow(u32::from(dt.time().scale()));
+            let day = 86_400 * unit as i64;
+            let at = i64::from(dt.date().days()) * day + dt.time().increments() as i64 + offset * 60 * unit as i64;
+            let (days, inc) = (at.div_euclid(day), at.rem_euclid(day));
+            let sign = if offset < 0 { '-' } else { '+' };
+            format!(
+                "{} {} {sign}{:02}:{:02}",
+                date(days - DAYS_TO_1970),
+                time(inc as u64, dt.time().scale()),
+                offset.abs() / 60,
+                offset.abs() % 60
+            )
+        }
+    })
 }
 
 async fn run(client: &mut Sql, sql: &str, params: &[String]) -> tiberius::Result<Rows> {
@@ -409,6 +565,28 @@ fn failure(error: tiberius::error::Error) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn values_are_shown_as_ssms_shows_them() {
+        use tiberius::time::{Date, DateTime, DateTime2, DateTimeOffset, SmallDateTime, Time};
+        let day = |y: i64| (y - 1) * 365 + (y - 1) / 4 - (y - 1) / 100 + (y - 1) / 400;
+        // 2024-03-05: days since 0001-01-01.
+        let d = (day(2024) + 31 + 29 + 4) as u32;
+        assert_eq!(shown(ColumnData::Date(Some(Date::new(d)))).unwrap(), "2024-03-05");
+        assert_eq!(shown(ColumnData::Time(Some(Time::new(372_301_234_567, 7)))).unwrap(), "10:20:30.1234567");
+        assert_eq!(shown(ColumnData::DateTime2(Some(DateTime2::new(Date::new(d), Time::new(372_301, 1))))).unwrap(), "2024-03-05 10:20:30.1");
+        // datetime: days since 1900-01-01, 1/300 s.
+        let since_1900 = (u64::from(d) - day(1900) as u64) as i32;
+        assert_eq!(shown(ColumnData::DateTime(Some(DateTime::new(since_1900, 300 * 37_230 + 150)))).unwrap(), "2024-03-05 10:20:30.500");
+        assert_eq!(shown(ColumnData::SmallDateTime(Some(SmallDateTime::new(since_1900 as u16, 620)))).unwrap(), "2024-03-05 10:20:00");
+        // Kept in UTC: 23:30 UTC at +02:00 is 01:30 the next day.
+        let utc = DateTime2::new(Date::new(d), Time::new(23 * 3600 + 1800, 0));
+        assert_eq!(shown(ColumnData::DateTimeOffset(Some(DateTimeOffset::new(utc, 120)))).unwrap(), "2024-03-06 01:30:00 +02:00");
+        assert_eq!(shown(ColumnData::Binary(Some(vec![0xde, 0xad].into()))).unwrap(), "0xDEAD");
+        assert_eq!(shown(ColumnData::Bit(Some(true))).unwrap(), "1");
+        assert_eq!(shown(ColumnData::I32(None)), None);
+        assert_eq!(date(-1), "1969-12-31");
+    }
 
     #[test]
     fn an_untrusted_certificate_is_told_apart_from_other_failures() {

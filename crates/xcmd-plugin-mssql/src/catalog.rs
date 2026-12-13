@@ -62,8 +62,58 @@ pub type Rows = Vec<Vec<Cell>>;
 /// server waits while they aren't. Dropping it stops the query.
 pub type RowStream = tokio::sync::mpsc::Receiver<Result<Vec<Cell>>>;
 
+/// A column of a console result: its name, and whether it holds numbers
+/// (shown right-aligned).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsoleColumn {
+    pub name: String,
+    pub number: bool,
+}
+
+/// What a batch run in the console sends back, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// A result set begins.
+    Columns(Vec<ConsoleColumn>),
+    /// A row of it, as text (None: NULL).
+    Row(Vec<Option<String>>),
+    /// `PRINT`, `RAISERROR` of severity 10 or less.
+    Message(String),
+    /// An error; the batch may go on after it.
+    Error { number: u32, class: u8, state: u8, line: u32, procedure: String, message: String },
+    /// A statement affected (or returned) this many rows.
+    Count(u64),
+    /// The current database is now this one (`USE`).
+    Database(String),
+    /// A transaction began (true) or ended.
+    Transaction(bool),
+}
+
+/// How a batch ended (its errors are events).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ran {
+    Done,
+    /// Stopped (Ctrl+C), and cancelled on the server.
+    Stopped,
+}
+
+/// A connection of the console's own: its temp tables, `SET` options and
+/// transactions last as long as it does.
+pub trait Session: Send + 'static {
+    /// Runs batch `sql`, sending what comes back to `events`, until it
+    /// ends or `stop` turns true (then cancels it on the server). An error
+    /// is a failure of the connection, which can't be used any more.
+    fn run(&mut self, sql: &str, events: &tokio::sync::mpsc::Sender<Event>, stop: &mut tokio::sync::watch::Receiver<bool>) -> impl Future<Output = Result<Ran>> + Send;
+}
+
 /// Runs queries: SQL Server, or a fake in tests.
 pub trait Server: Send + Sync + 'static {
+    type Session: Session;
+
+    /// Opens a connection of the console's own to `conn`; may ask to sign
+    /// in through `job`'s forms.
+    fn session(&self, job: &mut Job, conn: &str) -> impl Future<Output = Result<Self::Session>> + Send;
+
     /// Runs `query` on connection `conn`, in database `db` (for queries
     /// about one); may ask to sign in through `job`'s forms.
     fn query(&self, job: &mut Job, conn: &str, db: Option<&str>, query: &Query) -> impl Future<Output = Result<Rows>> + Send;

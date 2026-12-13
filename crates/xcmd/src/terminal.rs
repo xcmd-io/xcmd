@@ -910,11 +910,13 @@ impl LocalTerminal {
         if !self.cwd.as_deref().is_some_and(|cwd| self.same_directory(cwd, &command.path)) {
             return Err("Shell directory changed unexpectedly; command was not run".into());
         }
+        // A plugin's shell gets Ctrl+Enter: the same as Enter unless it asks
+        // for modified keys (the SQL console runs the command then, finished
+        // with ; or not). Local shells may take it for something else.
+        let modifiers = if self.plugin.is_some() { egui::Modifiers::CTRL } else { egui::Modifiers::NONE };
         self.input_now(&[
             egui::Event::Paste(command.text),
-            egui::Event::Key {
-                key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
-            },
+            egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers },
         ])?;
         self.buffered_running = Some((command.tab, command.path));
         Ok(())

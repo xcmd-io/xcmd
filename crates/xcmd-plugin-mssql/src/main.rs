@@ -4,6 +4,7 @@
 
 mod catalog;
 mod connection;
+mod console;
 mod link;
 mod paths;
 mod plugin;
