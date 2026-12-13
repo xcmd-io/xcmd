@@ -1,5 +1,7 @@
 [workspace]
 resolver = "2"
+# A patched copy, not a member (see vendor/tiberius-ng/VENDORED.md).
+exclude = ["vendor"]
 members = [
     "crates/xcmd",
     "crates/xcmd-cli",
@@ -38,3 +40,8 @@ codegen-units = 4
 # Keep debug builds of the GUI snappy: optimize dependencies even in dev.
 [profile.dev.package."*"]
 opt-level = 2
+
+# The SQL console needs messages and row counts from tiberius-ng, which its
+# releases don't hand over yet; see vendor/tiberius-ng/VENDORED.md.
+[patch.crates-io]
+tiberius-ng = { path = "vendor/tiberius-ng" }
