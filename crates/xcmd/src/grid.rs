@@ -682,15 +682,17 @@ impl Grid {
     /// (bytes, or NULL).
     fn cell_target(&self, row: u64, column: usize, content: Content) -> Target {
         let column = self.schema.as_ref().and_then(|s| s.columns.get(column)).map_or("", |c| c.name.as_str());
-        // The table is where it is shown as being (the header's path).
-        let mut name = format!("{column} · row {}", row + 1);
+        // The name is the column's; the table and the row are where it is
+        // shown as being from (the header's path).
+        let mut name = column.to_owned();
+        let place = crate::viewer::Place { at: self.path.clone(), item: row_locator(self.schema.as_ref().map_or(&[][..], |s| &s.columns[..]), self.row(row), row) };
         match content {
             Content::Bytes(bytes, note) => {
                 if let Some(note) = note {
                     name = format!("{name} ({note})");
                 }
                 match crate::scratch::write("cell", &bytes) {
-                    Ok(path) => Target::File { path: path.to_string_lossy().into_owned(), name, place: Some(self.path.clone()) },
+                    Ok(path) => Target::File { path: path.to_string_lossy().into_owned(), name, place: Some(place) },
                     Err(e) => Target::Note { title: name, text: format!("The value couldn't be written to a file to view: {e}") },
                 }
             }
@@ -1259,7 +1261,7 @@ impl Grid {
                 self.resizing = None;
                 self.keep_layout();
             }
-            let tip = format!("{} · {}{} — drag to move, right-click to hide", column.name, column.sql, if column.key { " · key" } else { "" });
+            let tip = format!("{} · {}{}", column.name, column.sql, if column.key { " · key" } else { "" });
             let resp = if still && self.col_move.is_none() { resp.on_hover_text(tip) } else { resp };
             if resp.clicked() && !moved {
                 let more = ui.input(|i| i.modifiers.shift);
@@ -1496,6 +1498,28 @@ fn shown(v: &RowValue) -> String {
 }
 
 /// A value as copied (and shown whole): as is; NULL as nothing.
+/// Which row `row` is, by its key, as a query would pick it (`Id=7`,
+/// `Code='A1', Line=2`); `row 8` without a key, or while a key value isn't
+/// all here (`values`: the row's, if read).
+fn row_locator(columns: &[GridColumn], values: Option<&Vec<RowValue>>, row: u64) -> String {
+    let by_number = || format!("row {}", row + 1);
+    let Some(values) = values else { return by_number() };
+    let mut parts = Vec::new();
+    for (c, column) in columns.iter().enumerate().filter(|(_, c)| c.key) {
+        let value = match values.get(c) {
+            Some(RowValue::Null) => "NULL".to_owned(),
+            Some(RowValue::Int(i)) => i.to_string(),
+            Some(RowValue::Float(f)) => f.to_string(),
+            Some(RowValue::Bool(b)) => if *b { "1" } else { "0" }.to_owned(),
+            Some(RowValue::Text(t)) if column.kind == "number" => t.clone(),
+            Some(RowValue::Text(t)) => format!("'{}'", t.replace('\'', "''")),
+            Some(RowValue::Cut { .. }) | None => return by_number(),
+        };
+        parts.push(format!("{}={value}", column.name));
+    }
+    if parts.is_empty() { by_number() } else { parts.join(", ") }
+}
+
 fn copied(v: &RowValue) -> String {
     match v {
         RowValue::Null => String::new(),
@@ -1610,6 +1634,21 @@ mod tests {
         let w = |kind: &str, name: &str| default_width(&GridColumn { name: name.into(), kind: kind.into(), sql: String::new(), null: false, key: false, sortable: true });
         assert_eq!(w("number", "Id"), 90.0);
         assert!(w("text", &"x".repeat(80)) <= 360.0);
+    }
+
+    #[test]
+    fn a_row_is_named_by_its_key() {
+        let col = |name: &str, kind: &str, key: bool| GridColumn { name: name.into(), kind: kind.into(), sql: String::new(), null: false, key, sortable: true };
+        let text = |t: &str| RowValue::Text(t.into());
+        let one = [col("Id", "number", true), col("Name", "text", false)];
+        assert_eq!(row_locator(&one, Some(&vec![RowValue::Int(7), text("x")]), 3), "Id=7");
+        let two = [col("Code", "text", true), col("Line", "number", true), col("Note", "text", false)];
+        assert_eq!(row_locator(&two, Some(&vec![text("O'Neil"), text("12345678901234567890"), RowValue::Null]), 3), "Code='O''Neil', Line=12345678901234567890");
+        assert_eq!(row_locator(&two, Some(&vec![RowValue::Null, RowValue::Int(2)]), 3), "Code=NULL, Line=2");
+        // No key, a key value cut short, or the row not read: its number.
+        assert_eq!(row_locator(&[col("Name", "text", false)], Some(&vec![text("x")]), 3), "row 4");
+        assert_eq!(row_locator(&two, Some(&vec![RowValue::Cut { text: "lo".into(), len: 900 }, RowValue::Int(2)]), 3), "row 4");
+        assert_eq!(row_locator(&one, None, 3), "row 4");
     }
 
     #[test]

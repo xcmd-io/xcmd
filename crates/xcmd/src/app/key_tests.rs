@@ -2255,10 +2255,12 @@ fn f3_on_a_table_opens_its_rows_in_a_grid() {
     assert_eq!(grid.input(&ctx, &enter, true), Some(None));
     wait(grid, "the whole value", &|g| !g.busy());
     let file = |target: Option<viewer::Target>| match target {
-        Some(viewer::Target::File { path, name, .. }) => (std::fs::read_to_string(path).unwrap(), name),
+        Some(viewer::Target::File { path, name, place }) => (std::fs::read_to_string(path).unwrap(), name, place),
         other => panic!("{other:?}"),
     };
-    assert_eq!(file(grid.cell_shown()), ("the whole value of row 7".to_owned(), "Name · row 8".to_owned()));
+    // Named by its column; where it is from: the table and the row's key.
+    let shown = file(grid.cell_shown());
+    assert_eq!((shown.0.as_str(), shown.1.as_str(), shown.2.as_ref().map(|p| (p.at.as_str(), p.item.as_str()))), ("the whole value of row 7", "Name", Some(("/db/Tables/dbo.T", "Id=7"))));
     grid.move_to(3, 1, false);
     grid.poll_cell();
     assert_eq!(file(grid.cell_shown()).0, "n3");

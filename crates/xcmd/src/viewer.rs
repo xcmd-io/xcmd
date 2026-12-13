@@ -75,12 +75,27 @@ pub enum Mode {
     Image,
 }
 
+/// Where a value viewed from a file made for it is from: `at`, a table,
+/// and `item` in it, a row (`Id=7`). A window shows both; the viewer below
+/// the rows only the row, since the table is over them.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Place {
+    pub at: String,
+    pub item: String,
+}
+
+impl Place {
+    fn whole(&self) -> String {
+        format!("{} · {}", self.at, self.item)
+    }
+}
+
 /// What the viewer shows.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Target {
     /// `place`: where it is shown as being, instead of its folder (a
     /// table's cell, viewed from a file made for it).
-    File { path: String, name: String, place: Option<String> },
+    File { path: String, name: String, place: Option<Place> },
     RemoteFile { path: String, name: String, host: RemoteHost },
     /// Something that isn't viewed: a folder, a file of a plugin that can't
     /// be read from here.
@@ -2445,12 +2460,14 @@ impl Viewer {
         // view has its list beside it). Shortened from the left if need be;
         // the whole path shows when hovered, in both.
         // A value viewed from a file made for it: where it is from instead.
+        // In a window, the table and the row; below the rows, the row only,
+        // the table being over them (and nothing more when hovered).
         let place = match &self.target {
-            Target::File { place: Some(place), .. } => Some(place.as_str()),
+            Target::File { place: Some(place), .. } => Some(if look.in_window { place.whole() } else { place.item.clone() }),
             _ => None,
         };
         let path = match &self.target {
-            _ if place.is_some() => place.unwrap_or_default(),
+            _ if place.is_some() => place.as_deref().unwrap_or_default(),
             Target::File { path, .. } | Target::RemoteFile { path, .. } => path.as_str(),
             _ => {
                 if cut {
@@ -2460,7 +2477,7 @@ impl Viewer {
             }
         };
         let mut hover = name_rect;
-        if look.in_window {
+        if look.in_window || place.is_some() {
             let folder = if place.is_some() { path } else { parent_of(path) };
             let room = max_w - name_rect.width() - 14.0;
             if !folder.is_empty() && room > 40.0 {
