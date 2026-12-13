@@ -142,11 +142,7 @@ impl<S: Server> Mssql<S> {
             Request::Reorder { .. } => Err(Failure::new(code::UNSUPPORTED, "Only the saved connections can be reordered")),
             Request::Rename { .. } => Err(Failure::new(code::UNSUPPORTED, "Only saved connections can be renamed here")),
             Request::Delete { .. } => Err(Failure::new(code::UNSUPPORTED, "Only saved connections can be deleted here; dropping objects comes later")),
-            Request::Details { .. } => {
-                send(Response::Details { id, items: Vec::new() });
-                done(id, None, None);
-                Ok(())
-            }
+            Request::Details { path, names, columns, .. } => self.details(&mut job, &path, &names, &columns).await,
             Request::List { path, base, .. } => self.list(&mut job, &path, base.as_deref()).await,
             Request::RowsOpen { path, sort, .. } => self.open_rows(job, &path, &sort).await,
             Request::ShellOpen { path, cols, .. } => {
@@ -157,6 +153,51 @@ impl<S: Server> Mssql<S> {
             Request::Read { path, offset, length, revision, .. } => self.read(&mut job, &path, offset, length, revision).await,
             _ => Err(Failure::new(code::UNSUPPORTED, "SQL Server can't do that (yet)")),
         }
+    }
+
+    /// The Count column: how many objects each of a database's kinds, or a
+    /// table's parts, holds; counted from what listing it shows, so the two
+    /// agree. Other names and columns have no value.
+    async fn details(&self, job: &mut Job, path: &str, names: &[String], columns: &[String]) -> Result<()> {
+        let id = job.id;
+        let mut items: Vec<xcmd_protocol::DetailItem> = Vec::new();
+        let counted = columns.iter().any(|c| c == catalog::COUNT);
+        let place = if counted { Place::parse(path, None).ok() } else { None };
+        match place {
+            Some(Place::Database { conn, db }) => {
+                let db = self.database(job, &conn, &db).await?;
+                for name in names {
+                    job.check()?;
+                    let count = match Kind::from_folder(name) {
+                        Some(kind) => Value::Int(self.query(job, &conn, Some(&db), Query::Objects { kind }).await?.len() as i64),
+                        None => Value::Null,
+                    };
+                    items.push(xcmd_protocol::DetailItem { name: name.clone(), values: vec![(catalog::COUNT.into(), count)] });
+                }
+            }
+            Some(Place::Object { conn, db, kind, name: object }) if kind.has_parts() => {
+                let db = self.database(job, &conn, &db).await?;
+                let (object, _) = self.object(job, &conn, &db, kind, &object).await?;
+                for name in names {
+                    job.check()?;
+                    let count = match kind.parts().iter().copied().find(|p| p.folder().eq_ignore_ascii_case(name)) {
+                        Some(part) => Value::Int(self.query(job, &conn, Some(&db), Query::Part { part, id: object }).await?.len() as i64),
+                        None => Value::Null,
+                    };
+                    items.push(xcmd_protocol::DetailItem { name: name.clone(), values: vec![(catalog::COUNT.into(), count)] });
+                }
+            }
+            _ => {}
+        }
+        // Every name answered, so none is asked for again.
+        for name in names {
+            if !items.iter().any(|i| &i.name == name) {
+                items.push(xcmd_protocol::DetailItem { name: name.clone(), values: columns.iter().map(|c| (c.clone(), Value::Null)).collect() });
+            }
+        }
+        send(Response::Details { id, items });
+        done(id, None, None);
+        Ok(())
     }
 
     async fn query(&self, job: &mut Job, conn: &str, db: Option<&str>, query: Query) -> Result<Rows> {
@@ -218,7 +259,7 @@ impl<S: Server> Mssql<S> {
             Place::Database { db, .. } => {
                 let db = self.database(job, conn, &db).await?;
                 let items = Kind::ALL.iter().map(|k| folder(k.folder())).collect();
-                (Place::Database { conn: conn.to_owned(), db }, None, items)
+                (Place::Database { conn: conn.to_owned(), db }, Some(catalog::DATABASE), items)
             }
             Place::Kind { db, kind, .. } => {
                 let db = self.database(job, conn, &db).await?;
@@ -231,7 +272,7 @@ impl<S: Server> Mssql<S> {
                 let (_, name) = self.object(job, conn, &db, kind, &name).await?;
                 let mut items: Vec<Entry> = kind.parts().iter().map(|p| folder(p.folder())).collect();
                 items.push(Entry { kind: ItemKind::File, ..folder(SCRIPT) });
-                (Place::Object { conn: conn.to_owned(), db, kind, name }, None, items)
+                (Place::Object { conn: conn.to_owned(), db, kind, name }, Some(catalog::OBJECT), items)
             }
             Place::Part { db, kind, name, part, .. } => {
                 let db = self.database(job, conn, &db).await?;

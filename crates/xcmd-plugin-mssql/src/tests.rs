@@ -8,7 +8,8 @@ use xcmd_plugin_kit::{Failure, Job, Plugin, Result};
 use xcmd_protocol::{code, Request, Response, RowValue, Value};
 
 use crate::catalog::{Cell, ConsoleColumn, Event, Query, Ran, Rows, Server, Session};
-use crate::paths::{Kind, ObjName, Part};
+use crate::catalog;
+use crate::paths::{Kind, ObjName, Part, SCRIPT};
 use crate::plugin::Mssql;
 
 /// Answers each query (by its `Debug`) with set rows; records what was
@@ -249,7 +250,8 @@ fn a_database_holds_its_kinds_and_a_kind_its_objects() {
     let ((responses, _), _dir) = with_settings(|| ask(sales(), list("/prod/sales")));
     assert_eq!(location(&responses).0, "/prod/Sales", "the database's name as the server has it");
     let kinds: Vec<String> = items(&responses).into_iter().map(|(n, _, _)| n).collect();
-    assert_eq!(kinds, ["Tables", "Views", "Procedures", "Functions", "Synonyms", "Types", "Schemas", "Users"]);
+    assert_eq!(kinds, ["Tables", "Views", "Synonyms", "Procedures", "Functions", "Types", "Users", "Schemas"]);
+    assert_eq!(location(&responses).2.as_deref(), Some(catalog::DATABASE), "listed in that order, not by name");
 
     let fake = sales().answer(
         Query::Objects { kind: Kind::Tables },
@@ -278,12 +280,16 @@ fn a_database_holds_its_kinds_and_a_kind_its_objects() {
 fn a_table_is_a_folder_of_its_parts_and_script() {
     let _lock = xcmd_plugin_kit::capture_lock();
     let ((responses, _), _dir) = with_settings(|| ask(sales(), list("/prod/Sales/Tables/DBO.customers")));
-    assert_eq!(location(&responses), ("/prod/Sales/Tables/dbo.Customers".into(), Some("/prod/Sales/Tables".into()), None));
+    assert_eq!(location(&responses), ("/prod/Sales/Tables/dbo.Customers".into(), Some("/prod/Sales/Tables".into()), Some(catalog::OBJECT.into())));
     let listed: Vec<(String, bool)> = items(&responses).into_iter().map(|(n, d, _)| (n, d)).collect();
     assert_eq!(
         listed,
-        [("Columns", true), ("Keys", true), ("Indexes", true), ("Constraints", true), ("Triggers", true), ("Create.sql", false)].map(|(n, d)| (n.to_owned(), d))
+        [("Columns", true), ("Keys", true), ("Constraints", true), ("Triggers", true), ("Indexes", true), ("Create.sql", false)].map(|(n, d)| (n.to_owned(), d))
     );
+    // In SSMS's order, its script's extension apart as files' are.
+    let layout = catalog::layouts().into_iter().find(|l| l.key == catalog::OBJECT).unwrap();
+    assert!(layout.ordered);
+    assert_eq!(layout.columns.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(), ["name", "ext", catalog::COUNT]);
 
     let fake = sales().answer(
         Query::Part { part: Part::Columns, id: 42 },
@@ -815,4 +821,32 @@ fn modules_show_when_they_changed_and_hide_when_they_were_created() {
     for key in ["types", "synonyms", "users"] {
         assert!(shown(key).is_empty(), "{key}");
     }
+}
+
+#[test]
+fn a_folder_counts_what_a_database_kind_or_a_table_part_holds() {
+    let _lock = xcmd_plugin_kit::capture_lock();
+    let details = |path: &str, names: &[&str]| Request::Details {
+        id: 1,
+        path: path.into(),
+        names: names.iter().map(|n| n.to_string()).collect(),
+        columns: vec![catalog::COUNT.into()],
+    };
+    let counts = |responses: &[Response]| -> Vec<(String, Value)> {
+        responses
+            .iter()
+            .flat_map(|r| match r {
+                Response::Details { items, .. } => items.iter().map(|i| (i.name.clone(), i.values[0].1.clone())).collect(),
+                _ => Vec::new(),
+            })
+            .collect()
+    };
+    let row = || vec![t("dbo"), t("x"), NO, Cell::Null, Cell::Null, Cell::Null, Cell::Null];
+    let fake = sales().answer(Query::Objects { kind: Kind::Tables }, vec![row(), row()]).answer(Query::Objects { kind: Kind::Views }, vec![]);
+    let ((responses, _), _dir) = with_settings(|| ask(fake, details("/prod/Sales", &["Tables", "Views", "Nope"])));
+    assert_eq!(counts(&responses), [("Tables".into(), Value::Int(2)), ("Views".into(), Value::Int(0)), ("Nope".into(), Value::Null)]);
+    // A table's parts; its script has none.
+    let fake = sales().answer(Query::Part { part: Part::Keys, id: 42 }, vec![row(), row(), row()]);
+    let ((responses, _), _dir) = with_settings(|| ask(fake, details("/prod/Sales/Tables/dbo.Customers", &["Keys", SCRIPT])));
+    assert_eq!(counts(&responses), [("Keys".into(), Value::Int(3)), (SCRIPT.into(), Value::Null)]);
 }

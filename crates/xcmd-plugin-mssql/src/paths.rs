@@ -44,8 +44,10 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// In the order SSMS shows them: Tables, Views, Synonyms, then
+    /// Programmability's, then Security's.
     pub const ALL: [Kind; 8] =
-        [Kind::Tables, Kind::Views, Kind::Procedures, Kind::Functions, Kind::Synonyms, Kind::Types, Kind::Schemas, Kind::Users];
+        [Kind::Tables, Kind::Views, Kind::Synonyms, Kind::Procedures, Kind::Functions, Kind::Types, Kind::Users, Kind::Schemas];
 
     pub fn folder(self) -> &'static str {
         match self {
@@ -75,11 +77,11 @@ impl Kind {
         !matches!(self, Kind::Schemas | Kind::Users)
     }
 
-    /// The parts of its objects, in the order they are listed.
+    /// The parts of its objects, in the order they are listed (SSMS's).
     pub fn parts(self) -> &'static [Part] {
         match self {
-            Kind::Tables => &[Part::Columns, Part::Keys, Part::Indexes, Part::Constraints, Part::Triggers],
-            Kind::Views => &[Part::Columns, Part::Indexes, Part::Triggers],
+            Kind::Tables => &[Part::Columns, Part::Keys, Part::Constraints, Part::Triggers, Part::Indexes],
+            Kind::Views => &[Part::Columns, Part::Triggers, Part::Indexes],
             _ => &[],
         }
     }

@@ -492,6 +492,13 @@ pub fn root_columns() -> Vec<ColumnDef> {
 }
 
 pub const DATABASES: &str = "databases";
+/// A database's folder: its kinds of objects.
+pub const DATABASE: &str = "database";
+/// A table's or view's folder: its parts, and its script.
+pub const OBJECT: &str = "object";
+/// The column of how many objects a folder holds (in `DATABASE` and
+/// `OBJECT`).
+pub const COUNT: &str = "count";
 
 /// Every layout, by key: databases, each kind's objects, each part's
 /// items; each with the icon of its items, as SSMS draws them.
@@ -504,6 +511,20 @@ pub fn layouts() -> Vec<Layout> {
         columns,
         rows: matches!(key, "tables" | "views"),
         icon: Some(item.into()),
+        ordered: false,
+    };
+    // A database's kinds of objects, and a table's parts: folders in the
+    // order SSMS shows them, not by name.
+    // With how many objects each folder holds (looked up for folders on
+    // screen, after they are listed).
+    let count = || ColumnDef { lazy: true, folders: true, ..ColumnDef::new(COUNT, "Count", ColumnType::Number) };
+    let ordered = |key: &str, label: &str, columns: Vec<ColumnDef>| Layout {
+        key: key.into(),
+        label: label.into(),
+        columns,
+        rows: false,
+        icon: None,
+        ordered: true,
     };
     // Objects that are `.sql` files show the extension apart, as files do.
     let ext = || ColumnDef::new("ext", "Ext", ColumnType::Ext);
@@ -575,6 +596,9 @@ pub fn layouts() -> Vec<Layout> {
             ],
         ),
         layout("constraints", "Constraints", icon::CONSTRAINT, vec![name(), text("type", "Type"), text("column", "Column"), long("definition", "Definition", 180.0)]),
+        ordered(DATABASE, "Database", vec![name(), count()]),
+        // (Its script is a `.sql` file, shown as the others are.)
+        ordered(OBJECT, "Table or view", vec![name(), ext(), count()]),
     ]
 }
 
