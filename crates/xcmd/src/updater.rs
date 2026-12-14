@@ -18,11 +18,15 @@ const INTERVAL: u64 = 24 * 60 * 60;
 const MAX_METADATA: u64 = 2 * 1024 * 1024;
 const MAX_PACKAGE: u64 = 600 * 1024 * 1024;
 const MAX_BINARY: u64 = 500 * 1024 * 1024;
-const PLUGINS: [&str; 9] = [
+/// The plugins shipped next to xcmd, as CI packages them (ci.yml's
+/// Package step): an update installs each, also one new to an
+/// installation.
+const PLUGINS: [&str; 10] = [
     "xcmd-plugin-local",
     "xcmd-plugin-zip",
     "xcmd-plugin-s3",
     "xcmd-plugin-sftp",
+    "xcmd-plugin-mssql",
     "xcmd-plugin-tar",
     "xcmd-plugin-gz",
     "xcmd-plugin-xz",
@@ -1626,6 +1630,20 @@ mod tests {
         assert_eq!(check_wait(100, 100 + INTERVAL - 1), 1);
         assert_eq!(check_wait(100, 100 + INTERVAL), 0);
         assert_eq!(check_wait(100, 99), INTERVAL);
+    }
+
+    #[test]
+    fn updates_install_every_plugin_ci_packages() {
+        // A plugin packaged but not listed here is never installed by an
+        // update (as the SQL Server plugin wasn't).
+        let ci = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml")).unwrap();
+        let line = ci.lines().find(|l| l.trim_start().starts_with("for bin in ")).expect("the Package step's binaries");
+        let packaged: Vec<&str> = line.trim().trim_start_matches("for bin in ").trim_end_matches("; do").split_whitespace().collect();
+        let mut installed: Vec<&str> = std::iter::once("xcmd").chain(PLUGINS).collect();
+        let mut packaged_sorted = packaged.clone();
+        installed.sort_unstable();
+        packaged_sorted.sort_unstable();
+        assert_eq!(installed, packaged_sorted, "updater's PLUGINS against ci.yml: {line}");
     }
 
     #[test]
