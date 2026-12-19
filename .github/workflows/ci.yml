@@ -114,31 +114,56 @@ jobs:
           python-version: '3.x'
 
       # Also runs for pull requests so a dependency with an unaccepted or
-      # unresolvable license fails before it reaches a release.
+      # unresolvable license fails before it reaches a release. The app and
+      # each plugin package get the notices of what they ship.
       - name: Third-party licenses
+        shell: bash
         env:
           FEATURES: ${{ matrix.features }}
-        run: python scripts/third-party-licenses.py ${{ matrix.target }} target/THIRD-PARTY-LICENSES.txt
+        run: |
+          python scripts/third-party-licenses.py ${{ matrix.target }} target/THIRD-PARTY-LICENSES.txt
+          for package in packages/*/; do
+            id=$(basename "$package")
+            python scripts/third-party-licenses.py ${{ matrix.target }} "target/THIRD-PARTY-LICENSES-$id.txt" --package "$package"
+          done
 
+      # The app archive holds xcmd alone (Local files is built in). Each
+      # package in packages/ gets its own archive, made by xcmd-cli, which
+      # fails if an executable's hello disagrees with the manifest (so this
+      # runs for pull requests too).
       - name: Package
-        if: github.event_name != 'pull_request'
         shell: bash
         env:
           VERSION: ${{ needs.version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          EXE: ${{ matrix.exe }}
+          ARCHIVE: ${{ matrix.archive }}
         run: |
-          name="xcmd-${VERSION}-${{ matrix.target }}"
-          mkdir -p "dist/$name"
-          for bin in xcmd xcmd-plugin-local xcmd-plugin-zip xcmd-plugin-s3 xcmd-plugin-sftp xcmd-plugin-mssql xcmd-plugin-tar xcmd-plugin-gz xcmd-plugin-xz xcmd-plugin-7z xcmd-plugin-rar; do
-            cp "target/${{ matrix.target }}/release/${bin}${{ matrix.exe }}" "dist/$name/"
-          done
-          cp README.md LICENSE target/THIRD-PARTY-LICENSES.txt "dist/$name/"
+          bin="$PWD/target/$TARGET/release"
+          pack() {
+            if [[ "$ARCHIVE" == zip ]]; then
+              7z a -tzip "$1.zip" "$1" > /dev/null
+            else
+              tar -czf "$1.tar.gz" "$1"
+            fi
+            rm -rf "$1"
+          }
+          mkdir -p dist
           cd dist
-          if [[ "${{ matrix.archive }}" == zip ]]; then
-            7z a -tzip "$name.zip" "$name" > /dev/null
-          else
-            tar -czf "$name.tar.gz" "$name"
-          fi
-          rm -rf "$name"
+          name="xcmd-${VERSION}-${TARGET}"
+          mkdir "$name"
+          cp "$bin/xcmd$EXE" ../README.md ../LICENSE ../target/THIRD-PARTY-LICENSES.txt "$name/"
+          pack "$name"
+          for package in ../packages/*/; do
+            id=$(basename "$package")
+            name="xcmd-plugin-${id}-${VERSION}-${TARGET}"
+            "$bin/xcmd-cli$EXE" plugin package "$package" --bin "$bin" --out "$name.out" \
+              --version "$VERSION" --licenses "../target/THIRD-PARTY-LICENSES-$id.txt"
+            mv "$name.out/$id" "$name"
+            rmdir "$name.out"
+            cp ../LICENSE "$name/"
+            pack "$name"
+          done
 
       - name: Upload package
         if: github.event_name != 'pull_request'
@@ -226,11 +251,22 @@ jobs:
       GH_REPO: ${{ github.repository }}
       VERSION: ${{ needs.version.outputs.version }}
     steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            packages
+            scripts
+
       - uses: actions/download-artifact@v7
         with:
           path: dist
           pattern: xcmd-*
           merge-multiple: true
+
+      # What Settings → Plugins lists and offers, from the packages' manifests;
+      # fails if a package lacks an archive for a target.
+      - name: Plugin catalog
+        run: python3 scripts/plugin-catalog.py "$VERSION" dist "dist/plugins-$VERSION.json"
 
       - name: Publish prerelease
         if: github.ref == 'refs/heads/main'

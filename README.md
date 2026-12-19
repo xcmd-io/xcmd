@@ -1607,14 +1607,21 @@ Windows x64, Linux x64 and macOS (Apple Silicon) for pushes, pull requests and
 manual runs. Build and test jobs upload compilation timings as workflow
 artifacts, separate from release packages.
 After both build and tests succeed on `main`, CI replaces the `prerelease`
-GitHub prerelease with archives of the app and plugins, versioned by the UTC
-build time (for example `20260115-143000`). Run on a tag such as
-`release/1.0`, it publishes the release *xcmd 1.0* with the same archives.
+GitHub prerelease, versioned by the UTC build time (for example
+`20260115-143000`). Run on a tag such as `release/1.0`, it publishes the
+release *xcmd 1.0* the same way. A release holds, for each target, the app
+(`xcmd-<version>-<target>`, xcmd alone) and one archive per plugin package in
+[packages](packages) (`xcmd-plugin-<id>-<version>-<target>`, made by
+`xcmd-cli plugin package`, which also checks each executable's `hello`
+against the manifest, for pull requests too), plus `plugins-<version>.json`,
+the catalog of the packages written by
+[scripts/plugin-catalog.py](scripts/plugin-catalog.py).
 Each archive includes `LICENSE` and `THIRD-PARTY-LICENSES.txt`, written by
 [scripts/third-party-licenses.py](scripts/third-party-licenses.py) from
 [cargo-about](https://github.com/EmbarkStudios/cargo-about) output configured by
-[about.toml](about.toml). The notices list the crates built for that target,
-plus the TextMate grammars and themes that `irosashi` embeds. Each license text
+[about.toml](about.toml). The notices list the crates built for that target
+into what the archive holds (the app's add the TextMate grammars and themes
+that `irosashi` embeds). Each license text
 is printed once, followed by every component's copyright lines; only components
 whose text adds terms get a full copy. CI generates them for pull requests too,
 so a new dependency whose license isn't in `accepted` (or can't be identified)

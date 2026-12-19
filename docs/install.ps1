@@ -22,7 +22,9 @@ $api = 'https://api.github.com/repos/xcmd-io/xcmd/releases'
 if ($Channel -eq 'prerelease') { $api += '/tags/prerelease' } else { $api += '/latest' }
 $headers = @{ 'User-Agent' = 'xcmd-installer'; Accept = 'application/vnd.github+json' }
 $release = Invoke-RestMethod -Uri $api -Headers $headers
-$assets = @($release.assets | Where-Object { $_.name -match '^xcmd-[A-Za-z0-9._+-]+-x86_64-pc-windows-msvc\.zip$' })
+$assets = @($release.assets | Where-Object {
+    $_.name -match '^xcmd-[A-Za-z0-9._+-]+-x86_64-pc-windows-msvc\.zip$' -and -not $_.name.StartsWith('xcmd-plugin-')
+})
 if ($assets.Count -ne 1) { throw "No unique Windows x64 asset found in the $Channel release" }
 $asset = $assets[0]
 if ($asset.digest -notmatch '^sha256:([0-9a-f]{64})$') { throw 'Missing or invalid SHA-256 digest' }
@@ -83,6 +85,21 @@ try {
     }
     [IO.File]::WriteAllLines((Join-Path $payload '.xcmd-release'), $markerLines)
     $files.Add('.xcmd-release')
+    # Plugins that earlier releases put next to xcmd come as packages now
+    # (and Local files is built in): copies the old marker lists as unchanged go.
+    $removed = [Collections.Generic.List[string]]::new()
+    $oldMarker = Join-Path $InstallDir '.xcmd-release'
+    if (Test-Path -LiteralPath $oldMarker -PathType Leaf) {
+        foreach ($line in @(Get-Content -LiteralPath $oldMarker | Select-Object -Skip 2)) {
+            if ($line -notmatch '^(xcmd-plugin-[A-Za-z0-9._-]+) sha256:([0-9a-f]{64})$') { continue }
+            $file, $hash = $Matches[1], $Matches[2]
+            if ($seen.Contains($file)) { continue }
+            $path = Join-Path $InstallDir $file
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+            if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant() -eq $hash) { $removed.Add($file) }
+        }
+    }
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     $stage = Join-Path $InstallDir ('.xcmd-install-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $stage | Out-Null
@@ -127,6 +144,11 @@ try {
             }
             Move-Item -LiteralPath (Join-Path (Join-Path $stage 'payload') $relative) -Destination $destination
             $installed += $relative
+        }
+        foreach ($file in $removed) {
+            Move-Item -LiteralPath (Join-Path $InstallDir $file) -Destination (Join-Path (Join-Path $stage 'backup') $file)
+            $backedUp += $file
+            Write-Host "Removed ${file}: plugins now install as packages."
         }
     } catch {
         $failure = $_

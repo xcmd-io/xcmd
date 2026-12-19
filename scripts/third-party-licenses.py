@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Writes the third-party license notices shipped in release packages.
 
-Usage: python scripts/third-party-licenses.py <target-triple> <output-file>
+Usage: python scripts/third-party-licenses.py <target-triple> <output-file> [--package <folder>]
+
+Without --package, the notices of the app (the xcmd crate). With it, those of
+a plugin package (packages/<id>): of the crates that build the executables
+its plugin.json names.
 
 Needs cargo-about (cargo install cargo-about --locked --features cli) and
 network access. Crate licenses come from cargo-about (configured by
@@ -104,14 +108,36 @@ class Item:
         return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip("\n")
 
 
-def crates(target):
+def package_crates(folder):
+    """The workspace crates (name, manifest path) that build the executables
+    package `folder`'s plugin.json names."""
+    manifest = json.loads((Path(folder) / "plugin.json").read_text("utf-8"))
+    bins = {c["path"].rsplit("/", 1)[-1] for c in manifest["contributes"]
+            if c.get("type") == "executable" and not c.get("interpreter")}
+    metadata = json.loads(subprocess.run(
+        ["cargo", "metadata", "--format-version", "1", "--locked", "--no-deps"],
+        cwd=ROOT, check=True, capture_output=True).stdout)
+    found = {}
+    for package in metadata["packages"]:
+        for target in package["targets"]:
+            if "bin" in target["kind"] and target["name"] in bins:
+                found[target["name"]] = (package["name"], package["manifest_path"])
+    if missing := sorted(bins - found.keys()):
+        sys.exit(f"{folder}: no crate builds {', '.join(missing)}")
+    return sorted(set(found.values()))
+
+
+def crates(target, crate, manifest):
     with tempfile.TemporaryDirectory() as tmp:
         # cargo-about refuses to write to a redirected stdout on Windows.
         path = Path(tmp) / "about.json"
-        # The features the release is built with (FEATURES, as in CI).
-        features = ["--features", os.environ["FEATURES"]] if os.environ.get("FEATURES") else []
-        run("cargo", "about", "generate", "--workspace", "--locked", "--fail",
-            "--target", target, "--format", "json", "-o", str(path), *features)
+        # The features the release is built with (FEATURES, as in CI:
+        # <crate>/<feature>, separated by spaces or commas), this crate's.
+        wanted = [f.split("/", 1)[1] for f in re.split(r"[\s,]+", os.environ.get("FEATURES", ""))
+                  if f.startswith(crate + "/")]
+        features = ["--features", " ".join(wanted)] if wanted else []
+        run("cargo", "about", "generate", "--manifest-path", manifest, "--config", str(ROOT / "about.toml"),
+            "--locked", "--fail", "--target", target, "--format", "json", "-o", str(path), *features)
         licenses = json.loads(path.read_text("utf-8"))["licenses"]
     for license in licenses:
         for use in license["used_by"]:
@@ -181,13 +207,20 @@ def section(spdx, items):
     return out
 
 
-def render(target):
+def render(target, package=None):
+    if package:
+        found = [item for crate, manifest in package_crates(package) for item in crates(target, crate, manifest)]
+    else:
+        # The app, with the grammars and themes irosashi embeds.
+        found = [*crates(target, "xcmd", str(ROOT / "crates" / "xcmd" / "Cargo.toml")), *grammars()]
     groups = {}
-    for spdx, name, item in [*crates(target), *grammars()]:
+    for spdx, name, item in found:
         spdx = ALIASES.get(spdx, spdx)
         group = groups.setdefault(spdx, {"name": NAMES.get(spdx, spdx), "items": []})
         group["name"] = name or group["name"]
-        group["items"].append(item)
+        # A crate several of the package's executables use, once.
+        if all(i.label != item.label for i in group["items"]):
+            group["items"].append(item)
 
     out = [
         "Cross Commander (xcmd) third-party licenses",
@@ -209,9 +242,14 @@ def render(target):
 
 
 def main():
-    if len(sys.argv) != 3:
-        sys.exit(f"Usage: {sys.argv[0]} <target-triple> <output-file>")
-    Path(sys.argv[2]).write_text(render(sys.argv[1]), encoding="utf-8", newline="\n")
+    args = sys.argv[1:]
+    package = None
+    if len(args) == 4 and args[2] == "--package":
+        package = args.pop(3)
+        args.pop(2)
+    if len(args) != 2:
+        sys.exit(f"Usage: {sys.argv[0]} <target-triple> <output-file> [--package <folder>]")
+    Path(args[1]).write_text(render(args[0], package), encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":

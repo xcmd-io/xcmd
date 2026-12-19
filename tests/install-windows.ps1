@@ -10,12 +10,14 @@ function Invoke-RestMethod {
         return [IO.File]::ReadAllText($script:installer)
     }
     if ($Uri -ne $script:expectedApi) { throw "Unexpected API request: $Uri" }
+    # Plugin packages and the catalog are released beside the app.
+    $names = @('xcmd-plugin-sftp-9.9.9-x86_64-pc-windows-msvc.zip', $script:assetName, 'plugins-9.9.9.json')
     return @{
-        assets = @(@{
-            name = $script:assetName
+        assets = @($names | ForEach-Object { @{
+            name = $_
             digest = "sha256:$script:digest"
-            browser_download_url = "https://github.com/xcmd-io/xcmd/releases/download/test/$script:assetName"
-        })
+            browser_download_url = "https://github.com/xcmd-io/xcmd/releases/download/test/$_"
+        } })
     }
 }
 
@@ -53,10 +55,19 @@ try {
     & { irm https://xcmd.io/install.ps1 | iex }
     Assert-Installed $installDir 'prerelease'
 
-    [IO.File]::WriteAllText((Join-Path $installDir '.xcmd-release'), "release`n")
+    # Plugins an earlier release put next to xcmd: unchanged ones go, changed ones stay.
+    $bundled = Join-Path $installDir 'xcmd-plugin-zip.exe'
+    $custom = Join-Path $installDir 'xcmd-plugin-s3.exe'
+    [IO.File]::WriteAllText($bundled, 'bundled')
+    [IO.File]::WriteAllText($custom, 'custom')
+    $bundledHash = (Get-FileHash -LiteralPath $bundled -Algorithm SHA256).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText((Join-Path $installDir '.xcmd-release'),
+        "release`nxcmd-1.0-x86_64-pc-windows-msvc.zip`nxcmd-plugin-zip.exe sha256:$bundledHash`nxcmd-plugin-s3.exe sha256:$('0' * 64)`n")
     $script:expectedApi = 'https://api.github.com/repos/xcmd-io/xcmd/releases/latest'
     & { irm https://xcmd.io/install.ps1 | iex }
     Assert-Installed $installDir 'release'
+    if (Test-Path -LiteralPath $bundled) { throw 'An unchanged bundled plugin was kept' }
+    if (-not (Test-Path -LiteralPath $custom)) { throw 'A changed plugin was removed' }
 
     [IO.File]::WriteAllText((Join-Path $installDir '.xcmd-release'), "stable`n")
     & { irm https://xcmd.io/install.ps1 | iex }

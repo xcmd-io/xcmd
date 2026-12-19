@@ -120,7 +120,7 @@ awk -v suffix="-$target.tar.gz" '
                 depth++
                 if (inside && depth == 2 && arrays == 1) { name=""; digest=""; url="" }
             } else if (c == "}") {
-                if (inside && depth == 2 && arrays == 1 && substr(name,1,5) == "xcmd-" && substr(name,length(name)-length(suffix)+1) == suffix) {
+                if (inside && depth == 2 && arrays == 1 && substr(name,1,5) == "xcmd-" && substr(name,1,12) != "xcmd-plugin-" && substr(name,length(name)-length(suffix)+1) == suffix) {
                     if (substr(digest,1,7) == "sha256:") digest=substr(digest,8)
                     else digest=""
                     print name; print digest; print url; found++
@@ -170,6 +170,24 @@ while IFS= read -r entry; do
     printf '%s sha256:%s\n' "$file" "$(checksum "$stage/payload/$file")" >> "$stage/payload/.xcmd-release"
 done < "$tmp/files"
 printf './.xcmd-release\n' >> "$tmp/files"
+# Plugins that earlier releases put next to xcmd come as packages now (and
+# Local files is built in): copies the old marker lists as unchanged go.
+: > "$tmp/removed"
+if [ -f "$install_dir/.xcmd-release" ]; then
+    sed -n '3,$p' "$install_dir/.xcmd-release" > "$tmp/old-marker"
+    while IFS= read -r line; do
+        file=${line%% sha256:*}
+        hash=${line#* sha256:}
+        case "$file" in xcmd-plugin-*) ;; *) continue ;; esac
+        case "$file" in */*|*[!A-Za-z0-9._-]*) continue ;; esac
+        if [ -e "$stage/payload/$file" ] || [ -L "$install_dir/$file" ] || [ ! -f "$install_dir/$file" ]; then
+            continue
+        fi
+        if [ "$(checksum "$install_dir/$file")" = "$hash" ]; then
+            printf '%s\n' "$file" >> "$tmp/removed"
+        fi
+    done < "$tmp/old-marker"
+fi
 echo "Installing package contents to $install_dir"
 echo "Existing files with the same names will be replaced."
 committing=1
@@ -196,6 +214,11 @@ while IFS= read -r entry; do
     mv "$stage/payload/$file" "$install_dir/$file"
     printf '%s\n' "$file" >> "$tmp/installed"
 done < "$tmp/files"
+while IFS= read -r file; do
+    mv "$install_dir/$file" "$stage/backup/$file"
+    printf '%s\n' "$file" >> "$tmp/backed-up"
+    echo "Removed $file: plugins now install as packages."
+done < "$tmp/removed"
 committing=0
 echo "Installed $name. Run $install_dir/xcmd"
 case ":$PATH:" in *":$install_dir:"*) ;; *) echo "Add $install_dir to PATH to run xcmd by name." ;; esac
