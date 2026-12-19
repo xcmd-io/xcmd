@@ -1889,14 +1889,14 @@ fn sftp_tabs_save_and_restore_to_the_registered_host() {
     app.select_plugin_place(0, SFTP, "/".into(), false);
     finish_requests(&mut app);
     app.sync_tabs_setting();
-    assert_eq!(app.settings.tabs[0][0].plugin, "sftp");
+    assert_eq!(app.settings.tabs[0][0].plugin, "sftp.files");
     let settings = app.settings.clone();
     drop(app);
     let hosts = [Some(fixture_host("local")), None, None, Some(fixture_host("sftp"))];
     let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None, None]);
     finish_requests(&mut app);
     assert_eq!(app.panel(0).plugin, SFTP);
-    assert_eq!(app.panel(0).plugin_key, "sftp");
+    assert_eq!(app.panel(0).plugin_key, "sftp.files");
     assert!(app.panel(0).listing.row_by_name("sftp-item").is_some());
 }
 
@@ -2127,7 +2127,7 @@ fn remote_file_opens_in_quick_view_and_window() {
 fn column_settings_apply_to_every_tab_of_the_plugin_and_are_saved() {
     let ctx = egui::Context::default();
     let mut settings = Settings::default();
-    settings.columns.insert("local".into(), ColumnSets::with_default(ColumnPrefs::parse("ext name")));
+    settings.columns.insert("local.files".into(), ColumnSets::with_default(ColumnPrefs::parse("ext name")));
     let hosts = [Some(fixture_host("columns")), None, None];
     let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None]);
     finish_requests(&mut app);
@@ -2145,7 +2145,7 @@ fn column_settings_apply_to_every_tab_of_the_plugin_and_are_saved() {
     assert_eq!(shown(&app, 0), "ext version name", "the name column stays");
     app.settings_columns_action(&ctx, ColumnsAction::Move("ext".into(), 1));
     assert_eq!(shown(&app, 0), "version ext name");
-    assert_eq!(app.settings.columns["local"].default.to_setting(), "version ext name");
+    assert_eq!(app.settings.columns["local.files"].default.to_setting(), "version ext name");
     assert!(app.settings_dirty.is_some());
     // A new tab gets them too.
     let path = app.panel(0).listing.path.clone();
@@ -2180,8 +2180,8 @@ fn folders_naming_a_layout_show_its_columns_with_settings_of_their_own() {
     // Changed there: saved as the layout's, not the folders' columns.
     app.settings_columns_action(&ctx, ColumnsAction::Move("rows".into(), -1));
     assert_eq!(shown(&app, 0), "rows name");
-    assert_eq!(app.settings.columns["local"].layouts["tables"].to_setting(), "rows name");
-    assert!(app.settings.columns["local"].default.is_empty());
+    assert_eq!(app.settings.columns["local.files"].layouts["tables"].to_setting(), "rows name");
+    assert!(app.settings.columns["local.files"].default.is_empty());
     assert_eq!(shown(&app, 1), "name ext -version", "the other panel's folder isn't one");
     // No column sets there.
     app.ask_column_set_name(&ctx, 0, false);
@@ -2198,7 +2198,7 @@ fn folders_naming_a_layout_show_its_columns_with_settings_of_their_own() {
     // The Columns setting offers it, as it does the top level.
     app.open_column_settings(&ctx, 0);
     assert_eq!(app.settings_columns_layout().as_deref(), Some("tables"));
-    assert_eq!(app.declared_layouts("local"), [("tables".to_owned(), "Tables".to_owned())]);
+    assert_eq!(app.declared_layouts("local.files"), [("tables".to_owned(), "Tables".to_owned())]);
     app.settings_columns_action(&ctx, ColumnsAction::Set(None));
     assert_eq!(app.settings_columns_layout(), None);
     app.settings_columns_action(&ctx, ColumnsAction::Layout("tables".into()));
@@ -2452,47 +2452,47 @@ fn column_settings_edit_any_plugin_by_id() {
     let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
     finish_requests(&mut app);
     // At first, the active tab's plugin and set.
-    assert_eq!(app.settings_columns_target(), ("local".to_owned(), None));
+    assert_eq!(app.settings_columns_target(), ("local.files".to_owned(), None));
     let plugins = app.column_plugins();
     let ids: Vec<&str> = plugins.iter().map(|(id, ..)| id.as_str()).collect();
     // S3 and SFTP aren't installed here: not offered. The Bookmarks
     // location's columns are the app's: always.
-    assert_eq!(ids, ["local", "zip", "bookmarks"]);
+    assert_eq!(ids, ["local.files", "archives.zip", "xcmd.bookmarks"]);
     assert_eq!(plugins[1].2, None, "ZIP's columns are known without an archive");
 
     // ZIP, with no archive open.
-    app.settings_columns_action(&ctx, ColumnsAction::Plugin("zip".into()));
+    app.settings_columns_action(&ctx, ColumnsAction::Plugin("archives.zip".into()));
     app.settings_columns_action(&ctx, ColumnsAction::Toggle("ext".into()));
-    assert_eq!(app.settings.columns["zip"].default.to_setting(), "name -ext size");
+    assert_eq!(app.settings.columns["archives.zip"].default.to_setting(), "name -ext size");
     // A set made in the settings: the setting shows it, no tab does.
-    app.name_plugin_column_set(None, "zip", None, None, "Bare".into());
-    assert_eq!(app.settings_columns_target(), ("zip".to_owned(), Some("Bare".to_owned())));
+    app.name_plugin_column_set(None, "archives.zip", None, None, "Bare".into());
+    assert_eq!(app.settings_columns_target(), ("archives.zip".to_owned(), Some("Bare".to_owned())));
     app.settings_columns_action(&ctx, ColumnsAction::Move("size".into(), -1));
-    assert_eq!(app.settings.columns["zip"].prefs(Some("Bare")).to_setting(), "name size -ext");
+    assert_eq!(app.settings.columns["archives.zip"].prefs(Some("Bare")).to_setting(), "name size -ext");
     assert_eq!(app.announcement, "Size column, 2 of 3");
     assert_eq!(app.panel(0).column_set, None);
     app.settings_columns_action(&ctx, ColumnsAction::RenameSet);
     assert!(app.prompts.iter().any(|p| matches!(&p.what, PromptFor::ColumnSet { tab: None, rename: Some(r), .. } if r == "Bare")));
     // Delete asks first; yes: the setting shows the default set.
     app.settings_columns_action(&ctx, ColumnsAction::DeleteSet);
-    assert_eq!(app.settings.columns["zip"].names(), ["Bare"], "not before yes");
-    let k = app.prompts.iter().position(|p| matches!(&p.what, PromptFor::DeleteColumnSet { key, name } if key == "zip" && name == "Bare")).unwrap();
+    assert_eq!(app.settings.columns["archives.zip"].names(), ["Bare"], "not before yes");
+    let k = app.prompts.iter().position(|p| matches!(&p.what, PromptFor::DeleteColumnSet { key, name } if key == "archives.zip" && name == "Bare")).unwrap();
     app.submit_prompt(k, String::new());
-    assert_eq!(app.settings_columns_target(), ("zip".to_owned(), None));
-    assert_eq!(app.settings.columns["zip"].names(), Vec::<&str>::new());
+    assert_eq!(app.settings_columns_target(), ("archives.zip".to_owned(), None));
+    assert_eq!(app.settings.columns["archives.zip"].names(), Vec::<&str>::new());
 
     // One that isn't installed but has column settings saved is offered,
     // and can't be changed.
-    app.settings.columns.insert("s3".into(), ColumnSets::with_default(ColumnPrefs::parse("name size")));
+    app.settings.columns.insert("s3.files".into(), ColumnSets::with_default(ColumnPrefs::parse("name size")));
     let plugins = app.column_plugins();
-    let s3 = plugins.iter().find(|(id, ..)| id == "s3").unwrap();
+    let s3 = plugins.iter().find(|(id, ..)| id == "s3.files").unwrap();
     assert_eq!(s3.2.as_deref(), Some("isn't installed"));
-    app.settings_columns_action(&ctx, ColumnsAction::Plugin("s3".into()));
+    app.settings_columns_action(&ctx, ColumnsAction::Plugin("s3.files".into()));
     app.settings_columns_action(&ctx, ColumnsAction::Toggle("size".into()));
-    assert_eq!(app.settings.columns["s3"].default.to_setting(), "name size");
+    assert_eq!(app.settings.columns["s3.files"].default.to_setting(), "name size");
     // "Column settings…" in a tab shows its plugin and set.
     app.open_column_settings(&ctx, 0);
-    assert_eq!(app.settings_columns_target(), ("local".to_owned(), None));
+    assert_eq!(app.settings_columns_target(), ("local.files".to_owned(), None));
 }
 
 #[test]
@@ -2501,10 +2501,10 @@ fn each_tab_shows_its_column_set() {
     let mut settings = Settings::default();
     let mut sets = ColumnSets::with_default(ColumnPrefs::parse("name ext version"));
     sets.create("dlls", None).unwrap();
-    settings.columns.insert("local".into(), sets);
+    settings.columns.insert("local.files".into(), sets);
     settings.tabs[0] = vec![
-        SavedTab::new("/", Sort::default()).with_plugin("local").with_column_set(Some("dlls")),
-        SavedTab::new("/", Sort::default()).with_plugin("local").with_column_set(Some("gone")),
+        SavedTab::new("/", Sort::default()).with_plugin("local.files").with_column_set(Some("dlls")),
+        SavedTab::new("/", Sort::default()).with_plugin("local.files").with_column_set(Some("gone")),
     ];
     let hosts = [Some(fixture_host("columns")), None, None];
     let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None]);
@@ -2533,7 +2533,7 @@ fn each_tab_shows_its_column_set() {
     assert_eq!(app.panel(0).column_set.as_deref(), Some("compact"));
     app.toggle_column(0, "version");
     assert_eq!(shown(&app, 0, 0), "name -ext -version");
-    assert_eq!(app.settings.columns["local"].prefs(Some("dlls")).to_setting(), "name -ext version");
+    assert_eq!(app.settings.columns["local.files"].prefs(Some("dlls")).to_setting(), "name -ext version");
     // Picking one in another panel; a new tab shows its tab's set.
     app.use_column_set(1, Some("compact".into()));
     assert_eq!(shown(&app, 1, 0), "name -ext -version");
@@ -2555,20 +2555,20 @@ fn each_tab_shows_its_column_set() {
     assert_eq!(shown(&app, 1, app.sides[1].current), "name -ext -version");
     // A name that is taken: nothing changes.
     app.name_column_set(uid(&app, 0), None, "DLLS".into());
-    assert_eq!(app.settings.columns["local"].names(), ["dlls", "Narrow"]);
+    assert_eq!(app.settings.columns["local.files"].names(), ["dlls", "Narrow"]);
 
     // Deleting asks first; yes: its tabs show the default set.
     app.delete_column_set(&ctx, 0);
-    assert_eq!(app.settings.columns["local"].names(), ["dlls", "Narrow"], "not before yes");
+    assert_eq!(app.settings.columns["local.files"].names(), ["dlls", "Narrow"], "not before yes");
     let k = app.prompts.iter().position(|p| matches!(&p.what, PromptFor::DeleteColumnSet { name, .. } if name == "Narrow")).unwrap();
     app.submit_prompt(k, String::new());
     assert_eq!(app.panel(0).column_set, None);
     assert_eq!(app.panel(1).column_set, None);
     assert_eq!(shown(&app, 0, 0), "name ext version");
-    assert_eq!(app.settings.columns["local"].names(), ["dlls"]);
+    assert_eq!(app.settings.columns["local.files"].names(), ["dlls"]);
     app.delete_column_set(&ctx, 0);
     assert!(!app.prompts.iter().any(|p| matches!(p.what, PromptFor::DeleteColumnSet { .. })), "nothing to ask");
-    assert_eq!(app.settings.columns["local"].names(), ["dlls"], "the default set can't be deleted");
+    assert_eq!(app.settings.columns["local.files"].names(), ["dlls"], "the default set can't be deleted");
     app.update_column_set_menus();
     assert_eq!(app.panel(0).column_sets, ColumnSetMenu { names: vec!["dlls".into()], shown: None });
 }
@@ -2613,23 +2613,23 @@ fn plugins_can_be_turned_off_and_on() {
     let hosts = [Some(fixture_host("local")), None, None, None];
     let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None, None]);
     finish_requests(&mut app);
-    app.set_plugin_enabled("local", false);
+    app.set_plugin_enabled("local.files", false);
     assert!(app.settings.disabled_plugins.is_empty(), "Local files is always on");
     // Pack's formats are asked again when one is turned off (or on).
     app.pack_formats = Some(Vec::new());
-    app.set_plugin_enabled("rar", false);
+    app.set_plugin_enabled("archives.rar", false);
     assert!(app.pack_formats.is_none(), "asked again");
-    app.set_plugin_enabled("sftp", false);
-    assert_eq!(app.settings.disabled_plugins, ["rar", "sftp"]);
-    assert_eq!(Settings::load().disabled_plugins, ["rar", "sftp"], "saved");
+    app.set_plugin_enabled("sftp.files", false);
+    assert_eq!(app.settings.disabled_plugins, ["archives.rar", "sftp.files"]);
+    assert_eq!(Settings::load().disabled_plugins, ["archives.rar", "sftp.files"], "saved");
     // Off: a tab of it offers to turn it on, not to restart it.
     app.restart_plugin(SFTP);
     assert!(app.plugin_errors[SFTP].is_none(), "not started while off");
-    app.set_plugin_enabled("sftp", true);
-    assert_eq!(app.settings.disabled_plugins, ["rar"]);
+    app.set_plugin_enabled("sftp.files", true);
+    assert_eq!(app.settings.disabled_plugins, ["archives.rar"]);
     // On again: started (here its program isn't next to the test).
     assert!(app.plugin_errors[SFTP].as_deref().is_some_and(|e| e.contains("isn't installed")));
-    app.set_plugin_enabled("rar", true);
+    app.set_plugin_enabled("archives.rar", true);
     assert!(app.settings.disabled_plugins.is_empty());
     crate::containers::set_disabled(&[]);
 }
@@ -2639,7 +2639,7 @@ fn disabled_plugins_are_not_offered() {
     let ctx = egui::Context::default();
     let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None, None];
     let settings = Settings {
-        bookmarks: vec![Bookmark { name: "box".into(), plugin: "sftp".into(), path: "/srv".into() }],
+        bookmarks: vec![Bookmark { name: "box".into(), plugin: "sftp.files".into(), path: "/srv".into() }],
         ..Settings::default()
     };
     let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None, None]);
@@ -2648,13 +2648,13 @@ fn disabled_plugins_are_not_offered() {
     finish_requests(&mut app);
     app.active = 0;
     // Turned off here only: not saved, and archives aren't affected.
-    app.settings.disabled_plugins = vec!["s3".into(), "sftp".into(), "mssql".into(), "zip".into()];
+    app.settings.disabled_plugins = vec!["s3.files".into(), "sftp.files".into(), "mssql.servers".into(), "archives.zip".into()];
 
     // The bookmark form offers Local files only; editing a bookmark of
     // SFTP keeps SFTP.
     let keys = |choices: Vec<crate::bookmark_dlg::PluginChoice>| choices.into_iter().map(|c| c.key).collect::<Vec<_>>();
-    assert_eq!(keys(app.plugin_choices(None)), ["local"]);
-    assert_eq!(keys(app.plugin_choices(Some(SFTP))), ["local", "sftp"]);
+    assert_eq!(keys(app.plugin_choices(None)), ["local.files"]);
+    assert_eq!(keys(app.plugin_choices(Some(SFTP))), ["local.files", "sftp.files"]);
     // Add bookmark… in a tab of S3: in Local files, with no folder.
     app.ask_new_bookmark(&ctx, 1);
     let form = &app.bookmark_forms.last().unwrap().form;
@@ -2667,11 +2667,11 @@ fn disabled_plugins_are_not_offered() {
 
     // Settings → Columns: not S3 (though it runs here) nor ZIP...
     let ids = |app: &XcmdApp| app.column_plugins().into_iter().map(|(id, ..)| id).collect::<Vec<_>>();
-    assert_eq!(ids(&app), ["local", "bookmarks"]);
+    assert_eq!(ids(&app), ["local.files", "xcmd.bookmarks"]);
     // ...unless the setting shows it (its tab is active): saying why.
     app.active = 1;
     let plugins = app.column_plugins();
-    let s3 = plugins.iter().find(|(id, ..)| id == "s3").unwrap();
+    let s3 = plugins.iter().find(|(id, ..)| id == "s3.files").unwrap();
     assert_eq!(s3.2.as_deref(), Some("is disabled in Settings → Plugins"));
 }
 
@@ -3253,7 +3253,7 @@ fn mounts_local_and_nested_zip_sources() {
     assert!(app.panel(0).listing.row_by_name("inner.zip").is_some());
     assert_eq!(app.panel(0).tab_label(), "outer.zip");
     app.sync_tabs_setting();
-    assert_eq!(app.settings.tabs[0][0].plugin, "local");
+    assert_eq!(app.settings.tabs[0][0].plugin, "local.files");
     assert_eq!(app.settings.tabs[0][0].path, dir.path().to_str().unwrap());
     let parent = app.panel(0).plugin;
     app.enter_container_with_command(0, "/inner.zip".into(), "/".into(), "inner.zip".into(), zip, zip_fixture_command());
@@ -4100,8 +4100,8 @@ fn bookmarks_location_lists_opens_and_removes_bookmarks() {
     let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];
     let settings = Settings {
         bookmarks: vec![
-            Bookmark { name: "src".into(), plugin: "s3".into(), path: "/".into() },
-            Bookmark { name: "src".into(), plugin: "local".into(), path: "/".into() },
+            Bookmark { name: "src".into(), plugin: "s3.files".into(), path: "/".into() },
+            Bookmark { name: "src".into(), plugin: "local.files".into(), path: "/".into() },
         ],
         ..Settings::default()
     };
@@ -4118,10 +4118,10 @@ fn bookmarks_location_lists_opens_and_removes_bookmarks() {
     assert!(app.panel_mut(0).select_name("src (2)"));
     app.run(&ctx, CommandId::PrevChangedFile);
     assert_eq!(app.panel(0).sort, bookmark_order(), "in the bookmarks' order again, so the move is seen");
-    assert_eq!(app.settings.bookmarks[0].plugin, "local", "moved up");
+    assert_eq!(app.settings.bookmarks[0].plugin, "local.files", "moved up");
     assert_eq!(app.panel(0).cursor_name().as_deref(), Some("src"), "the cursor with it (now the first src)");
     app.run(&ctx, CommandId::NextChangedFile);
-    assert_eq!(app.settings.bookmarks[0].plugin, "s3", "and back down");
+    assert_eq!(app.settings.bookmarks[0].plugin, "s3.files", "and back down");
     // A bookmark: its place, in this tab; Alt+← comes back.
     app.open_bookmark_in(0, app.bookmark_by_row("src").unwrap(), None);
     finish_requests(&mut app);
@@ -4192,8 +4192,8 @@ fn routes_panels_and_operations_to_their_own_plugins() {
     assert_eq!(app.panel(1).plugin, S3);
 
     app.sync_tabs_setting();
-    assert_eq!(app.settings.tabs[0][0].plugin, "local");
-    assert_eq!(app.settings.tabs[1][0].plugin, "s3");
+    assert_eq!(app.settings.tabs[0][0].plugin, "local.files");
+    assert_eq!(app.settings.tabs[1][0].plugin, "s3.files");
     let settings = app.settings.clone();
     drop(app);
     let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];

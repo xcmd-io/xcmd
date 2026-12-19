@@ -27,8 +27,9 @@ pub struct Settings {
     pub show_terminal: bool,
     pub interactive_terminal: bool,
     pub auto_restart_updates: bool,
-    /// Plugins turned off in Settings → Plugins, by key ("sftp", "rar"):
-    /// not started, their archives not opened.
+    /// Plugins turned off in Settings → Plugins (`disabled`): a package id
+    /// turns off the whole package (`sftp`), a long key one contribution
+    /// (`archives.rar`): not started, their archives not opened.
     pub disabled_plugins: Vec<String>,
     /// The terminal's height below the panels, in rows (1: one line).
     pub terminal_lines: u16,
@@ -47,7 +48,7 @@ pub struct Settings {
     pub active_panel: usize,
     /// Left panel's share of the width between the panels (0.5 = equal).
     pub split: f32,
-    /// Column sets of each plugin, by plugin id (`local`, `s3`, `zip`): its
+    /// Column sets of each plugin, by long key (`local.files`, `archives.zip`): its
     /// default set and named ones. A plugin without settings shows its own
     /// columns.
     pub columns: BTreeMap<String, ColumnSets>,
@@ -85,7 +86,7 @@ impl Bookmark {
     /// the local one.
     fn from_table(t: &toml::Table) -> Option<Bookmark> {
         let path = t.get("path")?.as_str()?.to_owned();
-        let plugin = t.get("plugin").and_then(toml::Value::as_str).filter(|p| !p.is_empty()).unwrap_or("local").to_owned();
+        let plugin = t.get("plugin").and_then(toml::Value::as_str).filter(|p| !p.is_empty()).unwrap_or(LOCAL_KEY).to_owned();
         let name = t.get("name").and_then(toml::Value::as_str).map(str::trim).filter(|n| !n.is_empty())
             .map_or_else(|| default_bookmark_name(&path), str::to_owned);
         Some(Bookmark { name, plugin, path })
@@ -169,7 +170,7 @@ pub struct SavedTab {
 
 impl SavedTab {
     pub fn new(path: impl Into<String>, sort: Sort) -> Self {
-        SavedTab { path: path.into(), sort, plugin: "local".into(), column_set: None }
+        SavedTab { path: path.into(), sort, plugin: LOCAL_KEY.into(), column_set: None }
     }
 
     pub fn with_plugin(mut self, plugin: &str) -> Self {
@@ -243,12 +244,117 @@ impl Default for Settings {
     }
 }
 
+/// The built-in Local files plugin: its package and its file system.
+pub const LOCAL_PACKAGE: &str = "local";
+pub const LOCAL_KEY: &str = "local.files";
+
+/// The table of xcmd's settings for each contribution (its columns).
+const CONTRIBUTION_TABLE: &str = "contribution";
+/// What xcmd keeps for a contribution; earlier versions kept it in the
+/// plugin's own `[plugin.<id>]`, with the plugin's data.
+const APP_OWNED: [&str; 4] = ["columns", "column_sets", "top_columns", "layout_columns"];
+
+/// The long key of a plugin id of earlier versions (None: already a long
+/// key). It is the only place the app names plugins.
+pub fn legacy_key(id: &str) -> Option<String> {
+    if id.contains('.') || id.is_empty() {
+        return None;
+    }
+    Some(match id {
+        "mssql" => "mssql.servers".to_owned(),
+        "zip" | "tar" | "gz" | "xz" | "7z" | "rar" => format!("archives.{id}"),
+        "bookmarks" => "xcmd.bookmarks".to_owned(),
+        "unknown" => "xcmd.unknown".to_owned(),
+        other => format!("{other}.{}", xcmd_protocol::manifest::DEFAULT_CONTRIBUTION),
+    })
+}
+
+/// A disabled plugin of earlier versions: an archive plugin is now one
+/// contribution of the archives package, the others whole packages.
+fn legacy_disabled(id: &str) -> String {
+    match id {
+        "zip" | "tar" | "gz" | "xz" | "7z" | "rar" => format!("archives.{id}"),
+        other => other.to_owned(),
+    }
+}
+
+/// Rewrites what earlier versions wrote with short plugin ids: xcmd's
+/// members of `[plugin.<id>]` move to `[contribution."<key>"]` (the
+/// plugin's own stay), and tabs, bookmarks and `disabled_plugins` (now
+/// `disabled`) get long keys. Does nothing to a file already migrated;
+/// returns whether it changed anything.
+pub fn migrate(table: &mut toml::Table) -> io::Result<bool> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid plugin configuration: expected tables and column strings");
+    let mut changed = false;
+    let mut moved = Vec::new();
+    if let Some(plugin) = table.get_mut("plugin") {
+        let plugins = plugin.as_table_mut().ok_or_else(invalid)?;
+        for (id, value) in plugins.iter_mut() {
+            let config = value.as_table_mut().ok_or_else(invalid)?;
+            let members: toml::Table = APP_OWNED.iter()
+                .filter_map(|member| config.remove(*member).map(|v| ((*member).to_owned(), v)))
+                .collect();
+            if !members.is_empty() {
+                moved.push((legacy_key(id).unwrap_or_else(|| id.clone()), members));
+            }
+        }
+        if !moved.is_empty() {
+            plugins.retain(|_, v| v.as_table().is_none_or(|t| !t.is_empty()));
+            if plugins.is_empty() {
+                table.remove("plugin");
+            }
+        }
+    }
+    if !moved.is_empty() {
+        changed = true;
+        let contributions = table.entry(CONTRIBUTION_TABLE).or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut().ok_or_else(invalid)?;
+        for (key, members) in moved {
+            let config = contributions.entry(key).or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut().ok_or_else(invalid)?;
+            for (member, value) in members {
+                config.entry(member).or_insert(value);
+            }
+        }
+    }
+    if let Some(app) = table.get_mut("app").and_then(toml::Value::as_table_mut) {
+        for list in ["left_tabs", "right_tabs", "bookmarks"] {
+            let Some(items) = app.get_mut(list).and_then(toml::Value::as_array_mut) else { continue };
+            for item in items.iter_mut().filter_map(toml::Value::as_table_mut) {
+                let new = item.get("plugin").and_then(toml::Value::as_str).and_then(legacy_key);
+                if let Some(new) = new {
+                    item.insert("plugin".into(), new.into());
+                    changed = true;
+                }
+            }
+        }
+        if let Some(old) = app.remove("disabled_plugins") {
+            let keys: Vec<toml::Value> = old.as_array().unwrap_or(&Vec::new()).iter()
+                .filter_map(toml::Value::as_str).map(|id| legacy_disabled(id).into()).collect();
+            if !keys.is_empty() && !app.contains_key("disabled") {
+                app.insert("disabled".into(), toml::Value::Array(keys));
+            }
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 impl Settings {
     pub fn load() -> Settings {
         let Some(path) = config_file() else {
             eprintln!("xcmd: cannot load settings: configuration directory unavailable");
             return Settings::default();
         };
+        // Short plugin ids of older versions become long keys in the file
+        // too, before any plugin starts (and reads it).
+        if let Ok(mut table) = xcmd_core::config::load_from(&path) {
+            if migrate(&mut table).unwrap_or(false) {
+                if let Err(e) = xcmd_core::config::update_at(&path, |table| migrate(table).map(|_| ())) {
+                    eprintln!("xcmd: cannot update settings in {}: {e}", path.display());
+                }
+            }
+        }
         match Self::load_at(&path) {
             Ok(settings) => settings,
             Err(e) => {
@@ -269,12 +375,14 @@ impl Settings {
     }
 
     fn load_at(path: &Path) -> io::Result<Settings> {
-        let table = xcmd_core::config::load_from(path)?;
+        let mut table = xcmd_core::config::load_from(path)?;
+        migrate(&mut table)?;
         Self::from_config(&table)
     }
 
     fn save_at(&self, path: &Path) -> io::Result<()> {
         xcmd_core::config::update_at(path, |table| {
+            migrate(table)?;
             self.update_columns(table)?;
             table.insert("app".into(), toml::Value::Table(self.to_table()));
             Ok(())
@@ -287,13 +395,13 @@ impl Settings {
         Ok(settings)
     }
 
-    /// `[plugin.<id>]`: `columns`, the default set, `column_sets`, the
+    /// `[contribution."<key>"]`: `columns`, the default set, `column_sets`, the
     /// named ones (name = columns), `top_columns`, those of its top level,
     /// and `layout_columns`, those of its layouts (key = columns).
     fn read_columns(table: &toml::Table) -> io::Result<BTreeMap<String, ColumnSets>> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid plugin configuration: expected tables and column strings");
         let mut columns = BTreeMap::new();
-        let Some(plugin) = table.get("plugin") else { return Ok(columns) };
+        let Some(plugin) = table.get(CONTRIBUTION_TABLE) else { return Ok(columns) };
         for (id, value) in plugin.as_table().ok_or_else(invalid)? {
             let config = value.as_table().ok_or_else(invalid)?;
             let mut sets = ColumnSets::default();
@@ -326,15 +434,14 @@ impl Settings {
         // Validate before editing, so malformed plugin configuration is never replaced.
         Self::read_columns(table)?;
         let has_columns = self.columns.iter().any(|(id, sets)| !id.is_empty() && !sets.is_empty());
-        if !has_columns && !table.contains_key("plugin") { return Ok(()); }
-        let plugins = table.entry("plugin").or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        if !has_columns && !table.contains_key(CONTRIBUTION_TABLE) { return Ok(()); }
+        let plugins = table.entry(CONTRIBUTION_TABLE).or_insert_with(|| toml::Value::Table(toml::Table::new()))
             .as_table_mut().expect("validated plugin table");
         for (_, value) in plugins.iter_mut() {
             let config = value.as_table_mut().expect("validated plugin configuration");
-            config.remove("columns");
-            config.remove("column_sets");
-            config.remove("top_columns");
-            config.remove("layout_columns");
+            for member in APP_OWNED {
+                config.remove(member);
+            }
         }
         for (id, sets) in self.columns.iter().filter(|(id, sets)| !id.is_empty() && !sets.is_empty()) {
             let config = plugins.entry(id.clone()).or_insert_with(|| toml::Value::Table(toml::Table::new()))
@@ -358,6 +465,10 @@ impl Settings {
             if !named.is_empty() {
                 config.insert("column_sets".into(), toml::Value::Table(named));
             }
+        }
+        plugins.retain(|_, v| v.as_table().is_none_or(|t| !t.is_empty()));
+        if plugins.is_empty() {
+            table.remove(CONTRIBUTION_TABLE);
         }
         Ok(())
     }
@@ -394,8 +505,9 @@ impl Settings {
         if let Some(values) = app.get("bookmarks").and_then(toml::Value::as_array) {
             s.bookmarks = values.iter().filter_map(toml::Value::as_table).filter_map(Bookmark::from_table).collect();
         }
-        if let Some(values) = app.get("disabled_plugins").and_then(toml::Value::as_array) {
-            s.disabled_plugins = values.iter().filter_map(toml::Value::as_str).filter(|k| *k != "local").map(str::to_owned).collect();
+        if let Some(values) = app.get("disabled").and_then(toml::Value::as_array) {
+            s.disabled_plugins = values.iter().filter_map(toml::Value::as_str)
+                .filter(|k| *k != LOCAL_PACKAGE && *k != LOCAL_KEY).map(str::to_owned).collect();
         }
         // A command's keys: a list, or one key as a string.
         if let Some(keys) = app.get("keys").and_then(toml::Value::as_table) {
@@ -441,7 +553,7 @@ impl Settings {
                 for tab in values.iter().filter_map(toml::Value::as_table) {
                     let Some(path) = tab.get("path").and_then(toml::Value::as_str) else { continue };
                     let sort = tab.get("sort").and_then(toml::Value::as_str).and_then(parse_sort).unwrap_or_default();
-                    let plugin = tab.get("plugin").and_then(toml::Value::as_str).unwrap_or("local");
+                    let plugin = tab.get("plugin").and_then(toml::Value::as_str).unwrap_or(LOCAL_KEY);
                     let set = tab.get("column_set").and_then(toml::Value::as_str).filter(|n| !n.is_empty());
                     s.tabs[side].push(SavedTab::new(path, sort).with_plugin(plugin).with_column_set(set));
                 }
@@ -480,10 +592,10 @@ impl Settings {
             app.insert("bookmarks".into(), toml::Value::Array(bookmarks));
         }
         if self.disabled_plugins.is_empty() {
-            app.remove("disabled_plugins");
+            app.remove("disabled");
         } else {
             let keys = self.disabled_plugins.iter().map(|k| toml::Value::from(k.as_str())).collect();
-            app.insert("disabled_plugins".into(), toml::Value::Array(keys));
+            app.insert("disabled".into(), toml::Value::Array(keys));
         }
         if !self.keys.is_empty() {
             let keys: toml::Table = self
@@ -536,8 +648,8 @@ mod tests {
         use super::*;
         let s = Settings {
             bookmarks: vec![
-                Bookmark { name: "Projects".into(), plugin: "local".into(), path: r"C:\Home\dev".into() },
-                Bookmark { name: "Web root".into(), plugin: "sftp".into(), path: "/My server/var/www".into() },
+                Bookmark { name: "Projects".into(), plugin: "local.files".into(), path: r"C:\Home\dev".into() },
+                Bookmark { name: "Web root".into(), plugin: "sftp.files".into(), path: "/My server/var/www".into() },
             ],
             ..Settings::default()
         };
@@ -549,15 +661,15 @@ mod tests {
         let edited: toml::Table = toml::from_str(
             "[[app.bookmarks]]\npath = '/srv'\n\
              [[app.bookmarks]]\nname = 'no path'\n\
-             [[app.bookmarks]]\nname = '  '\nplugin = 'ftp'\npath = '/Box/files/'\n",
+             [[app.bookmarks]]\nname = '  '\nplugin = 'ftp.files'\npath = '/Box/files/'\n",
         )
         .unwrap();
         assert_eq!(
             Settings::from_config(&edited).unwrap().bookmarks,
             [
-                Bookmark { name: "srv".into(), plugin: "local".into(), path: "/srv".into() },
+                Bookmark { name: "srv".into(), plugin: "local.files".into(), path: "/srv".into() },
                 // An unknown plugin is kept (shown as unavailable).
-                Bookmark { name: "files".into(), plugin: "ftp".into(), path: "/Box/files/".into() },
+                Bookmark { name: "files".into(), plugin: "ftp.files".into(), path: "/Box/files/".into() },
             ]
         );
     }
@@ -732,8 +844,8 @@ mod tests {
             active_panel: 1,
             split: 0.3125,
             columns: [
-                ("local".to_owned(), ColumnSets::with_default(ColumnPrefs::parse("name ext size:84 modified:140 -version"))),
-                ("s3".to_owned(), ColumnSets::with_default(ColumnPrefs::parse("size name -ext modified"))),
+                ("local.files".to_owned(), ColumnSets::with_default(ColumnPrefs::parse("name ext size:84 modified:140 -version"))),
+                ("s3.files".to_owned(), ColumnSets::with_default(ColumnPrefs::parse("size name -ext modified"))),
             ]
             .into(),
             editor: r#""C:\Program Files\Notepad++\notepad++.exe" -multiInst %f"#.into(),
@@ -756,13 +868,13 @@ mod tests {
         s.update_columns(&mut table).unwrap();
         assert_eq!(Settings::from_config(&table).unwrap(), s);
         assert!(!table["app"].as_table().unwrap().contains_key("columns"));
-        assert!(!table["app"].as_table().unwrap().contains_key("disabled_plugins"), "none off: not written");
+        assert!(!table["app"].as_table().unwrap().contains_key("disabled"), "none off: not written");
         // Disabled plugins: kept by key; Local files can't be one.
-        let off = Settings { disabled_plugins: vec!["rar".into(), "sftp".into()], ..s.clone() };
+        let off = Settings { disabled_plugins: vec!["archives.rar".into(), "sftp".into()], ..s.clone() };
         let mut table = toml::Table::new();
         table.insert("app".into(), off.to_table().into());
-        assert_eq!(Settings::from_config(&table).unwrap().disabled_plugins, ["rar", "sftp"]);
-        table["app"].as_table_mut().unwrap().insert("disabled_plugins".into(), toml::Value::Array(vec!["local".into()]));
+        assert_eq!(Settings::from_config(&table).unwrap().disabled_plugins, ["archives.rar", "sftp"]);
+        table["app"].as_table_mut().unwrap().insert("disabled".into(), toml::Value::Array(vec!["local".into(), "local.files".into()]));
         assert!(Settings::from_config(&table).unwrap().disabled_plugins.is_empty());
         // Wrong types, unknown keys and out-of-range values fall back or clamp.
         let app = |text: &str| Settings::from_config(&toml::from_str::<toml::Table>(&format!("[app]\n{text}")).unwrap()).unwrap();
@@ -793,7 +905,7 @@ mod tests {
         let sort = |c: &str, d: bool| Sort { column: c.into(), descending: d };
         // No path: no tab. Malformed sort: default; direction left out: ascending. No plugin: Local files.
         assert_eq!(s.tabs[0], [SavedTab::new("/a", Sort::default()), SavedTab::new("/b", sort("version", false))]);
-        assert_eq!(s.tabs[0][0].plugin, "local");
+        assert_eq!(s.tabs[0][0].plugin, "local.files");
         assert_eq!(s.tabs[1], [SavedTab::new("/c", sort("size", true)).with_plugin("s3")]);
     }
 
@@ -830,24 +942,24 @@ mod tests {
         let mut sets = ColumnSets::with_default(ColumnPrefs::parse("name -ext"));
         sets.layouts.insert(String::new(), ColumnPrefs::parse("name -address server_key"));
         sets.layouts.insert("tables".into(), ColumnPrefs::parse("rows name"));
-        settings.columns.insert("sftp".into(), sets);
+        settings.columns.insert("sftp.files".into(), sets);
         settings.save_at(&path).unwrap();
         let saved = xcmd_core::config::load_from(&path).unwrap();
-        assert_eq!(saved["plugin"]["sftp"]["columns"].as_str(), Some("name -ext"));
-        assert_eq!(saved["plugin"]["sftp"]["top_columns"].as_str(), Some("name -address server_key"));
-        assert_eq!(saved["plugin"]["sftp"]["layout_columns"]["tables"].as_str(), Some("rows name"));
+        assert_eq!(saved["contribution"]["sftp.files"]["columns"].as_str(), Some("name -ext"));
+        assert_eq!(saved["contribution"]["sftp.files"]["top_columns"].as_str(), Some("name -address server_key"));
+        assert_eq!(saved["contribution"]["sftp.files"]["layout_columns"]["tables"].as_str(), Some("rows name"));
         let loaded = Settings::load_at(&path).unwrap();
-        assert_eq!(loaded.columns["sftp"].layouts[""], ColumnPrefs::parse("name -address server_key"));
-        assert_eq!(loaded.columns["sftp"].layouts["tables"], ColumnPrefs::parse("rows name"));
+        assert_eq!(loaded.columns["sftp.files"].layouts[""], ColumnPrefs::parse("name -address server_key"));
+        assert_eq!(loaded.columns["sftp.files"].layouts["tables"], ColumnPrefs::parse("rows name"));
         // Only the top level's set: still saved.
         let mut settings = Settings::default();
         let mut sets = ColumnSets::default();
         sets.layouts.insert(String::new(), ColumnPrefs::parse("free name"));
-        settings.columns.insert("local".into(), sets);
+        settings.columns.insert("local.files".into(), sets);
         settings.save_at(&path).unwrap();
         let loaded = Settings::load_at(&path).unwrap();
-        assert_eq!(loaded.columns["local"].layouts[""], ColumnPrefs::parse("free name"));
-        assert!(!loaded.columns["local"].layouts.contains_key("tables"));
+        assert_eq!(loaded.columns["local.files"].layouts[""], ColumnPrefs::parse("free name"));
+        assert!(!loaded.columns["local.files"].layouts.contains_key("tables"));
     }
 
     #[test]
@@ -858,20 +970,21 @@ mod tests {
             [plugin.sftp]\ncolumns = 'name -ext'\n[plugin.sftp.connections.server]\nhost = 'example'\n";
         std::fs::write(&path, original).unwrap();
         let mut settings = Settings::load_at(&path).unwrap();
-        assert_eq!(settings.columns["local"].default, ColumnPrefs::parse("name size:84"));
-        assert_eq!(settings.columns["sftp"].default, ColumnPrefs::parse("name -ext"));
-        settings.columns.remove("local");
-        settings.columns.insert("sftp".into(), ColumnSets::with_default(ColumnPrefs::parse("size name")));
+        assert_eq!(settings.columns["local.files"].default, ColumnPrefs::parse("name size:84"));
+        assert_eq!(settings.columns["sftp.files"].default, ColumnPrefs::parse("name -ext"));
+        settings.columns.remove("local.files");
+        settings.columns.insert("sftp.files".into(), ColumnSets::with_default(ColumnPrefs::parse("size name")));
         settings.save_at(&path).unwrap();
         let saved = xcmd_core::config::load_from(&path).unwrap();
         assert_eq!(saved["plugin"]["local"]["custom"].as_str(), Some("keep"));
         assert!(!saved["plugin"]["local"].as_table().unwrap().contains_key("columns"));
-        assert_eq!(saved["plugin"]["sftp"]["columns"].as_str(), Some("size name"));
+        assert!(!saved["plugin"]["sftp"].as_table().unwrap().contains_key("columns"));
+        assert_eq!(saved["contribution"]["sftp.files"]["columns"].as_str(), Some("size name"));
         assert_eq!(saved["plugin"]["sftp"]["connections"]["server"]["host"].as_str(), Some("example"));
         settings.columns.clear();
         settings.save_at(&path).unwrap();
         let cleared = xcmd_core::config::load_from(&path).unwrap();
-        assert!(!cleared["plugin"]["sftp"].as_table().unwrap().contains_key("columns"));
+        assert!(!cleared.contains_key("contribution"));
         assert_eq!(cleared["plugin"]["sftp"]["connections"]["server"]["host"].as_str(), Some("example"));
     }
 
@@ -906,35 +1019,64 @@ mod tests {
             [[app.left_tabs]]\npath = '/b'\ncolumn_set = ''\n";
         std::fs::write(&path, original).unwrap();
         let mut settings = Settings::load_at(&path).unwrap();
-        let local = &settings.columns["local"];
+        let local = &settings.columns["local.files"];
         assert_eq!(local.default, ColumnPrefs::parse("name size"));
         // A set with the plugin's own columns is kept; a name that can't be one isn't.
         assert_eq!(local.names(), ["compact", "plain"]);
         assert_eq!(local.prefs(Some("compact")), &ColumnPrefs::parse("name -ext"));
-        assert!(settings.columns["s3"].default.is_empty());
-        assert_eq!(settings.columns["s3"].names(), ["wide"]);
+        assert!(settings.columns["s3.files"].default.is_empty());
+        assert_eq!(settings.columns["s3.files"].names(), ["wide"]);
         assert_eq!(settings.tabs[0][0].column_set.as_deref(), Some("compact"));
         assert_eq!(settings.tabs[0][1].column_set, None, "an empty name is the default set");
 
         // Saved as loaded; other plugin configuration is kept.
-        settings.columns.get_mut("local").unwrap().create("dlls", Some("compact")).unwrap();
+        settings.columns.get_mut("local.files").unwrap().create("dlls", Some("compact")).unwrap();
         settings.tabs[1].push(SavedTab::new("/c", Sort::default()).with_column_set(Some("dlls")));
         settings.save_at(&path).unwrap();
         assert_eq!(Settings::load_at(&path).unwrap(), settings);
         let saved = xcmd_core::config::load_from(&path).unwrap();
         assert_eq!(saved["plugin"]["local"]["custom"].as_str(), Some("keep"));
-        assert_eq!(saved["plugin"]["local"]["column_sets"]["dlls"].as_str(), Some("name -ext"));
-        assert_eq!(saved["plugin"]["local"]["column_sets"]["plain"].as_str(), Some(""));
-        assert!(!saved["plugin"]["s3"].as_table().unwrap().contains_key("columns"));
+        assert_eq!(saved["contribution"]["local.files"]["column_sets"]["dlls"].as_str(), Some("name -ext"));
+        assert_eq!(saved["contribution"]["local.files"]["column_sets"]["plain"].as_str(), Some(""));
+        assert!(saved["plugin"].get("s3").is_none(), "nothing of the plugin's own: no table");
+        assert_eq!(saved["app"]["left_tabs"][0]["plugin"].as_str(), Some("local.files"));
 
         // No sets left: nothing saved for them.
-        let local = settings.columns.get_mut("local").unwrap();
+        let local = settings.columns.get_mut("local.files").unwrap();
         for name in ["compact", "plain", "dlls"] {
             assert!(local.delete(name));
         }
         settings.save_at(&path).unwrap();
         let saved = xcmd_core::config::load_from(&path).unwrap();
-        assert!(!saved["plugin"]["local"].as_table().unwrap().contains_key("column_sets"));
-        assert_eq!(saved["plugin"]["local"]["columns"].as_str(), Some("name size"));
+        assert!(!saved["contribution"]["local.files"].as_table().unwrap().contains_key("column_sets"));
+        assert_eq!(saved["contribution"]["local.files"]["columns"].as_str(), Some("name size"));
+    }
+
+    #[test]
+    fn earlier_short_plugin_ids_become_long_keys_once() {
+        let mut table: toml::Table = toml::from_str(
+            "[app]\ndisabled_plugins = ['rar', 'sftp']\n\
+             left_tabs = [{ path = '/a', plugin = 'local' }, { path = '/z', plugin = 'zip' }]\n\
+             right_tabs = [{ path = '/db', plugin = 'mssql' }, { path = '/x', plugin = 'ftp' }]\n\
+             bookmarks = [{ name = 'B', plugin = 'bookmarks', path = '' }, { name = 'S', plugin = 'sftp', path = '/s' }]\n\
+             [plugin.sftp]\ncolumns = 'name'\n[plugin.sftp.connections.web]\nhost = 'example'\n\
+             [plugin.zip]\ncolumn_sets = { compact = 'name' }\n",
+        ).unwrap();
+        assert!(migrate(&mut table).unwrap());
+        let app = &table["app"];
+        assert_eq!(app["disabled"].as_array().unwrap(), &vec![toml::Value::from("archives.rar"), toml::Value::from("sftp")]);
+        assert!(app.get("disabled_plugins").is_none());
+        let plugin = |list: &str, i: usize| app[list][i]["plugin"].as_str().unwrap().to_owned();
+        assert_eq!([plugin("left_tabs", 0), plugin("left_tabs", 1)], ["local.files", "archives.zip"]);
+        assert_eq!([plugin("right_tabs", 0), plugin("right_tabs", 1)], ["mssql.servers", "ftp.files"]);
+        assert_eq!([plugin("bookmarks", 0), plugin("bookmarks", 1)], ["xcmd.bookmarks", "sftp.files"]);
+        assert_eq!(table["contribution"]["sftp.files"]["columns"].as_str(), Some("name"));
+        assert_eq!(table["contribution"]["archives.zip"]["column_sets"]["compact"].as_str(), Some("name"));
+        assert_eq!(table["plugin"]["sftp"]["connections"]["web"]["host"].as_str(), Some("example"));
+        assert!(table["plugin"].get("zip").is_none());
+        let once = table.clone();
+        assert!(!migrate(&mut table).unwrap(), "a migrated file is left as it is");
+        assert_eq!(table, once);
+        assert_eq!(legacy_key("sftp.files"), None);
     }
 }

@@ -414,7 +414,7 @@ impl Panel {
             needs_load: false,
             entering: false,
             plugin: 0,
-            plugin_key: "local".into(),
+            plugin_key: crate::settings::LOCAL_KEY.into(),
             root_name: "Drives".into(),
             root_icon: None,
             layout_icons: Vec::new(),

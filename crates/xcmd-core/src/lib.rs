@@ -40,6 +40,7 @@ pub mod mount;
 mod range;
 pub mod path;
 pub mod props;
+pub mod registry;
 pub mod rename;
 pub mod search;
 pub mod select;

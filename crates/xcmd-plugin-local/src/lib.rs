@@ -271,9 +271,9 @@ pub fn info() -> PluginInfo {
         names: name_rules(),
         local: true,
         container: None,
-        package: None,
-        contribution: None,
-        roles: Vec::new(),
+        package: Some("local".into()),
+        contribution: Some("files".into()),
+        roles: vec!["filesystem".into()],
         actions: Vec::new(),
     }
 }

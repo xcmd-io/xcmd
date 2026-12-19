@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
-use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -445,49 +444,19 @@ pub struct App {
     operation: Option<Operation>,
 }
 
-fn plugin_command(id: &str) -> io::Result<Option<Command>> {
-    if id == "local" {
-        if let Ok(spec) = std::env::var("XCMD_LOCAL_PLUGIN") {
-            let mut parts = spec.split_whitespace();
-            if let Some(program) = parts.next() {
-                let mut command = Command::new(program);
-                command.args(parts);
-                return Ok(Some(command));
-            }
-        }
-    } else if let Some(spec) = std::env::var_os(format!("XCMD_{}_PLUGIN", id.to_ascii_uppercase()))
-    {
-        return Ok(Some(Command::new(spec)));
-    }
-    let exe = std::env::current_exe()?;
-    let dir = exe
-        .parent()
-        .ok_or_else(|| io::Error::other("Cannot find plugin directory"))?;
-    let plugin = dir.join(format!("xcmd-plugin-{id}{}", std::env::consts::EXE_SUFFIX));
-    if plugin.is_file() {
-        Ok(Some(Command::new(plugin)))
-    } else if id == "local" {
-        let mut command = Command::new(exe);
-        command.args(["--plugin", "local"]);
-        Ok(Some(command))
-    } else {
-        Ok(None)
-    }
-}
-
 impl App {
     pub fn new() -> io::Result<Self> {
         let waker: Waker = Arc::new(|| {});
-        let local =
-            plugin_command("local")?.ok_or_else(|| io::Error::other("Local plugin not found"))?;
-        let mut hosts = vec![PluginHost::spawn(local, waker.clone())?];
+        // The plugins xcmd finds: Local files first, then the other file
+        // systems (S3, SFTP…), as the desktop app finds them.
+        let registry = xcmd_core::registry::Registry::discover(vec![xcmd_core::registry::local_package()]);
+        let local = registry.entry("local.files").ok_or_else(|| io::Error::other("Local plugin not found"))?;
+        let mut hosts = vec![PluginHost::spawn(local.launch.command()?, waker.clone())?];
         let mut errors = Vec::new();
-        for id in ["s3", "sftp"] {
-            if let Some(command) = plugin_command(id)? {
-                match PluginHost::spawn(command, waker.clone()) {
-                    Ok(host) => hosts.push(host),
-                    Err(error) => errors.push(format!("Could not start {id}: {error}")),
-                }
+        for entry in registry.serving(xcmd_protocol::manifest::role::FILESYSTEM).filter(|e| e.key != "local.files") {
+            match entry.launch.command().and_then(|command| PluginHost::spawn(command, waker.clone())) {
+                Ok(host) => hosts.push(host),
+                Err(error) => errors.push(format!("Could not start {}: {error}", entry.key)),
             }
         }
         Self::with_hosts(hosts, errors.join("; "))

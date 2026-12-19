@@ -8,7 +8,7 @@ impl XcmdApp {
     /// id and its path. None inside an archive, or with no plugin.
     pub(super) fn bookmark_target(&self, side: usize) -> Option<(String, String)> {
         let p = self.panel(side);
-        NAMED.contains(&p.plugin).then(|| (self.plugin_keys[p.plugin].clone(), p.listing.path.clone()))
+        self.file_systems.contains(&p.plugin).then(|| (self.plugin_keys[p.plugin].clone(), p.listing.path.clone()))
     }
 
     /// The bookmark of the folder `side` shows, if it has one.
@@ -31,7 +31,7 @@ impl XcmdApp {
                 ),
                 Some(_) => None,
             };
-            let label = if b.plugin == "local" { b.path.clone() } else { format!("{} · {}", self.plugin_name(&b.plugin), b.path) };
+            let label = if b.plugin == crate::settings::LOCAL_KEY { b.path.clone() } else { format!("{} · {}", self.plugin_name(&b.plugin), b.path) };
             crate::drives::BookmarkRow {
                 name: b.name.clone(),
                 plugin: plugin.filter(|_| unavailable.is_none()),
@@ -248,8 +248,9 @@ impl XcmdApp {
     /// turned off in Settings → Plugins, except `keep` (the plugin of the
     /// bookmark edited, so that it stays where it is).
     pub(super) fn plugin_choices(&self, keep: Option<usize>) -> Vec<crate::bookmark_dlg::PluginChoice> {
-        NAMED
-            .into_iter()
+        self.file_systems
+            .iter()
+            .copied()
             .filter(|&plugin| Some(plugin) == keep || !self.plugin_disabled(&self.plugin_keys[plugin]))
             .map(|plugin| {
                 let key = self.plugin_keys[plugin].clone();

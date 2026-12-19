@@ -73,9 +73,9 @@ pub fn info() -> PluginInfo {
         names: NameRules::basic("/"),
         local: false,
         container: None,
-        package: None,
-        contribution: None,
-        roles: Vec::new(),
+        package: Some("sftp".into()),
+        contribution: Some("files".into()),
+        roles: vec!["filesystem".into()],
         actions: Vec::new(),
     }
 }

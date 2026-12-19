@@ -39,8 +39,8 @@ impl Provider {
         let mut command = Command::new(&self.executable);
         command.args(&self.args);
         #[cfg(test)]
-        if self.key == "zip" || self.key == "tar" || self.key == "gz" {
-            command.env("XCMD_TEST_PLUGIN", format!("{}-fixture", self.key));
+        if ["zip", "tar", "gz"].contains(&short(&self.key)) {
+            command.env("XCMD_TEST_PLUGIN", format!("{}-fixture", short(&self.key)));
         }
         command
     }
@@ -61,15 +61,15 @@ fn providers(cancelled: &AtomicBool) -> io::Result<Found> {
     let mut commands: Vec<_> = ["zip", "tar", "gz", "xz", "7z", "rar"].into_iter().map(|key| {
         let standalone = directory.join(format!("xcmd-plugin-{key}{}", std::env::consts::EXE_SUFFIX));
         if standalone.is_file() {
-            (key.to_owned(), standalone, Vec::new())
+            (format!("archives.{key}"), standalone, Vec::new())
         } else {
-            (key.to_owned(), exe.clone(), vec!["--plugin".into(), key.into()])
+            (format!("archives.{key}"), exe.clone(), vec!["--plugin".into(), key.into()])
         }
     }).collect();
     #[cfg(test)]
     let mut commands: Vec<_> = {
         ["zip", "tar", "gz"].into_iter().map(|key| (
-            key.to_owned(),
+            format!("archives.{key}"),
             exe.clone(),
             vec![
                 "--exact".into(),
@@ -81,14 +81,30 @@ fn providers(cancelled: &AtomicBool) -> io::Result<Found> {
     };
     commands.extend(standalone_providers(directory)?);
     // Not the ones turned off in Settings → Plugins.
-    let off = disabled();
-    commands.retain(|(key, ..)| !off.contains(key));
+    commands.retain(|(key, ..)| !is_disabled(key));
     commands.sort_by(|a, b| a.0.cmp(&b.0));
     discover(commands, cancelled)
 }
 
 /// The archive plugins xcmd comes with, by key.
-pub const BUNDLED: [&str; 6] = ["7z", "gz", "rar", "tar", "xz", "zip"];
+pub const BUNDLED: [&str; 6] = ["archives.7z", "archives.gz", "archives.rar", "archives.tar", "archives.xz", "archives.zip"];
+
+/// A key's contribution id (`zip` of `archives.zip`).
+fn short(key: &str) -> &str {
+    key.rsplit_once('.').map_or(key, |(_, c)| c)
+}
+
+/// Is `key` one of the archive plugins' (as they are known so far)?
+pub fn is_container_key(key: &str) -> bool {
+    BUNDLED.contains(&key)
+        || INSPECTED.lock().ok().and_then(|i| i.clone()).is_some_and(|found| found.iter().any(|i| i.key == key))
+}
+
+/// Is plugin `key` turned off: it, or its whole package?
+fn is_disabled(key: &str) -> bool {
+    let package = key.split_once('.').map(|(p, _)| p);
+    disabled().iter().any(|k| k == key || Some(k.as_str()) == package)
+}
 
 static DISABLED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -106,14 +122,14 @@ fn disabled() -> Vec<String> {
 
 /// A bundled archive plugin's name, for one that isn't asked (turned off).
 pub fn bundled_name(key: &str) -> String {
-    match key {
+    match short(key) {
         "7z" => "7z archive".into(),
         "gz" => "Gzip stream".into(),
         "rar" => "RAR archive".into(),
         "tar" => "TAR archive".into(),
         "xz" => "XZ stream".into(),
         "zip" => "ZIP archive".into(),
-        other => other.to_owned(),
+        _ => key.to_owned(),
     }
 }
 
@@ -225,8 +241,8 @@ fn discover(
         let mut command = Command::new(&executable);
         command.args(&args);
         #[cfg(test)]
-        if key == "zip" || key == "tar" || key == "gz" {
-            command.env("XCMD_TEST_PLUGIN", format!("{key}-fixture"));
+        if ["zip", "tar", "gz"].contains(&short(&key)) {
+            command.env("XCMD_TEST_PLUGIN", format!("{}-fixture", short(&key)));
         }
         let host = match PluginHost::spawn_cancellable(command, Arc::new(|| {}), cancelled) {
             Ok(host) => host,
@@ -348,7 +364,7 @@ pub fn sniff(prefix: &[u8], name: &str) -> Option<Sniffed> {
     let mut command = Command::new(executable);
     command.args(args);
     #[cfg(test)]
-    command.env("XCMD_TEST_PLUGIN", format!("{}-fixture", plugin.key));
+    command.env("XCMD_TEST_PLUGIN", format!("{}-fixture", short(&plugin.key)));
     command.env("XCMD_CONTAINER_NAME", name);
     let one_file = rules.create.as_ref().is_some_and(|c| !c.one_file.is_empty());
     let label = plugin.result.as_ref().map_or_else(|_| plugin.key.clone(), |a| a.name.clone());
@@ -388,10 +404,10 @@ fn standalone_providers(directory: &Path) -> io::Result<Vec<(String, PathBuf, Ve
         let Some(key) = stem.strip_prefix("xcmd-plugin-") else {
             continue;
         };
-        if key.is_empty() || ["zip", "tar", "gz", "xz", "7z", "rar"].contains(&key) {
+        if key.is_empty() || key.contains('.') || ["zip", "tar", "gz", "xz", "7z", "rar"].contains(&key) {
             continue;
         }
-        commands.push((key.to_owned(), entry.path(), Vec::new()));
+        commands.push((format!("{key}.files"), entry.path(), Vec::new()));
     }
     Ok(commands)
 }
@@ -576,7 +592,7 @@ mod tests {
         std::fs::write(dir.path().join(format!("xcmd-plugin-zip{}", std::env::consts::EXE_SUFFIX)), b"").unwrap();
         let providers = standalone_providers(dir.path()).unwrap();
         assert_eq!(providers.len(), 1);
-        assert_eq!(providers[0].0, "example");
+        assert_eq!(providers[0].0, "example.files");
         assert_eq!(providers[0].1, dir.path().join(plugin));
     }
 

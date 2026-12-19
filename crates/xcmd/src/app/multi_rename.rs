@@ -21,7 +21,7 @@ use crate::dialog::{DialogWindow, WindowEnv};
 use crate::multi_rename::{self, Action, Mode, MultiRename, Poll, Question, Setup, Stage};
 use crate::theme::Theme;
 
-use super::{Pending, XcmdApp, NAMED};
+use super::{Pending, XcmdApp};
 
 /// A Multi-rename window.
 pub(super) struct OpenMultiRename {
@@ -78,7 +78,7 @@ impl XcmdApp {
         let Some(host) = self.hosts[plugin].clone() else {
             return self.toast("The plugin is not available");
         };
-        let log_key = NAMED.contains(&plugin).then(|| self.plugin_keys[plugin].clone());
+        let log_key = self.file_systems.contains(&plugin).then(|| self.plugin_keys[plugin].clone());
         self.next_multi_rename += 1;
         let mr = MultiRename::new(Setup {
             id: self.next_multi_rename,
@@ -99,6 +99,12 @@ impl XcmdApp {
         if self.multi_rename_log.is_none() {
             let mut batches = log_path().map(|p| log::read(&p)).unwrap_or_default();
             batches.retain(|b| !b.undo_rows().is_empty());
+            // Lines of earlier versions name plugins by short ids.
+            for b in &mut batches {
+                if let Some(key) = crate::settings::legacy_key(&b.plugin) {
+                    b.plugin = key;
+                }
+            }
             batches.reverse();
             self.multi_rename_log = Some(batches);
         }
@@ -120,7 +126,7 @@ impl XcmdApp {
             return self.toast(format!("The “{}” plugin isn't available to undo that", batch.plugin));
         };
         let Some(host) = self.hosts[plugin].clone() else {
-            return self.toast(format!("The {} plugin isn't running", host_name(&batch.plugin)));
+            return self.toast(format!("The {} plugin isn't running", self.plugin_name(&batch.plugin)));
         };
         self.next_multi_rename += 1;
         let mr = MultiRename::undo(self.next_multi_rename, plugin, &host.info, &batch);
@@ -466,11 +472,4 @@ impl XcmdApp {
     }
 }
 
-fn host_name(key: &str) -> String {
-    match key {
-        "local" => "Local files".into(),
-        "s3" => "S3".into(),
-        "sftp" => "SFTP".into(),
-        other => other.into(),
-    }
-}
+

@@ -48,9 +48,9 @@ pub fn info() -> PluginInfo {
                 one_file: Vec::new(),
             }),
         }),
-        package: None,
-        contribution: None,
-        roles: Vec::new(),
+        package: Some("archives".into()),
+        contribution: Some("tar".into()),
+        roles: vec!["container".into()],
         actions: Vec::new(),
     }
 }

@@ -6,7 +6,7 @@ A modern, cross-platform, open-source dual-pane file manager written in Rust.
   local file system, S3, or archives; FTP can follow. A plugin is
   any executable speaking a small JSON-lines protocol over stdin/stdout, so
   you can write one in any language ([protocol](crates/xcmd-protocol/README.md),
-  [Python example](examples/plugins/listdir.py)).
+  [Python example](examples/plugins/listdir/listdir.py)).
 * **Fast by design.** Listings stream in batches. Revisited folders show
   their cached contents at once while they are re-read, and the fresh items
   merge in as they arrive. Only the rows on screen are laid out.
@@ -1519,9 +1519,9 @@ cargo test --workspace
 
 `cargo run -p xcmd-cli` starts a dual-pane terminal interface using the same
 plugin host and listing model as the desktop app. It embeds the local plugin
-as a fallback and discovers standalone S3 and SFTP plugins next to the
-executable, including their usual `XCMD_S3_PLUGIN` and `XCMD_SFTP_PLUGIN`
-overrides. Build the plugins with the same profile to use them.
+as a fallback and finds the other file systems as the desktop app does:
+next to the executable, in `XCMD_PLUGIN_PATH` and installed. Build the
+plugins with the same profile to use them.
 Panels display the plugin's visible columns, including file extension, size,
 and modification date, with widths adapted to the terminal.
 
@@ -1585,11 +1585,16 @@ This is the first milestone, not yet feature parity with the desktop app:
 ZIP mounting, search, viewers (including terminal graphics),
 shell integration, and settings are not implemented yet.
 
-To try a different plugin for local files:
+To try a plugin that isn't installed, list its package folder (one with a
+`plugin.json`) in `XCMD_PLUGIN_PATH`, separated as `PATH` is. The Python
+example then shows as a file system of its own, next to Local files:
 
 ```sh
-XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
+XCMD_PLUGIN_PATH=examples/plugins/listdir cargo run
 ```
+
+A plugin executable named `xcmd-plugin-<id>` next to xcmd is found too, and
+replaces the contribution its `hello` names (`package` and `contribution`).
 
 ### Continuous integration and releases
 
@@ -1657,8 +1662,8 @@ agent, for one connection or several at once (**Ctrl+Z** undoes the
 change). A new hostname or port is another server, so its key is verified
 again on the next connection. When the account (username, hostname, port)
 changes, its saved password is forgotten unless another connection uses it.
-Set `XCMD_SFTP_PLUGIN` to the executable's full path to load it from
-somewhere else.
+To load it from somewhere else, put its package folder in
+`XCMD_PLUGIN_PATH`.
 
 On first connection, the plugin asks you to verify the server's SHA-256 SSH
 host-key fingerprint. Verify it independently before trusting it. The key is
@@ -1899,8 +1904,8 @@ read_only = true              # browsing only (the default)
 console_rows = 500            # rows of a console result shown at most
 ```
 
-Set `XCMD_MSSQL_PLUGIN` to the executable's full path to load it from
-somewhere else. Release builds for Linux and macOS have the `kerberos`
+To load it from somewhere else, put its package folder in
+`XCMD_PLUGIN_PATH`. Release builds for Linux and macOS have the `kerberos`
 feature on; building it needs the Kerberos headers (`libkrb5-dev`) and
 libclang.
 
@@ -1925,10 +1930,7 @@ its buckets appear in the panel. Profiles come from the standard AWS config
 and credentials files, including `AWS_CONFIG_FILE` and
 `AWS_SHARED_CREDENTIALS_FILE` overrides. Set `AWS_REGION` if a region is not
 configured. A profile can use an environment credential source if configured
-to do so. Restart xcmd after building the plugin. If you previously
-set `XCMD_LOCAL_PLUGIN` to the S3 executable, remove that environment variable
-before starting xcmd so the local plugin is used again. To load the S3
-executable from another location, set `XCMD_S3_PLUGIN` to its full path.
+to do so. Restart xcmd after building the plugin.
 
 For a compatible service set `XCMD_S3_ENDPOINT` to its endpoint URL; standard
 `AWS_ENDPOINT_URL_S3` and `AWS_ENDPOINT_URL` are also supported. Custom

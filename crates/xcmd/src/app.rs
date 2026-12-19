@@ -18,6 +18,7 @@ use xcmd_core::find::Criteria;
 use xcmd_core::path;
 use xcmd_core::view::source::{ByteSource, LocalFile, PluginFile};
 use xcmd_core::select::Pattern;
+use xcmd_core::registry::{Launch, Registry};
 use xcmd_core::size_cache::SizeCache;
 use xcmd_protocol::{code, op, ColumnDef, Entry, NameRules, Request, Response, SubSizes, Value};
 
@@ -74,18 +75,89 @@ use properties::{OpenProperties, UndoProps};
 /// rows (roughly 150–250 bytes per item, so ~600k items).
 const CACHE_DIRS: usize = 400;
 const CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// The slots of plugins: Local files first; the app's own places at 2
+/// (a plugin that isn't there) and 4 (Bookmarks); the registry's other file
+/// systems at 1, 3, 5, 6, 7…, in the order found; mounted archives after
+/// them.
 const LOCAL: usize = 0;
-const S3: usize = 1;
-const SFTP: usize = 3;
 /// The Bookmarks location: a place the app lists itself, with no plugin
 /// behind it (the bookmarks, each going to its folder in its plugin).
 const BOOKMARKS: usize = 4;
 const UNKNOWN: usize = 2;
+/// The keys of the app's own places.
+const UNKNOWN_KEY: &str = "xcmd.unknown";
+const BOOKMARKS_KEY: &str = "xcmd.bookmarks";
+/// The slots tests give their fixture plugins (as `with_hosts` takes them).
+#[cfg(test)]
+const S3: usize = 1;
+#[cfg(test)]
+const SFTP: usize = 3;
+#[cfg(test)]
 const MSSQL: usize = 5;
-/// The plugins xcmd starts itself (archives' come and go).
-const NAMED: [usize; 4] = [LOCAL, S3, SFTP, MSSQL];
-/// Those of them that can be turned off in Settings → Plugins.
-const OPTIONAL: [usize; 3] = [S3, SFTP, MSSQL];
+
+/// The slot of the registry's `n`th file system other than Local files.
+fn file_system_slot(n: usize) -> usize {
+    match n {
+        0 => 1,
+        1 => 3,
+        n => n + 3,
+    }
+}
+
+/// The file systems xcmd starts itself: their keys by slot, their manifest
+/// members, and which slots they are (archives' mounts come and go after
+/// them).
+struct PluginSlots {
+    keys: Vec<String>,
+    exes: Vec<Option<xcmd_protocol::manifest::Executable>>,
+    file_systems: Vec<usize>,
+}
+
+impl PluginSlots {
+    fn from_registry(registry: &Registry) -> PluginSlots {
+        let others: Vec<_> = registry.serving(xcmd_protocol::manifest::role::FILESYSTEM)
+            .filter(|e| e.key != crate::settings::LOCAL_KEY)
+            .collect();
+        let len = 6.max(others.len().checked_sub(1).map_or(0, file_system_slot) + 1);
+        let mut keys = vec![String::new(); len];
+        let mut exes = vec![None; len];
+        keys[UNKNOWN] = UNKNOWN_KEY.into();
+        keys[BOOKMARKS] = BOOKMARKS_KEY.into();
+        keys[LOCAL] = crate::settings::LOCAL_KEY.into();
+        exes[LOCAL] = registry.entry(crate::settings::LOCAL_KEY).map(|e| e.exe.clone());
+        let mut file_systems = vec![LOCAL];
+        for (n, entry) in others.into_iter().enumerate() {
+            let slot = file_system_slot(n);
+            keys[slot] = entry.key.clone();
+            exes[slot] = Some(entry.exe.clone());
+            file_systems.push(slot);
+        }
+        PluginSlots { keys, exes, file_systems }
+    }
+
+    /// What tests' `with_hosts` gives: Local files, S3, SFTP and SQL Server
+    /// at the slots of today's fixtures.
+    #[cfg(test)]
+    fn fixtures() -> PluginSlots {
+        let keys = ["local.files", "s3.files", UNKNOWN_KEY, "sftp.files", BOOKMARKS_KEY, "mssql.servers"];
+        let exe = |name: &str, icon: &str| Some(xcmd_protocol::manifest::Executable {
+            roles: vec![xcmd_protocol::manifest::role::FILESYSTEM.into()],
+            name: Some(name.into()),
+            root_icon: Some(icon.into()),
+            ..Default::default()
+        });
+        let exes = vec![
+            exe("Local files", "drive"), exe("Amazon S3", "bucket"), None,
+            exe("SFTP", "terminal"), None, exe("SQL Server", "database"),
+        ];
+        PluginSlots { keys: keys.map(String::from).into(), exes, file_systems: vec![LOCAL, S3, SFTP, MSSQL] }
+    }
+}
+
+/// The packages built into xcmd: Local files, run by xcmd itself.
+pub fn built_in_packages() -> Vec<(xcmd_protocol::manifest::Manifest, Vec<(String, Launch)>)> {
+    vec![xcmd_core::registry::local_package()]
+}
 
 /// Cache key: (plugin index, path in that plugin's path space).
 type CacheKey = (usize, String);
@@ -778,6 +850,12 @@ pub struct XcmdApp {
     plugin_errors: Vec<Option<String>>,
     columns: Vec<Arc<Columns>>,
     plugin_keys: Vec<String>,
+    /// Every package found, and how to start each executable.
+    registry: Arc<Registry>,
+    /// The manifest members of the file systems, by slot (None past them).
+    plugin_exes: Vec<Option<xcmd_protocol::manifest::Executable>>,
+    /// The slots of the file systems xcmd starts itself (Local files first).
+    file_systems: Vec<usize>,
     mount_parents: Vec<Option<MountParent>>,
     mount_tx: Sender<MountResult>,
     mount_rx: Receiver<MountResult>,
@@ -988,69 +1066,46 @@ pub struct XcmdApp {
     compare_creating: Option<compare_mode::Creating>,
 }
 
-/// Finds the local plugin: the standalone executable next to xcmd if
-/// present, otherwise xcmd itself in plugin mode.
-fn local_plugin_command() -> Option<Command> {
-    // Override for plugin development, e.g. XCMD_LOCAL_PLUGIN="python3 plugin.py"
-    // (split on whitespace, so paths with spaces are not supported here).
-    if let Ok(spec) = std::env::var("XCMD_LOCAL_PLUGIN") {
-        let mut parts = spec.split_whitespace();
-        if let Some(program) = parts.next() {
-            let mut cmd = Command::new(program);
-            cmd.args(parts);
-            return Some(cmd);
-        }
-    }
-    if let Some(command) = standalone_plugin_command("local") { return Some(command); }
-    let exe = std::env::current_exe().ok()?;
-    let mut cmd = Command::new(exe);
-    cmd.args(["--plugin", "local"]);
-    Some(cmd)
-}
-
-fn standalone_plugin_command(id: &str) -> Option<Command> {
-    if let Some(spec) = std::env::var_os(format!("XCMD_{}_PLUGIN", id.to_ascii_uppercase())) {
-        return Some(Command::new(spec));
-    }
-    let exe = std::env::current_exe().ok()?;
-    let plugin = exe.parent()?.join(format!("xcmd-plugin-{id}{}", std::env::consts::EXE_SUFFIX));
-    plugin.is_file().then(|| Command::new(plugin))
+/// Is plugin `key` (a long key) turned off in Settings → Plugins: it, or
+/// its whole package?
+fn plugin_disabled_in(settings: &Settings, key: &str) -> bool {
+    let package = xcmd_protocol::manifest::split_key(key).map(|(p, _)| p);
+    settings.disabled_plugins.iter().any(|k| k == key || Some(k.as_str()) == package)
 }
 
 impl XcmdApp {
     pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings, restorer: Restorer) -> Self {
         let ctx = cc.egui_ctx.clone();
         let waker: Waker = Arc::new(move || ctx.request_repaint());
-        let (local, local_error) = match local_plugin_command() {
-            Some(cmd) => match PluginHost::spawn(cmd, waker.clone()) {
-                Ok(h) => (Some(h), None),
-                Err(e) => (None, Some(format!("Could not start the local file system plugin: {e}"))),
-            },
-            None => (None, Some("Local files plugin not found".to_owned())),
-        };
-        let spawn = |id: &str| match standalone_plugin_command(id) {
-            Some(cmd) => match PluginHost::spawn(cmd, waker.clone()) {
-                Ok(h) => (Some(h), None),
-                Err(e) => (None, Some(format!("Could not start the {id} plugin: {e}"))),
-            },
-            None => (None, None),
-        };
-        // Not the ones turned off in Settings → Plugins.
-        let off = |id: &str| settings.disabled_plugins.iter().any(|k| k == id);
-        let (s3, s3_error) = if off("s3") { (None, None) } else { spawn("s3") };
-        let (sftp, sftp_error) = if off("sftp") { (None, None) } else { spawn("sftp") };
-        let (mssql, mssql_error) = if off("mssql") { (None, None) } else { spawn("mssql") };
-        let mut app = Self::with_hosts(
-            &cc.egui_ctx,
-            settings,
-            restorer,
-            [local, s3, None, sftp, None, mssql],
-            [local_error, s3_error, None, sftp_error, None, mssql_error],
-        );
+        let registry = Registry::discover(built_in_packages());
+        for problem in &registry.problems {
+            eprintln!("xcmd: plugin: {problem}");
+        }
+        let slots = PluginSlots::from_registry(&registry);
+        let mut hosts: Vec<Option<PluginHost>> = (0..slots.keys.len()).map(|_| None).collect();
+        let mut errors: Vec<Option<String>> = vec![None; slots.keys.len()];
+        for &slot in &slots.file_systems {
+            let key = &slots.keys[slot];
+            // Not the ones turned off in Settings → Plugins.
+            if slot != LOCAL && plugin_disabled_in(&settings, key) {
+                continue;
+            }
+            let Some(entry) = registry.entry(key) else {
+                errors[slot] = Some("Local files plugin not found".to_owned());
+                continue;
+            };
+            let name = entry.exe.name.clone().unwrap_or_else(|| key.clone());
+            match entry.launch.command().and_then(|cmd| PluginHost::spawn(cmd, waker.clone())) {
+                Ok(host) => hosts[slot] = Some(host),
+                Err(e) => errors[slot] = Some(format!("Could not start the {name} plugin: {e}")),
+            }
+        }
+        let mut app = Self::with_plugins(&cc.egui_ctx, settings, restorer, hosts, errors, slots, Arc::new(registry));
         app.updater = crate::updater::Updater::new();
         app
     }
 
+    #[cfg(test)]
     fn with_hosts<const N: usize>(
         ctx: &egui::Context,
         settings: Settings,
@@ -1058,15 +1113,28 @@ impl XcmdApp {
         hosts: [Option<PluginHost>; N],
         plugin_errors: [Option<String>; N],
     ) -> Self {
-        let mut hosts: Vec<_> = hosts.into_iter().collect();
-        let mut plugin_errors: Vec<_> = plugin_errors.into_iter().collect();
+        Self::with_plugins(ctx, settings, restorer, hosts.into(), plugin_errors.into(), PluginSlots::fixtures(), Arc::default())
+    }
+
+    fn with_plugins(
+        ctx: &egui::Context,
+        settings: Settings,
+        restorer: Restorer,
+        hosts: Vec<Option<PluginHost>>,
+        plugin_errors: Vec<Option<String>>,
+        slots: PluginSlots,
+        registry: Arc<Registry>,
+    ) -> Self {
+        let PluginSlots { keys: plugin_keys, exes: plugin_exes, file_systems } = slots;
+        let mut hosts = hosts;
+        let mut plugin_errors = plugin_errors;
         crate::containers::set_disabled(&settings.disabled_plugins);
         // What the archive plugins open, asked now (in the background), so
         // the viewer knows a compressed stream from the first file shown.
         crate::containers::inspected();
         let (keymap, key_problems) = Keymap::new(&settings.keys);
-        hosts.resize_with(6, || None);
-        plugin_errors.resize_with(6, || None);
+        hosts.resize_with(plugin_keys.len(), || None);
+        plugin_errors.resize_with(plugin_keys.len(), || None);
         let mut fonts = crate::fonts::install(ctx);
         let mut font_error = None;
         let file_font = fonts.file_list_font(ctx, &settings.file_font_family, settings.file_font_size)
@@ -1099,12 +1167,11 @@ impl XcmdApp {
         ctx.set_zoom_factor(settings.zoom);
         let theme = Theme::current(ctx, &shown.0, &shown.1);
         let home = hosts[LOCAL].as_ref().map(|h| h.info.home.clone()).unwrap_or_default();
-        let plugin_keys = ["local", "s3", "unknown", "sftp", "bookmarks", "mssql"];
         // The plugin's own description; the Bookmarks location's is the app's.
         let info_of = |i: usize| hosts[i].as_ref().map(|h| h.info.clone()).or_else(|| (i == BOOKMARKS).then(bookmarks_info));
         let columns: Vec<Arc<Columns>> = (0..plugin_keys.len()).map(|i| {
             let declared = info_of(i).map(|info| info.columns).unwrap_or_default();
-            Arc::new(plugin_columns(&settings, plugin_keys[i], declared, None))
+            Arc::new(plugin_columns(&settings, &plugin_keys[i], declared, None))
         }).collect();
 
         // Restore the saved tabs (or one tab at home per side).
@@ -1174,8 +1241,11 @@ impl XcmdApp {
             hosts: hosts.into_iter().map(|host| host.map(Arc::new)).collect(),
             plugin_errors,
             columns,
-            plugin_keys: plugin_keys.map(String::from).into(),
-            mount_parents: vec![None; 6],
+            mount_parents: vec![None; plugin_keys.len()],
+            plugin_keys,
+            registry,
+            plugin_exes,
+            file_systems,
             mount_tx,
             mount_rx,
             transfer_tx,
@@ -1350,8 +1420,8 @@ impl XcmdApp {
             .find_map(|j| if self.plugin_keys[j] == key { self.hosts[j].as_ref() } else { None });
         match running {
             Some(host) => Some(Cow::Borrowed(&host.info)),
-            None if key == "zip" => Some(Cow::Owned(xcmd_plugin_zip::plugin_info())),
-            None if key == "bookmarks" => Some(Cow::Owned(bookmarks_info())),
+            None if key == "archives.zip" => Some(Cow::Owned(xcmd_plugin_zip::plugin_info())),
+            None if key == BOOKMARKS_KEY => Some(Cow::Owned(bookmarks_info())),
             None => None,
         }
     }
@@ -1362,51 +1432,52 @@ impl XcmdApp {
     fn plugin_icon(&self, key: &str) -> crate::tabs::RootIcon {
         let running = (0..self.hosts.len().min(self.plugin_keys.len()))
             .find_map(|j| if self.plugin_keys[j] == key { self.hosts[j].as_ref() } else { None });
-        match (running, key) {
-            (_, "zip" | "tar" | "gz" | "xz" | "7z" | "rar") => crate::tabs::RootIcon::Archive,
-            (_, "bookmarks") => crate::tabs::RootIcon::Bookmark,
-            (Some(host), _) => crate::tabs::RootIcon::from_name(host.info.root_icon.as_deref()),
-            (None, "s3") => crate::tabs::RootIcon::Bucket,
-            (None, "sftp") => crate::tabs::RootIcon::Terminal,
-            (None, "mssql") => crate::tabs::RootIcon::Database,
-            (None, _) => crate::tabs::RootIcon::Drive,
+        match running {
+            _ if crate::containers::is_container_key(key) => crate::tabs::RootIcon::Archive,
+            _ if key == BOOKMARKS_KEY => crate::tabs::RootIcon::Bookmark,
+            Some(host) => crate::tabs::RootIcon::from_name(host.info.root_icon.as_deref()),
+            None => crate::tabs::RootIcon::from_name(self.plugin_exe(key).and_then(|e| e.root_icon.as_deref())),
         }
     }
 
-    /// Plugin `key` is turned off in Settings → Plugins.
+    /// The manifest members of file system `key`, as found (also when it
+    /// isn't running).
+    fn plugin_exe(&self, key: &str) -> Option<&xcmd_protocol::manifest::Executable> {
+        let slot = self.plugin_by_key(key)?;
+        self.plugin_exes.get(slot)?.as_ref()
+    }
+
+    /// Plugin `key` (a long key) is turned off in Settings → Plugins: it,
+    /// or its whole package.
     fn plugin_disabled(&self, key: &str) -> bool {
-        self.settings.disabled_plugins.iter().any(|k| k == key)
+        plugin_disabled_in(&self.settings, key)
     }
 
     fn plugin_name(&self, key: &str) -> String {
         let running = (0..self.hosts.len().min(self.plugin_keys.len()))
             .find_map(|j| if self.plugin_keys[j] == key { self.hosts[j].as_ref() } else { None });
-        match (running, key) {
-            (Some(host), _) => host.info.name.clone(),
-            (None, "local") => "Local files".into(),
-            (None, "s3") => "Amazon S3".into(),
-            (None, "sftp") => "SFTP".into(),
-            (None, "mssql") => "SQL Server".into(),
-            (None, "zip") => xcmd_plugin_zip::plugin_info().name,
-            (None, "bookmarks") => "Bookmarks".into(),
-            (None, other) => other.to_owned(),
+        match running {
+            Some(host) => host.info.name.clone(),
+            None if key == BOOKMARKS_KEY => "Bookmarks".into(),
+            None if key == "archives.zip" => xcmd_plugin_zip::plugin_info().name,
+            None => self.plugin_exe(key).and_then(|e| e.name.clone()).unwrap_or_else(|| key.to_owned()),
         }
     }
 
-    /// Starts plugin `plugin` (Local files, S3, SFTP or SQL Server) again after it
+    /// Starts file system `plugin` (one xcmd starts itself) again after it
     /// failed to start or stopped: as at startup; then its tabs are read
     /// again (the others when first shown), and the drive menu asks it for
     /// its places when next opened.
     fn restart_plugin(&mut self, plugin: usize) {
-        if !NAMED.contains(&plugin) || self.hosts[plugin].is_some() {
-            return;
-        }
-        if self.settings.disabled_plugins.contains(&self.plugin_keys[plugin]) {
+        if !self.file_systems.contains(&plugin) || self.hosts[plugin].is_some() {
             return;
         }
         let key = self.plugin_keys[plugin].clone();
+        if plugin != LOCAL && self.plugin_disabled(&key) {
+            return;
+        }
         let name = self.plugin_name(&key);
-        let command = if plugin == LOCAL { local_plugin_command() } else { standalone_plugin_command(&key) };
+        let command = self.registry.entry(&key).and_then(|e| e.launch.command().ok());
         let Some(command) = command else {
             let message = format!("The {name} plugin isn't installed");
             self.plugin_errors[plugin] = Some(message.clone());
@@ -1523,16 +1594,17 @@ impl XcmdApp {
     /// it is off); an archive plugin's archives are opened again, or not.
     /// Local files is always on.
     fn set_plugin_enabled(&mut self, key: &str, on: bool) {
-        if key == "local" {
+        if key == crate::settings::LOCAL_KEY || key == crate::settings::LOCAL_PACKAGE {
             return;
         }
-        let off = &mut self.settings.disabled_plugins;
-        let was_on = !off.iter().any(|k| k == key);
+        let was_on = !self.plugin_disabled(key);
         if on == was_on {
             return;
         }
+        let package = xcmd_protocol::manifest::split_key(key).map(|(p, _)| p.to_owned());
+        let off = &mut self.settings.disabled_plugins;
         if on {
-            off.retain(|k| k != key);
+            off.retain(|k| k != key && Some(k) != package.as_ref());
         } else {
             off.push(key.to_owned());
         }
@@ -1543,7 +1615,7 @@ impl XcmdApp {
         self.pack_formats = None;
         self.pack_formats_rx = None;
         let name = self.plugin_name(key);
-        let Some(plugin) = OPTIONAL.into_iter().find(|&p| self.plugin_keys[p] == key) else {
+        let Some(plugin) = self.file_systems.iter().copied().find(|&p| p != LOCAL && self.plugin_keys[p] == key) else {
             return self.toast(format!("{name} {}", if on { "enabled" } else { "disabled" }));
         };
         if on {
@@ -2349,7 +2421,7 @@ impl XcmdApp {
         if self.panel(side).plugin == BOOKMARKS && !on_bookmarks {
             self.drives.in_bookmarks();
         }
-        for plugin in NAMED {
+        for plugin in self.file_systems.clone() {
             if let Some(host) = &self.hosts[plugin] {
                 if !host.info.supports(op::ROOTS) {
                     continue;
@@ -2490,7 +2562,7 @@ impl XcmdApp {
     /// The plugin with id `key`: one of those xcmd starts (not one opened
     /// for an archive).
     fn plugin_by_key(&self, key: &str) -> Option<usize> {
-        NAMED.into_iter().find(|&j| self.plugin_keys.get(j).is_some_and(|k| k == key))
+        self.file_systems.iter().copied().find(|&j| self.plugin_keys.get(j).is_some_and(|k| k == key))
     }
 
     /// What plugin `plugin` is, as it said in `hello`, or the Bookmarks
@@ -3506,11 +3578,12 @@ impl eframe::App for XcmdApp {
                     let active = self.active;
                     let hover = self.mouse_mode;
                     // A tab of a plugin that failed offers to start it again.
+                    let (settings, keys) = (&self.settings, &self.plugin_keys);
                     for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
-                        let off = self.settings.disabled_plugins.iter().any(|k| *k == self.plugin_keys[p.plugin]);
+                        let off = keys.get(p.plugin).is_some_and(|k| plugin_disabled_in(settings, k));
                         p.restartable = match p.plugin {
-                            p if off && OPTIONAL.contains(&p) => Some("Enable the plugin"),
-                            p if NAMED.contains(&p) && self.plugin_errors[p].is_some() => Some("Restart the plugin"),
+                            p if off && p != LOCAL && self.file_systems.contains(&p) => Some("Enable the plugin"),
+                            p if self.file_systems.contains(&p) && self.plugin_errors[p].is_some() => Some("Restart the plugin"),
                             _ => None,
                         };
                     }

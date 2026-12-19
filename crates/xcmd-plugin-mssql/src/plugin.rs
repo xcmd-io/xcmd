@@ -39,9 +39,9 @@ pub fn info() -> PluginInfo {
         local: false,
         container: None,
         props: Vec::new(),
-        package: None,
-        contribution: None,
-        roles: Vec::new(),
+        package: Some("mssql".into()),
+        contribution: Some("servers".into()),
+        roles: vec!["filesystem".into()],
         actions: Vec::new(),
     }
 }

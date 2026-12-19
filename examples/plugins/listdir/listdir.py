@@ -2,9 +2,10 @@
 """Minimal Cross Commander plugin in Python (protocol v1).
 
 Shows how little a plugin needs: read JSON lines from stdin, answer on
-stdout. Try it in place of the built-in local plugin:
+stdout. Its package is this folder (plugin.json runs it with python3);
+try it next to the built-in local plugin:
 
-    XCMD_LOCAL_PLUGIN="python3 examples/plugins/listdir.py" cargo run
+    XCMD_PLUGIN_PATH=examples/plugins/listdir cargo run
 
 This example handles requests one at a time (no streaming in parallel, no
 cancellation) to stay short; see crates/xcmd-protocol/README.md for the full contract.

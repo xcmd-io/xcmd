@@ -47,19 +47,16 @@ impl XcmdApp {
             return;
         }
         self.refresh_themes(ctx, false);
-        // The plugins xcmd starts itself (the archive plugins, Settings asks).
-        let plugins = [LOCAL, SFTP, S3, MSSQL].into_iter().map(|index| {
+        // The file systems xcmd starts itself (the archive plugins, Settings asks).
+        let plugins = self.file_systems.clone().into_iter().map(|index| {
             let key = self.plugin_keys[index].clone();
             let host = self.hosts[index].as_ref();
-            let off = self.settings.disabled_plugins.contains(&key);
+            let off = index != LOCAL && self.plugin_disabled(&key);
             let status = match (host, &self.plugin_errors[index]) {
                 _ if off => crate::settings_dlg::PluginStatus::Disabled,
                 (_, Some(error)) => crate::settings_dlg::PluginStatus::Failed(error.clone()),
                 (Some(_), None) => crate::settings_dlg::PluginStatus::Ready,
-                (None, None) => crate::settings_dlg::PluginStatus::NotInstalled(format!(
-                    "Put xcmd-plugin-{key}{} next to xcmd to add it.",
-                    std::env::consts::EXE_SUFFIX
-                )),
+                (None, None) => crate::settings_dlg::PluginStatus::NotInstalled("Not started yet".to_owned()),
             };
             PluginView {
                 name: self.plugin_name(&key),
@@ -67,7 +64,7 @@ impl XcmdApp {
                 version: host.and_then(|h| h.info.version.clone()),
                 read_only: host.is_some_and(|h| !h.info.ops.iter().any(|o| crate::containers::changes(o))),
                 status,
-                switch: (key != "local").then(|| key.clone()),
+                switch: (index != LOCAL).then(|| key.clone()),
                 restart: Some(key),
             }
         }).collect();

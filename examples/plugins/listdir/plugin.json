@@ -1,0 +1,17 @@
+{
+  "manifest": 1,
+  "id": "listdir",
+  "name": "List dir (Python example)",
+  "description": "A minimal plugin in Python: lists folders of this computer",
+  "contributes": [
+    {
+      "type": "executable",
+      "id": "files",
+      "path": "listdir.py",
+      "interpreter": ["python3"],
+      "roles": ["filesystem"],
+      "name": "List dir",
+      "root_icon": "drive"
+    }
+  ]
+}

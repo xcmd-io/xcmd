@@ -6,9 +6,38 @@ use std::path::{Path, PathBuf};
 
 use fs2::FileExt;
 
+fn env_dir(k: &str) -> Option<PathBuf> {
+    std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// The folder for caches: what loose plugin executables told about
+/// themselves, the plugin catalog. Losing it costs only time.
+pub fn cache_dir() -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        env_dir("LOCALAPPDATA").map(|d| d.join("xcmd").join("cache"))
+    } else if cfg!(target_os = "macos") {
+        env_dir("HOME").map(|h| h.join("Library").join("Caches").join("xcmd"))
+    } else {
+        env_dir("XDG_CACHE_HOME").or_else(|| env_dir("HOME").map(|h| h.join(".cache"))).map(|d| d.join("xcmd"))
+    };
+    base
+}
+
+/// The folder installed plugin packages live in, one folder per package
+/// (`<id>/current.json` naming the active `<id>/<version>/`).
+pub fn plugins_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        env_dir("LOCALAPPDATA").map(|d| d.join("xcmd").join("plugins"))
+    } else if cfg!(target_os = "macos") {
+        env_dir("HOME").map(|h| h.join("Library").join("Application Support").join("xcmd").join("plugins"))
+    } else {
+        env_dir("XDG_DATA_HOME").or_else(|| env_dir("HOME").map(|h| h.join(".local").join("share"))).map(|d| d.join("xcmd").join("plugins"))
+    }
+}
+
 /// Location of the shared settings file.
 pub fn config_file() -> Option<PathBuf> {
-    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let env = env_dir;
     let base = if cfg!(windows) {
         env("APPDATA")
     } else if cfg!(target_os = "macos") {

@@ -50,9 +50,9 @@ pub fn info() -> PluginInfo {
             ],
             create: None,
         }),
-        package: None,
-        contribution: None,
-        roles: Vec::new(),
+        package: Some("archives".into()),
+        contribution: Some("rar".into()),
+        roles: vec!["container".into()],
         actions: Vec::new(),
     }
 }

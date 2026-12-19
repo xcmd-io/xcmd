@@ -6,7 +6,7 @@ process and talks to it over **stdin/stdout, one JSON object per line**
 read by xcmd and can be used for logging.
 
 The design goals are *simple* (any language with a JSON library can implement
-a plugin in ~50 lines, see `examples/plugins/listdir.py`) and *fast* (results
+a plugin in ~50 lines, see `examples/plugins/listdir/listdir.py`) and *fast* (results
 stream in batches, so the UI can show the first items after a few
 milliseconds while a slow source is still being read).
 
