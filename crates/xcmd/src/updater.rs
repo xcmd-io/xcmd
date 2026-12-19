@@ -18,21 +18,9 @@ const INTERVAL: u64 = 24 * 60 * 60;
 const MAX_METADATA: u64 = 2 * 1024 * 1024;
 const MAX_PACKAGE: u64 = 600 * 1024 * 1024;
 const MAX_BINARY: u64 = 500 * 1024 * 1024;
-/// The plugins shipped next to xcmd, as CI packages them (ci.yml's
-/// Package step): an update installs each, also one new to an
-/// installation.
-const PLUGINS: [&str; 10] = [
-    "xcmd-plugin-local",
-    "xcmd-plugin-zip",
-    "xcmd-plugin-s3",
-    "xcmd-plugin-sftp",
-    "xcmd-plugin-mssql",
-    "xcmd-plugin-tar",
-    "xcmd-plugin-gz",
-    "xcmd-plugin-xz",
-    "xcmd-plugin-7z",
-    "xcmd-plugin-rar",
-];
+mod packages;
+
+use packages::{PackageAsset, LEGACY};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Channel {
@@ -62,12 +50,24 @@ impl Channel {
     }
 }
 
+/// A file of a release, as GitHub lists it.
+#[derive(Clone, Debug)]
+struct Asset {
+    name: String,
+    digest: String,
+    url: String,
+    size: Option<u64>,
+}
+
 #[derive(Clone, Debug)]
 struct Release {
     channel: Channel,
     name: String,
     digest: String,
     url: String,
+    size: Option<u64>,
+    /// The plugin packages released with it for this platform.
+    packages: Vec<PackageAsset>,
 }
 
 fn target() -> Result<&'static str, String> {
@@ -86,30 +86,7 @@ fn binary(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
-fn parse_release(text: &str, channel: Channel) -> Result<Release, String> {
-    let json = json::parse(text).map_err(|e| format!("Invalid release metadata: {e}"))?;
-    if json.get("draft").and_then(Json::as_bool) != Some(false)
-        || json.get("prerelease").and_then(Json::as_bool) != Some(channel == Channel::Prerelease)
-    {
-        return Err("The release does not match the selected channel".into());
-    }
-    let suffix = format!("-{}", target()?);
-    let assets = json
-        .get("assets")
-        .and_then(Json::as_array)
-        .ok_or("Release has no assets")?;
-    let mut matching = assets.iter().filter(|asset| {
-        asset
-            .get("name")
-            .and_then(Json::as_str)
-            .is_some_and(|n| n.starts_with("xcmd-") && n.ends_with(&suffix))
-    });
-    let asset = matching
-        .next()
-        .ok_or("No package is available for this platform")?;
-    if matching.next().is_some() {
-        return Err("Release has multiple packages for this platform".into());
-    }
+fn parse_asset(asset: &Json) -> Result<Asset, String> {
     let name = asset
         .get("name")
         .and_then(Json::as_str)
@@ -139,12 +116,79 @@ fn parse_release(text: &str, channel: Channel) -> Result<Release, String> {
     {
         return Err("Invalid package URL".into());
     }
-    Ok(Release {
-        channel,
+    Ok(Asset {
         name: name.into(),
         digest: digest.into(),
         url: url.into(),
+        size: asset.get("size").and_then(Json::as_u64),
     })
+}
+
+/// The release's app asset (`xcmd-<version>-<target>`) and its plugin
+/// packages for this platform (`xcmd-plugin-<id>-<version>-<target>`).
+fn parse_release(text: &str, channel: Channel) -> Result<Release, String> {
+    let json = json::parse(text).map_err(|e| format!("Invalid release metadata: {e}"))?;
+    if json.get("draft").and_then(Json::as_bool) != Some(false)
+        || json.get("prerelease").and_then(Json::as_bool) != Some(channel == Channel::Prerelease)
+    {
+        return Err("The release does not match the selected channel".into());
+    }
+    let suffix = format!("-{}", target()?);
+    let assets = json
+        .get("assets")
+        .and_then(Json::as_array)
+        .ok_or("Release has no assets")?;
+    let name_of = |asset: &Json| asset.get("name").and_then(Json::as_str).unwrap_or_default().to_owned();
+    let mut apps = assets.iter().filter(|asset| {
+        let name = name_of(asset);
+        name.starts_with("xcmd-") && !name.starts_with("xcmd-plugin-") && name.ends_with(&suffix)
+    });
+    let app = apps
+        .next()
+        .ok_or("No package is available for this platform")?;
+    if apps.next().is_some() {
+        return Err("Release has multiple packages for this platform".into());
+    }
+    let app = parse_asset(app)?;
+    let version = app.name.strip_prefix("xcmd-").and_then(|n| n.strip_suffix(&suffix)).unwrap_or_default();
+    let mut packages: Vec<PackageAsset> = Vec::new();
+    for asset in assets {
+        let name = name_of(asset);
+        let Some(id) = packages::asset_package(&name, version, &suffix) else { continue };
+        if packages.iter().any(|p| p.id == id) {
+            return Err(format!("Release has multiple {id} plugin packages for this platform"));
+        }
+        packages.push(PackageAsset { id: id.to_owned(), asset: parse_asset(asset)? });
+    }
+    let Asset { name, digest, url, size } = app;
+    Ok(Release { channel, name, digest, url, size, packages })
+}
+
+/// `release` as cached: a release-shaped JSON object with only the fields
+/// that were checked.
+fn release_json(release: &Release) -> String {
+    let asset = |name: &str, digest: &str, url: &str, size: Option<u64>| {
+        let mut members = vec![
+            ("name".into(), Json::Str(name.into())),
+            ("digest".into(), Json::Str(format!("sha256:{digest}"))),
+            ("browser_download_url".into(), Json::Str(url.into())),
+        ];
+        if let Some(size) = size.and_then(|s| i64::try_from(s).ok()) {
+            members.push(("size".into(), Json::Int(size)));
+        }
+        Json::Obj(members)
+    };
+    let assets = std::iter::once(asset(&release.name, &release.digest, &release.url, release.size))
+        .chain(release.packages.iter().map(|p| asset(&p.asset.name, &p.asset.digest, &p.asset.url, p.asset.size)))
+        .collect();
+    let mut object = String::new();
+    Json::Obj(vec![
+        ("draft".into(), Json::Bool(false)),
+        ("prerelease".into(), Json::Bool(release.channel == Channel::Prerelease)),
+        ("assets".into(), Json::Arr(assets)),
+    ])
+    .write_to(&mut object);
+    object
 }
 
 fn request(url: &str) -> Result<ureq::Response, String> {
@@ -595,28 +639,7 @@ impl Updater {
         let ctx = ctx.clone();
         let channel = self.channel;
         std::thread::spawn(move || {
-            let result = check(channel).map(|release| {
-                let mut object = String::new();
-                // Cache only the verified fields in a release-shaped JSON object.
-                let asset = Json::Obj(vec![
-                    ("name".into(), Json::Str(release.name)),
-                    (
-                        "digest".into(),
-                        Json::Str(format!("sha256:{}", release.digest)),
-                    ),
-                    ("browser_download_url".into(), Json::Str(release.url)),
-                ]);
-                Json::Obj(vec![
-                    ("draft".into(), Json::Bool(false)),
-                    (
-                        "prerelease".into(),
-                        Json::Bool(channel == Channel::Prerelease),
-                    ),
-                    ("assets".into(), Json::Arr(vec![asset])),
-                ])
-                .write_to(&mut object);
-                object
-            });
+            let result = check(channel).map(|release| release_json(&release));
             let _ = tx.send(Event::Checked(channel, result));
             ctx.request_repaint();
         });
@@ -635,7 +658,7 @@ impl Updater {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = prepare(&exe, &exe_hash, release, &progress);
+            let result = prepare(&exe, &exe_hash, release, xcmd_core::config::plugins_dir().as_deref(), &progress);
             let _ = tx.send(Event::Downloaded(id, result));
             ctx.request_repaint();
         });
@@ -717,7 +740,11 @@ impl Updater {
                 Event::Checked(_, _) => {}
                 Event::Downloaded(_, Ok(prepared)) => {
                     self.conflicts = prepared.conflicts.clone();
-                    self.status = "Update downloaded and verified. Restart when ready.".into();
+                    let ids: Vec<&str> = prepared.packages.iter().map(|p| p.id.as_str()).collect();
+                    self.status = match ids.is_empty() {
+                        true => "Update downloaded and verified. Restart when ready.".into(),
+                        false => format!("Update downloaded and verified, with plugins {}. Restart when ready.", ids.join(", ")),
+                    };
                     self.prepared = Some(prepared);
                     downloaded = true;
                 }
@@ -778,73 +805,62 @@ impl Updater {
             .prepared
             .as_ref()
             .ok_or("No update has been downloaded")?;
-        let mut files = vec![("xcmd".to_owned(), self.exe.clone())];
-        for plugin in PLUGINS {
-            let name = binary(plugin);
-            if self.replace_unknown || !prepared.conflicts.contains(&name) {
-                files.push((
-                    name.clone(),
-                    self.exe
-                        .parent()
-                        .ok_or("Invalid executable path")?
-                        .join(name),
-                ));
-            }
-        }
-        let mut entries = Vec::new();
-        for (source, destination) in files {
-            let expected = file_state(&destination)?;
-            if prepared.before.get(&source) != Some(&expected) {
+        let parent = self.exe.parent().ok_or("Invalid executable path")?;
+        let unchanged = |source: &str, destination: &Path| -> Result<String, String> {
+            let state = file_state(destination)?;
+            if prepared.before.get(source) != Some(&state) {
                 return Err(format!(
                     "{} changed after the download; check and download again",
                     destination.display()
                 ));
             }
-            let staged = prepared.dir.path().join(&source);
-            let staged_hash = hash_file(&staged).map_err(|e| e.to_string())?;
-            if prepared.after.get(&source) != Some(&staged_hash) {
-                return Err(format!("Staged file changed: {}", staged.display()));
-            }
-            entries.push(toml::Value::Table(toml::Table::from_iter([
+            Ok(state)
+        };
+        let entry = |source: &str, before: String, after: String| {
+            toml::Value::Table(toml::Table::from_iter([
                 ("source".into(), source.into()),
-                ("before".into(), expected.into()),
-                ("after".into(), staged_hash.into()),
+                ("before".into(), before.into()),
+                ("after".into(), after.into()),
+            ]))
+        };
+        let mut entries = Vec::new();
+        let before = unchanged("xcmd", &self.exe)?;
+        let staged = prepared.dir.path().join("xcmd");
+        let staged_hash = hash_file(&staged).map_err(|e| e.to_string())?;
+        if prepared.after.get("xcmd") != Some(&staged_hash) {
+            return Err(format!("Staged file changed: {}", staged.display()));
+        }
+        entries.push(entry("xcmd", before, staged_hash.clone()));
+        // Plugins an earlier release put next to xcmd go: packages replace them.
+        let custom = if self.replace_unknown { prepared.conflicts.as_slice() } else { &[] };
+        for name in prepared.legacy.iter().chain(custom) {
+            let before = unchanged(name, &parent.join(name))?;
+            entries.push(entry(name, before, "missing".into()));
+        }
+        let marker = parent.join(".xcmd-release");
+        let text = format!(
+            "{}\n{}\n{} sha256:{staged_hash}\n",
+            prepared.release.channel.key(),
+            prepared.release.name,
+            binary("xcmd")
+        );
+        let staged_marker = prepared.dir.path().join("release-marker");
+        fs::write(&staged_marker, text).map_err(|e| format!("Cannot stage release marker: {e}"))?;
+        let marker_hash = hash_file(&staged_marker).map_err(|e| e.to_string())?;
+        entries.push(entry("release-marker", file_state(&marker)?, marker_hash));
+        let mut packages = Vec::new();
+        for package in &prepared.packages {
+            let staged = package.dir.path().to_str().ok_or("The plugin folder's path isn't valid Unicode")?;
+            packages.push(toml::Value::Table(toml::Table::from_iter([
+                ("id".into(), package.id.clone().into()),
+                ("version".into(), package.version.clone().into()),
+                ("staged".into(), staged.into()),
             ])));
         }
-        let marker = self
-            .exe
-            .parent()
-            .ok_or("Invalid executable path")?
-            .join(".xcmd-release");
-        let mut text = format!(
-            "{}\n{}\n",
-            prepared.release.channel.key(),
-            prepared.release.name
-        );
-        for entry in &entries {
-            let item = entry.as_table().ok_or("Invalid update entry")?;
-            let source = item["source"].as_str().ok_or("Invalid update source")?;
-            let hash = item["after"].as_str().ok_or("Invalid update digest")?;
-            let marker_name = if source == "xcmd" {
-                binary("xcmd")
-            } else {
-                source.to_owned()
-            };
-            text.push_str(&format!("{marker_name} sha256:{hash}\n"));
-        }
-        fs::write(prepared.dir.path().join("release-marker"), text)
-            .map_err(|e| format!("Cannot stage release marker: {e}"))?;
-        entries.push(toml::Value::Table(toml::Table::from_iter([
-            ("source".into(), "release-marker".into()),
-            ("before".into(), file_state(&marker)?.into()),
-            (
-                "after".into(),
-                hash_file(&prepared.dir.path().join("release-marker"))
-                    .map_err(|e| e.to_string())?
-                    .into(),
-            ),
-        ])));
-        let manifest = toml::Table::from_iter([("files".into(), toml::Value::Array(entries))]);
+        let manifest = toml::Table::from_iter([
+            ("files".into(), toml::Value::Array(entries)),
+            ("packages".into(), toml::Value::Array(packages)),
+        ]);
         fs::write(
             prepared.dir.path().join("manifest.toml"),
             toml::to_string(&manifest).map_err(|e| e.to_string())?,
@@ -870,15 +886,30 @@ impl Updater {
         }
         let prepared = self.prepared.take().ok_or("Update was lost")?;
         let _stage = prepared.dir.keep();
+        for package in prepared.packages {
+            let _staged = package.dir.keep();
+        }
         self.installing = true;
         Ok(())
     }
 }
 
+/// A plugin package unpacked for an update, beside its installed versions.
+struct StagedPackage {
+    id: String,
+    version: String,
+    dir: tempfile::TempDir,
+}
+
 struct Prepared {
     dir: tempfile::TempDir,
     release: Release,
+    /// Plugins next to xcmd that an earlier release didn't put there as
+    /// they are: kept, unless `replace_unknown`.
     conflicts: Vec<String>,
+    /// Plugins an earlier release put next to xcmd, unchanged: removed.
+    legacy: Vec<String>,
+    packages: Vec<StagedPackage>,
     before: BTreeMap<String, String>,
     after: BTreeMap<String, String>,
 }
@@ -897,7 +928,9 @@ fn file_state(path: &Path) -> Result<String, String> {
     }
 }
 
-fn known_plugins(exe: &Path) -> BTreeMap<String, String> {
+/// The plugins the release marker lists next to xcmd (earlier releases
+/// shipped them there), with their digests.
+fn legacy_known(exe: &Path) -> BTreeMap<String, String> {
     let Some(dir) = exe.parent() else {
         return BTreeMap::new();
     };
@@ -909,26 +942,40 @@ fn known_plugins(exe: &Path) -> BTreeMap<String, String> {
         .skip(2)
         .filter_map(|line| {
             let (name, hash) = line.split_once(" sha256:")?;
-            PLUGINS
+            LEGACY
                 .iter()
-                .map(|p| binary(p))
-                .any(|p| p == name)
+                .any(|(p, _)| binary(p) == name)
                 .then(|| (name.into(), hash.into()))
         })
         .collect()
 }
+/// What is next to xcmd before an update: xcmd, and the plugins earlier
+/// releases put there.
+struct Snapshot {
+    /// The state of each (`missing` if it isn't there).
+    before: BTreeMap<String, String>,
+    /// The plugins there as the release marker lists them: removed.
+    legacy: Vec<String>,
+    /// Those changed since, or not listed: kept as overrides.
+    conflicts: Vec<String>,
+    /// The packages that replace them, when the marker lists any: an
+    /// installation from before packages.
+    migrating: HashSet<&'static str>,
+}
 
-fn snapshot(exe: &Path, exe_hash: &str) -> Result<(Vec<String>, BTreeMap<String, String>), String> {
+fn snapshot(exe: &Path, exe_hash: &str) -> Result<Snapshot, String> {
     let parent = exe.parent().ok_or("Invalid executable path")?;
-    let known = known_plugins(exe);
-    let mut conflicts = Vec::new();
-    let mut before = BTreeMap::new();
+    let known = legacy_known(exe);
+    let mut snapshot = Snapshot { before: BTreeMap::new(), legacy: Vec::new(), conflicts: Vec::new(), migrating: HashSet::new() };
     let main_state = file_state(exe)?;
     if main_state != exe_hash {
         return Err("The running executable changed; restart xcmd before updating".into());
     }
-    before.insert("xcmd".into(), main_state);
-    for plugin in PLUGINS {
+    snapshot.before.insert("xcmd".into(), main_state);
+    if !known.is_empty() {
+        snapshot.migrating.insert(packages::BUILT_IN_BEFORE);
+    }
+    for (plugin, package) in LEGACY {
         let name = binary(plugin);
         let path = parent.join(&name);
         let state = match fs::symlink_metadata(&path) {
@@ -937,32 +984,35 @@ fn snapshot(exe: &Path, exe_hash: &str) -> Result<(Vec<String>, BTreeMap<String,
             }
             _ => file_state(&path)?,
         };
-        if state != "missing" && known.get(&name) != Some(&state) {
-            conflicts.push(name.clone());
+        if state != "missing" {
+            if known.get(&name) == Some(&state) {
+                snapshot.legacy.push(name.clone());
+            } else {
+                snapshot.conflicts.push(name.clone());
+            }
+            if !known.is_empty() {
+                snapshot.migrating.extend(package);
+            }
         }
-        before.insert(name, state);
+        snapshot.before.insert(name, state);
     }
-    Ok((conflicts, before))
+    Ok(snapshot)
 }
-
-/// Downloads, unpacks and checks the release in a staging folder next to
-/// xcmd. Returns `Err(CANCELLED)` soon after `progress.cancel` is set; the
-/// staging folder is deleted on every error.
-fn prepare(exe: &Path, exe_hash: &str, release: Release, progress: &Progress) -> Result<Prepared, String> {
+/// Downloads `url` to new file `to`, checking its SHA-256 `digest`, and
+/// counts it in `progress` (whose total grows by the length the server
+/// gives when the asset's `size` wasn't known).
+fn fetch(url: &str, digest: &str, size: Option<u64>, to: &Path, progress: &Progress) -> Result<(), String> {
     let cancelled = || progress.cancel.load(Ordering::Acquire);
-    let parent = exe.parent().ok_or("Invalid executable path")?;
-    let dir = tempfile::Builder::new()
-        .prefix(".xcmd-update-")
-        .tempdir_in(parent)
-        .map_err(|e| format!("Cannot stage update in {}: {e}", parent.display()))?;
-    let response = request(&release.url)
+    let response = request(url)
         .map_err(|e| if e == NO_RELEASES { GONE.to_owned() } else { e })?;
-    if let Some(len) = response.header("Content-Length").and_then(|v| v.trim().parse::<u64>().ok()) {
-        progress.total.store(len, Ordering::Relaxed);
+    if size.is_none() {
+        if let Some(len) = response.header("Content-Length").and_then(|v| v.trim().parse::<u64>().ok()) {
+            progress.total.fetch_add(len, Ordering::Relaxed);
+        }
     }
     let mut response = response.into_reader();
-    let mut package = File::create(dir.path().join("package")).map_err(|e| e.to_string())?;
-    let mut digest = Sha256::new();
+    let mut file = File::create(to).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
     let mut total = 0u64;
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -976,40 +1026,69 @@ fn prepare(exe: &Path, exe_hash: &str, release: Release, progress: &Progress) ->
             break;
         }
         total += n as u64;
-        progress.received.store(total, Ordering::Relaxed);
+        progress.received.fetch_add(n as u64, Ordering::Relaxed);
         if total > MAX_PACKAGE {
             return Err("Update package is too large".into());
         }
-        digest.update(&buffer[..n]);
-        package
-            .write_all(&buffer[..n])
+        hash.update(&buffer[..n]);
+        file.write_all(&buffer[..n])
             .map_err(|e| format!("Cannot stage package: {e}"))?;
     }
-    if format!("{:x}", digest.finalize()) != release.digest {
+    if format!("{:x}", hash.finalize()) != digest {
         return Err("Update package checksum does not match".into());
     }
-    drop(package);
+    Ok(())
+}
+
+/// Downloads, unpacks and checks the release in a staging folder next to
+/// xcmd, with the plugin packages it updates (each installed one, and on
+/// the first update of an installation from before packages, those that
+/// replace its plugins) unpacked beside their installed versions under
+/// `plugins`. Returns `Err(CANCELLED)` soon after `progress.cancel` is
+/// set; every staging folder is deleted on every error.
+fn prepare(exe: &Path, exe_hash: &str, release: Release, plugins: Option<&Path>, progress: &Progress) -> Result<Prepared, String> {
+    let cancelled = || progress.cancel.load(Ordering::Acquire);
+    let parent = exe.parent().ok_or("Invalid executable path")?;
+    let snapshot = snapshot(exe, exe_hash)?;
+    let version = asset_version(&release.name).ok_or("Invalid package name")?;
+    let wanted: Vec<PackageAsset> = match plugins {
+        Some(root) => packages::wanted(root, &release.packages, version, &snapshot.migrating).into_iter().cloned().collect(),
+        None => Vec::new(),
+    };
+    let dir = tempfile::Builder::new()
+        .prefix(".xcmd-update-")
+        .tempdir_in(parent)
+        .map_err(|e| format!("Cannot stage update in {}: {e}", parent.display()))?;
+    let sizes = std::iter::once(release.size).chain(wanted.iter().map(|p| p.asset.size));
+    progress.total.store(sizes.map(|s| s.unwrap_or(0)).sum(), Ordering::Relaxed);
+    fetch(&release.url, &release.digest, release.size, &dir.path().join("package"), progress)?;
+    let file_of = |p: &PackageAsset| dir.path().join(format!("package-{}", p.id));
+    for package in &wanted {
+        fetch(&package.asset.url, &package.asset.digest, package.asset.size, &file_of(package), progress)?;
+    }
     progress.verifying.store(true, Ordering::Relaxed);
     if cancelled() {
         return Err(CANCELLED.into());
     }
     extract(dir.path(), &release.name)?;
-    if cancelled() {
-        return Err(CANCELLED.into());
+    let mut staged = Vec::new();
+    for package in &wanted {
+        if cancelled() {
+            return Err(CANCELLED.into());
+        }
+        let root = plugins.ok_or("No plugin folder")?;
+        let unpacked = packages::unpack(&file_of(package), &package.asset.name, root, &package.id, version)?;
+        staged.push(StagedPackage { id: package.id.clone(), version: version.to_owned(), dir: unpacked });
     }
-    let (conflicts, before) = snapshot(exe, exe_hash)?;
     let mut after = BTreeMap::new();
-    for source in std::iter::once("xcmd".to_owned()).chain(PLUGINS.into_iter().map(binary)) {
-        after.insert(
-            source.clone(),
-            hash_file(&dir.path().join(source)).map_err(|e| e.to_string())?,
-        );
-    }
+    after.insert("xcmd".to_owned(), hash_file(&dir.path().join("xcmd")).map_err(|e| e.to_string())?);
     Ok(Prepared {
         dir,
         release,
-        conflicts,
-        before,
+        conflicts: snapshot.conflicts,
+        legacy: snapshot.legacy,
+        packages: staged,
+        before: snapshot.before,
         after,
     })
 }
@@ -1017,7 +1096,7 @@ fn prepare(exe: &Path, exe_hash: &str, release: Release, progress: &Progress) ->
 #[cfg(windows)]
 fn extract(stage: &Path, asset: &str) -> Result<(), String> {
     let root = asset.strip_suffix(".zip").ok_or("Invalid ZIP asset")?;
-    for name in std::iter::once(binary("xcmd")).chain(PLUGINS.into_iter().map(binary)) {
+    for name in [binary("xcmd")] {
         let source = format!("{root}/{name}");
         let mut output = File::create(stage.join(if name == binary("xcmd") {
             "xcmd"
@@ -1079,9 +1158,7 @@ fn read_zip_file(file: File, name: &str, output: &mut impl Write, limit: u64) ->
 fn extract(stage: &Path, asset: &str) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let root = asset.strip_suffix(".tar.gz").ok_or("Invalid tar asset")?;
-    let names: HashSet<String> = std::iter::once("xcmd".to_owned())
-        .chain(PLUGINS.into_iter().map(binary))
-        .collect();
+    let names = HashSet::from(["xcmd".to_owned()]);
     let file = File::open(stage.join("package")).map_err(|e| e.to_string())?;
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
     let mut found = HashSet::new();
@@ -1130,7 +1207,10 @@ struct PlanEntry {
     after: String,
 }
 
-fn plan(stage: &Path, exe: &Path) -> Result<Vec<PlanEntry>, String> {
+/// The update plan the helper was given (`manifest.toml`), checked: the
+/// files to replace or remove next to xcmd, and the packages to switch
+/// under `plugins`.
+fn plan(stage: &Path, exe: &Path, plugins: Option<&Path>) -> Result<(Vec<PlanEntry>, Vec<packages::Switch>), String> {
     let parent = exe.parent().ok_or("Invalid executable path")?;
     if stage.parent() != Some(parent)
         || !stage
@@ -1161,7 +1241,7 @@ fn plan(stage: &Path, exe: &Path) -> Result<Vec<PlanEntry>, String> {
             exe.to_path_buf()
         } else if source == "release-marker" {
             parent.join(".xcmd-release")
-        } else if PLUGINS.iter().map(|p| binary(p)).any(|p| p == source) {
+        } else if LEGACY.iter().any(|(p, _)| binary(p) == source) {
             parent.join(source)
         } else {
             return Err("Invalid update source".into());
@@ -1182,8 +1262,13 @@ fn plan(stage: &Path, exe: &Path) -> Result<Vec<PlanEntry>, String> {
             .and_then(toml::Value::as_str)
             .ok_or("Missing update file digest")?
             .to_owned();
+        // Plugins an earlier release put next to xcmd are only removed.
+        let removed = LEGACY.iter().any(|(p, _)| binary(p) == source);
         let source = stage.join(source);
-        if file_state(&source)? != after {
+        if removed != (after == "missing") {
+            return Err("Invalid update file".into());
+        }
+        if !removed && file_state(&source)? != after {
             return Err(format!("Staged file changed: {}", source.display()));
         }
         if file_state(&destination)? != before {
@@ -1202,7 +1287,20 @@ fn plan(stage: &Path, exe: &Path) -> Result<Vec<PlanEntry>, String> {
     if !seen.contains("xcmd") || !seen.contains("release-marker") {
         return Err("Incomplete update plan".into());
     }
-    Ok(entries)
+    let switches = packages::plan(&manifest, plugins)?;
+    Ok((entries, switches))
+}
+
+/// Switches the packages, then replaces the files; a failure undoes both.
+fn install_planned(stage: &Path, entries: &[PlanEntry], switches: &[packages::Switch]) -> Result<(), String> {
+    let done = packages::switch(switches)?;
+    replace_files(stage, entries).map_err(|error| {
+        let failures = packages::undo(&done);
+        match failures.is_empty() {
+            true => error,
+            false => format!("{error} Plugin packages could not be restored: {}", failures.join("; ")),
+        }
+    })
 }
 
 fn replace_files(stage: &Path, entries: &[PlanEntry]) -> Result<(), String> {
@@ -1252,6 +1350,9 @@ fn replace_files(stage: &Path, entries: &[PlanEntry]) -> Result<(), String> {
                         entry.destination.display()
                     ));
                 }
+            }
+            if entry.after == "missing" {
+                continue;
             }
             let parent = entry.destination.parent().ok_or("Invalid destination")?;
             let mut temp = tempfile::NamedTempFile::new_in(parent)
@@ -1350,7 +1451,9 @@ pub fn helper(stage: &Path, exe: &Path, relaunch: bool) -> Result<(), String> {
     io::stdin()
         .read_to_end(&mut Vec::new())
         .map_err(|e| format!("Cannot wait for xcmd to exit: {e}"))?;
-    let result = plan(stage, exe).and_then(|entries| replace_files(stage, &entries));
+    let plugins = xcmd_core::config::plugins_dir();
+    let result = plan(stage, exe, plugins.as_deref())
+        .and_then(|(entries, switches)| install_planned(stage, &entries, &switches));
     let success = result.is_ok();
     let message = match result {
         Ok(()) => "Update installed successfully.".to_owned(),
@@ -1374,6 +1477,14 @@ pub fn helper(stage: &Path, exe: &Path, relaunch: bool) -> Result<(), String> {
         )
     })?;
     Ok(())
+}
+
+/// At startup, in the background: removes the plugin package versions an
+/// update replaced, and what failed updates left.
+pub fn clean_plugins() {
+    if let Some(root) = xcmd_core::config::plugins_dir() {
+        std::thread::spawn(move || packages::clean(&root));
+    }
 }
 
 pub fn clean_after_restart(stage: PathBuf) {
@@ -1491,12 +1602,48 @@ mod tests {
     }
 
     fn metadata(channel: Channel, version: &str) -> String {
-        let name = format!("xcmd-{version}-{}", target().unwrap());
-        format!(
-            r#"{{"draft":false,"prerelease":{},"assets":[{{"name":"{name}","digest":"sha256:{}","browser_download_url":"https://github.com/xcmd-io/xcmd/releases/download/tag/{name}"}}]}}"#,
-            channel == Channel::Prerelease,
+        metadata_with(channel, version, &[])
+    }
+
+    /// Release metadata with the app's asset and these other assets.
+    fn metadata_with(channel: Channel, version: &str, others: &[String]) -> String {
+        let asset = |name: &str| format!(
+            r#"{{"name":"{name}","digest":"sha256:{}","size":10,"browser_download_url":"https://github.com/xcmd-io/xcmd/releases/download/tag/{name}"}}"#,
             "a".repeat(64)
+        );
+        let names = std::iter::once(format!("xcmd-{version}-{}", target().unwrap())).chain(others.iter().cloned());
+        let assets: Vec<String> = names.map(|n| asset(&n)).collect();
+        format!(
+            r#"{{"draft":false,"prerelease":{},"assets":[{}]}}"#,
+            channel == Channel::Prerelease,
+            assets.join(",")
         )
+    }
+
+    #[test]
+    fn releases_bring_their_plugin_packages_for_this_platform() {
+        let t = target().unwrap();
+        let others = [
+            format!("xcmd-plugin-sftp-1.2.0-{t}"),
+            format!("xcmd-plugin-archives-1.2.0-{t}"),
+            format!("xcmd-plugin-s3-1.1.0-{t}"),
+            "xcmd-plugin-sftp-1.2.0-other-target.zip".to_owned(),
+            "plugins-1.2.0.json".to_owned(),
+        ];
+        let release = parse_release(&metadata_with(Channel::Release, "1.2.0", &others), Channel::Release).unwrap();
+        assert_eq!(release.name, format!("xcmd-1.2.0-{t}"), "the app's asset, not a package's");
+        assert_eq!(release.size, Some(10));
+        let ids: Vec<&str> = release.packages.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["sftp", "archives"], "this version and target only");
+
+        // What is cached reads back the same.
+        let cached = parse_release(&release_json(&release), Channel::Release).unwrap();
+        assert_eq!(cached.packages.len(), 2);
+        assert_eq!(cached.packages[1].asset.url, release.packages[1].asset.url);
+        assert_eq!(cached.size, Some(10));
+
+        let twice = [format!("xcmd-plugin-sftp-1.2.0-{t}"), format!("xcmd-plugin-sftp-1.2.0-{t}")];
+        assert!(parse_release(&metadata_with(Channel::Release, "1.2.0", &twice), Channel::Release).is_err());
     }
 
     #[cfg(windows)]
@@ -1507,7 +1654,7 @@ mod tests {
         let root = asset.strip_suffix(".zip").unwrap();
         let mut writer =
             rawzip::ZipArchiveWriter::new(File::create(dir.path().join("package")).unwrap());
-        for name in std::iter::once(binary("xcmd")).chain(PLUGINS.into_iter().map(binary)) {
+        for name in [binary("xcmd")] {
             let (mut output, config) = writer.new_file(format!("{root}/{name}")).start().unwrap();
             let mut sink = config.wrap(&mut output);
             sink.write_all(b"binary").unwrap();
@@ -1541,10 +1688,7 @@ mod tests {
             flate2::Compression::default(),
         );
         let mut archive = tar::Builder::new(writer);
-        for name in std::iter::once("xcmd".to_owned())
-            .chain(PLUGINS.into_iter().map(binary))
-            .chain(std::iter::once("xcmd".to_owned()))
-        {
+        for name in ["xcmd", "xcmd"] {
             let mut header = tar::Header::new_gnu();
             header.set_size(6);
             header.set_mode(0o755);
@@ -1613,6 +1757,8 @@ mod tests {
                 dir: tempfile::tempdir().unwrap(),
                 release: parse_release(&metadata(Channel::Release, "1.2.0"), Channel::Release).unwrap(),
                 conflicts: Vec::new(),
+                legacy: Vec::new(),
+                packages: Vec::new(),
                 before: BTreeMap::new(),
                 after: BTreeMap::new(),
             }))).unwrap();
@@ -1660,6 +1806,8 @@ mod tests {
             name: "xcmd-1.2.0-x.zip".into(),
             digest: "0".repeat(64),
             url: String::new(),
+            size: None,
+            packages: Vec::new(),
         });
         updater.forget_release();
         assert!(!updater.available());
@@ -1705,36 +1853,47 @@ mod tests {
     }
 
     #[test]
-    fn updates_install_every_plugin_ci_packages() {
-        // A plugin packaged but not listed here is never installed by an
-        // update (as the SQL Server plugin wasn't).
-        let ci = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml")).unwrap();
-        let line = ci.lines().find(|l| l.trim_start().starts_with("for bin in ")).expect("the Package step's binaries");
-        let packaged: Vec<&str> = line.trim().trim_start_matches("for bin in ").trim_end_matches("; do").split_whitespace().collect();
-        let mut installed: Vec<&str> = std::iter::once("xcmd").chain(PLUGINS).collect();
-        let mut packaged_sorted = packaged.clone();
-        installed.sort_unstable();
-        packaged_sorted.sort_unstable();
-        assert_eq!(installed, packaged_sorted, "updater's PLUGINS against ci.yml: {line}");
+    fn the_plugins_earlier_releases_shipped_have_packages() {
+        // An update replaces each plugin xcmd used to ship with the package
+        // in packages/ that holds the same executable.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("packages");
+        for (plugin, package) in LEGACY {
+            let Some(package) = package else { continue };
+            let text = fs::read_to_string(root.join(package).join("plugin.json")).unwrap();
+            let manifest = xcmd_protocol::manifest::Manifest::parse(&text).unwrap();
+            let holds = manifest.contributions.iter().any(|c| matches!(&c.kind,
+                xcmd_protocol::manifest::Kind::Executable(e) if e.path == format!("bin/{plugin}")));
+            assert!(holds, "{package} holds {plugin}");
+        }
     }
 
     #[test]
     fn recognizes_only_unchanged_bundled_plugins() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join(binary("xcmd"));
-        let plugin = binary(PLUGINS[0]);
+        let plugin = binary("xcmd-plugin-sftp");
         fs::write(&exe, b"app").unwrap();
+        let app_hash = file_state(&exe).unwrap();
         fs::write(dir.path().join(&plugin), b"original").unwrap();
+        let first = snapshot(&exe, &app_hash).unwrap();
+        assert_eq!(first.conflicts, vec![plugin.clone()], "without a marker, not ours");
+        assert!(first.migrating.is_empty(), "nor an installation from before packages");
+
         let digest = hash_file(&dir.path().join(&plugin)).unwrap();
         fs::write(
             dir.path().join(".xcmd-release"),
             format!("prerelease\nasset\n{plugin} sha256:{digest}\n"),
         )
         .unwrap();
-        let app_hash = file_state(&exe).unwrap();
-        assert!(snapshot(&exe, &app_hash).unwrap().0.is_empty());
+        let unchanged = snapshot(&exe, &app_hash).unwrap();
+        assert!(unchanged.conflicts.is_empty());
+        assert_eq!(unchanged.legacy, vec![plugin.clone()], "removed by the update");
+        assert_eq!(unchanged.migrating, HashSet::from(["archives", "sftp"]), "the packages that replace them");
         fs::write(dir.path().join(&plugin), b"custom").unwrap();
-        assert_eq!(snapshot(&exe, &app_hash).unwrap().0, vec![plugin]);
+        let custom = snapshot(&exe, &app_hash).unwrap();
+        assert_eq!(custom.conflicts, vec![plugin]);
+        assert!(custom.legacy.is_empty());
+        assert!(custom.migrating.contains("sftp"));
     }
 
     #[test]
@@ -1798,14 +1957,51 @@ mod tests {
         ];
         fs::write(
             stage.join("manifest.toml"),
-            toml::to_string(&toml::Table::from_iter([("files".into(), entries.into())])).unwrap(),
+            toml::to_string(&toml::Table::from_iter([("files".into(), entries.clone().into())])).unwrap(),
         )
         .unwrap();
-        assert!(plan(&stage, &exe).is_ok());
-        fs::write(&exe, b"changed").unwrap();
-        assert!(plan(&stage, &exe).is_err());
+        let write_plan = |entries: Vec<toml::Value>| {
+            fs::write(
+                stage.join("manifest.toml"),
+                toml::to_string(&toml::Table::from_iter([("files".into(), entries.into())])).unwrap(),
+            )
+            .unwrap()
+        };
+        assert!(plan(&stage, &exe, None).is_ok());
+
+        // A plugin an earlier release put there is removed, never installed.
+        let legacy = dir.path().join(binary("xcmd-plugin-zip"));
+        fs::write(&legacy, b"bundled").unwrap();
+        let mut removing = entries.clone();
+        removing.push(entry(&binary("xcmd-plugin-zip"), &file_state(&legacy).unwrap(), "missing".into()));
+        write_plan(removing.clone());
+        let (planned, switches) = plan(&stage, &exe, None).unwrap();
+        assert!(switches.is_empty());
+        let mut installing = entries.clone();
+        installing.push(entry(&binary("xcmd-plugin-zip"), &file_state(&legacy).unwrap(), file_state(&stage.join("xcmd")).unwrap()));
+        write_plan(installing);
+        assert!(plan(&stage, &exe, None).is_err());
+        let mut unknown = entries.clone();
+        unknown.push(entry(&binary("xcmd-plugin-other"), "missing", "missing".into()));
+        write_plan(unknown);
+        assert!(plan(&stage, &exe, None).is_err());
+
+        // Packages in the plan need a plugin folder.
+        let mut with_packages = toml::Table::from_iter([("files".into(), toml::Value::Array(removing.clone()))]);
+        with_packages.insert("packages".into(), toml::Value::Array(vec![toml::Value::Table(toml::Table::from_iter([
+            ("id".into(), "sftp".into()), ("version".into(), "2.0".into()), ("staged".into(), "/x/.xcmd-update-1".into()),
+        ]))]));
+        fs::write(stage.join("manifest.toml"), toml::to_string(&with_packages).unwrap()).unwrap();
+        assert!(plan(&stage, &exe, None).is_err());
+
+        replace_files(&stage, &planned).unwrap();
+        assert!(!legacy.exists(), "removed");
+        assert_eq!(fs::read(&exe).unwrap(), b"new");
+
+        write_plan(entries.clone());
+        assert!(plan(&stage, &exe, None).is_err(), "xcmd changed since the plan");
         fs::write(stage.join("xcmd"), b"tampered").unwrap();
-        assert!(plan(&stage, &exe).is_err());
+        assert!(plan(&stage, &exe, None).is_err());
     }
 
     #[test]

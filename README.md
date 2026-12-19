@@ -1400,8 +1400,12 @@ date and when it last checked, with the one action that fits (**Check now**,
 **Channel** (Release or Prerelease), and **Install updates automatically**,
 which installs and restarts xcmd as soon as a download has been verified. It
 is off by default and saved as `auto_restart_updates` in `[app]`; downloads
-still require your approval. Plugins next to xcmd that weren't installed with
-it are kept unless you choose **Replace them too**. Links at the bottom go to
+still require your approval. An update also updates every installed plugin
+package, into a folder of its new version next to the old one (removed at the
+next start). The first update of an installation that had its plugins next to
+xcmd installs them as packages instead (with the archive formats) and removes
+the copies; changed copies stay as overrides unless you choose **Remove
+them**. Links at the bottom go to
 the website, the license and the third-party licenses.
 
 When there is something to do about an update, a button in the status bar

@@ -95,6 +95,7 @@ fn main() -> Result<(), eframe::Error> {
     if update_message.is_some() {
         if let Some(stage) = args.get(3) { updater::clean_after_restart(stage.into()); }
     }
+    updater::clean_plugins();
     // An update installed when xcmd was last closed: said the same way.
     let update_message = update_message.or_else(|| {
         let (message, stage) = updater::take_quiet_result()?;

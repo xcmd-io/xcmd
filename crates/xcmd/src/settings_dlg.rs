@@ -2017,26 +2017,29 @@ fn updates_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, first: bool
         });
     }
 
-    // Plugins here that the update didn't bring: kept, unless replaced.
+    // Plugin executables next to xcmd that no release put there as they
+    // are: kept, overriding the packages, unless removed.
     if u.downloaded() && !u.conflicts.is_empty() {
         egui::Frame::NONE.fill(theme.hover).corner_radius(8).inner_margin(Margin::same(10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let n = u.conflicts.len();
             let text = format!(
-                "{} here {} installed with xcmd: {}. Updating keeps {}.",
+                "{} next to xcmd {} installed with it: {}. Plugins now come as packages; updating keeps {} as {}.",
                 crate::fmt::plural(n, "plugin", "plugins"),
                 if n == 1 { "wasn't" } else { "weren't" },
                 u.conflicts.join(", "),
                 if n == 1 { "it" } else { "them" },
+                if n == 1 { "an override" } else { "overrides" },
             );
             ui.add(egui::Label::new(RichText::new(text).size(12.5).color(theme.text)).wrap());
             ui.add_space(6.0);
+            let remove = if n == 1 { "Remove it" } else { "Remove them" };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                if switch(ui, theme, u.replace_unknown, "Replace them too").clicked() {
+                if switch(ui, theme, u.replace_unknown, remove).clicked() {
                     actions.push(SettingsAction::UpdateReplaceUnknown(!u.replace_unknown));
                 }
-                ui.label(RichText::new("Replace them too").size(13.0).color(theme.text));
+                ui.label(RichText::new(remove).size(13.0).color(theme.text));
             });
         });
         ui.add_space(12.0);
