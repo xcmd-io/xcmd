@@ -1,33 +1,34 @@
-//! Discover container providers and match their advertised file rules.
+//! Container providers (archive plugins): what they open and create, as
+//! the plugin registry knows it from their manifests, without starting
+//! them; the one chosen for a file is started with the file's snapshot.
 
 use std::io;
-use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use xcmd_core::host::PluginHost;
-use xcmd_protocol::ContainerRules;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use xcmd_core::registry::{Launch, Registry};
+use xcmd_protocol::manifest::role;
+use xcmd_protocol::{ContainerRules, PluginInfo};
 
 struct Provider {
     key: String,
-    executable: PathBuf,
-    args: Vec<String>,
+    launch: Launch,
     rules: ContainerRules,
-    /// The version it reported in `hello`, if any.
+    /// Its package's version, if it says.
     version: Option<String>,
     /// Its name, and whether it can only read (no operation that changes
-    /// anything), as it reported them.
+    /// anything), as known from a mount that started it (None: not yet).
     name: String,
-    read_only: bool,
+    read_only: Option<bool>,
 }
 
 impl Provider {
     /// What to call it in a message: the standalone plugin's file name
-    /// (`xcmd-plugin-zip`), else its key, with the version it reported.
+    /// (`xcmd-plugin-zip`), else its key, with its version.
     fn label(&self) -> String {
-        let name = match self.executable.file_stem() {
-            Some(stem) if self.args.is_empty() => stem.to_string_lossy().into_owned(),
-            _ => self.key.clone(),
+        let name = match self.launch.file().and_then(|f| f.file_stem()) {
+            Some(stem) => stem.to_string_lossy().into_owned(),
+            None => self.key.clone(),
         };
         match &self.version {
             Some(version) => format!("{name} {version}"),
@@ -35,57 +36,110 @@ impl Provider {
         }
     }
 
-    fn command(&self) -> Command {
-        let mut command = Command::new(&self.executable);
-        command.args(&self.args);
+    fn command(&self) -> io::Result<Command> {
+        #[allow(unused_mut)]
+        let mut command = self.launch.command()?;
         #[cfg(test)]
         if ["zip", "tar", "gz"].contains(&short(&self.key)) {
             command.env("XCMD_TEST_PLUGIN", format!("{}-fixture", short(&self.key)));
         }
-        command
+        Ok(command)
     }
 }
 
-/// The plugins found, and why any of them couldn't be asked (key, message).
+/// The plugins found, and why any of them couldn't be used (key, message).
 type Found = (Vec<Provider>, Vec<(String, String)>);
 
-/// The bundled container providers (or their standalone overrides) and
-/// standalone container-capable plugins, with what they advertise; and
-/// why any of them couldn't be asked.
-fn providers(cancelled: &AtomicBool) -> io::Result<Found> {
-    let exe = std::env::current_exe()?;
-    let directory = exe
-        .parent()
-        .ok_or_else(|| io::Error::other("Cannot find plugin directory"))?;
-    #[cfg(not(test))]
-    let mut commands: Vec<_> = ["zip", "tar", "gz", "xz", "7z", "rar"].into_iter().map(|key| {
-        let standalone = directory.join(format!("xcmd-plugin-{key}{}", std::env::consts::EXE_SUFFIX));
-        if standalone.is_file() {
-            (format!("archives.{key}"), standalone, Vec::new())
-        } else {
-            (format!("archives.{key}"), exe.clone(), vec!["--plugin".into(), key.into()])
-        }
-    }).collect();
-    #[cfg(test)]
-    let mut commands: Vec<_> = {
-        ["zip", "tar", "gz"].into_iter().map(|key| (
-            format!("archives.{key}"),
-            exe.clone(),
-            vec![
-                "--exact".into(),
-                "app::key_tests::plugin_fixture".into(),
-                "--nocapture".into(),
-                "--".into(),
-            ],
-        )).collect()
-    };
-    commands.extend(standalone_providers(directory)?);
-    // Not the ones turned off in Settings → Plugins.
-    commands.retain(|(key, ..)| !is_disabled(key));
-    commands.sort_by(|a, b| a.0.cmp(&b.0));
-    discover(commands, cancelled)
+static REGISTRY: Mutex<Option<Arc<Registry>>> = Mutex::new(None);
+
+/// The plugins xcmd found (set once the app has looked).
+pub fn set_registry(registry: Arc<Registry>) {
+    if let Ok(mut slot) = REGISTRY.lock() {
+        *slot = Some(registry);
+    }
+    inspect_again();
 }
 
+#[cfg(not(test))]
+fn registry() -> Arc<Registry> {
+    REGISTRY.lock().ok().and_then(|r| r.clone()).unwrap_or_default()
+}
+
+/// In tests: ZIP, TAR and gzip, played by the test binary's fixture.
+#[cfg(test)]
+fn registry() -> Arc<Registry> {
+    use xcmd_core::registry::{Entry, Origin, Package};
+    use xcmd_protocol::manifest::{Executable, Manifest};
+    static FIXTURES: std::sync::OnceLock<Arc<Registry>> = std::sync::OnceLock::new();
+    FIXTURES.get_or_init(|| {
+        let exe = std::env::current_exe().expect("test binary");
+        let entry = |id: &str, info: PluginInfo| {
+            let mut e = Executable::from_hello(&info);
+            e.path = "xcmd".into();
+            Entry {
+                key: format!("archives.{id}"),
+                package: 0,
+                exe: e,
+                launch: Launch::Program {
+                    program: exe.clone(),
+                    args: ["--exact", "app::key_tests::plugin_fixture", "--nocapture", "--"].map(Into::into).into(),
+                },
+                origin: Origin::BuiltIn,
+            }
+        };
+        Arc::new(Registry {
+            packages: vec![Package { manifest: Manifest::parse(r#"{"manifest":1,"id":"archives","name":"Archives"}"#).unwrap(), dir: None, origin: Origin::BuiltIn }],
+            entries: vec![
+                entry("gz", xcmd_plugin_gz::plugin_info()),
+                entry("tar", xcmd_plugin_tar::plugin_info()),
+                entry("zip", xcmd_plugin_zip::plugin_info()),
+            ],
+            ..Default::default()
+        })
+    }).clone()
+}
+
+/// The container providers the registry knows, with what their manifests
+/// say, not the ones turned off; and why any of them can't be used.
+fn providers(_cancelled: &AtomicBool) -> io::Result<Found> {
+    let registry = registry();
+    let mut providers = Vec::new();
+    let mut failures = Vec::new();
+    for entry in registry.serving(role::CONTAINER) {
+        // Not the ones turned off in Settings → Plugins.
+        if is_disabled(&entry.key) {
+            continue;
+        }
+        match entry.exe.container.clone().filter(ContainerRules::is_valid) {
+            Some(rules) => providers.push(Provider {
+                key: entry.key.clone(),
+                launch: entry.launch.clone(),
+                rules,
+                version: registry.package_of(entry).manifest.version.clone(),
+                name: entry.exe.name.clone().unwrap_or_else(|| entry.key.clone()),
+                read_only: observed(&entry.key),
+            }),
+            None => failures.push((entry.key.clone(), format!("Container plugin {} has no valid rules", entry.key))),
+        }
+    }
+    providers.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok((providers, failures))
+}
+
+static OBSERVED: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+
+/// What a provider said when a mount started it: whether it can only read.
+pub fn observe(key: &str, info: &PluginInfo) {
+    let read_only = !info.ops.iter().any(|o| changes(o));
+    if let Ok(mut seen) = OBSERVED.lock() {
+        seen.retain(|(k, _)| k != key);
+        seen.push((key.to_owned(), read_only));
+    }
+}
+
+fn observed(key: &str) -> Option<bool> {
+    OBSERVED.lock().ok()?.iter().find(|(k, _)| k == key).map(|(_, r)| *r)
+}
 /// The archive plugins xcmd comes with, by key.
 pub const BUNDLED: [&str; 6] = ["archives.7z", "archives.gz", "archives.rar", "archives.tar", "archives.xz", "archives.zip"];
 
@@ -106,7 +160,7 @@ fn is_disabled(key: &str) -> bool {
     disabled().iter().any(|k| k == key || Some(k.as_str()) == package)
 }
 
-static DISABLED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static DISABLED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// The plugins turned off in Settings → Plugins (by key): never asked,
 /// started, or offered for archives.
@@ -146,7 +200,7 @@ pub fn find(name: &str, prefix: &[u8], cancelled: &AtomicBool) -> io::Result<(St
             error
         }
     })?;
-    let mut command = provider.command();
+    let mut command = provider.command()?;
     command.env("XCMD_CONTAINER_NAME", name);
     Ok((provider.key.clone(), command))
 }
@@ -157,7 +211,7 @@ pub fn find(name: &str, prefix: &[u8], cancelled: &AtomicBool) -> io::Result<(St
 pub fn find_creator(name: &str, cancelled: &AtomicBool) -> io::Result<(String, Command, Vec<String>)> {
     let (providers, _) = providers(cancelled)?;
     let provider = choose_creator(&providers, name)?;
-    let mut command = provider.command();
+    let mut command = provider.command()?;
     command.env("XCMD_CONTAINER_NAME", name);
     let levels = provider.rules.create.as_ref().map(|create| create.levels.clone()).unwrap_or_default();
     Ok((provider.key.clone(), command, levels))
@@ -228,57 +282,10 @@ fn choose_creator<'a>(providers: &'a [Provider], name: &str) -> io::Result<&'a P
     }
 }
 
-fn discover(
-    commands: Vec<(String, PathBuf, Vec<String>)>,
-    cancelled: &AtomicBool,
-) -> io::Result<Found> {
-    let mut providers = Vec::new();
-    let mut failures = Vec::new();
-    for (key, executable, args) in commands {
-        if cancelled.load(Ordering::Acquire) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "Mount cancelled"));
-        }
-        let mut command = Command::new(&executable);
-        command.args(&args);
-        #[cfg(test)]
-        if ["zip", "tar", "gz"].contains(&short(&key)) {
-            command.env("XCMD_TEST_PLUGIN", format!("{}-fixture", short(&key)));
-        }
-        let host = match PluginHost::spawn_cancellable(command, Arc::new(|| {}), cancelled) {
-            Ok(host) => host,
-            Err(_) if cancelled.load(Ordering::Acquire) => {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "Mount cancelled"));
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
-            Err(error) => {
-                let message = format!("Cannot inspect plugin {key}: {error}");
-                eprintln!("xcmd: {message}");
-                failures.push((key, message));
-                continue;
-            }
-        };
-        let Some(rules) = host.info.container.clone() else {
-            continue;
-        };
-        let version = host.info.version.clone();
-        let name = host.info.name.clone();
-        let read_only = !host.info.ops.iter().any(|o| changes(o));
-        if !rules.is_valid() {
-            return Err(io::Error::other(format!(
-                "Container plugin {key} advertised invalid rules"
-            )));
-        }
-        providers.push(Provider {
-            key,
-            executable,
-            args,
-            rules,
-            version,
-            name,
-            read_only,
-        });
-    }
-    Ok((providers, failures))
+/// Does an archive plugin (not turned off) open files named `name`, by
+/// their extension?
+pub fn opens_name(name: &str) -> bool {
+    inspected().is_some_and(|found| found.iter().any(|i| i.rules.as_ref().is_some_and(|r| r.matches_name(name))))
 }
 
 /// Whether operation `name` changes anything (a plugin with none of these
@@ -295,10 +302,9 @@ pub fn changes(name: &str) -> bool {
 pub struct Inspected {
     pub key: String,
     pub result: Result<About, String>,
-    /// What it opens, and how it is started (for the viewer, which finds
-    /// compressed content by its first bytes without starting them all).
+    /// What it opens (for the viewer, which finds compressed content by its
+    /// first bytes without starting them all).
     rules: Option<ContainerRules>,
-    command: Option<(PathBuf, Vec<String>)>,
 }
 
 /// What an archive plugin reported about itself.
@@ -306,45 +312,39 @@ pub struct Inspected {
 pub struct About {
     pub name: String,
     pub version: Option<String>,
-    pub read_only: bool,
+    /// None: not known until one of its archives has been opened.
+    pub read_only: Option<bool>,
 }
 
-static INSPECTED: std::sync::Mutex<Option<Arc<Vec<Inspected>>>> = std::sync::Mutex::new(None);
-static INSPECTING: AtomicBool = AtomicBool::new(false);
+static INSPECTED: Mutex<Option<Arc<Vec<Inspected>>>> = Mutex::new(None);
 
-/// The archive plugins, each asked what it is (in the background, from the
-/// first call, and again after [`inspect_again`]); `None` until they have
-/// answered.
+/// The archive plugins, as their manifests describe them (none is started
+/// to ask); always known (`Some`).
 pub fn inspected() -> Option<Arc<Vec<Inspected>>> {
     if let Some(found) = INSPECTED.lock().ok()?.clone() {
         return Some(found);
     }
-    if !INSPECTING.swap(true, Ordering::AcqRel) {
-        std::thread::spawn(|| {
-            let found = match providers(&AtomicBool::new(false)) {
-                Ok((providers, failures)) => {
-                    let mut all: Vec<Inspected> = providers
-                        .into_iter()
-                        .map(|p| Inspected {
-                            key: p.key,
-                            result: Ok(About { name: p.name, version: p.version, read_only: p.read_only }),
-                            rules: Some(p.rules),
-                            command: Some((p.executable, p.args)),
-                        })
-                        .chain(failures.into_iter().map(|(key, message)| Inspected { key, result: Err(message), rules: None, command: None }))
-                        .collect();
-                    all.sort_by(|a, b| a.key.cmp(&b.key));
-                    all
-                }
-                Err(error) => vec![Inspected { key: "archives".into(), result: Err(error.to_string()), rules: None, command: None }],
-            };
-            if let Ok(mut slot) = INSPECTED.lock() {
-                *slot = Some(Arc::new(found));
-            }
-            INSPECTING.store(false, Ordering::Release);
-        });
+    let found = match providers(&AtomicBool::new(false)) {
+        Ok((providers, failures)) => {
+            let mut all: Vec<Inspected> = providers
+                .into_iter()
+                .map(|p| Inspected {
+                    key: p.key,
+                    result: Ok(About { name: p.name, version: p.version, read_only: p.read_only }),
+                    rules: Some(p.rules),
+                })
+                .chain(failures.into_iter().map(|(key, message)| Inspected { key, result: Err(message), rules: None }))
+                .collect();
+            all.sort_by(|a, b| a.key.cmp(&b.key));
+            all
+        }
+        Err(error) => vec![Inspected { key: "archives".into(), result: Err(error.to_string()), rules: None }],
+    };
+    let found = Arc::new(found);
+    if let Ok(mut slot) = INSPECTED.lock() {
+        *slot = Some(found.clone());
     }
-    None
+    Some(found)
 }
 
 /// The archive plugin whose signature `prefix` (a file's first bytes)
@@ -360,11 +360,9 @@ pub fn sniff(prefix: &[u8], name: &str) -> Option<Sniffed> {
         return None;
     }
     let rules = plugin.rules.as_ref()?;
-    let (executable, args) = plugin.command.clone()?;
-    let mut command = Command::new(executable);
-    command.args(args);
-    #[cfg(test)]
-    command.env("XCMD_TEST_PLUGIN", format!("{}-fixture", short(&plugin.key)));
+    let entry = registry().entry(&plugin.key)?.clone();
+    let mut command = Provider { key: plugin.key.clone(), launch: entry.launch, rules: rules.clone(), version: None, name: String::new(), read_only: None }
+        .command().ok()?;
     command.env("XCMD_CONTAINER_NAME", name);
     let one_file = rules.create.as_ref().is_some_and(|c| !c.one_file.is_empty());
     let label = plugin.result.as_ref().map_or_else(|_| plugin.key.clone(), |a| a.name.clone());
@@ -379,37 +377,12 @@ pub struct Sniffed {
     pub command: Command,
 }
 
-/// Forgets what the archive plugins said: the next [`inspected`] asks them
-/// again (Settings' Check again, for one that failed).
+/// Forgets what is known of the archive plugins: the next [`inspected`]
+/// reads it again (after plugins were turned on or off, or found again).
 pub fn inspect_again() {
     if let Ok(mut slot) = INSPECTED.lock() {
         *slot = None;
     }
-}
-
-fn standalone_providers(directory: &Path) -> io::Result<Vec<(String, PathBuf, Vec<String>)>> {
-    let mut commands = Vec::new();
-    for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let filename = entry.file_name();
-        let Some(filename) = filename.to_str() else {
-            continue;
-        };
-        let Some(stem) = filename.strip_suffix(std::env::consts::EXE_SUFFIX) else {
-            continue;
-        };
-        let Some(key) = stem.strip_prefix("xcmd-plugin-") else {
-            continue;
-        };
-        if key.is_empty() || key.contains('.') || ["zip", "tar", "gz", "xz", "7z", "rar"].contains(&key) {
-            continue;
-        }
-        commands.push((format!("{key}.files"), entry.path(), Vec::new()));
-    }
-    Ok(commands)
 }
 
 fn choose<'a>(providers: &'a [Provider], name: &str, prefix: &[u8]) -> io::Result<&'a Provider> {
@@ -450,11 +423,10 @@ mod tests {
     fn provider(key: &str, ext: &str, prefix: &str) -> Provider {
         Provider {
             key: key.into(),
-            executable: PathBuf::from(key),
-            args: Vec::new(),
+            launch: Launch::BuiltIn(Vec::new()),
             version: None,
             name: key.into(),
-            read_only: false,
+            read_only: None,
             rules: ContainerRules {
                 extensions: vec![ext.into()],
                 signatures: vec![xcmd_protocol::ContainerSignature { offset: 0, bytes: prefix.into() }],
@@ -548,11 +520,10 @@ mod tests {
     fn tar_signature_selects_provider_without_extension() {
         let tar = Provider {
             key: "tar".into(),
-            executable: PathBuf::from("tar"),
-            args: Vec::new(),
+            launch: Launch::BuiltIn(Vec::new()),
             version: None,
             name: "tar".into(),
-            read_only: false,
+            read_only: None,
             rules: xcmd_plugin_tar::plugin_info().container.unwrap(),
         };
         let zip = provider("zip", "zip", "504b0304");
@@ -569,11 +540,10 @@ mod tests {
     fn rar_signatures_select_provider_without_extension() {
         let rar = Provider {
             key: "rar".into(),
-            executable: PathBuf::from("rar"),
-            args: Vec::new(),
+            launch: Launch::BuiltIn(Vec::new()),
             version: None,
             name: "rar".into(),
-            read_only: false,
+            read_only: None,
             rules: xcmd_plugin_rar::plugin_info().container.unwrap(),
         };
         let zip = provider("zip", "zip", "504b0304");
@@ -581,82 +551,5 @@ mod tests {
         for signature in [&b"RE~^"[..], &b"Rar!\x1a\x07\x00"[..], &b"Rar!\x1a\x07\x01\x00"[..]] {
             assert_eq!(choose(&providers, "archive.zip", signature).unwrap().key, "rar");
         }
-    }
-
-    #[test]
-    fn discovers_independent_container_plugins_in_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let plugin = format!("xcmd-plugin-example{}", std::env::consts::EXE_SUFFIX);
-        std::fs::write(dir.path().join(&plugin), b"").unwrap();
-        std::fs::write(dir.path().join(format!("xcmd-container-old{}", std::env::consts::EXE_SUFFIX)), b"").unwrap();
-        std::fs::write(dir.path().join(format!("xcmd-plugin-zip{}", std::env::consts::EXE_SUFFIX)), b"").unwrap();
-        let providers = standalone_providers(dir.path()).unwrap();
-        assert_eq!(providers.len(), 1);
-        assert_eq!(providers[0].0, "example.files");
-        assert_eq!(providers[0].1, dir.path().join(plugin));
-    }
-
-    #[test]
-    fn plugin_probe_fixture() {
-        use std::io::{BufRead, Write};
-        let Some(mode) = std::env::args().skip_while(|arg| arg != "--").nth(1) else {
-            return;
-        };
-        if mode == "fail" {
-            return;
-        }
-        println!();
-        for line in std::io::stdin().lock().lines() {
-            let line = line.unwrap();
-            if let Ok(xcmd_protocol::Request::Hello { id, .. }) = xcmd_protocol::Request::from_line(&line) {
-                let mut info = xcmd_plugin_local::info();
-                if mode == "container" {
-                    info.container = xcmd_plugin_zip::plugin_info().container;
-                } else if mode == "tar" {
-                    info.container = xcmd_plugin_tar::plugin_info().container;
-                } else if mode == "invalid" {
-                    let mut rules = xcmd_plugin_tar::plugin_info().container.unwrap();
-                    rules.signatures[0].offset = 4095;
-                    info.container = Some(rules);
-                }
-                println!("{}", xcmd_protocol::Response::Hello { id, info: Box::new(info) }.to_line());
-                std::io::stdout().flush().unwrap();
-                return;
-            }
-        }
-    }
-
-    #[test]
-    fn detects_capabilities_and_skips_failed_plugins() {
-        let executable = std::env::current_exe().unwrap();
-        let commands = ["ordinary", "fail", "container"].into_iter().map(|mode| {
-            (
-                mode.to_owned(),
-                executable.clone(),
-                vec!["--exact".into(), "containers::tests::plugin_probe_fixture".into(), "--nocapture".into(), "--".into(), mode.into()],
-            )
-        }).collect();
-        let (providers, failures) = discover(commands, &AtomicBool::new(false)).unwrap();
-        assert_eq!(providers.len(), 1);
-        assert_eq!(choose(&providers, "archive.zip", b"").unwrap().key, "container");
-        assert_eq!(failures.len(), 1);
-        assert!(failures[0].1.contains("fail"), "{failures:?}");
-    }
-
-    #[test]
-    fn discovers_offset_signatures_and_rejects_out_of_range_rules() {
-        let executable = std::env::current_exe().unwrap();
-        let command = |mode: &str| (mode.to_owned(), executable.clone(),
-            vec!["--exact".into(), "containers::tests::plugin_probe_fixture".into(), "--nocapture".into(), "--".into(), mode.into()]);
-        let (providers, _) = discover(vec![command("tar")], &AtomicBool::new(false)).unwrap();
-        assert_eq!(choose(&providers, "archive.bin", tar::Header::new_ustar().as_bytes()).unwrap().key, "tar");
-        assert!(discover(vec![command("invalid")], &AtomicBool::new(false)).is_err());
-    }
-
-    #[test]
-    fn cancelled_discovery_does_not_skip_the_cancellation() {
-        let commands = vec![("plugin".into(), std::env::current_exe().unwrap(), Vec::new())];
-        let error = discover(commands, &AtomicBool::new(true)).err().unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     }
 }

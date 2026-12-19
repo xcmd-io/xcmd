@@ -1017,9 +1017,6 @@ fn prepare(exe: &Path, exe_hash: &str, release: Release, progress: &Progress) ->
 #[cfg(windows)]
 fn extract(stage: &Path, asset: &str) -> Result<(), String> {
     let root = asset.strip_suffix(".zip").ok_or("Invalid ZIP asset")?;
-    let archive =
-        xcmd_plugin_zip::open(File::open(stage.join("package")).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("Invalid update ZIP: {e}"))?;
     for name in std::iter::once(binary("xcmd")).chain(PLUGINS.into_iter().map(binary)) {
         let source = format!("{root}/{name}");
         let mut output = File::create(stage.join(if name == binary("xcmd") {
@@ -1028,14 +1025,54 @@ fn extract(stage: &Path, asset: &str) -> Result<(), String> {
             &name
         }))
         .map_err(|e| e.to_string())?;
-        let size = archive
-            .read_file(&source, &mut output, MAX_BINARY)
+        let package = File::open(stage.join("package")).map_err(|e| format!("Invalid update ZIP: {e}"))?;
+        let size = read_zip_file(package, &source, &mut output, MAX_BINARY)
             .map_err(|e| format!("Cannot extract {source}: {e}"))?;
         if size == 0 {
             return Err(format!("Empty update executable: {source}"));
         }
     }
     Ok(())
+}
+
+/// Copies file `name` of ZIP `file` to `output`, checking its CRC; at most
+/// `limit` bytes. The updater (and the plugin installer) read packages
+/// themselves, so no archive plugin is needed to update or to install one.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_zip_file(file: File, name: &str, output: &mut impl Write, limit: u64) -> io::Result<u64> {
+    use rawzip::CompressionMethod;
+    let invalid = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_owned());
+    let mut buffer = vec![0; rawzip::RECOMMENDED_BUFFER_SIZE];
+    let archive = rawzip::ZipArchive::from_seekable(file, &mut buffer).map_err(io::Error::other)?;
+    let mut found = None;
+    let mut entries = archive.entries(&mut buffer);
+    while let Some(record) = entries.next_entry().map_err(io::Error::other)? {
+        if record.is_dir() || record.file_path().as_ref() != name.as_bytes() {
+            continue;
+        }
+        if record.flags().is_encrypted() {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "Encrypted ZIP entries are not supported"));
+        }
+        if record.uncompressed_size_hint() > limit {
+            return Err(invalid("ZIP entry exceeds the read limit"));
+        }
+        found = Some((record.wayfinder(), record.compression_method()));
+        break;
+    }
+    let (wayfinder, method) = found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ZIP file not found"))?;
+    let local = archive.get_entry(wayfinder).map_err(io::Error::other)?;
+    let raw = local.reader();
+    let reader: Box<dyn Read> = match method {
+        CompressionMethod::STORE => Box::new(raw),
+        CompressionMethod::DEFLATE => Box::new(flate2::read::DeflateDecoder::new(raw)),
+        other => return Err(io::Error::new(io::ErrorKind::Unsupported, format!("Unsupported ZIP compression: {other:?}"))),
+    };
+    let mut verified = local.verifying_reader(reader);
+    let copied = io::copy(&mut (&mut verified).take(limit + 1), output)?;
+    if copied > limit {
+        return Err(invalid("ZIP entry exceeds the read limit"));
+    }
+    Ok(copied)
 }
 
 #[cfg(unix)]
@@ -1387,6 +1424,41 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn packages_are_read_without_an_archive_plugin() {
+        use rawzip::CompressionMethod;
+        let mut bytes = Vec::new();
+        let mut writer = rawzip::ZipArchiveWriter::new(&mut bytes);
+        for (name, data, method) in [("pkg/xcmd.exe", &b"stored bytes"[..], CompressionMethod::STORE), ("pkg/big.exe", &[7u8; 5000][..], CompressionMethod::DEFLATE)] {
+            let (mut file, config) = writer.new_file(name).compression_method(method).start().unwrap();
+            if method == CompressionMethod::DEFLATE {
+                let encoder = flate2::write::DeflateEncoder::new(&mut file, flate2::Compression::default());
+                let mut sink = config.wrap(encoder);
+                sink.write_all(data).unwrap();
+                let (encoder, descriptor) = sink.finish().unwrap();
+                encoder.finish().unwrap();
+                file.finish(descriptor).unwrap();
+            } else {
+                let mut sink = config.wrap(&mut file);
+                sink.write_all(data).unwrap();
+                let (_, descriptor) = sink.finish().unwrap();
+                file.finish(descriptor).unwrap();
+            }
+        }
+        writer.finish().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("package");
+        fs::write(&path, &bytes).unwrap();
+        let read = |name: &str, limit: u64| {
+            let mut out = Vec::new();
+            read_zip_file(File::open(&path).unwrap(), name, &mut out, limit).map(|_| out)
+        };
+        assert_eq!(read("pkg/xcmd.exe", 100).unwrap(), b"stored bytes");
+        assert_eq!(read("pkg/big.exe", 10_000).unwrap(), vec![7u8; 5000]);
+        assert_eq!(read("pkg/missing.exe", 100).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(read("pkg/big.exe", 100).is_err(), "over the limit");
+    }
 
     #[test]
     fn update_settings_of_installations_long_gone_are_dropped() {

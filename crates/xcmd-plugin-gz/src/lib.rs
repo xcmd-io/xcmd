@@ -100,6 +100,11 @@ pub fn main() -> io::Result<()> {
     xcmd_compressed::main::<Gzip>()
 }
 
+/// What the provider says in `hello`.
+pub fn plugin_info() -> xcmd_compressed::ProviderInfo {
+    xcmd_compressed::info::<Gzip>()
+}
+
 pub fn run(snapshot: Option<&Path>) -> io::Result<()> {
     xcmd_compressed::run::<Gzip>(snapshot)
 }

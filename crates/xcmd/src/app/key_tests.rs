@@ -4,9 +4,11 @@ use super::ops::transfer_check;
 use crate::theme::ThemeId;
 
 #[test]
-fn rar_archives_are_searchable_case_insensitively() {
-    assert!(is_searchable_archive("archive.RAR"));
-    assert!(!is_searchable_archive(".rar"));
+fn archives_are_searchable_by_their_plugins_rules_ignoring_case() {
+    assert!(is_searchable_archive("archive.ZIP"));
+    assert!(is_searchable_archive("backup.Tar"));
+    assert!(!is_searchable_archive(".zip"));
+    assert!(!is_searchable_archive("notes.txt"));
 }
 
 #[test]

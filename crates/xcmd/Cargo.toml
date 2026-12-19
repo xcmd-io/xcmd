@@ -46,6 +46,8 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com"
 
 [target.'cfg(unix)'.dependencies]
 flate2 = "1"
+# The updater reads Windows packages itself (no archive plugin needed).
+rawzip = "0.5"
 tar = "0.4"
 
 # The system's "reduce motion" setting (system.rs). Both crates are already
@@ -76,7 +78,6 @@ wl-clipboard-rs = "0.9.3"
 
 [dev-dependencies]
 sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress"] }
-rawzip = "0.5"
 flate2 = "1"
 tar = "0.4"
 lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "encoder"] }

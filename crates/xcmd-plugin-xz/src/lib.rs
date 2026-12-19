@@ -47,6 +47,11 @@ pub fn main() -> io::Result<()> {
     xcmd_compressed::main::<Xz>()
 }
 
+/// What the provider says in `hello`.
+pub fn plugin_info() -> xcmd_compressed::ProviderInfo {
+    xcmd_compressed::info::<Xz>()
+}
+
 pub fn run(snapshot: Option<&Path>) -> io::Result<()> {
     xcmd_compressed::run::<Xz>(snapshot)
 }

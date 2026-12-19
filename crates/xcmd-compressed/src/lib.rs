@@ -76,7 +76,10 @@ struct Archive<C> {
     codec: C,
 }
 
-fn info<C: Codec>() -> PluginInfo {
+pub use xcmd_protocol::PluginInfo as ProviderInfo;
+
+/// What a codec's provider says in `hello`.
+pub fn info<C: Codec>() -> PluginInfo {
     PluginInfo {
         props: xcmd_container::props_decls(true, true, false),
         layouts: Vec::new(),

@@ -154,9 +154,28 @@ impl PluginSlots {
     }
 }
 
-/// The packages built into xcmd: Local files, run by xcmd itself.
+/// The packages built into xcmd: Local files, and the archive providers,
+/// run by xcmd itself.
 pub fn built_in_packages() -> Vec<(xcmd_protocol::manifest::Manifest, Vec<(String, Launch)>)> {
-    vec![xcmd_core::registry::local_package()]
+    use xcmd_protocol::manifest::{Contribution, Executable, Kind, Manifest};
+    let providers = [
+        ("zip", xcmd_plugin_zip::plugin_info()),
+        ("tar", xcmd_plugin_tar::plugin_info()),
+        ("gz", xcmd_plugin_gz::plugin_info()),
+        ("xz", xcmd_plugin_xz::plugin_info()),
+        ("7z", xcmd_plugin_7z::plugin_info()),
+        ("rar", xcmd_plugin_rar::plugin_info()),
+    ];
+    let mut archives = Manifest::parse(r#"{"manifest":1,"id":"archives","name":"Archives",
+        "description":"Browse, edit and create archives"}"#).expect("built-in manifest");
+    let mut launches = Vec::new();
+    for (id, info) in providers {
+        let mut exe = Executable::from_hello(&info);
+        exe.path = "xcmd".into();
+        archives.contributions.push(Contribution { id: id.into(), kind: Kind::Executable(exe) });
+        launches.push((id.to_owned(), Launch::BuiltIn(vec!["--plugin".into(), id.into()])));
+    }
+    vec![xcmd_core::registry::local_package(), (archives, launches)]
 }
 
 /// Cache key: (plugin index, path in that plugin's path space).
@@ -825,15 +844,10 @@ fn found_item_place(root: &str, name: &str, full: &str, sep: &str, here: bool) -
     (folder, path::file_name(full, sep))
 }
 
-pub(crate) fn is_zip_file(name: &str) -> bool {
-    static RULES: std::sync::OnceLock<xcmd_protocol::ContainerRules> = std::sync::OnceLock::new();
-    RULES.get_or_init(|| xcmd_plugin_zip::plugin_info().container.expect("ZIP container rules")).matches_name(name)
-}
-
+/// An archive an installed archive plugin opens, by its name (as its
+/// manifest's `match` says).
 fn is_searchable_archive(name: &str) -> bool {
-    is_zip_file(name) || name.rsplit_once('.').is_some_and(|(stem, ext)| {
-        !stem.is_empty() && ["tar", "gz", "tgz", "xz", "txz", "7z", "rar"].iter().any(|candidate| candidate.eq_ignore_ascii_case(ext))
-    })
+    crate::containers::opens_name(name)
 }
 
 impl Side {
@@ -1082,6 +1096,8 @@ impl XcmdApp {
             eprintln!("xcmd: plugin: {problem}");
         }
         let slots = PluginSlots::from_registry(&registry);
+        let registry = Arc::new(registry);
+        crate::containers::set_registry(registry.clone());
         let mut hosts: Vec<Option<PluginHost>> = (0..slots.keys.len()).map(|_| None).collect();
         let mut errors: Vec<Option<String>> = vec![None; slots.keys.len()];
         // Local files now; another file system when first needed (a tab
@@ -1103,7 +1119,7 @@ impl XcmdApp {
                 Err(e) => errors[slot] = Some(format!("Could not start the {name} plugin: {e}")),
             }
         }
-        let mut app = Self::with_plugins(&cc.egui_ctx, settings, restorer, hosts, errors, slots, Arc::new(registry));
+        let mut app = Self::with_plugins(&cc.egui_ctx, settings, restorer, hosts, errors, slots, registry);
         app.updater = crate::updater::Updater::new();
         app
     }

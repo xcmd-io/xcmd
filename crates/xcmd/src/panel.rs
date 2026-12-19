@@ -3781,7 +3781,7 @@ pub(crate) fn object_icon(p: &Painter, c: Pos2, theme: &Theme, icon: ObjectIcon)
 pub(crate) fn item_icon(p: &Painter, c: Pos2, theme: &Theme, name: &str, is_dir: bool) {
     if is_dir {
         folder_icon(p, c, theme.folder, theme.folder_edge);
-    } else if crate::app::is_zip_file(name.rsplit(['/', '\\']).next().unwrap_or(name)) {
+    } else if crate::containers::opens_name(name.rsplit(['/', '\\']).next().unwrap_or(name)) {
         zip_icon(p, c, theme.accent);
     } else if let Some(icon) = file_type_icon(name) {
         type_icon(p, c, theme, icon, file_type_color(name, theme));

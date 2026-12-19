@@ -189,6 +189,7 @@ impl XcmdApp {
             }
             match mount.result {
                 Ok(host) => {
+                    crate::containers::observe(&mount.provider, &host.info);
                     let plugin = self.hosts.len();
                     let root = host.info.home.clone();
                     let name = mount.parent.name.clone();
