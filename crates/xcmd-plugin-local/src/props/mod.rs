@@ -27,12 +27,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use xcmd_protocol::{code, Kind, PropChange, PropDecl, PropItem, PropType, PropValue, Response};
+use xcmd_protocol::{code, group, Kind, PropChange, PropDecl, PropItem, PropType, PropValue, Response};
 
 use crate::job::{Answer, Cancelled, Job, Outcome};
 use crate::send;
 
-pub use sys::decls;
+/// The properties this system has: its own, and the file version of
+/// executables, which every system can read.
+pub fn decls() -> Vec<PropDecl> {
+    let mut d = sys::decls();
+    let at = d.iter().position(|d| d.key == "target").map_or(0, |i| i + 1);
+    d.insert(at, PropDecl::new("version", "File version", PropType::Text, group::GENERAL).only(Kind::File));
+    d
+}
 
 /// What the plugin announces in `ops` for properties.
 pub fn ops() -> &'static [&'static str] {
@@ -43,7 +50,20 @@ pub fn ops() -> &'static [&'static str] {
 /// owner and ACL take a lookup each, so they come in a second pass).
 fn read(path: &Path, slow: bool) -> io::Result<Vec<(String, PropValue)>> {
     let own = fs::symlink_metadata(path)?;
-    sys::read(path, &own, slow)
+    let mut v = sys::read(path, &own, slow)?;
+    // Reading it opens the file, so it comes with the slow values.
+    if slow && own.is_file() && has_version_ext(path) {
+        if let Some(version) = crate::file_version(path) {
+            v.push(("version".into(), PropValue::Text(version)));
+        }
+    }
+    Ok(v)
+}
+
+/// Whether the file is of a kind that has a version (as the Version column).
+fn has_version_ext(path: &Path) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    crate::VERSION_EXTS.contains(&ext.as_str())
 }
 
 /// Answers `props`: every item's cheap values first, then, on systems that
@@ -307,5 +327,21 @@ mod tests {
         assert!(check(&[("modified".into(), PropChange::From("nope".into()))]).is_err());
         let ok = check(&[("modified".into(), PropChange::Set(PropValue::Int(1)))]).unwrap();
         assert_eq!(ok.items.len(), 1);
+    }
+
+    #[test]
+    fn executables_have_a_file_version() {
+        assert!(decls().iter().any(|d| d.key == "version" && d.group == group::GENERAL && !d.editable()));
+        let dir = std::env::temp_dir().join(format!("xcmd-props-version-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("lib.DLL"), crate::pe::test_image()).unwrap();
+        fs::write(dir.join("lib.txt"), crate::pe::test_image()).unwrap();
+        let version = |name: &str, slow: bool| {
+            let v = read(&dir.join(name), slow).unwrap();
+            v.into_iter().find(|(k, _)| k == "version").map(|(_, v)| v)
+        };
+        let got = (version("lib.DLL", true), version("lib.DLL", false), version("lib.txt", true));
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(got, (Some(PropValue::Text("1.2.3.4".into())), None, None));
     }
 }

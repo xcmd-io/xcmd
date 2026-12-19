@@ -91,29 +91,35 @@ mod tests {
         assert_eq!(file_version(Path::new(file!())), None);
     }
 
-    /// Builds a minimal PE image with a `.rsrc` section holding a version.
     #[test]
     fn synthetic_pe() {
-        let mut img = vec![0u8; 0x400];
-        img[0..2].copy_from_slice(b"MZ");
-        img[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-        img[0x80..0x84].copy_from_slice(b"PE\0\0");
-        let coff = 0x84;
-        img[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes()); // 1 section
-        img[coff + 16..coff + 18].copy_from_slice(&0xE0u16.to_le_bytes()); // optional header size
-        let s = coff + 20 + 0xE0;
-        img[s..s + 5].copy_from_slice(b".rsrc");
-        img[s + 16..s + 20].copy_from_slice(&0x100u32.to_le_bytes()); // raw size
-        img[s + 20..s + 24].copy_from_slice(&0x300u32.to_le_bytes()); // raw pointer
-        let v = 0x300 + 0x40;
-        img[v..v + 4].copy_from_slice(&FIXED_SIG);
-        img[v + 4..v + 8].copy_from_slice(&0x0001_0000u32.to_le_bytes());
-        img[v + 8..v + 12].copy_from_slice(&((1u32 << 16) | 2).to_le_bytes());
-        img[v + 12..v + 16].copy_from_slice(&((3u32 << 16) | 4).to_le_bytes());
+        let img = test_image();
         let path = std::env::temp_dir().join(format!("xcmd-pe-test-{}.dll", std::process::id()));
         std::fs::write(&path, &img).unwrap();
         let got = file_version(&path);
         let _ = std::fs::remove_file(&path);
         assert_eq!(got.as_deref(), Some("1.2.3.4"));
     }
+}
+
+/// A minimal PE image with a `.rsrc` section holding version 1.2.3.4.
+#[cfg(test)]
+pub(crate) fn test_image() -> Vec<u8> {
+    let mut img = vec![0u8; 0x400];
+    img[0..2].copy_from_slice(b"MZ");
+    img[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    img[0x80..0x84].copy_from_slice(b"PE\0\0");
+    let coff = 0x84;
+    img[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+    img[coff + 16..coff + 18].copy_from_slice(&0xE0u16.to_le_bytes()); // optional header size
+    let s = coff + 20 + 0xE0;
+    img[s..s + 5].copy_from_slice(b".rsrc");
+    img[s + 16..s + 20].copy_from_slice(&0x100u32.to_le_bytes()); // raw size
+    img[s + 20..s + 24].copy_from_slice(&0x300u32.to_le_bytes()); // raw pointer
+    let v = 0x300 + 0x40;
+    img[v..v + 4].copy_from_slice(&FIXED_SIG);
+    img[v + 4..v + 8].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    img[v + 8..v + 12].copy_from_slice(&((1u32 << 16) | 2).to_le_bytes());
+    img[v + 12..v + 16].copy_from_slice(&((3u32 << 16) | 4).to_le_bytes());
+    img
 }

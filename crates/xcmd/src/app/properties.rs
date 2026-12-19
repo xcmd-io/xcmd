@@ -120,6 +120,11 @@ impl XcmdApp {
                     if def.kind.is_derived() || (def.kind == ColumnType::Size && e.is_dir()) {
                         continue;
                     }
+                    // A lazy column's value is often not read yet; when the
+                    // plugin also sends it as a property, that one is shown.
+                    if def.lazy && decls.iter().any(|d| d.key == def.key) {
+                        continue;
+                    }
                     let Some(v) = columns.value(row, c) else { continue };
                     let text = crate::panel::format_value(def.kind, v);
                     if text.is_empty() {
