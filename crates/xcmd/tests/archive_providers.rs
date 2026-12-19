@@ -51,7 +51,7 @@ fn provider_rar_provider_reads_snapshot() {
     ));
     let mut snapshot = tempfile::NamedTempFile::new().unwrap();
     snapshot.write_all(bytes).unwrap();
-    let mut command = provider("rar");
+    let command = provider("rar");
     let host =
         Arc::new(PluginHost::spawn_with_snapshot(command, snapshot, Arc::new(|| {})).unwrap());
     let mut file = PluginFile::open(
@@ -79,7 +79,7 @@ fn provider_7z_provider_reads_snapshot() {
             .unwrap();
         writer.finish().unwrap();
     }
-    let mut command = provider("7z");
+    let command = provider("7z");
     let host =
         Arc::new(PluginHost::spawn_with_snapshot(command, snapshot, Arc::new(|| {})).unwrap());
     let mut file =
@@ -103,7 +103,7 @@ fn provider_zip_provider_lists_snapshot_contents() {
     }
 
     snapshot.flush().unwrap();
-    let mut command = provider("zip");
+    let command = provider("zip");
     let host =
         Arc::new(PluginHost::spawn_with_snapshot(command, snapshot, Arc::new(|| {})).unwrap());
     let id = host.next_id();
@@ -152,12 +152,12 @@ fn provider_zip_provider_reads_nested_ranges() {
         archive.finish().unwrap();
     }
     outer.flush().unwrap();
-    let mut command = provider("zip");
+    let command = provider("zip");
     let parent =
         Arc::new(PluginHost::spawn_with_snapshot(command, outer, Arc::new(|| {})).unwrap());
     let cancelled = Arc::new(AtomicBool::new(false));
     let source = PluginFile::open(parent, "/inner.zip".into(), cancelled.clone()).unwrap();
-    let mut command = provider("zip");
+    let command = provider("zip");
     let child = Arc::new(
         PluginHost::spawn_with_ranges(command, source, cancelled, Arc::new(|| {})).unwrap(),
     );
