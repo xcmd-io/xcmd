@@ -39,6 +39,10 @@ pub fn info() -> PluginInfo {
         local: false,
         container: None,
         props: Vec::new(),
+        package: None,
+        contribution: None,
+        roles: Vec::new(),
+        actions: Vec::new(),
     }
 }
 

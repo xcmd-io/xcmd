@@ -1346,6 +1346,10 @@ mod tests {
             names: NameRules::basic("/"),
             local: false,
             container: None,
+            package: None,
+            contribution: None,
+            roles: Vec::new(),
+            actions: Vec::new(),
         }
     }
 

@@ -50,6 +50,10 @@ pub fn info() -> PluginInfo {
             ],
             create: None,
         }),
+        package: None,
+        contribution: None,
+        roles: Vec::new(),
+        actions: Vec::new(),
     }
 }
 

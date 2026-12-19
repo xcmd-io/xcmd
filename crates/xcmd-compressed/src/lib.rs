@@ -109,6 +109,10 @@ fn info<C: Codec>() -> PluginInfo {
                 one_file: vec![C::SINGLE.into()],
             }),
         }),
+        package: None,
+        contribution: None,
+        roles: Vec::new(),
+        actions: Vec::new(),
     }
 }
 

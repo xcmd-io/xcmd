@@ -316,6 +316,10 @@ mod tests {
                     version: None,
                     home: "/".into(), root_name: None, root_icon: None, columns: vec![], ops: vec![op::READ.into()],
                     names: NameRules::basic("/"), local: false, container: None,
+                    package: None,
+                    contribution: None,
+                    roles: Vec::new(),
+                    actions: Vec::new(),
                 }) }),
                 Request::Read { id, .. } => emit(Response::Form {
                     id, q: 1, title: "Test".into(), message: String::new(),

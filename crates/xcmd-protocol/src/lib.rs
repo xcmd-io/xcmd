@@ -9,6 +9,7 @@
 
 pub mod container_range;
 pub mod json;
+pub mod manifest;
 pub mod props;
 
 pub use props::{group, mode_text, ModeChange, ModeOp, Principal, PropChange, PropDecl, PropItem, PropType, PropValue};
@@ -821,6 +822,76 @@ impl ContainerCreate {
 }
 
 impl ContainerRules {
+    /// Reads rules in the protocol's form: `extensions` and `signatures` of
+    /// `matching` (a `hello`'s `container`, or a manifest's `match`), and
+    /// `create` (inside `container`, or beside `match` in a manifest).
+    pub fn from_json(matching: &Json, create: Option<&Json>) -> Result<ContainerRules, String> {
+        Ok(ContainerRules {
+            extensions: str_array(matching.get("extensions")),
+            signatures: match matching.get("signatures") {
+                None => Vec::new(),
+                Some(signatures) => signatures.as_array()
+                    .ok_or("invalid container signatures")?
+                    .iter()
+                    .map(|signature| {
+                        let offset = match signature.get("offset") {
+                            None => 0,
+                            Some(offset) => offset.as_u64()
+                                .and_then(|value| u16::try_from(value).ok())
+                                .ok_or("invalid container signature offset")?,
+                        };
+                        let bytes = signature.get("bytes").and_then(Json::as_str)
+                            .ok_or("invalid container signature bytes")?.to_owned();
+                        Ok(ContainerSignature { offset, bytes })
+                    })
+                    .collect::<Result<Vec<_>, &str>>()?,
+            },
+            create: match create {
+                None => None,
+                Some(create) if create.as_object().is_some() => Some(ContainerCreate {
+                    extensions: str_array(create.get("extensions")),
+                    levels: str_array(create.get("levels")),
+                    one_file: str_array(create.get("one_file")),
+                }),
+                Some(_) => return Err("invalid container create".into()),
+            },
+        })
+    }
+
+    /// Writes `extensions` and `signatures` (a manifest's `match`, or a
+    /// `hello`'s `container` without `create`).
+    pub fn write_match(&self) -> String {
+        let mut rules = ObjWriter::new(String::new());
+        rules.str_array("extensions", &self.extensions);
+        if !self.signatures.is_empty() {
+            let out = rules.key("signatures");
+            out.push('[');
+            for (i, signature) in self.signatures.iter().enumerate() {
+                if i > 0 { out.push(','); }
+                let mut item = ObjWriter::new(String::new());
+                if signature.offset != 0 {
+                    item.int("offset", i64::from(signature.offset));
+                }
+                item.str("bytes", &signature.bytes);
+                out.push_str(&item.finish());
+            }
+            out.push(']');
+        }
+        rules.finish()
+    }
+
+    /// Writes `create`, if the provider creates containers.
+    pub fn write_create(&self) -> Option<String> {
+        let create = self.create.as_ref()?;
+        let mut item = ObjWriter::new(String::new());
+        item.str_array("extensions", &create.extensions);
+        item.str_array("levels", &create.levels);
+        if !create.one_file.is_empty() {
+            item.str_array("one_file", &create.one_file);
+        }
+        Some(item.finish())
+    }
+
     /// Returns whether these rules can be checked within the probe limit.
     pub fn is_valid(&self) -> bool {
         let valid_hex = |hex: &str| {
@@ -902,6 +973,16 @@ pub struct PluginInfo {
     pub container: Option<ContainerRules>,
     /// The properties it can tell about items (with `props`), in display order.
     pub props: Vec<PropDecl>,
+    /// The package and contribution it is (`archives`, `zip`), so a loose
+    /// executable says what it overrides; None from plugins that don't say.
+    pub package: Option<String>,
+    pub contribution: Option<String>,
+    /// The roles it serves (see [`manifest::role`]); empty: read as
+    /// [`PluginInfo::roles_or_default`] says.
+    pub roles: Vec<String>,
+    /// Static actions, run with `root_action` (see [`RootAction`]), that xcmd
+    /// can offer before asking for `roots`.
+    pub actions: Vec<RootAction>,
 }
 
 /// A set of columns a plugin declares for some of its folders (`layouts`
@@ -971,6 +1052,17 @@ impl Layout {
 pub const TOP_LAYOUT: &str = "";
 
 impl PluginInfo {
+    /// The roles it serves: those it names, or, from a plugin that names
+    /// none (every plugin before roles), `container` if it has `container`
+    /// rules, otherwise `filesystem`.
+    pub fn roles_or_default(&self) -> Vec<String> {
+        if !self.roles.is_empty() {
+            return self.roles.clone();
+        }
+        let role = if self.container.is_some() { manifest::role::CONTAINER } else { manifest::role::FILESYSTEM };
+        vec![role.to_owned()]
+    }
+
     /// Does the plugin implement this operation (see [`op`])?
     pub fn supports(&self, op: &str) -> bool {
         self.ops.iter().any(|o| o == op)
@@ -2175,32 +2267,27 @@ impl Response {
                     o.raw("local", "true");
                 }
                 if let Some(container) = &info.container {
-                    let mut rules = ObjWriter::new(String::new());
-                    rules.str_array("extensions", &container.extensions);
-                    if !container.signatures.is_empty() {
-                        let out = rules.key("signatures");
-                        out.push('[');
-                        for (i, signature) in container.signatures.iter().enumerate() {
-                            if i > 0 { out.push(','); }
-                            let mut item = ObjWriter::new(String::new());
-                            if signature.offset != 0 {
-                                item.int("offset", i64::from(signature.offset));
-                            }
-                            item.str("bytes", &signature.bytes);
-                            out.push_str(&item.finish());
-                        }
-                        out.push(']');
+                    let mut rules = container.write_match();
+                    if let Some(create) = container.write_create() {
+                        rules.pop();
+                        if rules.len() > 1 { rules.push(','); }
+                        rules.push_str("\"create\":");
+                        rules.push_str(&create);
+                        rules.push('}');
                     }
-                    if let Some(create) = &container.create {
-                        let mut item = ObjWriter::new(String::new());
-                        item.str_array("extensions", &create.extensions);
-                        item.str_array("levels", &create.levels);
-                        if !create.one_file.is_empty() {
-                            item.str_array("one_file", &create.one_file);
-                        }
-                        rules.raw("create", &item.finish());
+                    o.raw("container", &rules);
+                }
+                if let Some(package) = &info.package { o.str("package", package); }
+                if let Some(contribution) = &info.contribution { o.str("contribution", contribution); }
+                if !info.roles.is_empty() { o.str_array("roles", &info.roles); }
+                if !info.actions.is_empty() {
+                    let out = o.key("actions");
+                    out.push('[');
+                    for (i, action) in info.actions.iter().enumerate() {
+                        if i > 0 { out.push(','); }
+                        action.write_json(out);
                     }
-                    o.raw("container", &rules.finish());
+                    out.push(']');
                 }
                 let out = o.key("columns");
                 out.push('[');
@@ -2531,38 +2618,13 @@ impl Response {
                     names: NameRules::from_json(v.get("names"), s("sep").as_deref().unwrap_or("/")),
                     local: v.get("local").and_then(Json::as_bool).unwrap_or(false),
                     container: match v.get("container") {
-                        Some(rules) if rules.as_object().is_some() => Some(ContainerRules {
-                            extensions: str_array(rules.get("extensions")),
-                            signatures: match rules.get("signatures") {
-                                None => Vec::new(),
-                                Some(signatures) => signatures.as_array()
-                                    .ok_or("invalid container signatures")?
-                                    .iter()
-                                    .map(|signature| {
-                                        let offset = match signature.get("offset") {
-                                            None => 0,
-                                            Some(offset) => offset.as_u64()
-                                                .and_then(|value| u16::try_from(value).ok())
-                                                .ok_or("invalid container signature offset")?,
-                                        };
-                                        let bytes = signature.get("bytes").and_then(Json::as_str)
-                                            .ok_or("invalid container signature bytes")?.to_owned();
-                                        Ok(ContainerSignature { offset, bytes })
-                                    })
-                                    .collect::<Result<Vec<_>, &str>>()?,
-                            },
-                            create: match rules.get("create") {
-                                None => None,
-                                Some(create) if create.as_object().is_some() => Some(ContainerCreate {
-                                    extensions: str_array(create.get("extensions")),
-                                    levels: str_array(create.get("levels")),
-                                    one_file: str_array(create.get("one_file")),
-                                }),
-                                Some(_) => return Err("invalid container create".into()),
-                            },
-                        }),
+                        Some(rules) if rules.as_object().is_some() => Some(ContainerRules::from_json(rules, rules.get("create"))?),
                         _ => None,
                     },
+                    package: s("package"),
+                    contribution: s("contribution"),
+                    roles: str_array(v.get("roles")),
+                    actions: v.get("actions").and_then(Json::as_array).unwrap_or_default().iter().filter_map(RootAction::from_json).collect(),
                     columns: v
                         .get("columns")
                         .and_then(Json::as_array)
@@ -3176,6 +3238,10 @@ mod tests {
                         ColumnDef { visible: false, sortable: false, ..ColumnDef::new("x", "X", ColumnType::Text) },
                         ColumnDef::new("size", "Size", ColumnType::Size),
                     ],
+                    package: None,
+                    contribution: None,
+                    roles: Vec::new(),
+                    actions: Vec::new(),
                 }),
             },
             Response::Items { id: 1, items: vec![entry("a\nb", Kind::File), entry("dir", Kind::Dir)] },
@@ -3509,6 +3575,10 @@ mod tests {
                 ColumnDef::new("size", "Size", ColumnType::Size),
                 ColumnDef::new("modified", "Modified", ColumnType::DateTime),
             ],
+            package: None,
+            contribution: None,
+            roles: Vec::new(),
+            actions: Vec::new(),
         };
         assert_eq!(info.value_slots(), vec![None, None, None, Some(0), Some(1)]);
     }
