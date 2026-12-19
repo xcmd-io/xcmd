@@ -2459,8 +2459,10 @@ fn column_settings_edit_any_plugin_by_id() {
     let ids: Vec<&str> = plugins.iter().map(|(id, ..)| id.as_str()).collect();
     // S3 and SFTP aren't installed here: not offered. The Bookmarks
     // location's columns are the app's: always.
-    assert_eq!(ids, ["local.files", "archives.zip", "xcmd.bookmarks"]);
-    assert_eq!(plugins[1].2, None, "ZIP's columns are known without an archive");
+    // The archive plugins (here gzip, TAR and ZIP), each started without an
+    // archive only once its columns are asked for.
+    assert_eq!(ids, ["local.files", "archives.gz", "archives.tar", "archives.zip", "xcmd.bookmarks"]);
+    assert_eq!(plugins[3].2, None, "ZIP's columns are known without an archive");
 
     // ZIP, with no archive open.
     app.settings_columns_action(&ctx, ColumnsAction::Plugin("archives.zip".into()));
@@ -2669,7 +2671,7 @@ fn disabled_plugins_are_not_offered() {
 
     // Settings → Columns: not S3 (though it runs here) nor ZIP...
     let ids = |app: &XcmdApp| app.column_plugins().into_iter().map(|(id, ..)| id).collect::<Vec<_>>();
-    assert_eq!(ids(&app), ["local.files", "xcmd.bookmarks"]);
+    assert_eq!(ids(&app), ["local.files", "archives.gz", "archives.tar", "xcmd.bookmarks"]);
     // ...unless the setting shows it (its tab is active): saying why.
     app.active = 1;
     let plugins = app.column_plugins();

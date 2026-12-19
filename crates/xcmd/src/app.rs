@@ -154,28 +154,10 @@ impl PluginSlots {
     }
 }
 
-/// The packages built into xcmd: Local files, and the archive providers,
-/// run by xcmd itself.
+/// The packages built into xcmd: Local files, run by xcmd itself. Every
+/// other plugin (archives too) is a package of its own.
 pub fn built_in_packages() -> Vec<(xcmd_protocol::manifest::Manifest, Vec<(String, Launch)>)> {
-    use xcmd_protocol::manifest::{Contribution, Executable, Kind, Manifest};
-    let providers = [
-        ("zip", xcmd_plugin_zip::plugin_info()),
-        ("tar", xcmd_plugin_tar::plugin_info()),
-        ("gz", xcmd_plugin_gz::plugin_info()),
-        ("xz", xcmd_plugin_xz::plugin_info()),
-        ("7z", xcmd_plugin_7z::plugin_info()),
-        ("rar", xcmd_plugin_rar::plugin_info()),
-    ];
-    let mut archives = Manifest::parse(r#"{"manifest":1,"id":"archives","name":"Archives",
-        "description":"Browse, edit and create archives"}"#).expect("built-in manifest");
-    let mut launches = Vec::new();
-    for (id, info) in providers {
-        let mut exe = Executable::from_hello(&info);
-        exe.path = "xcmd".into();
-        archives.contributions.push(Contribution { id: id.into(), kind: Kind::Executable(exe) });
-        launches.push((id.to_owned(), Launch::BuiltIn(vec!["--plugin".into(), id.into()])));
-    }
-    vec![xcmd_core::registry::local_package(), (archives, launches)]
+    vec![xcmd_core::registry::local_package()]
 }
 
 /// Cache key: (plugin index, path in that plugin's path space).
@@ -1431,15 +1413,15 @@ impl XcmdApp {
     }
 
     /// Plugin `key`'s description: as a plugin with that id that is running
-    /// answered `hello`, or, for ZIP, as its built-in description says (no
-    /// archive needs to be open). None if neither.
+    /// answered `hello`, or, for an archive plugin, as it answered when
+    /// asked without an archive. None if neither.
     fn plugin_info_by_key(&self, key: &str) -> Option<std::borrow::Cow<'_, xcmd_protocol::PluginInfo>> {
         use std::borrow::Cow;
         let running = (0..self.hosts.len().min(self.plugin_keys.len()))
             .find_map(|j| if self.plugin_keys[j] == key { self.hosts[j].as_ref() } else { None });
         match running {
             Some(host) => Some(Cow::Borrowed(&host.info)),
-            None if key == "archives.zip" => Some(Cow::Owned(xcmd_plugin_zip::plugin_info())),
+            None if crate::containers::is_container_key(key) => crate::containers::describe(key).map(|info| Cow::Owned((*info).clone())),
             None if key == BOOKMARKS_KEY => Some(Cow::Owned(bookmarks_info())),
             None => None,
         }
@@ -1478,7 +1460,9 @@ impl XcmdApp {
         match running {
             Some(host) => host.info.name.clone(),
             None if key == BOOKMARKS_KEY => "Bookmarks".into(),
-            None if key == "archives.zip" => xcmd_plugin_zip::plugin_info().name,
+            None if crate::containers::is_container_key(key) => crate::containers::keys_and_names().into_iter()
+                .find_map(|(k, name)| (k == key).then_some(name))
+                .unwrap_or_else(|| crate::containers::bundled_name(key)),
             None => self.plugin_exe(key).and_then(|e| e.name.clone()).unwrap_or_else(|| key.to_owned()),
         }
     }

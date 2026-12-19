@@ -282,6 +282,32 @@ fn choose_creator<'a>(providers: &'a [Provider], name: &str) -> io::Result<&'a P
     }
 }
 
+static DESCRIBED: Mutex<Vec<(String, Arc<PluginInfo>)>> = Mutex::new(Vec::new());
+
+/// What archive plugin `key` says about itself in `hello` (its columns,
+/// for Settings → Columns): it is started once, without an archive, as
+/// the protocol allows, when the user asks for them; then kept.
+pub fn describe(key: &str) -> Option<Arc<PluginInfo>> {
+    if let Some(known) = DESCRIBED.lock().ok()?.iter().find(|(k, _)| k == key) {
+        return Some(known.1.clone());
+    }
+    let entry = registry().entry(key)?.clone();
+    let rules = entry.exe.container.clone()?;
+    let provider = Provider { key: key.to_owned(), launch: entry.launch, rules, version: None, name: String::new(), read_only: None };
+    let host = xcmd_core::host::PluginHost::spawn(provider.command().ok()?, Arc::new(|| {})).ok()?;
+    let info = Arc::new(host.info.clone());
+    observe(key, &info);
+    if let Ok(mut known) = DESCRIBED.lock() {
+        known.push((key.to_owned(), info.clone()));
+    }
+    Some(info)
+}
+
+/// The archive plugins (not turned off), by key and name.
+pub fn keys_and_names() -> Vec<(String, String)> {
+    inspected().map(|found| found.iter().filter_map(|i| Some((i.key.clone(), i.result.as_ref().ok()?.name.clone()))).collect()).unwrap_or_default()
+}
+
 /// Does an archive plugin (not turned off) open files named `name`, by
 /// their extension?
 pub fn opens_name(name: &str) -> bool {

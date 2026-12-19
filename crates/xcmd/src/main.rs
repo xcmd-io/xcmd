@@ -65,8 +65,8 @@ fn app_icon() -> egui::IconData {
 
 fn main() -> Result<(), eframe::Error> {
     // `xcmd --plugin local` turns this executable into the local file system
-    // plugin process. The app uses this when the standalone
-    // `xcmd-plugin-local` executable is not installed next to it.
+    // plugin process, the one plugin built in. The app uses this when the
+    // standalone `xcmd-plugin-local` executable is not next to it.
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if args.get(1).is_some_and(|arg| arg == "--xcmd-update-helper") {
         let relaunch = args.get(4).is_none_or(|arg| arg != updater::NO_RELAUNCH);
@@ -84,29 +84,6 @@ fn main() -> Result<(), eframe::Error> {
     if args.get(1).is_some_and(|arg| arg == "--plugin") {
         match args.get(2).and_then(|arg| arg.to_str()) {
             Some("local") => xcmd_plugin_local::run(),
-            Some(plugin @ ("zip" | "tar" | "gz" | "xz" | "7z" | "rar")) => {
-                let snapshot = match &args[3..] {
-                    [] => None,
-                    [path] => Some(std::path::Path::new(path)),
-                    _ => {
-                        eprintln!("xcmd: container plugin accepts at most one snapshot path");
-                        std::process::exit(1);
-                    }
-                };
-                let result = match plugin {
-                    "zip" => xcmd_plugin_zip::run(snapshot),
-                    "tar" => xcmd_plugin_tar::run(snapshot),
-                    "gz" => xcmd_plugin_gz::run(snapshot),
-                    "xz" => xcmd_plugin_xz::run(snapshot),
-                    "7z" => xcmd_plugin_7z::run(snapshot),
-                    "rar" => xcmd_plugin_rar::run(snapshot),
-                    _ => unreachable!(),
-                };
-                if let Err(error) = result {
-                    eprintln!("xcmd: {plugin} plugin failed: {error}");
-                    std::process::exit(1);
-                }
-            }
             other => eprintln!("xcmd: unknown built-in plugin {other:?}"),
         }
         return Ok(());

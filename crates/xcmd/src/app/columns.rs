@@ -99,8 +99,9 @@ impl XcmdApp {
         }
     }
 
-    /// Every plugin the Columns setting offers: the file systems and ZIP,
-    /// then others with column settings saved; each with its name and why
+    /// Every plugin the Columns setting offers: the file systems and the
+    /// archive plugins, then others with column settings saved; each with
+    /// its name and why
     /// its columns aren't known, if they aren't. A plugin that isn't
     /// installed is left out, unless it has column settings saved or the
     /// setting shows it; one turned off in Settings → Plugins, unless the
@@ -108,7 +109,7 @@ impl XcmdApp {
     pub(super) fn column_plugins(&self) -> Vec<(String, String, Option<String>, crate::tabs::RootIcon)> {
         let shown = self.settings_columns_target().0;
         let mut keys: Vec<String> = self.file_systems.iter().map(|&j| self.plugin_keys[j].clone()).collect();
-        keys.push("archives.zip".into());
+        keys.extend(crate::containers::keys_and_names().into_iter().map(|(k, _)| k));
         for key in self.plugin_keys.iter().chain(self.settings.columns.keys()) {
             if !key.is_empty() && key != UNKNOWN_KEY && !keys.contains(key) {
                 keys.push(key.clone());
@@ -117,7 +118,10 @@ impl XcmdApp {
         keys.into_iter()
             .map(|key| {
                 let off = self.plugin_disabled(&key);
-                let why = (off || self.declared_columns(&key).is_none()).then(|| {
+                // An archive plugin's columns are known when asked (it is
+                // started then, without an archive): not to list it.
+                let known = crate::containers::is_container_key(&key) || self.declared_columns(&key).is_some();
+                let why = (off || !known).then(|| {
                     if off {
                         return "is disabled in Settings → Plugins".to_owned();
                     }
