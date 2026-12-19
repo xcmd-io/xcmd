@@ -1084,10 +1084,13 @@ impl XcmdApp {
         let slots = PluginSlots::from_registry(&registry);
         let mut hosts: Vec<Option<PluginHost>> = (0..slots.keys.len()).map(|_| None).collect();
         let mut errors: Vec<Option<String>> = vec![None; slots.keys.len()];
+        // Local files now; another file system when first needed (a tab
+        // of it, the drive menu, going there), except those of saved tabs.
+        let in_tabs: HashSet<&str> = settings.tabs.iter().flatten().map(|t| t.plugin.as_str()).collect();
         for &slot in &slots.file_systems {
             let key = &slots.keys[slot];
             // Not the ones turned off in Settings → Plugins.
-            if slot != LOCAL && plugin_disabled_in(&settings, key) {
+            if slot != LOCAL && (plugin_disabled_in(&settings, key) || !in_tabs.contains(key.as_str())) {
                 continue;
             }
             let Some(entry) = registry.entry(key) else {
@@ -1739,7 +1742,23 @@ impl XcmdApp {
         self.navigate_plugin(idx, tab, plugin, path, base, select);
     }
 
+    /// Starts file system `plugin` if it isn't running yet and nothing
+    /// keeps it from it (turned off, or it failed); whether it runs.
+    fn ensure_started(&mut self, plugin: usize) -> bool {
+        if self.hosts.get(plugin).is_some_and(Option::is_some) {
+            return true;
+        }
+        let startable = self.file_systems.contains(&plugin)
+            && self.plugin_errors[plugin].is_none()
+            && !self.plugin_disabled(&self.plugin_keys[plugin]);
+        if startable {
+            self.restart_plugin(plugin);
+        }
+        self.hosts.get(plugin).is_some_and(Option::is_some)
+    }
+
     fn navigate_plugin(&mut self, idx: usize, tab: usize, plugin: usize, path: String, base: Option<String>, select: Option<String>) {
+        self.ensure_started(plugin);
         // Going anywhere else in a compared tab ends compare mode (reading
         // its folder again doesn't).
         if !self.compare_nav && self.compared(self.sides[idx].tabs[tab].uid) {
@@ -1973,6 +1992,7 @@ impl XcmdApp {
         switch_to: bool,
         at_end: bool,
     ) {
+        self.ensure_started(plugin);
         let Some(info) = self.plugin_info(plugin) else {
             self.toast(format!("{} plugin is not available", self.plugin_keys[plugin]));
             return;
@@ -2422,6 +2442,8 @@ impl XcmdApp {
             self.drives.in_bookmarks();
         }
         for plugin in self.file_systems.clone() {
+            // Opening the menu asks every file system for its places.
+            self.ensure_started(plugin);
             if let Some(host) = &self.hosts[plugin] {
                 if !host.info.supports(op::ROOTS) {
                     continue;

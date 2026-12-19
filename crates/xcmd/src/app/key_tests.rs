@@ -5473,3 +5473,38 @@ fn f3_on_a_cell_opens_it_in_a_viewer_window_and_the_app_goes_on() {
     }
     assert_eq!(app.viewers.len(), 2);
 }
+
+#[test]
+fn file_systems_take_slots_around_the_apps_own_places() {
+    use xcmd_core::registry::{Entry, Origin, Package, Registry};
+    use xcmd_protocol::manifest::{Executable, Manifest};
+    let exe = |roles: &[&str], name: &str| Executable {
+        roles: roles.iter().map(|r| (*r).into()).collect(),
+        name: Some(name.into()),
+        ..Default::default()
+    };
+    let entry = |key: &str, exe: Executable| Entry {
+        key: key.into(), package: 0, exe, launch: Launch::BuiltIn(Vec::new()), origin: Origin::Loose,
+    };
+    let manifest = Manifest::parse(r#"{"manifest":1,"id":"x"}"#).unwrap();
+    let registry = Registry {
+        packages: vec![Package { manifest, dir: None, origin: Origin::Loose }],
+        entries: vec![
+            entry("archives.zip", exe(&["container"], "ZIP")),
+            entry("ftp.files", exe(&["filesystem"], "FTP")),
+            entry("local.files", exe(&["filesystem"], "Local files")),
+            entry("mssql.servers", exe(&["filesystem"], "SQL Server")),
+            entry("s3.files", exe(&["filesystem"], "S3")),
+            entry("sftp.files", exe(&["filesystem"], "SFTP")),
+        ],
+        ..Default::default()
+    };
+    let slots = PluginSlots::from_registry(&registry);
+    assert_eq!(slots.file_systems, [LOCAL, 1, 3, 5, 6]);
+    assert_eq!(slots.keys, ["local.files", "ftp.files", UNKNOWN_KEY, "mssql.servers", BOOKMARKS_KEY, "s3.files", "sftp.files"]);
+    assert_eq!(slots.exes[6].as_ref().and_then(|e| e.name.as_deref()), Some("SFTP"));
+    let settings = Settings { disabled_plugins: vec!["sftp".into(), "archives.rar".into()], ..Settings::default() };
+    assert!(plugin_disabled_in(&settings, "sftp.files"), "the whole package");
+    assert!(plugin_disabled_in(&settings, "archives.rar"));
+    assert!(!plugin_disabled_in(&settings, "archives.zip"));
+}
