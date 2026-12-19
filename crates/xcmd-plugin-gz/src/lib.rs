@@ -14,8 +14,6 @@ struct Gzip {
 
 impl Codec for Gzip {
     const NAME: &'static str = "Gzip stream";
-    const EXTENSIONS: &'static [&'static str] = &["gz", "tgz"];
-    const PREFIX: &'static str = "1f8b";
     const SINGLE: &'static str = "gz";
 
     fn named_tar(name: &str) -> bool {

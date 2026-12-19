@@ -126,6 +126,18 @@ pub struct Theme {
     pub path: String,
 }
 
+/// The `match` and `create` of container contribution `id` of the
+/// manifest `json`: a provider answers `hello` with what its package's
+/// manifest says, so the rules are written once. Panics if they aren't
+/// there (the manifest is part of the provider's source).
+pub fn container_rules(json: &str, id: &str) -> ContainerRules {
+    let manifest = Manifest::parse(json).expect("the package's plugin.json");
+    match manifest.contribution(id).map(|c| &c.kind) {
+        Some(Kind::Executable(Executable { container: Some(rules), .. })) => rules.clone(),
+        _ => panic!("no container rules for {id:?} in the package's plugin.json"),
+    }
+}
+
 /// Can `id` be a package or contribution id?
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty()

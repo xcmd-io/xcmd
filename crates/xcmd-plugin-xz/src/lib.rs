@@ -11,8 +11,6 @@ struct Xz;
 
 impl Codec for Xz {
     const NAME: &'static str = "XZ stream";
-    const EXTENSIONS: &'static [&'static str] = &["xz", "txz"];
-    const PREFIX: &'static str = "fd377a585a00";
     const SINGLE: &'static str = "xz";
 
     fn named_tar(name: &str) -> bool {

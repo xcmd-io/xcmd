@@ -1,0 +1,19 @@
+{
+  "manifest": 1,
+  "id": "s3",
+  "name": "Amazon S3",
+  "description": "Buckets and objects of Amazon S3 and compatible services",
+  "contributes": [
+    {
+      "type": "executable",
+      "id": "files",
+      "path": "bin/xcmd-plugin-s3",
+      "roles": [
+        "filesystem"
+      ],
+      "name": "Amazon S3",
+      "root_name": "AWS S3",
+      "root_icon": "bucket"
+    }
+  ]
+}

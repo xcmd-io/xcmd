@@ -1,0 +1,26 @@
+{
+  "manifest": 1,
+  "id": "mssql",
+  "name": "SQL Server",
+  "description": "Databases, tables and a SQL console for Microsoft SQL Server",
+  "contributes": [
+    {
+      "type": "executable",
+      "id": "servers",
+      "path": "bin/xcmd-plugin-mssql",
+      "roles": [
+        "filesystem"
+      ],
+      "name": "SQL Server",
+      "root_name": "SQL Server",
+      "root_icon": "database",
+      "actions": [
+        {
+          "id": "new-connection",
+          "title": "New SQL Server connection…",
+          "palette": true
+        }
+      ]
+    }
+  ]
+}

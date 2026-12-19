@@ -2,9 +2,12 @@ use rawzip::ReaderAt;
 use std::io::{self, Cursor, Seek, SeekFrom, Write};
 use std::path::Path;
 use xcmd_container::{ArchiveEntry, ContainerArchive, EditPlan, EditableArchive, Output, Source, Staging};
-use xcmd_protocol::{level, op, ColumnDef, ColumnType, NameRules, PluginInfo, PROTOCOL_VERSION};
+use xcmd_protocol::{op, ColumnDef, ColumnType, NameRules, PluginInfo, PROTOCOL_VERSION};
 
 use crate::Archive;
+
+/// The archives package's manifest: what this provider opens and creates.
+const ARCHIVES: &str = include_str!("../../../packages/archives/plugin.json");
 
 pub fn info() -> PluginInfo {
     PluginInfo {
@@ -27,27 +30,7 @@ pub fn info() -> PluginInfo {
         ops: vec![op::READ.into(), op::CONTAINER_REWRITE.into(), op::PROPS.into(), op::CONTAINER_META.into()],
         names: NameRules::basic("/"),
         local: false,
-        container: Some(xcmd_protocol::ContainerRules {
-            extensions: ["zip", "jar", "war", "ear", "apk", "aab", "cbz", "xpi"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-            signatures: ["504b0304", "504b0506"]
-                .into_iter()
-                .map(|bytes| xcmd_protocol::ContainerSignature {
-                    offset: 0,
-                    bytes: bytes.into(),
-                })
-                .collect(),
-            create: Some(xcmd_protocol::ContainerCreate {
-                extensions: vec!["zip".into()],
-                levels: [level::STORE, level::FAST, level::NORMAL, level::BEST]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect(),
-                one_file: Vec::new(),
-            }),
-        }),
+        container: Some(xcmd_protocol::manifest::container_rules(ARCHIVES, "zip")),
         package: Some("archives".into()),
         contribution: Some("zip".into()),
         roles: vec!["container".into()],

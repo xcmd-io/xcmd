@@ -1,4 +1,5 @@
 mod app;
+mod package;
 mod ui;
 
 use std::io::{self, IsTerminal};
@@ -42,8 +43,11 @@ fn main() -> io::Result<()> {
         xcmd_plugin_local::run();
         return Ok(());
     }
+    if args.first().is_some_and(|a| a == "plugin") {
+        return package::run(&args[1..]).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e));
+    }
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
-        println!("xcmd-cli: terminal interface for Cross Commander\n\nUsage: xcmd-cli\n\nTab switches panels; F9 or Alt+F1/F2 opens places; F10 quits.");
+        println!("xcmd-cli: terminal interface for Cross Commander\n\nUsage: xcmd-cli\n       xcmd-cli plugin check|package … (plugin packages; see `xcmd-cli plugin`)\n\nTab switches panels; F9 or Alt+F1/F2 opens places; F10 quits.");
         return Ok(());
     }
     if !args.is_empty() {

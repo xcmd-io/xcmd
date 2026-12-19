@@ -5,11 +5,14 @@ use xcmd_container::{
     ArchiveEntry, ContainerArchive, EditPlan, EditableArchive, Output, Staging,
 };
 use xcmd_protocol::{
-    op, ColumnDef, ColumnType, ContainerCreate, ContainerRules, ContainerSignature, NameRules, PluginInfo,
+    op, ColumnDef, ColumnType, NameRules, PluginInfo,
     PROTOCOL_VERSION,
 };
 
 use crate::{Archive, Entry};
+
+/// The archives package's manifest: what this provider opens and creates.
+const ARCHIVES: &str = include_str!("../../../packages/archives/plugin.json");
 
 pub fn info() -> PluginInfo {
     PluginInfo {
@@ -32,22 +35,7 @@ pub fn info() -> PluginInfo {
         ops: vec![op::READ.into(), op::CONTAINER_REWRITE.into(), op::PROPS.into(), op::CONTAINER_META.into()],
         names: NameRules::basic("/"),
         local: false,
-        container: Some(ContainerRules {
-            extensions: vec!["tar".into()],
-            signatures: ["757374617200", "757374617220"]
-                .into_iter()
-                .map(|bytes| ContainerSignature {
-                    offset: 257,
-                    bytes: bytes.into(),
-                })
-                .collect(),
-            create: Some(ContainerCreate {
-                extensions: vec!["tar".into()],
-                // Not compressed: no levels.
-                levels: Vec::new(),
-                one_file: Vec::new(),
-            }),
-        }),
+        container: Some(xcmd_protocol::manifest::container_rules(ARCHIVES, "tar")),
         package: Some("archives".into()),
         contribution: Some("tar".into()),
         roles: vec!["container".into()],

@@ -1,0 +1,26 @@
+{
+  "manifest": 1,
+  "id": "sftp",
+  "name": "SFTP",
+  "description": "Files on SSH servers, with terminals",
+  "contributes": [
+    {
+      "type": "executable",
+      "id": "files",
+      "path": "bin/xcmd-plugin-sftp",
+      "roles": [
+        "filesystem"
+      ],
+      "name": "SFTP",
+      "root_name": "SFTP",
+      "root_icon": "terminal",
+      "actions": [
+        {
+          "id": "new-connection",
+          "title": "New SFTP connection…",
+          "palette": true
+        }
+      ]
+    }
+  ]
+}

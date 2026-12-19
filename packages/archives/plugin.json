@@ -1,0 +1,190 @@
+{
+  "manifest": 1,
+  "id": "archives",
+  "name": "Archives",
+  "description": "Browse, edit and create ZIP, TAR, gzip, XZ, 7z and RAR archives",
+  "contributes": [
+    {
+      "type": "executable",
+      "id": "zip",
+      "path": "bin/xcmd-plugin-zip",
+      "roles": [
+        "container"
+      ],
+      "name": "ZIP archive",
+      "match": {
+        "extensions": [
+          "zip",
+          "jar",
+          "war",
+          "ear",
+          "apk",
+          "aab",
+          "cbz",
+          "xpi"
+        ],
+        "signatures": [
+          {
+            "bytes": "504b0304"
+          },
+          {
+            "bytes": "504b0506"
+          }
+        ]
+      },
+      "create": {
+        "extensions": [
+          "zip"
+        ],
+        "levels": [
+          "store",
+          "fast",
+          "normal",
+          "best"
+        ]
+      }
+    },
+    {
+      "type": "executable",
+      "id": "tar",
+      "path": "bin/xcmd-plugin-tar",
+      "roles": [
+        "container"
+      ],
+      "name": "TAR archive",
+      "match": {
+        "extensions": [
+          "tar"
+        ],
+        "signatures": [
+          {
+            "offset": 257,
+            "bytes": "757374617200"
+          },
+          {
+            "offset": 257,
+            "bytes": "757374617220"
+          }
+        ]
+      },
+      "create": {
+        "extensions": [
+          "tar"
+        ],
+        "levels": []
+      }
+    },
+    {
+      "type": "executable",
+      "id": "gz",
+      "path": "bin/xcmd-plugin-gz",
+      "roles": [
+        "container"
+      ],
+      "name": "Gzip stream",
+      "match": {
+        "extensions": [
+          "gz",
+          "tgz"
+        ],
+        "signatures": [
+          {
+            "bytes": "1f8b"
+          }
+        ]
+      },
+      "create": {
+        "extensions": [
+          "tar.gz",
+          "gz"
+        ],
+        "levels": [
+          "fast",
+          "normal",
+          "best"
+        ],
+        "one_file": [
+          "gz"
+        ]
+      }
+    },
+    {
+      "type": "executable",
+      "id": "xz",
+      "path": "bin/xcmd-plugin-xz",
+      "roles": [
+        "container"
+      ],
+      "name": "XZ stream",
+      "match": {
+        "extensions": [
+          "xz",
+          "txz"
+        ],
+        "signatures": [
+          {
+            "bytes": "fd377a585a00"
+          }
+        ]
+      },
+      "create": {
+        "extensions": [
+          "tar.xz",
+          "xz"
+        ],
+        "levels": [
+          "fast",
+          "normal",
+          "best"
+        ],
+        "one_file": [
+          "xz"
+        ]
+      }
+    },
+    {
+      "type": "executable",
+      "id": "7z",
+      "path": "bin/xcmd-plugin-7z",
+      "roles": [
+        "container"
+      ],
+      "name": "7z archive",
+      "match": {
+        "extensions": [
+          "7z"
+        ],
+        "signatures": [
+          {
+            "bytes": "377abcaf271c"
+          }
+        ]
+      }
+    },
+    {
+      "type": "executable",
+      "id": "rar",
+      "path": "bin/xcmd-plugin-rar",
+      "roles": [
+        "container"
+      ],
+      "name": "RAR archive",
+      "match": {
+        "extensions": [
+          "rar"
+        ],
+        "signatures": [
+          {
+            "bytes": "52457e5e"
+          },
+          {
+            "bytes": "526172211a0700"
+          },
+          {
+            "bytes": "526172211a070100"
+          }
+        ]
+      }
+    }
+  ]
+}

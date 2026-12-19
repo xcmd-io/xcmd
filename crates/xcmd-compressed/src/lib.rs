@@ -8,16 +8,15 @@ use xcmd_container::{
     ArchiveEntry, ContainerArchive, EditPlan, EditableArchive, Origin, Output, Source, Staging,
 };
 use xcmd_protocol::{
-    level, op, ColumnDef, ColumnType, ContainerCreate, ContainerRules, ContainerSignature,
-    NameRules, PluginInfo, PROTOCOL_VERSION,
+    level, op, ColumnDef, ColumnType, NameRules, PluginInfo, PROTOCOL_VERSION,
 };
 
 pub trait Codec: Send + Sync + 'static {
     const NAME: &'static str;
-    const EXTENSIONS: &'static [&'static str];
-    const PREFIX: &'static str;
     /// The extension of a stream of one file (`gz`); `tar.` before it is a
-    /// TAR in such a stream. Both are created (`container.create`).
+    /// TAR in such a stream. Both are created (`container.create`). Also
+    /// the provider's contribution id in the archives package, whose
+    /// manifest says what it opens.
     const SINGLE: &'static str;
 
     fn named_tar(name: &str) -> bool;
@@ -79,6 +78,10 @@ struct Archive<C> {
 pub use xcmd_protocol::PluginInfo as ProviderInfo;
 
 /// What a codec's provider says in `hello`.
+/// The archives package's manifest: what the gzip and XZ providers open
+/// and create (`SINGLE` is their contribution id).
+const ARCHIVES: &str = include_str!("../../../packages/archives/plugin.json");
+
 pub fn info<C: Codec>() -> PluginInfo {
     PluginInfo {
         props: xcmd_container::props_decls(true, true, false),
@@ -100,18 +103,7 @@ pub fn info<C: Codec>() -> PluginInfo {
         ops: vec![op::READ.into(), op::CONTAINER_REWRITE.into(), op::PROPS.into(), op::CONTAINER_META.into()],
         names: NameRules::basic("/"),
         local: false,
-        container: Some(ContainerRules {
-            extensions: C::EXTENSIONS
-                .iter()
-                .map(|value| (*value).to_owned())
-                .collect(),
-            signatures: vec![ContainerSignature { offset: 0, bytes: C::PREFIX.into() }],
-            create: Some(ContainerCreate {
-                extensions: vec![format!("tar.{}", C::SINGLE), C::SINGLE.into()],
-                levels: [level::FAST, level::NORMAL, level::BEST].into_iter().map(str::to_owned).collect(),
-                one_file: vec![C::SINGLE.into()],
-            }),
-        }),
+        container: Some(xcmd_protocol::manifest::container_rules(ARCHIVES, C::SINGLE)),
         package: Some("archives".into()),
         contribution: Some(C::SINGLE.into()),
         roles: vec!["container".into()],
