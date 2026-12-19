@@ -1,3 +1,8 @@
+//! The archive providers run by xcmd-core's host: from a snapshot, and
+//! from ranges of a file inside another archive (`XCMD-RANGE-1`). The
+//! providers are packages of their own, not part of xcmd; here the test
+//! binary plays them (see [`provider_fixture`]).
+
 use std::io::Write;
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -8,16 +13,45 @@ use xcmd_core::host::PluginHost;
 use xcmd_core::view::source::{ByteSource, PluginFile};
 use xcmd_protocol::{Request, Response};
 
+/// The test binary, started as archive provider `name` (with the snapshot
+/// the host appends after `--`, or none for ranges).
+fn provider(name: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "provider_fixture", "--nocapture", "--"]);
+    command.env("XCMD_PROVIDER_FIXTURE", name);
+    command
+}
+
+/// Not a test of its own: [`provider`] runs it as a provider process.
 #[test]
-fn embedded_rar_provider_reads_snapshot() {
+fn provider_fixture() {
+    let Ok(name) = std::env::var("XCMD_PROVIDER_FIXTURE") else { return };
+    let mut args = std::env::args_os().skip_while(|arg| arg != "--");
+    args.next();
+    let snapshot = args.next().map(std::path::PathBuf::from);
+    let snapshot = snapshot.as_deref();
+    let result = match name.as_str() {
+        "zip" => xcmd_plugin_zip::run(snapshot),
+        "tar" => xcmd_plugin_tar::run(snapshot),
+        "gz" => xcmd_plugin_gz::run(snapshot),
+        "xz" => xcmd_plugin_xz::run(snapshot),
+        "7z" => xcmd_plugin_7z::run(snapshot),
+        "rar" => xcmd_plugin_rar::run(snapshot),
+        other => panic!("no provider {other:?}"),
+    };
+    result.unwrap();
+    std::process::exit(0);
+}
+
+#[test]
+fn provider_rar_provider_reads_snapshot() {
     let bytes = include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../xcmd-plugin-rar/tests/fixtures/test_read_format_rar5_stored.rar"
     ));
     let mut snapshot = tempfile::NamedTempFile::new().unwrap();
     snapshot.write_all(bytes).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_xcmd"));
-    command.args(["--plugin", "rar"]);
+    let mut command = provider("rar");
     let host =
         Arc::new(PluginHost::spawn_with_snapshot(command, snapshot, Arc::new(|| {})).unwrap());
     let mut file = PluginFile::open(
@@ -32,7 +66,7 @@ fn embedded_rar_provider_reads_snapshot() {
 }
 
 #[test]
-fn embedded_7z_provider_reads_snapshot() {
+fn provider_7z_provider_reads_snapshot() {
     let mut snapshot = tempfile::NamedTempFile::new().unwrap();
     {
         let mut writer = sevenz_rust2::ArchiveWriter::new(&mut snapshot).unwrap();
@@ -45,8 +79,7 @@ fn embedded_7z_provider_reads_snapshot() {
             .unwrap();
         writer.finish().unwrap();
     }
-    let mut command = Command::new(env!("CARGO_BIN_EXE_xcmd"));
-    command.args(["--plugin", "7z"]);
+    let mut command = provider("7z");
     let host =
         Arc::new(PluginHost::spawn_with_snapshot(command, snapshot, Arc::new(|| {})).unwrap());
     let mut file =
@@ -57,7 +90,7 @@ fn embedded_7z_provider_reads_snapshot() {
 }
 
 #[test]
-fn embedded_zip_provider_lists_snapshot_contents() {
+fn provider_zip_provider_lists_snapshot_contents() {
     let mut snapshot = tempfile::NamedTempFile::new().unwrap();
     {
         let mut archive = rawzip::ZipArchiveWriter::new(&mut snapshot);
@@ -70,8 +103,7 @@ fn embedded_zip_provider_lists_snapshot_contents() {
     }
 
     snapshot.flush().unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_xcmd"));
-    command.args(["--plugin", "zip"]);
+    let mut command = provider("zip");
     let host =
         Arc::new(PluginHost::spawn_with_snapshot(command, snapshot, Arc::new(|| {})).unwrap());
     let id = host.next_id();
@@ -97,7 +129,7 @@ fn embedded_zip_provider_lists_snapshot_contents() {
 }
 
 #[test]
-fn embedded_zip_provider_reads_nested_ranges() {
+fn provider_zip_provider_reads_nested_ranges() {
     let mut inner = Vec::new();
     {
         let mut archive = rawzip::ZipArchiveWriter::new(&mut inner);
@@ -120,14 +152,12 @@ fn embedded_zip_provider_reads_nested_ranges() {
         archive.finish().unwrap();
     }
     outer.flush().unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_xcmd"));
-    command.args(["--plugin", "zip"]);
+    let mut command = provider("zip");
     let parent =
         Arc::new(PluginHost::spawn_with_snapshot(command, outer, Arc::new(|| {})).unwrap());
     let cancelled = Arc::new(AtomicBool::new(false));
     let source = PluginFile::open(parent, "/inner.zip".into(), cancelled.clone()).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_xcmd"));
-    command.args(["--plugin", "zip"]);
+    let mut command = provider("zip");
     let child = Arc::new(
         PluginHost::spawn_with_ranges(command, source, cancelled, Arc::new(|| {})).unwrap(),
     );
@@ -139,7 +169,7 @@ fn embedded_zip_provider_reads_nested_ranges() {
 }
 
 #[test]
-fn embedded_tar_and_compression_providers_work_without_standalone_binaries() {
+fn provider_tar_and_compression_providers_read_snapshots() {
     let mut tar_bytes = Vec::new();
     {
         let mut archive = tar::Builder::new(&mut tar_bytes);
@@ -159,17 +189,15 @@ fn embedded_tar_and_compression_providers_work_without_standalone_binaries() {
         lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(3)).unwrap();
     xz.write_all(&tar_bytes).unwrap();
     let compressed_xz = xz.finish().unwrap();
-    for (provider, name, bytes) in [
+    for (id, name, bytes) in [
         ("tar", "test.tar", tar_bytes),
         ("gz", "test.tar.gz", compressed),
         ("xz", "test.tar.xz", compressed_xz),
     ] {
         let mut snapshot = tempfile::NamedTempFile::new().unwrap();
         snapshot.write_all(&bytes).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_xcmd"));
-        command
-            .args(["--plugin", provider])
-            .env("XCMD_CONTAINER_NAME", name);
+        let mut command = provider(id);
+        command.env("XCMD_CONTAINER_NAME", name);
         let host =
             Arc::new(PluginHost::spawn_with_snapshot(command, snapshot, Arc::new(|| {})).unwrap());
         let mut file =
@@ -181,7 +209,7 @@ fn embedded_tar_and_compression_providers_work_without_standalone_binaries() {
 }
 
 #[test]
-fn embedded_xz_mounts_from_gzip_ranges() {
+fn provider_xz_mounts_from_gzip_ranges() {
     let mut tar_bytes = Vec::new();
     {
         let mut archive = tar::Builder::new(&mut tar_bytes);
@@ -200,18 +228,14 @@ fn embedded_xz_mounts_from_gzip_ranges() {
     gzip.write_all(&xz.finish().unwrap()).unwrap();
     let mut snapshot = tempfile::NamedTempFile::new().unwrap();
     snapshot.write_all(&gzip.finish().unwrap()).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_xcmd"));
-    command
-        .args(["--plugin", "gz"])
-        .env("XCMD_CONTAINER_NAME", "inner.tar.xz.gz");
+    let mut command = provider("gz");
+    command.env("XCMD_CONTAINER_NAME", "inner.tar.xz.gz");
     let parent =
         Arc::new(PluginHost::spawn_with_snapshot(command, snapshot, Arc::new(|| {})).unwrap());
     let cancelled = Arc::new(AtomicBool::new(false));
     let source = PluginFile::open(parent, "/inner.tar.xz".into(), cancelled.clone()).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_xcmd"));
-    command
-        .args(["--plugin", "xz"])
-        .env("XCMD_CONTAINER_NAME", "inner.tar.xz");
+    let mut command = provider("xz");
+    command.env("XCMD_CONTAINER_NAME", "inner.tar.xz");
     let child = Arc::new(
         PluginHost::spawn_with_ranges(command, source, cancelled, Arc::new(|| {})).unwrap(),
     );
