@@ -335,6 +335,9 @@ pub struct Found {
 pub struct Archives {
     /// Is a file of this name an archive?
     pub is_archive: fn(&str) -> bool,
+    /// Is a file of this name an archive only a plugin that isn't installed
+    /// opens? Such ones are skipped, and counted ([`Stats::skipped_archives`]).
+    pub skipped: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     /// Starts a provider for archive `path` of plugin `source`; the flag is
     /// set when the search stops.
     #[allow(clippy::type_complexity)]
@@ -384,6 +387,8 @@ pub struct Stats {
     pub current: String,
     /// Folders (and files looked into) that couldn't be read.
     pub unreadable: usize,
+    /// Archives not searched, as only a plugin not installed opens them.
+    pub skipped_archives: usize,
     /// Still searching.
     pub running: bool,
     /// Stopped by the user.
@@ -675,6 +680,7 @@ impl Inner {
                     }
                     let c = &self.criteria;
                     let mut seen = 0;
+                    let mut skipped = 0;
                     for e in items {
                         if !c.sees(&e) {
                             continue;
@@ -693,6 +699,9 @@ impl Inner {
                         }
                         // An archive: read as a folder, by a job of its own.
                         let archive = !e.is_dir() && self.archives.as_ref().is_some_and(|a| (a.is_archive)(&e.name));
+                        if !archive && !e.is_dir() && self.archives.as_ref().is_some_and(|a| (a.skipped)(&e.name)) {
+                            skipped += 1;
+                        }
                         if archive && c.depth.is_none_or(|d| job.depth < d) {
                             subfolders.push(Job {
                                 root: job.root,
@@ -708,7 +717,10 @@ impl Inner {
                             found.push(Found { root: job.root, dir: dir.clone(), rel: job.rel.clone(), entry: e, archive: None });
                         }
                     }
-                    self.lock().stats.items += seen;
+                    let mut state = self.lock();
+                    state.stats.items += seen;
+                    state.stats.skipped_archives += skipped;
+                    drop(state);
                     // Long folders: what was found so far shows already.
                     if found.len() >= 256 {
                         let mut state = self.lock();

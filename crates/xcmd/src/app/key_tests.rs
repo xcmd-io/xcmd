@@ -2701,7 +2701,7 @@ fn settings_lists_plugin_packages_to_remove_and_install() {
     let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), [None, None, None, None], [None, None, None, None]);
     app.apply_registry(registry_of(&[("demo", "files", "Demo")]));
     app.updater.set_catalog_for_test(vec![crate::release::CatalogEntry {
-        id: "extra".into(), name: "Extra".into(), description: "More files to browse".into(),
+        id: "extra".into(), name: "Extra".into(), description: "More files to browse".into(), contributions: Vec::new(),
     }]);
     app.open_settings(&ctx, Some(Section::Plugins));
     let theme = app.theme.clone();
@@ -2728,6 +2728,114 @@ fn settings_lists_plugin_packages_to_remove_and_install() {
     for text in ["Packages", "Demo", "Remove", "Available", "Extra", "More files to browse"] {
         assert!(seen.contains(text), "{text} not shown: {seen:?}");
     }
+}
+
+#[test]
+fn actions_that_need_a_plugin_not_installed_offer_it() {
+    use super::plugin_packages::Offered;
+    let catalog = crate::release::parse_catalog(r#"{"catalog":1,"version":"1.0","packages":[
+        {"id":"archives","name":"Archives","description":"ZIP and more","contributes":[
+            {"type":"executable","id":"zip","roles":["container"],"match":{"extensions":["zip"],"signatures":[{"bytes":"504b0304"}]}}]},
+        {"id":"demo","name":"Demo","contributes":[{"type":"executable","id":"files","roles":["filesystem"],"name":"Demo"}]}]}"#, "1.0").unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), None, None, None];
+    let settings = Settings {
+        bookmarks: vec![Bookmark { name: "box".into(), plugin: "demo.files".into(), path: "/srv".into() }],
+        ..Settings::default()
+    };
+    let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None, None]);
+    finish_requests(&mut app);
+    let uid = app.panel(0).uid;
+    let fail = |app: &mut XcmdApp, name: &str, head: &[u8]| {
+        let parent = MountParent { plugin: LOCAL, dir: "/".into(), name: name.into(), display: format!("/{name}"), depth: 1, revision: None, command: None };
+        let flag = Arc::new(AtomicBool::new(false));
+        app.mounting.insert(uid, Mounting { cancelled: flag.clone(), name: name.into(), cursor: Some(name.into()), started: Instant::now() });
+        let error = std::io::Error::new(std::io::ErrorKind::Unsupported, "No container plugin recognizes this file");
+        app.mount_tx.send(MountResult { uid, parent, head: head.to_vec(), provider: String::new(), cancelled: flag, result: Err(error) }).unwrap();
+        app.finish_mounts();
+    };
+
+    // Without a catalog: it fails as it did.
+    fail(&mut app, "backup.zip", b"PK\x03\x04");
+    assert!(app.offers.is_empty());
+    assert!(app.toast.as_ref().is_some_and(|(t, _)| t.starts_with("Cannot open archive")));
+
+    // With one: opening it offers the package that opens it, by its content too.
+    app.updater.set_catalog_for_test(catalog);
+    fail(&mut app, "backup.bin", b"PK\x03\x04");
+    let [offer] = &app.offers[..] else { panic!("one offer") };
+    assert_eq!((offer.package.id.as_str(), offer.what.as_str()), ("archives", "Opening backup.bin"));
+    assert_eq!(offer.then, Offered::OpenArchive { uid, dir: "/".into(), name: "backup.bin".into(), cursor: Some("backup.bin".into()) });
+    app.offers.clear();
+    fail(&mut app, "notes.txt", b"text");
+    assert!(app.offers.is_empty(), "nothing offered opens it");
+
+    // A bookmark of a file system not installed.
+    app.open_bookmark_in(1, 0, None);
+    let [offer] = &app.offers[..] else { panic!("one offer") };
+    assert_eq!(offer.package.id, "demo");
+    assert_eq!(offer.then, Offered::Bookmark { side: 1, key: "demo.files".into(), path: "/srv".into(), new_tab: None });
+
+    // Shown as a dialog, once for the same package.
+    app.offer_plugin(app.offers[0].package.clone(), "Again".into(), Offered::Tab { uid });
+    app.show_offers(&ctx);
+    assert!(app.offers.is_empty());
+    assert_eq!(app.prompts.iter().filter(|p| matches!(&p.what, PromptFor::InstallPlugin { package, .. } if package == "demo")).count(), 1);
+
+    // A tab of it, restored before it was installed, is read once it is.
+    let tab = app.sides[1].current;
+    app.sides[1].tabs[tab].plugin = UNKNOWN;
+    app.sides[1].tabs[tab].plugin_key = "demo.files".into();
+    app.apply_registry(registry_of(&[("demo", "files", "Demo")]));
+    let demo = app.plugin_keys.iter().position(|k| k == "demo.files").unwrap();
+    assert_eq!(app.sides[1].tabs[tab].plugin, demo);
+    // And installed, it is offered no more.
+    assert!(app.offered_file_system("demo.files").is_none());
+}
+
+#[test]
+fn searches_count_the_archives_only_a_plugin_not_installed_opens() {
+    // A kind of archive no test fixture opens (they are found by other tests).
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("backup.xarc"), b"7z").unwrap();
+    std::fs::write(dir.path().join("notes.txt"), b"text").unwrap();
+    let ctx = egui::Context::default();
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), [None, None, None], [None, None, None]);
+    app.updater.set_catalog_for_test(crate::release::parse_catalog(r#"{"catalog":1,"version":"1.0","packages":[
+        {"id":"archives","name":"Archives","contributes":[
+            {"type":"executable","id":"xarc","roles":["container"],"match":{"extensions":["xarc"]}}]}]}"#, "1.0").unwrap());
+    let host = Arc::new(fixture_host("local-files"));
+    let criteria = xcmd_core::find::Criteria { archives: true, ..Default::default() };
+    let roots = vec![xcmd_core::find::Root::folder(dir.path().to_str().unwrap())];
+    let finder = xcmd_core::find::Finder::start_with(host, roots, None, criteria, Some(app.find_archives()), Arc::new(|| {}));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while finder.stats().running {
+        assert!(Instant::now() < deadline, "the search didn't end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(finder.stats().skipped_archives, 1, "backup.xarc, not notes.txt");
+}
+
+#[test]
+fn pack_offers_a_plugin_that_makes_archives_when_none_here_does() {
+    use super::plugin_packages::Offered;
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), None, None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None, None]);
+    finish_requests(&mut app);
+    app.updater.set_catalog_for_test(crate::release::parse_catalog(r#"{"catalog":1,"version":"1.0","packages":[
+        {"id":"archives","name":"Archives","contributes":[
+            {"type":"executable","id":"zip","roles":["container"],"match":{"extensions":["zip"]},"create":{"extensions":["zip"]}}]}]}"#, "1.0").unwrap());
+    app.active = 0;
+    app.navigate(0, "/sub".into(), Some("notes.txt".into()));
+    finish_requests(&mut app);
+    assert_eq!(app.panel(0).cursor_name().as_deref(), Some("notes.txt"));
+    let uid = app.panel(0).uid;
+    app.start_pack_as(&ctx, false);
+    let [offer] = &app.offers[..] else { panic!("one offer: {:?}", app.toast) };
+    assert_eq!((offer.package.id.as_str(), offer.what.as_str()), ("archives", "Packing"));
+    assert_eq!(offer.then, Offered::Pack { uid, moving: false });
+    assert!(app.ops.is_empty(), "no Pack window yet");
 }
 
 #[test]
@@ -2840,7 +2948,7 @@ fn navigates_between_archive_and_source_and_through_history() {
     let flag = Arc::new(AtomicBool::new(false));
     app.mounting.insert(uid, Mounting { cancelled: flag.clone(), name: "test.zip".into(), cursor: app.panel(0).cursor_name(), started: Instant::now() });
     app.mount_tx.send(MountResult {
-        uid, parent, provider: "zip".into(), cancelled: flag, result: Ok(fixture_host("archive")),
+        uid, parent, head: Vec::new(), provider: "zip".into(), cancelled: flag, result: Ok(fixture_host("archive")),
     }).unwrap();
     app.finish_mounts();
     app.process_events();
@@ -2876,7 +2984,7 @@ fn path_crumbs_lead_out_of_an_archive_and_editing_lists_folders_to_suggest() {
     let parent = MountParent { plugin: LOCAL, dir: "/".into(), name: "test.zip".into(), display: "/test.zip".into(), depth: 1, revision: None, command: None };
     let flag = Arc::new(AtomicBool::new(false));
     app.mounting.insert(uid, Mounting { cancelled: flag.clone(), name: "test.zip".into(), cursor: app.panel(0).cursor_name(), started: Instant::now() });
-    app.mount_tx.send(MountResult { uid, parent, provider: "zip".into(), cancelled: flag, result: Ok(fixture_host("archive")) }).unwrap();
+    app.mount_tx.send(MountResult { uid, parent, head: Vec::new(), provider: "zip".into(), cancelled: flag, result: Ok(fixture_host("archive")) }).unwrap();
     app.finish_mounts();
     app.process_events();
     finish_requests(&mut app);
@@ -2974,7 +3082,7 @@ fn cursor_movement_cancels_even_a_completed_archive_open() {
         cancelled: flag.clone(), name: "archive.zip".into(), cursor: original_cursor.clone(), started: Instant::now(),
     });
     let parent = MountParent { plugin: LOCAL, dir: app.panel(0).listing.path.clone(), name: "archive.zip".into(), display: "/archive.zip".into(), depth: 1, revision: None, command: None };
-    app.mount_tx.send(MountResult { uid, parent, provider: "zip".into(), cancelled: flag.clone(), result: Ok(fixture_host("archive")) }).unwrap();
+    app.mount_tx.send(MountResult { uid, parent, head: Vec::new(), provider: "zip".into(), cancelled: flag.clone(), result: Ok(fixture_host("archive")) }).unwrap();
     let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
     ctx.run_ui(egui::RawInput { events: vec![key(Key::Home), key(Key::End)], ..Default::default() }, |_| {
         app.process_events();
@@ -3003,7 +3111,7 @@ fn archive_completion_waits_for_a_pending_panel_click() {
         cancelled: flag.clone(), name: "archive.zip".into(), cursor: app.panel(0).cursor_name(), started: Instant::now(),
     });
     let parent = MountParent { plugin: LOCAL, dir: app.panel(0).listing.path.clone(), name: "archive.zip".into(), display: "/archive.zip".into(), depth: 1, revision: None, command: None };
-    app.mount_tx.send(MountResult { uid, parent, provider: "zip".into(), cancelled: flag.clone(), result: Ok(fixture_host("archive")) }).unwrap();
+    app.mount_tx.send(MountResult { uid, parent, head: Vec::new(), provider: "zip".into(), cancelled: flag.clone(), result: Ok(fixture_host("archive")) }).unwrap();
     let pos = pos2(20.0, 20.0);
     let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     ctx.run_ui(egui::RawInput { events: vec![egui::Event::PointerMoved(pos), button(true)], ..Default::default() }, |_| {
@@ -3025,7 +3133,7 @@ fn archive_completion_waits_for_a_pending_panel_click() {
         cancelled: next.clone(), name: "archive.zip".into(), cursor: app.panel(0).cursor_name(), started: Instant::now(),
     });
     let parent = MountParent { plugin: LOCAL, dir: app.panel(0).listing.path.clone(), name: "archive.zip".into(), display: "/archive.zip".into(), depth: 1, revision: None, command: None };
-    app.mount_tx.send(MountResult { uid, parent, provider: "zip".into(), cancelled: next, result: Ok(fixture_host("archive")) }).unwrap();
+    app.mount_tx.send(MountResult { uid, parent, head: Vec::new(), provider: "zip".into(), cancelled: next, result: Ok(fixture_host("archive")) }).unwrap();
     ctx.run_ui(egui::RawInput { events: vec![button(true)], ..Default::default() }, |_| {
         app.finish_mounts_after_input(&ctx);
     }).drop_without_applying_deltas();
@@ -4166,7 +4274,7 @@ fn failed_and_stale_mounts_do_not_change_the_panel() {
     let parent = MountParent { plugin: LOCAL, dir: app.panel(0).listing.path.clone(), name: "broken.zip".into(), display: file.to_str().unwrap().into(), depth: 1, revision: None, command: None };
     app.navigate(0, "/elsewhere".into(), None);
     assert!(flag.load(Ordering::Acquire));
-    app.mount_tx.send(MountResult { uid, parent, provider: "zip".into(), cancelled: flag, result: Ok(fixture_host("stale")) }).unwrap();
+    app.mount_tx.send(MountResult { uid, parent, head: Vec::new(), provider: "zip".into(), cancelled: flag, result: Ok(fixture_host("stale")) }).unwrap();
     app.finish_mounts();
     app.process_events();
     finish_requests(&mut app);

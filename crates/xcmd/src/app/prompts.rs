@@ -112,7 +112,7 @@ impl XcmdApp {
                 PromptFor::ColumnSet { rename: Some(old), .. } => sets
                     .check_name(t, Some(old.as_str()))
                     .map(|_| Some("Every tab showing it keeps showing it".to_owned())),
-                PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } | PromptFor::RestartToUpdate => Ok(None),
+                PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } | PromptFor::RestartToUpdate | PromptFor::InstallPlugin { .. } => Ok(None),
                 PromptFor::NewFolder { .. } => rules.components(t, sep).map(|parts| folder_preview(&parts)),
                 PromptFor::Link { dir, .. } => Self::check_link_name(&rules, tab, dir, t),
                 PromptFor::NewFile { dir, .. } => {
@@ -173,6 +173,11 @@ impl XcmdApp {
                     self.prompts.remove(k);
                     self.updater.restart_and_close(ctx);
                 }
+                PromptOutcome::Submit(_) if matches!(self.prompts[k].what, PromptFor::InstallPlugin { .. }) => {
+                    if let PromptFor::InstallPlugin { package, then } = self.prompts.remove(k).what {
+                        self.accept_offer(ctx, package, then);
+                    }
+                }
                 PromptOutcome::Submit(text) => self.submit_prompt(k, text),
             }
         }
@@ -227,7 +232,7 @@ impl XcmdApp {
                 )),
                 // Archives have no links (their plugins don't offer them).
                 PromptFor::Link { .. } | PromptFor::Select { .. } | PromptFor::NewFile { .. } | PromptFor::ColumnSet { .. }
-                | PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } | PromptFor::RestartToUpdate => None,
+                | PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } | PromptFor::RestartToUpdate | PromptFor::InstallPlugin { .. } => None,
             }
         });
         if let Some((plugin, edit, name, pending)) = archive {
@@ -251,7 +256,7 @@ impl XcmdApp {
         match &open.what {
             // Handled above (without the plugin).
             PromptFor::Select { .. } | PromptFor::NewFile { .. } | PromptFor::ColumnSet { .. }
-            | PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } | PromptFor::RestartToUpdate => {}
+            | PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } | PromptFor::RestartToUpdate | PromptFor::InstallPlugin { .. } => {}
             PromptFor::Rename { uid, dir, old, .. } => {
                 let id = host.next_id();
                 match host.send(&Request::Rename { id, path: dir.clone(), name: old.clone(), to: text }) {

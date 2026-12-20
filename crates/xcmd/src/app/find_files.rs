@@ -172,8 +172,12 @@ impl XcmdApp {
     /// only reads it), another plugin's by reading parts of it.
     pub(super) fn find_archives(&self) -> xcmd_core::find::Archives {
         let waker = self.waker.clone();
+        // Those it skips, which a plugin the release has opens (by their
+        // names): counted.
+        let offered = self.offered_archive_rules();
         xcmd_core::find::Archives {
             is_archive: is_searchable_archive,
+            skipped: Arc::new(move |name: &str| !crate::containers::opens_name(name) && offered.iter().any(|r| r.matches_name(name))),
             open: Arc::new(move |source: Arc<PluginHost>, file: String, cancelled: Arc<AtomicBool>| {
                 // The provider: chosen by the name and the first bytes, as
                 // Enter chooses it.

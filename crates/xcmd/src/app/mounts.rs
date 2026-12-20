@@ -49,6 +49,7 @@ impl XcmdApp {
         let spawned = thread::Builder::new().name("xcmd-container-detect".into()).spawn(move || {
             let mut parent = parent;
             let mut provider = String::new();
+            let mut head = Vec::new();
             let result = (|| {
                 let local_version = if source_host.info.local {
                     Some(xcmd_core::mount::LocalVersion::of(std::path::Path::new(&file))?)
@@ -65,6 +66,7 @@ impl XcmdApp {
                 let mut prefix = vec![0; source.len().min(xcmd_protocol::MAX_CONTAINER_PROBE_BYTES as u64) as usize];
                 let count = source.read_at(0, &mut prefix)?;
                 prefix.truncate(count);
+                head = prefix.clone();
                 let (key, command) = crate::containers::find(&worker_name, &prefix, &worker_cancelled)?;
                 provider = key;
                 parent.command = Some(ContainerCommand::capture(&command));
@@ -82,7 +84,7 @@ impl XcmdApp {
                     PluginHost::spawn_with_ranges(command, source, worker_cancelled.clone(), waker.clone())
                 }
             })();
-            let _ = tx.send(MountResult { uid, parent, provider, cancelled: worker_cancelled, result });
+            let _ = tx.send(MountResult { uid, parent, provider, head, cancelled: worker_cancelled, result });
             waker();
         });
         if let Err(error) = spawned {
@@ -139,7 +141,7 @@ impl XcmdApp {
                     PluginHost::spawn_with_ranges(command, source, worker_cancelled.clone(), waker.clone())
                 }
             })();
-            let _ = tx.send(MountResult { uid, parent, provider: provider.key.into(), cancelled: worker_cancelled, result });
+            let _ = tx.send(MountResult { uid, parent, head: Vec::new(), provider: provider.key.into(), cancelled: worker_cancelled, result });
             waker();
         });
         if let Err(error) = spawned {
@@ -175,7 +177,7 @@ impl XcmdApp {
             if !self.mounting.get(&mount.uid).is_some_and(|pending| Arc::ptr_eq(&pending.cancelled, &mount.cancelled)) {
                 continue;
             }
-            self.mounting.remove(&mount.uid);
+            let cursor = self.mounting.remove(&mount.uid).and_then(|m| m.cursor);
             let target = self.mount_targets.remove(&mount.uid);
             changed = true;
             if mount.cancelled.load(Ordering::Acquire) {
@@ -211,6 +213,17 @@ impl XcmdApp {
                     self.toast(format!("{name} opened{suffix}"));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                // No plugin here opens it: one the release has may.
+                Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                    let name = mount.parent.name.clone();
+                    match self.offered_archive_plugin(&name, Some(&mount.head)) {
+                        Some(package) => {
+                            let then = plugin_packages::Offered::OpenArchive { uid: mount.uid, dir: mount.parent.dir.clone(), name: name.clone(), cursor };
+                            self.offer_plugin(package, format!("Opening {name}"), then);
+                        }
+                        None => self.toast(format!("Cannot open archive: {error}")),
+                    }
+                }
                 Err(error) => self.toast(format!("Cannot open archive: {error}")),
             }
         }

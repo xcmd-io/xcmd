@@ -257,12 +257,48 @@ pub(crate) fn fetch_text(asset: &Asset) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{} isn't UTF-8", asset.name))
 }
 
-/// A package of a release's catalog, as Settings → Plugins offers it.
+/// A package of a release's catalog, as Settings → Plugins and the offers
+/// show it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CatalogEntry {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) description: String,
+    /// Its contributions as its manifest declares them (the catalog leaves
+    /// out the files they name): which archives it opens, which file
+    /// systems it adds…
+    pub(crate) contributions: Vec<xcmd_protocol::manifest::Contribution>,
+}
+
+impl CatalogEntry {
+    /// It opens archive `name` whose first bytes are `prefix`: by its
+    /// content (`None`: only by its name, as the match by name says).
+    pub(crate) fn opens(&self, name: &str, prefix: Option<&[u8]>) -> bool {
+        self.container_rules().any(|rules| match prefix {
+            Some(prefix) => rules.matches_content(prefix),
+            None => rules.matches_name(name),
+        })
+    }
+
+    /// It creates archives (Pack).
+    pub(crate) fn creates(&self) -> bool {
+        self.container_rules().any(|rules| rules.create.is_some())
+    }
+
+    pub(crate) fn container_rules(&self) -> impl Iterator<Item = &xcmd_protocol::ContainerRules> {
+        self.contributions.iter().filter_map(|c| match &c.kind {
+            xcmd_protocol::manifest::Kind::Executable(e) => e.container.as_ref(),
+            _ => None,
+        })
+    }
+
+    /// It adds file system `key` (a long key).
+    pub(crate) fn adds_file_system(&self, key: &str) -> bool {
+        self.contributions.iter().any(|c| {
+            matches!(&c.kind, xcmd_protocol::manifest::Kind::Executable(e) if e.serves(xcmd_protocol::manifest::role::FILESYSTEM))
+                && xcmd_protocol::manifest::key(&self.id, &c.id) == key
+        })
+    }
 }
 
 /// The packages of catalog `text` (`plugins-<version>.json`, written by
@@ -287,7 +323,25 @@ pub(crate) fn parse_catalog(text: &str, version: &str) -> Result<Vec<CatalogEntr
             name if name.is_empty() => id.clone(),
             name => name,
         };
-        entries.push(CatalogEntry { id, name, description: text("description") });
+        // Its contributions, read as a manifest's: the files they name are
+        // left out of the catalog, so stand-ins take their place.
+        let contributes: Vec<Json> = package.get("contributes").and_then(Json::as_array).unwrap_or_default().iter().map(|c| {
+            let mut members = c.as_object().unwrap_or_default().to_vec();
+            if !members.iter().any(|(k, _)| k == "path") {
+                members.push(("path".into(), Json::Str("bin/catalog".into())));
+            }
+            Json::Obj(members)
+        }).collect();
+        let manifest = Json::Obj(vec![
+            ("manifest".into(), Json::Int(1)),
+            ("id".into(), Json::Str(id.clone())),
+            ("name".into(), Json::Str(name.clone())),
+            ("contributes".into(), Json::Arr(contributes)),
+        ]);
+        let contributions = xcmd_protocol::manifest::Manifest::from_json(&manifest)
+            .map_err(|e| format!("The plugin catalog's {id}: {e}"))?
+            .contributions;
+        entries.push(CatalogEntry { id, name, description: text("description"), contributions });
     }
     Ok(entries)
 }

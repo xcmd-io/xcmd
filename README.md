@@ -1668,6 +1668,19 @@ restart; when the channel's release is another version than this xcmd, it is
 **Restart** installs both). A build of your own installs none: build the
 plugins with it instead.
 
+**Offers:** when something you do needs a plugin that isn't installed and the
+channel's release has one for it, xcmd asks ("Opening backup.7z needs the
+Archives plugin") with **Install** and **Cancel** (which declines only this
+time), and does it again once the plugin is in: opening an archive as a folder
+(Ctrl+PgDn, from the viewer or from Find Files; found by its name or its first
+bytes), Extract (Alt+F9) of archives no plugin here opens, Pack (Alt+F5) when
+no plugin here makes archives, a bookmark of a file system not installed, and
+a tab of one (restored with the others), which offers **Install the plugin**
+under its error and is read once it is in. Find Files with *Search in archives*
+counts the archives it skipped because only a plugin not installed opens them
+(its footer says so) and offers that plugin at the end, then searches again.
+Nothing that runs by itself offers anything.
+
 ### SFTP plugin
 
 Build the standalone plugin alongside xcmd (use the same debug/release

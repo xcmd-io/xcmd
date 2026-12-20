@@ -444,6 +444,9 @@ enum PromptFor {
     DeleteColumnSet { key: String, name: String },
     /// Yes to restarting to update with work still running.
     RestartToUpdate,
+    /// Yes to installing plugin package `package`, which something the user
+    /// did needs; `then` is done again once it is installed.
+    InstallPlugin { package: String, then: plugin_packages::Offered },
 }
 
 impl PromptFor {
@@ -453,7 +456,8 @@ impl PromptFor {
             PromptFor::NewFolder { uid, .. } | PromptFor::Rename { uid, .. } | PromptFor::Select { uid, .. }
             | PromptFor::NewFile { uid, .. } | PromptFor::Link { uid, .. } => Some(*uid),
             PromptFor::ColumnSet { tab, .. } => *tab,
-            PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } | PromptFor::RestartToUpdate => None,
+            PromptFor::RemoveBookmarks { .. } | PromptFor::DeleteColumnSet { .. } | PromptFor::RestartToUpdate
+            | PromptFor::InstallPlugin { .. } => None,
         }
     }
 }
@@ -717,6 +721,9 @@ struct MountResult {
     uid: u64,
     parent: MountParent,
     provider: String,
+    /// The file's first bytes, as read to find its plugin (for the offer of
+    /// one when none here opens it).
+    head: Vec<u8>,
     cancelled: Arc<AtomicBool>,
     result: std::io::Result<PluginHost>,
 }
@@ -929,6 +936,10 @@ pub struct XcmdApp {
     pack_formats_rx: Option<Receiver<Vec<crate::op_dlg::PackFormat>>>,
     /// Plugin packages being installed or removed (Settings → Plugins), by id.
     plugin_jobs: HashMap<String, plugin_packages::PluginJob>,
+    /// Offers to install a plugin, to show at the next frame.
+    offers: Vec<plugin_packages::Offer>,
+    /// What to do again once a package installed from an offer is in.
+    offered: HashMap<String, plugin_packages::Offered>,
     /// Extract's choices of last time (this session).
     extract_own_folder: bool,
     extract_existing: crate::extract::Existing,
@@ -1296,6 +1307,8 @@ impl XcmdApp {
             pack_format: "zip".into(),
             pack_formats: None,
             plugin_jobs: HashMap::new(),
+            offers: Vec::new(),
+            offered: HashMap::new(),
             pack_formats_rx: None,
             extract_own_folder: true,
             extract_existing: crate::extract::Existing::Skip,
@@ -3354,7 +3367,8 @@ impl eframe::App for XcmdApp {
         let ctx = &ui.ctx().clone();
         self.popup_open = egui::Popup::is_any_open(ctx);
         self.updater.poll(ctx, self.settings.auto_restart_updates);
-        self.poll_plugin_jobs();
+        self.poll_plugin_jobs(ctx);
+        self.show_offers(ctx);
         {
             let theme = self.theme.clone();
             self.show_update_result(ctx, &theme);
@@ -3404,6 +3418,7 @@ impl eframe::App for XcmdApp {
                 ctx.request_repaint_after(wait);
             }
         }
+        self.offer_for_searches();
         self.sync_compare();
         if let Some((_, at)) = &self.toast {
             let stays = if self.toast_long { 10 } else { 4 };
@@ -3596,6 +3611,11 @@ impl eframe::App for XcmdApp {
         let mut drive_buttons = self.drive_buttons;
         let compared = self.compare.as_ref().map(|_| [self.panel(0).uid, self.panel(1).uid]);
         let compare_bar = if self.terminal_expanded || self.diff.is_some() { None } else { self.compare_bar_view() };
+        // The keys of tabs whose file system the release offers to install.
+        let offerable_keys: HashSet<String> = self.sides.iter().flat_map(|s| s.tabs.iter())
+            .filter(|p| p.plugin == UNKNOWN && self.offered_file_system(&p.plugin_key).is_some())
+            .map(|p| p.plugin_key.clone())
+            .collect();
         let mut diff_actions = Vec::new();
         let mut bar_actions = Vec::new();
         {
@@ -3609,13 +3629,15 @@ impl eframe::App for XcmdApp {
                 .show(ui, |ui| {
                     let active = self.active;
                     let hover = self.mouse_mode;
-                    // A tab of a plugin that failed offers to start it again.
+                    // A tab of a plugin that failed offers to start it again;
+                    // one of a plugin not installed, to install it.
                     let (settings, keys) = (&self.settings, &self.plugin_keys);
                     for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
                         let off = keys.get(p.plugin).is_some_and(|k| plugin_disabled_in(settings, k));
                         p.restartable = match p.plugin {
                             p if off && p != LOCAL && self.file_systems.contains(&p) => Some("Enable the plugin"),
                             p if self.file_systems.contains(&p) && self.plugin_errors[p].is_some() => Some("Restart the plugin"),
+                            UNKNOWN if offerable_keys.contains(&p.plugin_key) => Some("Install the plugin"),
                             _ => None,
                         };
                     }
@@ -3954,6 +3976,13 @@ impl eframe::App for XcmdApp {
                     self.refresh(i);
                 }
                 PanelAction::ErrorCopied => self.toast("Error copied"),
+                PanelAction::RestartPlugin if self.panel(i).plugin == UNKNOWN => {
+                    self.active = i;
+                    let (key, uid) = (self.panel(i).plugin_key.clone(), self.panel(i).uid);
+                    if let Some(package) = self.offered_file_system(&key) {
+                        self.offer_plugin(package, "This tab".to_owned(), plugin_packages::Offered::Tab { uid });
+                    }
+                }
                 PanelAction::RestartPlugin => {
                     self.active = i;
                     let plugin = self.panel(i).plugin;

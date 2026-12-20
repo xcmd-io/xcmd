@@ -108,6 +108,15 @@ impl XcmdApp {
     /// new tab, switched to or left in the background.
     pub(super) fn open_bookmark_in(&mut self, side: usize, i: usize, new_tab: Option<bool>) {
         let Some(row) = self.bookmark_rows().into_iter().nth(i) else { return };
+        let key = self.settings.bookmarks[i].plugin.clone();
+        // Of a file system not installed, which the release has.
+        if self.plugin_by_key(&key).is_none() {
+            if let Some(package) = self.offered_file_system(&key) {
+                let what = format!("The bookmark “{}”", self.settings.bookmarks[i].name);
+                let then = super::plugin_packages::Offered::Bookmark { side, key, path: row.path, new_tab };
+                return self.offer_plugin(package, what, then);
+            }
+        }
         match (row.plugin, row.unavailable) {
             (_, Some(why)) => self.toast(why),
             (Some(plugin), None) => {

@@ -444,6 +444,15 @@ impl XcmdApp {
                 "Items here can't be moved into an archive"
             });
         }
+        // No plugin here makes archives (as their manifests say), one the
+        // release has does: offered first.
+        let creates = self.registry.serving(xcmd_protocol::manifest::role::CONTAINER)
+            .any(|e| !self.plugin_disabled(&e.key) && e.exe.container.as_ref().is_some_and(|c| c.create.is_some()));
+        if !creates {
+            if let Some(package) = self.offered_creator() {
+                return self.offer_plugin(package, "Packing".to_owned(), super::plugin_packages::Offered::Pack { uid, moving });
+            }
+        }
         let names: Vec<String> = targets.iter().map(|(n, _)| n.clone()).collect();
         if let Some(o) = self.ops.iter_mut().find(|o| o.dlg.op == Op::Pack && o.plugin == plugin && o.dir == dir && o.names == names) {
             if let (Stage::Confirm, Some(d)) = (&o.dlg.stage, &mut o.dlg.dest) {

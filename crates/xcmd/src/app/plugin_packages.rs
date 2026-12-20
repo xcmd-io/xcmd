@@ -13,8 +13,15 @@ pub(super) struct PluginJob {
 
 /// The version this xcmd was released as; `None` for a build of one's own,
 /// which has no packages of its own version to install.
+#[cfg(not(test))]
 fn running_version() -> Option<&'static str> {
     option_env!("XCMD_BUILD_VERSION")
+}
+
+/// Tests are of a released build, however they were built.
+#[cfg(test)]
+fn running_version() -> Option<&'static str> {
+    Some("1.0")
 }
 
 impl XcmdApp {
@@ -100,8 +107,9 @@ impl XcmdApp {
         self.plugin_jobs.insert(id.to_owned(), PluginJob { removing: true, name, rx });
     }
 
-    /// Takes in the packages installed or removed since the last frame.
-    pub(super) fn poll_plugin_jobs(&mut self) {
+    /// Takes in the packages installed or removed since the last frame; one
+    /// installed from an offer does again what needed it.
+    pub(super) fn poll_plugin_jobs(&mut self, ctx: &egui::Context) {
         let mut done = Vec::new();
         for (id, job) in &self.plugin_jobs {
             match job.rx.try_recv() {
@@ -113,8 +121,14 @@ impl XcmdApp {
         for (id, result) in done {
             let Some(job) = self.plugin_jobs.remove(&id) else { continue };
             self.reload_registry();
+            let then = self.offered.remove(&id);
             match (result, job.removing) {
-                (Ok(()), false) => self.toast(format!("The {} plugin is installed", job.name)),
+                (Ok(()), false) => {
+                    self.toast(format!("The {} plugin is installed", job.name));
+                    if let Some(then) = then {
+                        self.repeat_offered(ctx, then);
+                    }
+                }
                 (Ok(()), true) => self.toast(format!("The {} plugin is removed", job.name)),
                 (Err(e), false) => self.long_toast(format!("The {} plugin couldn't be installed: {e}", job.name)),
                 (Err(e), true) => self.long_toast(format!("The {} plugin couldn't be removed: {e}", job.name)),
@@ -169,6 +183,26 @@ impl XcmdApp {
             if !self.file_systems.contains(&slot) {
                 self.file_systems.push(slot);
                 self.plugin_errors[slot] = None;
+            }
+        }
+        // Tabs of a file system that wasn't installed (restored, or saved
+        // with another set of plugins) are read with it now.
+        let rebound: Vec<(usize, usize, usize)> = self.sides.iter().enumerate()
+            .flat_map(|(si, s)| s.tabs.iter().enumerate().map(move |(ti, p)| (si, ti, p)))
+            .filter(|(_, _, p)| p.plugin == UNKNOWN)
+            .filter_map(|(si, ti, p)| {
+                let slot = self.file_systems.iter().copied().find(|&s| self.plugin_keys[s] == p.plugin_key)?;
+                Some((si, ti, slot))
+            })
+            .collect();
+        for (si, ti, slot) in rebound {
+            let p = &mut self.sides[si].tabs[ti];
+            let path = p.listing.path.clone();
+            p.plugin = slot;
+            if self.sides[si].current == ti {
+                self.navigate_plugin(si, ti, slot, path, None, None);
+            } else {
+                self.sides[si].tabs[ti].needs_load = true;
             }
         }
         let registry = Arc::new(registry);
@@ -230,5 +264,176 @@ impl XcmdApp {
                 .map(|why| format!("{why}. Check for updates in About to see the plugins you can install."))
         };
         (installed, available, note)
+    }
+}
+
+/// What an offer to install a plugin does again once it is installed.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Offered {
+    /// Opening archive `name` of folder `dir`, in tab `uid` (Ctrl+PgDn, the
+    /// viewer, Find Files): `cursor` is where the cursor was.
+    OpenArchive { uid: u64, dir: String, name: String, cursor: Option<String> },
+    /// Extract (Alt+F9) in tab `uid`, showing folder `dir`.
+    Extract { uid: u64, dir: String },
+    /// Tab `uid` (restored, of a file system that isn't installed): read.
+    Tab { uid: u64 },
+    /// Opening the bookmark of file system `key` at `path` on side `side`.
+    Bookmark { side: usize, key: String, path: String, new_tab: Option<bool> },
+    /// Pack (Alt+F5, or moving: Alt+Shift+F5) in tab `uid`.
+    Pack { uid: u64, moving: bool },
+    /// The search of tab `uid`, again (it skipped archives).
+    Search { uid: u64 },
+}
+
+/// An offer to install a plugin, waiting to be shown.
+pub(super) struct Offer {
+    pub(super) package: crate::release::CatalogEntry,
+    /// What needs it ("Opening backup.7z").
+    pub(super) what: String,
+    pub(super) then: Offered,
+}
+
+impl XcmdApp {
+    /// The package of the channel's release, not installed, that opens
+    /// archive `name`: by its first bytes `prefix` when one does, else by its
+    /// name (as choosing an archive plugin goes).
+    pub(super) fn offered_archive_plugin(&self, name: &str, prefix: Option<&[u8]>) -> Option<crate::release::CatalogEntry> {
+        let offered: Vec<_> = self.offerable().collect();
+        prefix
+            .and_then(|prefix| offered.iter().find(|e| e.opens(name, Some(prefix))))
+            .or_else(|| offered.iter().find(|e| e.opens(name, None)))
+            .map(|e| (*e).clone())
+    }
+
+    /// The rules of the archives packages not installed open.
+    pub(super) fn offered_archive_rules(&self) -> Vec<xcmd_protocol::ContainerRules> {
+        self.offerable().flat_map(|e| e.container_rules().cloned()).collect()
+    }
+
+    /// The package of the channel's release, not installed, that creates
+    /// archives (Pack).
+    pub(super) fn offered_creator(&self) -> Option<crate::release::CatalogEntry> {
+        self.offerable().find(|e| e.creates()).cloned()
+    }
+
+    /// A search that ended skipped archives only a plugin not installed
+    /// opens: it offers the plugin, and searches again once it is in.
+    pub(super) fn offer_for_searches(&mut self) {
+        let mut ended = Vec::new();
+        for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
+            if std::mem::take(&mut p.search_ended) {
+                if let Some(n) = p.results.as_ref().map(|r| r.skipped_archives()).filter(|&n| n > 0) {
+                    ended.push((p.uid, n));
+                }
+            }
+        }
+        for (uid, n) in ended {
+            let rules = self.offered_archive_rules();
+            if rules.is_empty() {
+                continue;
+            }
+            let Some(package) = self.offerable().find(|e| e.container_rules().next().is_some()).cloned() else { continue };
+            let what = format!("Searching in the {} it skipped", crate::fmt::plural(n, "archive", "archives"));
+            self.offer_plugin(package, what, Offered::Search { uid });
+        }
+    }
+
+    /// The package of the channel's release, not installed, that adds file
+    /// system `key`.
+    pub(super) fn offered_file_system(&self, key: &str) -> Option<crate::release::CatalogEntry> {
+        self.offerable().find(|e| e.adds_file_system(key)).cloned()
+    }
+
+    /// The catalog's packages that aren't found here (installed, next to
+    /// xcmd or from XCMD_PLUGIN_PATH): those an offer may name. None while
+    /// a build of one's own runs, which installs none.
+    fn offerable(&self) -> impl Iterator<Item = &crate::release::CatalogEntry> {
+        let installs = running_version().is_some();
+        self.updater.catalog().iter()
+            .filter(move |e| installs && !self.registry.packages.iter().any(|p| p.manifest.id == e.id))
+    }
+
+    /// Offers to install `package` because `what` needs it; Install does
+    /// `then` again once it is installed. Shown at the next frame.
+    pub(super) fn offer_plugin(&mut self, package: crate::release::CatalogEntry, what: String, then: Offered) {
+        self.offers.push(Offer { package, what, then });
+    }
+
+    /// The offers made since the last frame, as dialogs: "Opening
+    /// backup.7z needs the Archives plugin", Install or Not now.
+    pub(super) fn show_offers(&mut self, ctx: &egui::Context) {
+        for offer in std::mem::take(&mut self.offers) {
+            let id = offer.package.id.clone();
+            if self.focus_prompt(ctx, |w| matches!(w, PromptFor::InstallPlugin { package, .. } if *package == id)) {
+                continue;
+            }
+            let name = offer.package.name.clone();
+            let prompt = Prompt::new(
+                PromptText {
+                    title: format!("Install the {name} plugin"),
+                    context_label: "Plugin",
+                    context: name.clone(),
+                    context_is_dir: false,
+                    label: "",
+                    action: "Install",
+                    busy_action: "Installing…",
+                },
+                String::new(),
+            )
+            .confirm(format!("{} needs the {name} plugin.", offer.what), None, offer.package.description.clone());
+            self.open_prompt_for(ctx, PromptFor::InstallPlugin { package: id, then: offer.then }, UNKNOWN, "/".into(), prompt);
+        }
+    }
+
+    /// Install, in an offer's dialog: installs the package, and then does
+    /// again what needed it.
+    pub(super) fn accept_offer(&mut self, ctx: &egui::Context, package: String, then: Offered) {
+        self.offered.insert(package.clone(), then);
+        self.install_plugin(ctx, &package);
+        // Not installed now (it comes with an update, or couldn't start).
+        if !self.plugin_jobs.contains_key(&package) {
+            self.offered.remove(&package);
+        }
+    }
+
+    /// Does again what an offer was for, now that its plugin is installed.
+    pub(super) fn repeat_offered(&mut self, ctx: &egui::Context, then: Offered) {
+        match then {
+            Offered::OpenArchive { uid, dir, name, cursor } => {
+                let Some((side, tab)) = self.tab_index(uid) else { return };
+                if self.sides[side].current != tab || self.sides[side].tabs[tab].listing.path != dir {
+                    return;
+                }
+                self.open_container(side, dir, name, cursor);
+            }
+            Offered::Extract { uid, dir } => {
+                let Some((side, tab)) = self.tab_index(uid) else { return };
+                if self.sides[side].current == tab && self.sides[side].tabs[tab].listing.path == dir {
+                    self.active = side;
+                    self.start_extract(ctx);
+                }
+            }
+            // The tab is read with its plugin found (see `apply_registry`).
+            Offered::Tab { .. } => {}
+            Offered::Pack { uid, moving } => {
+                let Some((side, tab)) = self.tab_index(uid) else { return };
+                if self.sides[side].current == tab {
+                    self.active = side;
+                    self.start_pack_as(ctx, moving);
+                }
+            }
+            Offered::Search { uid } => {
+                let Some((side, tab)) = self.tab_index(uid) else { return };
+                if self.sides[side].current == tab && self.sides[side].tabs[tab].results.is_some() {
+                    self.active = side;
+                    self.refresh(side);
+                }
+            }
+            Offered::Bookmark { side, key, path, new_tab } => {
+                if let Some(i) = self.settings.bookmarks.iter().position(|b| b.plugin == key && b.path == path) {
+                    self.open_bookmark_in(side, i, new_tab);
+                }
+            }
+        }
     }
 }

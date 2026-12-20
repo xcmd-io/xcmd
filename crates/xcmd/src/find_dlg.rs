@@ -1174,7 +1174,16 @@ impl FindResults {
         if self.stats.unreadable > 0 {
             text.push_str(&format!(", {}", fmt::plural(self.stats.unreadable, "item couldn't be read", "items couldn't be read")));
         }
+        if self.stats.skipped_archives > 0 {
+            let n = self.stats.skipped_archives;
+            text.push_str(&format!(", {} skipped (no plugin here opens {})", fmt::plural(n, "archive", "archives"), if n == 1 { "it" } else { "them" }));
+        }
         text
+    }
+
+    /// The archives it skipped, as no plugin installed opens them.
+    pub fn skipped_archives(&self) -> usize {
+        self.stats.skipped_archives
     }
 
     /// For the background tasks: how far it got.

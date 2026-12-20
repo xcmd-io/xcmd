@@ -397,6 +397,9 @@ pub struct Panel {
     /// The list shows what a search found below `listing.path`, instead of
     /// the folder's items. Going to a folder (this one too) ends it.
     pub results: Option<FindResults>,
+    /// Its search ended since the app last looked (it may offer a plugin
+    /// for the archives the search skipped).
+    pub search_ended: bool,
     /// The next navigation shows this search (from the history), not the
     /// folder's items.
     pub next_search: Option<Arc<SearchSpec>>,
@@ -471,6 +474,7 @@ impl Panel {
             column_set: None,
             column_sets: ColumnSetMenu::default(),
             results: None,
+            search_ended: false,
             next_search: None,
             compare: None,
             force_scroll: None,
@@ -1051,6 +1055,7 @@ impl Panel {
         }
         if finished {
             self.finish_listing(None);
+            self.search_ended = true;
         }
         every
     }

@@ -80,6 +80,16 @@ impl XcmdApp {
         if !self.hosts[plugin].as_ref().is_some_and(|h| h.info.local || h.info.supports(op::READ)) {
             return self.toast("Files here can't be read, so they can't be extracted");
         }
+        // No archive plugin here opens them (by their names), one the release
+        // has does: offered first.
+        let first = path::file_name(&names[0], &sep);
+        let opened = |n: &String| crate::containers::opens_name(&path::file_name(n, &sep));
+        if crate::containers::inspected().is_some() && !names.iter().any(opened) {
+            if let Some(package) = self.offered_archive_plugin(&first, None) {
+                let what = if names.len() == 1 { format!("Extracting {first}") } else { "Extracting these archives".to_owned() };
+                return self.offer_plugin(package, what, super::plugin_packages::Offered::Extract { uid, dir });
+            }
+        }
         let other = self.panel(1 - self.active);
         let (destination_plugin, to) = (other.plugin, other.listing.path.clone());
         if other.is_drives() {

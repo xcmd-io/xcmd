@@ -1562,10 +1562,18 @@ mod tests {
     #[test]
     fn catalogs_list_the_packages_of_their_version() {
         let text = r#"{"catalog":1,"version":"1.2.0","packages":[
-            {"id":"sftp","name":"SFTP","description":"Files on SSH servers","version":"1.2.0","contributes":[],"assets":{}},
-            {"id":"bare","contributes":[]}]}"#;
+            {"id":"sftp","name":"SFTP","description":"Files on SSH servers","version":"1.2.0","contributes":[
+                {"type":"executable","id":"files","roles":["filesystem"],"name":"SFTP"}],"assets":{}},
+            {"id":"bare","contributes":[
+                {"type":"executable","id":"zip","roles":["container"],"match":{"extensions":["zip"],"signatures":[{"bytes":"504b0304"}]}}]}]}"#;
         let entries = parse_catalog(text, "1.2.0").unwrap();
-        assert_eq!(entries[0], CatalogEntry { id: "sftp".into(), name: "SFTP".into(), description: "Files on SSH servers".into() });
+        assert_eq!((entries[0].id.as_str(), entries[0].name.as_str(), entries[0].description.as_str()), ("sftp", "SFTP", "Files on SSH servers"));
+        assert!(entries[0].adds_file_system("sftp.files"));
+        assert!(!entries[0].adds_file_system("bare.zip") && !entries[1].adds_file_system("bare.zip"), "not a file system");
+        assert!(entries[1].opens("a.ZIP", None), "by its name");
+        assert!(entries[1].opens("a.bin", Some(b"PK\x03\x04rest")), "by its content");
+        assert!(!entries[1].opens("a.zip", Some(b"other")), "content says no");
+        assert!(!entries[0].opens("a.zip", None));
         assert_eq!(entries[1].name, "bare", "named by its id when it has no name");
         assert!(parse_catalog(text, "1.3.0").is_err(), "another version's");
         assert!(parse_catalog(&text.replace("\"bare\"", "\"../x\""), "1.2.0").is_err());
