@@ -327,7 +327,8 @@ background tasks, where they can be stopped too.
 
 `Enter` or a double-click opens an archive an installed plugin opens (by its
 name) as a folder, as `Ctrl+PgDn` does, and any other file with the app your
-system uses for that kind of file, as Explorer, Finder or your desktop's file manager
+system uses for that kind of file (`Shift+Enter` opens any file so, an
+archive too), as Explorer, Finder or your desktop's file manager
 would: documents in their app, programs are started. On Windows, a file
 type with no app gets the usual "How do you want to open this file?"
 window. On Linux xcmd uses `xdg-open` (or `gio open`), on macOS `open`.
@@ -338,7 +339,7 @@ xcmd says why in the status bar.
 file as an archive (see [ZIP archives](#zip-archives-in-development)), also
 one found only by its first bytes; with no plugin for it, it offers one the
 release has. To open an archive with the system's app instead, use the
-context menu's Open.
+context menu's Open, or `Shift+Enter`.
 
 For plugins whose paths are local files (`"local":true` in their
 `hello`, see [the protocol](crates/xcmd-protocol/README.md#hello--handshake-always-first-id-0))
@@ -2290,7 +2291,7 @@ terminal's ``Ctrl+` `` and `Ctrl+O`, which use Control there too. Settings →
 | `Shift+F4`                  | Edit a file by name, created empty if there is none |
 | `F7`                        | New folder                     |
 | `Alt+F7`                    | Find files (see above)         |
-| `Shift+Enter`               | In search results: go to the item's folder |
+| `Shift+Enter`               | Open a file with its default app (also an archive); in search results: go to the item's folder |
 | `F2`                        | Rename                         |
 | `Ctrl+M`                    | Multi-rename the selected items (or all) |
 | `Ctrl+Shift+M`              | Undo the last multi-rename     |

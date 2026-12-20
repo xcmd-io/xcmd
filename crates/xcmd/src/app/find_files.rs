@@ -258,6 +258,15 @@ impl XcmdApp {
     pub(super) fn reveal_item(&mut self, idx: usize) {
         let p = self.panel(idx);
         if p.results.is_none() {
+            // Elsewhere, a file opens with the system's app (Enter opens an
+            // archive as a folder); a folder, as with Enter.
+            if let Some(Item::Row(r)) = p.item(p.cursor).filter(|_| p.plugin != BOOKMARKS) {
+                if !r.entry.is_dir() {
+                    let (name, dir) = (r.entry.name.clone(), p.listing.path.clone());
+                    let file = path::join(&dir, &name, &p.sep);
+                    return self.open_file(file, dir, name);
+                }
+            }
             return self.open_at_cursor(idx);
         }
         let Some(Item::Row(r)) = p.item(p.cursor) else { return };

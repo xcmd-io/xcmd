@@ -2817,6 +2817,10 @@ fn enter_opens_an_archive_a_plugin_here_opens_as_a_folder() {
     app.open_at_cursor(0);
     assert!(app.mounting.contains_key(&app.panel(0).uid), "opened as a folder");
     app.mounting.clear();
+    // Shift+Enter: with the system's app (here a copy of it, as its plugin's
+    // paths aren't local), not as a folder.
+    app.run(&ctx, CommandId::RevealItem);
+    assert!(app.mounting.is_empty(), "not opened as a folder");
     // Turned off: the system's app, as for any file.
     app.settings.disabled_plugins = vec!["archives".into()];
     assert!(!app.opens_as_folder("notes.txt"));
