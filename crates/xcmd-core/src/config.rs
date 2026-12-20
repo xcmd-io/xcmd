@@ -3,6 +3,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use fs2::FileExt;
 
@@ -10,9 +11,84 @@ fn env_dir(k: &str) -> Option<PathBuf> {
     std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
+/// The folder of settings and caches when it isn't the system's: set by
+/// xcmd in portable mode (`<app>/data`), for itself and every plugin it
+/// starts, but not for the shells of its terminals.
+pub const CONFIG_DIR_VAR: &str = "XCMD_CONFIG_DIR";
+
+/// The file whose presence next to xcmd turns portable mode on.
+pub const PORTABLE_MARKER: &str = "xcmd.portable";
+
+/// Portable mode: xcmd's folder holds everything (`data/` its settings and
+/// caches, `plugins/` its plugin packages), so it can run from a USB drive
+/// or a synced folder, and be moved.
+#[derive(Debug)]
+pub struct Portable {
+    /// xcmd's own folder, the one with `xcmd.portable`.
+    pub dir: PathBuf,
+    read_only: OnceLock<bool>,
+}
+
+impl Portable {
+    /// The folder of settings and caches.
+    pub fn data_dir(&self) -> PathBuf {
+        self.dir.join("data")
+    }
+
+    /// Nothing can be written in it (a read-only drive): xcmd runs with what
+    /// it can read, and saves, installs and updates nothing.
+    pub fn read_only(&self) -> bool {
+        *self.read_only.get_or_init(|| !writable(&self.data_dir()))
+    }
+}
+
+/// A file can be made in `dir` (made first if missing).
+fn writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    tempfile::tempfile_in(dir).is_ok()
+}
+
+static PORTABLE: OnceLock<Option<Portable>> = OnceLock::new();
+
+/// The portable folder of program `exe`: its own, when `xcmd.portable` is
+/// next to it.
+pub fn portable_at(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    dir.join(PORTABLE_MARKER).is_file().then(|| dir.to_path_buf())
+}
+
+/// Turns portable mode on for this process when `exe` (xcmd, or a program
+/// next to it) has `xcmd.portable` beside it: then [`CONFIG_DIR_VAR`] is
+/// set, for this process and the plugins it starts. Call it first thing in
+/// `main`, before any thread starts; later calls change nothing.
+pub fn init_portable(exe: &Path) -> Option<&'static Portable> {
+    PORTABLE
+        .get_or_init(|| {
+            let dir = portable_at(exe)?;
+            let portable = Portable { dir, read_only: OnceLock::new() };
+            std::env::set_var(CONFIG_DIR_VAR, portable.data_dir());
+            Some(portable)
+        })
+        .as_ref()
+}
+
+/// Portable mode, if [`init_portable`] turned it on.
+pub fn portable() -> Option<&'static Portable> {
+    PORTABLE.get().and_then(Option::as_ref)
+}
+
 /// The folder for caches: what loose plugin executables told about
 /// themselves, the plugin catalog. Losing it costs only time.
 pub fn cache_dir() -> Option<PathBuf> {
+    cache_dir_with(&env_dir)
+}
+
+fn cache_dir_with(env_dir: &dyn Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(dir) = env_dir(CONFIG_DIR_VAR) {
+        return Some(dir.join("cache"));
+    }
     if cfg!(windows) {
         env_dir("LOCALAPPDATA").map(|d| d.join("xcmd").join("cache"))
     } else if cfg!(target_os = "macos") {
@@ -23,8 +99,12 @@ pub fn cache_dir() -> Option<PathBuf> {
 }
 
 /// The folder installed plugin packages live in, one folder per package
-/// (`<id>/current.json` naming the active `<id>/<version>/`).
+/// (`<id>/current.json` naming the active `<id>/<version>/`): in portable
+/// mode, `plugins/` in xcmd's folder.
 pub fn plugins_dir() -> Option<PathBuf> {
+    if let Some(portable) = portable() {
+        return Some(portable.dir.join("plugins"));
+    }
     if cfg!(windows) {
         env_dir("LOCALAPPDATA").map(|d| d.join("xcmd").join("plugins"))
     } else if cfg!(target_os = "macos") {
@@ -36,7 +116,13 @@ pub fn plugins_dir() -> Option<PathBuf> {
 
 /// Location of the shared settings file.
 pub fn config_file() -> Option<PathBuf> {
-    let env = env_dir;
+    config_file_with(&env_dir)
+}
+
+fn config_file_with(env: &dyn Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(dir) = env(CONFIG_DIR_VAR) {
+        return Some(dir.join("settings.toml"));
+    }
     let base = if cfg!(windows) {
         env("APPDATA")
     } else if cfg!(target_os = "macos") {
@@ -100,6 +186,60 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_folder_given_holds_settings_and_caches() {
+        let given = |k: &str| (k == CONFIG_DIR_VAR).then(|| PathBuf::from("portable").join("data"));
+        assert_eq!(config_file_with(&given), Some(PathBuf::from("portable").join("data").join("settings.toml")));
+        assert_eq!(cache_dir_with(&given), Some(PathBuf::from("portable").join("data").join("cache")));
+        let none = |_: &str| None;
+        assert_eq!(config_file_with(&none), None, "no folder of the system's either");
+    }
+
+    /// In a process of its own: portable mode is the process's.
+    #[test]
+    fn portable_mode_keeps_settings_caches_and_plugins_in_xcmds_folder() {
+        const CHILD: &str = "XCMD_TEST_PORTABLE_CHILD";
+        let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(PORTABLE_MARKER), "").unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "config::tests::portable_mode_keeps_settings_caches_and_plugins_in_xcmds_folder", "--nocapture"])
+                .env(CHILD, dir.path())
+                .env_remove(CONFIG_DIR_VAR)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        };
+        assert!(portable().is_none());
+        let portable = init_portable(&dir.join("xcmd")).expect("on");
+        assert_eq!(portable.dir, dir);
+        let data = dir.join("data");
+        assert_eq!(std::env::var_os(CONFIG_DIR_VAR).map(PathBuf::from), Some(data.clone()), "for the plugins it starts");
+        assert_eq!(config_file(), Some(data.join("settings.toml")));
+        assert_eq!(cache_dir(), Some(data.join("cache")));
+        assert_eq!(plugins_dir(), Some(dir.join("plugins")));
+        update(|table| {
+            table.insert("saved".into(), true.into());
+            Ok(())
+        })
+        .unwrap();
+        assert!(data.join("settings.toml").is_file(), "saved in the folder");
+    }
+
+    #[test]
+    fn portable_mode_is_turned_on_by_a_file_next_to_xcmd() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("xcmd");
+        assert_eq!(portable_at(&exe), None);
+        fs::write(dir.path().join(PORTABLE_MARKER), "").unwrap();
+        assert_eq!(portable_at(&exe), Some(dir.path().to_path_buf()));
+        let portable = Portable { dir: dir.path().to_path_buf(), read_only: OnceLock::new() };
+        assert!(!portable.read_only());
+        assert!(portable.data_dir().is_dir(), "made when first needed");
+        assert!(!writable(&dir.path().join(PORTABLE_MARKER).join("data")), "under a file: not writable");
+    }
 
     #[test]
     fn preserves_data_and_rejects_malformed_without_leaking_it() {

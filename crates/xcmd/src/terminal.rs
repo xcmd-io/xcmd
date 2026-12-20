@@ -526,6 +526,8 @@ impl LocalTerminal {
         let mut cmd = CommandBuilder::new(program);
         cmd.cwd(dir);
         cmd.env("TERM", "xterm-256color");
+        // Portable mode is xcmd's: an xcmd started in the shell uses its own.
+        cmd.env_remove(xcmd_core::config::CONFIG_DIR_VAR);
         configure_shell(&mut cmd, shell, integration.path(), &marker)?;
         let size = PtySize {
             rows: 24,

@@ -401,7 +401,7 @@ fn entries(keymap: &Keymap) -> Vec<Entry> {
         item: Item::About,
         section: Section::About,
         title: "Cross Commander",
-        words: Cow::Borrowed("about version copy bug report"),
+        words: Cow::Borrowed("about version copy bug report portable"),
     });
     v.push(Entry {
         item: Item::Updates,
@@ -1875,6 +1875,13 @@ fn item(
                 )
                 .wrap(),
             );
+            // Portable: everything is kept in xcmd's folder.
+            if let Some(portable) = xcmd_core::config::portable() {
+                ui.add_space(6.0);
+                let read_only = if portable.read_only() { " (read-only: nothing is saved)" } else { "" };
+                let text = format!("Portable: {}{read_only}", portable.dir.display());
+                ui.add(egui::Label::new(RichText::new(text).size(12.5).color(theme.muted)).wrap().selectable(true));
+            }
             ui.add_space(12.0);
         }
         Item::Updates => updates_setting(ui, theme, v, first, actions),
@@ -1932,7 +1939,8 @@ pub(crate) fn shown_version() -> String {
 /// What Copy version info copies: the version, channel, system and
 /// architecture.
 pub(crate) fn version_info(channel: &str) -> String {
-    format!("Cross Commander {} ({channel}), {} {}", shown_version(), std::env::consts::OS, std::env::consts::ARCH)
+    let portable = if xcmd_core::config::portable().is_some() { ", portable" } else { "" };
+    format!("Cross Commander {} ({channel}{portable}), {} {}", shown_version(), std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// A borderless copy icon (two overlapping pages), 22 points square: a fill

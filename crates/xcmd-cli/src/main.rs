@@ -38,6 +38,10 @@ impl Drop for TerminalGuard {
 }
 
 fn main() -> io::Result<()> {
+    // Portable mode, as xcmd's, when it is next to an xcmd.portable.
+    if let Ok(exe) = std::env::current_exe() {
+        xcmd_core::config::init_portable(&exe);
+    }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() == 2 && args[0] == "--plugin" && args[1] == "local" {
         xcmd_plugin_local::run();

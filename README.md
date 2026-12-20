@@ -1297,6 +1297,17 @@ columns, the editor, the window's size, position and maximized state, and the Se
 Settings → General shows the file's path at the top; the folder button beside
 it opens its folder in the active panel with the cursor on the file.
 
+**Portable mode:** with an empty file `xcmd.portable` next to xcmd, it keeps
+everything in its own folder, to run from a USB drive or a synced folder:
+settings, themes, multi-rename.log and caches in `data/` (caches in
+`data/cache/`), and plugin packages in `plugins/`. Updates and plugin
+installs stay in the folder, and it stores no absolute path, so the folder
+can move. xcmd tells its plugins through `XCMD_CONFIG_DIR` (the `data/`
+folder), which the shells of its terminals don't get, so an xcmd started there
+uses its own settings. Settings → About says **Portable** and where. On a
+read-only folder it runs with what it can read and saves, installs and
+updates nothing. Saved passwords still go to the system's keyring for now.
+
 Application settings live in `[app]`; plugin-owned configuration lives in
 `[plugin.<plugin-id>]`, including each plugin's column preferences alongside
 its other configuration. Saving application settings preserves plugin

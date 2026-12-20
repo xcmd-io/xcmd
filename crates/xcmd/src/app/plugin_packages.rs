@@ -29,6 +29,9 @@ impl XcmdApp {
         let Some(running) = running_version() else {
             return self.toast("Plugins install with released builds of xcmd");
         };
+        if xcmd_core::config::portable().is_some_and(|p| p.read_only()) {
+            return self.toast("xcmd's portable folder is read-only");
+        }
         let Some(root) = xcmd_core::config::plugins_dir() else {
             return self.toast("There is no folder for plugins here");
         };
@@ -78,6 +81,9 @@ impl XcmdApp {
             .any(|slot| !self.file_systems.contains(&slot) && self.hosts[slot].is_some() && keys.contains(&self.plugin_keys[slot]));
         if mounted {
             return self.toast(format!("Close the archives the {name} plugin has open first"));
+        }
+        if xcmd_core::config::portable().is_some_and(|p| p.read_only()) {
+            return self.toast("xcmd's portable folder is read-only");
         }
         let Some(root) = xcmd_core::config::plugins_dir() else { return };
         let stopping: Vec<usize> = self.file_systems.iter().copied().filter(|&s| keys.contains(&self.plugin_keys[s])).collect();

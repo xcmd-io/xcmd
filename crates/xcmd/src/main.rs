@@ -69,6 +69,17 @@ fn main() -> Result<(), eframe::Error> {
     // plugin process, the one plugin built in. The app uses this when the
     // standalone `xcmd-plugin-local` executable is not next to it.
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // Portable mode (`xcmd.portable` next to xcmd), before anything reads
+    // a setting or starts a plugin. The update helper runs from a copy of
+    // xcmd elsewhere: it goes by the xcmd it updates.
+    let helping = args.get(1).is_some_and(|arg| arg == "--xcmd-update-helper");
+    let exe = match args.get(3) {
+        Some(updated) if helping => Some(std::path::PathBuf::from(updated)),
+        _ => std::env::current_exe().ok(),
+    };
+    if let Some(exe) = exe {
+        xcmd_core::config::init_portable(&exe);
+    }
     if args.get(1).is_some_and(|arg| arg == "--xcmd-update-helper") {
         let relaunch = args.get(4).is_none_or(|arg| arg != updater::NO_RELAUNCH);
         let result = match (&args.get(2), &args.get(3), args.len()) {

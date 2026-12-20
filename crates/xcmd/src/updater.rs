@@ -95,8 +95,14 @@ fn marker_channel(exe: &Path) -> Option<Channel> {
     marker.lines().next().and_then(Channel::parse)
 }
 
+/// The key of this installation's update settings: by its path, as one
+/// settings file serves every xcmd installed; a portable one's settings
+/// are its own, and the folder may move.
 fn config_key(exe: &Path) -> String {
-    format!("{:x}", Sha256::digest(exe.as_os_str().as_encoded_bytes()))
+    match xcmd_core::config::portable() {
+        Some(_) => "portable".to_owned(),
+        None => format!("{:x}", Sha256::digest(exe.as_os_str().as_encoded_bytes())),
+    }
 }
 
 fn config_read(exe: &Path) -> Result<toml::Table, String> {
@@ -141,7 +147,10 @@ fn config_write(exe: &Path, values: &toml::Table, expected: Option<Channel>) -> 
             }
         }
         let mut values = values.clone();
-        values.insert("exe".into(), exe.to_string_lossy().into_owned().into());
+        // No absolute path in a portable folder, which may move.
+        if xcmd_core::config::portable().is_none() {
+            values.insert("exe".into(), exe.to_string_lossy().into_owned().into());
+        }
         updates.insert(key.clone(), toml::Value::Table(values));
         prune(updates, &key, now());
         Ok(())
@@ -262,6 +271,10 @@ impl Updater {
 
     pub fn new() -> Self {
         let mut u = Self::disabled();
+        if xcmd_core::config::portable().is_some_and(|p| p.read_only()) {
+            u.status = "xcmd's portable folder is read-only, so it isn't updated".into();
+            return u;
+        }
         u.enabled = true;
         match std::env::current_exe() {
             Ok(exe) => {
