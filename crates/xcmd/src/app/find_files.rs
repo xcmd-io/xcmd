@@ -253,22 +253,10 @@ impl XcmdApp {
         self.navigate(side, root, select);
     }
 
-    /// Shift+Enter: in search results, shows the folder the item under the
-    /// cursor is in, with the cursor on it. Elsewhere, as Enter.
-    pub(super) fn reveal_item(&mut self, idx: usize) {
+    /// Enter in search results: the folder of the item under the cursor,
+    /// with the cursor on it; an item inside an archive: the archive, at it.
+    pub(super) fn go_to_found(&mut self, idx: usize) {
         let p = self.panel(idx);
-        if p.results.is_none() {
-            // Elsewhere, a file opens with the system's app (Enter opens an
-            // archive as a folder); a folder, as with Enter.
-            if let Some(Item::Row(r)) = p.item(p.cursor).filter(|_| p.plugin != BOOKMARKS) {
-                if !r.entry.is_dir() {
-                    let (name, dir) = (r.entry.name.clone(), p.listing.path.clone());
-                    let file = path::join(&dir, &name, &p.sep);
-                    return self.open_file(file, dir, name);
-                }
-            }
-            return self.open_at_cursor(idx);
-        }
         let Some(Item::Row(r)) = p.item(p.cursor) else { return };
         if self.found_in_archive(idx, &r.entry.name) {
             let name = r.entry.name.clone();
@@ -278,5 +266,32 @@ impl XcmdApp {
         let name = path::file_name(&full, &p.sep);
         let Some(dir) = path::parent(&full, &p.sep) else { return };
         self.navigate(idx, dir, Some(name));
+    }
+
+    /// Shift+Enter: the file under the cursor, with the system's app (Enter
+    /// opens an archive as a folder, and in search results goes to the
+    /// item). A folder: entered. An item inside an archive found by a
+    /// search: the archive, at it (it is opened from there).
+    pub(super) fn reveal_item(&mut self, idx: usize) {
+        let p = self.panel(idx);
+        let row = match p.item(p.cursor) {
+            Some(Item::Row(r)) if p.plugin != BOOKMARKS => r,
+            _ => return self.open_at_cursor(idx),
+        };
+        let name = row.entry.name.clone();
+        if p.results.is_none() && row.entry.is_dir() {
+            return self.open_at_cursor(idx);
+        }
+        if self.found_in_archive(idx, &name) {
+            return self.open_in_archive(idx, &name);
+        }
+        if row.entry.is_dir() {
+            let folder = p.child_path(&name);
+            return self.navigate(idx, folder, None);
+        }
+        let full = path::join(&p.listing.path, &name, &p.sep);
+        let file_name = path::file_name(&full, &p.sep);
+        let Some(dir) = path::parent(&full, &p.sep) else { return };
+        self.open_file(full, dir, file_name);
     }
 }

@@ -2342,6 +2342,11 @@ impl XcmdApp {
         if let Some(name) = self.panel(idx).cursor_name().filter(|n| self.found_in_archive(idx, n)) {
             return self.open_in_archive(idx, &name);
         }
+        // Search results: to the item, in its folder (Shift+Enter opens it).
+        let p = self.panel(idx);
+        if p.results.is_some() && matches!(p.item(p.cursor), Some(Item::Row(_))) {
+            return self.go_to_found(idx);
+        }
         let p = self.panel(idx);
         let target = match p.item(p.cursor) {
             Some(Item::Up) => None,

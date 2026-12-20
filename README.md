@@ -299,8 +299,10 @@ of; going back then says so, with a **Search again** button (or
 or a changed one, is a new place, after the folder (or search) it started
 from.
 
-Everything works on the items found as on a folder's: `Enter` opens one
-(a folder found: the tab goes there), `F3` / `F4` view and edit, the
+Everything works on the items found as on a folder's, except `Enter`, which
+goes to the item: its folder, with the cursor on it. `Shift+Enter` opens a
+file found with the system's app (a folder found: the tab goes into it),
+`F3` / `F4` view and edit, the
 selection, quick search, the filter and sorting work as usual, and so do
 copy, move, delete and rename. An operation on items in several folders
 is sent once for each folder. Copies and moves put them all into the
@@ -311,9 +313,8 @@ folder (`dest\src\app\pack.rs`), and the folders on the way are created,
 or merged into if they are there. If items would share a name without
 their folders, the window lists them and copies nothing. A file inside a
 selected folder goes once, with the folder; a move leaves the folders the
-items came from in place. The window remembers the choice. `Shift+Enter` shows the folder of the item
-under the cursor, with the cursor on it. `Ctrl+←` / `Ctrl+→` towards the other panel
-shows it there instead (an item inside an archive: the archive).
+items came from in place. The window remembers the choice. `Ctrl+←` / `Ctrl+→` towards the other panel
+shows the item's folder there instead (an item inside an archive: the archive).
 
 Items found inside an archive are named through it
 (`src\data.zip\docs\readme.txt`). `Enter` (or `Shift+Enter`) on one opens
@@ -2265,7 +2266,7 @@ terminal's ``Ctrl+` `` and `Ctrl+O`, which use Control there too. Settings →
 | `↑ ↓ PgUp PgDn Home End`    | Move                           |
 | `Ctrl+Home`, `Ctrl+End`     | First / last item              |
 | `←` / `→`                   | Scroll the columns sideways, when wider than the panel |
-| `Enter`, double-click | Open folder, archive as a folder, or file with its default app |
+| `Enter`, double-click | Open folder, archive as a folder, or file with its default app; in search results: go to the item |
 | `Ctrl+PgDn` | Open folder, or browse a file with a matching container plugin |
 | `Backspace`, `Ctrl+PgUp`, `Alt+↑`  | Parent folder (`Alt+↑` not in compare mode) |
 | `Alt+←` / `Alt+→`, mouse back / forward buttons | Back / forward in the tab's history |
@@ -2291,7 +2292,7 @@ terminal's ``Ctrl+` `` and `Ctrl+O`, which use Control there too. Settings →
 | `Shift+F4`                  | Edit a file by name, created empty if there is none |
 | `F7`                        | New folder                     |
 | `Alt+F7`                    | Find files (see above)         |
-| `Shift+Enter`               | Open a file with its default app (also an archive); in search results: go to the item's folder |
+| `Shift+Enter`               | Open a file with its default app (also an archive, or one found by a search) |
 | `F2`                        | Rename                         |
 | `Ctrl+M`                    | Multi-rename the selected items (or all) |
 | `Ctrl+Shift+M`              | Undo the last multi-rename     |

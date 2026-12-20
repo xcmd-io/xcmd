@@ -96,9 +96,8 @@ pub enum CommandId {
     HardLink,
     /// Opens the Find files dialog for the active tab (Alt+F7).
     FindFiles,
-    /// In search results: shows the folder of the item under the cursor,
-    /// with the cursor on it; elsewhere, opens the file under the cursor
-    /// with the system's app (Shift+Enter).
+    /// Opens the file under the cursor with the system's app, an archive
+    /// too (Shift+Enter).
     RevealItem,
     /// Asks for a new name for the item under the cursor.
     Rename,
@@ -538,7 +537,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::SymbolicLink, title: "Create symbolic link…", hints: "" },
     Command { id: CommandId::HardLink, title: "Create hard link…", hints: "" },
     Command { id: CommandId::FindFiles, title: "Find files…", hints: "" },
-    Command { id: CommandId::RevealItem, title: "Open with the system's app, or go to the folder of the item found", hints: "" },
+    Command { id: CommandId::RevealItem, title: "Open with the system's app", hints: "" },
     Command { id: CommandId::Rename, title: "Rename…", hints: "" },
     Command { id: CommandId::MultiRename, title: "Multi-rename…", hints: "" },
     Command { id: CommandId::UndoMultiRename, title: "Undo last multi-rename…", hints: "" },

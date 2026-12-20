@@ -4452,6 +4452,49 @@ fn ctrl() -> Modifiers {
 }
 
 #[test]
+fn enter_goes_to_an_item_found_and_shift_enter_opens_it() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("a").join("deep")).unwrap();
+    std::fs::write(dir.path().join("a").join("x.rs"), b"a").unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, dir.path().to_str().unwrap().into(), None);
+    finish_requests(&mut app);
+    let search = |app: &mut XcmdApp, names: &str| {
+        let root = app.panel(0).listing.path.clone();
+        let form = FindDialog::new(app.panel(0).uid, root, names.into(), Vec::new(), true);
+        let criteria = Criteria { names: xcmd_core::search::Query::parse(names).unwrap(), ..Criteria::default() };
+        app.find_in_tab(LOCAL, criteria, names.into(), names.into(), false, form);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.panel(0).results.as_ref().is_some_and(FindResults::is_running) || app.panel(0).listing.is_loading() {
+            assert!(Instant::now() < deadline, "the search did not end");
+            app.panel_mut(0).tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.panel_mut(0).tick();
+        let found = (0..app.panel(0).listing.len()).find(|&i| app.panel(0).listing.get(i).is_some()).expect("found");
+        let row = found + app.panel(0).has_up() as usize;
+        app.panel_mut(0).set_cursor_row(row);
+    };
+    app.active = 0;
+    search(&mut app, "x.rs");
+    app.run(&ctx, CommandId::Open);
+    finish_requests(&mut app);
+    assert!(app.panel(0).results.is_none());
+    assert!(app.panel(0).listing.path.ends_with("a"), "{}", app.panel(0).listing.path);
+    assert_eq!(app.panel(0).cursor_name().as_deref(), Some("x.rs"), "the cursor on it");
+
+    // A folder found: Enter goes to it in its folder, Shift+Enter into it.
+    app.navigate(0, dir.path().to_str().unwrap().into(), None);
+    finish_requests(&mut app);
+    search(&mut app, "deep/");
+    app.run(&ctx, CommandId::RevealItem);
+    finish_requests(&mut app);
+    assert!(app.panel(0).listing.path.ends_with("deep"), "{}", app.panel(0).listing.path);
+}
+
+#[test]
 fn copies_search_results_with_their_folders_or_refuses_clashes_without() {
     let dir = tempfile::tempdir().unwrap();
     let (root, dest) = (dir.path().join("root"), dir.path().join("dest"));
