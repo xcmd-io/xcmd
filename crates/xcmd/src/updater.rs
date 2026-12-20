@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::release::packages::{self, PackageAsset, LEGACY};
 pub use crate::release::{Channel, NO_RELEASES};
 use crate::release::{
-    asset_version, check, fetch, fetch_text, hash_file, parse_catalog, parse_release, release_json, target, Asset,
+    asset_version, check, fetch, fetch_text, hash_file, parse_catalog, parse_release, release_json, Asset,
     CatalogEntry, Progress, Release, CANCELLED, GONE, MAX_BINARY,
 };
 
@@ -1356,6 +1356,8 @@ pub fn clean_after_restart(stage: PathBuf) {
 
 #[cfg(test)]
 mod tests {
+    use crate::release::target;
+
     #[test]
     fn an_update_installed_on_exit_is_reported_at_the_next_start() {
         let note = super::quiet_result_file(&std::env::current_exe().unwrap()).unwrap();
