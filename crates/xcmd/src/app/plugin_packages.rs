@@ -219,14 +219,15 @@ impl XcmdApp {
     pub(super) fn package_views(&self) -> (Vec<crate::settings_dlg::PackageView>, Vec<crate::settings_dlg::AvailableView>, Option<String>) {
         use crate::settings_dlg::{AvailableAction, AvailableView, PackageView};
         let running = running_version();
-        let installed: Vec<PackageView> = self.registry.packages.iter()
-            .filter(|p| p.origin != Origin::BuiltIn)
-            .map(|p| {
+        let installed: Vec<PackageView> = self.registry.packages.iter().enumerate()
+            .map(|(i, p)| {
                 let id = &p.manifest.id;
+                let keys = self.registry.entries.iter().filter(|e| e.package == i).map(|e| e.key.clone()).collect();
                 let differs = p.origin == Origin::Installed
                     && running.is_some_and(|r| p.manifest.version.as_deref().is_some_and(|v| v != r));
                 PackageView {
                     id: id.clone(),
+                    keys,
                     name: p.manifest.name.clone(),
                     version: p.manifest.version.clone(),
                     origin: p.origin.label(),

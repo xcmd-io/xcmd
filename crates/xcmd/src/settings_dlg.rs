@@ -105,9 +105,12 @@ pub struct PluginView {
     pub switch: Option<String>,
 }
 
-/// A plugin package found, as Settings → Plugins lists it.
+/// A plugin package found, as Settings → Plugins lists it: its plugins'
+/// cards under it (or, for one plugin, its card with its package's).
 pub struct PackageView {
     pub id: String,
+    /// Its plugins' keys.
+    pub keys: Vec<String>,
     pub name: String,
     pub version: Option<String>,
     /// Where it was found ("installed", "next to xcmd"…).
@@ -1861,13 +1864,31 @@ fn item(
         Item::Columns => columns_setting(ui, theme, v, e, first, actions),
         Item::Shortcut(_) => {}
         Item::Plugin => {
-            for plugin in &v.plugins {
-                plugin_card(ui, theme, plugin, actions);
+            // The plugins, by package: each package where its first plugin
+            // is in the list.
+            let archives = archive_plugins(ui, v.disabled_plugins);
+            let cards: Vec<&PluginView> = v.plugins.iter().chain(archives.iter()).collect();
+            let package_of = |c: &PluginView| {
+                let key = c.restart.as_ref().or(c.switch.as_ref())?;
+                v.packages.iter().position(|p| p.keys.contains(key))
+            };
+            let mut drawn = Vec::new();
+            for card in &cards {
+                match package_of(card) {
+                    None => plugin_card(ui, theme, card, None, actions),
+                    Some(i) if drawn.contains(&i) => {}
+                    Some(i) => {
+                        drawn.push(i);
+                        let mine: Vec<&PluginView> = cards.iter().copied().filter(|c| package_of(c) == Some(i)).collect();
+                        package_group(ui, theme, &v.packages[i], &mine, actions);
+                    }
+                }
             }
-            for plugin in archive_plugins(ui, v.disabled_plugins) {
-                plugin_card(ui, theme, &plugin, actions);
+            // Packages none of whose plugins is listed (only data, say).
+            for (_, package) in v.packages.iter().enumerate().filter(|(i, _)| !drawn.contains(i)) {
+                package_group(ui, theme, package, &[], actions);
             }
-            packages_list(ui, theme, v, actions);
+            available_list(ui, theme, v, actions);
             if let Some(saved) = &v.saved_passwords {
                 saved_passwords_card(ui, theme, saved, actions);
             }
@@ -2959,7 +2980,60 @@ fn ctx_name(ui: &Ui, r: &Response, name: &str) {
 /// second line lines up there.
 const NAME_X: f32 = 40.0 + 8.0 + 4.0 + 18.0 + 8.0;
 
-fn plugin_card(ui: &mut Ui, theme: &Theme, p: &PluginView, actions: &mut Vec<SettingsAction>) {
+/// Package `package` with its plugins' cards `cards`: one plugin's card
+/// shows its package too; several are under a heading of the package's.
+fn package_group(ui: &mut Ui, theme: &Theme, package: &PackageView, cards: &[&PluginView], actions: &mut Vec<SettingsAction>) {
+    if let [card] = cards {
+        if package.keys.len() <= 1 {
+            return plugin_card(ui, theme, card, Some(package), actions);
+        }
+    }
+    egui::Frame::NONE
+        .fill(theme.panel)
+        .stroke(Stroke::new(1.0_f32, theme.border))
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(RichText::new(&package.name).size(13.5).strong().color(theme.text));
+                if let Some(version) = &package.version {
+                    ui.label(RichText::new(version).size(12.5).color(theme.muted));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    package_extras(ui, theme, package, actions);
+                });
+            });
+            if let Some(text) = &package.note {
+                ui.add(egui::Label::new(RichText::new(text).size(12.5).color(theme.muted)).wrap());
+            }
+            if !cards.is_empty() {
+                ui.add_space(8.0);
+            }
+            for card in cards {
+                plugin_card(ui, theme, card, None, actions);
+            }
+        });
+    ui.add_space(6.0);
+}
+
+/// Where a package comes from, and Remove for one installed here (right to
+/// left).
+fn package_extras(ui: &mut Ui, theme: &Theme, package: &PackageView, actions: &mut Vec<SettingsAction>) {
+    if package.removable {
+        let label = if package.busy { "Removing…" } else { "Remove" };
+        let b = crate::dialog::plain_button(ui, theme, label, !package.busy, FIELD_H);
+        ctx_name(ui, &b, &format!("Remove the {} plugin", package.name));
+        if b.clicked() {
+            actions.push(SettingsAction::RemovePlugin(package.id.clone()));
+        }
+    }
+    ui.label(RichText::new(package.origin).size(12.5).color(theme.muted));
+}
+
+fn plugin_card(ui: &mut Ui, theme: &Theme, p: &PluginView, package: Option<&PackageView>, actions: &mut Vec<SettingsAction>) {
     egui::Frame::NONE
         .fill(theme.panel)
         .stroke(Stroke::new(1.0_f32, theme.border))
@@ -3009,8 +3083,18 @@ fn plugin_card(ui: &mut Ui, theme: &Theme, p: &PluginView, actions: &mut Vec<Set
                         let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
                         ui.painter().circle_filled(dot.center(), 3.5, theme.added);
                     }
+                    if let Some(package) = package {
+                        ui.add_space(8.0);
+                        package_extras(ui, theme, package, actions);
+                    }
                 });
             });
+            if let Some(text) = package.and_then(|p| p.note.as_ref()) {
+                ui.horizontal(|ui| {
+                    ui.add_space(NAME_X);
+                    ui.add(egui::Label::new(RichText::new(text).size(12.5).color(theme.muted)).wrap());
+                });
+            }
             // Why it failed, or where it goes.
             let note = match &p.status {
                 PluginStatus::Failed(why) => Some((why.as_str(), theme.error)),
@@ -3091,9 +3175,9 @@ fn saved_passwords_card(ui: &mut Ui, theme: &Theme, v: &SavedPasswordsView, acti
     ui.add_space(6.0);
 }
 
-/// The plugin packages found (Remove for those installed here), then those
-/// the channel's release offers (Install).
-fn packages_list(ui: &mut Ui, theme: &Theme, v: &SettingsView, actions: &mut Vec<SettingsAction>) {
+/// The packages the channel's release offers that aren't installed
+/// (Install).
+fn available_list(ui: &mut Ui, theme: &Theme, v: &SettingsView, actions: &mut Vec<SettingsAction>) {
     let heading = |ui: &mut Ui, text: &str| {
         ui.add_space(10.0);
         ui.label(RichText::new(text).size(12.5).strong().color(theme.muted));
@@ -3114,35 +3198,6 @@ fn packages_list(ui: &mut Ui, theme: &Theme, v: &SettingsView, actions: &mut Vec
     let note = |ui: &mut Ui, text: &str| {
         ui.add(egui::Label::new(RichText::new(text).size(12.5).color(theme.muted)).wrap());
     };
-    if !v.packages.is_empty() {
-        heading(ui, "Packages");
-    }
-    for p in &v.packages {
-        card(ui, &mut |ui: &mut Ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(RichText::new(&p.name).size(13.5).color(theme.text));
-                if let Some(version) = &p.version {
-                    ui.label(RichText::new(version).size(12.5).color(theme.muted));
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if p.removable {
-                        let label = if p.busy { "Removing…" } else { "Remove" };
-                        let b = crate::dialog::plain_button(ui, theme, label, !p.busy, FIELD_H);
-                        ctx_name(ui, &b, &format!("Remove the {} plugin", p.name));
-                        if b.clicked() {
-                            actions.push(SettingsAction::RemovePlugin(p.id.clone()));
-                        }
-                    } else {
-                        ui.label(RichText::new(p.origin).size(12.5).color(theme.muted));
-                    }
-                });
-            });
-            if let Some(text) = &p.note {
-                note(ui, text);
-            }
-        });
-    }
     if v.available.is_empty() && v.packages_note.is_none() {
         return;
     }

@@ -2648,14 +2648,24 @@ fn registry_of(list: &[(&str, &str, &str)]) -> Registry {
             r#"{{"manifest":1,"id":"{id}","name":"{name}","version":"1.0","contributes":[{{"type":"executable","id":"{contribution}","path":"bin/x","roles":["filesystem"],"name":"{name}","root_icon":"terminal"}}]}}"#
         )).unwrap();
         let Kind::Executable(exe) = &manifest.contributions[0].kind else { unreachable!() };
+        // Contributions of one package id go to one package.
+        let package = match registry.packages.iter().position(|p| p.manifest.id == *id) {
+            Some(i) => {
+                registry.packages[i].manifest.contributions.push(manifest.contributions[0].clone());
+                i
+            }
+            None => {
+                registry.packages.push(Package { manifest: manifest.clone(), dir: None, origin: Origin::Installed });
+                registry.packages.len() - 1
+            }
+        };
         registry.entries.push(Entry {
             key: format!("{id}.{contribution}"),
-            package: registry.packages.len(),
+            package,
             exe: exe.clone(),
             launch: Launch::Program { program: "xcmd-plugin-missing".into(), args: Vec::new() },
             origin: Origin::Installed,
         });
-        registry.packages.push(Package { manifest, dir: None, origin: Origin::Installed });
     }
     registry
 }
@@ -2699,7 +2709,7 @@ fn plugin_packages_come_and_go_while_running() {
 fn settings_lists_plugin_packages_to_remove_and_install() {
     let ctx = egui::Context::default();
     let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), [None, None, None, None], [None, None, None, None]);
-    app.apply_registry(registry_of(&[("demo", "files", "Demo")]));
+    app.apply_registry(registry_of(&[("demo", "files", "Demo"), ("duo", "a", "Duo"), ("duo", "b", "Duo B")]));
     app.updater.set_catalog_for_test(vec![crate::release::CatalogEntry {
         id: "extra".into(), name: "Extra".into(), description: "More files to browse".into(), contributions: Vec::new(),
     }]);
@@ -2725,9 +2735,12 @@ fn settings_lists_plugin_packages_to_remove_and_install() {
         }
         output.drop_without_applying_deltas();
     }
-    for text in ["Packages", "Demo", "Remove", "Available", "Extra", "More files to browse"] {
+    // One list: each plugin once, with where it comes from and Remove; a
+    // package of several under its name ("Duo", and its two plugins).
+    for text in ["Demo", "installed", "Remove", "Duo", "Duo B", "Available", "Extra", "More files to browse"] {
         assert!(seen.contains(text), "{text} not shown: {seen:?}");
     }
+    assert!(!seen.contains("Packages"), "no second list");
 }
 
 #[test]
