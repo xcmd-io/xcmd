@@ -101,6 +101,26 @@ impl Job {
         }
     }
 
+    /// The key of the passwords saved in files (portable xcmd): asks xcmd,
+    /// which asks the user for the master password if it must. `None`: not
+    /// given (cancelled, or passwords aren't saved here).
+    pub async fn unlock(&mut self) -> Result<Option<xcmd_core::secrets::Key>> {
+        self.check()?;
+        self.q += 1;
+        send(Response::Unlock { id: self.id, q: self.q });
+        loop {
+            tokio::select! {
+                _ = self.cancelled.changed() => return Err(Failure::cancelled()),
+                answer = self.answers.recv() => {
+                    let answer = answer.ok_or_else(Failure::cancelled)?;
+                    if answer.q == self.q {
+                        return Ok(answer.values.get("key").and_then(|k| xcmd_core::secrets::decode_key(k)));
+                    }
+                }
+            }
+        }
+    }
+
     /// Shows a form and waits for the answer. Cancelling the form (or the
     /// request) is `Err(cancelled)`.
     pub async fn form(&mut self, title: &str, message: String, fields: Vec<FormField>, choices: Vec<Choice>) -> Result<Answer> {
@@ -136,6 +156,12 @@ impl JobHandle {
     /// Sends it a request, as [`run`] does to a session.
     pub fn command(&self, request: Request) {
         let _ = self.command.try_send(request);
+    }
+
+    /// Answers the job's `unlock` number `q` with `key` (or none).
+    pub fn unlock_answer(&self, q: u64, key: Option<&xcmd_core::secrets::Key>) {
+        let values = key.map(|k| ("key".to_owned(), xcmd_core::secrets::encode_key(k))).into_iter().collect();
+        let _ = self.answer.send(Answer { q, choice: "unlock".into(), values });
     }
 
     pub fn answer(&self, q: u64, choice: &str, values: &[(&str, &str)]) {
@@ -295,6 +321,12 @@ pub fn run<P: Plugin>(plugin: P) -> io::Result<()> {
                     if running.answers.send(Answer { q, choice, values }).is_err() {
                         eprintln!("{program}: request {target} no longer accepts answers");
                     }
+                }
+            }
+            Request::UnlockAnswer { target, q, key, .. } => {
+                if let Some(running) = jobs.get(&target) {
+                    let values = key.into_iter().map(|k| ("key".to_owned(), k)).collect();
+                    let _ = running.answers.send(Answer { q, choice: "unlock".into(), values });
                 }
             }
             request => {

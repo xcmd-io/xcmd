@@ -1312,7 +1312,14 @@ can move. xcmd tells its plugins through `XCMD_CONFIG_DIR` (the `data/`
 folder), which the shells of its terminals don't get, so an xcmd started there
 uses its own settings. Settings → About says **Portable** and where. On a
 read-only folder it runs with what it can read and saves, installs and
-updates nothing. Saved passwords still go to the system's keyring for now.
+updates nothing. Saved passwords are kept in the folder too (`data/secrets/`),
+encrypted with a master password (Argon2id, XChaCha20-Poly1305): the first
+plugin to save one asks xcmd to set it, with **Don't save passwords**
+instead; xcmd asks for it once a session, when a plugin first needs a saved
+password, and gives the plugins only the key it derives. If it is forgotten,
+the passwords saved with it are lost. Settings → Plugins has **Change master
+password**, **Forget saved passwords** and **Lock now** (or **Save
+passwords**, when turned off).
 
 Application settings live in `[app]`; plugin-owned configuration lives in
 `[plugin.<plugin-id>]`, including each plugin's column preferences alongside

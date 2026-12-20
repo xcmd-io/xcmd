@@ -1453,6 +1453,12 @@ pub enum Request {
     Answer { id: u64, target: u64, q: u64, choice: String, all: bool },
     /// Answer to a form; it has no response of its own.
     FormAnswer { id: u64, target: u64, q: u64, choice: String, values: BTreeMap<String, String> },
+    /// `{"id":21,"op":"unlock_answer","target":20,"q":3,"key":"<base64>"}` —
+    /// the answer to `unlock` number `q` of request `target`: the key of the
+    /// saved passwords (32 bytes, base64). Without `key`: none (the user
+    /// cancelled, or passwords aren't saved here); the plugin then asks for
+    /// the password as usual and doesn't save it. No response of its own.
+    UnlockAnswer { id: u64, target: u64, q: u64, key: Option<String> },
     /// `{"id":9,"op":"roots"}` — the places to start from (drives…), for
     /// the drive menu. Answered with `roots`, then `done`.
     Roots { id: u64 },
@@ -1539,6 +1545,7 @@ impl Request {
             | Request::Copy { id, .. }
             | Request::Answer { id, .. }
             | Request::FormAnswer { id, .. }
+            | Request::UnlockAnswer { id, .. }
             | Request::Roots { id }
             | Request::RootAction { id, .. }
             | Request::Reorder { id, .. }
@@ -1685,6 +1692,14 @@ impl Request {
                 o.int("q", *q as i64);
                 o.str("choice", choice);
                 o.raw("all", if *all { "true" } else { "false" });
+            }
+            Request::UnlockAnswer { target, q, key, .. } => {
+                o.str("op", "unlock_answer");
+                o.int("target", *target as i64);
+                o.int("q", *q as i64);
+                if let Some(key) = key {
+                    o.str("key", key);
+                }
             }
             Request::FormAnswer { target, q, choice, values, .. } => {
                 o.str("op", "form_answer");
@@ -1945,6 +1960,12 @@ impl Request {
                 choice: s("choice").ok_or("missing \"choice\"")?,
                 all: v.get("all").and_then(Json::as_bool).unwrap_or(false),
             },
+            "unlock_answer" => Request::UnlockAnswer {
+                id,
+                target: v.get("target").and_then(Json::as_u64).ok_or("missing \"target\"")?,
+                q: v.get("q").and_then(Json::as_u64).ok_or("missing \"q\"")?,
+                key: s("key"),
+            },
             "form_answer" => {
                 let mut values = BTreeMap::new();
                 if let Some(raw) = v.get("values") {
@@ -2157,6 +2178,12 @@ pub enum Response {
     },
     /// A request-scoped form, possibly without fields for a confirmation.
     Form { id: u64, q: u64, title: String, message: String, fields: Vec<FormField>, choices: Vec<Choice> },
+    /// `{"id":20,"type":"unlock","q":3}` — inside request `id`: the plugin
+    /// needs the key of the saved passwords, kept in files by portable xcmd
+    /// (`XCMD_SECRETS=file`). xcmd asks for its master password if it
+    /// hasn't yet (or, at the first save, to set one), and answers with
+    /// `unlock_answer`. The plugin never sees the master password.
+    Unlock { id: u64, q: u64 },
     /// `{"id":9,"type":"roots","group":"Drives","items":[{"path":"C:\\","name":"C:","label":"Windows","kind":"drive"}]}`
     /// — the answer to `roots`: the places to start from, under a heading
     /// of the plugin's choosing. Each `roots` is the whole list so far; a
@@ -2221,6 +2248,7 @@ impl Response {
             | Response::Item { id, .. }
             | Response::Ask { id, .. }
             | Response::Form { id, .. }
+            | Response::Unlock { id, .. }
             | Response::Roots { id, .. }
             | Response::Size { id, .. }
             | Response::SubSize { id, .. }
@@ -2441,6 +2469,10 @@ impl Response {
                 if let Some(i) = dst {
                     i.write_json(o.key("dst"));
                 }
+            }
+            Response::Unlock { q, .. } => {
+                o.str("type", "unlock");
+                o.int("q", *q as i64);
             }
             Response::Form { q, title, message, fields, choices, .. } => {
                 o.str("type", "form");
@@ -2767,6 +2799,7 @@ impl Response {
                     fields, choices,
                 }
             },
+            "unlock" => Response::Unlock { id, q: v.get("q").and_then(Json::as_u64).ok_or("missing \"q\"")? },
             "done" => Response::Done { id, path: s("path"), parent: s("parent"), name: s("name") },
             "size" => Response::Size {
                 id,
@@ -2937,6 +2970,18 @@ mod tests {
         assert!(!fields[0].secret && !fields[0].required);
         assert!(matches!(Request::from_line(r#"{"id":2,"op":"form_answer","target":1,"q":1,"choice":"ok"}"#), Ok(Request::FormAnswer { values, .. }) if values.is_empty()));
         assert!(Response::from_line(r#"{"id":1,"type":"form","q":1,"title":"Confirm","message":"","fields":[],"choices":[{"key":"ok","label":"OK"}]}"#).is_ok());
+    }
+
+    #[test]
+    fn unlocks_round_trip() {
+        let unlock = Response::Unlock { id: 20, q: 3 };
+        assert_eq!(unlock.to_line(), r#"{"id":20,"type":"unlock","q":3}"#);
+        assert_eq!(Response::from_line(&unlock.to_line()).unwrap(), unlock);
+        for key in [Some("a2V5".to_owned()), None] {
+            let answer = Request::UnlockAnswer { id: 21, target: 20, q: 3, key };
+            assert_eq!(Request::from_line(&answer.to_line()).unwrap(), answer);
+        }
+        assert!(Response::from_line(r#"{"id":20,"type":"unlock"}"#).is_err());
     }
 
     #[test]

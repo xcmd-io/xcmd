@@ -154,12 +154,12 @@ impl PluginForm {
     }
 }
 
-struct Controls {
-    fields: Vec<egui::Response>,
-    buttons: Vec<egui::Response>,
+pub(crate) struct Controls {
+    pub(crate) fields: Vec<egui::Response>,
+    pub(crate) buttons: Vec<egui::Response>,
 }
 
-fn form_contents(
+pub(crate) fn form_contents(
     ui: &mut egui::Ui,
     theme: &Theme,
     own_window: bool,

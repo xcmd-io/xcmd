@@ -43,6 +43,7 @@ pub mod props;
 pub mod registry;
 pub mod rename;
 pub mod search;
+pub mod secrets;
 pub mod select;
 pub mod transfer;
 pub mod view;

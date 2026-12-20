@@ -66,6 +66,28 @@ struct Running {
 }
 
 impl Job {
+    /// The key of the passwords saved in files (portable xcmd): asks xcmd,
+    /// which asks the user for the master password if it must. `None`: not
+    /// given (cancelled, or passwords aren't saved here).
+    async fn unlock(&mut self) -> Result<Option<xcmd_core::secrets::Key>> {
+        self.check()?;
+        self.q += 1;
+        send(Response::Unlock { id: self.id, q: self.q });
+        loop {
+            tokio::select! {
+                _ = self.cancelled.changed() => {
+                    return Err(Failure::new(code::CANCELLED, "Cancelled"));
+                }
+                answer = self.answers.recv() => {
+                    let answer = answer.ok_or_else(|| Failure::new(code::CANCELLED, "Cancelled"))?;
+                    if answer.q == self.q {
+                        return Ok(answer.values.get("key").and_then(|k| xcmd_core::secrets::decode_key(k)));
+                    }
+                }
+            }
+        }
+    }
+
     fn check(&self) -> Result<()> {
         if *self.cancelled.borrow() {
             Err(Failure::new(code::CANCELLED, "Cancelled"))
@@ -202,6 +224,12 @@ fn main() -> io::Result<()> {
                     if running.answers.send(Answer { q, choice, values }).is_err() {
                         eprintln!("xcmd-plugin-sftp: request {target} no longer accepts answers");
                     }
+                }
+            }
+            Request::UnlockAnswer { target, q, key, .. } => {
+                if let Some(running) = jobs.get(&target) {
+                    let values = key.into_iter().map(|k| ("key".to_owned(), k)).collect();
+                    let _ = running.answers.send(Answer { q, choice: "unlock".into(), values });
                 }
             }
             Request::WriteBegin {

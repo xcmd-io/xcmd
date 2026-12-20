@@ -125,6 +125,10 @@ impl XcmdApp {
             packages,
             available,
             packages_note,
+            saved_passwords: xcmd_core::secrets::store_dir().map(|dir| crate::settings_dlg::SavedPasswordsView {
+                state: xcmd_core::secrets::state(&dir),
+                unlocked: self.secrets_unlocked(),
+            }),
             columns,
             update: &self.updater,
             keymap: &self.keymap,
@@ -161,6 +165,16 @@ impl XcmdApp {
                 SettingsAction::SetPluginEnabled(key, on) => self.set_plugin_enabled(&key, on),
                 SettingsAction::InstallPlugin(id) => self.install_plugin(ctx, &id),
                 SettingsAction::RemovePlugin(id) => self.remove_plugin(&id),
+                SettingsAction::SavedPasswords(action) => {
+                    use crate::settings_dlg::SavedPasswordsAction as A;
+                    use super::secrets::MasterKind;
+                    match action {
+                        A::Change => self.open_master_dialog(MasterKind::Change),
+                        A::Forget => self.open_master_dialog(MasterKind::Forget),
+                        A::TurnOn => self.open_master_dialog(MasterKind::Create),
+                        A::Lock => self.lock_secrets(),
+                    }
+                }
                 SettingsAction::RestartPlugin(key) => {
                     if let Some(plugin) = self.plugin_keys.iter().position(|k| *k == key) {
                         self.restart_plugin(plugin);

@@ -2328,7 +2328,7 @@ pub async fn handle(
             )
             .await
         }
-        Request::Details { .. } | Request::Size { .. } | Request::FormAnswer { .. } | Request::Renames { .. } | Request::Link { .. }
+        Request::Details { .. } | Request::Size { .. } | Request::FormAnswer { .. } | Request::UnlockAnswer { .. } | Request::Renames { .. } | Request::Link { .. }
         | Request::ContainerBegin { .. } | Request::ContainerCommit { .. }
         | Request::ContainerRead { .. } | Request::ContainerAbort { .. }
         | Request::ShellOpen { .. } | Request::ShellInput { .. } | Request::ShellResize { .. } | Request::ShellCd { .. }

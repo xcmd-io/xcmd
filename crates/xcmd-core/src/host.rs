@@ -194,6 +194,13 @@ impl PluginHost {
                             }
                             continue;
                         }
+                        // The key of the saved passwords: xcmd answers, also
+                        // inside a request a worker made (as with forms).
+                        if matches!(r, Response::Unlock { .. }) {
+                            if tx.send(HostEvent::Response(r)).is_err() { return; }
+                            if !pending.swap(true, Ordering::AcqRel) { waker(); }
+                            continue;
+                        }
                         let subscriptions = subscriptions.lock().unwrap_or_else(|e| e.into_inner());
                         if matches!(r, Response::Done { .. } | Response::Error { .. }) {
                             let mut questions = reader_questions.lock().unwrap_or_else(|e| e.into_inner());
@@ -364,8 +371,9 @@ impl PluginHost {
                 }
             }
         }
-        if matches!(req, Request::FormAnswer { .. }) {
-            // Best effort: clear the serialized copy even when the pipe fails.
+        if matches!(req, Request::FormAnswer { .. } | Request::UnlockAnswer { .. }) {
+            // Best effort: clear the serialized copy (a password, a key)
+            // even when the pipe fails.
             unsafe {
                 for byte in line.as_bytes_mut() {
                     std::ptr::write_volatile(byte, 0);

@@ -489,6 +489,39 @@ async fn credential<T: Send + 'static>(
         .map_err(|_| Failure::new("credentials", "OS credential store task failed"))?
 }
 
+/// A password or passphrase saved in files (portable xcmd), asking xcmd
+/// for the key only if there is one.
+async fn file_secret(dir: &std::path::Path, service: &str, account: &str, job: &mut Job) -> Result<Option<Zeroizing<String>>> {
+    let (package, name) = xcmd_core::secrets::entry_name(service, account);
+    if !xcmd_core::secrets::has(dir, &package, &name) {
+        return Ok(None);
+    }
+    let Some(key) = job.unlock().await? else { return Ok(None) };
+    xcmd_core::secrets::get(dir, &key, &package, &name)
+        .map_err(|e| Failure::new("credentials", format!("Cannot read the saved password: {e}")))
+}
+
+/// Saves a password or passphrase in files (portable xcmd), unless they
+/// aren't saved there or the key isn't given.
+async fn save_file_secret(dir: &std::path::Path, service: &str, account: &str, secret: &str, job: &mut Job) -> Result<()> {
+    if xcmd_core::secrets::state(dir) == xcmd_core::secrets::State::Off {
+        return Ok(());
+    }
+    let Some(key) = job.unlock().await? else { return Ok(()) };
+    let (package, name) = xcmd_core::secrets::entry_name(service, account);
+    xcmd_core::secrets::set(dir, &key, &package, &name, secret)
+        .map_err(|e| Failure::new("credentials", format!("Signed in, but the password could not be saved: {e}")))
+}
+
+/// The saved password of `connection`: in files with portable xcmd, else in
+/// the OS credential store.
+pub async fn saved_password(connection: &Connection, job: &mut Job) -> Result<Option<Zeroizing<String>>> {
+    match xcmd_core::secrets::store_dir() {
+        Some(dir) => file_secret(&dir, "xcmd.sftp", &connection.credential_id(), job).await,
+        None => password(connection).await,
+    }
+}
+
 pub async fn password(connection: &Connection) -> Result<Option<Zeroizing<String>>> {
     let connection = connection.clone();
     credential(move || match entry(&connection)?.get_password() {
@@ -518,6 +551,9 @@ pub async fn save_password_or_confirm(
     password: &str,
     job: &mut Job,
 ) -> Result<()> {
+    if let Some(dir) = xcmd_core::secrets::store_dir() {
+        return save_file_secret(&dir, "xcmd.sftp", &connection.credential_id(), password, job).await;
+    }
     if let Err(error) = save_password(connection, password).await {
         let answer = job
             .form(
@@ -546,6 +582,15 @@ fn key_entry(key_id: &str) -> Result<keyring::Entry> {
         .map_err(|error| credential_error("Cannot access the OS credential store", error))
 }
 
+/// The saved passphrase of key `key_id`: in files with portable xcmd, else
+/// in the OS credential store.
+pub async fn saved_key_passphrase(key_id: &str, job: &mut Job) -> Result<Option<Zeroizing<String>>> {
+    match xcmd_core::secrets::store_dir() {
+        Some(dir) => file_secret(&dir, "xcmd.sftp.key", key_id, job).await,
+        None => key_passphrase(key_id).await,
+    }
+}
+
 pub async fn key_passphrase(key_id: &str) -> Result<Option<Zeroizing<String>>> {
     let key_id = key_id.to_owned();
     credential(move || match key_entry(&key_id)?.get_password() {
@@ -566,6 +611,9 @@ pub async fn save_key_passphrase_or_confirm(
     passphrase: &str,
     job: &mut Job,
 ) -> Result<()> {
+    if let Some(dir) = xcmd_core::secrets::store_dir() {
+        return save_file_secret(&dir, "xcmd.sftp.key", key_id, passphrase, job).await;
+    }
     let id = key_id.to_owned();
     let secret = Zeroizing::new(passphrase.to_owned());
     let saved = credential(move || {
@@ -597,6 +645,11 @@ pub async fn save_key_passphrase_or_confirm(
 }
 
 fn forget_password(connection: &Connection) -> Result<()> {
+    if let Some(dir) = xcmd_core::secrets::store_dir() {
+        let (package, name) = xcmd_core::secrets::entry_name("xcmd.sftp", &connection.credential_id());
+        return xcmd_core::secrets::delete(&dir, &package, &name)
+            .map_err(|e| Failure::new("credentials", format!("Cannot remove the saved password: {e}")));
+    }
     match entry(connection)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(error) => Err(credential_error(

@@ -26,6 +26,11 @@ impl XcmdApp {
             for ev in events {
                 match ev {
                 HostEvent::Response(r) => {
+                    if let Response::Unlock { id, q } = r {
+                        let name = self.plugin_name(&self.plugin_keys[plugin].clone());
+                        self.unlock_asked(host.clone(), id, q, name);
+                        continue;
+                    }
                     if let Response::Form { id, q, title, message, fields, choices } = r {
                         if !host.is_form_active(id, q) { continue; }
                         self.plugin_forms.retain(|f| !(Arc::ptr_eq(&f.host, &host) && f.target == id));
@@ -355,7 +360,7 @@ impl XcmdApp {
                     self.drives.set_actions(plugin, actions);
                 }
             }
-            Response::Hello { .. } | Response::Data { .. } | Response::WriteReady { .. } | Response::Form { .. }
+            Response::Hello { .. } | Response::Data { .. } | Response::WriteReady { .. } | Response::Form { .. } | Response::Unlock { .. }
             | Response::Props { .. } | Response::Principals { .. }
             | Response::ShellData { .. } | Response::ShellCwd { .. } => {}
             // A table's rows: its grid takes them (see `grid`).

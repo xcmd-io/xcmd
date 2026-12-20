@@ -88,7 +88,7 @@ impl SqlServer {
                     let remembered = if problem.is_none() { self.passwords.lock().unwrap().get(&name).cloned() } else { None };
                     let known = match remembered {
                         Some(p) => Some(p),
-                        None if problem.is_none() => secret.get().await.unwrap_or(None),
+                        None if problem.is_none() => secret.get(job).await.unwrap_or(None),
                         None => None,
                     };
                     match known {

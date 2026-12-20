@@ -1183,6 +1183,30 @@ are strings keyed by field key; missing `values` means an empty object.
 `cancel` for its target; the original request eventually ends with `done` or
 `error`. Plugins must not log secrets.
 
+### Saved passwords (`unlock`)
+
+Portable xcmd keeps saved passwords in its folder, encrypted with a key that
+it derives from a master password only xcmd asks for. It tells its plugins
+with `XCMD_SECRETS=file` (and `XCMD_CONFIG_DIR`, the folder): they then keep
+passwords with `xcmd_core::secrets` (the Rust kit's `credentials::Secret`
+does) instead of the system's keyring. A plugin that needs the key, to read
+a password saved there or to save one, asks inside the request that needs
+it:
+
+```json
+{"id":20,"type":"unlock","q":3}
+{"id":21,"op":"unlock_answer","target":20,"q":3,"key":"<base64>"}
+```
+
+xcmd asks for the master password if it hasn't this session (or, at the
+first save, for a new one, with *Don't save passwords* instead), and answers
+with the key: 32 bytes, base64. Without `key` the user cancelled, or chose
+not to save passwords: the plugin asks for the password as usual and
+doesn't save it. `q` counts with the request's forms. `unlock_answer` has no
+response of its own. A plugin asks only when it has a password saved there,
+or is saving one; forgetting one needs no key. The key stays in memory, is
+never logged, and isn't put in arguments or the environment.
+
 ## Errors
 
 ```json

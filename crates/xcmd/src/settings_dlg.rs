@@ -119,6 +119,23 @@ pub struct PackageView {
     pub note: Option<String>,
 }
 
+/// Portable xcmd's saved passwords, as Settings → Plugins shows them.
+pub struct SavedPasswordsView {
+    pub state: xcmd_core::secrets::State,
+    /// The master password was given this session.
+    pub unlocked: bool,
+}
+
+/// What Settings → Plugins can do about the saved passwords.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavedPasswordsAction {
+    Change,
+    Forget,
+    Lock,
+    /// Save passwords after all (they were turned off).
+    TurnOn,
+}
+
 /// A package the channel's release offers that isn't installed.
 pub struct AvailableView {
     pub id: String,
@@ -239,6 +256,8 @@ pub struct SettingsView<'a> {
     pub packages: Vec<PackageView>,
     pub available: Vec<AvailableView>,
     pub packages_note: Option<String>,
+    /// Portable only.
+    pub saved_passwords: Option<SavedPasswordsView>,
     pub columns: ColumnsView,
     pub update: &'a crate::updater::Updater,
     /// What keys do (the Keyboard section lists them).
@@ -275,6 +294,7 @@ pub enum SettingsAction {
     InstallPlugin(String),
     /// Remove this installed package (by id).
     RemovePlugin(String),
+    SavedPasswords(SavedPasswordsAction),
     /// Show the themes folder in the active panel (made if needed).
     ShowThemesFolder,
     /// Copy these files (dropped on the window) into the themes folder.
@@ -395,7 +415,7 @@ fn entries(keymap: &Keymap) -> Vec<Entry> {
         item: Item::Plugin,
         section: Section::Plugins,
         title: "Plugins",
-        words: Cow::Borrowed("local file system s3 sftp sql server archives cloud plugin package install remove columns protocol"),
+        words: Cow::Borrowed("local file system s3 sftp sql server archives cloud plugin package install remove columns protocol password master saved lock"),
     });
     v.push(Entry {
         item: Item::About,
@@ -1848,6 +1868,9 @@ fn item(
                 plugin_card(ui, theme, &plugin, actions);
             }
             packages_list(ui, theme, v, actions);
+            if let Some(saved) = &v.saved_passwords {
+                saved_passwords_card(ui, theme, saved, actions);
+            }
         }
         Item::About => {
             ui.add_space(8.0);
@@ -3012,6 +3035,54 @@ fn plugin_card(ui: &mut Ui, theme: &Theme, p: &PluginView, actions: &mut Vec<Set
                         match &p.restart {
                             Some(key) => actions.push(SettingsAction::RestartPlugin(key.clone())),
                             None => crate::containers::inspect_again(),
+                        }
+                    }
+                });
+            }
+        });
+    ui.add_space(6.0);
+}
+
+/// Portable xcmd's saved passwords: how they are, and what can be done.
+fn saved_passwords_card(ui: &mut Ui, theme: &Theme, v: &SavedPasswordsView, actions: &mut Vec<SettingsAction>) {
+    use xcmd_core::secrets::State;
+    ui.add_space(10.0);
+    ui.label(RichText::new("Saved passwords").size(12.5).strong().color(theme.muted));
+    ui.add_space(4.0);
+    let state = match (v.state, v.unlocked) {
+        (State::Unset, _) => "None saved yet. The first plugin to save one asks for a master password, which encrypts them in this folder.",
+        (State::Off, _) => "Not saved: plugins ask for passwords each time.",
+        (State::On, true) => "Saved in this folder, encrypted with the master password; unlocked this session.",
+        (State::On, false) => "Saved in this folder, encrypted with the master password; locked.",
+    };
+    egui::Frame::NONE
+        .fill(theme.panel)
+        .stroke(Stroke::new(1.0_f32, theme.border))
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(RichText::new(state).size(12.5).color(theme.text)).wrap());
+            let buttons: &[(&str, SavedPasswordsAction)] = match (v.state, v.unlocked) {
+                (State::On, true) => &[
+                    ("Change master password", SavedPasswordsAction::Change),
+                    ("Forget saved passwords", SavedPasswordsAction::Forget),
+                    ("Lock now", SavedPasswordsAction::Lock),
+                ],
+                (State::On, false) => &[
+                    ("Change master password", SavedPasswordsAction::Change),
+                    ("Forget saved passwords", SavedPasswordsAction::Forget),
+                ],
+                (State::Off, _) => &[("Save passwords", SavedPasswordsAction::TurnOn)],
+                (State::Unset, _) => &[],
+            };
+            if !buttons.is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for (label, action) in buttons {
+                        if crate::dialog::plain_button(ui, theme, label, true, FIELD_H).clicked() {
+                            actions.push(SettingsAction::SavedPasswords(*action));
                         }
                     }
                 });

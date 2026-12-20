@@ -60,6 +60,7 @@ mod path_bar;
 mod plugin_packages;
 mod prompts;
 mod properties;
+mod secrets;
 mod settings_window;
 mod tasks;
 mod terminals;
@@ -940,6 +941,13 @@ pub struct XcmdApp {
     offers: Vec<plugin_packages::Offer>,
     /// What to do again once a package installed from an offer is in.
     offered: HashMap<String, plugin_packages::Offered>,
+    /// The key of the saved passwords (portable), once the master password
+    /// was given this session; in memory only.
+    secrets_key: Option<xcmd_core::secrets::Key>,
+    /// Plugins waiting for that key.
+    unlocks: Vec<secrets::Unlock>,
+    /// The master password's dialog, if open.
+    master_dialog: Option<secrets::MasterDialog>,
     /// Extract's choices of last time (this session).
     extract_own_folder: bool,
     extract_existing: crate::extract::Existing,
@@ -1309,6 +1317,9 @@ impl XcmdApp {
             plugin_jobs: HashMap::new(),
             offers: Vec::new(),
             offered: HashMap::new(),
+            secrets_key: None,
+            unlocks: Vec::new(),
+            master_dialog: None,
             pack_formats_rx: None,
             extract_own_folder: true,
             extract_existing: crate::extract::Existing::Skip,
@@ -3510,6 +3521,7 @@ impl eframe::App for XcmdApp {
         self.show_ops(ctx, &theme);
         let form_env = WindowEnv { theme: &theme, icon: &self.icon, main_window: self.main_window };
         self.plugin_forms.retain_mut(|form| form.show(ctx, &form_env));
+        self.show_secrets(ctx, &theme);
         self.show_settings(ctx, &theme);
         self.show_theme_editor(ctx, &theme);
         self.show_viewers(ctx, &theme);

@@ -143,6 +143,8 @@ pub fn run() {
             }
             Request::FormAnswer { id, .. } =>
                 send(&Response::error(id, code::UNSUPPORTED, "unsupported operation \"form_answer\"")),
+            // It never asks for the key of saved passwords.
+            Request::UnlockAnswer { .. } => {}
             Request::Cancel { target, .. } => {
                 if writes.remove(&target).is_some() {
                     send(&Response::error(target, code::CANCELLED, "Write cancelled"));

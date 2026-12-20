@@ -479,7 +479,7 @@ async fn unlock(
         return Ok(key.clone());
     }
     let decode = |passphrase: &str| russh::keys::decode_secret_key(&file.text, Some(passphrase));
-    if let Some(saved) = connections::key_passphrase(&id).await? {
+    if let Some(saved) = connections::saved_key_passphrase(&id, job).await? {
         if let Ok(key) = decode(&saved) {
             let key = Arc::new(key);
             unlocked().lock().unwrap().insert(id, key.clone());
@@ -552,7 +552,7 @@ async fn password<H: client::Handler>(
     tried: &mut Vec<String>,
 ) -> Result<Step> {
     tried.push("a password".into());
-    let cached = connections::password(connection).await?;
+    let cached = connections::saved_password(connection, job).await?;
     let had_cached = cached.is_some();
     let mut password = match cached {
         Some(password) => password,
@@ -629,7 +629,7 @@ async fn keyboard_interactive<H: client::Handler>(
                         .trim_end_matches(':')
                         == "password";
                 let cached = if password_prompt && !retried {
-                    connections::password(connection).await?
+                    connections::saved_password(connection, job).await?
                 } else {
                     None
                 };

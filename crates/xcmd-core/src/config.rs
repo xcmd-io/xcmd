@@ -69,6 +69,8 @@ pub fn init_portable(exe: &Path) -> Option<&'static Portable> {
             let dir = portable_at(exe)?;
             let portable = Portable { dir, read_only: OnceLock::new() };
             std::env::set_var(CONFIG_DIR_VAR, portable.data_dir());
+            // Saved passwords in the folder too, encrypted (see `secrets`).
+            std::env::set_var(crate::secrets::SECRETS_VAR, "file");
             Some(portable)
         })
         .as_ref()
@@ -220,6 +222,7 @@ mod tests {
         assert_eq!(config_file(), Some(data.join("settings.toml")));
         assert_eq!(cache_dir(), Some(data.join("cache")));
         assert_eq!(plugins_dir(), Some(dir.join("plugins")));
+        assert_eq!(crate::secrets::store_dir(), Some(data.join("secrets")), "saved passwords too");
         update(|table| {
             table.insert("saved".into(), true.into());
             Ok(())

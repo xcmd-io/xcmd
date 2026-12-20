@@ -2827,6 +2827,92 @@ fn enter_opens_an_archive_a_plugin_here_opens_as_a_folder() {
 }
 
 #[test]
+fn plugins_get_the_key_of_saved_passwords_after_the_master_password() {
+    use super::secrets::MasterKind;
+    use xcmd_core::secrets::{self, State};
+    // Saved in files (portable): in a process and folder of its own.
+    const CHILD: &str = "XCMD_TEST_SECRETS_CHILD";
+    let Some(data) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+        let data = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::key_tests::plugins_get_the_key_of_saved_passwords_after_the_master_password", "--nocapture"])
+            .env(CHILD, data.path())
+            .env(xcmd_core::config::CONFIG_DIR_VAR, data.path())
+            .env(secrets::SECRETS_VAR, "file")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    };
+    let dir = secrets::store_dir().unwrap();
+    assert_eq!(dir, data.join("secrets"));
+    let ctx = egui::Context::default();
+    let host = Arc::new(fixture_host("local"));
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), [Some(fixture_host("local")), None, None], [None, None, None]);
+    let theme = app.theme.clone();
+    let frame = |app: &mut XcmdApp| ctx.run_ui(egui::RawInput::default(), |_| app.show_secrets(&ctx, &theme)).drop_without_applying_deltas();
+    let kind = |app: &XcmdApp| app.master_dialog.as_ref().map(|d| d.kind);
+
+    // The first save: a master password is set, and the key given.
+    app.unlock_asked(host.clone(), 5, 1, "SFTP".into());
+    frame(&mut app);
+    assert_eq!(kind(&app), Some(MasterKind::Create));
+    let d = app.master_dialog.as_mut().unwrap();
+    d.type_in("password", "correct horse");
+    d.type_in("repeat", "correct hose");
+    app.master_choice("save");
+    assert!(app.master_dialog.as_ref().and_then(|d| d.error()).is_some_and(|e| e.contains("differ")));
+    let d = app.master_dialog.as_mut().unwrap();
+    d.type_in("password", "correct horse");
+    d.type_in("repeat", "correct horse");
+    app.master_choice("save");
+    assert!(app.master_dialog.is_none() && app.unlocks.is_empty(), "answered");
+    assert_eq!(secrets::state(&dir), State::On);
+    assert!(app.secrets_unlocked());
+
+    // Asked again this session: given at once.
+    app.unlock_asked(host.clone(), 6, 1, "SFTP".into());
+    frame(&mut app);
+    assert!(app.master_dialog.is_none() && app.unlocks.is_empty());
+
+    // Locked: asked for, and a wrong one refused.
+    app.lock_secrets();
+    app.unlock_asked(host.clone(), 7, 1, "SFTP".into());
+    frame(&mut app);
+    assert_eq!(kind(&app), Some(MasterKind::Unlock));
+    app.master_dialog.as_mut().unwrap().type_in("password", "wrong");
+    app.master_choice("unlock");
+    assert!(app.master_dialog.as_ref().and_then(|d| d.error()).is_some_and(|e| e.contains("Wrong")));
+    assert_eq!(app.unlocks.len(), 1, "still waiting");
+    app.master_dialog.as_mut().unwrap().type_in("password", "correct horse");
+    app.master_choice("unlock");
+    assert!(app.master_dialog.is_none() && app.unlocks.is_empty() && app.secrets_unlocked());
+
+    // A new master password, then everything forgotten.
+    app.open_master_dialog(MasterKind::Change);
+    let d = app.master_dialog.as_mut().unwrap();
+    d.type_in("current", "correct horse");
+    d.type_in("password", "battery staple");
+    d.type_in("repeat", "battery staple");
+    app.master_choice("change");
+    assert!(app.master_dialog.is_none());
+    assert!(secrets::unlock(&dir, "battery staple").is_ok());
+    app.open_master_dialog(MasterKind::Forget);
+    app.master_choice("forget");
+    assert_eq!(secrets::state(&dir), State::Unset);
+    assert!(!app.secrets_unlocked());
+
+    // Don't save passwords: plugins are answered without a key from then on.
+    app.unlock_asked(host.clone(), 8, 1, "SFTP".into());
+    frame(&mut app);
+    app.master_choice("off");
+    assert_eq!(secrets::state(&dir), State::Off);
+    app.unlock_asked(host, 9, 1, "SFTP".into());
+    frame(&mut app);
+    assert!(app.master_dialog.is_none() && app.unlocks.is_empty() && !app.secrets_unlocked());
+}
+
+#[test]
 fn searches_count_the_archives_only_a_plugin_not_installed_opens() {
     // A kind of archive no test fixture opens (they are found by other tests).
     let dir = tempfile::tempdir().unwrap();
