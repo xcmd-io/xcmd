@@ -21,12 +21,12 @@ use xcmd_protocol::manifest::{self, Kind, Manifest};
 use super::{Asset, MAX_BINARY, MAX_PACKAGE};
 
 /// Prefix of the folders packages are unpacked into.
-pub(super) const STAGING: &str = ".xcmd-update-";
+pub(crate) const STAGING: &str = ".xcmd-update-";
 
 /// The plugins earlier releases shipped next to xcmd, and the package each
 /// became (`None`: built into xcmd now). An update removes the copies the
 /// release marker lists as unchanged, and installs their packages.
-pub(super) const LEGACY: [(&str, Option<&str>); 10] = [
+pub(crate) const LEGACY: [(&str, Option<&str>); 10] = [
     ("xcmd-plugin-local", None),
     ("xcmd-plugin-zip", Some("archives")),
     ("xcmd-plugin-s3", Some("s3")),
@@ -41,18 +41,18 @@ pub(super) const LEGACY: [(&str, Option<&str>); 10] = [
 
 /// The package whose formats xcmd itself opened before packages: installed
 /// by the first update of an installation that had them built in.
-pub(super) const BUILT_IN_BEFORE: &str = "archives";
+pub(crate) const BUILT_IN_BEFORE: &str = "archives";
 
 /// A package's asset in a release.
 #[derive(Clone, Debug)]
-pub(super) struct PackageAsset {
+pub(crate) struct PackageAsset {
     pub id: String,
     pub asset: Asset,
 }
 
 /// The package id of release asset `name`, if it is
 /// `xcmd-plugin-<id>-<target>-<version><ext>`.
-pub(super) fn asset_package<'a>(name: &'a str, target: &str, version: &str, ext: &str) -> Option<&'a str> {
+pub(crate) fn asset_package<'a>(name: &'a str, target: &str, version: &str, ext: &str) -> Option<&'a str> {
     let id = name
         .strip_prefix("xcmd-plugin-")?
         .strip_suffix(ext)?
@@ -64,7 +64,7 @@ pub(super) fn asset_package<'a>(name: &'a str, target: &str, version: &str, ext:
 }
 
 /// A version folder's name: what `current.json` may name.
-pub(super) fn valid_version(version: &str) -> bool {
+pub(crate) fn valid_version(version: &str) -> bool {
     !version.is_empty()
         && version.len() <= 64
         && !version.starts_with('.')
@@ -79,7 +79,7 @@ fn current(dir: &Path) -> Option<String> {
 }
 
 /// The installed packages under `root`, with their versions.
-pub(super) fn installed(root: &Path) -> BTreeMap<String, String> {
+pub(crate) fn installed(root: &Path) -> BTreeMap<String, String> {
     let Ok(read) = fs::read_dir(root) else { return BTreeMap::new() };
     read.flatten()
         .filter_map(|e| e.file_name().into_string().ok())
@@ -91,7 +91,7 @@ pub(super) fn installed(root: &Path) -> BTreeMap<String, String> {
 /// The packages of `release` an update to `version` brings: each one
 /// installed at another version, and those in `migrating` (they replace
 /// plugins an earlier release put next to xcmd) that aren't installed.
-pub(super) fn wanted<'a>(root: &Path, release: &'a [PackageAsset], version: &str, migrating: &HashSet<&str>) -> Vec<&'a PackageAsset> {
+pub(crate) fn wanted<'a>(root: &Path, release: &'a [PackageAsset], version: &str, migrating: &HashSet<&str>) -> Vec<&'a PackageAsset> {
     let installed = installed(root);
     release
         .iter()
@@ -106,7 +106,7 @@ pub(super) fn wanted<'a>(root: &Path, release: &'a [PackageAsset], version: &str
 /// `<root>/<id>/.xcmd-update-*`, and checks that it holds package `id` at
 /// `version` with the executables its manifest names. The folder is
 /// deleted when the result is dropped, unless kept.
-pub(super) fn unpack(archive: &Path, name: &str, root: &Path, id: &str, version: &str) -> Result<tempfile::TempDir, String> {
+pub(crate) fn unpack(archive: &Path, name: &str, root: &Path, id: &str, version: &str) -> Result<tempfile::TempDir, String> {
     let parent = root.join(id);
     fs::create_dir_all(&parent).map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
     let dir = tempfile::Builder::new()
@@ -276,7 +276,7 @@ fn unpack_tar_gz(_: &Path, _: &str, _: &Path) -> Result<(), String> {
 /// A package the helper switches to: folder `staged` becomes `dir`
 /// (`<root>/<id>/<version>`), and `current` (its `current.json`) names it.
 #[derive(Debug)]
-pub(super) struct Switch {
+pub(crate) struct Switch {
     staged: PathBuf,
     dir: PathBuf,
     current: PathBuf,
@@ -285,7 +285,7 @@ pub(super) struct Switch {
 
 /// The packages of an update plan (`manifest.toml`'s `packages`), checked
 /// against `root`, the plugin folder.
-pub(super) fn plan(manifest: &toml::Table, root: Option<&Path>) -> Result<Vec<Switch>, String> {
+pub(crate) fn plan(manifest: &toml::Table, root: Option<&Path>) -> Result<Vec<Switch>, String> {
     let Some(list) = manifest.get("packages") else { return Ok(Vec::new()) };
     let list = list.as_array().ok_or("Invalid update packages")?;
     if list.is_empty() {
@@ -317,7 +317,7 @@ pub(super) fn plan(manifest: &toml::Table, root: Option<&Path>) -> Result<Vec<Sw
 
 /// A switch made, with the `current.json` it replaced, to undo it.
 #[derive(Debug)]
-pub(super) struct Done {
+pub(crate) struct Done {
     staged: PathBuf,
     dir: PathBuf,
     current: PathBuf,
@@ -358,7 +358,7 @@ fn switch_one(s: &Switch) -> Result<Done, String> {
 
 /// Switches every package to its new version; on a failure, undoes those
 /// switched and says so.
-pub(super) fn switch(switches: &[Switch]) -> Result<Vec<Done>, String> {
+pub(crate) fn switch(switches: &[Switch]) -> Result<Vec<Done>, String> {
     let mut done = Vec::new();
     for s in switches {
         match switch_one(s) {
@@ -378,7 +378,7 @@ pub(super) fn switch(switches: &[Switch]) -> Result<Vec<Done>, String> {
 
 /// Undoes switches: each package back to the version it had (or none).
 /// Returns what couldn't be undone.
-pub(super) fn undo(done: &[Done]) -> Vec<String> {
+pub(crate) fn undo(done: &[Done]) -> Vec<String> {
     let mut failures = Vec::new();
     for d in done.iter().rev() {
         let restored = match &d.previous {
@@ -403,7 +403,7 @@ const STALE: Duration = Duration::from_secs(24 * 60 * 60);
 /// `current.json` no longer names (when the one it names is there), and
 /// staging folders left a day ago or more. Best effort: a version still
 /// in use by another xcmd may refuse to go, and goes at a later start.
-pub(super) fn clean(root: &Path) {
+pub(crate) fn clean(root: &Path) {
     let Ok(read) = fs::read_dir(root) else { return };
     for package in read.flatten() {
         let dir = package.path();

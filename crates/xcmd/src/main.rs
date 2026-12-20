@@ -50,6 +50,7 @@ mod theme;
 mod theme_editor;
 mod themes_dir;
 mod viewer;
+mod release;
 mod updater;
 
 use eframe::egui;

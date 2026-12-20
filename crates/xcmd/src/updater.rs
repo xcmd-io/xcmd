@@ -14,243 +14,17 @@ use eframe::egui;
 use sha2::{Digest, Sha256};
 use xcmd_protocol::json::{self, Json};
 
+use crate::release::packages::{self, PackageAsset, LEGACY};
+pub use crate::release::{Channel, NO_RELEASES};
+use crate::release::{
+    asset_version, check, fetch, hash_file, parse_release, release_json, request, target, Asset, Progress, Release,
+    CANCELLED, GONE, MAX_BINARY, MAX_METADATA, MAX_PACKAGE,
+};
+
 const INTERVAL: u64 = 24 * 60 * 60;
-const MAX_METADATA: u64 = 2 * 1024 * 1024;
-const MAX_PACKAGE: u64 = 600 * 1024 * 1024;
-const MAX_BINARY: u64 = 500 * 1024 * 1024;
-mod packages;
-
-use packages::{PackageAsset, LEGACY};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Channel {
-    Release,
-    Prerelease,
-}
-
-impl Channel {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Release => "Release",
-            Self::Prerelease => "Prerelease",
-        }
-    }
-    fn key(self) -> &'static str {
-        match self {
-            Self::Release => "release",
-            Self::Prerelease => "prerelease",
-        }
-    }
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "release" => Some(Self::Release),
-            "prerelease" => Some(Self::Prerelease),
-            _ => None,
-        }
-    }
-}
-
-/// A file of a release, as GitHub lists it.
-#[derive(Clone, Debug)]
-struct Asset {
-    name: String,
-    digest: String,
-    url: String,
-    size: Option<u64>,
-}
-
-#[derive(Clone, Debug)]
-struct Release {
-    channel: Channel,
-    name: String,
-    digest: String,
-    url: String,
-    size: Option<u64>,
-    /// The plugin packages released with it for this platform.
-    packages: Vec<PackageAsset>,
-}
-
-/// This platform's release target, and the extension of its archives.
-fn target() -> Result<(&'static str, &'static str), String> {
-    if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        Ok(("x86_64-pc-windows-msvc", ".zip"))
-    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        Ok(("x86_64-unknown-linux-gnu", ".tar.gz"))
-    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Ok(("aarch64-apple-darwin", ".tar.gz"))
-    } else {
-        Err("No release is available for this platform".into())
-    }
-}
 
 fn binary(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
-}
-
-fn parse_asset(asset: &Json) -> Result<Asset, String> {
-    let name = asset
-        .get("name")
-        .and_then(Json::as_str)
-        .ok_or("Missing package name")?;
-    if !name
-        .bytes()
-        .all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
-    {
-        return Err("Invalid package name".into());
-    }
-    let digest = asset
-        .get("digest")
-        .and_then(Json::as_str)
-        .and_then(|d| d.strip_prefix("sha256:"))
-        .filter(|d| {
-            d.len() == 64
-                && d.bytes()
-                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-        })
-        .ok_or("Missing or invalid package SHA-256 digest")?;
-    let url = asset
-        .get("browser_download_url")
-        .and_then(Json::as_str)
-        .ok_or("Missing package URL")?;
-    if !url.starts_with("https://github.com/xcmd-io/xcmd/releases/download/")
-        || !url.ends_with(&format!("/{name}"))
-    {
-        return Err("Invalid package URL".into());
-    }
-    Ok(Asset {
-        name: name.into(),
-        digest: digest.into(),
-        url: url.into(),
-        size: asset.get("size").and_then(Json::as_u64),
-    })
-}
-
-/// The release's app asset (`xcmd-<target>-<version>`) and its plugin
-/// packages for this platform (`xcmd-plugin-<id>-<target>-<version>`).
-/// The version comes last so that xcmd from before packages, which takes
-/// the one asset named `xcmd-<anything>-<target>`, finds only the
-/// compatibility archive (`xcmd-<version>-<target>`, xcmd with the plugins
-/// it shipped), which this ignores.
-fn parse_release(text: &str, channel: Channel) -> Result<Release, String> {
-    let json = json::parse(text).map_err(|e| format!("Invalid release metadata: {e}"))?;
-    if json.get("draft").and_then(Json::as_bool) != Some(false)
-        || json.get("prerelease").and_then(Json::as_bool) != Some(channel == Channel::Prerelease)
-    {
-        return Err("The release does not match the selected channel".into());
-    }
-    let (triple, ext) = target()?;
-    let prefix = format!("xcmd-{triple}-");
-    let assets = json
-        .get("assets")
-        .and_then(Json::as_array)
-        .ok_or("Release has no assets")?;
-    let name_of = |asset: &Json| asset.get("name").and_then(Json::as_str).unwrap_or_default().to_owned();
-    let mut apps = assets.iter().filter(|asset| {
-        let name = name_of(asset);
-        name.starts_with(&prefix) && name.ends_with(ext)
-    });
-    let app = apps
-        .next()
-        .ok_or("No package is available for this platform")?;
-    if apps.next().is_some() {
-        return Err("Release has multiple packages for this platform".into());
-    }
-    let app = parse_asset(app)?;
-    let version = app.name[prefix.len()..app.name.len() - ext.len()].to_owned();
-    if version.is_empty() {
-        return Err("Invalid package name".into());
-    }
-    let mut packages: Vec<PackageAsset> = Vec::new();
-    for asset in assets {
-        let name = name_of(asset);
-        let Some(id) = packages::asset_package(&name, triple, &version, ext) else { continue };
-        if packages.iter().any(|p| p.id == id) {
-            return Err(format!("Release has multiple {id} plugin packages for this platform"));
-        }
-        packages.push(PackageAsset { id: id.to_owned(), asset: parse_asset(asset)? });
-    }
-    let Asset { name, digest, url, size } = app;
-    Ok(Release { channel, name, digest, url, size, packages })
-}
-
-/// `release` as cached: a release-shaped JSON object with only the fields
-/// that were checked.
-fn release_json(release: &Release) -> String {
-    let asset = |name: &str, digest: &str, url: &str, size: Option<u64>| {
-        let mut members = vec![
-            ("name".into(), Json::Str(name.into())),
-            ("digest".into(), Json::Str(format!("sha256:{digest}"))),
-            ("browser_download_url".into(), Json::Str(url.into())),
-        ];
-        if let Some(size) = size.and_then(|s| i64::try_from(s).ok()) {
-            members.push(("size".into(), Json::Int(size)));
-        }
-        Json::Obj(members)
-    };
-    let assets = std::iter::once(asset(&release.name, &release.digest, &release.url, release.size))
-        .chain(release.packages.iter().map(|p| asset(&p.asset.name, &p.asset.digest, &p.asset.url, p.asset.size)))
-        .collect();
-    let mut object = String::new();
-    Json::Obj(vec![
-        ("draft".into(), Json::Bool(false)),
-        ("prerelease".into(), Json::Bool(release.channel == Channel::Prerelease)),
-        ("assets".into(), Json::Arr(assets)),
-    ])
-    .write_to(&mut object);
-    object
-}
-
-fn request(url: &str) -> Result<ureq::Response, String> {
-    ureq::AgentBuilder::new()
-        .https_only(true)
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(60))
-        .timeout_write(Duration::from_secs(60))
-        .build()
-        .get(url)
-        .set("User-Agent", "xcmd-updater")
-        .set("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| match e {
-            // Said without the address: what went wrong, not where.
-            ureq::Error::Status(NOT_FOUND, _) => NO_RELEASES.to_owned(),
-            ureq::Error::Status(code, _) => format!("GitHub answered with error {code}"),
-            ureq::Error::Transport(t) => format!("couldn't reach GitHub ({})", t.kind()),
-        })
-}
-
-const NOT_FOUND: u16 = 404;
-
-/// What a check says when the channel has nothing published yet (no
-/// release made, only prereleases): not a failure.
-pub const NO_RELEASES: &str = "Nothing has been published on this channel yet";
-
-/// What a download says when the release it was checked against has since
-/// been replaced on GitHub: the cached release is stale.
-const GONE: &str = "The update's file is no longer on GitHub";
-
-fn check(channel: Channel) -> Result<Release, String> {
-    let endpoint = match channel {
-        Channel::Release => "https://api.github.com/repos/xcmd-io/xcmd/releases/latest",
-        Channel::Prerelease => "https://api.github.com/repos/xcmd-io/xcmd/releases/tags/prerelease",
-    };
-    let mut text = String::new();
-    request(endpoint)?
-        .into_reader()
-        .take(MAX_METADATA + 1)
-        .read_to_string(&mut text)
-        .map_err(|e| e.to_string())?;
-    if text.len() as u64 > MAX_METADATA {
-        return Err("Release metadata is too large".into());
-    }
-    parse_release(&text, channel)
-}
-
-fn hash_file(path: &Path) -> io::Result<String> {
-    let mut hash = Sha256::new();
-    let mut file = File::open(path)?;
-    io::copy(&mut file, &mut hash)?;
-    Ok(format!("{:x}", hash.finalize()))
 }
 
 fn now() -> u64 {
@@ -262,19 +36,6 @@ fn now() -> u64 {
 
 fn check_wait(checked: u64, current: u64) -> u64 {
     INTERVAL.saturating_sub(current.saturating_sub(checked))
-}
-
-/// The version of app asset `name`: `xcmd-<target>-<version>`, or as
-/// named before packages (`xcmd-<version>-<target>`, which release
-/// markers written then hold).
-fn asset_version(name: &str) -> Option<&str> {
-    let (triple, ext) = target().ok()?;
-    let rest = name.strip_prefix("xcmd-")?.strip_suffix(ext)?;
-    let version = match rest.strip_prefix(triple).and_then(|r| r.strip_prefix('-')) {
-        Some(version) => version,
-        None => rest.strip_suffix(triple)?.strip_suffix('-')?,
-    };
-    (!version.is_empty()).then_some(version)
 }
 
 fn semver(version: &str) -> Option<semver::Version> {
@@ -416,17 +177,6 @@ enum Event {
     Downloaded(u64, Result<Prepared, String>),
 }
 
-/// Shared between the UI and the thread that downloads and verifies.
-#[derive(Default)]
-struct Progress {
-    cancel: AtomicBool,
-    received: AtomicU64,
-    /// From `Content-Length`; 0 when the server does not say.
-    total: AtomicU64,
-    /// Downloaded; now unpacking and checking the files.
-    verifying: AtomicBool,
-}
-
 /// The download in progress.
 struct Download {
     /// Tells its `Downloaded` event from that of a download cancelled earlier.
@@ -445,8 +195,6 @@ pub struct DownloadTask {
     pub verifying: bool,
     pub started: Instant,
 }
-
-const CANCELLED: &str = "Cancelled";
 
 pub struct Updater {
     exe: PathBuf,
@@ -1009,47 +757,6 @@ fn snapshot(exe: &Path, exe_hash: &str) -> Result<Snapshot, String> {
         snapshot.before.insert(name, state);
     }
     Ok(snapshot)
-}
-/// Downloads `url` to new file `to`, checking its SHA-256 `digest`, and
-/// counts it in `progress` (whose total grows by the length the server
-/// gives when the asset's `size` wasn't known).
-fn fetch(url: &str, digest: &str, size: Option<u64>, to: &Path, progress: &Progress) -> Result<(), String> {
-    let cancelled = || progress.cancel.load(Ordering::Acquire);
-    let response = request(url)
-        .map_err(|e| if e == NO_RELEASES { GONE.to_owned() } else { e })?;
-    if size.is_none() {
-        if let Some(len) = response.header("Content-Length").and_then(|v| v.trim().parse::<u64>().ok()) {
-            progress.total.fetch_add(len, Ordering::Relaxed);
-        }
-    }
-    let mut response = response.into_reader();
-    let mut file = File::create(to).map_err(|e| e.to_string())?;
-    let mut hash = Sha256::new();
-    let mut total = 0u64;
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        if cancelled() {
-            return Err(CANCELLED.into());
-        }
-        let n = response
-            .read(&mut buffer)
-            .map_err(|e| format!("Download failed: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        total += n as u64;
-        progress.received.fetch_add(n as u64, Ordering::Relaxed);
-        if total > MAX_PACKAGE {
-            return Err("Update package is too large".into());
-        }
-        hash.update(&buffer[..n]);
-        file.write_all(&buffer[..n])
-            .map_err(|e| format!("Cannot stage package: {e}"))?;
-    }
-    if format!("{:x}", hash.finalize()) != digest {
-        return Err("Update package checksum does not match".into());
-    }
-    Ok(())
 }
 
 /// Downloads, unpacks and checks the release in a staging folder next to
