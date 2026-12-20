@@ -105,6 +105,42 @@ pub struct PluginView {
     pub switch: Option<String>,
 }
 
+/// A plugin package found, as Settings → Plugins lists it.
+pub struct PackageView {
+    pub id: String,
+    pub name: String,
+    pub version: Option<String>,
+    /// Where it was found ("installed", "next to xcmd"…).
+    pub origin: &'static str,
+    /// Installed here, so Remove can take it.
+    pub removable: bool,
+    /// Being removed.
+    pub busy: bool,
+    pub note: Option<String>,
+}
+
+/// A package the channel's release offers that isn't installed.
+pub struct AvailableView {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub action: AvailableAction,
+}
+
+/// What Settings → Plugins can do about a package offered.
+pub enum AvailableAction {
+    /// Install it now.
+    Install,
+    /// Install it with the update to this version (the release is of
+    /// another version than this xcmd).
+    InstallWithUpdate(String),
+    Installing,
+    /// It comes with the update.
+    WithUpdate,
+    /// Not here (a build of one's own; the note says why).
+    Unavailable,
+}
+
 /// Whether a plugin can be used.
 pub enum PluginStatus {
     Ready,
@@ -199,6 +235,10 @@ pub struct SettingsView<'a> {
     /// The Editor setting (F4).
     pub editor: &'a str,
     pub plugins: Vec<PluginView>,
+    /// The packages found, those offered, and why none can be installed.
+    pub packages: Vec<PackageView>,
+    pub available: Vec<AvailableView>,
+    pub packages_note: Option<String>,
     pub columns: ColumnsView,
     pub update: &'a crate::updater::Updater,
     /// What keys do (the Keyboard section lists them).
@@ -231,6 +271,10 @@ pub enum SettingsAction {
     SetPluginEnabled(String, bool),
     /// Start this plugin (by key) again: it failed.
     RestartPlugin(String),
+    /// Install this package (by id) from the channel's release.
+    InstallPlugin(String),
+    /// Remove this installed package (by id).
+    RemovePlugin(String),
     /// Show the themes folder in the active panel (made if needed).
     ShowThemesFolder,
     /// Copy these files (dropped on the window) into the themes folder.
@@ -351,7 +395,7 @@ fn entries(keymap: &Keymap) -> Vec<Entry> {
         item: Item::Plugin,
         section: Section::Plugins,
         title: "Plugins",
-        words: Cow::Borrowed("local file system s3 cloud plugin columns protocol"),
+        words: Cow::Borrowed("local file system s3 sftp sql server archives cloud plugin package install remove columns protocol"),
     });
     v.push(Entry {
         item: Item::About,
@@ -1803,6 +1847,7 @@ fn item(
             for plugin in archive_plugins(ui, v.disabled_plugins) {
                 plugin_card(ui, theme, &plugin, actions);
             }
+            packages_list(ui, theme, v, actions);
         }
         Item::About => {
             ui.add_space(8.0);
@@ -2965,6 +3010,93 @@ fn plugin_card(ui: &mut Ui, theme: &Theme, p: &PluginView, actions: &mut Vec<Set
             }
         });
     ui.add_space(6.0);
+}
+
+/// The plugin packages found (Remove for those installed here), then those
+/// the channel's release offers (Install).
+fn packages_list(ui: &mut Ui, theme: &Theme, v: &SettingsView, actions: &mut Vec<SettingsAction>) {
+    let heading = |ui: &mut Ui, text: &str| {
+        ui.add_space(10.0);
+        ui.label(RichText::new(text).size(12.5).strong().color(theme.muted));
+        ui.add_space(4.0);
+    };
+    let card = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
+        egui::Frame::NONE
+            .fill(theme.panel)
+            .stroke(Stroke::new(1.0_f32, theme.border))
+            .corner_radius(8)
+            .inner_margin(Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                add(ui);
+            });
+        ui.add_space(6.0);
+    };
+    let note = |ui: &mut Ui, text: &str| {
+        ui.add(egui::Label::new(RichText::new(text).size(12.5).color(theme.muted)).wrap());
+    };
+    if !v.packages.is_empty() {
+        heading(ui, "Packages");
+    }
+    for p in &v.packages {
+        card(ui, &mut |ui: &mut Ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(RichText::new(&p.name).size(13.5).color(theme.text));
+                if let Some(version) = &p.version {
+                    ui.label(RichText::new(version).size(12.5).color(theme.muted));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if p.removable {
+                        let label = if p.busy { "Removing…" } else { "Remove" };
+                        let b = crate::dialog::plain_button(ui, theme, label, !p.busy, FIELD_H);
+                        ctx_name(ui, &b, &format!("Remove the {} plugin", p.name));
+                        if b.clicked() {
+                            actions.push(SettingsAction::RemovePlugin(p.id.clone()));
+                        }
+                    } else {
+                        ui.label(RichText::new(p.origin).size(12.5).color(theme.muted));
+                    }
+                });
+            });
+            if let Some(text) = &p.note {
+                note(ui, text);
+            }
+        });
+    }
+    if v.available.is_empty() && v.packages_note.is_none() {
+        return;
+    }
+    heading(ui, "Available");
+    if let Some(text) = &v.packages_note {
+        note(ui, text);
+        ui.add_space(6.0);
+    }
+    for a in &v.available {
+        card(ui, &mut |ui: &mut Ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(RichText::new(&a.name).size(13.5).color(theme.text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (label, enabled) = match &a.action {
+                        AvailableAction::Install => ("Install".to_owned(), true),
+                        AvailableAction::InstallWithUpdate(version) => (format!("Update to {version} and install"), true),
+                        AvailableAction::Installing => ("Installing…".to_owned(), false),
+                        AvailableAction::WithUpdate => ("Comes with the update".to_owned(), false),
+                        AvailableAction::Unavailable => return,
+                    };
+                    let b = crate::dialog::plain_button(ui, theme, &label, enabled, FIELD_H);
+                    ctx_name(ui, &b, &format!("Install the {} plugin", a.name));
+                    if b.clicked() {
+                        actions.push(SettingsAction::InstallPlugin(a.id.clone()));
+                    }
+                });
+            });
+            if !a.description.is_empty() {
+                note(ui, &a.description);
+            }
+        });
+    }
 }
 
 /// The archive plugins, as Settings lists them: asked once what they are

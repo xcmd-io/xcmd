@@ -1645,6 +1645,18 @@ places when next opened. Tabs of a failed plugin offer **Restart the plugin**
 under their error too. A failed archive plugin has **Check again**, and is
 tried again anyway with the next archive opened.
 
+Below them, **Packages** lists the plugin packages found, with their versions:
+one installed here has **Remove** (its file systems stop, their tabs say so,
+and its folder goes; its settings and saved passwords stay), one found next to
+xcmd or in `XCMD_PLUGIN_PATH` says so. **Available** lists the packages the
+channel's release offers that aren't installed (from its catalog, fetched
+with the update check, or when this section is first shown without one).
+**Install** downloads one, checks its digest and adds it at once, without a
+restart; when the channel's release is another version than this xcmd, it is
+**Update to … and install**, which downloads the update with the package (then
+**Restart** installs both). A build of your own installs none: build the
+plugins with it instead.
+
 ### SFTP plugin
 
 Build the standalone plugin alongside xcmd (use the same debug/release

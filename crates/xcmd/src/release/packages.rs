@@ -395,19 +395,61 @@ pub(crate) fn undo(done: &[Done]) -> Vec<String> {
     failures
 }
 
+/// Installs package `id` at `version` now (Settings → Plugins), from asset
+/// file `archive` released as `name`: unpacked beside its other versions,
+/// then made current. The version it replaces, if any, goes at the next
+/// start.
+pub(crate) fn install(archive: &Path, name: &str, root: &Path, id: &str, version: &str) -> Result<(), String> {
+    let staged = unpack(archive, name, root, id, version)?.keep();
+    let parent = root.join(id);
+    let to = Switch { dir: parent.join(version), current: parent.join("current.json"), staged: staged.clone(), version: version.to_owned() };
+    switch(&[to]).map(|_| ()).inspect_err(|_| {
+        let _ = fs::remove_dir_all(&staged);
+    })
+}
+
+/// Removes installed package `id`: its `current.json` first, so that it
+/// is no longer found, then its folder. What can't go yet (a file still in
+/// use) goes at a later start ([`clean`]).
+pub(crate) fn remove(root: &Path, id: &str) -> Result<(), String> {
+    if !manifest::valid_id(id) {
+        return Err(format!("Invalid package id {id:?}"));
+    }
+    let dir = root.join(id);
+    match fs::remove_file(dir.join("current.json")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Cannot remove the {id} plugin: {e}")),
+    }
+    // Its programs may take a moment to exit and let go of their files.
+    for _ in 0..20 {
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    Ok(())
+}
+
 /// How long a staging folder may stay: one younger may belong to a
 /// download in progress in another xcmd.
 const STALE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Removes, under plugin folder `root`, the versions of each package that
-/// `current.json` no longer names (when the one it names is there), and
-/// staging folders left a day ago or more. Best effort: a version still
-/// in use by another xcmd may refuse to go, and goes at a later start.
+/// `current.json` no longer names (when the one it names is there), every
+/// version of a package removed (no `current.json`), and staging folders
+/// left a day ago or more. Best effort: a version still in use by another
+/// xcmd may refuse to go, and goes at a later start.
 pub(crate) fn clean(root: &Path) {
     let Ok(read) = fs::read_dir(root) else { return };
     for package in read.flatten() {
         let dir = package.path();
+        if !package.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
         let in_use = current(&dir).filter(|v| dir.join(v).is_dir());
+        let removed = !dir.join("current.json").exists();
         let Ok(versions) = fs::read_dir(&dir) else { continue };
         for entry in versions.flatten() {
             let Ok(kind) = entry.file_type() else { continue };
@@ -419,9 +461,13 @@ pub(crate) fn clean(root: &Path) {
                 && entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| {
                     SystemTime::now().duration_since(t).is_ok_and(|age| age >= STALE)
                 });
-            if stale || (in_use.is_some() && valid_version(&name)) {
+            if stale || ((in_use.is_some() || removed) && valid_version(&name)) {
                 let _ = fs::remove_dir_all(entry.path());
             }
+        }
+        if removed {
+            // Only if nothing is left in it.
+            let _ = fs::remove_dir(&dir);
         }
     }
 }
@@ -539,6 +585,44 @@ mod tests {
         let root = dir.path().join("plugins");
         let staged = unpack(&archive, "top.zip", &root, "demo", "2.0").unwrap();
         assert_eq!(fs::read_to_string(staged.path().join("bin").join(&exe)).unwrap(), "exe");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn packages_install_now_and_are_removed_with_their_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("plugins");
+        let archive = |version: &str| {
+            let source = dir.path().join(format!("source-{version}"));
+            write_package(&source, "demo", version);
+            let file = dir.path().join(format!("demo-{version}"));
+            let gz = flate2::write::GzEncoder::new(File::create(&file).unwrap(), flate2::Compression::fast());
+            let mut tar = tar::Builder::new(gz);
+            tar.append_dir_all(format!("xcmd-plugin-demo-t-{version}"), &source).unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+            file
+        };
+        install(&archive("1.0"), "xcmd-plugin-demo-t-1.0.tar.gz", &root, "demo", "1.0").unwrap();
+        assert_eq!(installed(&root), BTreeMap::from([("demo".into(), "1.0".into())]));
+        let again = install(&archive("1.0"), "xcmd-plugin-demo-t-1.0.tar.gz", &root, "demo", "1.0").unwrap_err();
+        assert!(again.contains("in use already"), "{again}");
+        install(&archive("2.0"), "xcmd-plugin-demo-t-2.0.tar.gz", &root, "demo", "2.0").unwrap();
+        assert_eq!(installed(&root), BTreeMap::from([("demo".into(), "2.0".into())]));
+        let left = || -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(root.join("demo")).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(left(), ["1.0", "2.0", "current.json"], "no staging folder left; 1.0 goes at the next start");
+
+        remove(&root, "demo").unwrap();
+        assert!(installed(&root).is_empty());
+        assert!(!root.join("demo").exists());
+        // What a removal couldn't delete goes at the next start.
+        write_package(&root.join("demo").join("2.0"), "demo", "2.0");
+        clean(&root);
+        assert!(!root.join("demo").exists());
+        assert!(remove(&root, "../x").is_err());
     }
 
     #[test]

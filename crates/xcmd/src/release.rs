@@ -68,6 +68,15 @@ pub(crate) struct Release {
     pub(crate) size: Option<u64>,
     /// The plugin packages released with it for this platform.
     pub(crate) packages: Vec<PackageAsset>,
+    /// The catalog of its packages (`plugins-<version>.json`).
+    pub(crate) catalog: Option<Asset>,
+}
+
+impl Release {
+    /// Its version, from its app asset's name.
+    pub(crate) fn version(&self) -> Option<&str> {
+        asset_version(&self.name)
+    }
 }
 
 /// This platform's release target, and the extension of its archives.
@@ -165,8 +174,13 @@ pub(crate) fn parse_release(text: &str, channel: Channel) -> Result<Release, Str
         }
         packages.push(PackageAsset { id: id.to_owned(), asset: parse_asset(asset)? });
     }
+    let catalog_name = format!("plugins-{version}.json");
+    let catalog = match assets.iter().find(|a| name_of(a) == catalog_name) {
+        Some(asset) => Some(parse_asset(asset)?),
+        None => None,
+    };
     let Asset { name, digest, url, size } = app;
-    Ok(Release { channel, name, digest, url, size, packages })
+    Ok(Release { channel, name, digest, url, size, packages, catalog })
 }
 
 /// `release` as cached: a release-shaped JSON object with only the fields
@@ -185,6 +199,7 @@ pub(crate) fn release_json(release: &Release) -> String {
     };
     let assets = std::iter::once(asset(&release.name, &release.digest, &release.url, release.size))
         .chain(release.packages.iter().map(|p| asset(&p.asset.name, &p.asset.digest, &p.asset.url, p.asset.size)))
+        .chain(release.catalog.iter().map(|c| asset(&c.name, &c.digest, &c.url, c.size)))
         .collect();
     let mut object = String::new();
     Json::Obj(vec![
@@ -224,6 +239,58 @@ pub const NO_RELEASES: &str = "Nothing has been published on this channel yet";
 /// What a download says when the release it was checked against has since
 /// been replaced on GitHub: the cached release is stale.
 pub(crate) const GONE: &str = "The update's file is no longer on GitHub";
+
+/// Small asset `asset` (the catalog) as text, checked against its digest.
+pub(crate) fn fetch_text(asset: &Asset) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    request(&asset.url)?
+        .into_reader()
+        .take(MAX_METADATA + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_METADATA {
+        return Err(format!("{} is too large", asset.name));
+    }
+    if format!("{:x}", Sha256::digest(&bytes)) != asset.digest {
+        return Err(format!("{} checksum does not match", asset.name));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{} isn't UTF-8", asset.name))
+}
+
+/// A package of a release's catalog, as Settings → Plugins offers it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CatalogEntry {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) description: String,
+}
+
+/// The packages of catalog `text` (`plugins-<version>.json`, written by
+/// scripts/plugin-catalog.py), which must be of `version`.
+pub(crate) fn parse_catalog(text: &str, version: &str) -> Result<Vec<CatalogEntry>, String> {
+    let json = json::parse(text).map_err(|e| format!("Invalid plugin catalog: {e}"))?;
+    if json.get("catalog").and_then(Json::as_i64) != Some(1) {
+        return Err("Unknown plugin catalog format".into());
+    }
+    if json.get("version").and_then(Json::as_str) != Some(version) {
+        return Err("The plugin catalog is of another version".into());
+    }
+    let packages = json.get("packages").and_then(Json::as_array).ok_or("The plugin catalog lists no packages")?;
+    let mut entries = Vec::new();
+    for package in packages {
+        let text = |key: &str| package.get(key).and_then(Json::as_str).unwrap_or_default().to_owned();
+        let id = text("id");
+        if !xcmd_protocol::manifest::valid_id(&id) {
+            return Err(format!("Invalid package id in the plugin catalog: {id:?}"));
+        }
+        let name = match text("name") {
+            name if name.is_empty() => id.clone(),
+            name => name,
+        };
+        entries.push(CatalogEntry { id, name, description: text("description") });
+    }
+    Ok(entries)
+}
 
 pub(crate) fn check(channel: Channel) -> Result<Release, String> {
     let endpoint = match channel {

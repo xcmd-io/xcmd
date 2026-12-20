@@ -47,6 +47,9 @@ impl XcmdApp {
             return;
         }
         self.refresh_themes(ctx, false);
+        // The packages the release offers: asked for once if not known.
+        self.updater.want_catalog(ctx);
+        let (packages, available, packages_note) = self.package_views();
         // The file systems xcmd starts itself (the archive plugins, Settings asks).
         let plugins = self.file_systems.clone().into_iter().map(|index| {
             let key = self.plugin_keys[index].clone();
@@ -119,6 +122,9 @@ impl XcmdApp {
             config_file: crate::settings::config_file(),
             editor: &self.settings.editor,
             plugins,
+            packages,
+            available,
+            packages_note,
             columns,
             update: &self.updater,
             keymap: &self.keymap,
@@ -153,6 +159,8 @@ impl XcmdApp {
                     Err(e) => self.toast(format!("Cannot make the themes folder: {e}")),
                 },
                 SettingsAction::SetPluginEnabled(key, on) => self.set_plugin_enabled(&key, on),
+                SettingsAction::InstallPlugin(id) => self.install_plugin(ctx, &id),
+                SettingsAction::RemovePlugin(id) => self.remove_plugin(&id),
                 SettingsAction::RestartPlugin(key) => {
                     if let Some(plugin) = self.plugin_keys.iter().position(|k| *k == key) {
                         self.restart_plugin(plugin);

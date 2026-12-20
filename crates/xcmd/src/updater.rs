@@ -1,24 +1,23 @@
 //! Release checks and staged, user-approved replacement.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use sha2::{Digest, Sha256};
-use xcmd_protocol::json::{self, Json};
 
 use crate::release::packages::{self, PackageAsset, LEGACY};
 pub use crate::release::{Channel, NO_RELEASES};
 use crate::release::{
-    asset_version, check, fetch, hash_file, parse_release, release_json, request, target, Asset, Progress, Release,
-    CANCELLED, GONE, MAX_BINARY, MAX_METADATA, MAX_PACKAGE,
+    asset_version, check, fetch, fetch_text, hash_file, parse_catalog, parse_release, release_json, target, Asset,
+    CatalogEntry, Progress, Release, CANCELLED, GONE, MAX_BINARY,
 };
 
 const INTERVAL: u64 = 24 * 60 * 60;
@@ -172,9 +171,10 @@ fn prune(updates: &mut toml::Table, keep: &str, now: u64) {
 }
 
 enum Event {
-    Checked(Channel, Result<String, String>),
+    /// A check's release (cached form), with its catalog's text.
+    Checked(Channel, Result<(String, Option<String>), String>),
     /// A download finished, failed or stopped; by its [`Download::id`].
-    Downloaded(u64, Result<Prepared, String>),
+    Downloaded(u64, Result<Box<Prepared>, String>),
 }
 
 /// The download in progress.
@@ -211,6 +211,16 @@ pub struct Updater {
     /// The update was handed to the helper: xcmd is closing to be updated.
     pub installing: bool,
     release: Option<Release>,
+    /// The channel's release as last checked, also when it isn't newer.
+    latest: Option<Release>,
+    /// The plugin packages it offers (its catalog), and why there are none.
+    catalog: Vec<CatalogEntry>,
+    catalog_error: Option<String>,
+    /// Plugin packages to install with the update (Settings → Plugins'
+    /// Install, when the channel's release isn't this version).
+    requested: BTreeSet<String>,
+    /// Settings → Plugins asked for the catalog this session.
+    catalog_asked: bool,
     prepared: Option<Prepared>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
@@ -235,6 +245,11 @@ impl Updater {
             failure: None,
             installing: false,
             release: None,
+            latest: None,
+            catalog: Vec::new(),
+            catalog_error: None,
+            requested: BTreeSet::new(),
+            catalog_asked: false,
             prepared: None,
             tx,
             rx,
@@ -298,6 +313,8 @@ impl Updater {
     }
 
     fn accept(&mut self, release: Release) {
+        self.latest = Some(release.clone());
+        self.load_catalog();
         let (channel, version) = installed(&self.exe);
         if newer(&release, channel, version.as_deref()) {
             let staged = self.prepared.as_ref().is_some_and(|p| {
@@ -321,6 +338,78 @@ impl Updater {
             self.status = "xcmd is up to date on this channel".into();
             self.release = None;
         }
+    }
+
+    /// Reads the cached catalog of the latest release.
+    fn load_catalog(&mut self) {
+        self.catalog.clear();
+        self.catalog_error = None;
+        let Some(version) = self.latest.as_ref().and_then(Release::version) else { return };
+        match self.config.get("catalog").and_then(toml::Value::as_str) {
+            Some(text) => match parse_catalog(text, version) {
+                Ok(entries) => self.catalog = entries,
+                Err(error) => self.catalog_error = Some(error),
+            },
+            None if self.latest.as_ref().is_some_and(|r| r.catalog.is_none()) => {
+                self.catalog_error = Some("The release has no plugin catalog".into());
+            }
+            None => self.catalog_error = Some("The plugin catalog couldn't be downloaded".into()),
+        }
+    }
+
+    /// Settings → Plugins is shown: without a catalog, checks once now
+    /// (the daily check fetches it too).
+    pub(crate) fn want_catalog(&mut self, ctx: &egui::Context) {
+        if self.catalog.is_empty() && !self.catalog_asked && !self.busy {
+            self.catalog_asked = true;
+            self.start_check(ctx);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_catalog_for_test(&mut self, entries: Vec<CatalogEntry>) {
+        self.catalog = entries;
+        self.catalog_asked = true;
+    }
+
+    /// The plugin packages the channel's release offers.
+    pub(crate) fn catalog(&self) -> &[CatalogEntry] {
+        &self.catalog
+    }
+
+    /// Why the channel's release offers no packages, if it doesn't.
+    pub(crate) fn catalog_error(&self) -> Option<&str> {
+        self.catalog_error.as_deref()
+    }
+
+    /// The version of the channel's release, as last checked.
+    pub(crate) fn latest_version(&self) -> Option<&str> {
+        self.latest.as_ref().and_then(Release::version)
+    }
+
+    /// Package `id`'s asset in the channel's release, with its version.
+    pub(crate) fn latest_package(&self, id: &str) -> Option<(Asset, String)> {
+        let release = self.latest.as_ref()?;
+        let asset = release.packages.iter().find(|p| p.id == id)?.asset.clone();
+        Some((asset, release.version()?.to_owned()))
+    }
+
+    /// Package `id` is to come with the update.
+    pub(crate) fn requested(&self, id: &str) -> bool {
+        self.requested.contains(id)
+    }
+
+    /// Installs package `id` with the update (the channel's release isn't
+    /// this version, so its package isn't either): downloads the update
+    /// again with it, unless the one downloaded has it.
+    pub(crate) fn install_with_update(&mut self, id: &str, ctx: &egui::Context) {
+        self.requested.insert(id.to_owned());
+        if self.prepared.as_ref().is_some_and(|p| p.packages.iter().any(|s| s.id == id)) {
+            return;
+        }
+        self.cancel_download();
+        self.prepared = None;
+        self.download(ctx);
     }
 
     /// The cached release's file was replaced by a newer build: forget it
@@ -375,6 +464,7 @@ impl Updater {
         let mut config = self.config.clone();
         config.insert("channel".into(), channel.key().into());
         config.remove("release");
+        config.remove("catalog");
         config.remove("checked");
         if let Err(error) = config_write(&self.exe, &config, None) {
             self.status = error;
@@ -383,6 +473,8 @@ impl Updater {
         self.config = config;
         self.channel = channel;
         self.release = None;
+        self.latest = None;
+        self.load_catalog();
         self.prepared = None;
         self.conflicts.clear();
         self.replace_unknown = false;
@@ -399,7 +491,12 @@ impl Updater {
         let ctx = ctx.clone();
         let channel = self.channel;
         std::thread::spawn(move || {
-            let result = check(channel).map(|release| release_json(&release));
+            // With the catalog of its packages; a release without one (or
+            // that can't be read now) still updates xcmd.
+            let result = check(channel).map(|release| {
+                let catalog = release.catalog.as_ref().and_then(|asset| fetch_text(asset).ok());
+                (release_json(&release), catalog)
+            });
             let _ = tx.send(Event::Checked(channel, result));
             ctx.request_repaint();
         });
@@ -415,11 +512,13 @@ impl Updater {
         let (id, progress) = self.begin_download(release.name.clone());
         let exe = self.exe.clone();
         let exe_hash = self.exe_hash.clone();
+        let requested = self.requested.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = prepare(&exe, &exe_hash, release, xcmd_core::config::plugins_dir().as_deref(), &progress);
-            let _ = tx.send(Event::Downloaded(id, result));
+            let plugins = xcmd_core::config::plugins_dir();
+            let result = prepare(&exe, &exe_hash, release, plugins.as_deref(), &requested, &progress);
+            let _ = tx.send(Event::Downloaded(id, result.map(Box::new)));
             ctx.request_repaint();
         });
     }
@@ -480,7 +579,11 @@ impl Updater {
                 Event::Checked(channel, result) if channel == self.channel => {
                     self.config.insert("checked".into(), (now() as i64).into());
                     match result {
-                        Ok(text) => {
+                        Ok((text, catalog)) => {
+                            match catalog {
+                                Some(catalog) => self.config.insert("catalog".into(), catalog.into()),
+                                None => self.config.remove("catalog"),
+                            };
                             self.config.insert("release".into(), text.clone().into());
                             match parse_release(&text, channel) {
                                 Ok(release) => self.accept(release),
@@ -505,7 +608,7 @@ impl Updater {
                         true => "Update downloaded and verified. Restart when ready.".into(),
                         false => format!("Update downloaded and verified, with plugins {}. Restart when ready.", ids.join(", ")),
                     };
-                    self.prepared = Some(prepared);
+                    self.prepared = Some(*prepared);
                     downloaded = true;
                 }
                 Event::Downloaded(_, Err(error)) if error == GONE => self.forget_release(),
@@ -765,13 +868,24 @@ fn snapshot(exe: &Path, exe_hash: &str) -> Result<Snapshot, String> {
 /// replace its plugins) unpacked beside their installed versions under
 /// `plugins`. Returns `Err(CANCELLED)` soon after `progress.cancel` is
 /// set; every staging folder is deleted on every error.
-fn prepare(exe: &Path, exe_hash: &str, release: Release, plugins: Option<&Path>, progress: &Progress) -> Result<Prepared, String> {
+fn prepare(
+    exe: &Path,
+    exe_hash: &str,
+    release: Release,
+    plugins: Option<&Path>,
+    requested: &BTreeSet<String>,
+    progress: &Progress,
+) -> Result<Prepared, String> {
     let cancelled = || progress.cancel.load(Ordering::Acquire);
     let parent = exe.parent().ok_or("Invalid executable path")?;
     let snapshot = snapshot(exe, exe_hash)?;
     let version = asset_version(&release.name).ok_or("Invalid package name")?;
+    // Besides those installed: those replacing plugins next to xcmd, and
+    // those asked for in Settings → Plugins.
+    let mut also: HashSet<&str> = snapshot.migrating.clone();
+    also.extend(requested.iter().map(String::as_str));
     let wanted: Vec<PackageAsset> = match plugins {
-        Some(root) => packages::wanted(root, &release.packages, version, &snapshot.migrating).into_iter().cloned().collect(),
+        Some(root) => packages::wanted(root, &release.packages, version, &also).into_iter().cloned().collect(),
         None => Vec::new(),
     };
     let dir = tempfile::Builder::new()
@@ -1362,7 +1476,9 @@ mod tests {
         assert_eq!(ids, ["sftp", "archives"], "this version and target only");
 
         // What is cached reads back the same.
+        assert_eq!(release.catalog.as_ref().map(|c| c.name.as_str()), Some("plugins-1.2.0.json"));
         let cached = parse_release(&release_json(&release), Channel::Release).unwrap();
+        assert!(cached.catalog.is_some());
         assert_eq!(cached.packages.len(), 2);
         assert_eq!(cached.packages[1].asset.url, release.packages[1].asset.url);
         assert_eq!(cached.size, Some(10));
@@ -1429,6 +1545,19 @@ mod tests {
     }
 
     #[test]
+    fn catalogs_list_the_packages_of_their_version() {
+        let text = r#"{"catalog":1,"version":"1.2.0","packages":[
+            {"id":"sftp","name":"SFTP","description":"Files on SSH servers","version":"1.2.0","contributes":[],"assets":{}},
+            {"id":"bare","contributes":[]}]}"#;
+        let entries = parse_catalog(text, "1.2.0").unwrap();
+        assert_eq!(entries[0], CatalogEntry { id: "sftp".into(), name: "SFTP".into(), description: "Files on SSH servers".into() });
+        assert_eq!(entries[1].name, "bare", "named by its id when it has no name");
+        assert!(parse_catalog(text, "1.3.0").is_err(), "another version's");
+        assert!(parse_catalog(&text.replace("\"bare\"", "\"../x\""), "1.2.0").is_err());
+        assert!(parse_catalog(&text.replace("\"catalog\":1", "\"catalog\":2"), "1.2.0").is_err());
+    }
+
+    #[test]
     fn checks_channels_versions_and_metadata() {
         let release =
             parse_release(&metadata(Channel::Release, "1.2.0"), Channel::Release).unwrap();
@@ -1480,7 +1609,7 @@ mod tests {
             updater.exe = exe.clone();
             updater.config.insert("checked".into(), (now() as i64).into());
             let (id, _) = updater.begin_download("xcmd-1.2.0.zip".into());
-            updater.tx.send(Event::Downloaded(id, Ok(Prepared {
+            updater.tx.send(Event::Downloaded(id, Ok(Box::new(Prepared {
                 dir: tempfile::tempdir().unwrap(),
                 release: parse_release(&metadata(Channel::Release, "1.2.0"), Channel::Release).unwrap(),
                 conflicts: Vec::new(),
@@ -1488,7 +1617,7 @@ mod tests {
                 packages: Vec::new(),
                 before: BTreeMap::new(),
                 after: BTreeMap::new(),
-            }))).unwrap();
+            })))).unwrap();
             let ctx = egui::Context::default();
             let output = ctx.run_ui(egui::RawInput::default(), |_| updater.poll(&ctx, automatic));
             assert!(!output.viewport_output.values().any(|viewport| viewport.commands.contains(&egui::ViewportCommand::Close)));
@@ -1535,6 +1664,7 @@ mod tests {
             url: String::new(),
             size: None,
             packages: Vec::new(),
+            catalog: None,
         });
         updater.forget_release();
         assert!(!updater.available());

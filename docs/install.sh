@@ -2,7 +2,7 @@
 set -eu
 
 channel=
-plugins=all
+plugins=archives
 install_dir=${XCMD_INSTALL_DIR:-"$HOME/.local/bin"}
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -12,7 +12,7 @@ while [ "$#" -gt 0 ]; do
             shift 2
             ;;
         --plugins)
-            [ "$#" -ge 2 ] || { echo "Missing value for --plugins (all, none, or ids such as sftp,archives)" >&2; exit 1; }
+            [ "$#" -ge 2 ] || { echo "Missing value for --plugins (ids such as sftp,archives, all, or none)" >&2; exit 1; }
             plugins=$2
             shift 2
             ;;

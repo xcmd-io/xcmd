@@ -2638,6 +2638,98 @@ fn plugins_can_be_turned_off_and_on() {
     crate::containers::set_disabled(&[]);
 }
 
+/// A registry of these installed file systems: (package, contribution, name).
+fn registry_of(list: &[(&str, &str, &str)]) -> Registry {
+    use xcmd_core::registry::{Entry, Launch, Origin, Package};
+    use xcmd_protocol::manifest::{Kind, Manifest};
+    let mut registry = Registry::default();
+    for (id, contribution, name) in list {
+        let manifest = Manifest::parse(&format!(
+            r#"{{"manifest":1,"id":"{id}","name":"{name}","version":"1.0","contributes":[{{"type":"executable","id":"{contribution}","path":"bin/x","roles":["filesystem"],"name":"{name}","root_icon":"terminal"}}]}}"#
+        )).unwrap();
+        let Kind::Executable(exe) = &manifest.contributions[0].kind else { unreachable!() };
+        registry.entries.push(Entry {
+            key: format!("{id}.{contribution}"),
+            package: registry.packages.len(),
+            exe: exe.clone(),
+            launch: Launch::Program { program: "xcmd-plugin-missing".into(), args: Vec::new() },
+            origin: Origin::Installed,
+        });
+        registry.packages.push(Package { manifest, dir: None, origin: Origin::Installed });
+    }
+    registry
+}
+
+#[test]
+fn plugin_packages_come_and_go_while_running() {
+    let today = [("s3", "files", "Amazon S3"), ("sftp", "files", "SFTP"), ("mssql", "servers", "SQL Server")];
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None, None]);
+    finish_requests(&mut app);
+    app.select_plugin_place(1, S3, "/".into(), false);
+    finish_requests(&mut app);
+
+    // A package installed: its file system joins the drive menu, not started.
+    let mut with_demo = today.to_vec();
+    with_demo.push(("demo", "files", "Demo"));
+    app.apply_registry(registry_of(&with_demo));
+    let demo = app.plugin_keys.iter().position(|k| k == "demo.files").expect("a slot of its own");
+    assert!(app.file_systems.contains(&demo));
+    assert!(app.hosts[demo].is_none(), "started when first needed");
+    assert_eq!(app.plugin_name("demo.files"), "Demo");
+    let (packages, _, _) = app.package_views();
+    assert!(packages.iter().any(|p| p.id == "demo" && p.removable && p.version.as_deref() == Some("1.0")));
+
+    // One removed: it stops, its tab says so, and it leaves the drive menu.
+    app.apply_registry(registry_of(&[today[1], today[2], with_demo[3]]));
+    assert!(app.hosts[S3].is_none());
+    assert!(!app.file_systems.contains(&S3));
+    let state = &app.sides[1].tabs[app.sides[1].current].listing.state;
+    assert!(matches!(state, LoadState::Failed(e) if e.contains("plugin was removed")), "{state:?}");
+
+    // Back again: in the slot it had, not a new one.
+    let slots = app.plugin_keys.len();
+    app.apply_registry(registry_of(&with_demo));
+    assert!(app.file_systems.contains(&S3) && app.file_systems.contains(&demo));
+    assert_eq!(app.plugin_keys.len(), slots);
+}
+
+#[test]
+fn settings_lists_plugin_packages_to_remove_and_install() {
+    let ctx = egui::Context::default();
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), [None, None, None, None], [None, None, None, None]);
+    app.apply_registry(registry_of(&[("demo", "files", "Demo")]));
+    app.updater.set_catalog_for_test(vec![crate::release::CatalogEntry {
+        id: "extra".into(), name: "Extra".into(), description: "More files to browse".into(),
+    }]);
+    app.open_settings(&ctx, Some(Section::Plugins));
+    let theme = app.theme.clone();
+    let mut seen = HashSet::new();
+    for _ in 0..30 {
+        let output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0))),
+            events: vec![
+                egui::Event::PointerMoved(egui::pos2(600.0, 500.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -120.0),
+                    phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        }, |_| app.show_settings(&ctx, &theme));
+        for shape in &output.shapes {
+            if let egui::Shape::Text(t) = &shape.shape {
+                seen.insert(t.galley.text().to_owned());
+            }
+        }
+        output.drop_without_applying_deltas();
+    }
+    for text in ["Packages", "Demo", "Remove", "Available", "Extra", "More files to browse"] {
+        assert!(seen.contains(text), "{text} not shown: {seen:?}");
+    }
+}
+
 #[test]
 fn disabled_plugins_are_not_offered() {
     let ctx = egui::Context::default();

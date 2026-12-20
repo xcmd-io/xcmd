@@ -1,8 +1,8 @@
 param(
     [string]$Channel,
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\xcmd'),
-    # Plugin packages to install: all, none, or ids such as 'sftp,archives'.
-    [string]$Plugins = 'all'
+    # Plugin packages to install: ids such as 'sftp,archives', all, or none.
+    [string]$Plugins = 'archives'
 )
 
 $ErrorActionPreference = 'Stop'

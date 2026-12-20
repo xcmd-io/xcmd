@@ -57,6 +57,7 @@ mod multi_rename;
 mod ops;
 mod pack;
 mod path_bar;
+mod plugin_packages;
 mod prompts;
 mod properties;
 mod settings_window;
@@ -926,6 +927,8 @@ pub struct XcmdApp {
     /// The kinds the plugins make, once asked; and the answer on its way.
     pack_formats: Option<Vec<crate::op_dlg::PackFormat>>,
     pack_formats_rx: Option<Receiver<Vec<crate::op_dlg::PackFormat>>>,
+    /// Plugin packages being installed or removed (Settings → Plugins), by id.
+    plugin_jobs: HashMap<String, plugin_packages::PluginJob>,
     /// Extract's choices of last time (this session).
     extract_own_folder: bool,
     extract_existing: crate::extract::Existing,
@@ -1292,6 +1295,7 @@ impl XcmdApp {
             transfer_keep_folders: false,
             pack_format: "zip".into(),
             pack_formats: None,
+            plugin_jobs: HashMap::new(),
             pack_formats_rx: None,
             extract_own_folder: true,
             extract_existing: crate::extract::Existing::Skip,
@@ -1627,8 +1631,14 @@ impl XcmdApp {
             return;
         }
         // Off: stopped as if it had exited, its tabs saying so.
+        self.stop_plugin(plugin, format!("The {name} plugin is disabled in Settings → Plugins"));
+        self.toast(format!("{name} disabled"));
+    }
+
+    /// Stops file system `plugin` as if it had exited: its terminals and
+    /// forms go, what waits on it fails with `message`, and its tabs say so.
+    fn stop_plugin(&mut self, plugin: usize, message: String) {
         if let Some(host) = self.hosts[plugin].take() {
-            let message = format!("The {name} plugin is disabled in Settings → Plugins");
             self.plugin_terminals.retain(|(owner, _), _| *owner != plugin);
             self.terminal_windows.retain(|w| w.plugin != Some(plugin));
             self.plugin_terminal_errors.retain(|(owner, _), _| *owner != plugin);
@@ -1646,7 +1656,6 @@ impl XcmdApp {
         }
         self.plugin_errors[plugin] = None;
         self.drives.forget(plugin);
-        self.toast(format!("{name} disabled"));
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
@@ -3345,6 +3354,7 @@ impl eframe::App for XcmdApp {
         let ctx = &ui.ctx().clone();
         self.popup_open = egui::Popup::is_any_open(ctx);
         self.updater.poll(ctx, self.settings.auto_restart_updates);
+        self.poll_plugin_jobs();
         {
             let theme = self.theme.clone();
             self.show_update_result(ctx, &theme);

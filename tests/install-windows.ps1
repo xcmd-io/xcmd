@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $script:installer = Join-Path (Split-Path $PSScriptRoot -Parent) 'docs\install.ps1'
 $script:assetName = 'xcmd-x86_64-pc-windows-msvc-9.9.9.zip'
-$script:pluginAssetName = 'xcmd-plugin-sftp-x86_64-pc-windows-msvc-9.9.9.zip'
+$script:pluginAssetName = 'xcmd-plugin-archives-x86_64-pc-windows-msvc-9.9.9.zip'
 # Released beside the app: a plugin package, the catalog, and the archive
 # for the updaters of xcmd from before packages (which the installer skips).
 $script:otherAssets = @($script:pluginAssetName, 'plugins-9.9.9.json', 'xcmd-9.9.9-x86_64-pc-windows-msvc.zip')
@@ -62,8 +62,8 @@ try {
         'xcmd-x86_64-pc-windows-msvc-9.9.9/xcmd.exe' = 'test executable'
     }
     New-TestZip (Join-Path $script:releaseDir $script:pluginAssetName) @{
-        'xcmd-plugin-sftp-x86_64-pc-windows-msvc-9.9.9/plugin.json' = '{"manifest":1,"id":"sftp"}'
-        'xcmd-plugin-sftp-x86_64-pc-windows-msvc-9.9.9/bin/xcmd-plugin-sftp.exe' = 'plugin executable'
+        'xcmd-plugin-archives-x86_64-pc-windows-msvc-9.9.9/plugin.json' = '{"manifest":1,"id":"archives"}'
+        'xcmd-plugin-archives-x86_64-pc-windows-msvc-9.9.9/bin/xcmd-plugin-zip.exe' = 'plugin executable'
     }
     New-TestZip (Join-Path $script:releaseDir 'xcmd-9.9.9-x86_64-pc-windows-msvc.zip') @{
         'xcmd-9.9.9-x86_64-pc-windows-msvc/xcmd.exe' = 'compatibility executable'
@@ -73,16 +73,17 @@ try {
     foreach ($file in Get-ChildItem -LiteralPath $script:releaseDir) {
         $script:digests[$file.Name] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     }
-    $plugin = Join-Path $temporary 'xcmd\plugins\sftp'
+    $plugin = Join-Path $temporary 'xcmd\plugins\archives'
     $installDir = Join-Path $temporary 'Programs\xcmd'
 
     $script:expectedApi = 'https://api.github.com/repos/xcmd-io/xcmd/releases/tags/prerelease'
     & { irm https://xcmd.io/install.ps1 | iex }
     Assert-Installed $installDir 'prerelease'
+    # The Archives plugin by default.
     if ((Get-Content -Raw -LiteralPath (Join-Path $plugin 'current.json') | ConvertFrom-Json).version -ne '9.9.9') {
         throw 'The plugin package is not current'
     }
-    if ([IO.File]::ReadAllText((Join-Path $plugin '9.9.9\bin\xcmd-plugin-sftp.exe')) -ne 'plugin executable') {
+    if ([IO.File]::ReadAllText((Join-Path $plugin '9.9.9\bin\xcmd-plugin-zip.exe')) -ne 'plugin executable') {
         throw 'The plugin package was not installed'
     }
 

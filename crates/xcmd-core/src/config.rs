@@ -13,14 +13,13 @@ fn env_dir(k: &str) -> Option<PathBuf> {
 /// The folder for caches: what loose plugin executables told about
 /// themselves, the plugin catalog. Losing it costs only time.
 pub fn cache_dir() -> Option<PathBuf> {
-    let base = if cfg!(windows) {
+    if cfg!(windows) {
         env_dir("LOCALAPPDATA").map(|d| d.join("xcmd").join("cache"))
     } else if cfg!(target_os = "macos") {
         env_dir("HOME").map(|h| h.join("Library").join("Caches").join("xcmd"))
     } else {
         env_dir("XDG_CACHE_HOME").or_else(|| env_dir("HOME").map(|h| h.join(".cache"))).map(|d| d.join("xcmd"))
-    };
-    base
+    }
 }
 
 /// The folder installed plugin packages live in, one folder per package
