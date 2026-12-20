@@ -2,12 +2,18 @@
 set -eu
 
 channel=
+plugins=all
 install_dir=${XCMD_INSTALL_DIR:-"$HOME/.local/bin"}
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --channel)
             [ "$#" -ge 2 ] || { echo "Missing value for --channel" >&2; exit 1; }
             channel=$2
+            shift 2
+            ;;
+        --plugins)
+            [ "$#" -ge 2 ] || { echo "Missing value for --plugins (all, none, or ids such as sftp,archives)" >&2; exit 1; }
+            plugins=$2
             shift 2
             ;;
         *) echo "Unknown argument: $1" >&2; exit 1 ;;
@@ -24,8 +30,8 @@ channel=${channel:-prerelease}
 case "$channel" in release|prerelease) ;; *) echo "Channel must be release or prerelease" >&2; exit 1 ;; esac
 
 case "$(uname -s):$(uname -m)" in
-    Linux:x86_64) target=x86_64-unknown-linux-gnu ;;
-    Darwin:arm64) target=aarch64-apple-darwin ;;
+    Linux:x86_64) target=x86_64-unknown-linux-gnu; plugin_root=${XDG_DATA_HOME:-"$HOME/.local/share"}/xcmd/plugins ;;
+    Darwin:arm64) target=aarch64-apple-darwin; plugin_root="$HOME/Library/Application Support/xcmd/plugins" ;;
     *) echo "No xcmd release is available for $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac
 for tool in curl tar awk sed mktemp; do
@@ -73,7 +79,7 @@ if [ "$channel" = prerelease ]; then api=$api/tags/prerelease; else api=$api/lat
 curl -fsSL --connect-timeout 15 --max-time 60 -H 'Accept: application/vnd.github+json' \
     -H 'User-Agent: xcmd-installer' "$api" > "$tmp/release.json"
 # Read the direct fields of each object in the release's assets array.
-awk -v suffix="-$target.tar.gz" '
+awk '
     function string(    c, escaped, out) {
         out=""
         for (i++; i <= length(data); i++) {
@@ -120,48 +126,96 @@ awk -v suffix="-$target.tar.gz" '
                 depth++
                 if (inside && depth == 2 && arrays == 1) { name=""; digest=""; url="" }
             } else if (c == "}") {
-                if (inside && depth == 2 && arrays == 1 && substr(name,1,5) == "xcmd-" && substr(name,1,12) != "xcmd-plugin-" && substr(name,length(name)-length(suffix)+1) == suffix) {
+                if (inside && depth == 2 && arrays == 1 && substr(name,1,5) == "xcmd-" && substr(name,length(name)-6) == ".tar.gz") {
                     if (substr(digest,1,7) == "sha256:") digest=substr(digest,8)
                     else digest=""
-                    print name; print digest; print url; found++
+                    print name; print digest; print url
                 }
                 depth--
             }
         }
-        if (found != 1 || invalid || depth != 0 || arrays != 0) exit 1
+        if (invalid || depth != 0 || arrays != 0) exit 1
     }
-' "$tmp/release.json" > "$tmp/asset" || { echo "No unique $target asset found in the $channel release" >&2; exit 1; }
-name=$(sed -n '1p' "$tmp/asset")
-digest=$(sed -n '2p' "$tmp/asset")
-url=$(sed -n '3p' "$tmp/asset")
-case "$name" in *[!A-Za-z0-9._+-]*) echo "Invalid asset name" >&2; exit 1 ;; esac
-case "$digest" in *[!0123456789abcdef]*|'') echo "Missing or invalid SHA-256 digest" >&2; exit 1 ;; esac
-[ "${#digest}" -eq 64 ] || { echo "Invalid SHA-256 digest" >&2; exit 1; }
-case "$url" in https://github.com/xcmd-io/xcmd/releases/download/*/"$name") ;; *) echo "Invalid asset URL" >&2; exit 1 ;; esac
-curl -fsSL --connect-timeout 15 --max-time 600 "$url" > "$tmp/package"
-[ "$(checksum "$tmp/package")" = "$digest" ] || { echo "Downloaded package checksum does not match" >&2; exit 1; }
+' "$tmp/release.json" > "$tmp/assets" || { echo "Cannot read the $channel release" >&2; exit 1; }
 
-root=${name%.tar.gz}
-tar -tzf "$tmp/package" > "$tmp/entries"
-awk -v root="$root" '
-    {
-        path=$0
-        if (path == root || path == root "/") next
-        if (index(path, root "/") != 1 || path ~ /\\/ || path ~ /(^|\/)\.\.?($|\/)/ || seen[path]++) exit 1
-        if (path == root "/.xcmd-release") exit 1
+# Downloads asset $1 (digest $2, URL $3), checks it and unpacks it into
+# $tmp/unpacked/$1; its files are under $tmp/unpacked/$1/<name without .tar.gz>.
+fetch() {
+    case "$1" in *[!A-Za-z0-9._+-]*) echo "Invalid asset name" >&2; exit 1 ;; esac
+    case "$2" in *[!0123456789abcdef]*|'') echo "Missing or invalid SHA-256 digest of $1" >&2; exit 1 ;; esac
+    [ "${#2}" -eq 64 ] || { echo "Invalid SHA-256 digest of $1" >&2; exit 1; }
+    case "$3" in https://github.com/xcmd-io/xcmd/releases/download/*/"$1") ;; *) echo "Invalid URL of $1" >&2; exit 1 ;; esac
+    curl -fsSL --connect-timeout 15 --max-time 600 "$3" > "$tmp/package"
+    [ "$(checksum "$tmp/package")" = "$2" ] || { echo "Downloaded $1 checksum does not match" >&2; exit 1; }
+    root=${1%.tar.gz}
+    tar -tzf "$tmp/package" > "$tmp/entries"
+    awk -v root="$root" '
+        {
+            path=$0
+            if (path == root || path == root "/") next
+            if (index(path, root "/") != 1 || path ~ /\\/ || path ~ /(^|\/)\.\.?($|\/)/ || seen[path]++) exit 1
+            if (path == root "/.xcmd-release") exit 1
+        }
+    ' "$tmp/entries" || { echo "$1 contains an unsafe or duplicate path" >&2; exit 1; }
+    tar -tvzf "$tmp/package" > "$tmp/types"
+    awk 'substr($1,1,1) != "-" && substr($1,1,1) != "d" { exit 1 }' "$tmp/types" || {
+        echo "$1 contains links or special files" >&2; exit 1;
     }
-' "$tmp/entries" || { echo "Package contains an unsafe or duplicate path" >&2; exit 1; }
-tar -tvzf "$tmp/package" > "$tmp/types"
-awk 'substr($1,1,1) != "-" && substr($1,1,1) != "d" { exit 1 }' "$tmp/types" || {
-    echo "Package contains links or special files" >&2; exit 1;
+    mkdir -p "$tmp/unpacked/$1"
+    tar -xzf "$tmp/package" -C "$tmp/unpacked/$1"
+    [ -d "$tmp/unpacked/$1/$root" ] || { echo "$1 has no folder $root" >&2; exit 1; }
 }
-mkdir "$tmp/unpacked"
-tar -xzf "$tmp/package" -C "$tmp/unpacked"
-[ -d "$tmp/unpacked/$root" ] || { echo "Package root is missing" >&2; exit 1; }
+
+# The app is xcmd-<target>-<version>.tar.gz; xcmd-<version>-<target>.tar.gz
+# is the archive for the updaters of xcmd from before plugin packages.
+app_count=0
+while IFS= read -r a_name && IFS= read -r a_digest && IFS= read -r a_url; do
+    case "$a_name" in
+        "xcmd-$target-"*.tar.gz)
+            name=$a_name; digest=$a_digest; url=$a_url
+            app_count=$((app_count + 1))
+            ;;
+    esac
+done < "$tmp/assets"
+[ "$app_count" -eq 1 ] || { echo "No unique $target asset found in the $channel release" >&2; exit 1; }
+version=${name#"xcmd-$target-"}
+version=${version%.tar.gz}
+case "$version" in .*|*[!A-Za-z0-9._+-]*|'') echo "Invalid release version $version" >&2; exit 1 ;; esac
+
+# Plugin packages of this version: xcmd-plugin-<id>-<target>-<version>.tar.gz.
+: > "$tmp/packages"
+while IFS= read -r a_name && IFS= read -r a_digest && IFS= read -r a_url; do
+    id=${a_name#xcmd-plugin-}
+    [ "$id" != "$a_name" ] || continue
+    rest=${id%"-$target-$version.tar.gz"}
+    [ "$rest" != "$id" ] || continue
+    id=$rest
+    case "$id" in *[!a-z0-9_-]*|'') continue ;; esac
+    case "$plugins" in
+        all) ;;
+        none) continue ;;
+        *) case ",$plugins," in *",$id,"*) ;; *) continue ;; esac ;;
+    esac
+    printf '%s\n%s\n%s\n%s\n' "$id" "$a_name" "$a_digest" "$a_url" >> "$tmp/packages"
+done < "$tmp/assets"
+if [ "$plugins" != all ] && [ "$plugins" != none ]; then
+    for id in $(printf '%s' "$plugins" | tr ',' ' '); do
+        awk 'NR % 4 == 1' "$tmp/packages" | grep -qx "$id" || {
+            echo "The $channel release has no plugin $id for $target" >&2; exit 1;
+        }
+    done
+fi
+
+fetch "$name" "$digest" "$url"
+while IFS= read -r p_id && IFS= read -r p_name && IFS= read -r p_digest && IFS= read -r p_url; do
+    fetch "$p_name" "$p_digest" "$p_url"
+    [ -f "$tmp/unpacked/$p_name/${p_name%.tar.gz}/plugin.json" ] || { echo "$p_name has no plugin.json" >&2; exit 1; }
+done < "$tmp/packages"
+app_root=${name%.tar.gz}
 mkdir -p "$install_dir"
 stage=$(mktemp -d "$install_dir/.xcmd-install.XXXXXXXX")
 mkdir "$stage/payload" "$stage/backup"
-cp -R "$tmp/unpacked/$root/." "$stage/payload/"
+cp -R "$tmp/unpacked/$name/$app_root/." "$stage/payload/"
 printf '%s\n%s\n' "$channel" "$name" > "$stage/payload/.xcmd-release"
 (cd "$stage/payload" && find . -type d -print) > "$tmp/directories"
 (cd "$stage/payload" && find . -type f ! -path './.xcmd-release' -print) > "$tmp/files"
@@ -221,4 +275,28 @@ while IFS= read -r file; do
 done < "$tmp/removed"
 committing=0
 echo "Installed $name. Run $install_dir/xcmd"
+
+# Each plugin package goes to <plugins>/<id>/<version>/, and current.json
+# names that version. xcmd removes the versions no longer current when it
+# starts.
+while IFS= read -r p_id && IFS= read -r p_name && IFS= read -r p_digest && IFS= read -r p_url; do
+    dir=$plugin_root/$p_id
+    mkdir -p "$dir"
+    current=
+    if [ -f "$dir/current.json" ]; then
+        current=$(sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p' "$dir/current.json")
+    fi
+    if [ "$current" = "$version" ] && [ -d "$dir/$version" ]; then
+        echo "Plugin $p_id $version is installed already."
+        continue
+    fi
+    staging=$(mktemp -d "$dir/.xcmd-update-XXXXXXXX")
+    cp -R "$tmp/unpacked/$p_name/${p_name%.tar.gz}/." "$staging/"
+    # A folder of this version that isn't current was left by a failed install.
+    rm -rf "$dir/$version"
+    mv "$staging" "$dir/$version"
+    printf '{"version":"%s"}\n' "$version" > "$dir/.current.json.new"
+    mv "$dir/.current.json.new" "$dir/current.json"
+    echo "Installed plugin $p_id to $dir/$version"
+done < "$tmp/packages"
 case ":$PATH:" in *":$install_dir:"*) ;; *) echo "Add $install_dir to PATH to run xcmd by name." ;; esac

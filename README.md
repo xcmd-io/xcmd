@@ -1610,12 +1610,16 @@ After both build and tests succeed on `main`, CI replaces the `prerelease`
 GitHub prerelease, versioned by the UTC build time (for example
 `20260115-143000`). Run on a tag such as `release/1.0`, it publishes the
 release *xcmd 1.0* the same way. A release holds, for each target, the app
-(`xcmd-<version>-<target>`, xcmd alone) and one archive per plugin package in
-[packages](packages) (`xcmd-plugin-<id>-<version>-<target>`, made by
+(`xcmd-<target>-<version>`, xcmd alone) and one archive per plugin package in
+[packages](packages) (`xcmd-plugin-<id>-<target>-<version>`, made by
 `xcmd-cli plugin package`, which also checks each executable's `hello`
 against the manifest, for pull requests too), plus `plugins-<version>.json`,
 the catalog of the packages written by
-[scripts/plugin-catalog.py](scripts/plugin-catalog.py).
+[scripts/plugin-catalog.py](scripts/plugin-catalog.py). For now it also holds
+`xcmd-<version>-<target>`, xcmd with the ten plugins it used to ship next to
+it: the updater of xcmd from before packages takes that one, and the next
+update moves those plugins to packages. It can go once a tagged release has
+carried it.
 Each archive includes `LICENSE` and `THIRD-PARTY-LICENSES.txt`, written by
 [scripts/third-party-licenses.py](scripts/third-party-licenses.py) from
 [cargo-about](https://github.com/EmbarkStudios/cargo-about) output configured by

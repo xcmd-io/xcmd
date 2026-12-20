@@ -70,13 +70,14 @@ struct Release {
     packages: Vec<PackageAsset>,
 }
 
-fn target() -> Result<&'static str, String> {
+/// This platform's release target, and the extension of its archives.
+fn target() -> Result<(&'static str, &'static str), String> {
     if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        Ok("x86_64-pc-windows-msvc.zip")
+        Ok(("x86_64-pc-windows-msvc", ".zip"))
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        Ok("x86_64-unknown-linux-gnu.tar.gz")
+        Ok(("x86_64-unknown-linux-gnu", ".tar.gz"))
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Ok("aarch64-apple-darwin.tar.gz")
+        Ok(("aarch64-apple-darwin", ".tar.gz"))
     } else {
         Err("No release is available for this platform".into())
     }
@@ -124,8 +125,12 @@ fn parse_asset(asset: &Json) -> Result<Asset, String> {
     })
 }
 
-/// The release's app asset (`xcmd-<version>-<target>`) and its plugin
-/// packages for this platform (`xcmd-plugin-<id>-<version>-<target>`).
+/// The release's app asset (`xcmd-<target>-<version>`) and its plugin
+/// packages for this platform (`xcmd-plugin-<id>-<target>-<version>`).
+/// The version comes last so that xcmd from before packages, which takes
+/// the one asset named `xcmd-<anything>-<target>`, finds only the
+/// compatibility archive (`xcmd-<version>-<target>`, xcmd with the plugins
+/// it shipped), which this ignores.
 fn parse_release(text: &str, channel: Channel) -> Result<Release, String> {
     let json = json::parse(text).map_err(|e| format!("Invalid release metadata: {e}"))?;
     if json.get("draft").and_then(Json::as_bool) != Some(false)
@@ -133,7 +138,8 @@ fn parse_release(text: &str, channel: Channel) -> Result<Release, String> {
     {
         return Err("The release does not match the selected channel".into());
     }
-    let suffix = format!("-{}", target()?);
+    let (triple, ext) = target()?;
+    let prefix = format!("xcmd-{triple}-");
     let assets = json
         .get("assets")
         .and_then(Json::as_array)
@@ -141,7 +147,7 @@ fn parse_release(text: &str, channel: Channel) -> Result<Release, String> {
     let name_of = |asset: &Json| asset.get("name").and_then(Json::as_str).unwrap_or_default().to_owned();
     let mut apps = assets.iter().filter(|asset| {
         let name = name_of(asset);
-        name.starts_with("xcmd-") && !name.starts_with("xcmd-plugin-") && name.ends_with(&suffix)
+        name.starts_with(&prefix) && name.ends_with(ext)
     });
     let app = apps
         .next()
@@ -150,11 +156,14 @@ fn parse_release(text: &str, channel: Channel) -> Result<Release, String> {
         return Err("Release has multiple packages for this platform".into());
     }
     let app = parse_asset(app)?;
-    let version = app.name.strip_prefix("xcmd-").and_then(|n| n.strip_suffix(&suffix)).unwrap_or_default();
+    let version = app.name[prefix.len()..app.name.len() - ext.len()].to_owned();
+    if version.is_empty() {
+        return Err("Invalid package name".into());
+    }
     let mut packages: Vec<PackageAsset> = Vec::new();
     for asset in assets {
         let name = name_of(asset);
-        let Some(id) = packages::asset_package(&name, version, &suffix) else { continue };
+        let Some(id) = packages::asset_package(&name, triple, &version, ext) else { continue };
         if packages.iter().any(|p| p.id == id) {
             return Err(format!("Release has multiple {id} plugin packages for this platform"));
         }
@@ -255,9 +264,17 @@ fn check_wait(checked: u64, current: u64) -> u64 {
     INTERVAL.saturating_sub(current.saturating_sub(checked))
 }
 
+/// The version of app asset `name`: `xcmd-<target>-<version>`, or as
+/// named before packages (`xcmd-<version>-<target>`, which release
+/// markers written then hold).
 fn asset_version(name: &str) -> Option<&str> {
-    name.strip_prefix("xcmd-")?
-        .strip_suffix(&format!("-{}", target().ok()?))
+    let (triple, ext) = target().ok()?;
+    let rest = name.strip_prefix("xcmd-")?.strip_suffix(ext)?;
+    let version = match rest.strip_prefix(triple).and_then(|r| r.strip_prefix('-')) {
+        Some(version) => version,
+        None => rest.strip_suffix(triple)?.strip_suffix('-')?,
+    };
+    (!version.is_empty()).then_some(version)
 }
 
 fn semver(version: &str) -> Option<semver::Version> {
@@ -584,15 +601,10 @@ impl Updater {
     }
 
     /// The version of the update available, from its file's name
-    /// (`xcmd-<version>-<target>.zip`), else that name.
+    /// (`xcmd-<target>-<version>.zip`), else that name.
     pub fn release_version(&self) -> Option<String> {
         let name = &self.release.as_ref()?.name;
-        let rest = name.strip_prefix("xcmd-").unwrap_or(name);
-        let version = match target() {
-            Ok(target) => rest.split(&format!("-{target}")).next().unwrap_or(rest),
-            Err(_) => rest,
-        };
-        Some(version.to_owned())
+        Some(asset_version(name).unwrap_or(name).to_owned())
     }
 
     /// When it last checked, in seconds since 1970.
@@ -1611,7 +1623,8 @@ mod tests {
             r#"{{"name":"{name}","digest":"sha256:{}","size":10,"browser_download_url":"https://github.com/xcmd-io/xcmd/releases/download/tag/{name}"}}"#,
             "a".repeat(64)
         );
-        let names = std::iter::once(format!("xcmd-{version}-{}", target().unwrap())).chain(others.iter().cloned());
+        let (t, ext) = target().unwrap();
+        let names = std::iter::once(format!("xcmd-{t}-{version}{ext}")).chain(others.iter().cloned());
         let assets: Vec<String> = names.map(|n| asset(&n)).collect();
         format!(
             r#"{{"draft":false,"prerelease":{},"assets":[{}]}}"#,
@@ -1622,16 +1635,21 @@ mod tests {
 
     #[test]
     fn releases_bring_their_plugin_packages_for_this_platform() {
-        let t = target().unwrap();
+        let (t, ext) = target().unwrap();
         let others = [
-            format!("xcmd-plugin-sftp-1.2.0-{t}"),
-            format!("xcmd-plugin-archives-1.2.0-{t}"),
-            format!("xcmd-plugin-s3-1.1.0-{t}"),
-            "xcmd-plugin-sftp-1.2.0-other-target.zip".to_owned(),
+            format!("xcmd-plugin-sftp-{t}-1.2.0{ext}"),
+            format!("xcmd-plugin-archives-{t}-1.2.0{ext}"),
+            format!("xcmd-plugin-s3-{t}-1.1.0{ext}"),
+            format!("xcmd-plugin-sftp-other-target-1.2.0{ext}"),
+            // The compatibility archive, for xcmd from before packages.
+            format!("xcmd-1.2.0-{t}{ext}"),
             "plugins-1.2.0.json".to_owned(),
         ];
         let release = parse_release(&metadata_with(Channel::Release, "1.2.0", &others), Channel::Release).unwrap();
-        assert_eq!(release.name, format!("xcmd-1.2.0-{t}"), "the app's asset, not a package's");
+        assert_eq!(release.name, format!("xcmd-{t}-1.2.0{ext}"), "the app's asset, not a package's");
+        assert_eq!(asset_version(&release.name), Some("1.2.0"));
+        assert_eq!(asset_version(&format!("xcmd-1.1.0-{t}{ext}")), Some("1.1.0"), "as release markers from before packages name it");
+        assert_eq!(asset_version(&format!("xcmd-plugin-sftp-{t}-1.2.0{ext}")), None);
         assert_eq!(release.size, Some(10));
         let ids: Vec<&str> = release.packages.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, ["sftp", "archives"], "this version and target only");
@@ -1642,7 +1660,7 @@ mod tests {
         assert_eq!(cached.packages[1].asset.url, release.packages[1].asset.url);
         assert_eq!(cached.size, Some(10));
 
-        let twice = [format!("xcmd-plugin-sftp-1.2.0-{t}"), format!("xcmd-plugin-sftp-1.2.0-{t}")];
+        let twice = [format!("xcmd-plugin-sftp-{t}-1.2.0{ext}"), format!("xcmd-plugin-sftp-{t}-1.2.0{ext}")];
         assert!(parse_release(&metadata_with(Channel::Release, "1.2.0", &twice), Channel::Release).is_err());
     }
 
@@ -1650,7 +1668,8 @@ mod tests {
     #[test]
     fn zip_extraction_does_not_extract_unsafe_paths() {
         let dir = tempfile::tempdir().unwrap();
-        let asset = format!("xcmd-1.0-{}", target().unwrap());
+        let (t, ext) = target().unwrap();
+        let asset = format!("xcmd-{t}-1.0{ext}");
         let root = asset.strip_suffix(".zip").unwrap();
         let mut writer =
             rawzip::ZipArchiveWriter::new(File::create(dir.path().join("package")).unwrap());
@@ -1681,7 +1700,8 @@ mod tests {
     #[test]
     fn tar_extraction_rejects_duplicate_executables() {
         let dir = tempfile::tempdir().unwrap();
-        let asset = format!("xcmd-1.0-{}", target().unwrap());
+        let (t, ext) = target().unwrap();
+        let asset = format!("xcmd-{t}-1.0{ext}");
         let root = asset.strip_suffix(".tar.gz").unwrap();
         let writer = flate2::write::GzEncoder::new(
             File::create(dir.path().join("package")).unwrap(),

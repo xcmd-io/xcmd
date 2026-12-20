@@ -130,7 +130,11 @@ jobs:
       # The app archive holds xcmd alone (Local files is built in). Each
       # package in packages/ gets its own archive, made by xcmd-cli, which
       # fails if an executable's hello disagrees with the manifest (so this
-      # runs for pull requests too).
+      # runs for pull requests too). Names end with the version, so that xcmd
+      # from before packages, whose updater takes the one asset named
+      # xcmd-<anything>-<target>, finds only the compatibility archive: xcmd
+      # with the ten plugins it shipped next to it, as it expects. The next
+      # update moves those plugins to packages.
       - name: Package
         shell: bash
         env:
@@ -150,13 +154,13 @@ jobs:
           }
           mkdir -p dist
           cd dist
-          name="xcmd-${VERSION}-${TARGET}"
+          name="xcmd-${TARGET}-${VERSION}"
           mkdir "$name"
           cp "$bin/xcmd$EXE" ../README.md ../LICENSE ../target/THIRD-PARTY-LICENSES.txt "$name/"
           pack "$name"
           for package in ../packages/*/; do
             id=$(basename "$package")
-            name="xcmd-plugin-${id}-${VERSION}-${TARGET}"
+            name="xcmd-plugin-${id}-${TARGET}-${VERSION}"
             "$bin/xcmd-cli$EXE" plugin package "$package" --bin "$bin" --out "$name.out" \
               --version "$VERSION" --licenses "../target/THIRD-PARTY-LICENSES-$id.txt"
             mv "$name.out/$id" "$name"
@@ -164,6 +168,14 @@ jobs:
             cp ../LICENSE "$name/"
             pack "$name"
           done
+          # Compatibility archive: drop it once a tagged release has carried it.
+          name="xcmd-${VERSION}-${TARGET}"
+          mkdir "$name"
+          for exe in xcmd xcmd-plugin-local xcmd-plugin-zip xcmd-plugin-s3 xcmd-plugin-sftp xcmd-plugin-mssql xcmd-plugin-tar xcmd-plugin-gz xcmd-plugin-xz xcmd-plugin-7z xcmd-plugin-rar; do
+            cp "$bin/$exe$EXE" "$name/"
+          done
+          cp ../README.md ../LICENSE ../target/THIRD-PARTY-LICENSES*.txt "$name/"
+          pack "$name"
 
       - name: Upload package
         if: github.event_name != 'pull_request'

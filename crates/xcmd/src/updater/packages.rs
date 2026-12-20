@@ -51,9 +51,15 @@ pub(super) struct PackageAsset {
 }
 
 /// The package id of release asset `name`, if it is
-/// `xcmd-plugin-<id>-<version><suffix>` (`suffix`: `-<target>.<ext>`).
-pub(super) fn asset_package<'a>(name: &'a str, version: &str, suffix: &str) -> Option<&'a str> {
-    let id = name.strip_prefix("xcmd-plugin-")?.strip_suffix(suffix)?.strip_suffix(version)?.strip_suffix('-')?;
+/// `xcmd-plugin-<id>-<target>-<version><ext>`.
+pub(super) fn asset_package<'a>(name: &'a str, target: &str, version: &str, ext: &str) -> Option<&'a str> {
+    let id = name
+        .strip_prefix("xcmd-plugin-")?
+        .strip_suffix(ext)?
+        .strip_suffix(version)?
+        .strip_suffix('-')?
+        .strip_suffix(target)?
+        .strip_suffix('-')?;
     manifest::valid_id(id).then_some(id)
 }
 
@@ -436,12 +442,15 @@ mod tests {
 
     #[test]
     fn package_assets_are_named_by_id_version_and_target() {
-        let suffix = "-x86_64-unknown-linux-gnu.tar.gz";
-        assert_eq!(asset_package("xcmd-plugin-sftp-1.2.0-x86_64-unknown-linux-gnu.tar.gz", "1.2.0", suffix), Some("sftp"));
-        assert_eq!(asset_package("xcmd-plugin-my-fs-1.2.0-x86_64-unknown-linux-gnu.tar.gz", "1.2.0", suffix), Some("my-fs"));
-        assert_eq!(asset_package("xcmd-plugin-sftp-1.1.0-x86_64-unknown-linux-gnu.tar.gz", "1.2.0", suffix), None, "another version");
-        assert_eq!(asset_package("xcmd-1.2.0-x86_64-unknown-linux-gnu.tar.gz", "1.2.0", suffix), None);
-        assert_eq!(asset_package("xcmd-plugin-Bad.Id-1.2.0-x86_64-unknown-linux-gnu.tar.gz", "1.2.0", suffix), None);
+        fn id(name: &str) -> Option<&str> {
+            asset_package(name, "x86_64-unknown-linux-gnu", "1.2.0-rc.1", ".tar.gz")
+        }
+        assert_eq!(id("xcmd-plugin-sftp-x86_64-unknown-linux-gnu-1.2.0-rc.1.tar.gz"), Some("sftp"));
+        assert_eq!(id("xcmd-plugin-my-fs-x86_64-unknown-linux-gnu-1.2.0-rc.1.tar.gz"), Some("my-fs"));
+        assert_eq!(id("xcmd-plugin-sftp-x86_64-unknown-linux-gnu-1.1.0.tar.gz"), None, "another version");
+        assert_eq!(id("xcmd-plugin-sftp-aarch64-apple-darwin-1.2.0-rc.1.tar.gz"), None, "another target");
+        assert_eq!(id("xcmd-x86_64-unknown-linux-gnu-1.2.0-rc.1.tar.gz"), None);
+        assert_eq!(id("xcmd-plugin-Bad.Id-x86_64-unknown-linux-gnu-1.2.0-rc.1.tar.gz"), None);
         assert!(!valid_version("../1") && !valid_version(".1") && !valid_version("") && valid_version("20261219-120000"));
     }
 
@@ -477,7 +486,7 @@ mod tests {
     #[test]
     fn tar_packages_unpack_beside_their_versions_and_are_checked() {
         let dir = tempfile::tempdir().unwrap();
-        let name = "xcmd-plugin-demo-2.0-t.tar.gz";
+        let name = "xcmd-plugin-demo-t-2.0.tar.gz";
         let make = |version: &str, extra: Option<(&str, tar::EntryType)>| {
             let source = dir.path().join("source");
             let _ = fs::remove_dir_all(&source);
@@ -485,7 +494,7 @@ mod tests {
             let archive = dir.path().join("package");
             let gz = flate2::write::GzEncoder::new(File::create(&archive).unwrap(), flate2::Compression::fast());
             let mut tar = tar::Builder::new(gz);
-            tar.append_dir_all("xcmd-plugin-demo-2.0-t", &source).unwrap();
+            tar.append_dir_all("xcmd-plugin-demo-t-2.0", &source).unwrap();
             if let Some((path, kind)) = extra {
                 let mut header = tar::Header::new_gnu();
                 header.set_entry_type(kind);
@@ -503,7 +512,7 @@ mod tests {
         assert!(exe.is_file());
         assert!(unpack(&make("1.0", None), name, &root, "demo", "2.0").unwrap_err().contains("holds demo 1.0"));
         assert!(unpack(&make("2.0", None), name, &root, "other", "2.0").is_err());
-        let link = make("2.0", Some(("xcmd-plugin-demo-2.0-t/link", tar::EntryType::Symlink)));
+        let link = make("2.0", Some(("xcmd-plugin-demo-t-2.0/link", tar::EntryType::Symlink)));
         assert!(unpack(&link, name, &root, "demo", "2.0").unwrap_err().contains("isn't a file or folder"));
         let outside = make("2.0", Some(("elsewhere/x", tar::EntryType::Regular)));
         assert!(unpack(&outside, name, &root, "demo", "2.0").unwrap_err().contains("unsafe path"));

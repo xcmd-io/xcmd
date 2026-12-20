@@ -1,6 +1,8 @@
 param(
     [string]$Channel,
-    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\xcmd')
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\xcmd'),
+    # Plugin packages to install: all, none, or ids such as 'sftp,archives'.
+    [string]$Plugins = 'all'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,15 +24,41 @@ $api = 'https://api.github.com/repos/xcmd-io/xcmd/releases'
 if ($Channel -eq 'prerelease') { $api += '/tags/prerelease' } else { $api += '/latest' }
 $headers = @{ 'User-Agent' = 'xcmd-installer'; Accept = 'application/vnd.github+json' }
 $release = Invoke-RestMethod -Uri $api -Headers $headers
-$assets = @($release.assets | Where-Object {
-    $_.name -match '^xcmd-[A-Za-z0-9._+-]+-x86_64-pc-windows-msvc\.zip$' -and -not $_.name.StartsWith('xcmd-plugin-')
-})
+# The app is xcmd-<target>-<version>.zip; xcmd-<version>-<target>.zip is the
+# archive for the updaters of xcmd from before plugin packages.
+$target = 'x86_64-pc-windows-msvc'
+$appName = "^xcmd-$target-([A-Za-z0-9._+-]+)\.zip$"
+$assets = @($release.assets | Where-Object { $_.name -match $appName })
 if ($assets.Count -ne 1) { throw "No unique Windows x64 asset found in the $Channel release" }
 $asset = $assets[0]
-if ($asset.digest -notmatch '^sha256:([0-9a-f]{64})$') { throw 'Missing or invalid SHA-256 digest' }
-$digest = $Matches[1]
-if (-not $asset.browser_download_url.StartsWith('https://github.com/xcmd-io/xcmd/releases/download/') -or
-    -not $asset.browser_download_url.EndsWith('/' + $asset.name)) { throw 'Invalid asset URL' }
+$null = $asset.name -match $appName
+$version = $Matches[1]
+if ($version.StartsWith('.')) { throw "Invalid release version $version" }
+
+function Test-Asset($item) {
+    if ($item.digest -notmatch '^sha256:([0-9a-f]{64})$') { throw "Missing or invalid SHA-256 digest of $($item.name)" }
+    $sha = $Matches[1]
+    if (-not $item.browser_download_url.StartsWith('https://github.com/xcmd-io/xcmd/releases/download/') -or
+        -not $item.browser_download_url.EndsWith('/' + $item.name)) { throw "Invalid URL of $($item.name)" }
+    return $sha
+}
+$digest = Test-Asset $asset
+
+# Plugin packages of this version: xcmd-plugin-<id>-<target>-<version>.zip.
+$packageName = "^xcmd-plugin-([a-z0-9_-]+)-$target-$([regex]::Escape($version))\.zip$"
+$packages = @($release.assets | Where-Object { $_.name -match $packageName } | ForEach-Object {
+    $null = $_.name -match $packageName
+    [pscustomobject]@{ Id = $Matches[1]; Asset = $_; Digest = (Test-Asset $_); Expanded = $null }
+})
+if ($Plugins -eq 'none') {
+    $packages = @()
+} elseif ($Plugins -ne 'all') {
+    $wanted = @($Plugins.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    foreach ($id in $wanted) {
+        if (-not ($packages | Where-Object { $_.Id -eq $id })) { throw "The $Channel release has no plugin $id for $target" }
+    }
+    $packages = @($packages | Where-Object { $wanted -contains $_.Id })
+}
 
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ('xcmd-install-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp | Out-Null
@@ -75,6 +103,47 @@ try {
             }
         }
     } finally { $archive.Dispose() }
+    # Each plugin package is downloaded and checked before anything is installed.
+    foreach ($package in $packages) {
+        $file = Join-Path $tmp "$($package.Id).zip"
+        Invoke-WebRequest -Uri $package.Asset.browser_download_url -Headers $headers -OutFile $file -UseBasicParsing
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant() -ne $package.Digest) {
+            throw "Downloaded $($package.Asset.name) checksum does not match"
+        }
+        $packageRoot = $package.Asset.name.Substring(0, $package.Asset.name.Length - 4)
+        $expanded = Join-Path (Join-Path $tmp 'plugins') $package.Id
+        [IO.Directory]::CreateDirectory($expanded) | Out-Null
+        $packageSeen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $zip = [IO.Compression.ZipFile]::OpenRead($file)
+        try {
+            foreach ($entry in $zip.Entries) {
+                $path = $entry.FullName
+                if ($path -ceq "$packageRoot/" -or $path -ceq $packageRoot) { continue }
+                if (-not $path.StartsWith("$packageRoot/", [StringComparison]::Ordinal)) { throw "Unsafe plugin package path: $path" }
+                $relative = $path.Substring($packageRoot.Length + 1).TrimEnd('/')
+                $parts = $relative.Split('/')
+                if (-not $relative -or $relative -match '[\\:]' -or
+                    @($parts | Where-Object { -not $_ -or $_ -eq '.' -or $_ -eq '..' }).Count -gt 0 -or
+                    -not $packageSeen.Add($relative)) {
+                    throw "Unsafe or duplicate plugin package path: $path"
+                }
+                $type = ($entry.ExternalAttributes -shr 16) -band 0xF000
+                if ($type -notin @(0, 0x8000, 0x4000)) { throw "Plugin package contains a link or special file: $path" }
+                $destination = Join-Path $expanded ($relative.Replace('/', [IO.Path]::DirectorySeparatorChar))
+                if ($path.EndsWith('/')) {
+                    [IO.Directory]::CreateDirectory($destination) | Out-Null
+                } else {
+                    if ($entry.Length -gt 500MB -or $type -eq 0x4000) { throw "Invalid plugin package file: $path" }
+                    [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination)) | Out-Null
+                    [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination)
+                }
+            }
+        } finally { $zip.Dispose() }
+        if (-not (Test-Path -LiteralPath (Join-Path $expanded 'plugin.json') -PathType Leaf)) {
+            throw "$($package.Asset.name) has no plugin.json"
+        }
+        $package.Expanded = $expanded
+    }
     $markerLines = [Collections.Generic.List[string]]::new()
     $markerLines.Add($Channel)
     $markerLines.Add($asset.name)
@@ -166,6 +235,33 @@ try {
         if (-not $keepStage) { Remove-Item -LiteralPath $stage -Recurse -Force }
     }
     Write-Host "Installed $($asset.name). Run $(Join-Path $InstallDir 'xcmd.exe')"
+    # Each plugin package goes to <plugins>\<id>\<version>\, and current.json
+    # names that version. xcmd removes the versions no longer current when it starts.
+    $pluginRoot = Join-Path $env:LOCALAPPDATA 'xcmd\plugins'
+    foreach ($package in $packages) {
+        $dir = Join-Path $pluginRoot $package.Id
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $currentFile = Join-Path $dir 'current.json'
+        $versionDir = Join-Path $dir $version
+        $current = $null
+        if (Test-Path -LiteralPath $currentFile -PathType Leaf) {
+            try { $current = (Get-Content -Raw -LiteralPath $currentFile | ConvertFrom-Json).version } catch { $current = $null }
+        }
+        if ($current -eq $version -and (Test-Path -LiteralPath $versionDir -PathType Container)) {
+            Write-Host "Plugin $($package.Id) $version is installed already."
+            continue
+        }
+        $staging = Join-Path $dir ('.xcmd-update-' + [Guid]::NewGuid().ToString('N'))
+        Copy-Item -LiteralPath $package.Expanded -Destination $staging -Recurse
+        # A folder of this version that isn't current was left by a failed install.
+        if (Test-Path -LiteralPath $versionDir) { Remove-Item -LiteralPath $versionDir -Recurse -Force }
+        Move-Item -LiteralPath $staging -Destination $versionDir
+        $newCurrent = Join-Path $dir '.current.json.new'
+        [IO.File]::WriteAllText($newCurrent, "{`"version`":`"$version`"}`n")
+        [IO.File]::Copy($newCurrent, $currentFile, $true)
+        Remove-Item -LiteralPath $newCurrent -Force
+        Write-Host "Installed plugin $($package.Id) to $versionDir"
+    }
 } finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force
 }

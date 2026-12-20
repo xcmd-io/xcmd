@@ -6,8 +6,9 @@ Usage: python scripts/plugin-catalog.py <version> <dist folder> <output file>
 For each package in packages/, the catalog holds what xcmd needs to show and
 offer it without downloading it: its id, name, description and version, its
 contributions as its plugin.json declares them (keys, types, names, match
-data, commands), without the files they name, and its asset for each target
-the release has an app asset for (xcmd-<version>-<target>.<ext>). Assets are
+data, commands), without the files they name, and its asset
+(xcmd-plugin-<id>-<target>-<version>.<ext>) for each target the release has
+an app asset for (xcmd-<target>-<version>.<ext>). Assets are
 checked against the release's own sha256 digests, so the catalog holds none.
 Fails if a package lacks an asset for one of those targets.
 """
@@ -23,11 +24,13 @@ FILES = ("path", "interpreter")
 
 
 def target_of(name, prefix, version):
-    """The target of asset `name` if it is `<prefix>-<version>-<target><ext>`."""
+    """The target of asset `name` if it is `<prefix>-<target>-<version><ext>`."""
     for ext in EXTENSIONS:
-        head = f"{prefix}-{version}-"
-        if name.endswith(ext) and name.startswith(head):
-            return name[len(head):-len(ext)] or None
+        tail = f"-{version}{ext}"
+        if name.startswith(prefix + "-") and name.endswith(tail):
+            target = name[len(prefix) + 1:-len(tail)]
+            # The app's prefix also starts the packages' names.
+            return target if target and not (prefix == "xcmd" and target.startswith("plugin-")) else None
     return None
 
 
