@@ -2794,6 +2794,35 @@ fn actions_that_need_a_plugin_not_installed_offer_it() {
 }
 
 #[test]
+fn enter_opens_an_archive_a_plugin_here_opens_as_a_folder() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), None, None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None, None]);
+    finish_requests(&mut app);
+    let manifest = xcmd_protocol::manifest::Manifest::parse(r#"{"manifest":1,"id":"archives","name":"Archives","contributes":[
+        {"type":"executable","id":"txt","path":"bin/x","roles":["container"],"match":{"extensions":["txt"]}}]}"#).unwrap();
+    let xcmd_protocol::manifest::Kind::Executable(exe) = &manifest.contributions[0].kind else { unreachable!() };
+    let mut registry = Registry::default();
+    registry.entries.push(xcmd_core::registry::Entry {
+        key: "archives.txt".into(), package: 0, exe: exe.clone(),
+        launch: Launch::Program { program: "xcmd-plugin-missing".into(), args: Vec::new() },
+        origin: xcmd_core::registry::Origin::Installed,
+    });
+    registry.packages.push(xcmd_core::registry::Package { manifest, dir: None, origin: xcmd_core::registry::Origin::Installed });
+    app.registry = Arc::new(registry);
+    app.navigate(0, "/sub".into(), Some("notes.txt".into()));
+    finish_requests(&mut app);
+    app.active = 0;
+    // Its plugin opens .txt (here): Enter mounts it, as Ctrl+PgDn does.
+    app.open_at_cursor(0);
+    assert!(app.mounting.contains_key(&app.panel(0).uid), "opened as a folder");
+    app.mounting.clear();
+    // Turned off: the system's app, as for any file.
+    app.settings.disabled_plugins = vec!["archives".into()];
+    assert!(!app.opens_as_folder("notes.txt"));
+}
+
+#[test]
 fn searches_count_the_archives_only_a_plugin_not_installed_opens() {
     // A kind of archive no test fixture opens (they are found by other tests).
     let dir = tempfile::tempdir().unwrap();

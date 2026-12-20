@@ -325,8 +325,9 @@ background tasks, where they can be stopped too.
 
 ## Opening files
 
-`Enter` or a double-click opens a file with the app your system uses
-for that kind of file, as Explorer, Finder or your desktop's file manager
+`Enter` or a double-click opens an archive an installed plugin opens (by its
+name) as a folder, as `Ctrl+PgDn` does, and any other file with the app your
+system uses for that kind of file, as Explorer, Finder or your desktop's file manager
 would: documents in their app, programs are started. On Windows, a file
 type with no app gets the usual "How do you want to open this file?"
 window. On Linux xcmd uses `xdg-open` (or `gio open`), on macOS `open`.
@@ -334,7 +335,10 @@ The file's folder is the app's working folder. If a file can't be opened,
 xcmd says why in the status bar.
 
 `Ctrl+PgDn` opens a folder or uses an installed container plugin to browse a
-file as an archive (see [ZIP archives](#zip-archives-in-development)).
+file as an archive (see [ZIP archives](#zip-archives-in-development)), also
+one found only by its first bytes; with no plugin for it, it offers one the
+release has. To open an archive with the system's app instead, use the
+context menu's Open.
 
 For plugins whose paths are local files (`"local":true` in their
 `hello`, see [the protocol](crates/xcmd-protocol/README.md#hello--handshake-always-first-id-0))
@@ -1673,7 +1677,7 @@ channel's release has one for it, xcmd asks ("Opening backup.7z needs the
 Archives plugin") with **Install** and **Cancel** (which declines only this
 time), and does it again once the plugin is in: opening an archive as a folder
 (Ctrl+PgDn, from the viewer or from Find Files; found by its name or its first
-bytes), Extract (Alt+F9) of archives no plugin here opens, Pack (Alt+F5) when
+bytes; Enter on an archive no plugin here opens still uses the system's app), Extract (Alt+F9) of archives no plugin here opens, Pack (Alt+F5) when
 no plugin here makes archives, a bookmark of a file system not installed, and
 a tab of one (restored with the others), which offers **Install the plugin**
 under its error and is read once it is in. Find Files with *Search in archives*
@@ -2260,7 +2264,7 @@ terminal's ``Ctrl+` `` and `Ctrl+O`, which use Control there too. Settings →
 | `↑ ↓ PgUp PgDn Home End`    | Move                           |
 | `Ctrl+Home`, `Ctrl+End`     | First / last item              |
 | `←` / `→`                   | Scroll the columns sideways, when wider than the panel |
-| `Enter`, double-click | Open folder, or file with its default app |
+| `Enter`, double-click | Open folder, archive as a folder, or file with its default app |
 | `Ctrl+PgDn` | Open folder, or browse a file with a matching container plugin |
 | `Backspace`, `Ctrl+PgUp`, `Alt+↑`  | Parent folder (`Alt+↑` not in compare mode) |
 | `Alt+←` / `Alt+→`, mouse back / forward buttons | Back / forward in the tab's history |

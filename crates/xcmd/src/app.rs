@@ -2348,6 +2348,12 @@ impl XcmdApp {
             Some(Item::Row(r)) if r.entry.is_dir() => Some(p.child_path(&r.entry.name)),
             Some(Item::Row(r)) => {
                 let (name, dir) = (r.entry.name.clone(), p.listing.path.clone());
+                // An archive a plugin here opens: as a folder, as Ctrl+PgDn
+                // does. Anything else, with the system's app.
+                if self.opens_as_folder(&name) {
+                    let cursor = p.cursor_name();
+                    return self.open_container(idx, dir, name, cursor);
+                }
                 let file = path::join(&dir, &name, &p.sep);
                 return self.open_file(file, dir, name);
             }
@@ -2357,6 +2363,15 @@ impl XcmdApp {
             None => self.go_up(idx),
             Some(path) => self.navigate(idx, path, None),
         }
+    }
+
+    /// Does an archive plugin found here (and not turned off) open files
+    /// named `name`, as its manifest's `match` says? Known without starting
+    /// any.
+    fn opens_as_folder(&self, name: &str) -> bool {
+        self.registry.serving(xcmd_protocol::manifest::role::CONTAINER).any(|e| {
+            !self.plugin_disabled(&e.key) && e.exe.container.as_ref().is_some_and(|rules| rules.matches_name(name))
+        })
     }
 
     /// Are the plugin's paths paths in this computer's file system?
