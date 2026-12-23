@@ -4879,7 +4879,9 @@ fn locations_and_items_are_drawn_as_what_they_are() {
     app.folder_layouts.insert((S3, "/db".into()), "tables".into());
     assert_eq!(app.item_icon_at(S3, "/db", "dbo.T", true), P::Object(crate::panel::ObjectIcon::Table));
     assert_eq!(app.location_icon(S3, "/db/dbo.T"), P::Object(crate::panel::ObjectIcon::Table));
-    assert_eq!(app.location_icon(S3, "/other/dbo.T"), P::RemoteFolder);
+    // Its other folders only group objects: no files elsewhere.
+    assert_eq!(app.location_icon(S3, "/other/Tables"), P::Grouping);
+    assert_eq!(app.folder_icon(S3, "/other"), P::Grouping);
 }
 
 #[test]

@@ -30,7 +30,8 @@ symbols; related formats can share an icon. Colors adjust for the theme.
 Other files use a generic icon; folders and ZIP archives keep their own icons.
 The same icons are used for local and remote files, including Find files results.
 A folder that isn't on this computer (on a server, a phone, a cloud or a
-network drive) has a cable under it, as a network drive has.
+network drive) has a cable under it, as a network drive has. A folder that
+only groups a database's objects (Tables, Views) is an outline.
 
 A tab, the path above the panel and the dialogs show the icon of what they
 name, as the lists do: a drive, a server, an archive, a database table, a

@@ -54,12 +54,14 @@ impl XcmdApp {
     }
 
     /// What a folder at `path` of `plugin` is drawn as, that is nothing
-    /// more: in an archive, as the folder the archive is in.
+    /// more: in an archive, as the folder the archive is in; in a database,
+    /// as a group of objects.
     pub(super) fn folder_icon(&self, plugin: usize, path: &str) -> PlaceIcon {
         if let Some(Some(mount)) = self.mount_parents.get(plugin) {
             return self.folder_icon(mount.plugin, &mount.dir);
         }
         let local = match self.hosts.get(plugin).and_then(Option::as_ref) {
+            Some(host) if crate::drives::groups_objects(&host.info) => return PlaceIcon::Grouping,
             Some(host) => host.info.local,
             None => self.plugin_keys.get(plugin).is_some_and(|k| k == crate::settings::LOCAL_KEY),
         };

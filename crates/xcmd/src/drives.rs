@@ -40,6 +40,8 @@ struct Group {
     /// Its paths are this computer's: a network place is a network drive
     /// (another plugin's is a server).
     local: bool,
+    /// Its folders group objects, not files (see [`groups_objects`]).
+    groupings: bool,
     path: Option<String>,
     places: Vec<Root>,
     /// What the plugin offers to do from its node (New connection…),
@@ -56,6 +58,8 @@ pub(crate) enum PlaceIcon {
     Folder,
     /// One that isn't: a server's, a phone's, a network drive's.
     RemoteFolder,
+    /// A folder that only groups objects (a database's Tables): no files.
+    Grouping,
     /// A file, by its name where it is known.
     File,
     /// An archive opened as a folder: its top.
@@ -85,6 +89,12 @@ impl From<bool> for PlaceIcon {
     }
 }
 
+/// The plugin's folders hold objects, not files (a database's Tables, a
+/// table's Columns): it says what the items of some of them are drawn as.
+pub(crate) fn groups_objects(info: &xcmd_protocol::PluginInfo) -> bool {
+    info.layouts.iter().any(|l| l.icon.is_some())
+}
+
 /// `path` is on a network share by its name (`\\nas\share\docs`).
 fn is_unc(path: &str) -> bool {
     path.starts_with(r"\\")
@@ -100,6 +110,9 @@ impl Group {
     /// What a folder of it is drawn as, that is no place: whether it is on
     /// this computer, or only reached from it.
     fn folder_icon(&self, path: &str) -> PlaceIcon {
+        if self.groupings {
+            return PlaceIcon::Grouping;
+        }
         // (The nearest place decides: a network share mounted under `/`.)
         let place = self.places.iter().filter(|r| is_within(path, &r.path)).max_by_key(|r| r.path.len());
         let network = place.is_some_and(|r| r.kind.as_deref() == Some(root::NETWORK));
@@ -302,7 +315,7 @@ impl DriveMenu {
         match self.groups.iter_mut().find(|g| g.plugin == plugin) {
             Some(g) => g.state = State::Loading,
             None => {
-                self.groups.push(Group { plugin, name: name.to_owned(), icon: crate::tabs::RootIcon::Drive, item_icon: None, local: false, path: None, places: Vec::new(), actions: Vec::new(), state: State::Loading });
+                self.groups.push(Group { plugin, name: name.to_owned(), icon: crate::tabs::RootIcon::Drive, item_icon: None, local: false, groupings: false, path: None, places: Vec::new(), actions: Vec::new(), state: State::Loading });
                 self.groups.sort_by_key(|g| g.plugin);
             }
         }
@@ -314,6 +327,7 @@ impl DriveMenu {
             group.icon = crate::tabs::RootIcon::from_name(info.root_icon.as_deref());
             group.item_icon = info.root_item_icon.as_deref().and_then(ObjectIcon::from_name);
             group.local = info.local;
+            group.groupings = groups_objects(info);
         }
     }
 
@@ -1155,6 +1169,20 @@ pub(crate) fn place_icon(p: &egui::Painter, c: egui::Pos2, theme: &Theme, icon: 
             p.hline(c.x - 7.0..=c.x + 7.0, c.y + 5.5, stroke);
             p.circle_filled(c + vec2(0.0, 5.5), 1.9, color);
         }
+        // The outline of a folder, in the lines of the other icons.
+        PlaceIcon::Grouping => {
+            // Its round corners (center, and the angle each starts at); the
+            // tab's slope comes after the first.
+            let corner = |x: f32, y: f32, from: f32| {
+                (0..=4).map(move |i| (from + 22.5 * i as f32).to_radians()).map(move |a| c + vec2(x + 1.8 * a.cos(), y + 1.8 * a.sin()))
+            };
+            let outline = corner(-5.2, -4.2, 180.0)
+                .chain([c + vec2(-2.4, -6.0), c + vec2(-0.9, -4.0)])
+                .chain(corner(5.2, -2.2, 270.0))
+                .chain(corner(5.2, 4.2, 0.0))
+                .chain(corner(-5.2, 4.2, 90.0));
+            p.add(Shape::closed_line(outline.collect(), stroke));
+        }
         PlaceIcon::File => crate::panel::item_icon(p, c, theme, "", false),
         PlaceIcon::Archive => crate::panel::zip_icon(p, c, theme.accent),
         PlaceIcon::Object(icon) => crate::panel::object_icon(p, c, theme, icon),
@@ -1341,7 +1369,7 @@ mod tests {
         let theme = Theme::light();
         let ctx = Context::default();
         let mut drawn: Vec<Vec<egui::Shape>> = Vec::new();
-        for icon in [Folder, RemoteFolder, File, Archive, Drive, Removable, Network, Optical, Home, Server, Profile, Object(ObjectIcon::Server), Top(crate::tabs::RootIcon::Computer), Top(crate::tabs::RootIcon::Globe),
+        for icon in [Folder, RemoteFolder, Grouping, File, Archive, Drive, Removable, Network, Optical, Home, Server, Profile, Object(ObjectIcon::Server), Top(crate::tabs::RootIcon::Computer), Top(crate::tabs::RootIcon::Globe),
             Top(crate::tabs::RootIcon::Phone), Object(ObjectIcon::Phone), Top(crate::tabs::RootIcon::Cloud), Object(ObjectIcon::User)] {
             let output = ctx.run_ui(egui::RawInput::default(), |ui| place_icon(ui.painter(), pos2(100.0, 100.0), &theme, icon));
             let shapes: Vec<_> = output.shapes.iter().map(|s| s.shape.clone()).collect();
