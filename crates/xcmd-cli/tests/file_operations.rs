@@ -194,6 +194,7 @@ fn native_operations_confirm_modify_refresh_and_handle_overwrites() {
 struct Staged {
     path: PathBuf,
     data: Vec<u8>,
+    revision: Option<String>,
     mtime: Option<i64>,
 }
 
@@ -345,9 +346,9 @@ fn remote_fixture() {
                         done(),
                     ])
                 }
-                Request::WriteBegin { path, mtime, .. } => {
+                Request::WriteBegin { path, mtime, revision, .. } => {
                     let path = remote_path(&root, &path);
-                    if path.exists() {
+                    if path.exists() && revision.is_none() {
                         return Ok(vec![Response::error(
                             id,
                             code::EXISTS,
@@ -360,6 +361,7 @@ fn remote_fixture() {
                         Staged {
                             path,
                             data: Vec::new(),
+                            revision,
                             mtime,
                         },
                     );
@@ -379,6 +381,13 @@ fn remote_fixture() {
                 }
                 Request::WriteCommit { .. } => {
                     let stage = staged.remove(&id).unwrap();
+                    if let Some(revision) = &stage.revision {
+                        let there = std::fs::read(&stage.path).map_err(|e| e.to_string())?;
+                        if STANDARD.encode(there) != *revision {
+                            return Err("Revision changed".into());
+                        }
+                        std::fs::remove_file(&stage.path).map_err(|e| e.to_string())?;
+                    }
                     let mut file = std::fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)
@@ -475,7 +484,7 @@ fn remote_host(root: &Path, form: bool, delay: bool) -> PluginHost {
 }
 
 #[test]
-fn cross_plugin_folders_copy_and_move_with_worker_forms_and_no_overwrites() {
+fn cross_plugin_folders_copy_and_move_with_worker_forms_and_questions() {
     let local = tempfile::tempdir().unwrap();
     let remote = tempfile::tempdir().unwrap();
     let second_remote = tempfile::tempdir().unwrap();
@@ -515,12 +524,31 @@ fn cross_plugin_folders_copy_and_move_with_worker_forms_and_no_overwrites() {
     );
     assert_eq!(dates(&remote.path().join("folder")), expected, "local to plugin");
 
+    // Again: the folder is merged, the file in it asked about.
+    std::fs::write(remote.path().join("folder").join("notes.txt"), b"theirs").unwrap();
+    std::fs::write(remote.path().join("folder").join("other.txt"), b"other").unwrap();
     select(&mut app, 0, "folder");
     key(&mut app, KeyCode::F(5), KeyModifiers::NONE);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_for(&mut app, |app| app.forms.front().is_some_and(|form| form.title == "notes.txt"));
+    let form = app.forms.front_mut().unwrap();
+    assert_eq!(form.choices[form.focus].key, "overwrite", "Enter overwrites");
+    form.focus = form.choices.iter().position(|c| c.key == "skip").unwrap();
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    idle(&mut app);
+    assert_eq!(std::fs::read(remote.path().join("folder").join("notes.txt")).unwrap(), b"theirs");
+    std::fs::write(remote.path().join("folder").join("notes.txt"), b"cross-plugin").unwrap();
+    xcmd_core::transfer::set_local_mtime(&remote.path().join("folder").join("notes.txt"), FILE_TIME).unwrap();
+    std::fs::remove_file(remote.path().join("folder").join("other.txt")).unwrap();
+    xcmd_core::transfer::set_local_mtime(&remote.path().join("folder"), FOLDER_TIME).unwrap();
+
+    // A move still refuses what is there.
+    select(&mut app, 0, "folder");
+    key(&mut app, KeyCode::F(6), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     idle(&mut app);
     assert!(app.message.contains("exists"), "{}", app.message);
-    assert!(local.path().join("folder").is_dir());
+    assert!(local.path().join("folder").join("notes.txt").is_file());
 
     panel_path(&mut app, 0, 0, local.path().to_str().unwrap());
     select(&mut app, 1, "folder");
@@ -639,6 +667,135 @@ fn native_progress_and_cancellation_use_plugin_responses() {
     );
 }
 
+/// Copies `names` of `dir` to `dst` between plugins, answering the questions
+/// in order; what was sent.
+fn copy_answering(
+    (source, dir): (&Arc<PluginHost>, &str),
+    (destination, dst): (&Arc<PluginHost>, &str),
+    names: &[(&str, bool)],
+    answers: &[(&str, bool)],
+) -> Vec<Response> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (i, (choice, all)) in answers.iter().enumerate() {
+        tx.send((i as u64 + 1, choice.to_string(), *all)).unwrap();
+    }
+    // No more answers: the copy ends at the next question, as if stopped.
+    drop(tx);
+    let sent = std::cell::RefCell::new(Vec::new());
+    let folders: Vec<String> = names.iter().filter(|(_, folder)| *folder).map(|(name, _)| name.to_string()).collect();
+    let names: Vec<String> = names.iter().map(|(name, _)| name.to_string()).collect();
+    xcmd_core::cross_transfer::copy(
+        xcmd_core::cross_transfer::Copy {
+            id: source.next_id(),
+            source: source.clone(),
+            destination: destination.clone(),
+            dir,
+            dst,
+            names: &names,
+            folders: &folders,
+            rename_to: None,
+            moving: false,
+            answers: Some(&rx),
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        },
+        |response| sent.borrow_mut().push(response),
+    );
+    sent.into_inner()
+}
+
+#[test]
+fn copies_between_plugins_merge_folders_and_ask_about_files() {
+    let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let local = Arc::new(local_host(here.path()));
+    let remote = Arc::new(remote_host(there.path(), false, false));
+    // Both ways: the same outcome, whichever side is the plugin's.
+    let sides = [
+        ((&local, here.path(), here.path().to_str().unwrap()), (&remote, there.path(), "/")),
+        ((&remote, there.path(), "/"), (&local, here.path(), here.path().to_str().unwrap())),
+    ];
+    for (from, to) in sides {
+        let put = |root: &Path, name: &str, text: &str, time: i64| {
+            let path = remote_path(root, name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            xcmd_core::transfer::set_local_mtime(&path, time).unwrap();
+        };
+        let (old, new) = (1_400_000_000, 1_600_000_000);
+        let reset = || {
+            for root in [from.1, to.1] {
+                for entry in std::fs::read_dir(root).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }.unwrap();
+                }
+            }
+            put(from.1, "docs/a.txt", "new a", new);
+            put(from.1, "docs/b.txt", "old b", old);
+            put(from.1, "docs/sub/c.txt", "c", new);
+            put(from.1, "top.txt", "top", new);
+            put(to.1, "docs/a.txt", "there a", old);
+            put(to.1, "docs/b.txt", "there b", new);
+            put(to.1, "docs/mine.txt", "mine", old);
+            xcmd_core::transfer::set_local_mtime(&to.1.join("docs"), old).unwrap();
+        };
+        let read = |name: &str| std::fs::read_to_string(remote_path(to.1, name)).unwrap_or_default();
+        let run = |answers: &[(&str, bool)]| {
+            let sent = copy_answering((from.0, from.2), (to.0, to.2), &[("docs", true), ("top.txt", false)], answers);
+            let asked: Vec<String> = sent.iter().filter_map(|r| if let Response::Ask { name, .. } = r { Some(name.clone()) } else { None }).collect();
+            let items: Vec<String> = sent.iter().filter_map(|r| if let Response::Item { name, .. } = r { Some(name.clone()) } else { None }).collect();
+            // Bytes and items only go up, to the totals.
+            let mut last = (0, 0);
+            for response in &sent {
+                if let Response::Progress { done, total, bytes, total_bytes, .. } = response {
+                    assert!((*done, *bytes) >= last && *done <= total.unwrap() && *bytes <= total_bytes.unwrap(), "{response:?}");
+                    last = (*done, *bytes);
+                }
+            }
+            (sent, asked, items)
+        };
+
+        reset();
+        let (sent, asked, items) = run(&[("overwrite", true)]);
+        assert!(matches!(sent.last(), Some(Response::Done { .. })), "{:?}", sent.last());
+        assert_eq!(asked.len(), 1, "once for the rest");
+        assert_eq!(items, ["docs", "top.txt"]);
+        assert_eq!([read("docs/a.txt"), read("docs/b.txt"), read("docs/sub/c.txt"), read("docs/mine.txt"), read("top.txt")], ["new a", "old b", "c", "mine", "top"]);
+        let last = sent.iter().rev().find_map(|r| if let Response::Progress { done, total, bytes, total_bytes, .. } = r { Some((*done, *total, *bytes, *total_bytes)) } else { None });
+        assert_eq!(last, Some((6, Some(6), 14, Some(14))), "two folders and four files");
+        assert_eq!(mtime(&remote_path(to.1, "docs/a.txt")), Some(new), "the date comes along");
+
+        reset();
+        let (_, asked, items) = run(&[("overwrite_older", true)]);
+        assert_eq!(asked.len(), 1);
+        assert_eq!([read("docs/a.txt"), read("docs/b.txt")], ["new a", "there b"]);
+        assert_eq!(items, ["top.txt"], "docs isn't complete");
+
+        reset();
+        let (_, asked, _) = run(&[("skip", false), ("skip", false)]);
+        assert_eq!(asked.len(), 2);
+        assert_eq!([read("docs/a.txt"), read("docs/b.txt"), read("docs/sub/c.txt")], ["there a", "there b", "c"]);
+
+        // Stopped at the first question: what is there stays.
+        reset();
+        let (sent, asked, _) = run(&[]);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(sent.last().unwrap().error_code(), Some(code::CANCELLED));
+        assert_eq!([read("docs/a.txt"), read("docs/b.txt")], ["there a", "there b"]);
+
+        // A file and a folder never replace each other; a folder left out
+        // is left out with all it holds.
+        reset();
+        std::fs::remove_dir_all(to.1.join("docs")).unwrap();
+        std::fs::write(to.1.join("docs"), "a file").unwrap();
+        std::fs::create_dir(to.1.join("top.txt")).unwrap();
+        let (sent, asked, items) = run(&[("skip", false), ("skip", false)]);
+        assert!(matches!(sent.last(), Some(Response::Done { .. })), "{:?}", sent.last());
+        assert_eq!(asked, ["docs", "top.txt"]);
+        assert!(items.is_empty());
+        assert_eq!(read("docs"), "a file");
+        assert!(to.1.join("top.txt").is_dir());
+    }
+}
+
 #[test]
 fn remote_moves_without_conditional_removal_fail_before_copying() {
     let remote = tempfile::tempdir().unwrap();
@@ -662,6 +819,7 @@ fn remote_moves_without_conditional_removal_fail_before_copying() {
             folders: &[],
             rename_to: None,
             moving: true,
+            answers: None,
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         },
         |response| *result.borrow_mut() = Some(response),

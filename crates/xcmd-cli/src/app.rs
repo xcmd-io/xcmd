@@ -1351,6 +1351,16 @@ impl App {
                 if let Err(error) = form.validate() {
                     form.error = Some(error);
                 } else if let Some(choice) = form.choices.get(choice) {
+                    // A question of a copy between plugins goes to its worker.
+                    if matches!(form.target, FormTarget::Ask) {
+                        let operation = self.operation.as_ref().filter(|operation| operation.id == form.id);
+                        if let Some(answers) = operation.and_then(|operation| operation.answers.as_ref()) {
+                            // (A worker that is gone has sent why it ended.)
+                            let _ = answers.send((form.q, choice.key.clone(), false));
+                            self.forms.pop_front();
+                            return;
+                        }
+                    }
                     let host = &self.hosts[form.plugin];
                     let values = form
                         .fields

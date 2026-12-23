@@ -68,10 +68,12 @@ pub(super) enum FormTarget {
 
 pub(super) struct Operation {
     draft: Draft,
-    id: u64,
+    pub(super) id: u64,
     cancelled: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     replies: Option<mpsc::Receiver<Response>>,
+    /// Where answers go when the worker asks (else to the plugin).
+    pub(super) answers: Option<mpsc::Sender<xcmd_core::clash::Answer>>,
     status: String,
 }
 
@@ -257,8 +259,8 @@ impl App {
                 draft.names.join(", "),
                 if matches!(action, FileAction::Delete { .. }) && !trash {
                     "This permanently deletes these items and their contents."
-                } else if destination != draft.plugin {
-                    "Cross-plugin transfers never overwrite existing destinations."
+                } else if destination != draft.plugin && matches!(action, FileAction::Move) {
+                    "Moves between plugins never overwrite existing items."
                 } else {
                     ""
                 }
@@ -328,8 +330,13 @@ impl App {
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut worker = None;
         let mut replies = None;
+        let mut answers = None;
         if draft.destination != draft.plugin {
             let (tx, rx) = mpsc::channel();
+            // A copy asks about what is there; a move refuses it.
+            let (answers_tx, answers_rx) = mpsc::channel();
+            let asks = matches!(draft.action, FileAction::Copy);
+            answers = asks.then_some(answers_tx);
             let work = draft.clone();
             let flag = cancelled.clone();
             worker = Some(
@@ -347,6 +354,7 @@ impl App {
                                 folders: &work.folders,
                                 rename_to: name.as_deref(),
                                 moving: matches!(work.action, FileAction::Move),
+                                answers: asks.then_some(&answers_rx),
                                 cancelled: flag,
                             },
                             |response| {
@@ -403,6 +411,7 @@ impl App {
             cancelled,
             worker,
             replies,
+            answers,
             status,
         });
         self.pending.insert(id, Pending::Operation);

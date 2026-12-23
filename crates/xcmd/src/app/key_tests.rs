@@ -1963,6 +1963,7 @@ fn conditional_cross_plugin_folder_moves_copy_before_removing() {
             folders: &names,
             rename_to: None,
             moving: true,
+            answers: None,
             cancelled: Arc::new(AtomicBool::new(false)),
         }, |response| responses.borrow_mut().push(response));
         let responses = responses.into_inner();
@@ -1982,6 +1983,53 @@ fn conditional_cross_plugin_folder_moves_copy_before_removing() {
             assert!(matches!(responses.last(), Some(Response::Done { .. })));
             assert!(log.ends_with("dir /folder/empty\ndir /folder\n"), "{log}");
         }
+    }
+}
+
+/// Waits for the operation's question about an item that is there already,
+/// and answers it; that item.
+fn answer_question(app: &mut XcmdApp, choice: &str) -> xcmd_protocol::ItemInfo {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        app.process_events();
+        if let Stage::Asking(question) = &app.ops[0].dlg.stage {
+            let (q, existing) = (question.q, question.dst.unwrap());
+            app.op_action(0, OpAction::Answer { q, choice: choice.into(), all: false });
+            return existing;
+        }
+        assert!(Instant::now() < deadline, "not asked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn f5_from_a_plugin_merges_a_folder_and_asks_about_the_file_in_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let there = temp.path().join("folder").join("notes.txt");
+    std::fs::create_dir(temp.path().join("folder")).unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), Some(fixture_host("conditional-remote")), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, temp.path().to_str().unwrap().into(), None);
+    app.select_plugin_place(1, S3, "/".into(), false);
+    finish_requests(&mut app);
+    for (choice, text, toast) in [
+        ("skip", "mine", "“folder” was not copied completely: 1 item skipped"),
+        ("overwrite", "hello\n", "Copied “folder”"),
+    ] {
+        std::fs::write(&there, b"mine").unwrap();
+        let panel = app.panel_mut(1);
+        panel.cursor = panel.listing.position_of("folder").unwrap() + usize::from(panel.has_up());
+        app.active = 1;
+        app.start_transfer(&ctx, Op::Copy, false);
+        app.op_action(0, OpAction::Start);
+        let existing = answer_question(&mut app, choice);
+        assert_eq!(existing.size, Some(4));
+        finish_requests(&mut app);
+        assert!(app.ops.is_empty());
+        assert_eq!(std::fs::read_to_string(&there).unwrap(), text);
+        assert_eq!(app.toast.as_ref().unwrap().0, toast);
+        finish_requests(&mut app);
     }
 }
 
@@ -4305,7 +4353,7 @@ fn writes_nested_archive_edits_through_a_conditional_source() {
 }
 
 #[test]
-fn copies_a_zip_file_to_the_other_local_panel_without_overwriting() {
+fn copies_a_zip_file_to_the_other_local_panel_asking_before_overwriting() {
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("archive.zip");
     std::fs::write(&archive, zip_data(&[("file.txt", b"from zip")])).unwrap();
@@ -4332,13 +4380,15 @@ fn copies_a_zip_file_to_the_other_local_panel_without_overwriting() {
     assert_eq!(std::fs::read(destination.join("file.txt")).unwrap(), b"from zip");
     assert!(app.ops.is_empty());
 
-    std::fs::write(destination.join("file.txt"), b"keep").unwrap();
-    app.start_transfer(&ctx, Op::Copy, false);
-    app.op_action(0, OpAction::Start);
-    finish_requests(&mut app);
-    assert_eq!(std::fs::read(destination.join("file.txt")).unwrap(), b"keep");
-    assert_eq!(app.ops.len(), 1);
-    assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.is_some());
+    for (choice, text) in [("skip", "keep"), ("overwrite", "from zip")] {
+        std::fs::write(destination.join("file.txt"), b"keep").unwrap();
+        app.start_transfer(&ctx, Op::Copy, false);
+        app.op_action(0, OpAction::Start);
+        answer_question(&mut app, choice);
+        finish_requests(&mut app);
+        assert_eq!(std::fs::read_to_string(destination.join("file.txt")).unwrap(), text);
+        assert!(app.ops.is_empty());
+    }
 }
 
 #[test]
@@ -4372,8 +4422,9 @@ fn copies_a_zip_folder_with_empty_subfolders_to_local() {
     std::fs::write(destination.join("folder").join("data.txt"), b"keep").unwrap();
     app.start_transfer(&ctx, Op::Copy, false);
     app.op_action(0, OpAction::Start);
+    answer_question(&mut app, "skip");
     finish_requests(&mut app);
-    assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.is_some());
+    assert!(app.ops.is_empty());
     assert_eq!(std::fs::read(destination.join("folder").join("data.txt")).unwrap(), b"keep");
 }
 

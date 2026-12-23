@@ -528,12 +528,15 @@ impl XcmdApp {
                     let deferred_move = o.cross_move_source.is_some();
                     let cancelled = Arc::new(AtomicBool::new(false));
                     let worker_cancelled = cancelled.clone();
+                    // A copy asks about what is there; a move refuses it.
+                    let (answers_tx, answers) = std::sync::mpsc::channel();
+                    let asks = !moving;
                     let tx = self.transfer_tx.clone();
                     let waker = self.waker.clone();
                     let spawn = thread::Builder::new().name("xcmd-cross-transfer".into()).spawn(move || {
                         crate::cross_transfer::copy(crate::cross_transfer::Copy {
                             id, source, destination, dir: &path, dst: &dst, names: &names, folders: &folders,
-                            rename_to: rename_to.as_deref(), moving: moving && !deferred_move, cancelled: worker_cancelled,
+                            rename_to: rename_to.as_deref(), moving: moving && !deferred_move, answers: asks.then_some(&answers), cancelled: worker_cancelled,
                         }, |response| {
                             // Archive moves report items only after committing source removal.
                             if deferred_move && matches!(response, Response::Item { .. }) { return; }
@@ -545,6 +548,7 @@ impl XcmdApp {
                         return;
                     }
                     o.cross_cancel = Some(cancelled);
+                    o.answers = asks.then_some(answers_tx);
                     o.req = Some(id);
                     o.started = Instant::now();
                     o.arrived.clear();

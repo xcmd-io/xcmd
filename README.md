@@ -883,8 +883,12 @@ context menu for that item. Shift+click still selects a range.
 
   Between different plugins, `F5` copies files and folders to a local folder
   or a plugin supporting staged writes (such as S3). The destination must be
-  absolute and existing items are not overwritten. A failed or stopped folder
-  copy may leave completed items at the destination. Moves from local files
+  absolute. Folders that exist on both sides are merged, and a file that is
+  there already is asked about as above; a file and a folder of the same name
+  can only be skipped. On a plugin, a file is replaced only if it doesn't
+  change meanwhile. A failed or stopped folder copy may leave completed items
+  at the destination. Into an open archive, and in moves, existing items are
+  refused. Moves from local files
   (on Windows, Linux and macOS), writable ZIPs and plugins supporting
   conditional source removal (such as S3) copy first and then remove the
   source; if removal fails, the copies remain and source removal may be
@@ -1605,8 +1609,8 @@ Cancel focused. Plugin questions and authentication forms appear as dialogs;
 Enter overwrites in a name clash and skips in the others. Progress and errors appear in the status row; Esc cancels a
 running operation, and quitting is blocked until its result arrives.
 Only one operation runs at a time, but browsing remains available.
-Transfers between local, S3, and SFTP plugins do not overwrite existing
-destinations or follow symbolic links. Moves remove sources only after
+Copies between local, S3, and SFTP plugins merge folders and ask about
+existing files; moves refuse existing items. Symbolic links are not followed. Moves remove sources only after
 copying and verifying them; remote moves require revision-conditional
 removal support. Errors explicitly report partial copies or uncertain
 outcomes; cancellation does not roll back completed writes.
