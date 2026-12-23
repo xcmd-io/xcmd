@@ -606,7 +606,11 @@ fn cancelling_cross_plugin_transfer_aborts_staging_and_preserves_source() {
     select(&mut app, 0, "file.txt");
     key(&mut app, KeyCode::F(6), KeyModifiers::NONE);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    wait_for(&mut app, |_| remote.path().join("begin.log").exists());
+    // Totals come before the first file is written.
+    wait_for(&mut app, |app| {
+        remote.path().join("begin.log").exists()
+            && app.operation_status().is_some_and(|status| status.contains("0/1"))
+    });
     let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
     terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
     let screen: String = terminal
@@ -616,7 +620,7 @@ fn cancelling_cross_plugin_transfer_aborts_staging_and_preserves_source() {
         .iter()
         .map(|cell| cell.symbol())
         .collect();
-    assert!(screen.contains("Move running"));
+    assert!(screen.contains("Move: 0/1 items"), "{screen}");
     assert!(!app.key(KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE)));
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     idle(&mut app);
