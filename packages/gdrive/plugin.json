@@ -1,0 +1,25 @@
+{
+  "manifest": 1,
+  "id": "gdrive",
+  "name": "Google Drive",
+  "description": "Files in Google Drive",
+  "contributes": [
+    {
+      "type": "executable",
+      "id": "files",
+      "path": "bin/xcmd-plugin-gdrive",
+      "roles": [
+        "filesystem"
+      ],
+      "name": "Google Drive",
+      "root_name": "Google Drive",
+      "actions": [
+        {
+          "id": "new-connection",
+          "title": "New Google Drive connection…",
+          "palette": true
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "manifest": 1,
+  "id": "dropbox",
+  "name": "Dropbox",
+  "description": "Files in Dropbox",
+  "contributes": [
+    {
+      "type": "executable",
+      "id": "files",
+      "path": "bin/xcmd-plugin-dropbox",
+      "roles": [
+        "filesystem"
+      ],
+      "name": "Dropbox",
+      "root_name": "Dropbox",
+      "actions": [
+        {
+          "id": "new-connection",
+          "title": "New Dropbox connection…",
+          "palette": true
+        }
+      ]
+    }
+  ]
+}

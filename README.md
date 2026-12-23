@@ -3,7 +3,8 @@
 A modern, cross-platform, open-source dual-pane file manager written in Rust.
 
 * **Plugins are external processes.** Their content comes from plugins for the
-  local file system, SFTP, FTP, WebDAV, SMB, Android (adb), S3, or archives. A plugin is
+  local file system, SFTP, FTP, WebDAV, SMB, Android (adb), S3, OneDrive,
+  Dropbox, Google Drive, or archives. A plugin is
   any executable speaking a small JSON-lines protocol over stdin/stdout, so
   you can write one in any language ([protocol](crates/xcmd-protocol/README.md),
   [Python example](examples/plugins/listdir/listdir.py)).
@@ -1984,6 +1985,47 @@ moved, renamed and deleted with the phone's own shell, and times set with
 `touch`. What the phone doesn't let the shell user read (other apps'
 data, most of `/data`) shows as access denied.
 
+### Cloud drives: OneDrive, Dropbox, Google Drive
+
+Install the **OneDrive**, **Dropbox** or **Google Drive** package
+(Settings → Plugins), or build them with `cargo build -p
+xcmd-plugin-cloud`. **New connection…** in a node of the drive menu asks
+only for a name; when the connection first opens, your browser opens the
+service's sign-in page. Sign in, allow Cross Commander, then choose
+**Continue** in xcmd (for Dropbox, paste the code its page shows). The
+lasting sign-in (a refresh token) goes to the OS credential store, so the
+next time connects at once; several connections can sign in to several
+accounts. Paths are `/connection/folder/file`.
+
+Each service needs an app registration, the "client ID" a sign-in names.
+A build carries one when it is built with `XCMD_ONEDRIVE_CLIENT_ID`,
+`XCMD_DROPBOX_CLIENT_ID` or `XCMD_GDRIVE_CLIENT_ID` and
+`XCMD_GDRIVE_CLIENT_SECRET` set (CI takes them from the repository's
+variables). Otherwise, or to use your own, put it in a connection's
+settings (**Alt+Enter**, App) or for all connections in `settings.toml`:
+
+```toml
+[plugin.onedrive]   # entra.microsoft.com → App registrations: personal and work
+client_id = "…"     # accounts, Mobile and desktop redirect http://localhost,
+                    # permissions Files.ReadWrite and offline_access
+[plugin.dropbox]    # dropbox.com/developers/apps: Scoped access, Full Dropbox,
+client_id = "…"     # files.metadata.read, files.content.read and .write
+[plugin.gdrive]     # console.cloud.google.com: enable the Drive API; an OAuth
+client_id = "…"     # client ID for a Desktop app
+client_secret = "…"
+```
+
+Files are read in ranges and written back only while they are as they
+were read: OneDrive compares eTags (`If-Match`), Dropbox uploads in
+`update` mode at the revision read and downloads exactly that revision;
+Google Drive has no conditional writes, so its version is compared just
+before. Big files upload in parts. Copies and moves within a connection
+happen in the cloud; deleting moves items to the service's recycle bin or
+trash (Dropbox: its deleted files). Modification times are kept (Dropbox
+only as a file is uploaded). Google Drive allows two files of one name in a
+folder: the second shows as `name (2)`. Google Docs, Sheets and Slides are
+listed, but have no bytes to copy: open them at drive.google.com.
+
 ### SQL Server plugin (in development)
 
 Build `xcmd-plugin-mssql` next to xcmd to browse Microsoft SQL Server and
@@ -2538,6 +2580,7 @@ crates/
   xcmd-plugin-webdav WebDAV plugin (Nextcloud, ownCloud, NAS…)
   xcmd-plugin-smb    SMB (Windows file sharing) plugin
   xcmd-plugin-adb    Android devices over adb
+  xcmd-plugin-cloud  OneDrive, Dropbox and Google Drive (three executables)
   xcmd-plugin-zip    ZIP archive engine and container provider (in development)
   xcmd-plugin-7z     7z archive engine and container provider
   xcmd-plugin-rar    RAR archive engine and container provider

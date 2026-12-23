@@ -24,6 +24,7 @@ members = [
     "crates/xcmd-plugin-webdav",
     "crates/xcmd-plugin-smb",
     "crates/xcmd-plugin-adb",
+    "crates/xcmd-plugin-cloud",
     "crates/xcmd-plugin-7z",
     "crates/xcmd-plugin-rar",
     "crates/xcmd-plugin-zip",

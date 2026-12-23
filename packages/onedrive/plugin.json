@@ -1,0 +1,25 @@
+{
+  "manifest": 1,
+  "id": "onedrive",
+  "name": "OneDrive",
+  "description": "Files in OneDrive (personal, work and school accounts)",
+  "contributes": [
+    {
+      "type": "executable",
+      "id": "files",
+      "path": "bin/xcmd-plugin-onedrive",
+      "roles": [
+        "filesystem"
+      ],
+      "name": "OneDrive",
+      "root_name": "OneDrive",
+      "actions": [
+        {
+          "id": "new-connection",
+          "title": "New OneDrive connection…",
+          "palette": true
+        }
+      ]
+    }
+  ]
+}

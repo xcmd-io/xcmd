@@ -9179,6 +9179,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "xcmd-plugin-cloud"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.2.17",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "ureq",
+ "webbrowser",
+ "xcmd-plugin-kit",
+ "xcmd-protocol",
+ "zeroize",
+]
+
+[[package]]
 name = "xcmd-plugin-ftp"
 version = "0.1.0"
 dependencies = [
