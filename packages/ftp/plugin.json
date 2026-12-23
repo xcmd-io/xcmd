@@ -1,0 +1,25 @@
+{
+  "manifest": 1,
+  "id": "ftp",
+  "name": "FTP",
+  "description": "Files on FTP servers, encrypted with TLS (FTPS) where the server can",
+  "contributes": [
+    {
+      "type": "executable",
+      "id": "files",
+      "path": "bin/xcmd-plugin-ftp",
+      "roles": [
+        "filesystem"
+      ],
+      "name": "FTP",
+      "root_name": "FTP",
+      "actions": [
+        {
+          "id": "new-connection",
+          "title": "New FTP connection…",
+          "palette": true
+        }
+      ]
+    }
+  ]
+}

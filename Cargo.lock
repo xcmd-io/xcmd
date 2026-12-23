@@ -9085,6 +9085,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "xcmd-plugin-ftp"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tempfile",
+ "tokio",
+ "tokio-rustls 0.26.6",
+ "xcmd-plugin-kit",
+ "xcmd-protocol",
+ "zeroize",
+]
+
+[[package]]
 name = "xcmd-plugin-gz"
 version = "0.1.0"
 dependencies = [

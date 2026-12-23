@@ -3,7 +3,7 @@
 A modern, cross-platform, open-source dual-pane file manager written in Rust.
 
 * **Plugins are external processes.** Their content comes from plugins for the
-  local file system, S3, or archives; FTP can follow. A plugin is
+  local file system, SFTP, FTP, S3, or archives. A plugin is
   any executable speaking a small JSON-lines protocol over stdin/stdout, so
   you can write one in any language ([protocol](crates/xcmd-protocol/README.md),
   [Python example](examples/plugins/listdir/listdir.py)).
@@ -1866,6 +1866,40 @@ time before and after reading; SFTP's seconds-resolution metadata cannot
 detect a same-size rewrite that preserves that timestamp. Terminal support
 for remote plugins remains disabled.
 
+### FTP plugin
+
+Install the **FTP** package (Settings → Plugins), or build it next to xcmd
+with `cargo build -p xcmd-plugin-ftp`. Its node in the drive menu
+(**Alt+F1** / **Alt+F2**) lists the saved connections; **New
+connection…** (or **F7** at its top level) asks for a name, the hostname,
+the port (21) and a username (empty: anonymous). The hostname may be an
+address: `ftps://host` is TLS from the start (port 990), `ftp://host:2121`
+names a port. Connections are in your own order (`Alt+↑` / `Alt+↓`),
+renamed with **F2** and removed with **F8**, and **Alt+Enter** edits their
+settings on a **Connection** tab, as for SFTP. A connection opens in the
+folder the server starts you in; paths are `/connection-name/remote/path`.
+
+Connections are encrypted: the plugin asks for TLS (`AUTH TLS`, FTPES) and
+encrypts the data connections too (`PROT P`). If the server offers no TLS,
+you are asked before connecting without it, and the connection then stays
+unencrypted (**Encryption** on its Connection tab changes that). A
+certificate that no authority this computer trusts vouches for (a
+self-signed one) is shown with its SHA-256 fingerprint; trusted, it is
+pinned in the connection's settings and accepted until it changes. A
+password is asked for when the server wants one; **Save and connect** keeps
+it in the OS credential store (in portable xcmd, under the master
+password).
+
+Files can be viewed, edited (saved back only if the file didn't change on
+the server meanwhile), copied, moved, renamed and deleted, folders made and
+added up (**Space**, **Alt+Shift+Enter**). An upload goes to a hidden
+`.name.xcmd-part` first and is renamed into place when complete, so a
+stopped copy leaves the old file as it was. Modification times are kept
+where the server can set them (`MFMT`). Folders are listed with `MLSD`
+where the server has it, else `LIST` as Unix and Windows (IIS) servers
+write it; links to folders can be entered. Only passive mode (`EPSV`, then
+`PASV`) is used, with the control connection's address. Names are UTF-8.
+
 ### SQL Server plugin (in development)
 
 Build `xcmd-plugin-mssql` next to xcmd to browse Microsoft SQL Server and
@@ -2414,7 +2448,9 @@ crates/
   xcmd-plugin-s3     S3 and compatible object-store plugin
   xcmd-plugin-sftp   SSH/SFTP plugin with saved connections and OS credentials
   xcmd-plugin-mssql  Microsoft SQL Server plugin: databases and objects as folders, scripts, rows, a SQL console
-  xcmd-plugin-kit    what network plugins share: request loop, forms, saved connections, passwords
+  xcmd-plugin-kit    what network plugins share: request loop, forms, saved connections, passwords,
+                     file systems on servers, TLS with pinned certificates
+  xcmd-plugin-ftp    FTP and FTPS plugin
   xcmd-plugin-zip    ZIP archive engine and container provider (in development)
   xcmd-plugin-7z     7z archive engine and container provider
   xcmd-plugin-rar    RAR archive engine and container provider
