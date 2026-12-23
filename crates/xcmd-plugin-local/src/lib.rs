@@ -263,7 +263,7 @@ pub fn info() -> PluginInfo {
         sep: std::path::MAIN_SEPARATOR.to_string(),
         home: home_dir(),
         root_name: Some("Drives".into()),
-        root_icon: Some(xcmd_protocol::root_icon::DRIVE.into()),
+        root_icon: Some(xcmd_protocol::root_icon::COMPUTER.into()),
         columns: columns(),
         ops: [op::MKDIR, op::SYMLINK, op::HARDLINK, op::RENAME, op::RENAMES, op::DELETE, op::TRASH, op::COPY, op::MOVE, op::ROOTS, op::SIZE, op::SIZE_SUBFOLDERS, op::WRITE_COMPARE]
             .iter()

@@ -289,6 +289,9 @@ pub struct Panel {
     /// and of its top level (see `item_icon` in the protocol).
     layout_icons: Vec<(String, String)>,
     root_item_icon: Option<String>,
+    /// At its plugin's top level: its places (path, name) and what each is
+    /// drawn as, as in the drive menu; the app sets it before each frame.
+    pub(crate) place_icons: Vec<(String, String, crate::drives::PlaceIcon)>,
     /// Widths that fit their values, of text columns given none (column
     /// index, width), and for which listing and columns they were measured.
     fits: Option<(FitKey, Vec<(usize, f32)>)>,
@@ -422,6 +425,7 @@ impl Panel {
             root_icon: None,
             layout_icons: Vec::new(),
             root_item_icon: None,
+            place_icons: Vec::new(),
             fits: None,
             local_paths: true,
             listing,
@@ -1128,6 +1132,18 @@ impl Panel {
             self.layout_icons.iter().find(|(k, _)| k == layout).map(|(_, i)| i.as_str())
         };
         name.and_then(ObjectIcon::from_name)
+    }
+
+    /// What item `name` of the plugin's top level is drawn as, as in the
+    /// drive menu; None elsewhere, and for places it hasn't told of.
+    fn place_icon(&self, name: &str) -> Option<crate::drives::PlaceIcon> {
+        if !self.listing.path.is_empty() || self.in_search() {
+            return None;
+        }
+        let path = self.child_path(name);
+        self.place_icons.iter().find(|(p, n, _)| *p == path || n == name).map(|(_, _, icon)| *icon)
+            // A drive not told of yet is a drive.
+            .or_else(|| self.is_drives().then_some(crate::drives::PlaceIcon::Drive))
     }
 
     /// Widths of text columns the plugin and the user gave none: as wide
@@ -2819,13 +2835,15 @@ impl Panel {
         let cut_cells: std::cell::RefCell<Vec<(Rect, String)>> = std::cell::RefCell::new(Vec::new());
         let sep = self.sep.clone();
         let object = self.object_icon();
+        let place = self.place_icon(&name);
         let draw_cell = |painter: &Painter, c: usize, cell: &Cell| {
             let (x0, x1) = (left + cell.x0, left + cell.x1);
             if cell.kind == ColumnType::Name {
                 // ".." is the folder above, whatever this one holds.
-                match object.filter(|_| name != UP_NAME) {
-                    Some(icon) => object_icon(painter, pos2(x0 + 7.0, cy), theme, icon),
-                    None => item_icon(painter, pos2(x0 + 7.0, cy), theme, &name, is_dir),
+                match (object.filter(|_| name != UP_NAME), place) {
+                    (Some(icon), _) => object_icon(painter, pos2(x0 + 7.0, cy), theme, icon),
+                    (None, Some(icon)) => crate::drives::place_icon(painter, pos2(x0 + 7.0, cy), theme, icon),
+                    (None, None) => item_icon(painter, pos2(x0 + 7.0, cy), theme, &name, is_dir),
                 }
                 let text = cells.get(c).map_or(name.as_str(), String::as_str);
                 let name_x = x0 + 22.0;
@@ -4436,6 +4454,29 @@ mod tests {
         let above_bar = |s: &egui::Shape| matches!(s, egui::Shape::LineSegment { points, .. } if points[0].y == 572.0 && points[1].y == 572.0 && points[0].x == 1.0);
         assert!(shapes.iter().any(above_bar), "{shapes:?}");
         assert!(shapes.iter().any(|s| matches!(s, egui::Shape::LineSegment { points, .. } if points[0].x == 400.0 && points[1].y == 571.0)));
+    }
+
+    #[test]
+    fn the_top_level_shows_its_places_icons() {
+        use crate::drives::PlaceIcon;
+        let mut panel = panel_with(&[]);
+        let mut info = xcmd_plugin_local::info();
+        panel.set_plugin_info(&info);
+        panel.sep = "\\".into();
+        panel.listing.path = String::new();
+        panel.place_icons = vec![("E:\\".into(), "E:\\".into(), PlaceIcon::Removable), ("/a%40b".into(), "a@b".into(), PlaceIcon::Profile)];
+        assert_eq!(panel.place_icon("E:\\"), Some(PlaceIcon::Removable));
+        assert_eq!(panel.place_icon("F:\\"), Some(PlaceIcon::Drive), "just plugged in");
+        // A plugin's list, by path or name.
+        info.local = false;
+        panel.set_plugin_info(&info);
+        panel.sep = "/".into();
+        assert_eq!(panel.place_icon("a%40b"), Some(PlaceIcon::Profile));
+        assert_eq!(panel.place_icon("a@b"), Some(PlaceIcon::Profile));
+        assert_eq!(panel.place_icon("new"), None);
+        // Below the top: folders and files.
+        panel.listing.path = "/x".into();
+        assert_eq!(panel.place_icon("a@b"), None);
     }
 
     #[test]

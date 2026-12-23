@@ -189,6 +189,8 @@ pub mod item_icon {
 
 /// Icons for a plugin's root heading and root tab.
 pub mod root_icon {
+    /// This computer: the local plugin's drives and places.
+    pub const COMPUTER: &str = "computer";
     pub const DRIVE: &str = "drive";
     pub const BUCKET: &str = "bucket";
     pub const TERMINAL: &str = "terminal";

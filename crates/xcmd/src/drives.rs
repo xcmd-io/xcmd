@@ -50,7 +50,7 @@ struct Group {
 
 /// What a place or bookmark is drawn as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PlaceIcon {
+pub(crate) enum PlaceIcon {
     Folder,
     Drive,
     /// A USB stick.
@@ -274,6 +274,14 @@ impl DriveMenu {
             group.item_icon = info.root_item_icon.as_deref().and_then(ObjectIcon::from_name);
             group.local = info.local;
         }
+    }
+
+    /// The places of plugin `plugin`, by path and name, and what each is
+    /// drawn as: for its top level in a panel.
+    pub(crate) fn place_icons(&self, plugin: usize) -> Vec<(String, String, PlaceIcon)> {
+        self.groups.iter().filter(|g| g.plugin == plugin)
+            .flat_map(|g| g.places.iter().map(|r| (r.path.clone(), r.name.clone(), g.place_icon(r))))
+            .collect()
     }
 
     /// What bookmark `b` is drawn as: a listed place (a drive, a server) as
@@ -1076,7 +1084,7 @@ fn action_row(ui: &egui::Ui, theme: &Theme, rect: Rect, text: &str, remove: bool
 
 /// Draws `icon` centered on `c`, in the lines of the headings' icons
 /// (folders and a plugin's own icons as the panels draw them).
-fn place_icon(p: &egui::Painter, c: egui::Pos2, theme: &Theme, icon: PlaceIcon) {
+pub(crate) fn place_icon(p: &egui::Painter, c: egui::Pos2, theme: &Theme, icon: PlaceIcon) {
     use egui::{Shape, StrokeKind::Middle};
     let color = theme.file_icon;
     let stroke = Stroke::new(1.2_f32, color);
@@ -1248,6 +1256,14 @@ mod tests {
     }
 
     #[test]
+    fn a_panel_gets_the_icons_of_its_plugins_places() {
+        let m = menu_of_kinds();
+        assert_eq!(m.place_icons(1), [("/web".to_owned(), "web".to_owned(), PlaceIcon::Server)]);
+        assert_eq!(m.place_icons(0)[1].2, PlaceIcon::Removable);
+        assert!(m.place_icons(9).is_empty());
+    }
+
+    #[test]
     fn a_bookmark_of_a_place_is_drawn_as_that_place() {
         let m = menu_of_kinds();
         let icon = |plugin, path: &str| m.bookmark_icon(&BookmarkRow { name: "b".into(), plugin, path: path.into(), label: String::new(), unavailable: None });
@@ -1265,7 +1281,7 @@ mod tests {
         let theme = Theme::light();
         let ctx = Context::default();
         let mut drawn: Vec<Vec<egui::Shape>> = Vec::new();
-        for icon in [Folder, Drive, Removable, Network, Optical, Home, Server, Profile, Object(ObjectIcon::Server)] {
+        for icon in [Folder, Drive, Removable, Network, Optical, Home, Server, Profile, Object(ObjectIcon::Server), Top(crate::tabs::RootIcon::Computer)] {
             let output = ctx.run_ui(egui::RawInput::default(), |ui| place_icon(ui.painter(), pos2(100.0, 100.0), &theme, icon));
             let shapes: Vec<_> = output.shapes.iter().map(|s| s.shape.clone()).collect();
             output.drop_without_applying_deltas();

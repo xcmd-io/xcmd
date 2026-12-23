@@ -1900,6 +1900,8 @@ impl XcmdApp {
         // A plugin's list (SFTP's saved connections): its actions are
         // learnt, for F7 there.
         let at_list = path.is_empty() && !info.local && plugin != BOOKMARKS;
+        // Any plugin's top level: its places are asked for, for their icons.
+        let at_top = path.is_empty() && plugin != BOOKMARKS;
         // A list the user puts in order (Alt+↑ / Alt+↓).
         let orderable = plugin == BOOKMARKS || (at_list && info.supports(op::REORDER));
         let outer_crumbs = self.mount_crumbs(plugin);
@@ -2074,8 +2076,8 @@ impl XcmdApp {
             Err(e) => panel.listing.fail(format!("Plugin is not responding: {e}")),
         }
         self.mark_settings_dirty();
-        if at_list {
-            self.learn_root_actions(plugin);
+        if at_top {
+            self.learn_roots(plugin);
         }
     }
 
@@ -2715,12 +2717,11 @@ impl XcmdApp {
         }
     }
 
-    /// Asks plugin `plugin` for its places, to learn its actions (for F7 in
-    /// its list), unless they are known or being asked for.
-    fn learn_root_actions(&mut self, plugin: usize) {
-        if self.root_actions.contains_key(&plugin)
-            || self.pending.values().any(|p| matches!(p, Pending::Roots(j) if *j == plugin))
-        {
+    /// Asks plugin `plugin`, whose top level is being listed, for its
+    /// places: their icons may have changed (a stick plugged in), and its
+    /// actions are for F7 there. Not if they are being asked for.
+    fn learn_roots(&mut self, plugin: usize) {
+        if self.pending.values().any(|p| matches!(p, Pending::Roots(j) if *j == plugin)) {
             return;
         }
         let Some(host) = self.hosts.get(plugin).cloned().flatten() else { return };
@@ -2729,6 +2730,8 @@ impl XcmdApp {
         }
         let id = host.next_id();
         if host.send(&Request::Roots { id }).is_ok() {
+            self.drives.loading(plugin, host.info.root_name.as_deref().unwrap_or(&host.info.name));
+            self.drives.set_icons(plugin, &host.info);
             self.pending.insert(id, Pending::Roots(plugin));
             self.request_plugins.insert(id, plugin);
         }
@@ -3747,6 +3750,11 @@ impl eframe::App for XcmdApp {
         let mut dropped = dragged.clone();
         let mut split = self.settings.split;
         let drives_open = self.drives.opened();
+        for side in 0..2 {
+            let p = self.panel(side);
+            let icons = if p.listing.path.is_empty() { self.drives.place_icons(p.plugin) } else { Vec::new() };
+            self.panel_mut(side).place_icons = icons;
+        }
         let mut drive_buttons = self.drive_buttons;
         let compared = self.compare.as_ref().map(|_| [self.panel(0).uid, self.panel(1).uid]);
         let compare_bar = if self.terminal_expanded || self.diff.is_some() { None } else { self.compare_bar_view() };

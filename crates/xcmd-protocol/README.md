@@ -84,7 +84,7 @@ The plugin may send `progress` while initializing before its response:
 | sep      | Path separator                                                  |
 | home     | Path to open first                                              |
 | root_name | Optional label for the empty root's tab and panel title; defaults to `Drives` for local plugins and the plugin's name otherwise. Use the same name as the `roots` group. |
-| root_icon | Optional icon for the empty root's tab and places heading: `drive`, `bucket`, `terminal`, or `database`. Unknown or omitted icons use `drive`. |
+| root_icon | Optional icon for the empty root's tab and places heading: `computer` (the local plugin's), `drive`, `bucket`, `terminal`, or `database`. Unknown or omitted icons use `drive`. |
 | columns  | The columns, in display order (see below)                      |
 | root_columns | Optional columns of the top level (`""`: drives, saved connections, profiles) when they differ from `columns`; same form. Omitted or empty: the top level shows `columns` |
 | root_item_icon | Optional icon of the top level's items (saved connections); see layouts below |
@@ -353,7 +353,7 @@ Responses: one or more `roots`, then `done`:
 | path        | What xcmd `list`s when the place is chosen (required)      |         |
 | name        | Shown first, and typed to choose it from the keyboard (`C:\` by `c`) | path |
 | label       | Shown after the name, dimmed: a volume label, a share, a description | none |
-| kind        | What it is: `drive`, `removable`, `network`, `optical`, `home`, `root`, `folder`, `profile` (an account or a set of credentials), or another word. xcmd draws the place's icon by it: a `network` place is a network drive if the plugin is `local`, else a server; without a kind, or with one it doesn't know, a folder. A plugin's `root_item_icon` comes first | none |
+| kind        | What it is: `drive`, `removable`, `network`, `optical`, `home`, `root`, `folder`, `profile` (an account or a set of credentials), or another word. xcmd draws the place's icon by it: a `network` place is a network drive if the plugin is `local`, else a server; without a kind, or with one it doesn't know, a folder. A plugin's `root_item_icon` comes first. The plugin's top level, listed in a panel, draws the same items the same way | none |
 
 Each `roots` is the whole list so far and replaces the one before, so a
 plugin can answer at once with what it knows and again when something

@@ -4820,6 +4820,22 @@ fn bookmarks_location_lists_opens_and_removes_bookmarks() {
 }
 
 #[test]
+fn listing_a_top_level_asks_for_its_places_icons() {
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(fixture_host("root-fixture")), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    app.select_plugin_place(1, S3, String::new(), false);
+    finish_requests(&mut app);
+    // (The drive menu was never opened.)
+    let icons: Vec<_> = app.drives.place_icons(S3).into_iter().map(|(_, name, icon)| (name, icon)).collect();
+    assert_eq!(icons, [("root-fixture".to_owned(), crate::drives::PlaceIcon::Server)]);
+    // Read again, it asks again: a stick may have been plugged in.
+    app.navigate(1, String::new(), None);
+    assert!(app.pending.values().any(|p| matches!(p, Pending::Roots(S3))));
+}
+
+#[test]
 fn routes_panels_and_operations_to_their_own_plugins() {
     let ctx = egui::Context::default();
     let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];

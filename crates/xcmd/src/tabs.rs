@@ -835,7 +835,6 @@ fn draw_ghost(ui: &Ui, rect: Rect, label: &str, icon: Option<RootIcon>, theme: &
 }
 
 /// A disk drive: a flat box with a status light.
-/// The drive icon, for the list of drives (also the drive menu's headings).
 pub(crate) fn drive_icon(p: &egui::Painter, c: egui::Pos2, color: egui::Color32) {
     let body = Rect::from_center_size(c + vec2(0.0, 1.0), vec2(14.0, 9.0));
     p.rect_stroke(body, 2.0, Stroke::new(1.2_f32, color), egui::StrokeKind::Middle);
@@ -849,6 +848,8 @@ pub(crate) const BOOKMARK_ICON: &str = "bookmark";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RootIcon {
+    /// The local plugin's: its drives and places.
+    Computer,
     Drive,
     Bucket,
     Terminal,
@@ -863,6 +864,7 @@ pub(crate) enum RootIcon {
 impl RootIcon {
     pub(crate) fn from_name(name: Option<&str>) -> Self {
         match name {
+            Some(xcmd_protocol::root_icon::COMPUTER) => Self::Computer,
             Some(xcmd_protocol::root_icon::BUCKET) => Self::Bucket,
             Some(xcmd_protocol::root_icon::TERMINAL) => Self::Terminal,
             Some(xcmd_protocol::root_icon::DATABASE) => Self::Database,
@@ -875,6 +877,12 @@ impl RootIcon {
 pub(crate) fn root_icon(p: &egui::Painter, c: egui::Pos2, color: egui::Color32, icon: RootIcon) {
     let stroke = Stroke::new(1.2, color);
     match icon {
+        // A monitor on its stand.
+        RootIcon::Computer => {
+            p.rect_stroke(Rect::from_min_max(c + vec2(-7.0, -6.0), c + vec2(7.0, 3.0)), 1.5, stroke, egui::StrokeKind::Middle);
+            p.vline(c.x, c.y + 3.0..=c.y + 6.0, stroke);
+            p.hline(c.x - 4.0..=c.x + 4.0, c.y + 6.0, stroke);
+        }
         RootIcon::Drive => drive_icon(p, c, color),
         RootIcon::Bucket => {
             p.add(egui::Shape::line(vec![c + vec2(-6.0, -4.5), c + vec2(-4.5, 5.0), c + vec2(4.5, 5.0), c + vec2(6.0, -4.5), c + vec2(-6.0, -4.5)], stroke));
