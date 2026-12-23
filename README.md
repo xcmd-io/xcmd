@@ -858,10 +858,12 @@ context menu for that item. Shift+click still selects a range.
   with the part before the extension selected (`F2` selects the whole
   name, then the extension), and `Shift+Tab` goes to the folder. Enter
   starts. If a name is taken, the
-  window shows both items' size and date and asks: Overwrite, Overwrite if
-  older, Keep both (the copy becomes `report (2).pdf`), or Skip (the
-  default); tick "Do the same for the rest" to answer once for all. Folders
-  that exist on both sides are merged. Copying into the same folder makes a
+  window shows both items' size and date and asks: Overwrite (the default,
+  so `F5`, Enter, Enter copies over what is there), Overwrite if older, or
+  Skip; tick "Do the same for the rest" to answer once for all. Folders
+  that exist on both sides are merged. A file and a folder of the same name
+  can't replace each other: Keep both (the copy becomes `report (2).pdf`)
+  or Skip (the default). Copying into the same folder makes a
   copy next to the original, without asking. A folder is never copied into
   itself.
 
@@ -1599,8 +1601,8 @@ inside folders, or one S3 makes by copying objects onto themselves, is asked
 about once more before it is sent.
 
 Each operation has a confirmation dialog; permanent deletion starts with
-Cancel focused. Plugin overwrite questions and authentication forms appear
-as dialogs. Progress and errors appear in the status row; Esc cancels a
+Cancel focused. Plugin questions and authentication forms appear as dialogs;
+Enter overwrites in a name clash and skips in the others. Progress and errors appear in the status row; Esc cancels a
 running operation, and quitting is blocked until its result arrives.
 Only one operation runs at a time, but browsing remains available.
 Transfers between local, S3, and SFTP plugins do not overwrite existing

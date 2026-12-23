@@ -1100,7 +1100,7 @@ How the local plugin does it:
 
 | kind     | when                                        | choices |
 |----------|---------------------------------------------|---------|
-| `exists` | the target name is taken                    | `overwrite`, `overwrite_older`, `keep_both`, `skip` |
+| `exists` | the target name is taken                    | `overwrite`, `overwrite_older`, `skip`; a file and a folder: `keep_both`, `skip` |
 | `error`  | an item can't be read, written or linked    | `retry`, `skip` |
 
 An `exists` question describes both items, so they can be compared:
@@ -1148,7 +1148,8 @@ their final `done` or `error`:
   this request; `message` is shown as is, and each choice becomes a button.
   Stopping is always possible (with `cancel`), so it is not a choice. With
   `"all":true` the user may answer for all later questions of the same kind.
-  Unknown kinds are shown like any other.
+  Unknown kinds are shown like any other. Enter takes `overwrite` in an
+  `exists` question that offers it, and `skip` in every other question.
 
 The answer:
 

@@ -669,7 +669,7 @@ fn asks_about_name_clashes() {
     let resps = run_answering(&host, copy_req(&src, &["sub"], &dst, false), |a| {
         let Response::Ask { kind, src, dst, choices, .. } = a else { unreachable!() };
         assert_eq!(kind, code_ask::EXISTS);
-        assert!(choices.iter().any(|c| c.key == "keep_both"));
+        assert_eq!(choices.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(), ["overwrite", "overwrite_older", "skip"]);
         let (s, d) = (src.as_ref().unwrap(), dst.as_ref().unwrap());
         assert!(!s.is_dir && s.size == Some(3) && d.size == Some(3) && s.modified.is_some());
         asked.push(a.clone());
@@ -682,11 +682,19 @@ fn asks_about_name_clashes() {
     assert!(items_to(&resps).is_empty(), "one file was skipped, so the folder is not reported as done");
     assert_eq!(last_progress(&resps).2, 1);
 
-    // Keep both, and skip.
+    // A folder in the way of a file can't be replaced: keep both, or skip.
+    std::fs::create_dir(dir.join("dst/sub/only (as folder)")).unwrap();
+    put("src/sub/only (as folder)", "src", new);
     let mut answers = vec![("skip", false), ("keep_both", false)];
-    let resps = run_answering(&host, copy_req(&dir.join("src/sub"), &["newer", "older"], &format!("{dst}/sub"), false), |_| answers.pop());
-    assert_eq!(items_to(&resps), [("newer".into(), Some("newer (2)".into()))]);
-    assert_eq!(read("dst/sub/newer (2)"), "src");
+    let resps = run_answering(&host, copy_req(&dir.join("src/sub"), &["only (as folder)", "older"], &format!("{dst}/sub"), false), |a| {
+        let Response::Ask { name, choices, .. } = a else { unreachable!() };
+        if name == "only (as folder)" {
+            assert_eq!(choices.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(), ["keep_both", "skip"]);
+        }
+        answers.pop()
+    });
+    assert_eq!(items_to(&resps), [("only (as folder)".into(), Some("only (as folder) (2)".into()))]);
+    assert_eq!(read("dst/sub/only (as folder) (2)"), "src");
 
     // Cancelling at a question leaves everything as it was.
     let resps = run_answering(&host, copy_req(&dir.join("src/sub"), &["older"], &format!("{dst}/sub"), true), |_| None);

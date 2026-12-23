@@ -9,8 +9,10 @@
 //!
 //! Keyboard: Delete's action button has the focus when the dialog opens, so
 //! Enter (or Space) confirms; Copy and Move start in the destination field,
-//! where Enter starts. Tab moves between fields and buttons; Escape cancels,
-//! or stops an operation that is running.
+//! where Enter starts. In a name clash Enter overwrites, so F5, Enter, Enter
+//! copies over what is there; in every other question it skips. Tab moves
+//! between fields and buttons; Escape cancels, or stops an operation that is
+//! running.
 
 use eframe::egui::{
     self, pos2, vec2, Align2, FontId, Id, Key, Margin, Modifiers, Response, RichText,
@@ -687,7 +689,8 @@ impl OpDialog {
         self.op == Op::Delete { trash: true }
     }
 
-    /// The plugin asks something: show it, with the safest choice focused.
+    /// The plugin asks something: show it, with its default choice focused
+    /// ([`ask::default_choice`]).
     pub fn ask(&mut self, q: Question) {
         self.stage = Stage::Asking(q);
         self.focus = true;
@@ -908,11 +911,16 @@ impl OpDialog {
                         let danger = c.key == "delete" || c.key == "overwrite";
                         buttons.push(if danger { Button::danger(&c.label) } else { Button::plain(&c.label) });
                     }
+                    // Enter held down since the form (or the last question)
+                    // doesn't answer: each question takes a press of its own.
+                    if own_window || self.has_focus {
+                        ctx.input_mut(|i| {
+                            i.events.retain(|e| !matches!(e, egui::Event::Key { key: Key::Enter | Key::Space, pressed: true, repeat: true, .. }));
+                        });
+                    }
                     let b = footer(ui, theme, own_window, &buttons);
                     if self.focus {
-                        // The safe choice gets the focus: Skip if offered.
-                        let safe = q.choices.iter().position(|c| c.key == "skip").map_or(0, |i| i + 1);
-                        b[safe].request_focus();
+                        b[ask::default_choice(&q.kind, &q.choices).map_or(0, |i| i + 1)].request_focus();
                         self.focus = false;
                     }
                     self.has_focus = b.iter().any(|r| r.has_focus());
@@ -1542,5 +1550,57 @@ mod tests {
         assert_eq!(compare(&at(1, 5), &at(1, 5)), Some("same date and size"));
         assert_eq!(compare(&at(1, 5), &at(1, 6)), Some("same date"));
         assert_eq!(describe(&ItemInfo { is_dir: false, size: Some(2048), modified: None }), "2.0 KB");
+    }
+
+    /// What Enter answers to a question of `kind`, pressed (or held down
+    /// since before the question came).
+    fn enter_answers(kind: &str, choices: &[&str], held: bool) -> Option<String> {
+        let ctx = egui::Context::default();
+        let theme = Theme::light();
+        let mut dlg = OpDialog::new(Op::Copy, "a.txt".into(), false, None);
+        let enter = |pressed| egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        let mut frame = |dlg: &mut OpDialog, events| {
+            let mut answer = None;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                crate::dialog::fill_window(ui, &theme, |ui| {
+                    if let Some(OpAction::Answer { choice, .. }) = dlg.ui(ui, &theme, true, |_, _| Ok(None)) {
+                        answer = Some(choice);
+                    }
+                });
+            })
+            .drop_without_applying_deltas();
+            answer
+        };
+        dlg.stage = Stage::Running;
+        frame(&mut dlg, if held { vec![enter(true)] } else { vec![] });
+        dlg.ask(Question {
+            q: 1,
+            kind: kind.into(),
+            message: "?".into(),
+            choices: choices.iter().map(|c| Choice::new(c, c)).collect(),
+            all_allowed: true,
+            for_all: false,
+            src: None,
+            dst: None,
+        });
+        assert_eq!(frame(&mut dlg, vec![]), None);
+        frame(&mut dlg, vec![enter(true)])
+    }
+
+    #[test]
+    fn enter_overwrites_in_a_name_clash_and_skips_elsewhere() {
+        let clash = ["overwrite", "overwrite_older", "skip"];
+        assert_eq!(enter_answers(ask::EXISTS, &clash, false).as_deref(), Some("overwrite"));
+        assert_eq!(enter_answers(ask::EXISTS, &["keep_both", "skip"], false).as_deref(), Some("skip"));
+        assert_eq!(enter_answers(ask::READONLY, &["delete", "skip"], false).as_deref(), Some("skip"));
+        assert_eq!(enter_answers(ask::NO_TRASH, &["delete", "skip"], false).as_deref(), Some("skip"));
+        assert_eq!(enter_answers(ask::ERROR, &["retry", "skip"], false).as_deref(), Some("skip"));
+        // Enter held down since the form overwrites nothing.
+        assert_eq!(enter_answers(ask::EXISTS, &clash, true), None);
     }
 }

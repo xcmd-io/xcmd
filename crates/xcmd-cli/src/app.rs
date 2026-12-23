@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton};
 use xcmd_core::host::{HostEvent, PluginHost, Waker};
 use xcmd_core::listing::{Columns, Listing, Sort};
 use xcmd_core::path;
-use xcmd_protocol::{Choice, FormField, Request, Response, Root};
+use xcmd_protocol::{ask, Choice, FormField, Request, Response, Root};
 
 #[path = "operations.rs"]
 mod operations;
@@ -1146,6 +1146,7 @@ impl App {
         match response {
             Response::Ask {
                 q,
+                kind,
                 name,
                 message,
                 choices,
@@ -1160,8 +1161,8 @@ impl App {
                         title: name,
                         message,
                         fields: Vec::new(),
+                        focus: ask::default_choice(&kind, &choices).unwrap_or(0),
                         choices,
-                        focus: 0,
                         scroll: None,
                         error: None,
                         target: FormTarget::Ask,

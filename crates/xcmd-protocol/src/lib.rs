@@ -274,9 +274,19 @@ pub mod ask {
     /// Choices: `delete`, `skip`.
     pub const NO_TRASH: &str = "no_trash";
     /// The destination already has an item of that name. The `ask` carries
-    /// both items' details (`src`, `dst`). Choices: `overwrite`, `skip`,
-    /// `keep_both` (copy under a new name), `overwrite_older`.
+    /// both items' details (`src`, `dst`). Choices: `overwrite`,
+    /// `overwrite_older`, `skip`; where the item can't be replaced (a file
+    /// and a folder), `keep_both` (copy under a new name) and `skip`.
     pub const EXISTS: &str = "exists";
+
+    /// The choice Enter takes, by its place in `choices`. A name clash goes
+    /// on with what was asked for: `overwrite`. Every other question is about
+    /// something the user hasn't agreed to, so it takes `skip`. None if the
+    /// plugin offers neither.
+    pub fn default_choice(kind: &str, choices: &[super::Choice]) -> Option<usize> {
+        let at = |key: &str| choices.iter().position(|c| c.key == key);
+        (kind == EXISTS).then(|| at("overwrite")).flatten().or_else(|| at("skip"))
+    }
 }
 
 /// Size and date of an item, in an `ask` (e.g. both sides of a name clash).

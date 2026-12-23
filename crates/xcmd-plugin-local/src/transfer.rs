@@ -471,7 +471,6 @@ fn decide(job: &mut Job<'_>, src: &fs::Metadata, target: &Path, rel: &str) -> Re
             vec![
                 Choice::new("overwrite", "Overwrite"),
                 Choice::new("overwrite_older", "Overwrite if older"),
-                Choice::new("keep_both", "Keep both"),
                 Choice::new("skip", "Skip"),
             ],
         )

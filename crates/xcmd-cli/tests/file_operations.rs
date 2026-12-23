@@ -162,7 +162,9 @@ fn native_operations_confirm_modify_refresh_and_handle_overwrites() {
         .iter()
         .position(|choice| choice.key == "skip")
         .unwrap();
-    app.forms.front_mut().unwrap().focus = skip;
+    let form = app.forms.front_mut().unwrap();
+    assert_eq!(form.choices[form.focus].key, "overwrite");
+    form.focus = skip;
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     idle(&mut app);
     assert_eq!(
