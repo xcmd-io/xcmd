@@ -2450,8 +2450,8 @@ impl XcmdApp {
             Some(Item::Row(r)) if r.entry.is_dir() => Some(p.child_path(&r.entry.name)),
             Some(Item::Row(r)) => {
                 let (name, dir) = (r.entry.name.clone(), p.listing.path.clone());
-                // An archive a plugin here opens: as a folder, as Ctrl+PgDn
-                // does. Anything else, with the system's app.
+                // Recognized archives: as folders, as Ctrl+PgDn does.
+                // Anything else, with the system's app.
                 if self.opens_as_folder(&name) {
                     let cursor = p.cursor_name();
                     return self.open_container(idx, dir, name, cursor);
@@ -2467,13 +2467,20 @@ impl XcmdApp {
         }
     }
 
-    /// Does an archive plugin found here (and not turned off) open files
-    /// named `name`, as its manifest's `match` says? Known without starting
-    /// any.
+    /// Is this name recognized by an installed, available, or bundled
+    /// archive provider? A missing or disabled provider must not make Enter
+    /// open an archive with the system's app instead.
     fn opens_as_folder(&self, name: &str) -> bool {
-        self.registry.serving(xcmd_protocol::manifest::role::CONTAINER).any(|e| {
-            !self.plugin_disabled(&e.key) && e.exe.container.as_ref().is_some_and(|rules| rules.matches_name(name))
-        })
+        static ARCHIVES: std::sync::OnceLock<xcmd_protocol::manifest::Manifest> = std::sync::OnceLock::new();
+        let bundled = ARCHIVES.get_or_init(|| {
+            xcmd_protocol::manifest::Manifest::parse(include_str!("../../../packages/archives/plugin.json"))
+                .expect("the archives package manifest")
+        });
+        self.registry.serving(xcmd_protocol::manifest::role::CONTAINER)
+            .map(|e| &e.exe)
+            .chain(bundled.executables().map(|(_, exe)| exe))
+            .any(|exe| exe.container.as_ref().is_some_and(|rules| rules.matches_name(name)))
+            || self.updater.catalog().iter().any(|entry| entry.opens(name, None))
     }
 
     /// Are the plugin's paths paths in this computer's file system?

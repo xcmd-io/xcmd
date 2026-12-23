@@ -2748,7 +2748,7 @@ fn actions_that_need_a_plugin_not_installed_offer_it() {
     use super::plugin_packages::Offered;
     let catalog = crate::release::parse_catalog(r#"{"catalog":1,"version":"1.0","packages":[
         {"id":"archives","name":"Archives","description":"ZIP and more","contributes":[
-            {"type":"executable","id":"zip","roles":["container"],"match":{"extensions":["zip"],"signatures":[{"bytes":"504b0304"}]}}]},
+            {"type":"executable","id":"zip","roles":["container"],"match":{"extensions":["zip","xarc"],"signatures":[{"bytes":"504b0304"}]}}]},
         {"id":"demo","name":"Demo","contributes":[{"type":"executable","id":"files","roles":["filesystem"],"name":"Demo"}]}]}"#, "1.0").unwrap();
     let ctx = egui::Context::default();
     let hosts = [Some(fixture_host("local")), None, None, None];
@@ -2775,6 +2775,7 @@ fn actions_that_need_a_plugin_not_installed_offer_it() {
 
     // With one: opening it offers the package that opens it, by its content too.
     app.updater.set_catalog_for_test(catalog);
+    assert!(app.opens_as_folder("backup.xarc"), "an available provider recognizes its archive names");
     fail(&mut app, "backup.bin", b"PK\x03\x04");
     let [offer] = &app.offers[..] else { panic!("one offer") };
     assert_eq!((offer.package.id.as_str(), offer.what.as_str()), ("archives", "Opening backup.bin"));
@@ -2809,7 +2810,7 @@ fn actions_that_need_a_plugin_not_installed_offer_it() {
 #[test]
 fn enter_opens_an_archive_a_plugin_here_opens_as_a_folder() {
     let ctx = egui::Context::default();
-    let hosts = [Some(fixture_host("local")), None, None, None];
+    let hosts = [Some(fixture_host("remote")), None, None, None];
     let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None, None]);
     finish_requests(&mut app);
     let manifest = xcmd_protocol::manifest::Manifest::parse(r#"{"manifest":1,"id":"archives","name":"Archives","contributes":[
@@ -2832,11 +2833,46 @@ fn enter_opens_an_archive_a_plugin_here_opens_as_a_folder() {
     app.mounting.clear();
     // Shift+Enter: with the system's app (here a copy of it, as its plugin's
     // paths aren't local), not as a folder.
-    app.run(&ctx, CommandId::RevealItem);
+    ctx.run_ui(egui::RawInput {
+        events: vec![
+            egui::Event::ModifiersChanged(Modifiers::SHIFT),
+            egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::SHIFT },
+        ],
+        ..Default::default()
+    }, |_| app.handle_keys(&ctx)).drop_without_applying_deltas();
     assert!(app.mounting.is_empty(), "not opened as a folder");
-    // Turned off: the system's app, as for any file.
+    assert!(app.edits.find(LOCAL, "/sub/notes.txt").is_some(), "opened with the system's app");
+    // Turned off: still treated as an archive, not opened by the system.
     app.settings.disabled_plugins = vec!["archives".into()];
+    assert!(app.opens_as_folder("notes.txt"));
+}
+
+#[test]
+fn archive_keys_browse_known_archives_without_a_registered_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("archive.ZIP"), zip_data(&[("readme.txt", b"hello")])).unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, dir.path().to_str().unwrap().into(), Some("archive.ZIP".into()));
+    finish_requests(&mut app);
+    app.active = 0;
+    assert!(app.registry.serving(xcmd_protocol::manifest::role::CONTAINER).next().is_none());
+    assert!(app.opens_as_folder("archive.ZIP"));
     assert!(!app.opens_as_folder("notes.txt"));
+
+    for (key, modifiers) in [(Key::Enter, Modifiers::NONE), (Key::PageDown, Modifiers::CTRL)] {
+        let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        ctx.run_ui(egui::RawInput {
+            events: vec![egui::Event::ModifiersChanged(modifiers), event], ..Default::default()
+        }, |_| app.handle_keys(&ctx))
+            .drop_without_applying_deltas();
+        assert!(app.mounting.contains_key(&app.panel(0).uid), "{key:?} should start browsing");
+        finish_mount(&mut app);
+        assert!(app.panel(0).listing.row_by_name("readme.txt").is_some());
+        app.go_up(0);
+        finish_requests(&mut app);
+    }
 }
 
 #[test]
