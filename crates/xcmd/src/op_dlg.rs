@@ -1199,14 +1199,12 @@ pub struct ExtractForm {
     pub folder: Option<String>,
     /// What the extraction did, filled in by its worker.
     pub outcome: std::sync::Arc<std::sync::Mutex<crate::extract::Outcome>>,
-    /// Where the answers to its worker's questions go, once it runs.
-    pub answers: Option<std::sync::mpsc::Sender<crate::extract::Answer>>,
 }
 
 impl ExtractForm {
     /// `folder`: where one archive goes with its own folder.
     pub fn new(own_folder: bool, folder: Option<String>) -> Self {
-        ExtractForm { own_folder, folder, outcome: Default::default(), answers: None }
+        ExtractForm { own_folder, folder, outcome: Default::default() }
     }
 
     /// What will happen, in a line under the fields.

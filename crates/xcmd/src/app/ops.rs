@@ -58,7 +58,7 @@ impl XcmdApp {
         let win = self.new_window(ctx, title);
         let folders: Vec<String> = targets.iter().filter(|(_, d)| *d).map(|(n, _)| n.clone()).collect();
         let groups = op_groups(&dir, &names, &folders, &sep);
-        self.ops.push(OpenOp { uid, plugin, destination_plugin: plugin, cross_cancel: None, cross_move_source: None, cross_move_copied: false, sep, dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new(), groups, group: 0, whole: None, group_folder: None });
+        self.ops.push(OpenOp { uid, plugin, destination_plugin: plugin, cross_cancel: None, answers: None, cross_move_source: None, cross_move_copied: false, sep, dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new(), groups, group: 0, whole: None, group_folder: None });
     }
 
     /// F5 (Copy), F6 (Move): the selection, or else the item under the
@@ -161,7 +161,7 @@ impl XcmdApp {
         let win = self.new_window(ctx, title).with_width(TRANSFER_WIDTH);
         let folders: Vec<String> = targets.iter().filter(|(_, d)| *d).map(|(n, _)| n.clone()).collect();
         let groups = op_groups(&dir, &names, &folders, sep);
-        self.ops.push(OpenOp { uid, plugin, destination_plugin, cross_cancel: None, cross_move_source: None, cross_move_copied: false, sep: sep.to_owned(), dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new(), groups, group: 0, whole: None, group_folder: None });
+        self.ops.push(OpenOp { uid, plugin, destination_plugin, cross_cancel: None, answers: None, cross_move_source: None, cross_move_copied: false, sep: sep.to_owned(), dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new(), groups, group: 0, whole: None, group_folder: None });
     }
 
     /// Draws the Delete dialogs and acts on what was done in them.
@@ -288,9 +288,15 @@ impl XcmdApp {
         if self.ops[k].dlg.op == Op::Extract && matches!(action, OpAction::Start) {
             return self.start_extract_op(k);
         }
-        let action = match action {
-            OpAction::Answer { q, choice, all } if self.ops[k].dlg.op == Op::Extract => return self.answer_extract(k, (q, choice, all)),
-            action => action,
+        // A question of a worker of our own (a plugin's: below).
+        let action = match (action, &self.ops[k].answers) {
+            (OpAction::Answer { q, choice, all }, Some(answers)) => {
+                // (A worker that is gone has sent why it ended.)
+                let _ = answers.send((q, choice, all));
+                self.ops[k].dlg.stage = Stage::Running;
+                return;
+            }
+            (action, _) => action,
         };
         // Into a folder compare mode showed as missing: created first.
         if matches!(action, OpAction::Start) && self.compare_create_first(k) {

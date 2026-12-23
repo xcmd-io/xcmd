@@ -545,6 +545,9 @@ struct OpenOp {
     plugin: usize,
     destination_plugin: usize,
     cross_cancel: Option<Arc<AtomicBool>>,
+    /// Where answers go when a worker of xcmd's own asks (a copy between
+    /// plugins, Extract); None: to the plugin.
+    answers: Option<Sender<xcmd_core::clash::Answer>>,
     cross_move_source: Option<Arc<PluginHost>>,
     cross_move_copied: bool,
     sep: String,

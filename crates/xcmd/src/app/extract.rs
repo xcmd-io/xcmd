@@ -126,6 +126,7 @@ impl XcmdApp {
             plugin,
             destination_plugin,
             cross_cancel: None,
+            answers: None,
             cross_move_source: None,
             cross_move_copied: false,
             sep,
@@ -191,26 +192,13 @@ impl XcmdApp {
             return;
         }
         o.cross_cancel = Some(cancelled);
-        if let Some(form) = &mut o.dlg.extract {
-            form.answers = Some(answers_tx);
-        }
+        o.answers = Some(answers_tx);
         o.req = Some(id);
         o.started = Instant::now();
         o.arrived.clear();
         o.dlg.stage = Stage::Running;
         self.pending.insert(id, Pending::Op { uid, dir });
         self.request_plugins.insert(id, plugin);
-    }
-
-    /// A question of Extract's worker (about a file that is there already)
-    /// was answered.
-    pub(super) fn answer_extract(&mut self, k: usize, answer: crate::extract::Answer) {
-        let dlg = &mut self.ops[k].dlg;
-        // (A worker that is gone has sent why it ended.)
-        if let Some(answers) = dlg.extract.as_ref().and_then(|form| form.answers.as_ref()) {
-            let _ = answers.send(answer);
-        }
-        dlg.stage = Stage::Running;
     }
 
     /// Extracting ended: done (`error` None), stopped, or failed. `to`: the

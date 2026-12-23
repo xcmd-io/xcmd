@@ -7,24 +7,19 @@
 //! written when Stop was pressed never appears. What was finished stays.
 //! Files that are there already are asked about, as Copy does.
 
-use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use xcmd_core::clash::{Answer, Clashes, Placed};
 use xcmd_core::cross_transfer::{ensure_directory, list, set_folder_time, tree_with};
-use xcmd_core::find::Slots;
 use xcmd_core::host::PluginHost;
 use xcmd_core::path;
 use xcmd_core::view::source::{ByteSource, LocalFile, PluginFile};
-use xcmd_protocol::{ask, Choice, ItemInfo, NameRules, Response};
-
-/// The user's answer to a question: its number, the choice, and whether it
-/// is for the rest too (as the protocol's `answer`).
-pub type Answer = (u64, String, bool);
+use xcmd_protocol::{ItemInfo, NameRules, Response};
 
 /// One extraction: `archives` (full paths) of `source` into folder `dst`
 /// of `destination`.
@@ -124,130 +119,6 @@ fn check_name(name: &str, sep: &str, rules: &NameRules) -> io::Result<()> {
     Ok(())
 }
 
-/// What is at the destination already, by folder: each is looked at once,
-/// when the first file goes into it.
-#[derive(Default)]
-struct There(HashMap<String, HashMap<String, ItemInfo>>);
-
-impl There {
-    /// The item at `path` of `host`, if one is known to be there. (One that
-    /// isn't found here, such as one made meanwhile, is noticed when writing.)
-    fn at(&mut self, host: &Arc<PluginHost>, path: &str, cancelled: &AtomicBool) -> Option<ItemInfo> {
-        if host.info.local {
-            let metadata = std::fs::symlink_metadata(path).ok()?;
-            let is_dir = metadata.is_dir();
-            return Some(ItemInfo {
-                is_dir,
-                size: (!is_dir).then_some(metadata.len()),
-                modified: metadata.modified().ok().and_then(xcmd_core::transfer::unix_seconds),
-            });
-        }
-        let sep = &host.info.sep;
-        let name = path::file_name(path, sep);
-        let folder = path.strip_suffix(name.as_str()).unwrap_or(path);
-        if !self.0.contains_key(folder) {
-            let slots = Slots::of(&host.info);
-            let dir = Some(folder.trim_end_matches(sep.as_str())).filter(|dir| !dir.is_empty()).unwrap_or(folder);
-            let items = list(host, dir, cancelled).unwrap_or_default();
-            let items = items.into_iter().map(|e| {
-                let is_dir = e.is_dir();
-                let info = ItemInfo { is_dir, size: if is_dir { None } else { slots.size(&e) }, modified: slots.modified(&e) };
-                (e.name, info)
-            });
-            self.0.insert(folder.to_owned(), items.collect());
-        }
-        self.0[folder].get(&name).copied()
-    }
-}
-
-/// Asks about the files that are there already.
-struct Asker<'a> {
-    request: &'a Extract,
-    send: &'a dyn Fn(Response),
-    /// The number of the last question.
-    q: u64,
-    /// The answer given for the rest.
-    always: Option<String>,
-}
-
-impl Asker<'_> {
-    /// Whether file `name` (`src`) replaces what is there (`dst`; None if
-    /// nothing is known about it); else it is left out.
-    fn overwrites(&mut self, name: &str, src: ItemInfo, dst: Option<ItemInfo>) -> io::Result<bool> {
-        let folder = dst.is_some_and(|dst| dst.is_dir);
-        let choice = match &self.always {
-            Some(choice) => choice.clone(),
-            None => self.ask(name, folder, src, dst)?,
-        };
-        Ok(match choice.as_str() {
-            // (A file never replaces a folder.)
-            _ if folder => false,
-            "overwrite" => true,
-            "overwrite_older" => matches!((dst.and_then(|dst| dst.modified), src.modified), (Some(dst), Some(src)) if dst < src),
-            _ => false,
-        })
-    }
-
-    fn ask(&mut self, name: &str, folder: bool, src: ItemInfo, dst: Option<ItemInfo>) -> io::Result<String> {
-        self.q += 1;
-        let skip = Choice::new("skip", "Skip");
-        let (message, choices) = if folder {
-            (format!("The destination has a folder named “{name}”, so it can't be replaced."), vec![skip])
-        } else {
-            let choices = vec![Choice::new("overwrite", "Overwrite"), Choice::new("overwrite_older", "Overwrite if older"), skip];
-            (format!("“{name}” already exists in the destination."), choices)
-        };
-        (self.send)(Response::Ask {
-            id: self.request.id,
-            q: self.q,
-            kind: ask::EXISTS.into(),
-            name: name.to_owned(),
-            message,
-            choices,
-            all: true,
-            src: dst.is_some().then_some(src),
-            dst,
-        });
-        loop {
-            stopped(&self.request.cancelled)?;
-            match self.request.answers.recv_timeout(Duration::from_millis(50)) {
-                Ok((q, choice, all)) if q == self.q => {
-                    if all {
-                        self.always = Some(choice.clone());
-                    }
-                    return Ok(choice);
-                }
-                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Err(io::Error::new(io::ErrorKind::Interrupted, "Stopped")),
-            }
-        }
-    }
-}
-
-/// Writes `source` as file `path` of `host`: over the one there with
-/// `replace`, else only if there is none (`AlreadyExists`).
-fn write_file(
-    host: &Arc<PluginHost>,
-    path: &str,
-    source: &mut dyn ByteSource,
-    modified: Option<i64>,
-    replace: bool,
-    cancelled: &Arc<AtomicBool>,
-) -> io::Result<()> {
-    use xcmd_core::transfer::{create_local, replace_local, write_with_mtime};
-    match (host.info.local, replace) {
-        (true, false) => create_local(Path::new(path), source, modified, cancelled),
-        (true, true) => replace_local(Path::new(path), source, modified, cancelled),
-        (false, false) => write_with_mtime(host, path, None, modified, source, cancelled),
-        (false, true) => {
-            // Replaced only as it is now (a conditional write).
-            let there = PluginFile::open(host.clone(), path.to_owned(), cancelled.clone())
-                .map_err(|error| io::Error::new(error.kind(), format!("{path} can't be replaced: {error}")))?;
-            write_with_mtime(host, path, Some(there.revision()), modified, source, cancelled)
-        }
-    }
-}
-
 /// Extracts `request.archives`, one after the other, telling `send` how far
 /// it is (`Progress`) and `outcome` what it did. Stops at the first error.
 pub fn extract(request: &Extract, outcome: &Mutex<Outcome>, send: impl Fn(Response)) -> io::Result<()> {
@@ -284,8 +155,7 @@ pub fn extract(request: &Extract, outcome: &Mutex<Outcome>, send: impl Fn(Respon
         });
     };
     let mut skipped = 0u64;
-    let mut there = There::default();
-    let mut asker = Asker { request, send: &send, q: 0, always: None };
+    let mut clashes = Clashes::new(request.id, &request.answers, &request.cancelled, &send);
     for (index, archive) in request.archives.iter().enumerate() {
         stopped(&request.cancelled)?;
         let name = path::file_name(archive, &request.source.info.sep);
@@ -359,40 +229,29 @@ pub fn extract(request: &Extract, outcome: &Mutex<Outcome>, send: impl Fn(Respon
                 let current = format!("{name}: {inside}");
                 progress(done, total, bytes, total_bytes, current.clone(), skipped, &mut last_sent, false);
                 let src = ItemInfo { is_dir: false, size: entry.size, modified: entry.modified };
-                let file_name = path::file_name(&entry.destination, dsep);
-                let mut found = there.at(destination, &entry.destination, &request.cancelled);
-                let mut replace = false;
-                let mut size = entry.size.unwrap_or(0);
-                let mut in_the_way = found.is_some();
-                loop {
-                    if in_the_way {
-                        // The question shows how far it is.
-                        progress(done, total, bytes, total_bytes, current.clone(), skipped, &mut last_sent, true);
-                        replace = asker.overwrites(&file_name, src, found)?;
-                        if !replace {
-                            skipped += 1;
-                            update(&|o| o.skipped += 1);
-                            break;
-                        }
+                let mut open = || -> io::Result<Box<dyn ByteSource>> {
+                    Ok(Box::new(PluginFile::open(host.clone(), entry.source.clone(), request.cancelled.clone())?))
+                };
+                // The question shows how far it is.
+                let asking = || progress(done, total, bytes, total_bytes, current.clone(), skipped, &mut None, true);
+                let size = match clashes.place(destination, &entry.destination, src, &mut open, &asking)? {
+                    Placed::New(size) => {
+                        update(&|o| o.files += 1);
+                        size
                     }
-                    let mut file = PluginFile::open(host.clone(), entry.source.clone(), request.cancelled.clone())?;
-                    size = file.len();
-                    match write_file(destination, &entry.destination, &mut file, entry.modified, replace, &request.cancelled) {
-                        Ok(()) => {
-                            update(&|o| {
-                                o.files += 1;
-                                o.replaced += u64::from(replace);
-                            });
-                            break;
-                        }
-                        // Made meanwhile, or not seen in the listing.
-                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && !in_the_way => {
-                            in_the_way = true;
-                            found = there.at(destination, &entry.destination, &request.cancelled);
-                        }
-                        Err(error) => return Err(error),
+                    Placed::Replaced(size) => {
+                        update(&|o| {
+                            o.files += 1;
+                            o.replaced += 1;
+                        });
+                        size
                     }
-                }
+                    Placed::Skipped => {
+                        skipped += 1;
+                        update(&|o| o.skipped += 1);
+                        entry.size.unwrap_or(0)
+                    }
+                };
                 done += 1;
                 bytes = bytes.saturating_add(size);
             }

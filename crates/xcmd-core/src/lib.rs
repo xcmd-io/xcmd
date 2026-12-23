@@ -23,6 +23,7 @@
 //! * [`view`] — the file viewer's model: reading parts of files, the line map.
 
 pub mod cache;
+pub mod clash;
 pub mod columns;
 pub mod compare;
 pub mod compare_content;

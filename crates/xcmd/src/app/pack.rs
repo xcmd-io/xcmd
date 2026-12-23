@@ -502,6 +502,7 @@ impl XcmdApp {
             plugin,
             destination_plugin,
             cross_cancel: None,
+            answers: None,
             cross_move_source: None,
             cross_move_copied: false,
             sep,
