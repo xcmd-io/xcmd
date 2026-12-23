@@ -21,6 +21,7 @@ members = [
     "crates/xcmd-plugin-zst",
     "crates/xcmd-plugin-iso",
     "crates/xcmd-plugin-ftp",
+    "crates/xcmd-plugin-webdav",
     "crates/xcmd-plugin-7z",
     "crates/xcmd-plugin-rar",
     "crates/xcmd-plugin-zip",

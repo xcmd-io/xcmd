@@ -9236,6 +9236,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "xcmd-plugin-webdav"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "httpdate",
+ "md-5",
+ "percent-encoding",
+ "quick-xml",
+ "serde",
+ "tempfile",
+ "tokio",
+ "ureq",
+ "url",
+ "xcmd-plugin-kit",
+ "xcmd-protocol",
+ "zeroize",
+]
+
+[[package]]
 name = "xcmd-plugin-xz"
 version = "0.1.0"
 dependencies = [

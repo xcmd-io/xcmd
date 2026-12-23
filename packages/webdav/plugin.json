@@ -1,0 +1,25 @@
+{
+  "manifest": 1,
+  "id": "webdav",
+  "name": "WebDAV",
+  "description": "Files on WebDAV servers: Nextcloud, ownCloud, NAS boxes and others",
+  "contributes": [
+    {
+      "type": "executable",
+      "id": "files",
+      "path": "bin/xcmd-plugin-webdav",
+      "roles": [
+        "filesystem"
+      ],
+      "name": "WebDAV",
+      "root_name": "WebDAV",
+      "actions": [
+        {
+          "id": "new-connection",
+          "title": "New WebDAV connection…",
+          "palette": true
+        }
+      ]
+    }
+  ]
+}

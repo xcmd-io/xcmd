@@ -3,7 +3,7 @@
 A modern, cross-platform, open-source dual-pane file manager written in Rust.
 
 * **Plugins are external processes.** Their content comes from plugins for the
-  local file system, SFTP, FTP, S3, or archives. A plugin is
+  local file system, SFTP, FTP, WebDAV, S3, or archives. A plugin is
   any executable speaking a small JSON-lines protocol over stdin/stdout, so
   you can write one in any language ([protocol](crates/xcmd-protocol/README.md),
   [Python example](examples/plugins/listdir/listdir.py)).
@@ -1900,6 +1900,33 @@ where the server has it, else `LIST` as Unix and Windows (IIS) servers
 write it; links to folders can be entered. Only passive mode (`EPSV`, then
 `PASV`) is used, with the control connection's address. Names are UTF-8.
 
+### WebDAV plugin
+
+Install the **WebDAV** package (Settings → Plugins), or build it with
+`cargo build -p xcmd-plugin-webdav`. **New connection…** in its node of the
+drive menu (or **F7** at its top level) asks for a name, the URL of the
+folder to show and a username (empty: no sign-in). For Nextcloud and
+ownCloud the URL is `https://host/remote.php/dav/files/USERNAME/`, with an
+app password (Settings → Security on the server); a NAS or Apache's
+`mod_dav` names its own. Saved connections are ordered, renamed, removed
+and edited (**Alt+Enter**) as for FTP and SFTP; paths are
+`/connection-name/folder/file`.
+
+`https://` is verified like FTPS: a certificate no trusted authority
+vouches for is shown with its fingerprint and pinned once you trust it.
+Before using an `http://` URL you are asked, since the password and files
+then cross the network unencrypted. Sign-in is Basic or Digest, as the
+server asks; a password is asked for when it wants one, and **Save and
+connect** keeps it in the OS credential store.
+
+Files are viewed and copied in ranges, and written back only while they
+are as they were read (the server compares their ETag, `If-Match`; a new
+file is made only where there is none, `If-None-Match`). Copies and moves
+within a connection happen on the server (`COPY`, `MOVE`), and folders are
+deleted in one request. Modification times are kept where the server takes
+them: Nextcloud and ownCloud do (`X-OC-Mtime`, `lastmodified`); elsewhere
+an upload has the time it was made.
+
 ### SQL Server plugin (in development)
 
 Build `xcmd-plugin-mssql` next to xcmd to browse Microsoft SQL Server and
@@ -2451,6 +2478,7 @@ crates/
   xcmd-plugin-kit    what network plugins share: request loop, forms, saved connections, passwords,
                      file systems on servers, TLS with pinned certificates
   xcmd-plugin-ftp    FTP and FTPS plugin
+  xcmd-plugin-webdav WebDAV plugin (Nextcloud, ownCloud, NAS…)
   xcmd-plugin-zip    ZIP archive engine and container provider (in development)
   xcmd-plugin-7z     7z archive engine and container provider
   xcmd-plugin-rar    RAR archive engine and container provider
