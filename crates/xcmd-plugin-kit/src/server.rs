@@ -116,6 +116,9 @@ pub trait Session: Send + Sync + 'static {
     fn set_mtime(&self, path: &str, mtime: i64) -> impl Future<Output = Result<bool>> + Send;
 }
 
+/// Connections a [`Backend`] found: their names and settings, in order.
+pub type Found<C> = Vec<(String, C)>;
+
 /// The protocol a [`Remote`] plugin speaks: its connections and how to
 /// connect.
 pub trait Backend: Send + Sync + 'static {
@@ -144,6 +147,12 @@ pub trait Backend: Send + Sync + 'static {
     /// The connection without encryption (the user agreed).
     fn allow_unencrypted(&self, config: &Self::Config) -> Self::Config {
         config.clone()
+    }
+    /// Connections found rather than saved (attached devices), in order;
+    /// None: the saved connections. Found ones can't be made, renamed,
+    /// reordered, removed or edited.
+    fn discover(&self) -> impl Future<Output = Result<Option<Found<Self::Config>>>> + Send {
+        async { Ok(None) }
     }
 }
 
@@ -337,8 +346,22 @@ impl<B: Backend> Remote<B> {
         }
     }
 
-    fn connection(&self, name: &str) -> Result<B::Config> {
-        B::STORE.load::<B::Config>()?.remove(name).ok_or_else(|| Failure::new(code::NOT_FOUND, format!("{} connection “{name}” not found", B::STORE.label)))
+    async fn connection(&self, name: &str) -> Result<B::Config> {
+        let found = match self.backend.discover().await? {
+            Some(found) => found.into_iter().find(|(n, _)| n == name).map(|(_, c)| c),
+            None => B::STORE.load::<B::Config>()?.remove(name),
+        };
+        found.ok_or_else(|| Failure::new(code::NOT_FOUND, format!("{} connection “{name}” not found", B::STORE.label)))
+    }
+
+    /// The connections in their order: found ones, or the saved ones.
+    async fn connections(&self) -> Result<(Vec<(String, B::Config)>, bool)> {
+        if let Some(found) = self.backend.discover().await? {
+            return Ok((found, true));
+        }
+        let mut saved = B::STORE.load::<B::Config>()?;
+        let order = B::STORE.in_order(&saved)?;
+        Ok((order.into_iter().filter_map(|n| saved.remove(&n).map(|c| (n, c))).collect(), false))
     }
 
     /// The session of connection `name`, connecting (and asking for a
@@ -349,7 +372,7 @@ impl<B: Backend> Remote<B> {
         if let Some(session) = guard.as_ref() {
             return Ok(session.clone());
         }
-        let mut config = self.connection(name)?;
+        let mut config = self.connection(name).await?;
         let secret = self.backend.secret(&config);
         let mut password = match &secret {
             Some(secret) => secret.get(job).await?,
@@ -438,29 +461,44 @@ impl<B: Backend> Remote<B> {
         let store = B::STORE;
         match request {
             Request::Roots { .. } => {
-                let saved = store.load::<B::Config>()?;
+                let (connections, found) = self.connections().await?;
                 send(Response::Roots {
                     id,
                     group: store.label.into(),
                     path: Some(String::new()),
-                    items: store.in_order(&saved)?.into_iter().map(|n| Root::new(format!("/{n}"), n, root::NETWORK)).collect(),
-                    actions: vec![RootAction::new(NEW_CONNECTION, "New connection…")],
+                    items: connections.into_iter().map(|(n, _)| Root::new(format!("/{n}"), n, root::NETWORK)).collect(),
+                    actions: if found { Vec::new() } else { vec![RootAction::new(NEW_CONNECTION, "New connection…")] },
                 });
                 done(id, None, None);
             }
             Request::List { path, base, .. } if normalize(&path, base.as_deref())?.is_empty() => {
                 send(Response::Location { id, path: String::new(), parent: None, layout: None });
-                let saved = store.load::<B::Config>()?;
-                let items = store
-                    .in_order(&saved)?
+                let items = self
+                    .connections()
+                    .await?
+                    .0
                     .into_iter()
-                    .map(|name| {
-                        let values = self.backend.root_values(&saved[&name]);
+                    .map(|(name, config)| {
+                        let values = self.backend.root_values(&config);
                         Entry { name, kind: Kind::Dir, hidden: false, link: false, values }
                     })
                     .collect();
                 send(Response::Items { id, items });
                 done(id, Some(String::new()), None);
+            }
+            Request::Props { path, names, .. } if at_top(&path) && self.backend.discover().await?.is_some() => {
+                let found = self.backend.discover().await?.unwrap_or_default();
+                let items: Vec<PropItem> = found.iter().filter(|(n, _)| names.contains(n)).map(|(n, c)| PropItem { name: n.clone(), values: self.backend.props(c) }).collect();
+                if !items.is_empty() {
+                    send(Response::Props { id, items });
+                }
+                done(id, None, None);
+            }
+            // Found connections stay as they are found.
+            Request::RootAction { .. } | Request::Reorder { .. } | Request::Mkdir { .. } | Request::Rename { .. } | Request::Copy { .. } | Request::Delete { .. } | Request::SetProps { .. }
+                if self.backend.discover().await?.is_some() =>
+            {
+                return Err(Failure::new(code::UNSUPPORTED, format!("{} devices are found, not made or changed here", store.label)));
             }
             Request::RootAction { action, .. } if action == NEW_CONNECTION => {
                 let (name, config) = self.backend.ask_new(None, &mut job).await?;
@@ -509,7 +547,7 @@ impl<B: Backend> Remote<B> {
                 }
                 for name in names {
                     job.check()?;
-                    let config = self.connection(&name)?;
+                    let config = self.connection(&name).await?;
                     store.remove(&name)?;
                     self.forget(&name).await;
                     // Its password, unless another connection uses it.
