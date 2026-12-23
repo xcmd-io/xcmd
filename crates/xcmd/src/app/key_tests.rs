@@ -2861,7 +2861,7 @@ fn archive_keys_browse_known_archives_without_a_registered_provider() {
     assert!(app.opens_as_folder("archive.ZIP"));
     assert!(!app.opens_as_folder("notes.txt"));
 
-    for (key, modifiers) in [(Key::Enter, Modifiers::NONE), (Key::PageDown, Modifiers::CTRL)] {
+    for (key, modifiers) in [(Key::Enter, Modifiers::NONE), (Key::PageDown, held(true, false, false))] {
         let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
         ctx.run_ui(egui::RawInput {
             events: vec![egui::Event::ModifiersChanged(modifiers), event], ..Default::default()
