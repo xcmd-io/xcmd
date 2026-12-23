@@ -31,6 +31,9 @@ pub struct Ftp {
     password: Option<Zeroizing<String>>,
     home: String,
     idle: Mutex<Vec<Control>>,
+    /// What one connection learned about the server, for the others.
+    latin1: std::sync::atomic::AtomicBool,
+    active: std::sync::atomic::AtomicBool,
     download: tokio::sync::Mutex<Option<Download>>,
 }
 
@@ -61,12 +64,22 @@ impl Ftp {
             password: password.map(|p| Zeroizing::new(p.to_owned())),
             home,
             idle: Mutex::new(vec![control]),
+            latin1: Default::default(),
+            active: Default::default(),
             download: tokio::sync::Mutex::new(None),
         })
     }
 
     /// A control connection: an idle one that still answers, or a new one.
     async fn take(&self) -> Result<Control> {
+        let mut control = self.take_any().await?;
+        use std::sync::atomic::Ordering::Relaxed;
+        control.latin1 |= self.latin1.load(Relaxed);
+        control.active |= self.active.load(Relaxed);
+        Ok(control)
+    }
+
+    async fn take_any(&self) -> Result<Control> {
         loop {
             let idle = self.idle.lock().unwrap().pop();
             let Some(mut control) = idle else { break };
@@ -83,7 +96,33 @@ impl Ftp {
         })
     }
 
+    fn learn(&self, control: &Control) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if control.latin1 {
+            self.latin1.store(true, Relaxed);
+        }
+        if control.active {
+            self.active.store(true, Relaxed);
+        }
+    }
+
+    /// A download of `path` from `offset` on.
+    async fn start_download(&self, path: &str, revision: &str, offset: u64) -> Result<Download> {
+        let mut control = self.take().await?;
+        if offset > 0 {
+            let reply = control.command(&format!("REST {offset}")).await.map_err(|e| Failure::new("io", e.to_string()))?;
+            if reply.code != 350 {
+                self.put(control);
+                return Err(reply.failure("Resuming the download"));
+            }
+        }
+        let data = control.transfer(&format!("RETR {path}"), "Downloading").await?;
+        self.learn(&control);
+        Ok(Download { path: path.to_owned(), revision: revision.to_owned(), offset, control, data })
+    }
+
     fn put(&self, control: Control) {
+        self.learn(&control);
         let mut idle = self.idle.lock().unwrap();
         if idle.len() < POOL {
             idle.push(control);
@@ -156,16 +195,19 @@ impl Ftp {
     }
 }
 
-async fn read_up_to(data: &mut Stream, buffer: &mut [u8]) -> std::io::Result<usize> {
+/// Fills `buffer` (less at the end of the file): how much, and why it
+/// stopped early if it broke off.
+async fn read_up_to(data: &mut Stream, buffer: &mut [u8]) -> (usize, Option<std::io::Error>) {
     let mut filled = 0;
     while filled < buffer.len() {
-        let n = tokio::time::timeout(Duration::from_secs(60), data.read(&mut buffer[filled..])).await.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "The download stalled"))??;
-        if n == 0 {
-            break;
+        match tokio::time::timeout(Duration::from_secs(60), data.read(&mut buffer[filled..])).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => filled += n,
+            Ok(Err(e)) => return (filled, Some(e)),
+            Err(_) => return (filled, Some(std::io::Error::new(std::io::ErrorKind::TimedOut, "The download stalled"))),
         }
-        filled += n;
     }
-    Ok(filled)
+    (filled, None)
 }
 
 impl Session for Ftp {
@@ -191,23 +233,26 @@ impl Session for Ftp {
             Some(d) if d.path == path && d.revision == meta.revision && d.offset == offset => d,
             // Another file, or another place: the old download is dropped
             // (its connection with it: its reply is unknown now).
-            _ => {
-                let mut control = self.take().await?;
-                if offset > 0 {
-                    let reply = control.command(&format!("REST {offset}")).await.map_err(|e| Failure::new("io", e.to_string()))?;
-                    if reply.code != 350 {
-                        self.put(control);
-                        return Err(reply.failure("Resuming the download"));
-                    }
-                }
-                let data = control.transfer(&format!("RETR {path}"), "Downloading").await?;
-                Download { path: path.to_owned(), revision: meta.revision.clone(), offset, control, data }
-            }
+            _ => self.start_download(path, &meta.revision, offset).await?,
         };
         let mut bytes = vec![0; length.min(meta.size - offset) as usize];
-        let n = read_up_to(&mut download.data, &mut bytes).await.map_err(|e| Failure::new("io", format!("Downloading: {e}")))?;
+        let mut n = 0;
+        // A transfer that breaks off resumes once, where it stopped.
+        for attempt in 0..2 {
+            let (got, mut error) = read_up_to(&mut download.data, &mut bytes[n..]).await;
+            n += got;
+            download.offset += got as u64;
+            // The end before the file's: the connection broke.
+            if error.is_none() && n < bytes.len() {
+                error = Some(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "The download ended early"));
+            }
+            match error {
+                None => break,
+                Some(e) if attempt == 1 => return Err(Failure::new("io", format!("Downloading: {e}"))),
+                Some(_) => download = self.start_download(path, &meta.revision, download.offset).await?,
+            }
+        }
         bytes.truncate(n);
-        download.offset += n as u64;
         if download.offset >= meta.size || n == 0 {
             // The end: the server's reply, then the connection is free.
             let Download { mut control, data, .. } = download;
@@ -224,6 +269,49 @@ impl Session for Ftp {
     async fn write(&self, path: &str, mut file: std::fs::File, size: u64, expect: &Expect, mtime: Option<i64>, job: &Job) -> Result<()> {
         let (parent, name) = parent_and_name(path);
         let temporary = format!("{}/.{name}.xcmd-part", parent.trim_end_matches('/'));
+        // A connection that drops is tried once more, on another.
+        for attempt in 0..2 {
+            std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
+            let result = self.upload(path, &temporary, name, &mut file, size, expect, mtime, job).await;
+            match result {
+                Err(error) if error.code == "io" && attempt == 0 && !job.is_cancelled() => continue,
+                other => return other,
+            }
+        }
+        unreachable!("the loop returns")
+    }
+
+    async fn mkdir(&self, path: &str) -> Result<()> {
+        self.with(async |c| c.expect(&format!("MKD {path}"), "Making the folder").await.map(drop)).await
+    }
+
+    async fn rename(&self, from: &str, to: &str) -> Result<()> {
+        self.with(async |c| rename(c, from, to).await).await
+    }
+
+    async fn remove_file(&self, path: &str) -> Result<()> {
+        self.with(async |c| c.expect(&format!("DELE {path}"), "Deleting").await.map(drop)).await
+    }
+
+    async fn remove_dir(&self, path: &str) -> Result<()> {
+        self.with(async |c| c.expect(&format!("RMD {path}"), "Deleting the folder").await.map(drop)).await
+    }
+
+    async fn set_mtime(&self, path: &str, mtime: i64) -> Result<bool> {
+        self.with(async |c| {
+            if !c.features.mfmt {
+                return Ok(false);
+            }
+            c.expect(&format!("MFMT {} {path}", listing::format_timeval(mtime)), "Setting the time").await?;
+            Ok(true)
+        })
+        .await
+    }
+}
+
+impl Ftp {
+    #[allow(clippy::too_many_arguments)]
+    async fn upload(&self, path: &str, temporary: &str, name: &str, file: &mut std::fs::File, size: u64, expect: &Expect, mtime: Option<i64>, job: &Job) -> Result<()> {
         self.with(async |c| {
             let existing = self.stat_on(c, path).await?;
             match (expect, &existing) {
@@ -255,10 +343,10 @@ impl Session for Ftp {
                 return Err(error);
             }
             // Into place: a rename (which some servers refuse onto a file).
-            let mut moved = rename(c, &temporary, path).await;
+            let mut moved = rename(c, temporary, path).await;
             if moved.is_err() && existing.is_some() {
                 c.expect(&format!("DELE {path}"), "Replacing the file").await?;
-                moved = rename(c, &temporary, path).await;
+                moved = rename(c, temporary, path).await;
             }
             if let Err(error) = moved {
                 let _ = c.command(&format!("DELE {temporary}")).await;
@@ -268,33 +356,6 @@ impl Session for Ftp {
                 let _ = c.command(&format!("MFMT {} {path}", listing::format_timeval(mtime))).await;
             }
             Ok(())
-        })
-        .await
-    }
-
-    async fn mkdir(&self, path: &str) -> Result<()> {
-        self.with(async |c| c.expect(&format!("MKD {path}"), "Making the folder").await.map(drop)).await
-    }
-
-    async fn rename(&self, from: &str, to: &str) -> Result<()> {
-        self.with(async |c| rename(c, from, to).await).await
-    }
-
-    async fn remove_file(&self, path: &str) -> Result<()> {
-        self.with(async |c| c.expect(&format!("DELE {path}"), "Deleting").await.map(drop)).await
-    }
-
-    async fn remove_dir(&self, path: &str) -> Result<()> {
-        self.with(async |c| c.expect(&format!("RMD {path}"), "Deleting the folder").await.map(drop)).await
-    }
-
-    async fn set_mtime(&self, path: &str, mtime: i64) -> Result<bool> {
-        self.with(async |c| {
-            if !c.features.mfmt {
-                return Ok(false);
-            }
-            c.expect(&format!("MFMT {} {path}", listing::format_timeval(mtime)), "Setting the time").await?;
-            Ok(true)
         })
         .await
     }

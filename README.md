@@ -1898,8 +1898,13 @@ added up (**Space**, **Alt+Shift+Enter**). An upload goes to a hidden
 stopped copy leaves the old file as it was. Modification times are kept
 where the server can set them (`MFMT`). Folders are listed with `MLSD`
 where the server has it, else `LIST` as Unix and Windows (IIS) servers
-write it; links to folders can be entered. Only passive mode (`EPSV`, then
-`PASV`) is used, with the control connection's address. Names are UTF-8.
+write it; links to folders can be entered. Data connections are passive
+(`EPSV`, then `PASV`, with the control connection's address); where the
+server's passive ports can't be reached (a firewall in front of it), the
+plugin switches to active mode (`EPRT`, then `PORT`) for that server.
+Names are UTF-8, or Latin-1 on a server that doesn't announce UTF-8 and
+sends names that aren't. A download that breaks off resumes where it
+stopped (`REST`); an upload whose connection drops is tried once more.
 
 ### WebDAV plugin
 

@@ -23,6 +23,16 @@ struct Server {
     /// RNTO onto an existing file is refused (as on Windows).
     no_replace: bool,
     logins: Arc<Mutex<u32>>,
+    /// No UTF8 feature, and names sent and taken as Latin-1.
+    latin1: bool,
+    /// EPSV names a port nothing listens on (a firewall): EPRT works.
+    passive_blocked: bool,
+    /// The next RETR's data connection breaks off half way.
+    drop_once: Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn latin1(bytes: &[u8]) -> String {
+    bytes.iter().map(|&b| b as char).collect()
 }
 
 fn stamp(t: i64) -> String {
@@ -31,15 +41,22 @@ fn stamp(t: i64) -> String {
 
 async fn serve(server: Server, socket: TcpStream) {
     let (read, mut write) = socket.into_split();
-    let mut lines = BufReader::new(read).lines();
+    let mut reader = BufReader::new(read);
     write.write_all(b"220 test server ready\r\n").await.unwrap();
     let mut cwd = "/".to_owned();
     let mut user = String::new();
     let mut passive: Option<TcpListener> = None;
+    let mut active: Option<String> = None;
     let mut rest = 0usize;
     let mut rename_from = None;
     let abs = |cwd: &str, p: &str| if p.starts_with('/') { p.to_owned() } else { format!("{}/{p}", cwd.trim_end_matches('/')) };
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
+        let mut raw = Vec::new();
+        if reader.read_until(b'\n', &mut raw).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let raw = &raw[..raw.len() - 2];
+        let line = if server.latin1 { latin1(raw) } else { String::from_utf8(raw.to_vec()).unwrap() };
         let (verb, arg) = line.split_once(' ').unwrap_or((&line, ""));
         let verb = verb.to_ascii_uppercase();
         let files = server.files.clone();
@@ -54,6 +71,7 @@ async fn serve(server: Server, socket: TcpStream) {
                 "230 Logged in".into()
             }
             "PASS" => "530 Login incorrect.".into(),
+            "FEAT" if server.latin1 => "211-Features:\r\n MLST type*;size*;modify*;\r\n211 End".into(),
             "FEAT" if server.mlst => "211-Features:\r\n MLST type*;size*;modify*;\r\n MFMT\r\n UTF8\r\n211 End".into(),
             "FEAT" => "211-Features:\r\n UTF8\r\n211 End".into(),
             "OPTS" | "TYPE" | "NOOP" => "200 OK".into(),
@@ -67,6 +85,15 @@ async fn serve(server: Server, socket: TcpStream) {
                     "550 No such directory.".into()
                 }
             }
+            "EPSV" if server.passive_blocked => {
+                let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+                format!("229 Entering Extended Passive Mode (|||{closed}|)")
+            }
+            "EPRT" => {
+                let parts: Vec<&str> = arg.split('|').collect();
+                active = Some(format!("{}:{}", parts[2], parts[3]));
+                "200 EPRT command successful".into()
+            }
             "EPSV" => {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let port = listener.local_addr().unwrap().port();
@@ -78,15 +105,22 @@ async fn serve(server: Server, socket: TcpStream) {
                 "350 Restarting".into()
             }
             "MLSD" | "LIST" | "RETR" | "STOR" => {
-                let listener = passive.take().expect("EPSV first");
                 write.write_all(b"150 Opening data connection\r\n").await.unwrap();
-                let (mut data, _) = listener.accept().await.unwrap();
+                let mut data = match (active.take(), passive.take()) {
+                    (Some(address), _) => TcpStream::connect(address).await.unwrap(),
+                    (None, Some(listener)) => listener.accept().await.unwrap().0,
+                    _ => panic!("EPSV or EPRT first"),
+                };
                 match verb.as_str() {
                     "RETR" => {
                         let bytes = files.lock().unwrap().get(&abs(&cwd, arg)).map(|f| f.1.clone());
                         match bytes {
                             Some(b) => {
-                                let _ = data.write_all(&b[rest.min(b.len())..]).await;
+                                let mut part = &b[rest.min(b.len())..];
+                                if server.drop_once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                    part = &part[..part.len() / 2];
+                                }
+                                let _ = data.write_all(part).await;
                             }
                             None => {
                                 drop(data);
@@ -112,7 +146,8 @@ async fn serve(server: Server, socket: TcpStream) {
                                 text += &format!("{}rw-r--r-- 1 me me {} Jan  2  2020 {name}\r\n", if *dir { 'd' } else { '-' }, bytes.len());
                             }
                         }
-                        data.write_all(text.as_bytes()).await.unwrap();
+                        let bytes: Vec<u8> = if server.latin1 { text.chars().map(|c| c as u8).collect() } else { text.into_bytes() };
+                        data.write_all(&bytes).await.unwrap();
                     }
                 }
                 drop(data);
@@ -162,17 +197,23 @@ async fn serve(server: Server, socket: TcpStream) {
             "QUIT" => break,
             _ => "502 Command not implemented".into(),
         };
-        write.write_all(format!("{reply}\r\n").as_bytes()).await.unwrap();
+        let reply = format!("{reply}\r\n");
+        let bytes: Vec<u8> = if server.latin1 { reply.chars().map(|c| c as u8).collect() } else { reply.into_bytes() };
+        write.write_all(&bytes).await.unwrap();
     }
 }
 
 async fn start(mlst: bool, no_replace: bool) -> (Server, Config) {
+    start_with(mlst, no_replace, false, false).await
+}
+
+async fn start_with(mlst: bool, no_replace: bool, latin1: bool, passive_blocked: bool) -> (Server, Config) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut files = BTreeMap::new();
     files.insert("/home".to_owned(), (true, Vec::new(), 1_600_000_000));
     files.insert("/home/a file.txt".to_owned(), (false, b"0123456789".to_vec(), 1_700_000_000));
-    let server = Server { files: Arc::new(Mutex::new(files)), mlst, no_replace, logins: Default::default() };
+    let server = Server { files: Arc::new(Mutex::new(files)), mlst, no_replace, logins: Default::default(), latin1, passive_blocked, drop_once: Default::default() };
     let accepting = server.clone();
     tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
@@ -265,4 +306,34 @@ async fn files_and_folders_with_mlsd() {
 #[tokio::test]
 async fn files_and_folders_with_list_only() {
     files_and_folders(false).await;
+}
+
+#[tokio::test]
+async fn latin1_names_go_back_as_they_came() {
+    let (server, config) = start_with(true, false, true, false).await;
+    server.files.lock().unwrap().insert("/home/Ume\u{e5}.txt".into(), (false, b"sv".to_vec(), 1_700_000_000));
+    server.files.lock().unwrap().insert("/home/caf\u{e9}".into(), (true, Vec::new(), 1_700_000_000));
+    let ftp = Backend_.connect(&config, Some("secret")).await.unwrap();
+    let names: Vec<String> = ftp.list("/home", &job()).await.unwrap().into_iter().map(|e| e.name).collect();
+    assert!(names.contains(&"Ume\u{e5}.txt".to_owned()) && names.contains(&"caf\u{e9}".to_owned()), "{names:?}");
+    // Back in Latin-1: the server finds them.
+    assert_eq!(ftp.read("/home/Ume\u{e5}.txt", 0, 10, None).await.unwrap().1, b"sv");
+    assert!(ftp.list("/home/caf\u{e9}", &job()).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn active_mode_where_passive_ports_are_blocked() {
+    let (_, config) = start_with(true, false, false, true).await;
+    let ftp = Backend_.connect(&config, Some("secret")).await.unwrap();
+    assert_eq!(ftp.list("/home", &job()).await.unwrap().len(), 1);
+    assert_eq!(ftp.read("/home/a file.txt", 0, 10, None).await.unwrap().1, b"0123456789");
+}
+
+#[tokio::test]
+async fn a_download_that_breaks_off_resumes_where_it_stopped() {
+    let (server, config) = start(true, false).await;
+    let ftp = Backend_.connect(&config, Some("secret")).await.unwrap();
+    server.drop_once.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (meta, bytes) = ftp.read("/home/a file.txt", 0, 10, None).await.unwrap();
+    assert_eq!((meta.size, bytes.as_slice()), (10, &b"0123456789"[..]));
 }

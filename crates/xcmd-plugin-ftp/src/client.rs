@@ -118,6 +118,28 @@ pub struct Control {
     pub used: Instant,
     /// EPSV failed once: PASV from then on.
     no_epsv: bool,
+    /// This computer's address on the control connection (for active mode).
+    local: IpAddr,
+    /// Passive data connections failed to connect: active (EPRT/PORT).
+    pub active: bool,
+    /// Names are Latin-1 (a server without UTF8 that sent such bytes).
+    pub latin1: bool,
+}
+
+/// A data connection: made (passive), or waited for (active).
+enum Data {
+    Connected(TcpStream),
+    Listening(tokio::net::TcpListener),
+}
+
+/// Bytes as text: UTF-8, or Latin-1 (each byte its own character).
+pub fn decode(bytes: &[u8], latin1: bool) -> String {
+    if latin1 { bytes.iter().map(|&b| b as char).collect() } else { String::from_utf8_lossy(bytes).into_owned() }
+}
+
+/// Text as the server's bytes: Latin-1 where it can be, else UTF-8.
+pub fn encode(text: &str, latin1: bool) -> Vec<u8> {
+    if latin1 && text.chars().all(|c| (c as u32) < 256) { text.chars().map(|c| c as u8).collect() } else { text.as_bytes().to_vec() }
 }
 
 fn io_failure(what: &str, error: io::Error) -> Failure {
@@ -141,12 +163,13 @@ impl Control {
         let tcp = timed("Connecting", TcpStream::connect(&address)).await.map_err(|e| io_failure(&format!("Cannot connect to {address}"), e))?;
         tcp.set_nodelay(true).ok();
         let peer = tcp.peer_addr()?.ip();
+        let local = tcp.local_addr()?.ip();
         let tls = if config.encryption == Encryption::None { None } else { Some(tls_for(config)?) };
         let stream = match (&tls, config.encryption) {
             (Some(tls), Encryption::Implicit) => Stream::Tls(Box::new(handshake(tls, tcp).await?)),
             _ => Stream::Tcp(tcp),
         };
-        let mut control = Control { stream: BufReader::new(stream), tls, private: false, peer, features: Features::default(), used: Instant::now(), no_epsv: false };
+        let mut control = Control { stream: BufReader::new(stream), tls, private: false, peer, features: Features::default(), used: Instant::now(), no_epsv: false, local, active: false, latin1: false };
         let greeting = control.reply().await?;
         if greeting.code != 220 {
             return Err(greeting.failure("The server refused the connection").into());
@@ -205,10 +228,15 @@ impl Control {
     }
 
     /// Reads one reply.
+    async fn line(&mut self) -> io::Result<String> {
+        let mut bytes = Vec::new();
+        timed("Waiting for the server", self.stream.read_until(b'\n', &mut bytes)).await?;
+        Ok(decode(&bytes, self.latin1 || std::str::from_utf8(&bytes).is_err() && !self.features.utf8))
+    }
+
     pub async fn reply(&mut self) -> io::Result<Reply> {
         let mut text = String::new();
-        let mut first = String::new();
-        timed("Waiting for the server", self.stream.read_line(&mut first)).await?;
+        let first = self.line().await?;
         if first.is_empty() {
             return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "The server closed the connection"));
         }
@@ -217,8 +245,7 @@ impl Control {
         if first.as_bytes().get(3) == Some(&b'-') {
             let end = format!("{code} ");
             loop {
-                let mut line = String::new();
-                timed("Waiting for the server", self.stream.read_line(&mut line)).await?;
+                let line = self.line().await?;
                 if line.is_empty() {
                     return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "The server closed the connection"));
                 }
@@ -240,9 +267,11 @@ impl Control {
         if command.contains(['\r', '\n']) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "A name cannot contain line breaks"));
         }
+        let mut bytes = encode(command, self.latin1);
+        bytes.extend(b"\r\n");
         let stream = self.stream.get_mut();
         timed("Sending to the server", async {
-            stream.write_all(format!("{command}\r\n").as_bytes()).await?;
+            stream.write_all(&bytes).await?;
             stream.flush().await
         })
         .await?;
@@ -258,11 +287,19 @@ impl Control {
     /// Opens a data connection and sends `command` on it (`RETR x`,
     /// `MLSD`…); the stream, once the server accepted it.
     pub async fn transfer(&mut self, command: &str, what: &str) -> Result<Stream, Failure> {
-        let tcp = self.passive(what).await?;
+        let data = self.data(what).await?;
         let reply = self.command(command).await.map_err(|e| io_failure(what, e))?;
         if reply.code != 125 && reply.code != 150 {
             return Err(reply.failure(what));
         }
+        let tcp = match data {
+            Data::Connected(tcp) => tcp,
+            Data::Listening(listener) => {
+                let (tcp, _) = timed("Waiting for the server's data connection", listener.accept()).await.map_err(|e| io_failure(what, e))?;
+                tcp.set_nodelay(true).ok();
+                tcp
+            }
+        };
         Ok(match (&self.tls, self.private) {
             (Some(tls), true) => Stream::Tls(Box::new(handshake(tls, tcp).await.map_err(|e| match e {
                 ConnectError::Failed(f) => f,
@@ -276,6 +313,31 @@ impl Control {
     pub async fn finish(&mut self, what: &str) -> Result<(), Failure> {
         let reply = self.reply().await.map_err(|e| io_failure(what, e))?;
         if reply.ok() { Ok(()) } else { Err(reply.failure(what)) }
+    }
+
+    /// A data connection: passive, or active where passive ones can't
+    /// reach the server (a firewall in front of it).
+    async fn data(&mut self, what: &str) -> Result<Data, Failure> {
+        if !self.active {
+            match self.passive(what).await {
+                Ok(tcp) => return Ok(Data::Connected(tcp)),
+                Err(error) if error.code == "unreachable" => self.active = true,
+                Err(error) => return Err(error),
+            }
+        }
+        let listener = tokio::net::TcpListener::bind((self.local, 0)).await.map_err(|e| io_failure(what, e))?;
+        let port = listener.local_addr().map_err(|e| io_failure(what, e))?.port();
+        let family = if self.local.is_ipv6() { 2 } else { 1 };
+        let reply = self.command(&format!("EPRT |{family}|{}|{port}|", self.local)).await.map_err(|e| io_failure(what, e))?;
+        if !reply.ok() {
+            let IpAddr::V4(v4) = self.local else { return Err(reply.failure(what)) };
+            let [a, b, c, d] = v4.octets();
+            let reply = self.command(&format!("PORT {a},{b},{c},{d},{},{}", port >> 8, port & 0xff)).await.map_err(|e| io_failure(what, e))?;
+            if !reply.ok() {
+                return Err(reply.failure(what));
+            }
+        }
+        Ok(Data::Listening(listener))
     }
 
     async fn passive(&mut self, what: &str) -> Result<TcpStream, Failure> {
@@ -307,7 +369,9 @@ impl Control {
                 (self.peer, numbers[p] * 256 + numbers[p + 1])
             }
         };
-        let tcp = timed("Opening a data connection", TcpStream::connect(address)).await.map_err(|e| io_failure(what, e))?;
+        // Not reachable: the server's reply stays unanswered (it times out
+        // or is closed by the next command), and active mode is tried.
+        let tcp = timed("Opening a data connection", TcpStream::connect(address)).await.map_err(|e| Failure::new("unreachable", format!("{what}: {e}")))?;
         tcp.set_nodelay(true).ok();
         Ok(tcp)
     }
@@ -327,7 +391,12 @@ impl Control {
         timed("Listing", (&mut data).take(64 * 1024 * 1024).read_to_end(&mut bytes)).await.map_err(|e| io_failure("Listing the folder", e))?;
         drop(data);
         self.finish("Listing the folder").await?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        // Names in Latin-1 (or another 8-bit set): from now on, each byte
+        // is a character, and is sent back as that byte.
+        if !self.latin1 && !self.features.utf8 && std::str::from_utf8(&bytes).is_err() {
+            self.latin1 = true;
+        }
+        Ok(decode(&bytes, self.latin1))
     }
 }
 
