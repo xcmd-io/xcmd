@@ -84,7 +84,7 @@ The plugin may send `progress` while initializing before its response:
 | sep      | Path separator                                                  |
 | home     | Path to open first                                              |
 | root_name | Optional label for the empty root's tab and panel title; defaults to `Drives` for local plugins and the plugin's name otherwise. Use the same name as the `roots` group. |
-| root_icon | Optional icon for the empty root's tab and places heading: `computer` (the local plugin's), `drive`, `bucket`, `terminal`, `database`, `globe` (servers on the internet), or `network` (shared folders). Unknown or omitted icons use `drive`. |
+| root_icon | Optional icon for the empty root's tab and places heading: `computer` (the local plugin's), `drive`, `bucket`, `terminal`, `database`, `globe` (servers on the internet), `network` (shared folders), or `phone`. Unknown or omitted icons use `drive`. |
 | columns  | The columns, in display order (see below)                      |
 | root_columns | Optional columns of the top level (`""`: drives, saved connections, profiles) when they differ from `columns`; same form. Omitted or empty: the top level shows `columns` |
 | root_item_icon | Optional icon of the top level's items (saved connections); see layouts below |
@@ -252,7 +252,8 @@ folders and files, and `root_item_icon` (in `hello`) does the same for the
 top level's: `server`, `database`, `table`, `view`, `procedure`,
 `function`, `synonym`, `type`, `schema`, `user`, `column`, `key`, `index`,
 `constraint` or `trigger`, drawn the way SQL Server Management Studio draws
-them. Unknown or omitted icons are drawn as usual.
+them, or `phone` (a phone or tablet) in the same style. Unknown or omitted
+icons are drawn as usual.
 
 Unknown types are shown as text. A text column given no `width` is as wide as its
 longest value and its label need, within 40–320 points. The name column takes the room the others

@@ -3702,11 +3702,12 @@ pub fn folder_icon(p: &Painter, c: Pos2, color: Color32, edge: Option<Color32>) 
 /// columns (by address).
 type FitKey = (u64, usize);
 
-/// A database object, as SQL Server Management Studio draws it (see
+/// A database object, as SQL Server Management Studio draws it, or a phone
+/// in the same style (see
 /// `item_icon` in the protocol).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ObjectIcon {
-    Server, Database, Table, View, Procedure, Function, Synonym, Type, Schema, User, Column, Key, Index, Constraint, Trigger,
+    Server, Database, Table, View, Procedure, Function, Synonym, Type, Schema, User, Column, Key, Index, Constraint, Trigger, Phone,
 }
 
 impl ObjectIcon {
@@ -3729,6 +3730,7 @@ impl ObjectIcon {
             i::INDEX => Index,
             i::CONSTRAINT => Constraint,
             i::TRIGGER => Trigger,
+            i::PHONE => Phone,
             _ => return None,
         })
     }
@@ -3755,6 +3757,7 @@ impl ObjectIcon {
             Index => include_str!("../../../assets/sql-icons/index.svg"),
             Constraint => include_str!("../../../assets/sql-icons/constraint.svg"),
             Trigger => include_str!("../../../assets/sql-icons/trigger.svg"),
+            Phone => include_str!("../../../assets/sql-icons/phone.svg"),
         }
     }
 }
@@ -4248,7 +4251,7 @@ mod tests {
     #[test]
     fn every_object_icon_draws_in_light_and_dark_themes() {
         use ObjectIcon::*;
-        for icon in [Server, Database, Table, View, Procedure, Function, Synonym, Type, Schema, User, Column, Key, Index, Constraint, Trigger] {
+        for icon in [Server, Database, Table, View, Procedure, Function, Synonym, Type, Schema, User, Column, Key, Index, Constraint, Trigger, Phone] {
             for dark in [false, true] {
                 let image = object_image(icon, 32, dark).unwrap_or_else(|| panic!("{icon:?} doesn't draw"));
                 let drawn = image.pixels.iter().filter(|p| p.a() > 0).count();

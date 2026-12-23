@@ -859,6 +859,8 @@ pub(crate) enum RootIcon {
     Globe,
     /// Shared folders (SMB's), and a network drive: a drive on a cable.
     Network,
+    /// Phones and tablets (Android's).
+    Phone,
     /// The drive menu's Bookmarks group.
     Bookmark,
     /// An archive plugin's (ZIP's), where Settings lists plugins.
@@ -874,6 +876,7 @@ impl RootIcon {
             Some(xcmd_protocol::root_icon::DATABASE) => Self::Database,
             Some(xcmd_protocol::root_icon::GLOBE) => Self::Globe,
             Some(xcmd_protocol::root_icon::NETWORK) => Self::Network,
+            Some(xcmd_protocol::root_icon::PHONE) => Self::Phone,
             Some(BOOKMARK_ICON) => Self::Bookmark,
             _ => Self::Drive,
         }
@@ -928,6 +931,11 @@ pub(crate) fn root_icon(p: &egui::Painter, c: egui::Pos2, color: egui::Color32, 
             p.vline(c.x, c.y + 1.0..=c.y + 5.0, stroke);
             p.hline(c.x - 7.0..=c.x + 7.0, c.y + 5.0, stroke);
             p.circle_filled(c + vec2(0.0, 5.0), 1.9, color);
+        }
+        // Upright, with the bar at the bottom of its screen.
+        RootIcon::Phone => {
+            p.rect_stroke(Rect::from_center_size(c, vec2(8.5, 13.0)), 1.8, stroke, egui::StrokeKind::Middle);
+            p.hline(c.x - 1.5..=c.x + 1.5, c.y + 4.0, stroke);
         }
         // A ribbon with a notch at the bottom.
         RootIcon::Bookmark => {

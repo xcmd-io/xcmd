@@ -12,7 +12,8 @@
         "filesystem"
       ],
       "name": "Android",
-      "root_name": "Android"
+      "root_name": "Android",
+      "root_icon": "phone"
     }
   ]
 }

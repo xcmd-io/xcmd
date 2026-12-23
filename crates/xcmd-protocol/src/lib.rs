@@ -185,6 +185,8 @@ pub mod item_icon {
     pub const INDEX: &str = "index";
     pub const CONSTRAINT: &str = "constraint";
     pub const TRIGGER: &str = "trigger";
+    /// A phone or tablet (in the same style).
+    pub const PHONE: &str = "phone";
 }
 
 /// Icons for a plugin's root heading and root tab.
@@ -199,6 +201,8 @@ pub mod root_icon {
     pub const GLOBE: &str = "globe";
     /// Shared folders on a network (SMB).
     pub const NETWORK: &str = "network";
+    /// Phones and tablets (Android).
+    pub const PHONE: &str = "phone";
 }
 
 /// A place to start from, as the drive menu shows it: a drive, the home

@@ -7,7 +7,7 @@ use xcmd_plugin_kit::connections::Store;
 use xcmd_plugin_kit::credentials::Secret;
 use xcmd_plugin_kit::server::{self, Backend, ConnectError, CONNECTION};
 use xcmd_plugin_kit::{Failure, Job, Result};
-use xcmd_protocol::{code, ColumnDef, ColumnType, Kind, PluginInfo, PropChange, PropDecl, PropType, PropValue, Value};
+use xcmd_protocol::{code, item_icon, root_icon, ColumnDef, ColumnType, Kind, PluginInfo, PropChange, PropDecl, PropType, PropValue, Value};
 
 use crate::adb;
 use crate::session::Device;
@@ -73,7 +73,7 @@ impl Backend for Backend_ {
     }
 
     fn info(&self) -> PluginInfo {
-        server::info(
+        let info = server::info(
             "Android",
             "adb",
             vec![
@@ -85,7 +85,8 @@ impl Backend for Backend_ {
                 PropDecl::new("state", "State", PropType::Text, CONNECTION).only(Kind::Dir),
             ],
             true,
-        )
+        );
+        PluginInfo { root_icon: Some(root_icon::PHONE.into()), root_item_icon: Some(item_icon::PHONE.into()), ..info }
     }
 
     async fn ask_new(&self, _: Option<&str>, _: &mut Job) -> Result<(String, Config)> {
