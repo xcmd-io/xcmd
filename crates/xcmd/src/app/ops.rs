@@ -288,6 +288,10 @@ impl XcmdApp {
         if self.ops[k].dlg.op == Op::Extract && matches!(action, OpAction::Start) {
             return self.start_extract_op(k);
         }
+        let action = match action {
+            OpAction::Answer { q, choice, all } if self.ops[k].dlg.op == Op::Extract => return self.answer_extract(k, (q, choice, all)),
+            action => action,
+        };
         // Into a folder compare mode showed as missing: created first.
         if matches!(action, OpAction::Start) && self.compare_create_first(k) {
             return;

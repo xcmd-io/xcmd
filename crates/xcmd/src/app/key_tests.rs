@@ -3479,7 +3479,7 @@ fn archive_completion_waits_for_a_pending_panel_click() {
 
 #[test]
 fn extracts_archives_into_folders_of_their_own() {
-    use crate::extract::{extract, Existing, Extract, Outcome};
+    use crate::extract::{extract, Extract, Outcome};
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("a.zip");
     std::fs::write(&a, zip_data(&[("x/", b""), ("x/1.txt", b"one"), ("x/2.txt", b"two"), ("top.txt", b"top")])).unwrap();
@@ -3491,7 +3491,13 @@ fn extracts_archives_into_folders_of_their_own() {
     // The real local plugin: its separator is the system's (`\\` on
     // Windows), as the paths here are.
     let host = Arc::new(fixture_host("local-files"));
-    let run = |archives: &[&std::path::Path], dst: &std::path::Path, own_folder, existing| {
+    // `answers`: to the questions in order, with whether for the rest too.
+    // Returns the names asked about as well.
+    let run = |archives: &[&std::path::Path], dst: &std::path::Path, own_folder, answers: &[(&str, bool)]| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (i, (choice, all)) in answers.iter().enumerate() {
+            tx.send((i as u64 + 1, choice.to_string(), *all)).unwrap();
+        }
         let outcome = std::sync::Mutex::new(Outcome::default());
         let request = Extract {
             id: 1,
@@ -3500,33 +3506,50 @@ fn extracts_archives_into_folders_of_their_own() {
             destination: host.clone(),
             dst: dst.to_str().unwrap().to_owned(),
             own_folder,
-            existing,
+            answers: rx,
             cancelled: Arc::new(AtomicBool::new(false)),
         };
         let progress = std::sync::Mutex::new(Vec::new());
         extract(&request, &outcome, |r| progress.lock().unwrap().push(r)).unwrap();
-        let last = progress.into_inner().unwrap().pop();
-        assert!(matches!(last, Some(Response::Progress { done, total: Some(total), .. }) if done == total));
-        outcome.into_inner().unwrap()
+        let sent = progress.into_inner().unwrap();
+        assert!(matches!(sent.last(), Some(Response::Progress { done, total: Some(total), .. }) if done == total));
+        let asked: Vec<String> = sent.iter().filter_map(|r| if let Response::Ask { name, .. } = r { Some(name.clone()) } else { None }).collect();
+        (outcome.into_inner().unwrap(), asked)
     };
     let read = |p: std::path::PathBuf| std::fs::read_to_string(p).unwrap();
     // Into a folder named after it (there already: extracted into,
-    // its file kept); one item: straight in.
-    let outcome = run(&[&a, &one], &dst, true, Existing::Skip);
+    // its file skipped when asked); one item: straight in.
+    let (outcome, asked) = run(&[&a, &one], &dst, true, &[("skip", false)]);
+    assert_eq!(asked, ["top.txt"]);
     assert_eq!(outcome, Outcome { files: 3, replaced: 0, skipped: 1, links: 0, first: Some("a".into()) });
     assert_eq!(read(dst.join("a").join("x").join("1.txt")), "one");
     assert_eq!(read(dst.join("a").join("x").join("2.txt")), "two");
     assert_eq!(read(dst.join("a").join("top.txt")), "old");
     assert_eq!(read(dst.join("only.txt")), "only");
     assert!(!dst.join("notes").exists());
-    // Overwrite: all of them replaced.
-    let outcome = run(&[&a], &dst, true, Existing::Overwrite);
+    // Overwrite for the rest: asked once, all of them replaced.
+    let (outcome, asked) = run(&[&a], &dst, true, &[("overwrite", true)]);
+    assert_eq!(asked.len(), 1);
     assert_eq!((outcome.files, outcome.replaced, outcome.skipped), (3, 3, 0));
     assert_eq!(read(dst.join("a").join("top.txt")), "top");
-    // Not into a folder of its own: straight in.
+    // If older: only what is older than the archive's.
+    std::fs::write(dst.join("a").join("top.txt"), b"mine").unwrap();
+    let (outcome, _) = run(&[&a], &dst, true, &[("overwrite_older", true)]);
+    assert_eq!((outcome.files, outcome.skipped), (0, 3));
+    assert_eq!(read(dst.join("a").join("top.txt")), "mine");
+    // A folder in the way stays, whatever was answered.
+    std::fs::remove_file(dst.join("only.txt")).unwrap();
+    std::fs::create_dir(dst.join("only.txt")).unwrap();
+    let (outcome, _) = run(&[&a, &one], &dst, true, &[("overwrite", true)]);
+    assert_eq!((outcome.replaced, outcome.skipped), (3, 1));
+    assert!(dst.join("only.txt").is_dir());
+    let (_, asked) = run(&[&one], &dst, true, &[("skip", false)]);
+    assert_eq!(asked, ["only.txt"]);
+    // Not into a folder of its own: straight in, nothing asked.
     let flat = dir.path().join("flat");
     std::fs::create_dir(&flat).unwrap();
-    let outcome = run(&[&a], &flat, false, Existing::Skip);
+    let (outcome, asked) = run(&[&a], &flat, false, &[]);
+    assert!(asked.is_empty());
     assert_eq!((outcome.files, outcome.first.as_deref()), (3, Some("top.txt")));
     assert_eq!(read(flat.join("x").join("2.txt")), "two");
     assert_eq!(read(flat.join("top.txt")), "top");
@@ -3542,12 +3565,46 @@ fn extracts_archives_into_folders_of_their_own() {
         destination: host.clone(),
         dst: empty.to_str().unwrap().to_owned(),
         own_folder: true,
-        existing: Existing::Skip,
+        answers: std::sync::mpsc::channel().1,
         cancelled: Arc::new(AtomicBool::new(false)),
     };
     let error = extract(&request, &std::sync::Mutex::default(), |_| {}).unwrap_err();
     assert!(error.to_string().starts_with("plain.bin: "), "{error}");
     assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+}
+
+#[test]
+fn extracting_to_a_plugin_asks_about_a_file_there_and_replaces_it_as_it_is() {
+    use crate::extract::{extract, Extract, Outcome};
+    let dir = tempfile::tempdir().unwrap();
+    let zip = dir.path().join("a.zip");
+    // A plugin with one file, whatever the path. Its listings show
+    // "notes.txt"; "unlisted.txt" is found there only by the write.
+    let stored = dir.path().join("stored");
+    let store = Arc::new(archive_fixture_host(&stored));
+    let choices = [("skip", "old"), ("overwrite_older", "old"), ("overwrite", "new")];
+    for ((choice, text), listed) in choices.into_iter().flat_map(|c| [(c, true), (c, false)]) {
+        std::fs::write(&stored, b"old").unwrap();
+        std::fs::write(&zip, zip_data(&[(if listed { "notes.txt" } else { "unlisted.txt" }, b"new")])).unwrap();
+        let (tx, answers) = std::sync::mpsc::channel();
+        tx.send((1, choice.to_owned(), false)).unwrap();
+        let request = Extract {
+            id: 1,
+            source: Arc::new(fixture_host("local-files")),
+            archives: vec![zip.to_str().unwrap().to_owned()],
+            destination: store.clone(),
+            dst: "/".into(),
+            own_folder: true,
+            answers,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let outcome = std::sync::Mutex::new(Outcome::default());
+        let asked = std::sync::Mutex::new(Vec::new());
+        extract(&request, &outcome, |r| if let Response::Ask { dst, .. } = r { asked.lock().unwrap().push(dst.is_some()) }).unwrap();
+        assert_eq!(*asked.lock().unwrap(), [listed], "{choice}");
+        assert_eq!(std::fs::read_to_string(&stored).unwrap(), text, "{choice}, listed: {listed}");
+        assert_eq!(outcome.into_inner().unwrap().replaced, u64::from(text == "new"));
+    }
 }
 
 #[test]
@@ -3577,6 +3634,36 @@ fn alt_f9_extracts_into_the_other_panel_with_the_cursor_on_the_result() {
     assert_eq!(app.toast.as_ref().unwrap().0, "Extracted “site.zip”: 2 files");
     finish_requests(&mut app);
     assert_eq!(app.panel(1).cursor_name().as_deref(), Some("site"));
+    // Again: asks about the files there; stopped, or answered.
+    let css = to.join("site").join("css").join("a.css");
+    std::fs::write(&css, b"mine").unwrap();
+    let until_asked = |app: &mut XcmdApp| {
+        app.active = 0;
+        app.start_extract(&ctx);
+        app.op_action(0, OpAction::Start);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.process_events();
+            if let Stage::Asking(q) = &app.ops[0].dlg.stage {
+                assert!(q.src.is_some() && q.dst.is_some());
+                return q.q;
+            }
+            assert!(Instant::now() < deadline, "not asked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    until_asked(&mut app);
+    app.op_action(0, OpAction::Stop);
+    finish_requests(&mut app);
+    assert!(app.ops.is_empty());
+    assert_eq!(std::fs::read(&css).unwrap(), b"mine");
+    let q = until_asked(&mut app);
+    app.op_action(0, OpAction::Answer { q, choice: "overwrite".into(), all: true });
+    finish_requests(&mut app);
+    assert!(app.ops.is_empty(), "done");
+    assert_eq!(std::fs::read(&css).unwrap(), b"a{}");
+    assert_eq!(app.toast.as_ref().unwrap().0, "Extracted “site.zip”: 2 files (2 overwritten)");
+    finish_requests(&mut app);
     // Folders aren't archives.
     let panel = app.panel_mut(1);
     panel.cursor = panel.listing.position_of("site").unwrap() + usize::from(panel.has_up());

@@ -117,7 +117,7 @@ impl XcmdApp {
             let dlg = OpDialog::new(Op::Extract, dir.clone(), true, Some(Several::new(&items)));
             (format!("Extract {} archives", names.len()), dlg, None)
         };
-        let form = ExtractForm::new(self.extract_own_folder, self.extract_existing, folder);
+        let form = ExtractForm::new(self.extract_own_folder, folder);
         let dlg = dlg.with_destination(Destination::new(to, None, true)).with_extract(form);
         let win = self.new_window(ctx, title).with_width(TRANSFER_WIDTH);
         let groups = op_groups(&dir, &names, &[], &sep);
@@ -155,15 +155,16 @@ impl XcmdApp {
         let (Some(dest), Some(form)) = (&o.dlg.dest, &o.dlg.extract) else { return };
         let dst = dest.dir.trim().to_owned();
         let archives: Vec<String> = o.names.iter().map(|n| path::join(&o.dir, n, &o.sep)).collect();
-        let (own_folder, existing, outcome) = (form.own_folder, form.existing, form.outcome.clone());
-        (self.extract_own_folder, self.extract_existing) = (own_folder, existing);
+        let (own_folder, outcome) = (form.own_folder, form.outcome.clone());
+        self.extract_own_folder = own_folder;
+        let (answers_tx, answers) = std::sync::mpsc::channel();
         if let Ok(mut outcome) = outcome.lock() {
             *outcome = Outcome::default();
         }
         let (uid, dir, plugin) = (o.uid, o.dir.clone(), o.plugin);
         let id = source.next_id();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let request = Extract { id, source, archives, destination, dst: dst.clone(), own_folder, existing, cancelled: cancelled.clone() };
+        let request = Extract { id, source, archives, destination, dst: dst.clone(), own_folder, answers, cancelled: cancelled.clone() };
         let tx = self.transfer_tx.clone();
         let waker = self.waker.clone();
         let spawn = thread::Builder::new().name("xcmd-extract".into()).spawn(move || {
@@ -190,12 +191,26 @@ impl XcmdApp {
             return;
         }
         o.cross_cancel = Some(cancelled);
+        if let Some(form) = &mut o.dlg.extract {
+            form.answers = Some(answers_tx);
+        }
         o.req = Some(id);
         o.started = Instant::now();
         o.arrived.clear();
         o.dlg.stage = Stage::Running;
         self.pending.insert(id, Pending::Op { uid, dir });
         self.request_plugins.insert(id, plugin);
+    }
+
+    /// A question of Extract's worker (about a file that is there already)
+    /// was answered.
+    pub(super) fn answer_extract(&mut self, k: usize, answer: crate::extract::Answer) {
+        let dlg = &mut self.ops[k].dlg;
+        // (A worker that is gone has sent why it ended.)
+        if let Some(answers) = dlg.extract.as_ref().and_then(|form| form.answers.as_ref()) {
+            let _ = answers.send(answer);
+        }
+        dlg.stage = Stage::Running;
     }
 
     /// Extracting ended: done (`error` None), stopped, or failed. `to`: the

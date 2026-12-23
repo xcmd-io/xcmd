@@ -1194,18 +1194,19 @@ fn keep_folders_box(ui: &mut Ui, theme: &Theme, keep: &mut bool, label: &str, ou
 pub struct ExtractForm {
     /// Each archive into a folder named after it (unless it holds one item).
     pub own_folder: bool,
-    pub existing: crate::extract::Existing,
     /// The folder the archive goes to with `own_folder`, for one archive
     /// (for saying so).
     pub folder: Option<String>,
     /// What the extraction did, filled in by its worker.
     pub outcome: std::sync::Arc<std::sync::Mutex<crate::extract::Outcome>>,
+    /// Where the answers to its worker's questions go, once it runs.
+    pub answers: Option<std::sync::mpsc::Sender<crate::extract::Answer>>,
 }
 
 impl ExtractForm {
     /// `folder`: where one archive goes with its own folder.
-    pub fn new(own_folder: bool, existing: crate::extract::Existing, folder: Option<String>) -> Self {
-        ExtractForm { own_folder, existing, folder, outcome: Default::default() }
+    pub fn new(own_folder: bool, folder: Option<String>) -> Self {
+        ExtractForm { own_folder, folder, outcome: Default::default(), answers: None }
     }
 
     /// What will happen, in a line under the fields.
@@ -1219,10 +1220,8 @@ impl ExtractForm {
     }
 }
 
-/// Extract's choices: into a folder of its own, and what to do with files
-/// already there. Whether something changed.
+/// Extract's choice: into a folder of its own. Whether it changed.
 fn extract_options(ui: &mut Ui, theme: &Theme, form: &mut ExtractForm, ours: bool) -> bool {
-    use crate::extract::Existing;
     let mut changed = false;
     ui.add_space(10.0);
     // Alt+F: into a folder of its own.
@@ -1237,24 +1236,6 @@ fn extract_options(ui: &mut Ui, theme: &Theme, form: &mut ExtractForm, ours: boo
     let r = ui.checkbox(&mut form.own_folder, RichText::new(label).size(12.5).color(theme.text));
     key_badge(ui, theme, r.rect.left(), r.rect.center().y, 'f', Some(r.id));
     changed |= r.changed();
-    ui.add_space(10.0);
-    // Alt+E: the other choice.
-    if alt_key(ui, 'e', ours) {
-        form.existing = if form.existing == Existing::Skip { Existing::Overwrite } else { Existing::Skip };
-        changed = true;
-    }
-    keyed_caption(ui, theme, "Files that are there already", 'e');
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
-        for (choice, label) in [(Existing::Skip, "Keep them"), (Existing::Overwrite, "Overwrite")] {
-            let on = form.existing == choice;
-            let spoken = format!("Files that are there already: {label}");
-            if segment(ui, theme, label, on, true, spoken).clicked() && !on {
-                form.existing = choice;
-                changed = true;
-            }
-        }
-    });
     changed
 }
 
@@ -1497,7 +1478,11 @@ fn question_box(ui: &mut Ui, theme: &Theme, q: &mut Question, op: Op, ours: bool
             ui.add(egui::Label::new(RichText::new(&q.message).size(13.5).color(theme.text)).wrap());
             if let (Some(src), Some(dst)) = (&q.src, &q.dst) {
                 ui.add_space(8.0);
-                let mine = if op == Op::Move { "Moving" } else { "Copying" };
+                let mine = match op {
+                    Op::Move => "Moving",
+                    Op::Extract => "Extracting",
+                    _ => "Copying",
+                };
                 let note = compare(src, dst);
                 egui::Grid::new(Id::unique("xcmd-clash").with(q.q)).num_columns(2).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
                     ui.label(RichText::new(mine).size(12.5).color(theme.muted));

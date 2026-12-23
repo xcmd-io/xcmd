@@ -975,9 +975,8 @@ pub struct XcmdApp {
     unlocks: Vec<secrets::Unlock>,
     /// The master password's dialog, if open.
     master_dialog: Option<secrets::MasterDialog>,
-    /// Extract's choices of last time (this session).
+    /// Extract's choice of last time (this session).
     extract_own_folder: bool,
-    extract_existing: crate::extract::Existing,
     /// The Settings window, while open (there is at most one).
     settings_win: Option<SettingsWindow>,
     /// The plugin (id) and column set the Columns setting shows, once one
@@ -1355,7 +1354,6 @@ impl XcmdApp {
             master_dialog: None,
             pack_formats_rx: None,
             extract_own_folder: true,
-            extract_existing: crate::extract::Existing::Skip,
             settings_win: None,
             settings_columns: None,
             settings_layout: None,
