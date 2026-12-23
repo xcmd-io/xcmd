@@ -1544,7 +1544,7 @@ mod tests {
         let theme = Theme::light();
         let mut dlg = OpDialog::new(Op::Copy, "a.txt".into(), false, None);
         let enter = |pressed| egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
-        let mut frame = |dlg: &mut OpDialog, events| {
+        let frame = |dlg: &mut OpDialog, events| {
             let mut answer = None;
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 600.0))),
