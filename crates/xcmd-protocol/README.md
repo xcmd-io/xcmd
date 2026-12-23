@@ -588,6 +588,8 @@ those plugins.
 An incomplete commit fails and discards the transaction. An accepted
 complete commit changes the destination only if the expected
 revision still matches, or the destination is still absent for a creation.
+A plugin whose server can't compare and replace in one step (SFTP) compares
+immediately before it replaces.
 
 `{"id":30,"op":"write_abort"}` discards a transaction before commit and
 ends it with `done`; it may be sent while waiting for `write_ready`. Staged

@@ -70,6 +70,13 @@ struct Fixture {
     times: Arc<Mutex<BTreeMap<String, u32>>>,
     /// Permission bits set with `setstat` (others are 755 and 644).
     modes: Arc<Mutex<BTreeMap<String, u32>>>,
+    /// Symbolic links: where they lead.
+    links: Arc<Mutex<BTreeMap<String, String>>>,
+    /// The server has OpenSSH's `posix-rename`.
+    posix_rename: Arc<AtomicBool>,
+    /// A rename of an upload to this path fails (once), after changing
+    /// nothing.
+    refuse_rename_to: Arc<Mutex<Option<String>>>,
     passwords: Arc<AtomicUsize>,
     reads: Arc<AtomicUsize>,
     shell_commands: Arc<Mutex<Vec<String>>>,
@@ -323,6 +330,25 @@ impl Fs {
         attrs.gid = Some(1000);
         attrs
     }
+
+    /// `from` becomes `to`, replacing what is there.
+    fn renamed(&self, from: &str, to: String) -> std::result::Result<(), StatusCode> {
+        let refused = self.fixture.refuse_rename_to.lock().unwrap().take_if(|path| *path == to && from.contains(".xcmd-upload-"));
+        if refused.is_some() {
+            return Err(StatusCode::Failure);
+        }
+        let mut files = self.fixture.files.lock().unwrap();
+        let data = files.remove(from).ok_or(StatusCode::NoSuchFile)?;
+        for kept in [&self.fixture.times, &self.fixture.modes] {
+            let mut kept = kept.lock().unwrap();
+            match kept.remove(from) {
+                Some(value) => kept.insert(to.clone(), value),
+                None => kept.remove(&to),
+            };
+        }
+        files.insert(to, data);
+        Ok(())
+    }
 }
 
 fn path(handle: &SftpHandle) -> String {
@@ -339,14 +365,18 @@ impl russh_sftp::server::Handler for Fs {
         _: u32,
         _: HashMap<String, String>,
     ) -> std::result::Result<Version, StatusCode> {
-        Ok(Version::new())
+        let mut version = Version::new();
+        if self.fixture.posix_rename.load(Ordering::Relaxed) {
+            version.extensions.insert("posix-rename@openssh.com".into(), "1".into());
+        }
+        Ok(version)
     }
     async fn open(
         &mut self,
         id: u32,
         filename: String,
         flags: OpenFlags,
-        _: FileAttributes,
+        attrs: FileAttributes,
     ) -> std::result::Result<Handle, StatusCode> {
         let mut files = self.fixture.files.lock().unwrap();
         if flags.contains(OpenFlags::EXCLUDE) && files.contains_key(&filename) {
@@ -354,6 +384,9 @@ impl russh_sftp::server::Handler for Fs {
         }
         if flags.contains(OpenFlags::CREATE) {
             files.insert(filename.clone(), Some(Vec::new()));
+            if let Some(mode) = attrs.permissions {
+                self.fixture.modes.lock().unwrap().insert(filename.clone(), mode & 0o7777);
+            }
         }
         if !files.contains_key(&filename) {
             return Err(StatusCode::NoSuchFile);
@@ -407,6 +440,7 @@ impl russh_sftp::server::Handler for Fs {
         Ok(ok(id))
     }
     async fn stat(&mut self, id: u32, path: String) -> std::result::Result<Attrs, StatusCode> {
+        let path = self.fixture.links.lock().unwrap().get(&path).cloned().unwrap_or(path);
         let files = self.fixture.files.lock().unwrap();
         Ok(Attrs {
             id,
@@ -414,6 +448,9 @@ impl russh_sftp::server::Handler for Fs {
         })
     }
     async fn lstat(&mut self, id: u32, path: String) -> std::result::Result<Attrs, StatusCode> {
+        if self.fixture.links.lock().unwrap().contains_key(&path) {
+            return Ok(Attrs { id, attrs: FileAttributes { permissions: Some(0o120777), ..Default::default() } });
+        }
         self.stat(id, path).await
     }
     async fn fstat(
@@ -426,7 +463,7 @@ impl russh_sftp::server::Handler for Fs {
     async fn realpath(&mut self, id: u32, path: String) -> std::result::Result<Name, StatusCode> {
         Ok(Name {
             id,
-            files: vec![File::dummy(path)],
+            files: vec![File::dummy(self.fixture.links.lock().unwrap().get(&path).cloned().unwrap_or(path))],
         })
     }
     async fn opendir(&mut self, id: u32, path: String) -> std::result::Result<Handle, StatusCode> {
@@ -475,17 +512,28 @@ impl russh_sftp::server::Handler for Fs {
         from: String,
         to: String,
     ) -> std::result::Result<Status, StatusCode> {
-        let mut files = self.fixture.files.lock().unwrap();
-        if files.contains_key(&to) {
+        if self.fixture.files.lock().unwrap().contains_key(&to) {
             return Err(StatusCode::Failure);
         }
-        let data = files.remove(&from).ok_or(StatusCode::NoSuchFile)?;
-        let mut times = self.fixture.times.lock().unwrap();
-        if let Some(mtime) = times.remove(&from) {
-            times.insert(to.clone(), mtime);
-        }
-        files.insert(to, data);
+        self.renamed(&from, to)?;
         Ok(ok(id))
+    }
+    async fn extended(
+        &mut self,
+        id: u32,
+        request: String,
+        data: Vec<u8>,
+    ) -> std::result::Result<russh_sftp::protocol::Packet, StatusCode> {
+        assert_eq!(request, "posix-rename@openssh.com");
+        // Two strings, each after its length.
+        let string = |at: usize| {
+            let length = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+            String::from_utf8(data[at + 4..at + 4 + length].to_vec()).unwrap()
+        };
+        let from = string(0);
+        let to = string(4 + from.len());
+        self.renamed(&from, to)?;
+        Ok(russh_sftp::protocol::Packet::Status(ok(id)))
     }
     async fn setstat(
         &mut self,
@@ -521,6 +569,77 @@ impl russh_sftp::server::Handler for Fs {
         files.remove(&path).ok_or(StatusCode::NoSuchFile)?;
         Ok(ok(id))
     }
+}
+
+/// Replacing a file: in one step where the server can, else by two renames.
+async fn replaces_files(fixture: &Fixture, session: &Session, connection: &Connection, job: &mut Job) {
+    let staged = |text: &[u8]| {
+        let mut stage = NamedTempFile::new().unwrap();
+        stage.write_all(text).unwrap();
+        stage
+    };
+    let text = |path: &str| fixture.files.lock().unwrap().get(path).cloned().flatten().map(|b| String::from_utf8(b).unwrap());
+    let nothing_left = || !fixture.files.lock().unwrap().keys().any(|p| p.contains(".xcmd-"));
+    async fn revision_of(session: &Session, path: &str) -> String {
+        match read_file(session, 2, path, 0, 0, None).await.unwrap() {
+            Response::Data { revision, .. } => revision,
+            _ => panic!("Expected Data"),
+        }
+    }
+    fixture.posix_rename.store(true, Ordering::Relaxed);
+    let known = Connection { host_key: session.connection.host_key.clone(), ..connection.clone() };
+    let posix = connect("server", &known, job).await.unwrap();
+    fixture.posix_rename.store(false, Ordering::Relaxed);
+    for (session, one_step) in [(&posix, true), (session, false)] {
+        fixture.files.lock().unwrap().insert("/doc".into(), Some(b"old".to_vec()));
+        fixture.modes.lock().unwrap().insert("/doc".into(), 0o640);
+        let revision = revision_of(session, "/doc").await;
+        replace(session, "/doc", &revision, &mut staged(b"new"), Some(1_600_000_000), job).await.unwrap();
+        assert_eq!(text("/doc").as_deref(), Some("new"), "one step: {one_step}");
+        assert_eq!(fixture.modes.lock().unwrap().get("/doc"), Some(&0o640), "permissions are kept");
+        assert_eq!(fixture.times.lock().unwrap().get("/doc"), Some(&1_600_000_000));
+        assert!(nothing_left());
+
+        // The revision is of the file before: refused, and left as it is.
+        let failure = replace(session, "/doc", &revision, &mut staged(b"late"), None, job).await.unwrap_err();
+        assert_eq!(failure.code, "changed");
+        assert_eq!(text("/doc").as_deref(), Some("new"));
+        assert!(nothing_left());
+
+        // Through a link: the link stays, the file it leads to is replaced.
+        fixture.links.lock().unwrap().insert("/link".into(), "/doc".into());
+        let through = fixture.files.lock().unwrap()["/doc"].clone();
+        fixture.files.lock().unwrap().insert("/link".into(), through);
+        let attrs = session.sftp.metadata("/link").await.unwrap();
+        let revision = self::revision(&session.connection, "/link", &attrs).unwrap();
+        replace(session, "/link", &revision, &mut staged(b"linked"), None, job).await.unwrap();
+        assert_eq!(text("/doc").as_deref(), Some("linked"));
+        assert!(fixture.links.lock().unwrap().contains_key("/link"));
+        fixture.links.lock().unwrap().clear();
+        fixture.files.lock().unwrap().remove("/link");
+
+        // The last rename fails: the old file is there as before.
+        let revision = revision_of(session, "/doc").await;
+        *fixture.refuse_rename_to.lock().unwrap() = Some("/doc".into());
+        replace(session, "/doc", &revision, &mut staged(b"never"), None, job).await.unwrap_err();
+        assert!(fixture.refuse_rename_to.lock().unwrap().is_none());
+        assert_eq!(text("/doc").as_deref(), Some("linked"));
+        assert_eq!(fixture.modes.lock().unwrap().get("/doc"), Some(&0o640));
+        assert!(nothing_left());
+    }
+    // Through the protocol: begin with a revision, a chunk, commit.
+    let clients = Clients::default();
+    *clients.slot("server").await.lock().await = Some(posix);
+    let revision = match clients.slot("server").await.lock().await.as_ref() {
+        Some(session) => revision_of(session, "/doc").await,
+        None => unreachable!(),
+    };
+    let writes = Writes::default();
+    stage_write(&writes, 70, "/server/doc".into(), 4, Some(revision), None).unwrap();
+    stage_chunk(&writes, 70, 0, "ZG9uZQ==").unwrap();
+    handle(Request::WriteCommit { id: 70 }, &clients, &writes, job).await.unwrap();
+    assert_eq!(text("/doc").as_deref(), Some("done"));
+    fixture.files.lock().unwrap().remove("/doc");
 }
 
 #[test]
@@ -847,6 +966,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
                 .code,
             code::EXISTS
         );
+        replaces_files(&fixture, &session, &connection, &mut job).await;
         copy_tree(&session.sftp, "/upload".into(), "/copy".into(), &job)
             .await
             .unwrap();

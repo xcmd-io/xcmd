@@ -1836,14 +1836,22 @@ This uses the same loopback fixture with credential-free test authentication.
 The plugin supports browsing, the internal viewer, folder creation, rename,
 permanent recursive deletion, and copies/moves within one connection.
 Copies to/from local files and other plugins use staged transfers. Uploads
-use a temporary remote file followed by a non-overwriting SFTP rename;
-existing destinations are not overwritten. Failed directory operations may
+use a temporary remote file followed by a non-overwriting SFTP rename.
+Failed directory operations may
 leave completed items. Cross-connection copies within SFTP currently need
 an intermediate local folder.
 
-SFTP v3 has no atomic compare-and-replace/delete operation, so overwriting a
-particular revision, editing existing files in place, and cross-plugin moves
-from SFTP are not supported. Range reads check file size and modification
+Files edited with `F4`, and files that Extract overwrites, are replaced only
+if they are still as they were read. The new file is uploaded next to the old
+one, gets its permissions (and its owner and group where the server allows
+it), and takes its place in one step on servers with OpenSSH's `posix-rename`;
+on others the old file is moved aside first, and put back if that fails. A
+symbolic link stays, and the file it leads to is replaced. SFTP can't check
+and replace in one step: with `posix-rename`, a change that someone else makes
+in the moment between the two is lost.
+
+SFTP v3 has no conditional delete either, so cross-plugin moves from SFTP are
+not supported. Range reads check file size and modification
 time before and after reading; SFTP's seconds-resolution metadata cannot
 detect a same-size rewrite that preserves that timestamp. Terminal support
 for remote plugins remains disabled.

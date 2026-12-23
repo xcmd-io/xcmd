@@ -679,6 +679,9 @@ pub struct StagedWrite {
     path: String,
     size: u64,
     offset: u64,
+    /// The file there must have this revision and is replaced; None: a
+    /// new file.
+    revision: Option<String>,
     mtime: Option<i64>,
     file: NamedTempFile,
 }
@@ -691,11 +694,8 @@ pub fn stage_write(
     revision: Option<String>,
     mtime: Option<i64>,
 ) -> Result<()> {
-    if revision.is_some() {
-        return Err(Failure::new(
-            code::UNSUPPORTED,
-            "SFTP cannot atomically replace a specific revision; save to a new filename instead",
-        ));
+    if revision.as_deref() == Some("") {
+        return Err(Failure::new(code::INVALID_PATH, "A revision must not be empty"));
     }
     split(&normalize(&path, None)?)?;
     let mut writes = writes.lock().unwrap();
@@ -711,6 +711,7 @@ pub fn stage_write(
             path,
             size,
             offset: 0,
+            revision,
             mtime,
             file: NamedTempFile::new()?,
         },
@@ -830,6 +831,50 @@ async fn set_times(sftp: &SftpSession, path: &str, mtime: i64) -> Result<()> {
     Ok(())
 }
 
+/// Where an upload to `path` goes first (`kind` "upload"), or the file it
+/// replaces is kept meanwhile ("old"): next to it, with the unique name of
+/// `stage`.
+fn beside(path: &str, stage: &NamedTempFile, kind: &str) -> Result<String> {
+    let (dir, _) = path
+        .rsplit_once('/')
+        .ok_or_else(|| Failure::new(code::INVALID_PATH, "Invalid destination"))?;
+    let token = stage
+        .path()
+        .file_name()
+        .ok_or_else(|| Failure::new("io", "Temporary filename unavailable"))?
+        .to_string_lossy();
+    Ok(format!("{dir}/.xcmd-{kind}-{token}"))
+}
+
+/// Writes `stage` into the new file `target` of the server.
+async fn send_staged(mut target: russh_sftp::client::fs::File, stage: &mut NamedTempFile, job: &Job) -> Result<()> {
+    stage.seek(SeekFrom::Start(0))?;
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        job.check()?;
+        let n = stage.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        target.write_all(&buffer[..n]).await?;
+    }
+    target.shutdown().await?;
+    job.check()
+}
+
+/// `result` of an upload to `temporary`, which is removed if it failed.
+async fn cleaned_up(sftp: &SftpSession, temporary: &str, result: Result<()>) -> Result<()> {
+    if let Err(failure) = &result {
+        if let Err(error) = sftp.remove_file(temporary).await {
+            return Err(Failure::new(
+                "sftp",
+                format!("{}; temporary file {temporary} could not be removed: {error}", failure.message),
+            ));
+        }
+    }
+    result
+}
+
 /// Uploads a new file; `mtime` (Unix seconds) is applied best effort.
 async fn upload(
     sftp: &SftpSession,
@@ -839,59 +884,139 @@ async fn upload(
     job: &Job,
 ) -> Result<()> {
     if exists(sftp, path).await? {
-        return Err(Failure::new(
-            code::EXISTS,
-            "Destination already exists; SFTP uploads must use a new filename",
-        ));
+        return Err(Failure::new(code::EXISTS, "Destination already exists"));
     }
-    let (dir, _) = path
-        .rsplit_once('/')
-        .ok_or_else(|| Failure::new(code::INVALID_PATH, "Invalid destination"))?;
-    let token = stage
-        .path()
-        .file_name()
-        .ok_or_else(|| Failure::new("io", "Temporary filename unavailable"))?
-        .to_string_lossy();
-    let temporary = format!("{dir}/.xcmd-upload-{token}");
-    let mut target = sftp
+    let temporary = beside(path, stage, "upload")?;
+    let target = sftp
         .open_with_flags(
             &temporary,
             OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
         )
         .await?;
     let result = async {
-        stage.seek(SeekFrom::Start(0))?;
-        let mut buffer = vec![0u8; 64 * 1024];
-        loop {
-            job.check()?;
-            let n = stage.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            target.write_all(&buffer[..n]).await?;
-        }
-        target.shutdown().await?;
-        job.check()?;
+        send_staged(target, stage, job).await?;
         if let Some(mtime) = mtime {
             // The bytes matter more than their date: a server that refuses
             // the time still gets the file. The rename keeps the time.
             let _ = set_times(sftp, &temporary, mtime).await;
         }
         // Standard SFTP v3 rename fails if the destination exists. Never use
-        // OpenSSH's posix-rename extension, which would overwrite it.
+        // OpenSSH's posix-rename extension here, which would overwrite it.
         sftp.rename(&temporary, path).await?;
         Ok(())
     }
     .await;
-    if result.is_err() {
-        if let Err(error) = sftp.remove_file(&temporary).await {
-            return Err(Failure::new(
-                "sftp",
-                format!("Upload failed; temporary file {temporary} could not be removed: {error}"),
-            ));
+    cleaned_up(sftp, &temporary, result).await
+}
+
+/// Replaces file `path` if it still has revision `expected`, keeping its
+/// permissions, and its owner and group where the server allows it.
+///
+/// SFTP can't compare and replace in one step, so the file is checked right
+/// before: a change made in between (about one round trip) is lost. Where
+/// the server can't replace a file in one step either, the old file is moved
+/// aside, checked there, and put back if anything fails.
+async fn replace(
+    session: &Session,
+    path: &str,
+    expected: &str,
+    stage: &mut NamedTempFile,
+    mtime: Option<i64>,
+    job: &Job,
+) -> Result<()> {
+    let sftp = &session.sftp;
+    let changed = || Failure::new("changed", "The file changed on the server; it was not replaced");
+    let unchanged = |attrs: &FileAttributes| Ok::<_, Failure>(revision(&session.connection, path, attrs)? == expected);
+    // A link stays, and the file it leads to is replaced.
+    let target: String = if sftp.symlink_metadata(path).await?.is_symlink() {
+        sftp.canonicalize(path).await?.to_string()
+    } else {
+        path.to_owned()
+    };
+    let old = sftp.metadata(&target).await?;
+    if !old.is_regular() {
+        return Err(Failure::new(code::UNSUPPORTED, "Only regular SFTP files can be replaced"));
+    }
+    if !unchanged(&old)? {
+        return Err(changed());
+    }
+    let temporary = beside(&target, stage, "upload")?;
+    // Nobody else reads it before it has the old file's permissions.
+    let private = FileAttributes { permissions: Some(0o600), ..FileAttributes::empty() };
+    let file = sftp
+        .open_with_flags_and_attributes(
+            &temporary,
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+            private,
+        )
+        .await?;
+    let result = async {
+        send_staged(file, stage, job).await?;
+        keep_attributes(sftp, &temporary, &old).await?;
+        if let Some(mtime) = mtime {
+            let _ = set_times(sftp, &temporary, mtime).await;
+        }
+        if !unchanged(&sftp.metadata(&target).await?)? {
+            return Err(changed());
+        }
+        job.check()?;
+        if sftp.posix_rename(&temporary, &target).await? {
+            return Ok(());
+        }
+        // Without that extension: two renames, neither of which overwrites.
+        let aside = beside(&target, stage, "old")?;
+        sftp.rename(&target, &aside).await?;
+        let swapped = async {
+            if !unchanged(&sftp.metadata(&aside).await?)? {
+                return Err(changed());
+            }
+            sftp.rename(&temporary, &target).await?;
+            Ok(())
+        }
+        .await;
+        if let Err(failure) = swapped {
+            return Err(match sftp.rename(&aside, &target).await {
+                Ok(()) => failure,
+                Err(error) => Failure::new(
+                    "sftp",
+                    format!("{}; the file is now at {aside} and could not be renamed back: {error}", failure.message),
+                ),
+            });
+        }
+        // The file is replaced: a leftover isn't a reason to say it failed.
+        let _ = sftp.remove_file(&aside).await;
+        Ok(())
+    }
+    .await;
+    cleaned_up(sftp, &temporary, result).await
+}
+
+/// Gives `path`, a new file, the owner, group and permissions of the file
+/// it replaces (`old`). The owner and group are kept if the server allows
+/// it; permissions that can't be are an error.
+async fn keep_attributes(sftp: &SftpSession, path: &str, old: &FileAttributes) -> Result<()> {
+    let new = sftp.metadata(path).await?;
+    let mut owned = (new.uid, new.gid) == (old.uid, old.gid);
+    if let (false, Some(uid), Some(gid)) = (owned, old.uid, old.gid) {
+        let give = |uid| FileAttributes { uid: Some(uid), gid: Some(gid), ..FileAttributes::empty() };
+        owned = sftp.set_metadata(path, give(uid)).await.is_ok();
+        if let (false, Some(own)) = (owned, new.uid.filter(|_| new.gid != old.gid)) {
+            // Only root gives files away; the group alone may still do.
+            let _ = sftp.set_metadata(path, give(own)).await;
         }
     }
-    result
+    let Some(mode) = old.permissions else { return Ok(()) };
+    // Another owner's set-user-ID and set-group-ID bits don't carry over.
+    let mode = mode & if owned { 0o7777 } else { 0o1777 };
+    let set = FileAttributes { permissions: Some(mode), ..FileAttributes::empty() };
+    let result = sftp.set_metadata(path, set).await;
+    // Servers without Unix permissions may refuse, and show the same ones.
+    let kept = sftp.metadata(path).await?.permissions.is_none_or(|now| now & 0o777 == mode & 0o777);
+    match result {
+        _ if kept => Ok(()),
+        Err(error) => Err(Failure::new("sftp", format!("The file's permissions could not be kept: {error}"))),
+        Ok(()) => Err(Failure::new("sftp", "The file's permissions could not be kept")),
+    }
 }
 
 async fn delete_tree(sftp: &SftpSession, path: String, job: &Job) -> Result<()> {
@@ -1399,7 +1524,10 @@ pub async fn handle(
                         "Write transaction is incomplete",
                     ));
                 }
-                upload(sftp, &remote, &mut stage.file, stage.mtime, job).await?;
+                match &stage.revision {
+                    Some(revision) => replace(session, &remote, revision, &mut stage.file, stage.mtime, job).await?,
+                    None => upload(sftp, &remote, &mut stage.file, stage.mtime, job).await?,
+                }
                 done(id, None, None);
             }
             Request::RemoveEmptyDir { .. } => {
@@ -1794,14 +1922,14 @@ mod tests {
     }
 
     #[test]
-    fn staged_writes_reject_overwrite_bad_offsets_and_excess_data() {
+    fn staged_writes_reject_empty_revisions_bad_offsets_and_excess_data() {
         let writes = Writes::default();
         assert!(stage_write(
             &writes,
             1,
             "/server/file".into(),
             1,
-            Some("revision".into()),
+            Some(String::new()),
             None
         )
         .is_err());
