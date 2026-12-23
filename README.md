@@ -1925,8 +1925,9 @@ then cross the network unencrypted. Sign-in is Basic or Digest, as the
 server asks; a password is asked for when it wants one, and **Save and
 connect** keeps it in the OS credential store.
 
-Files are viewed and copied in ranges, and written back only while they
-are as they were read (the server compares their ETag, `If-Match`; a new
+Files are viewed and copied in ranges (a listing or read whose connection
+drops is asked again once), and written back only while they are as they
+were read (the server compares their ETag, `If-Match`; a new
 file is made only where there is none, `If-None-Match`). Copies and moves
 within a connection happen on the server (`COPY`, `MOVE`), and folders are
 deleted in one request. Modification times are kept where the server takes

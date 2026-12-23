@@ -270,6 +270,13 @@ impl Inner {
                     if matches!(&body, Body::File(_, _, cancel) if cancel.load(Ordering::Relaxed)) {
                         return Err(Failure::cancelled());
                     }
+                    // A dropped connection (a server's idle timeout, a
+                    // network change): asked again once, where asking again
+                    // can't do anything twice.
+                    let again = matches!(method, "PROPFIND" | "GET" | "HEAD") && attempt == 0 && error.kind() != ureq::ErrorKind::Dns && error.kind() != ureq::ErrorKind::InvalidUrl;
+                    if again {
+                        continue;
+                    }
                     return Err(transport(error, what));
                 }
             };

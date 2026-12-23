@@ -34,6 +34,8 @@ struct State {
 struct Server {
     state: Arc<Mutex<State>>,
     digest: bool,
+    /// The next request's connection is closed without an answer.
+    drop_next: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn md5(text: &str) -> String {
@@ -120,6 +122,9 @@ impl Server {
     }
 
     fn handle(&self, request: Request, stream: &mut TcpStream) {
+        if self.drop_next.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         self.state.lock().unwrap().requests.push(format!("{} {}", request.method, request.path));
         if !self.authorized(&request) {
             let challenge = if self.digest { "Digest realm=\"test\", qop=\"auth\", nonce=\"n0nce\", algorithm=MD5".to_owned() } else { "Basic realm=\"test\"".to_owned() };
@@ -253,7 +258,7 @@ fn start(digest: bool) -> (Server, Config) {
     state.files.insert("/docs".into(), Node { dir: true, bytes: Vec::new(), etag: 0, mtime: 1_600_000_000 });
     state.files.insert("/R&D notes.txt".into(), Node { dir: false, bytes: b"0123456789".to_vec(), etag: 1, mtime: 1_700_000_000 });
     state.next = 1;
-    let server = Server { state: Arc::new(Mutex::new(state)), digest };
+    let server = Server { state: Arc::new(Mutex::new(state)), digest, drop_next: Default::default() };
     let serving = server.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -343,4 +348,19 @@ async fn times_are_set_after_an_upload_where_x_oc_mtime_is_not_taken() {
     dav.write("/t.txt", staged(b"t"), 1, &Expect::Absent, Some(1_222_333_444), &Job::detached(1).0).await.unwrap();
     assert_eq!(server.state.lock().unwrap().files["/t.txt"].mtime, 1_222_333_444);
     assert!(server.state.lock().unwrap().requests.iter().any(|r| r.starts_with("PROPPATCH")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_connection_is_asked_again_where_that_is_safe() {
+    let (server, config) = start(false);
+    let dav = Backend_.connect(&config, Some("secret")).await.unwrap();
+    server.drop_next.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(dav.list("/", &Job::detached(1).0).await.unwrap().len(), 2);
+    server.drop_next.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(dav.read("/R&D notes.txt", 0, 4, None).await.unwrap().1, b"0123");
+    // An upload isn't sent twice: the error is shown.
+    server.drop_next.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (meta, _) = dav.read("/R&D notes.txt", 0, 0, None).await.unwrap();
+    server.drop_next.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(dav.write("/R&D notes.txt", staged(b"x"), 1, &Expect::Revision(meta.revision), None, &Job::detached(1).0).await.unwrap_err().code, "io");
 }
