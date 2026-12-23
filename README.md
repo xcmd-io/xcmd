@@ -253,7 +253,7 @@ that can't be read are counted with the folders that couldn't.
 **Find**:
 
 * **Files** and **Folders**: what to find (at least one of them);
-* **In archives**: ZIP, 7z, RAR, TAR, GZ, XZ, BZ2 and ZST files found are searched too, as folders. Each
+* **In archives**: ZIP, 7z, RAR, TAR, GZ, XZ, BZ2 and ZST files and ISO images found are searched too, as folders. Each
   is read by its provider, as when you open it with `Ctrl+PgDn`, so this
   works with any plugin that can read files. Archives inside archives
   aren't opened;
@@ -2201,7 +2201,7 @@ Normal), and keep their modification times too.
 `Alt+F9` (or **Extract archives…** in the command palette) extracts the
 selected archives, or the one under the cursor, into the other panel's
 folder. Any archive that opens with Enter can be extracted: ZIP, TAR,
-TAR.GZ, TAR.XZ, TAR.BZ2, TAR.ZST, GZ, XZ, BZ2, ZST, 7z and RAR, and archives inside other archives.
+TAR.GZ, TAR.XZ, TAR.BZ2, TAR.ZST, GZ, XZ, BZ2, ZST, 7z, RAR and ISO, and archives inside other archives.
 Selected folders are left out. Its window asks for the folder and one more
 thing, which it remembers for next time:
 
@@ -2264,6 +2264,23 @@ are therefore read-only. Rewrites check both metadata and decoded contents
 before publication. They may require substantial temporary disk space and
 are limited to 10,000 entries. Decoder workspace and dictionary limits are
 256 MiB; archive and member comments are limited to 16 MiB when editing.
+
+### Disc images (ISO)
+
+Enter or `Ctrl+PgDn` on an `.iso` file opens it as a folder, read-only:
+copy, view and extract its files, or search it with Find Files. The
+provider reads UDF (1.02 to 2.60, including the metadata partitions of
+Blu-ray discs) where an image has it, as DVD, Blu-ray and Windows install
+images do; otherwise ISO 9660 with Rock Ridge names, permissions and times,
+then Joliet names, then plain ISO 9660 names (without their `;1`). Files
+larger than 4 GB, in several extents, are read whole. Opening an image reads
+only its directories; a file's bytes are read where they are, also when the
+image is on S3 or SFTP or inside another archive.
+
+Not read: symbolic links and device files (listed, but not opened), hard
+disk images (`.img`, `.vhd`), packet-written discs (UDF virtual
+partitions), and HFS hybrid parts of Mac discs. Images are recognized by
+their `.iso` extension.
 
 ### TAR and compressed streams
 
@@ -2407,6 +2424,7 @@ crates/
   xcmd-plugin-xz     XZ provider
   xcmd-plugin-bz2    bzip2 provider
   xcmd-plugin-zst    Zstandard provider
+  xcmd-plugin-iso    ISO 9660 and UDF disc image provider (read-only)
   xcmd               the egui/eframe application
 docs/                website and documentation
 assets/              application icon: icon.svg (source), icon-small.svg (16–32 px),

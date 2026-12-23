@@ -37,6 +37,7 @@ fn provider_fixture() {
         "xz" => xcmd_plugin_xz::run(snapshot),
         "bz2" => xcmd_plugin_bz2::run(snapshot),
         "zst" => xcmd_plugin_zst::run(snapshot),
+        "iso" => xcmd_plugin_iso::run(snapshot),
         "7z" => xcmd_plugin_7z::run(snapshot),
         "rar" => xcmd_plugin_rar::run(snapshot),
         other => panic!("no provider {other:?}"),
@@ -252,4 +253,36 @@ fn provider_xz_mounts_from_gzip_ranges() {
     let mut data = [0; 5];
     file.read_at(0, &mut data).unwrap();
     assert_eq!(&data, b"hello");
+}
+
+#[test]
+fn provider_iso_reads_a_udf_image_inside_a_7z() {
+    let mut iso = Vec::new();
+    std::io::Read::read_to_end(
+        &mut flate2::read::GzDecoder::new(
+            &include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../xcmd-plugin-iso/tests/fixtures/udf.iso.gz"))[..],
+        ),
+        &mut iso,
+    )
+    .unwrap();
+    let mut archive = Vec::new();
+    {
+        let mut writer = sevenz_rust2::ArchiveWriter::new(std::io::Cursor::new(&mut archive)).unwrap();
+        let mut entry = sevenz_rust2::ArchiveEntry::new_file("disc.iso");
+        entry.size = iso.len() as u64;
+        writer.push_archive_entry(entry, Some(&iso[..])).unwrap();
+        writer.finish().unwrap();
+    }
+    let mut snapshot = tempfile::NamedTempFile::new().unwrap();
+    snapshot.write_all(&archive).unwrap();
+    let parent = Arc::new(PluginHost::spawn_with_snapshot(provider("7z"), snapshot, Arc::new(|| {})).unwrap());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let source = PluginFile::open(parent, "/disc.iso".into(), cancelled.clone()).unwrap();
+    let mut command = provider("iso");
+    command.env("XCMD_CONTAINER_NAME", "disc.iso");
+    let child = Arc::new(PluginHost::spawn_with_ranges(command, source, cancelled, Arc::new(|| {})).unwrap());
+    let mut file = PluginFile::open(child, "/sources/install.bin".into(), Arc::new(AtomicBool::new(false))).unwrap();
+    let mut data = [0; 4];
+    file.read_at(14, &mut data).unwrap();
+    assert_eq!(data, [98, 105, 112, 119]);
 }

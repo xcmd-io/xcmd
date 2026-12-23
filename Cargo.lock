@@ -8989,6 +8989,7 @@ dependencies = [
  "xcmd-plugin-7z",
  "xcmd-plugin-bz2",
  "xcmd-plugin-gz",
+ "xcmd-plugin-iso",
  "xcmd-plugin-local",
  "xcmd-plugin-rar",
  "xcmd-plugin-tar",
@@ -9095,6 +9096,17 @@ dependencies = [
  "xcmd-container",
  "xcmd-core",
  "xcmd-plugin-tar",
+ "xcmd-protocol",
+]
+
+[[package]]
+name = "xcmd-plugin-iso"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "tempfile",
+ "xcmd-container",
+ "xcmd-core",
  "xcmd-protocol",
 ]
 
