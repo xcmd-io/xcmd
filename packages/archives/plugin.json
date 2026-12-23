@@ -2,7 +2,7 @@
   "manifest": 1,
   "id": "archives",
   "name": "Archives",
-  "description": "Browse, edit and create ZIP, TAR, gzip, XZ, 7z and RAR archives",
+  "description": "Browse, edit and create ZIP, TAR, gzip, XZ, bzip2, Zstandard, 7z and RAR archives",
   "contributes": [
     {
       "type": "executable",
@@ -139,6 +139,99 @@
         ],
         "one_file": [
           "xz"
+        ]
+      }
+    },
+    {
+      "type": "executable",
+      "id": "bz2",
+      "path": "bin/xcmd-plugin-bz2",
+      "roles": [
+        "container"
+      ],
+      "name": "bzip2 stream",
+      "match": {
+        "extensions": [
+          "bz2",
+          "tbz2",
+          "tbz"
+        ],
+        "signatures": [
+          {
+            "bytes": "425a6839314159265359"
+          },
+          {
+            "bytes": "425a6831314159265359"
+          },
+          {
+            "bytes": "425a6832314159265359"
+          },
+          {
+            "bytes": "425a6833314159265359"
+          },
+          {
+            "bytes": "425a6834314159265359"
+          },
+          {
+            "bytes": "425a6835314159265359"
+          },
+          {
+            "bytes": "425a6836314159265359"
+          },
+          {
+            "bytes": "425a6837314159265359"
+          },
+          {
+            "bytes": "425a6838314159265359"
+          }
+        ]
+      },
+      "create": {
+        "extensions": [
+          "tar.bz2",
+          "bz2"
+        ],
+        "levels": [
+          "fast",
+          "normal",
+          "best"
+        ],
+        "one_file": [
+          "bz2"
+        ]
+      }
+    },
+    {
+      "type": "executable",
+      "id": "zst",
+      "path": "bin/xcmd-plugin-zst",
+      "roles": [
+        "container"
+      ],
+      "name": "Zstandard stream",
+      "match": {
+        "extensions": [
+          "zst",
+          "tzst"
+        ],
+        "signatures": [
+          {
+            "bytes": "28b52ffd"
+          }
+        ]
+      },
+      "create": {
+        "extensions": [
+          "tar.zst",
+          "zst"
+        ],
+        "levels": [
+          "fast",
+          "normal",
+          "best"
+        ],
+        "one_file": [
+          "zst"
         ]
       }
     },

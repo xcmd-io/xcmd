@@ -253,7 +253,7 @@ that can't be read are counted with the folders that couldn't.
 **Find**:
 
 * **Files** and **Folders**: what to find (at least one of them);
-* **In archives**: ZIP, 7z, RAR, TAR, GZ and XZ files found are searched too, as folders. Each
+* **In archives**: ZIP, 7z, RAR, TAR, GZ, XZ, BZ2 and ZST files found are searched too, as folders. Each
   is read by its provider, as when you open it with `Ctrl+PgDn`, so this
   works with any plugin that can read files. Archives inside archives
   aren't opened;
@@ -417,7 +417,7 @@ without a byte order mark) or Windows-1252, and anything else as hex. A
 mode you pick stays for the files of the same kind that follow. `W` wraps
 long lines.
 
-A compressed stream (gzip, xz: whatever an archive plugin opens that holds
+A compressed stream (gzip, xz, bzip2, zstd: whatever an archive plugin opens that holds
 one file), recognized by its first bytes whatever its name, shows what it
 holds: decompressed by that plugin, at most 256 MB of it, and then shown
 as text or a picture as any file would be. The status bar says so, in
@@ -1001,7 +1001,7 @@ the Attributes or Permissions tab.
   object onto itself (all but tags), which changes its Last modified and
   keeps the old version in a versioned bucket. Everything else is applied
   at once, and **`Ctrl+Z`** puts back what the last change replaced.
-* **Inside archives:** ZIP, 7z and TAR (also `.tar.gz`, `.tar.xz`…) show and
+* **Inside archives:** ZIP, 7z and TAR (also `.tar.gz`, `.tar.xz`, `.tar.bz2`, `.tar.zst`…) show and
   change each entry's Modified, and Permissions and Hidden where the format
   stores them; the archive is rewritten once and written back, as for any
   other change inside it. RAR entries are shown only.
@@ -1177,7 +1177,13 @@ The local plugin offers the drives on Windows (`C:\` *Windows*,
 folder and mounted volumes. The S3 plugin offers AWS profiles, and SFTP
 offers saved connections. Click the name of the **Drives**, **AWS S3**, or
 **SFTP** node (or press `Enter` on it) to open that plugin's root, even when
-its list is empty. `Alt+F1` and
+its list is empty.
+
+Each place has the icon of what it is: a drive, a USB stick, a network
+drive, a disc, the home folder, a server (a saved connection) or an AWS
+profile. A bookmark is a folder, unless it is of one of these places.
+
+`Alt+F1` and
 `Alt+F2` open the menu of the left and right panel under the path's icon, as
 in Total Commander.
 These roots use the empty path; their tabs show the same names and icons as
@@ -2065,8 +2071,8 @@ Local archives are read in place: ZIP, TAR, 7z and RAR providers read only
 their index (the ZIP central directory, or the TAR, 7z and RAR headers) and
 then the requested entries, so opening does not copy the archive. If the file
 changes on disk while it is open, further reads fail and it has to be opened
-again. GZ and XZ streams have no index of their contents, so opening one
-(including a `.tar.gz` or `.tar.xz`) decompresses it into a temporary file.
+again. GZ, XZ, BZ2 and ZST streams have no index of their contents, so opening one
+(including a `.tar.gz`, `.tar.xz`, `.tar.bz2` or `.tar.zst`) decompresses it into a temporary file.
 For plugin sources such as S3, browsing
 reads revision-pinned ranges for the archive index and requested entries rather
 than downloading the entire archive. Reads use up to 256 KiB blocks and opening
@@ -2105,8 +2111,8 @@ selected items, or the one under the cursor, into a new archive in the
 other panel's folder. Its window asks for the folder and the archive's
 name: a folder's name, a file's name without its extension, or for several
 items the name of the folder they are in. **Format** offers the kinds of
-archive the plugins can make: ZIP, TAR, TAR.GZ and TAR.XZ, and for a single
-file also GZ and XZ, which hold just that file and keep its whole name
+archive the plugins can make: ZIP, TAR, TAR.GZ, TAR.XZ, TAR.BZ2 and TAR.ZST,
+and for a single file also GZ, XZ, BZ2 and ZST, which hold just that file and keep its whole name
 (`notes.txt.gz`). Choosing a format changes the name's extension, and typing
 an extension chooses the format. The formats are what the plugins say they
 can make: the first time, the window asks them, which takes a moment, and
@@ -2195,7 +2201,7 @@ Normal), and keep their modification times too.
 `Alt+F9` (or **Extract archives…** in the command palette) extracts the
 selected archives, or the one under the cursor, into the other panel's
 folder. Any archive that opens with Enter can be extracted: ZIP, TAR,
-TAR.GZ, TAR.XZ, GZ, XZ, 7z and RAR, and archives inside other archives.
+TAR.GZ, TAR.XZ, TAR.BZ2, TAR.ZST, GZ, XZ, BZ2, ZST, 7z and RAR, and archives inside other archives.
 Selected folders are left out. Its window asks for the folder and one more
 thing, which it remembers for next time:
 
@@ -2256,10 +2262,11 @@ are limited to 10,000 entries. Decoder workspace and dictionary limits are
 
 ### TAR and compressed streams
 
-`Ctrl+PgDn` also opens TAR, GZ and XZ files with the bundled TAR, gzip and
-XZ providers. TAR.GZ/TGZ and TAR.XZ/TXZ open directly at the TAR contents;
+`Ctrl+PgDn` also opens TAR, GZ, XZ, BZ2 and ZST files with the TAR, gzip,
+XZ, bzip2 and Zstandard providers. TAR.GZ/TGZ, TAR.XZ/TXZ, TAR.BZ2/TBZ2/TBZ
+and TAR.ZST/TZST open directly at the TAR contents;
 the TAR implementation is shared with the standalone TAR provider. A
-single-file GZ or XZ stream shows one file named after the compressed file
+single-file GZ, XZ, BZ2 or ZST stream shows one file named after the compressed file
 without its extension. Its contents can be replaced, but it cannot contain
 additional files or folders.
 
@@ -2275,7 +2282,10 @@ TAR entries with extended metadata are preserved; some changes to those
 entries are rejected when their metadata cannot safely be updated. TARs
 containing hard links cannot be rewritten; sparse entries, global PAX metadata,
 and extended metadata over 1 MiB cannot be opened. XZ decoding is limited to
-512 MiB of decoder memory per block. Symbolic
+512 MiB of decoder memory per block, and Zstandard to windows of 2 GiB
+(`zstd --long=31`). Several bzip2 streams one after another (as pbzip2 and
+lbzip2 write them) and several Zstandard frames read as one file; such a
+file is rewritten as a single stream. Symbolic
 links are preserved but cannot be read as files. Concatenated gzip members and
 gzip streams with special header fields can be read but not rewritten. Errors
 in preparing these unsupported edits leave the original archive unchanged;
@@ -2307,7 +2317,7 @@ terminal's ``Ctrl+` `` and `Ctrl+O`, which use Control there too. Settings →
 | `F6`                        | Move to the other panel        |
 | `Shift+F5`                  | Copy within the folder (new name) |
 | `Shift+F6`                  | Rename / move from the item's folder |
-| `Alt+F5`                    | Pack into a new archive (ZIP, TAR, TAR.GZ, TAR.XZ…) in the other panel's folder |
+| `Alt+F5`                    | Pack into a new archive (ZIP, TAR, TAR.GZ, TAR.XZ, TAR.ZST…) in the other panel's folder |
 | `Alt+Shift+F5`              | Move into an archive: pack, then delete the originals |
 | `Ctrl+Shift+F5`             | Create a symbolic link to the item in the other panel's folder |
 | `Alt+F9`                    | Extract the archives into the other panel's folder |
@@ -2390,6 +2400,8 @@ crates/
   xcmd-compressed    shared compressed-stream provider infrastructure
   xcmd-plugin-gz     gzip provider
   xcmd-plugin-xz     XZ provider
+  xcmd-plugin-bz2    bzip2 provider
+  xcmd-plugin-zst    Zstandard provider
   xcmd               the egui/eframe application
 docs/                website and documentation
 assets/              application icon: icon.svg (source), icon-small.svg (16–32 px),

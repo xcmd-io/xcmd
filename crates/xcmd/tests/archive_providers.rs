@@ -35,6 +35,8 @@ fn provider_fixture() {
         "tar" => xcmd_plugin_tar::run(snapshot),
         "gz" => xcmd_plugin_gz::run(snapshot),
         "xz" => xcmd_plugin_xz::run(snapshot),
+        "bz2" => xcmd_plugin_bz2::run(snapshot),
+        "zst" => xcmd_plugin_zst::run(snapshot),
         "7z" => xcmd_plugin_7z::run(snapshot),
         "rar" => xcmd_plugin_rar::run(snapshot),
         other => panic!("no provider {other:?}"),
@@ -189,10 +191,16 @@ fn provider_tar_and_compression_providers_read_snapshots() {
         lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(3)).unwrap();
     xz.write_all(&tar_bytes).unwrap();
     let compressed_xz = xz.finish().unwrap();
+    let mut bz2 = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+    bz2.write_all(&tar_bytes).unwrap();
+    let compressed_bz2 = bz2.finish().unwrap();
+    let compressed_zst = zstd::encode_all(&tar_bytes[..], 3).unwrap();
     for (id, name, bytes) in [
         ("tar", "test.tar", tar_bytes),
         ("gz", "test.tar.gz", compressed),
         ("xz", "test.tar.xz", compressed_xz),
+        ("bz2", "test.tar.bz2", compressed_bz2),
+        ("zst", "test.tar.zst", compressed_zst),
     ] {
         let mut snapshot = tempfile::NamedTempFile::new().unwrap();
         snapshot.write_all(&bytes).unwrap();

@@ -141,7 +141,9 @@ fn observed(key: &str) -> Option<bool> {
     OBSERVED.lock().ok()?.iter().find(|(k, _)| k == key).map(|(_, r)| *r)
 }
 /// The archive plugins xcmd comes with, by key.
-pub const BUNDLED: [&str; 6] = ["archives.7z", "archives.gz", "archives.rar", "archives.tar", "archives.xz", "archives.zip"];
+pub const BUNDLED: [&str; 8] = [
+    "archives.7z", "archives.bz2", "archives.gz", "archives.rar", "archives.tar", "archives.xz", "archives.zip", "archives.zst",
+];
 
 /// A key's contribution id (`zip` of `archives.zip`).
 fn short(key: &str) -> &str {
@@ -178,11 +180,13 @@ fn disabled() -> Vec<String> {
 pub fn bundled_name(key: &str) -> String {
     match short(key) {
         "7z" => "7z archive".into(),
+        "bz2" => "bzip2 stream".into(),
         "gz" => "Gzip stream".into(),
         "rar" => "RAR archive".into(),
         "tar" => "TAR archive".into(),
         "xz" => "XZ stream".into(),
         "zip" => "ZIP archive".into(),
+        "zst" => "Zstandard stream".into(),
         _ => key.to_owned(),
     }
 }

@@ -3806,7 +3806,7 @@ fn file_type_icon(name: &str) -> Option<FileTypeIcon> {
     let (_, ext) = split_ext(name, false);
     let ext = ext.to_ascii_lowercase();
     match ext.as_str() {
-        "7z" | "bz2" | "gz" | "rar" | "tar" | "tgz" | "txz" | "xz" => Some(Archive),
+        "7z" | "bz2" | "gz" | "rar" | "tar" | "tbz" | "tbz2" | "tgz" | "txz" | "tzst" | "xz" | "zst" => Some(Archive),
         "doc" | "docx" => Some(Word),
         "epub" | "md" | "odt" | "rtf" | "txt" => Some(Text),
         "pdf" => Some(Pdf),
@@ -3861,7 +3861,8 @@ fn file_type_color(name: &str, theme: &Theme) -> Color32 {
         "exe" | "com" | "msi" => (83, 111, 177), "dll" => (123, 104, 164),
         "db" | "sqlite" | "sqlite3" | "sql" => (49, 127, 158),
         "7z" => (125, 91, 153), "rar" => (159, 99, 151), "tar" => (165, 118, 69),
-        "gz" | "tgz" => (180, 119, 55), "xz" | "txz" => (91, 130, 157), "bz2" => (133, 134, 72),
+        "gz" | "tgz" => (180, 119, 55), "xz" | "txz" => (91, 130, 157), "bz2" | "tbz" | "tbz2" => (133, 134, 72),
+        "zst" | "tzst" => (78, 120, 120),
         _ => return theme.file_icon,
     };
     icon_contrast_color(Color32::from_rgb(color.0, color.1, color.2), theme)
