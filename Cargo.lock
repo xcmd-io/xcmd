@@ -9153,6 +9153,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "xcmd-plugin-adb"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tempfile",
+ "tokio",
+ "xcmd-plugin-kit",
+ "xcmd-protocol",
+]
+
+[[package]]
 name = "xcmd-plugin-bz2"
 version = "0.1.0"
 dependencies = [

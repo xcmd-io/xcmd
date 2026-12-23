@@ -1,0 +1,17 @@
+[package]
+name = "xcmd-plugin-adb"
+description = "Android devices over ADB for Cross Commander"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+xcmd-protocol = { path = "../xcmd-protocol" }
+xcmd-plugin-kit = { path = "../xcmd-plugin-kit", features = ["server"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "process"] }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -3,7 +3,7 @@
 A modern, cross-platform, open-source dual-pane file manager written in Rust.
 
 * **Plugins are external processes.** Their content comes from plugins for the
-  local file system, SFTP, FTP, WebDAV, SMB, S3, or archives. A plugin is
+  local file system, SFTP, FTP, WebDAV, SMB, Android (adb), S3, or archives. A plugin is
   any executable speaking a small JSON-lines protocol over stdin/stdout, so
   you can write one in any language ([protocol](crates/xcmd-protocol/README.md),
   [Python example](examples/plugins/listdir/listdir.py)).
@@ -1181,7 +1181,7 @@ its list is empty.
 
 Each place has the icon of what it is: a drive, a USB stick, a network
 drive, a disc, the home folder, a server (a saved connection) or an AWS
-profile. The panel's list of drives or connections shows the same icons.
+profile. The panel's list of drives, connections or bookmarks shows the same icons.
 A bookmark is a folder, unless it is of one of these places.
 
 `Alt+F1` and
@@ -1952,6 +1952,32 @@ server where it can (server-side copy), else through this computer.
 Folders' times are not set. DFS links are followed; a dropped connection
 reconnects by itself.
 
+### Android plugin
+
+Install the **Android** package (Settings → Plugins), or build it with
+`cargo build -p xcmd-plugin-adb`. It needs Android's platform tools
+(`adb`) on this computer: on `PATH`, in `ANDROID_HOME`'s SDK, or where
+Android Studio puts them; the plugin starts the adb server if it isn't
+running (`ADB_SERVER_SOCKET` names another one). Turn on **USB
+debugging** on the phone (Settings → Developer options), connect it, and
+allow this computer when the phone asks; `adb connect host:port` adds one
+over Wi-Fi.
+
+Its node in the drive menu lists the connected devices, by serial, with
+their model and state (**Not allowed yet** until the phone accepts this
+computer). A device opens in `/sdcard`, the phone's shared storage;
+`/sdcard/DCIM` holds the camera's photos. Paths are
+`/serial/folder/file`, and Backspace goes up to the device's `/`.
+
+Files are listed, read and written through adb's file transfer, with
+64-bit sizes on Android 11 and later; a read of the next part of a file
+continues the same transfer. Uploads go to a hidden `.name.xcmd-part`,
+keep their modification time and are moved into place only if the file
+is as it was read. Folders are made, copied (on the phone, `cp -rp`),
+moved, renamed and deleted with the phone's own shell, and times set with
+`touch`. What the phone doesn't let the shell user read (other apps'
+data, most of `/data`) shows as access denied.
+
 ### SQL Server plugin (in development)
 
 Build `xcmd-plugin-mssql` next to xcmd to browse Microsoft SQL Server and
@@ -2505,6 +2531,7 @@ crates/
   xcmd-plugin-ftp    FTP and FTPS plugin
   xcmd-plugin-webdav WebDAV plugin (Nextcloud, ownCloud, NAS…)
   xcmd-plugin-smb    SMB (Windows file sharing) plugin
+  xcmd-plugin-adb    Android devices over adb
   xcmd-plugin-zip    ZIP archive engine and container provider (in development)
   xcmd-plugin-7z     7z archive engine and container provider
   xcmd-plugin-rar    RAR archive engine and container provider

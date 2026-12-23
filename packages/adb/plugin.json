@@ -1,0 +1,18 @@
+{
+  "manifest": 1,
+  "id": "adb",
+  "name": "Android",
+  "description": "Files of Android phones and tablets over USB or Wi-Fi debugging (adb)",
+  "contributes": [
+    {
+      "type": "executable",
+      "id": "files",
+      "path": "bin/xcmd-plugin-adb",
+      "roles": [
+        "filesystem"
+      ],
+      "name": "Android",
+      "root_name": "Android"
+    }
+  ]
+}
