@@ -11,7 +11,7 @@ use xcmd_protocol::{Request, Response};
 
 /// A fixture image, decompressed (see `fixtures/make.py`).
 fn image(name: &str) -> Vec<u8> {
-    let path = format!("{}/tests/fixtures/{name}.iso.gz", env!("CARGO_MANIFEST_DIR"));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join(format!("{name}.iso.gz"));
     let mut bytes = Vec::new();
     flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap()).read_to_end(&mut bytes).unwrap();
     bytes
