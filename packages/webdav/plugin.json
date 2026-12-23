@@ -13,6 +13,7 @@
       ],
       "name": "WebDAV",
       "root_name": "WebDAV",
+      "root_icon": "globe",
       "actions": [
         {
           "id": "new-connection",

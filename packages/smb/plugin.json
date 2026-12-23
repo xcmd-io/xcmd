@@ -13,6 +13,7 @@
       ],
       "name": "SMB",
       "root_name": "SMB",
+      "root_icon": "network",
       "actions": [
         {
           "id": "new-connection",

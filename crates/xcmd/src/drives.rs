@@ -286,7 +286,7 @@ impl DriveMenu {
 
     /// What bookmark `b` is drawn as: a listed place (a drive, a server) as
     /// that place, a plugin's top level as the plugin, any other a folder.
-    fn bookmark_icon(&self, b: &BookmarkRow) -> PlaceIcon {
+    pub(crate) fn bookmark_icon(&self, b: &BookmarkRow) -> PlaceIcon {
         let Some(g) = self.groups.iter().find(|g| Some(g.plugin) == b.plugin) else { return PlaceIcon::Folder };
         let same = |path: &str| {
             let trim = |p: &str| p.trim_end_matches(['/', '\\']).to_lowercase();
@@ -1101,16 +1101,7 @@ pub(crate) fn place_icon(p: &egui::Painter, c: egui::Pos2, theme: &Theme, icon: 
                 p.rect_filled(Rect::from_center_size(c + vec2(x, -4.2), vec2(1.1, 1.4)), 0.0, color);
             }
         }
-        // A drive, and under it the cable it hangs on.
-        PlaceIcon::Network => {
-            let body = Rect::from_min_max(c + vec2(-7.0, -6.0), c + vec2(7.0, 1.0));
-            p.rect_stroke(body, 2.0, stroke, Middle);
-            p.circle_filled(pos2(body.right() - 3.5, body.center().y), 1.3, color);
-            p.hline(body.left() + 2.5..=body.left() + 6.5, body.center().y, Stroke::new(1.0_f32, color.gamma_multiply(0.7)));
-            p.vline(c.x, c.y + 1.0..=c.y + 5.0, stroke);
-            p.hline(c.x - 7.0..=c.x + 7.0, c.y + 5.0, stroke);
-            p.circle_filled(c + vec2(0.0, 5.0), 1.9, color);
-        }
+        PlaceIcon::Network => crate::tabs::root_icon(p, c, color, crate::tabs::RootIcon::Network),
         PlaceIcon::Optical => {
             p.circle_stroke(c, 6.5, stroke);
             p.circle_stroke(c, 1.8, stroke);
@@ -1281,7 +1272,7 @@ mod tests {
         let theme = Theme::light();
         let ctx = Context::default();
         let mut drawn: Vec<Vec<egui::Shape>> = Vec::new();
-        for icon in [Folder, Drive, Removable, Network, Optical, Home, Server, Profile, Object(ObjectIcon::Server), Top(crate::tabs::RootIcon::Computer)] {
+        for icon in [Folder, Drive, Removable, Network, Optical, Home, Server, Profile, Object(ObjectIcon::Server), Top(crate::tabs::RootIcon::Computer), Top(crate::tabs::RootIcon::Globe)] {
             let output = ctx.run_ui(egui::RawInput::default(), |ui| place_icon(ui.painter(), pos2(100.0, 100.0), &theme, icon));
             let shapes: Vec<_> = output.shapes.iter().map(|s| s.shape.clone()).collect();
             output.drop_without_applying_deltas();

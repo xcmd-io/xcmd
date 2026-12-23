@@ -8,7 +8,7 @@ use xcmd_plugin_kit::connections::Store;
 use xcmd_plugin_kit::credentials::Secret;
 use xcmd_plugin_kit::server::{self, new_name_problem, optional, Backend, ConnectError, CONNECTION};
 use xcmd_plugin_kit::{field, Failure, Job, Result};
-use xcmd_protocol::{code, Choice, ColumnDef, ColumnType, Kind, PluginInfo, PropChange, PropDecl, PropType, PropValue, Value};
+use xcmd_protocol::{code, root_icon, Choice, ColumnDef, ColumnType, Kind, PluginInfo, PropChange, PropDecl, PropType, PropValue, Value};
 
 use crate::session::Smb;
 
@@ -65,7 +65,7 @@ impl Backend for Backend_ {
     }
 
     fn info(&self) -> PluginInfo {
-        server::info(
+        let info = server::info(
             "SMB",
             "smb",
             vec![
@@ -79,7 +79,8 @@ impl Backend for Backend_ {
                 PropDecl::new("domain", "Domain", PropType::Text, CONNECTION).edit().only(Kind::Dir).hint("empty: the server's own accounts"),
             ],
             true,
-        )
+        );
+        PluginInfo { root_icon: Some(root_icon::NETWORK.into()), ..info }
     }
 
     async fn ask_new(&self, name: Option<&str>, job: &mut Job) -> Result<(String, Config)> {

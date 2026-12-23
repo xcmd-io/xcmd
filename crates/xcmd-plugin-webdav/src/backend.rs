@@ -5,7 +5,7 @@ use xcmd_plugin_kit::connections::Store;
 use xcmd_plugin_kit::credentials::Secret;
 use xcmd_plugin_kit::server::{self, new_name_problem, optional, Backend, ConnectError, CONNECTION};
 use xcmd_plugin_kit::{field, Failure, Job, Result};
-use xcmd_protocol::{code, Choice, ColumnDef, ColumnType, Kind, PluginInfo, PropChange, PropDecl, PropType, PropValue, Value};
+use xcmd_protocol::{code, root_icon, Choice, ColumnDef, ColumnType, Kind, PluginInfo, PropChange, PropDecl, PropType, PropValue, Value};
 
 use crate::dav::{Dav, Inner};
 
@@ -75,7 +75,7 @@ impl Backend for Backend_ {
     }
 
     fn info(&self) -> PluginInfo {
-        server::info(
+        let info = server::info(
             "WebDAV",
             "webdav",
             vec![
@@ -84,7 +84,8 @@ impl Backend for Backend_ {
             ],
             decls(),
             true,
-        )
+        );
+        PluginInfo { root_icon: Some(root_icon::GLOBE.into()), ..info }
     }
 
     async fn ask_new(&self, name: Option<&str>, job: &mut Job) -> Result<(String, Config)> {

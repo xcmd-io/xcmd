@@ -13,6 +13,7 @@
       ],
       "name": "FTP",
       "root_name": "FTP",
+      "root_icon": "globe",
       "actions": [
         {
           "id": "new-connection",

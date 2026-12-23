@@ -57,6 +57,27 @@ impl XcmdApp {
             .collect()
     }
 
+    /// What the Bookmarks location's rows are drawn as, by name (as
+    /// [`crate::drives::DriveMenu::place_icons`] gives a plugin's).
+    pub(super) fn bookmark_icons(&self) -> Vec<(String, String, crate::drives::PlaceIcon)> {
+        bookmark_names(&self.settings.bookmarks)
+            .into_iter()
+            .zip(self.bookmark_rows())
+            .map(|(name, row)| (String::new(), name, self.drives.bookmark_icon(&row)))
+            .collect()
+    }
+
+    /// The Bookmarks location is shown: the bookmarks' running plugins are
+    /// asked for their places, to draw a bookmarked drive as a drive.
+    pub(super) fn learn_bookmarked_roots(&mut self) {
+        let mut plugins: Vec<usize> = self.settings.bookmarks.iter().filter_map(|b| self.plugin_by_key(&b.plugin)).collect();
+        plugins.sort_unstable();
+        plugins.dedup();
+        for plugin in plugins {
+            self.learn_roots(plugin);
+        }
+    }
+
     /// The bookmark the row named `name` of the Bookmarks location shows.
     pub(super) fn bookmark_by_row(&self, name: &str) -> Option<usize> {
         bookmark_names(&self.settings.bookmarks).iter().position(|n| n == name)

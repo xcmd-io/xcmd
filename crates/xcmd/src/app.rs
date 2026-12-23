@@ -2063,6 +2063,7 @@ impl XcmdApp {
         let Some(host) = host else {
             // The Bookmarks location: nothing to read (its rows are in).
             self.mark_settings_dirty();
+            self.learn_bookmarked_roots();
             return;
         };
         let id = host.next_id();
@@ -3752,7 +3753,13 @@ impl eframe::App for XcmdApp {
         let drives_open = self.drives.opened();
         for side in 0..2 {
             let p = self.panel(side);
-            let icons = if p.listing.path.is_empty() { self.drives.place_icons(p.plugin) } else { Vec::new() };
+            let icons = if !p.listing.path.is_empty() {
+                Vec::new()
+            } else if p.plugin == BOOKMARKS {
+                self.bookmark_icons()
+            } else {
+                self.drives.place_icons(p.plugin)
+            };
             self.panel_mut(side).place_icons = icons;
         }
         let mut drive_buttons = self.drive_buttons;

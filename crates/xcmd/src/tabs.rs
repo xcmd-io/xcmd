@@ -855,6 +855,10 @@ pub(crate) enum RootIcon {
     Terminal,
     /// A database server's (SQL Server's).
     Database,
+    /// Servers on the internet (FTP's, WebDAV's).
+    Globe,
+    /// Shared folders (SMB's), and a network drive: a drive on a cable.
+    Network,
     /// The drive menu's Bookmarks group.
     Bookmark,
     /// An archive plugin's (ZIP's), where Settings lists plugins.
@@ -868,6 +872,8 @@ impl RootIcon {
             Some(xcmd_protocol::root_icon::BUCKET) => Self::Bucket,
             Some(xcmd_protocol::root_icon::TERMINAL) => Self::Terminal,
             Some(xcmd_protocol::root_icon::DATABASE) => Self::Database,
+            Some(xcmd_protocol::root_icon::GLOBE) => Self::Globe,
+            Some(xcmd_protocol::root_icon::NETWORK) => Self::Network,
             Some(BOOKMARK_ICON) => Self::Bookmark,
             _ => Self::Drive,
         }
@@ -905,6 +911,23 @@ pub(crate) fn root_icon(p: &egui::Painter, c: egui::Pos2, color: egui::Color32, 
             p.add(egui::Shape::line(arc(4.5, 0.0, pi), stroke));
             p.vline(c.x - rx, c.y - 4.5..=c.y + 4.5, stroke);
             p.vline(c.x + rx, c.y - 4.5..=c.y + 4.5, stroke);
+        }
+        // A circle with its equator and a meridian on each side.
+        RootIcon::Globe => {
+            p.circle_stroke(c, 6.5, stroke);
+            p.hline(c.x - 6.5..=c.x + 6.5, c.y, stroke);
+            let meridian = (0..32).map(|i| std::f32::consts::TAU * i as f32 / 32.0).map(|a| c + vec2(2.9 * a.cos(), 6.5 * a.sin()));
+            p.add(egui::Shape::closed_line(meridian.collect(), stroke));
+        }
+        // A drive, and under it the cable it hangs on.
+        RootIcon::Network => {
+            let body = Rect::from_min_max(c + vec2(-7.0, -6.0), c + vec2(7.0, 1.0));
+            p.rect_stroke(body, 2.0, stroke, egui::StrokeKind::Middle);
+            p.circle_filled(pos2(body.right() - 3.5, body.center().y), 1.3, color);
+            p.hline(body.left() + 2.5..=body.left() + 6.5, body.center().y, Stroke::new(1.0_f32, color.gamma_multiply(0.7)));
+            p.vline(c.x, c.y + 1.0..=c.y + 5.0, stroke);
+            p.hline(c.x - 7.0..=c.x + 7.0, c.y + 5.0, stroke);
+            p.circle_filled(c + vec2(0.0, 5.0), 1.9, color);
         }
         // A ribbon with a notch at the bottom.
         RootIcon::Bookmark => {

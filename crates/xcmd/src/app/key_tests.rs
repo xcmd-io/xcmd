@@ -4836,6 +4836,22 @@ fn listing_a_top_level_asks_for_its_places_icons() {
 }
 
 #[test]
+fn the_bookmarks_list_draws_a_bookmarked_place_as_that_place() {
+    use crate::drives::PlaceIcon;
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local")), Some(fixture_host("root-fixture")), None];
+    let bookmark = |name: &str, path: &str| crate::settings::Bookmark { name: name.into(), plugin: "s3.files".into(), path: path.into() };
+    let settings = Settings { bookmarks: vec![bookmark("server", "/"), bookmark("folder", "/docs")], ..Settings::default() };
+    let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    // (The drive menu was never opened.)
+    app.select_plugin_place(0, BOOKMARKS, String::new(), false);
+    finish_requests(&mut app);
+    let icons: Vec<_> = app.bookmark_icons().into_iter().map(|(_, name, icon)| (name, icon)).collect();
+    assert_eq!(icons, [("server".to_owned(), PlaceIcon::Server), ("folder".to_owned(), PlaceIcon::Folder)]);
+}
+
+#[test]
 fn routes_panels_and_operations_to_their_own_plugins() {
     let ctx = egui::Context::default();
     let hosts = [Some(fixture_host("local")), Some(fixture_host("remote")), None];

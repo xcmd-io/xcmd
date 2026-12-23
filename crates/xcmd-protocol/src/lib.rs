@@ -195,6 +195,10 @@ pub mod root_icon {
     pub const BUCKET: &str = "bucket";
     pub const TERMINAL: &str = "terminal";
     pub const DATABASE: &str = "database";
+    /// Servers on the internet (FTP, WebDAV).
+    pub const GLOBE: &str = "globe";
+    /// Shared folders on a network (SMB).
+    pub const NETWORK: &str = "network";
 }
 
 /// A place to start from, as the drive menu shows it: a drive, the home
