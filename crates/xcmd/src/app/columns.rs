@@ -296,7 +296,8 @@ impl XcmdApp {
                 busy_action: busy,
             },
             text,
-        );
+        )
+        .context_icon(self.location_icon(p.plugin, &p.listing.path));
         let key = self.plugin_keys[p.plugin].clone();
         let from = p.column_set.clone();
         let rename = if rename { old } else { None };

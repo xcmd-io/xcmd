@@ -169,6 +169,8 @@ pub struct MultiRename {
     /// The plugin's key, for the log; None: not logged (inside an archive).
     pub log_key: Option<String>,
     pub dir: String,
+    /// What the folder is drawn as.
+    pub dir_icon: crate::drives::PlaceIcon,
     pub sep: String,
     folder_name: String,
     pub rules: NameRules,
@@ -244,6 +246,7 @@ impl MultiRename {
             folder_name,
             sep: s.info.sep.clone(),
             dir: s.dir,
+            dir_icon: crate::drives::PlaceIcon::Folder,
             rules: s.info.names.clone(),
             columns: s.info.columns.clone(),
             slots: s.info.value_slots(),
@@ -775,7 +778,7 @@ impl MultiRename {
 
     fn undo_header(&self, ui: &mut Ui, theme: &Theme) {
         dialog::heading(ui, theme, "Rename these items back to their names before");
-        dialog::context_box(ui, theme, &self.dir, true);
+        dialog::context_box(ui, theme, &self.dir, self.dir_icon);
         if self.gone > 0 {
             let n = self.gone;
             ui.add_space(4.0);
@@ -1198,7 +1201,7 @@ impl MultiRename {
                     (false, None) => format!("{} {past}", plural(s.renamed, "item", "items")),
                 };
                 dialog::heading(ui, theme, &head);
-                dialog::context_box(ui, theme, &self.dir, true);
+                dialog::context_box(ui, theme, &self.dir, self.dir_icon);
                 ui.add_space(8.0);
                 if let Some(e) = &s.error {
                     ui.add(egui::Label::new(RichText::new(e).color(theme.error)).wrap());
@@ -1225,7 +1228,7 @@ impl MultiRename {
             stage => {
                 let title = if matches!(stage, Stage::Stopping) { "Stopping…".to_owned() } else { format!("{verb}…") };
                 dialog::heading(ui, theme, &title);
-                dialog::context_box(ui, theme, &self.dir, true);
+                dialog::context_box(ui, theme, &self.dir, self.dir_icon);
                 ui.add_space(10.0);
                 let frac = done as f32 / total as f32;
                 ui.add(egui::ProgressBar::new(frac).desired_height(8.0));

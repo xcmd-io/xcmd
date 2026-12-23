@@ -50,6 +50,7 @@ mod events;
 mod extract;
 mod find_files;
 mod folder_sizes;
+mod item_icons;
 mod keys;
 mod links;
 mod mounts;
@@ -928,6 +929,9 @@ pub struct XcmdApp {
     /// What each plugin offers to do from its node (New connection…), as
     /// its last `roots` said: F7 in its list does the first.
     root_actions: HashMap<usize, Vec<xcmd_protocol::RootAction>>,
+    /// The layouts folders named when listed (plugin, path): their items'
+    /// icons, for the tabs and dialogs that show those items.
+    folder_layouts: HashMap<(usize, String), String>,
     /// Find files dialogs, at most one per tab.
     finds: Vec<OpenFind>,
     /// Multi-rename windows (Ctrl+M), and the number of the last one.
@@ -1332,6 +1336,7 @@ impl XcmdApp {
             prompts: Vec::new(),
             bookmark_forms: Vec::new(),
             root_actions: HashMap::new(),
+            folder_layouts: HashMap::new(),
             finds: Vec::new(),
             multi_renames: Vec::new(),
             properties: Vec::new(),
@@ -1900,8 +1905,9 @@ impl XcmdApp {
         // A plugin's list (SFTP's saved connections): its actions are
         // learnt, for F7 there.
         let at_list = path.is_empty() && !info.local && plugin != BOOKMARKS;
-        // Any plugin's top level: its places are asked for, for their icons.
-        let at_top = path.is_empty() && plugin != BOOKMARKS;
+        // Any plugin's top level: its places are asked for, for their icons
+        // (elsewhere once, as this may be one of them, or be below one).
+        let ask_roots = plugin != BOOKMARKS && (path.is_empty() || !self.drives.knows(plugin));
         // A list the user puts in order (Alt+↑ / Alt+↓).
         let orderable = plugin == BOOKMARKS || (at_list && info.supports(op::REORDER));
         let outer_crumbs = self.mount_crumbs(plugin);
@@ -2077,7 +2083,7 @@ impl XcmdApp {
             Err(e) => panel.listing.fail(format!("Plugin is not responding: {e}")),
         }
         self.mark_settings_dirty();
-        if at_top {
+        if ask_roots {
             self.learn_roots(plugin);
         }
     }
@@ -3760,8 +3766,16 @@ impl eframe::App for XcmdApp {
             } else {
                 self.drives.place_icons(p.plugin)
             };
-            self.panel_mut(side).place_icons = icons;
+            let p = self.panel(side);
+            let (location, folders) = (self.location_icon(p.plugin, &p.listing.path), self.folder_icon(p.plugin, &p.listing.path));
+            let p = self.panel_mut(side);
+            p.place_icons = icons;
+            p.location_icon = location;
+            p.folders_icon = folders;
         }
+        let tab_icons = [0, 1].map(|side: usize| -> Vec<crate::drives::PlaceIcon> {
+            self.sides[side].tabs.iter().map(|t| self.location_icon(t.plugin, &t.listing.path)).collect()
+        });
         let mut drive_buttons = self.drive_buttons;
         let compared = self.compare.as_ref().map(|_| [self.panel(0).uid, self.panel(1).uid]);
         let compare_bar = if self.terminal_expanded || self.diff.is_some() { None } else { self.compare_bar_view() };
@@ -3885,8 +3899,9 @@ impl eframe::App for XcmdApp {
                         let infos: Vec<TabInfo> = side
                             .tabs
                             .iter()
-                            .map(|t| TabInfo {
-                                icon: t.root_icon().map(|name| crate::tabs::RootIcon::from_name(Some(name))),
+                            .zip(&tab_icons[i])
+                            .map(|(t, &icon)| TabInfo {
+                                icon,
                                 label: t.tab_label(),
                                 path: t.display_path(),
                                 loading: (t.listing.is_loading() && !t.needs_load) || mounting.contains_key(&t.uid),

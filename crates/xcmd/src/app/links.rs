@@ -77,6 +77,7 @@ impl XcmdApp {
             },
             text,
         )
+        .context_icon(self.item_icon_at(plugin, &own_dir, &item, is_dir))
         .for_item_name(is_dir);
         self.open_prompt(ctx, PromptFor::Link { uid, dir, target, hard }, prompt);
     }

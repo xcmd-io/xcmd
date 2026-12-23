@@ -80,7 +80,8 @@ impl XcmdApp {
         };
         let log_key = self.file_systems.contains(&plugin).then(|| self.plugin_keys[plugin].clone());
         self.next_multi_rename += 1;
-        let mr = MultiRename::new(Setup {
+        let dir_icon = self.location_icon(plugin, &dir);
+        let mut mr = MultiRename::new(Setup {
             id: self.next_multi_rename,
             plugin,
             log_key,
@@ -90,6 +91,7 @@ impl XcmdApp {
             others,
             opts: self.settings.multi_rename.clone().unwrap_or_default(),
         });
+        mr.dir_icon = dir_icon;
         let win = self.new_window(ctx, mr.title()).resizable(multi_rename::SIZE, multi_rename::MIN_SIZE);
         self.multi_renames.push(OpenMultiRename { mr, win });
     }
@@ -129,7 +131,8 @@ impl XcmdApp {
             return self.toast(format!("The {} plugin isn't running", self.plugin_name(&batch.plugin)));
         };
         self.next_multi_rename += 1;
-        let mr = MultiRename::undo(self.next_multi_rename, plugin, &host.info, &batch);
+        let mut mr = MultiRename::undo(self.next_multi_rename, plugin, &host.info, &batch);
+        mr.dir_icon = self.location_icon(plugin, &batch.path);
         let id = host.next_id();
         if let Err(e) = host.send(&Request::List { id, path: batch.path.clone(), base: None }) {
             return self.toast(format!("The plugin is not responding: {e}"));

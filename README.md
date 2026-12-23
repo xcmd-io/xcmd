@@ -29,6 +29,12 @@ Some formats, including Word, Excel, Rust, C/C++ and Python, have their own
 symbols; related formats can share an icon. Colors adjust for the theme.
 Other files use a generic icon; folders and ZIP archives keep their own icons.
 The same icons are used for local and remote files, including Find files results.
+A folder that isn't on this computer (on a server, a phone, a cloud or a
+network drive) has a cable under it, as a network drive has.
+
+A tab, the path above the panel and the dialogs show the icon of what they
+name, as the lists do: a drive, a server, an archive, a database table, a
+folder here or elsewhere.
 
 ## Terminal
 
@@ -1183,8 +1189,8 @@ its list is empty.
 Each place has the icon of what it is: a drive, a USB stick, a network
 drive, a disc, the home folder, a server (a saved connection), an AWS
 profile or cloud account, or an Android device. The panel's list of drives,
-connections or bookmarks shows the same icons. A bookmark is a folder,
-unless it is of one of these places.
+connections or bookmarks shows the same icons, and so do tabs, the path and
+dialogs. A bookmark is a folder, unless it is of one of these places.
 
 `Alt+F1` and
 `Alt+F2` open the menu of the left and right panel under the path's icon, as

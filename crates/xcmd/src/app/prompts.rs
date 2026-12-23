@@ -45,7 +45,8 @@ impl XcmdApp {
                 busy_action: "Creating…",
             },
             text,
-        );
+        )
+        .context_icon(self.location_icon(plugin, &dir));
         self.open_prompt(ctx, PromptFor::NewFolder { uid, dir }, prompt);
     }
 
@@ -345,6 +346,7 @@ impl XcmdApp {
             },
             old.clone(),
         )
+        .context_icon(self.item_icon_at(self.panel(self.active).plugin, &dir, &old, is_dir))
         .for_item_name(is_dir);
         self.open_prompt(ctx, PromptFor::Rename { uid, dir, old }, prompt);
     }
@@ -532,7 +534,8 @@ impl XcmdApp {
                 busy_action: verb,
             },
             self.last_pattern.clone(),
-        );
+        )
+        .context_icon(self.location_icon(self.panel(self.active).plugin, &dir));
         self.open_prompt(ctx, PromptFor::Select { uid, dir, select }, prompt);
     }
 

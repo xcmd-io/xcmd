@@ -23,6 +23,7 @@ use xcmd_protocol::{ask, Choice, ItemInfo};
 use crate::dialog::{alt_key, caption, context_box, focus_ring, footer, heading, key_badge, keyed_caption, plain_fill, pointer_state, Button};
 use crate::fmt;
 use crate::prompt::{name_selection, Check};
+use crate::drives::PlaceIcon;
 use crate::theme::Theme;
 
 /// What the system calls its trash.
@@ -160,6 +161,8 @@ pub struct Destination {
     /// A folder that isn't there yet and is created first if it is still
     /// the destination (compare mode: the other side lacks the folder).
     pub creates: Option<String>,
+    /// What it is drawn as, once running (set as [`OpDialog::icon`] is).
+    pub icon: PlaceIcon,
     /// Which field gets the focus next frame (0 folder, 1 name).
     focus: Option<usize>,
     /// Text to select in each field once it exists.
@@ -180,6 +183,7 @@ impl Destination {
     /// selected; with several items, the folder field, all selected.
     pub fn new(dir: String, name: Option<String>, is_dir: bool) -> Self {
         let all = dir.chars().count();
+        let name_is_none = name.is_none();
         let stem = name.as_deref().map(|n| name_selection(n, is_dir, 0));
         Destination {
             focus: Some(if name.is_some() { 1 } else { 0 }),
@@ -187,6 +191,7 @@ impl Destination {
             name,
             error: None,
             creates: None,
+            icon: (name_is_none || is_dir).into(),
             select: [Some((0, all)), stem],
             field_focus: false,
             name_focus: false,
@@ -591,6 +596,8 @@ pub struct OpDialog {
     /// folder they are in.
     pub path: String,
     pub is_dir: bool,
+    /// What `path` is drawn as (the app sets it before each frame).
+    pub icon: PlaceIcon,
     pub several: Option<Several>,
     /// Copy and Move: where to. Pack: the archive's folder and name.
     pub dest: Option<Destination>,
@@ -629,6 +636,7 @@ impl OpDialog {
             op,
             path,
             is_dir: is_dir || several.is_some(),
+            icon: (is_dir || several.is_some()).into(),
             several,
             dest: None,
             pack: None,
@@ -886,7 +894,7 @@ impl OpDialog {
                         Some(n) => xcmd_core::path::join(&d.dir, n, &sep_of(&d.dir)),
                         None => d.dir.clone(),
                     };
-                    context_box(ui, theme, &to, d.name.is_none() || self.is_dir);
+                    context_box(ui, theme, &to, d.icon);
                 }
                 ui.add_space(12.0);
                 progress_bar(ui, theme, self.fraction());
@@ -1024,10 +1032,10 @@ impl OpDialog {
         let pack_heading = if self.op == Op::Pack { " into an archive" } else { "" };
         heading(ui, theme, &format!("{verb} {this}{pack_heading}"));
         match &self.several {
-            None => context_box(ui, theme, &self.path, self.is_dir),
+            None => context_box(ui, theme, &self.path, self.icon),
             Some(s) => {
                 caption(ui, theme, "From");
-                context_box(ui, theme, &self.path, true);
+                context_box(ui, theme, &self.path, self.icon);
                 ui.add_space(6.0);
                 ui.add(egui::Label::new(RichText::new(&s.names).size(12.5).color(theme.muted)).wrap());
             }
@@ -1130,10 +1138,10 @@ impl OpDialog {
     /// What it acts on: the item's full path, or the folder and the names.
     fn target(&self, ui: &mut Ui, theme: &Theme) {
         match &self.several {
-            None => context_box(ui, theme, &self.path, self.is_dir),
+            None => context_box(ui, theme, &self.path, self.icon),
             Some(s) => {
                 caption(ui, theme, if matches!(self.op, Op::Delete { .. }) { "In" } else { "From" });
-                context_box(ui, theme, &self.path, true);
+                context_box(ui, theme, &self.path, self.icon);
                 ui.add_space(6.0);
                 ui.add(egui::Label::new(RichText::new(&s.names).size(12.5).color(theme.muted)).wrap());
             }

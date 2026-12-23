@@ -119,7 +119,8 @@ impl XcmdApp {
                 busy_action: "Creating…",
             },
             text,
-        );
+        )
+        .context_icon(self.location_icon(plugin, &dir));
         self.open_prompt(ctx, PromptFor::NewFile { uid, dir }, prompt);
     }
 

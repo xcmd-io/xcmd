@@ -123,6 +123,11 @@ impl XcmdApp {
                 }
             }
             Response::Location { id, path, parent, layout } => {
+                // How its items are drawn, where they are named elsewhere.
+                match &layout {
+                    Some(layout) => self.folder_layouts.insert((plugin, path.clone()), layout.clone()),
+                    None => self.folder_layouts.remove(&(plugin, path.clone())),
+                };
                 // The plugin's normalized form of the requested path.
                 if let Some(&Pending::List(uid)) = self.pending.get(&id) {
                     // Another layout than the rows shown have (normalized to

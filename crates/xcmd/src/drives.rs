@@ -48,10 +48,18 @@ struct Group {
     state: State,
 }
 
-/// What a place or bookmark is drawn as.
+/// What a place, a folder or any other item is drawn as, wherever it is
+/// named: the drive menu, a tab, the path, a list, a dialog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PlaceIcon {
+    /// A folder on this computer (or in an archive on it).
     Folder,
+    /// One that isn't: a server's, a phone's, a network drive's.
+    RemoteFolder,
+    /// A file, by its name where it is known.
+    File,
+    /// An archive opened as a folder: its top.
+    Archive,
     Drive,
     /// A USB stick.
     Removable,
@@ -70,7 +78,40 @@ pub(crate) enum PlaceIcon {
     Top(crate::tabs::RootIcon),
 }
 
+/// A folder, or a file.
+impl From<bool> for PlaceIcon {
+    fn from(is_dir: bool) -> Self {
+        if is_dir { Self::Folder } else { Self::File }
+    }
+}
+
+/// `path` is on a network share by its name (`\\nas\share\docs`).
+fn is_unc(path: &str) -> bool {
+    path.starts_with(r"\\")
+}
+
+/// `path` is `place` or below it (ignoring case, as drives do).
+fn is_within(path: &str, place: &str) -> bool {
+    let (path, place) = (path.to_lowercase(), place.to_lowercase());
+    path == place || path.strip_prefix(&place).is_some_and(|rest| place.ends_with(['/', '\\']) || rest.starts_with(['/', '\\']))
+}
+
 impl Group {
+    /// What a folder of it is drawn as, that is no place: whether it is on
+    /// this computer, or only reached from it.
+    fn folder_icon(&self, path: &str) -> PlaceIcon {
+        // (The nearest place decides: a network share mounted under `/`.)
+        let place = self.places.iter().filter(|r| is_within(path, &r.path)).max_by_key(|r| r.path.len());
+        let network = place.is_some_and(|r| r.kind.as_deref() == Some(root::NETWORK));
+        if !self.local || network || is_unc(path) { PlaceIcon::RemoteFolder } else { PlaceIcon::Folder }
+    }
+
+    /// The place at `path` (ignoring case and a separator at its end).
+    fn place_at(&self, path: &str) -> Option<&Root> {
+        let trim = |p: &str| p.trim_end_matches(['/', '\\']).to_lowercase();
+        self.places.iter().find(|r| trim(&r.path) == trim(path))
+    }
+
     /// What its place `r` is drawn as, by its kind.
     fn place_icon(&self, r: &Root) -> PlaceIcon {
         if let Some(icon) = self.item_icon {
@@ -84,7 +125,7 @@ impl Group {
             Some(root::OPTICAL) => PlaceIcon::Optical,
             Some(root::HOME) => PlaceIcon::Home,
             Some(root::PROFILE) => PlaceIcon::Profile,
-            _ => PlaceIcon::Folder,
+            _ => self.folder_icon(&r.path),
         }
     }
 }
@@ -284,20 +325,37 @@ impl DriveMenu {
             .collect()
     }
 
+    /// Plugin `plugin` has been asked for its places.
+    pub(crate) fn knows(&self, plugin: usize) -> bool {
+        self.groups.iter().any(|g| g.plugin == plugin)
+    }
+
+    /// What the place at `path` of `plugin` is drawn as, if it is one.
+    pub(crate) fn place_icon_at(&self, plugin: usize, path: &str) -> Option<PlaceIcon> {
+        let g = self.groups.iter().find(|g| g.plugin == plugin)?;
+        g.place_at(path).map(|r| g.place_icon(r))
+    }
+
+    /// What folder `path` of `plugin` is drawn as, that is no place; `local`
+    /// is for a plugin whose places aren't known.
+    pub(crate) fn folder_icon(&self, plugin: usize, path: &str, local: bool) -> PlaceIcon {
+        match self.groups.iter().find(|g| g.plugin == plugin) {
+            Some(g) => g.folder_icon(path),
+            None if local && !is_unc(path) => PlaceIcon::Folder,
+            None => PlaceIcon::RemoteFolder,
+        }
+    }
+
     /// What bookmark `b` is drawn as: a listed place (a drive, a server) as
     /// that place, a plugin's top level as the plugin, any other a folder.
     pub(crate) fn bookmark_icon(&self, b: &BookmarkRow) -> PlaceIcon {
         let Some(g) = self.groups.iter().find(|g| Some(g.plugin) == b.plugin) else { return PlaceIcon::Folder };
-        let same = |path: &str| {
-            let trim = |p: &str| p.trim_end_matches(['/', '\\']).to_lowercase();
-            trim(path) == trim(&b.path)
-        };
-        if let Some(r) = g.places.iter().find(|r| same(&r.path)) {
+        if let Some(r) = g.place_at(&b.path) {
             g.place_icon(r)
-        } else if b.path.is_empty() || g.path.as_deref().is_some_and(same) {
+        } else if b.path.is_empty() || g.path.as_deref() == Some(b.path.as_str()) {
             PlaceIcon::Top(g.icon)
         } else {
-            PlaceIcon::Folder
+            g.folder_icon(&b.path)
         }
     }
 
@@ -1090,6 +1148,15 @@ pub(crate) fn place_icon(p: &egui::Painter, c: egui::Pos2, theme: &Theme, icon: 
     let stroke = Stroke::new(1.2_f32, color);
     match icon {
         PlaceIcon::Folder => crate::panel::folder_icon(p, c, theme.folder, theme.folder_edge),
+        // A smaller folder, on the cable a network drive has.
+        PlaceIcon::RemoteFolder => {
+            crate::panel::folder_shape(p, Rect::from_min_max(c + vec2(-7.0, -5.0), c + vec2(7.0, 2.5)), theme.folder, theme.folder_edge);
+            p.vline(c.x, c.y + 2.5..=c.y + 5.5, stroke);
+            p.hline(c.x - 7.0..=c.x + 7.0, c.y + 5.5, stroke);
+            p.circle_filled(c + vec2(0.0, 5.5), 1.9, color);
+        }
+        PlaceIcon::File => crate::panel::item_icon(p, c, theme, "", false),
+        PlaceIcon::Archive => crate::panel::zip_icon(p, c, theme.accent),
         PlaceIcon::Object(icon) => crate::panel::object_icon(p, c, theme, icon),
         PlaceIcon::Top(icon) => crate::tabs::root_icon(p, c, color, icon),
         PlaceIcon::Drive => crate::tabs::drive_icon(p, c, color),
@@ -1241,7 +1308,7 @@ mod tests {
         assert_eq!(icons, [
             vec![Drive, Removable, Network, Optical, Home, Folder],
             vec![Server],
-            vec![Profile, Folder],
+            vec![Profile, RemoteFolder],
             vec![Object(ObjectIcon::Server)],
         ]);
     }
@@ -1261,7 +1328,9 @@ mod tests {
         assert_eq!(icon(Some(0), "c:\\"), PlaceIcon::Drive);
         assert_eq!(icon(Some(0), "C:\\Windows"), PlaceIcon::Folder);
         assert_eq!(icon(Some(1), "/web/"), PlaceIcon::Server);
-        assert_eq!(icon(Some(1), "/web/srv"), PlaceIcon::Folder);
+        assert_eq!(icon(Some(1), "/web/srv"), PlaceIcon::RemoteFolder);
+        assert_eq!(icon(Some(0), "Z:\\docs"), PlaceIcon::RemoteFolder, "on a network drive");
+        assert_eq!(icon(Some(0), r"\\nas\share\docs"), PlaceIcon::RemoteFolder);
         assert_eq!(icon(Some(2), ""), PlaceIcon::Top(crate::tabs::RootIcon::Bucket));
         assert_eq!(icon(None, "/web"), PlaceIcon::Folder, "its plugin isn't available");
     }
@@ -1272,7 +1341,7 @@ mod tests {
         let theme = Theme::light();
         let ctx = Context::default();
         let mut drawn: Vec<Vec<egui::Shape>> = Vec::new();
-        for icon in [Folder, Drive, Removable, Network, Optical, Home, Server, Profile, Object(ObjectIcon::Server), Top(crate::tabs::RootIcon::Computer), Top(crate::tabs::RootIcon::Globe),
+        for icon in [Folder, RemoteFolder, File, Archive, Drive, Removable, Network, Optical, Home, Server, Profile, Object(ObjectIcon::Server), Top(crate::tabs::RootIcon::Computer), Top(crate::tabs::RootIcon::Globe),
             Top(crate::tabs::RootIcon::Phone), Object(ObjectIcon::Phone), Top(crate::tabs::RootIcon::Cloud), Object(ObjectIcon::User)] {
             let output = ctx.run_ui(egui::RawInput::default(), |ui| place_icon(ui.painter(), pos2(100.0, 100.0), &theme, icon));
             let shapes: Vec<_> = output.shapes.iter().map(|s| s.shape.clone()).collect();

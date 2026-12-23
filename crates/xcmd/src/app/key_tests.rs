@@ -170,7 +170,7 @@ fn plugin_empty_root_keeps_its_identity_and_allows_connection_management() {
     assert_eq!(panel.listing.path, "");
     assert_eq!(panel.tab_label(), "SFTP");
     assert_eq!(panel.display_path(), "SFTP");
-    assert_eq!(panel.root_icon(), Some(xcmd_protocol::root_icon::TERMINAL));
+    assert_eq!(app.location_icon(S3, ""), crate::drives::PlaceIcon::Top(crate::tabs::RootIcon::Terminal));
     assert_eq!(panel.child_path("server"), "/server");
 
     app.start_new_folder(&ctx);
@@ -1451,7 +1451,7 @@ fn plugin_fixture() {
             label: "Tables".into(),
             columns: vec![xcmd_protocol::ColumnDef::new("name", "Name", xcmd_protocol::ColumnType::Name)],
             rows: true,
-            icon: None,
+            icon: Some(xcmd_protocol::item_icon::TABLE.into()),
             ordered: false,
         }, xcmd_protocol::Layout {
             key: "database".into(),
@@ -4848,7 +4848,63 @@ fn the_bookmarks_list_draws_a_bookmarked_place_as_that_place() {
     app.select_plugin_place(0, BOOKMARKS, String::new(), false);
     finish_requests(&mut app);
     let icons: Vec<_> = app.bookmark_icons().into_iter().map(|(_, name, icon)| (name, icon)).collect();
-    assert_eq!(icons, [("server".to_owned(), PlaceIcon::Server), ("folder".to_owned(), PlaceIcon::Folder)]);
+    assert_eq!(icons, [("server".to_owned(), PlaceIcon::Server), ("folder".to_owned(), PlaceIcon::RemoteFolder)]);
+}
+
+#[test]
+fn locations_and_items_are_drawn_as_what_they_are() {
+    use crate::drives::PlaceIcon as P;
+    use crate::tabs::RootIcon;
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), Some(fixture_host("root-fixture")), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    app.select_plugin_place(1, S3, "/server".into(), false);
+    finish_requests(&mut app);
+    // A plugin's top level, whichever way it is written, and Bookmarks.
+    assert_eq!(app.location_icon(S3, ""), P::Top(RootIcon::Terminal));
+    assert_eq!(app.location_icon(S3, "/"), P::Top(RootIcon::Terminal));
+    assert_eq!(app.location_icon(BOOKMARKS, ""), P::Top(RootIcon::Bookmark));
+    // A folder on this computer, one elsewhere, and files.
+    let here = std::env::temp_dir().join("xcmd-icons").display().to_string();
+    assert_eq!(app.location_icon(LOCAL, &here), P::Folder);
+    assert_eq!(app.location_icon(S3, "/server/docs"), P::RemoteFolder);
+    assert_eq!(app.item_icon_at(S3, "/server", "docs", true), P::RemoteFolder);
+    assert_eq!(app.item_icon_at(S3, "/server", "a.txt", false), P::File);
+    // The top of a disk.
+    let disk = std::path::Path::new(&here).ancestors().last().unwrap().display().to_string();
+    assert_eq!(app.location_icon(LOCAL, &disk), P::Drive);
+    // What a folder's layout says its items are.
+    app.hosts[S3] = Some(Arc::new(fixture_host("rows")));
+    app.folder_layouts.insert((S3, "/db".into()), "tables".into());
+    assert_eq!(app.item_icon_at(S3, "/db", "dbo.T", true), P::Object(crate::panel::ObjectIcon::Table));
+    assert_eq!(app.location_icon(S3, "/db/dbo.T"), P::Object(crate::panel::ObjectIcon::Table));
+    assert_eq!(app.location_icon(S3, "/other/dbo.T"), P::RemoteFolder);
+}
+
+#[test]
+fn a_tab_and_its_dialogs_show_the_icon_of_their_folder() {
+    use crate::drives::PlaceIcon as P;
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), Some(fixture_host("remote")), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    // (The drive menu was never opened: asked for its places once.)
+    app.select_plugin_place(1, S3, "/docs".into(), false);
+    assert!(app.pending.values().any(|p| matches!(p, Pending::Roots(S3))));
+    finish_requests(&mut app);
+    app.navigate(1, "/docs/a".into(), None);
+    assert!(!app.pending.values().any(|p| matches!(p, Pending::Roots(_))));
+    finish_requests(&mut app);
+    // Copy from there to this computer: each side's own icon.
+    app.active = 1;
+    let p = app.panel_mut(1);
+    p.cursor = p.listing.position_of("remote-item").unwrap() + usize::from(p.has_up());
+    app.start_transfer(&ctx, Op::Copy, false);
+    let (from, to) = app.op_icons(&app.ops[0]);
+    let is_dir = app.ops[0].dlg.is_dir;
+    assert_eq!(from, if is_dir { P::RemoteFolder } else { P::File });
+    assert_eq!(to, P::from(is_dir));
 }
 
 #[test]

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use eframe::egui::{self, accesskit, pos2, vec2, FontId, Id, Rect, Sense, Stroke, Ui};
 
-use crate::panel::folder_icon;
+use crate::drives::{place_icon, PlaceIcon};
 use crate::theme::Theme;
 
 pub const BAR_H: f32 = 28.0;
@@ -75,7 +75,7 @@ struct TabDrag {
     grab_dx: f32,
     width: f32,
     label: String,
-    icon: Option<RootIcon>,
+    icon: PlaceIcon,
     /// Position it would get in the other strip, while over it (that strip
     /// works it out).
     over_other: Option<usize>,
@@ -181,8 +181,8 @@ pub enum TabAction {
 }
 
 pub struct TabInfo {
-    /// An empty plugin root has the same icon as its places menu heading.
-    pub icon: Option<RootIcon>,
+    /// Of the folder (or drive, server, archive…) it shows.
+    pub icon: PlaceIcon,
     pub label: String,
     pub path: String,
     pub loading: bool,
@@ -692,10 +692,8 @@ fn tab(
     let icon_c = pos2(rect.left() + PAD_L + 7.0, rect.center().y);
     if t.filtered {
         funnel_icon(painter, icon_c, theme.accent);
-    } else if let Some(icon) = t.icon {
-        root_icon(painter, icon_c, theme.file_icon, icon);
     } else {
-        folder_icon(painter, icon_c, theme.folder, theme.folder_edge);
+        place_icon(painter, icon_c, theme, t.icon);
     }
 
     let color = if selected { theme.text } else { theme.muted };
@@ -813,15 +811,11 @@ fn tab(
 }
 
 /// A tab dragged in from the other panel: drawn where it would go.
-fn draw_ghost(ui: &Ui, rect: Rect, label: &str, icon: Option<RootIcon>, theme: &Theme) {
+fn draw_ghost(ui: &Ui, rect: Rect, label: &str, icon: PlaceIcon, theme: &Theme) {
     let painter = ui.painter();
     painter.rect(lifted(rect), 6.0, theme.panel, Stroke::new(1.0_f32, theme.border_active), egui::StrokeKind::Middle);
     let icon_c = pos2(rect.left() + PAD_L + 7.0, rect.center().y);
-    if let Some(icon) = icon {
-        root_icon(painter, icon_c, theme.file_icon, icon);
-    } else {
-        folder_icon(painter, icon_c, theme.folder, theme.folder_edge);
-    }
+    place_icon(painter, icon_c, theme, icon);
     let chrome = PAD_L + ICON + 8.0 + CLOSE + PAD_R;
     let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), FontId::proportional(13.0), theme.text);
     job.wrap = egui::text::TextWrapping {
@@ -990,7 +984,7 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let tabs = [TabInfo {
-            icon: None,
+            icon: PlaceIcon::Folder,
             label: "Home".to_owned(),
             path: "home".to_owned(),
             loading: false,

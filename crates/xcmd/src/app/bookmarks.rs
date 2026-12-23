@@ -201,6 +201,11 @@ impl XcmdApp {
                 (format!("Remove {n} bookmarks"), format!("Remove these {n} bookmarks?"), "Bookmarks".to_owned(), Some(Several::new(&items).names))
             }
         };
+        // One: what it is a bookmark of; several: Bookmarks.
+        let icon = match names.as_slice() {
+            [one] => self.bookmark_icons().into_iter().find(|(_, n, _)| n == one).map_or(crate::drives::PlaceIcon::Folder, |(_, _, icon)| icon),
+            _ => self.location_icon(BOOKMARKS, ""),
+        };
         let prompt = Prompt::new(
             PromptText {
                 title,
@@ -213,6 +218,7 @@ impl XcmdApp {
             },
             String::new(),
         )
+        .context_icon(icon)
         .confirm(question, list, "Only the bookmarks go: their folders stay as they are.".to_owned());
         self.open_prompt_for(ctx, PromptFor::RemoveBookmarks { names }, UNKNOWN, "/".into(), prompt);
     }

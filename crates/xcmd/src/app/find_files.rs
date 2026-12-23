@@ -20,7 +20,7 @@ impl XcmdApp {
             return self.toast("Open a drive to search it");
         }
         let history = self.settings.find_names.clone();
-        let form = match &p.results {
+        let mut form = match &p.results {
             Some(r) => FindDialog::again(&r.spec.form, uid, history),
             None => {
                 let archives_ok = self.hosts[p.plugin].as_ref().is_some_and(|h| h.info.local || h.info.supports(op::READ));
@@ -28,6 +28,7 @@ impl XcmdApp {
                 FindDialog::new(uid, p.listing.path.clone(), names, history, archives_ok)
             }
         };
+        form.root_icon = self.location_icon(p.plugin, &form.root);
         let name = path::file_name(&form.root, &p.sep);
         let title = format!("Find files in {}", if name.is_empty() { form.root.as_str() } else { name.as_str() });
         let plugin = p.plugin;

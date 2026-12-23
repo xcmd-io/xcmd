@@ -284,7 +284,6 @@ pub struct Panel {
     /// Persistent plugin identifier, including when that plugin is unavailable.
     pub plugin_key: String,
     root_name: String,
-    root_icon: Option<String>,
     /// How its plugin draws the items of a folder of each layout (by key),
     /// and of its top level (see `item_icon` in the protocol).
     layout_icons: Vec<(String, String)>,
@@ -292,6 +291,10 @@ pub struct Panel {
     /// At its plugin's top level: its places (path, name) and what each is
     /// drawn as, as in the drive menu; the app sets it before each frame.
     pub(crate) place_icons: Vec<(String, String, crate::drives::PlaceIcon)>,
+    /// What the folder shown is drawn as, before its path, and what the
+    /// folders in it are; the app sets them before each frame.
+    pub(crate) location_icon: crate::drives::PlaceIcon,
+    pub(crate) folders_icon: crate::drives::PlaceIcon,
     /// Widths that fit their values, of text columns given none (column
     /// index, width), and for which listing and columns they were measured.
     fits: Option<(FitKey, Vec<(usize, f32)>)>,
@@ -422,10 +425,11 @@ impl Panel {
             plugin: 0,
             plugin_key: crate::settings::LOCAL_KEY.into(),
             root_name: "Drives".into(),
-            root_icon: None,
             layout_icons: Vec::new(),
             root_item_icon: None,
             place_icons: Vec::new(),
+            location_icon: crate::drives::PlaceIcon::Folder,
+            folders_icon: crate::drives::PlaceIcon::Folder,
             fits: None,
             local_paths: true,
             listing,
@@ -1116,7 +1120,6 @@ impl Panel {
 
     pub fn set_plugin_info(&mut self, info: &xcmd_protocol::PluginInfo) {
         self.root_name = root_name(info);
-        self.root_icon = info.root_icon.clone();
         self.layout_icons = info.layouts.iter().filter_map(|l| Some((l.key.clone(), l.icon.clone()?))).collect();
         self.root_item_icon = info.root_item_icon.clone();
         self.local_paths = info.local;
@@ -1197,10 +1200,6 @@ impl Panel {
 
     pub fn can_accept_drop(&self, items: &DragItems) -> bool {
         items.can_drop(self.plugin, &self.listing.path, &self.sep, self.local_paths)
-    }
-
-    pub fn root_icon(&self) -> Option<&str> {
-        self.listing.path.is_empty().then_some(self.root_icon.as_deref().unwrap_or(xcmd_protocol::root_icon::DRIVE))
     }
 
     pub fn child_path(&self, name: &str) -> String {
@@ -1741,12 +1740,7 @@ impl Panel {
         if self.drives_open || icon_hovered {
             theme.fill(&path_painter, icon_rect, 6.0, if self.drives_open { theme.selection } else { theme.hover });
         }
-        crate::tabs::root_icon(
-            &path_painter,
-            icon_center,
-            theme.file_icon,
-            crate::tabs::RootIcon::from_name(self.root_icon.as_deref()),
-        );
+        crate::drives::place_icon(&path_painter, icon_center, theme, self.location_icon);
         let path_x = header.left() + 34.0;
         let crumbs_area = Rect::from_min_max(pos2(path_x, header.top()), pos2(path_area.right().max(path_x), header.bottom()));
         if !active {
@@ -2835,7 +2829,7 @@ impl Panel {
         let cut_cells: std::cell::RefCell<Vec<(Rect, String)>> = std::cell::RefCell::new(Vec::new());
         let sep = self.sep.clone();
         let object = self.object_icon();
-        let place = self.place_icon(&name);
+        let place = self.place_icon(&name).or(is_dir.then_some(self.folders_icon));
         let draw_cell = |painter: &Painter, c: usize, cell: &Cell| {
             let (x0, x1) = (left + cell.x0, left + cell.x1);
             if cell.kind == ColumnType::Name {
@@ -3676,7 +3670,11 @@ pub(crate) fn triangle(p: &Painter, c: Pos2, down: bool, color: Color32) {
 }
 
 pub fn folder_icon(p: &Painter, c: Pos2, color: Color32, edge: Option<Color32>) {
-    let body = Rect::from_center_size(c + vec2(0.0, 1.0), vec2(14.0, 10.0));
+    folder_shape(p, Rect::from_center_size(c + vec2(0.0, 1.0), vec2(14.0, 10.0)), color, edge);
+}
+
+/// A folder whose front is `body`; its tab stands 2 above it.
+pub(crate) fn folder_shape(p: &Painter, body: Rect, color: Color32, edge: Option<Color32>) {
     let tab = Rect::from_min_size(body.min - vec2(0.0, 2.0), vec2(6.0, 3.0));
     match edge {
         None => {
@@ -4073,7 +4071,7 @@ fn file_icon(p: &Painter, c: Pos2, color: Color32) {
     p.hline(r.left() + 2.5..=r.right() - 2.5, r.top() + 7.5, Stroke::new(1.0_f32, color.gamma_multiply(0.7)));
 }
 
-fn zip_icon(p: &Painter, c: Pos2, color: Color32) {
+pub(crate) fn zip_icon(p: &Painter, c: Pos2, color: Color32) {
     let r = Rect::from_center_size(c, vec2(10.0, 13.0));
     p.rect_stroke(r, 2.0, Stroke::new(1.2_f32, color), egui::StrokeKind::Middle);
     p.add(Shape::line(
@@ -4483,13 +4481,12 @@ mod tests {
     }
 
     #[test]
-    fn address_shows_plugin_icon_beyond_the_root() {
+    fn the_path_starts_with_the_icon_of_its_folder() {
         let mut panel = panel_with(&[]);
         let mut info = xcmd_plugin_local::info();
         info.local = false;
-        info.root_icon = Some(xcmd_protocol::root_icon::TERMINAL.into());
         panel.set_plugin_info(&info);
-        assert_eq!(panel.root_icon(), None);
+        panel.location_icon = crate::drives::PlaceIcon::Top(crate::tabs::RootIcon::Terminal);
         let ctx = egui::Context::default();
         let theme = Theme::light();
         let output = ctx.run_ui(

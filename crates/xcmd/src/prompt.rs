@@ -23,6 +23,7 @@ use eframe::egui::{
 use xcmd_core::listing::split_ext;
 
 use crate::dialog::{alt_key, caption, context_box, context_text_box, field_box, footer, heading, keyed_caption, pick_keys, Button};
+use crate::drives::PlaceIcon;
 use crate::theme::Theme;
 
 pub enum PromptOutcome {
@@ -39,11 +40,9 @@ pub struct Prompt {
     /// folder's full path.
     context_label: String,
     context: String,
-    /// The context's icon: of a folder (`Some(true)`), of a file, or none
-    /// when the context is no file or folder.
-    context_icon: Option<bool>,
-    /// The context is a plugin: its icon (instead of `context_icon`).
-    context_plugin: Option<crate::tabs::RootIcon>,
+    /// The context's icon: what it is; None when it is no file, folder or
+    /// plugin.
+    context_icon: Option<PlaceIcon>,
     /// The text is the name of an item (`Some(is_dir)`): F2
     /// cycles the selection through name, all, extension.
     name_of: Option<bool>,
@@ -119,8 +118,7 @@ impl Prompt {
             title: t.title,
             context_label: t.context_label.into(),
             context: t.context,
-            context_icon: Some(t.context_is_dir),
-            context_plugin: None,
+            context_icon: Some(t.context_is_dir.into()),
             name_of: None,
             cycle: 0,
             label: t.label.into(),
@@ -139,11 +137,8 @@ impl Prompt {
 
     /// The context box, with its icon.
     fn context_box(&self, ui: &mut Ui, theme: &Theme) {
-        if let Some(icon) = self.context_plugin {
-            return crate::dialog::context_plugin_box(ui, theme, &self.context, icon);
-        }
         match self.context_icon {
-            Some(is_dir) => context_box(ui, theme, &self.context, is_dir),
+            Some(icon) => context_box(ui, theme, &self.context, icon),
             None => context_text_box(ui, theme, &self.context),
         }
     }
@@ -161,7 +156,14 @@ impl Prompt {
     /// The context is a plugin: it gets the plugin's `icon`, as the drive
     /// menu shows it.
     pub fn plugin_context(mut self, icon: crate::tabs::RootIcon) -> Self {
-        self.context_plugin = Some(icon);
+        self.context_icon = Some(PlaceIcon::Top(icon));
+        self
+    }
+
+    /// What the context is drawn as, where that isn't a plain folder or
+    /// file: a drive, a server, a folder on one.
+    pub fn context_icon(mut self, icon: PlaceIcon) -> Self {
+        self.context_icon = Some(icon);
         self
     }
 

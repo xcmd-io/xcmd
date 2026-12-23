@@ -174,8 +174,13 @@ impl XcmdApp {
         let editable_archives: Vec<bool> = (0..self.mount_parents.len())
             .map(|plugin| self.mount_parents[plugin].is_some() && self.archive_root(plugin).is_some())
             .collect();
-        for (k, o) in self.ops.iter_mut().enumerate() {
+        let icons: Vec<_> = self.ops.iter().map(|o| self.op_icons(o)).collect();
+        for ((k, o), (from_icon, to_icon)) in self.ops.iter_mut().enumerate().zip(icons) {
             let env = WindowEnv { theme, icon: &self.icon, main_window: self.main_window };
+            o.dlg.icon = from_icon;
+            if let Some(dest) = &mut o.dlg.dest {
+                dest.icon = to_icon;
+            }
             let sep = &o.sep;
             let destination = self.hosts[o.destination_plugin].as_ref();
             let rules = destination.map_or_else(|| NameRules::basic(sep), |h| h.info.names.clone());

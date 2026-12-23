@@ -130,6 +130,8 @@ pub struct FindDialog {
     pub uid: u64,
     /// The folder searched.
     pub root: String,
+    /// What it is drawn as.
+    pub root_icon: crate::drives::PlaceIcon,
     pub names: String,
     history: Vec<String>,
     /// Up / Down in the Names field: which of `history` it shows (None:
@@ -187,6 +189,7 @@ impl FindDialog {
         FindDialog {
             uid,
             root,
+            root_icon: crate::drives::PlaceIcon::Folder,
             names,
             history,
             history_pos: None,
@@ -615,7 +618,7 @@ impl FindDialog {
 
         // What is searched, in full; only the items selected, if so.
         dialog::caption(ui, theme, "Search in");
-        dialog::context_box(ui, theme, &self.root, true);
+        dialog::context_box(ui, theme, &self.root, self.root_icon);
         if selected > 0 {
             ui.add_space(8.0);
             let label = format!("Only the {}", fmt::plural(selected, "selected item", "selected items"));

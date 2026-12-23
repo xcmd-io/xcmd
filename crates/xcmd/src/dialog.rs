@@ -15,6 +15,7 @@ use eframe::egui::{
 };
 
 use crate::owner;
+use crate::drives::PlaceIcon;
 use crate::panel::item_icon;
 use crate::theme::Theme;
 
@@ -513,9 +514,10 @@ pub fn boxed_edit(ui: &mut Ui, theme: &Theme, id: Id, margin: Margin, edit: egui
 pub const FIELD: Margin = Margin::symmetric(9, 5);
 
 /// The file or folder a dialog acts on, in full: an inset box with its
-/// icon and path (wrapped, selectable so it can be copied).
-pub fn context_box(ui: &mut Ui, theme: &Theme, path: &str, is_dir: bool) {
-    context_frame(ui, theme, path, Some(ContextIcon::Item(is_dir)));
+/// icon and path (wrapped, selectable so it can be copied). `icon`: what
+/// it is, or whether it is a folder, for one on this computer.
+pub fn context_box(ui: &mut Ui, theme: &Theme, path: &str, icon: impl Into<PlaceIcon>) {
+    context_frame(ui, theme, path, Some(icon.into()));
 }
 
 /// The same for what a dialog acts on that is no file or folder: the text
@@ -524,29 +526,16 @@ pub fn context_text_box(ui: &mut Ui, theme: &Theme, text: &str) {
     context_frame(ui, theme, text, None);
 }
 
-/// The same for a plugin: its name after its icon, as the drive menu
-/// shows it.
-pub fn context_plugin_box(ui: &mut Ui, theme: &Theme, name: &str, icon: crate::tabs::RootIcon) {
-    context_frame(ui, theme, name, Some(ContextIcon::Root(icon)));
-}
-
-/// A context box's icon: of an item (a folder if true), or of a plugin.
-#[derive(Clone, Copy)]
-enum ContextIcon {
-    Item(bool),
-    Root(crate::tabs::RootIcon),
-}
-
 /// Space between the icon and the path in a context box.
 const ICON_GAP: f32 = 8.0;
 
-/// `text` in the context box, after `icon` if any (an item's is that of an
-/// item named `text`).
+/// `text` in the context box, after `icon` if any (a file's is that of a
+/// file named `text`).
 ///
 /// The text can be selected (and copied) as in a read-only field: the
 /// whole box takes the pointer, with the text cursor anywhere in it, and a
 /// drag from beside the text selects from its nearest character.
-fn context_frame(ui: &mut Ui, theme: &Theme, text: &str, icon: Option<ContextIcon>) {
+fn context_frame(ui: &mut Ui, theme: &Theme, text: &str, icon: Option<PlaceIcon>) {
     let mut laid_out = None;
     let frame = egui::Frame::NONE
         .fill(theme.panel)
@@ -562,8 +551,8 @@ fn context_frame(ui: &mut Ui, theme: &Theme, text: &str, icon: Option<ContextIco
                 if let Some(icon) = icon {
                     let (rect, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
                     match icon {
-                        ContextIcon::Item(is_dir) => item_icon(ui.painter(), rect.center(), theme, text, is_dir),
-                        ContextIcon::Root(root) => crate::tabs::root_icon(ui.painter(), rect.center(), theme.file_icon, root),
+                        PlaceIcon::File => item_icon(ui.painter(), rect.center(), theme, text, false),
+                        icon => crate::drives::place_icon(ui.painter(), rect.center(), theme, icon),
                     }
                 }
                 // Room for the text, wrapped; drawn over the box below.
