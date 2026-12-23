@@ -6,6 +6,10 @@
 
 pub mod connections;
 pub mod credentials;
+#[cfg(feature = "server")]
+pub mod server;
+#[cfg(feature = "tls")]
+pub mod tls;
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -43,6 +47,14 @@ impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
         Self::new("io", error.to_string())
     }
+}
+
+/// A server certificate that didn't verify: its SHA-256 fingerprint
+/// (`AB:CD:…`) and why, to show the user (see `tls`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub fingerprint: String,
+    pub reason: String,
 }
 
 /// The user's answer to a form: the choice made and the fields' values.
