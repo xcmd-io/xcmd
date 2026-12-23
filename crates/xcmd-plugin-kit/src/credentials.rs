@@ -68,6 +68,18 @@ impl Secret {
         .await
     }
 
+    /// Saves `password` where that needs no question: in the OS credential
+    /// store, not in portable xcmd's files (which need the master password).
+    /// For a secret the service replaced by itself (a rotated token).
+    pub async fn set_quietly(&self, password: &str) -> Result<()> {
+        if xcmd_core::secrets::store_dir().is_some() {
+            return Ok(());
+        }
+        let me = self.clone();
+        let password = Zeroizing::new(password.to_owned());
+        blocking(move || me.entry()?.set_password(&password).map_err(|error| credential_error("The OS credential store could not save the token", error))).await
+    }
+
     /// Saves a password that just worked; if the store refuses, asks
     /// whether to go on without saving it.
     pub async fn set_or_confirm(&self, password: &str, job: &mut Job) -> Result<()> {

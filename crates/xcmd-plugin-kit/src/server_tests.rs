@@ -170,17 +170,22 @@ impl Backend for Memory {
         Ok(new)
     }
     fn secret(&self, config: &Config) -> Option<Secret> {
-        (config.host == "locked").then(|| Secret::new("xcmd.memtest", "me@locked"))
+        matches!(config.host.as_str(), "locked" | "oauth").then(|| Secret::new("xcmd.memtest", format!("me@{}", config.host)))
     }
     async fn connect(&self, config: &Config, password: Option<&str>) -> std::result::Result<Mem, ConnectError> {
         match (config.host.as_str(), password, config.pin.as_deref()) {
-            ("locked", Some("open sesame"), _) | ("plain", ..) | ("selfsigned", _, Some("AA:BB")) => Ok(Mem { copies: false }),
+            ("locked", Some("open sesame"), _) | ("oauth", Some("refresh-token"), _) | ("plain", ..) | ("selfsigned", _, Some("AA:BB")) => Ok(Mem { copies: false }),
+            ("oauth", ..) => Err(ConnectError::Password(None)),
             ("locked", ..) => Err(ConnectError::Password(None)),
             ("selfsigned", ..) => Err(ConnectError::Certificate(crate::Refused { fingerprint: "AA:BB".into(), reason: "self-signed".into() })),
             ("copies", ..) => Ok(Mem { copies: true }),
             _ => Err(ConnectError::Failed(Failure::new("io", "No route to host"))),
         }
     }
+    async fn sign_in(&self, config: &Config, _: &mut Job) -> Result<Option<String>> {
+        Ok((config.host == "oauth").then(|| "refresh-token".to_owned()))
+    }
+
     fn trust(&self, config: &Config, fingerprint: &str) -> Config {
         Config { pin: Some(fingerprint.into()), ..config.clone() }
     }
@@ -377,4 +382,15 @@ fn connections_are_renamed_reordered_and_removed() {
     ask(&plugin, Request::Delete { id: 5, path: String::new(), names: vec!["dav".into()], trash: false }, &[]);
     assert_eq!(names(&ask(&plugin, Request::List { id: 6, path: String::new(), base: None }, &[])), ["ftp"]);
     assert_eq!(error(&ask(&plugin, Request::List { id: 7, path: "/dav".into(), base: None }, &[])).as_deref(), Some(code::NOT_FOUND));
+}
+
+#[test]
+fn a_backend_that_signs_in_is_not_asked_for_a_password() {
+    let _lock = capture_lock();
+    let _dir = setup();
+    let plugin = Arc::new(Remote::new(Memory));
+    ask(&plugin, Request::Mkdir { id: 1, path: String::new(), name: "cloud".into() }, &[("save", &[("name", ""), ("host", "oauth")])]);
+    let listed = ask(&plugin, Request::List { id: 2, path: "/cloud".into(), base: None }, &[]);
+    assert_eq!(error(&listed), None, "{listed:?}");
+    assert!(!listed.iter().any(|r| matches!(r, Response::Form { .. })), "{listed:?}");
 }

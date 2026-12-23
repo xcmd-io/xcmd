@@ -148,6 +148,12 @@ pub trait Backend: Send + Sync + 'static {
     fn allow_unencrypted(&self, config: &Self::Config) -> Self::Config {
         config.clone()
     }
+    /// Signs in where the service's sign-in is in a browser (OAuth): the
+    /// secret to connect with and save (a refresh token). None: a password
+    /// is asked for.
+    fn sign_in(&self, _config: &Self::Config, _job: &mut Job) -> impl Future<Output = Result<Option<String>>> + Send {
+        async { Ok(None) }
+    }
     /// Connections found rather than saved (attached devices), in order;
     /// None: the saved connections. Found ones can't be made, renamed,
     /// reordered, removed or edited.
@@ -160,6 +166,11 @@ pub trait Backend: Send + Sync + 'static {
 /// level's columns after Name, the connection settings' declarations, and
 /// whether files' times can be set.
 pub fn info(name: &str, package: &str, root_columns: Vec<ColumnDef>, connection: Vec<PropDecl>, mtime: bool) -> PluginInfo {
+    info_of(name, package, "files", root_columns, connection, mtime)
+}
+
+/// [`info`] of contribution `contribution` of its package.
+pub fn info_of(name: &str, package: &str, contribution: &str, root_columns: Vec<ColumnDef>, connection: Vec<PropDecl>, mtime: bool) -> PluginInfo {
     let mut props = vec![if mtime { PropDecl::new("modified", "Modified", PropType::DateTime, group::TIMES).edit() } else { PropDecl::new("modified", "Modified", PropType::DateTime, group::TIMES) }];
     props.extend(connection);
     let mut ops = vec![op::ROOTS, op::REORDER, op::READ, op::WRITE, op::MKDIR, op::RENAME, op::DELETE, op::COPY, op::MOVE, op::SIZE, op::PROPS, op::SET_PROPS];
@@ -191,7 +202,7 @@ pub fn info(name: &str, package: &str, root_columns: Vec<ColumnDef>, connection:
         local: false,
         container: None,
         package: Some(package.into()),
-        contribution: Some("files".into()),
+        contribution: Some(contribution.into()),
         roles: vec!["filesystem".into()],
         actions: Vec::new(),
     }
@@ -395,6 +406,11 @@ impl<B: Backend> Remote<B> {
                     let Some(secret) = &secret else {
                         return Err(Failure::new(code::ACCESS_DENIED, why.unwrap_or_else(|| "The server refused the login".into())));
                     };
+                    if let Some(token) = self.backend.sign_in(&config, job).await? {
+                        password = Some(zeroize::Zeroizing::new(token));
+                        save = true;
+                        continue;
+                    }
                     let why = match (why, password.is_some()) {
                         (Some(why), true) => format!("The password was refused: {why}\n"),
                         (None, true) => "The password was refused.\n".into(),
