@@ -3,7 +3,7 @@
 A modern, cross-platform, open-source dual-pane file manager written in Rust.
 
 * **Plugins are external processes.** Their content comes from plugins for the
-  local file system, SFTP, FTP, WebDAV, S3, or archives. A plugin is
+  local file system, SFTP, FTP, WebDAV, SMB, S3, or archives. A plugin is
   any executable speaking a small JSON-lines protocol over stdin/stdout, so
   you can write one in any language ([protocol](crates/xcmd-protocol/README.md),
   [Python example](examples/plugins/listdir/listdir.py)).
@@ -1928,6 +1928,30 @@ deleted in one request. Modification times are kept where the server takes
 them: Nextcloud and ownCloud do (`X-OC-Mtime`, `lastmodified`); elsewhere
 an upload has the time it was made.
 
+### SMB plugin
+
+Install the **SMB** package (Settings → Plugins), or build it with
+`cargo build -p xcmd-plugin-smb`. It reaches Windows file sharing (SMB 2
+and 3: Windows, macOS, Samba, NAS boxes) on Linux and macOS, where a share
+isn't a path of the system; on Windows, `\\server\share` paths work in the
+local panels too. **New connection…** (or **F7** at its top level) asks
+for a name, the server (`nas`, `10.0.0.5`, `\\nas`), the port (445) and a
+username: `DOMAIN\name` for a domain account, empty to sign in as a guest.
+A connection lists the server's shares (not the administrative ones, such
+as `C$`; type `/connection/C$` to open one); paths are
+`/connection/share/folder/file`. Connections are ordered, renamed, removed
+and edited (**Alt+Enter**) as for the other servers, and a password is
+asked for when the server wants one and saved on request.
+
+Signing and encryption are negotiated as the server asks (SMB 3.1.1
+encrypts where the share requires it). Files are read in ranges and
+written back only while their size and time are as they were read. An
+upload goes to a hidden `.name.xcmd-part` and is renamed into place, and
+keeps its modification time. Copies of files within a share happen on the
+server where it can (server-side copy), else through this computer.
+Folders' times are not set. DFS links are followed; a dropped connection
+reconnects by itself.
+
 ### SQL Server plugin (in development)
 
 Build `xcmd-plugin-mssql` next to xcmd to browse Microsoft SQL Server and
@@ -2480,6 +2504,7 @@ crates/
                      file systems on servers, TLS with pinned certificates
   xcmd-plugin-ftp    FTP and FTPS plugin
   xcmd-plugin-webdav WebDAV plugin (Nextcloud, ownCloud, NAS…)
+  xcmd-plugin-smb    SMB (Windows file sharing) plugin
   xcmd-plugin-zip    ZIP archive engine and container provider (in development)
   xcmd-plugin-7z     7z archive engine and container provider
   xcmd-plugin-rar    RAR archive engine and container provider

@@ -1,0 +1,25 @@
+{
+  "manifest": 1,
+  "id": "smb",
+  "name": "SMB",
+  "description": "Windows file sharing: shares of Windows, macOS, Samba and NAS servers",
+  "contributes": [
+    {
+      "type": "executable",
+      "id": "files",
+      "path": "bin/xcmd-plugin-smb",
+      "roles": [
+        "filesystem"
+      ],
+      "name": "SMB",
+      "root_name": "SMB",
+      "actions": [
+        {
+          "id": "new-connection",
+          "title": "New SMB connection…",
+          "palette": true
+        }
+      ]
+    }
+  ]
+}
