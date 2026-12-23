@@ -1182,9 +1182,9 @@ its list is empty.
 
 Each place has the icon of what it is: a drive, a USB stick, a network
 drive, a disc, the home folder, a server (a saved connection), an AWS
-profile or an Android device. The panel's list of drives, connections or
-bookmarks shows the same icons. A bookmark is a folder, unless it is of one
-of these places.
+profile or cloud account, or an Android device. The panel's list of drives,
+connections or bookmarks shows the same icons. A bookmark is a folder,
+unless it is of one of these places.
 
 `Alt+F1` and
 `Alt+F2` open the menu of the left and right panel under the path's icon, as

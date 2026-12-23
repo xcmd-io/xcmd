@@ -24,7 +24,7 @@ use xcmd_plugin_kit::connections::Store;
 use xcmd_plugin_kit::credentials::Secret;
 use xcmd_plugin_kit::server::{self, new_name_problem, optional, Backend, ConnectError, Remote, Session, CONNECTION};
 use xcmd_plugin_kit::{field, Failure, Job, Result};
-use xcmd_protocol::{code, Choice, Kind, PluginInfo, PropChange, PropDecl, PropType, PropValue, Value};
+use xcmd_protocol::{code, item_icon, root_icon, Choice, Kind, PluginInfo, PropChange, PropDecl, PropType, PropValue, Value};
 
 use crate::api::Api;
 use crate::oauth::{Client, Endpoints};
@@ -84,13 +84,15 @@ impl<S: Service> Backend for Cloud<S> {
     }
 
     fn info(&self) -> PluginInfo {
-        server::info(
+        let info = server::info(
             S::STORE.label,
             S::PACKAGE,
             Vec::new(),
             vec![PropDecl::new("client_id", "App (client ID)", PropType::Text, CONNECTION).edit().only(Kind::Dir).hint("empty: the plugin's")],
             true,
-        )
+        );
+        // Its connections are accounts, not servers.
+        PluginInfo { root_icon: Some(root_icon::CLOUD.into()), root_item_icon: Some(item_icon::USER.into()), ..info }
     }
 
     async fn ask_new(&self, name: Option<&str>, job: &mut Job) -> Result<(String, Config)> {

@@ -861,6 +861,8 @@ pub(crate) enum RootIcon {
     Network,
     /// Phones and tablets (Android's).
     Phone,
+    /// Cloud drives (OneDrive's, Dropbox's, Google Drive's).
+    Cloud,
     /// The drive menu's Bookmarks group.
     Bookmark,
     /// An archive plugin's (ZIP's), where Settings lists plugins.
@@ -877,6 +879,7 @@ impl RootIcon {
             Some(xcmd_protocol::root_icon::GLOBE) => Self::Globe,
             Some(xcmd_protocol::root_icon::NETWORK) => Self::Network,
             Some(xcmd_protocol::root_icon::PHONE) => Self::Phone,
+            Some(xcmd_protocol::root_icon::CLOUD) => Self::Cloud,
             Some(BOOKMARK_ICON) => Self::Bookmark,
             _ => Self::Drive,
         }
@@ -936,6 +939,19 @@ pub(crate) fn root_icon(p: &egui::Painter, c: egui::Pos2, color: egui::Color32, 
         RootIcon::Phone => {
             p.rect_stroke(Rect::from_center_size(c, vec2(8.5, 13.0)), 1.8, stroke, egui::StrokeKind::Middle);
             p.hline(c.x - 1.5..=c.x + 1.5, c.y + 4.0, stroke);
+        }
+        // Three round puffs on a flat base: an arc of each (its center,
+        // radius, and from and to where it meets the next, in degrees).
+        RootIcon::Cloud => {
+            let puffs = [(-3.9, 1.7, 2.8, 90.0, 256.0), (-0.4, -1.0, 4.2, 180.0, 359.0), (4.1, 1.7, 2.8, -96.0, 90.0_f32)];
+            let outline = puffs.iter().enumerate().flat_map(|(n, &(x, y, r, from, to))| {
+                // (The arcs meet: not that point twice.)
+                (usize::from(n > 0)..=12).map(move |i| {
+                    let a = (from + (to - from) * i as f32 / 12.0).to_radians();
+                    c + vec2(x + r * a.cos(), y + r * a.sin())
+                })
+            });
+            p.add(egui::Shape::closed_line(outline.collect(), stroke));
         }
         // A ribbon with a notch at the bottom.
         RootIcon::Bookmark => {

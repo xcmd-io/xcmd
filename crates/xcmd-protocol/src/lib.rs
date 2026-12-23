@@ -203,6 +203,8 @@ pub mod root_icon {
     pub const NETWORK: &str = "network";
     /// Phones and tablets (Android).
     pub const PHONE: &str = "phone";
+    /// Cloud drives (OneDrive, Dropbox).
+    pub const CLOUD: &str = "cloud";
 }
 
 /// A place to start from, as the drive menu shows it: a drive, the home

@@ -1273,7 +1273,7 @@ mod tests {
         let ctx = Context::default();
         let mut drawn: Vec<Vec<egui::Shape>> = Vec::new();
         for icon in [Folder, Drive, Removable, Network, Optical, Home, Server, Profile, Object(ObjectIcon::Server), Top(crate::tabs::RootIcon::Computer), Top(crate::tabs::RootIcon::Globe),
-            Top(crate::tabs::RootIcon::Phone), Object(ObjectIcon::Phone)] {
+            Top(crate::tabs::RootIcon::Phone), Object(ObjectIcon::Phone), Top(crate::tabs::RootIcon::Cloud), Object(ObjectIcon::User)] {
             let output = ctx.run_ui(egui::RawInput::default(), |ui| place_icon(ui.painter(), pos2(100.0, 100.0), &theme, icon));
             let shapes: Vec<_> = output.shapes.iter().map(|s| s.shape.clone()).collect();
             output.drop_without_applying_deltas();

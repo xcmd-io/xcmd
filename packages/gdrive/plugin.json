@@ -13,6 +13,7 @@
       ],
       "name": "Google Drive",
       "root_name": "Google Drive",
+      "root_icon": "cloud",
       "actions": [
         {
           "id": "new-connection",

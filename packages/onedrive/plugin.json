@@ -13,6 +13,7 @@
       ],
       "name": "OneDrive",
       "root_name": "OneDrive",
+      "root_icon": "cloud",
       "actions": [
         {
           "id": "new-connection",

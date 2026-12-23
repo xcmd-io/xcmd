@@ -13,6 +13,7 @@
       ],
       "name": "Dropbox",
       "root_name": "Dropbox",
+      "root_icon": "cloud",
       "actions": [
         {
           "id": "new-connection",
