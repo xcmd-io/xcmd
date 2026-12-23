@@ -1107,6 +1107,7 @@ impl XcmdApp {
         // Local files now; another file system when first needed (a tab
         // of it, the drive menu, going there), except those of saved tabs.
         let in_tabs: HashSet<&str> = settings.tabs.iter().flatten().map(|t| t.plugin.as_str()).collect();
+        let mut launches = Vec::new();
         for &slot in &slots.file_systems {
             let key = &slots.keys[slot];
             // Not the ones turned off in Settings → Plugins.
@@ -1118,11 +1119,36 @@ impl XcmdApp {
                 continue;
             };
             let name = entry.exe.name.clone().unwrap_or_else(|| key.clone());
-            match entry.launch.command().and_then(|cmd| PluginHost::spawn(cmd, waker.clone())) {
-                Ok(host) => hosts[slot] = Some(host),
+            match entry.launch.command() {
+                Ok(command) => launches.push((slot, name, command)),
                 Err(e) => errors[slot] = Some(format!("Could not start the {name} plugin: {e}")),
             }
         }
+        // Each plugin's hello handshake can take seconds. Start all the
+        // required plugins together rather than paying that latency serially.
+        std::thread::scope(|scope| {
+            let mut starting = Vec::with_capacity(launches.len());
+            for (slot, name, command) in launches {
+                let plugin_waker = waker.clone();
+                match std::thread::Builder::new()
+                    .name(format!("xcmd-plugin-start-{slot}"))
+                    .spawn_scoped(scope, move || PluginHost::spawn(command, plugin_waker))
+                {
+                    Ok(join) => starting.push((slot, name, join)),
+                    Err(e) => {
+                        errors[slot] = Some(format!("Could not start the {name} plugin: {e}"));
+                    }
+                }
+            }
+            for (slot, name, join) in starting {
+                match join.join().expect("plugin startup thread panicked") {
+                    Ok(host) => hosts[slot] = Some(host),
+                    Err(e) => {
+                        errors[slot] = Some(format!("Could not start the {name} plugin: {e}"));
+                    }
+                }
+            }
+        });
         let mut app = Self::with_plugins(&cc.egui_ctx, settings, restorer, hosts, errors, slots, registry);
         app.updater = crate::updater::Updater::new();
         app
