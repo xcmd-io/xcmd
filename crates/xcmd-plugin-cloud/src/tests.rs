@@ -183,7 +183,12 @@ async fn signing_in_through_the_loopback_redirect() {
         std::thread::spawn(move || {
             let address = redirect.trim_start_matches("http://");
             let mut s = TcpStream::connect(address).unwrap();
-            write!(s, "GET /?code=good&state={state} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            // In pieces, as a browser may send it.
+            for piece in ["GET /?code=good&state=".to_owned(), format!("{state} HTTP/1.1\r\n"), "Host: x\r\n\r\n".to_owned()] {
+                s.write_all(piece.as_bytes()).unwrap();
+                s.flush().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
             let mut page = String::new();
             let _ = s.read_to_string(&mut page);
             assert!(page.contains("signed in"), "{page}");

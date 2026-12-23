@@ -98,9 +98,21 @@ fn query(line: &str, key: &str) -> Option<String> {
 async fn receive(listener: tokio::net::TcpListener, state: String) -> std::result::Result<String, String> {
     loop {
         let (mut socket, _) = listener.accept().await.map_err(|e| e.to_string())?;
-        let mut buffer = vec![0; 8192];
-        let n = tokio::time::timeout(Duration::from_secs(10), socket.read(&mut buffer)).await.map_err(|_| "The browser didn't finish".to_owned())?.map_err(|e| e.to_string())?;
-        let request = String::from_utf8_lossy(&buffer[..n]).into_owned();
+        // Up to the end of the request line, which may come in pieces.
+        let mut request = Vec::new();
+        let read = async {
+            let mut buffer = [0; 4096];
+            while !request.windows(2).any(|w| w == b"\r\n") && request.len() < 16384 {
+                let n = socket.read(&mut buffer).await?;
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..n]);
+            }
+            std::io::Result::Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(10), read).await.map_err(|_| "The browser didn't finish".to_owned())?.map_err(|e| e.to_string())?;
+        let request = String::from_utf8_lossy(&request).into_owned();
         let line = request.lines().next().unwrap_or_default().to_owned();
         let (code, error) = (query(&line, "code"), query(&line, "error"));
         if code.is_none() && error.is_none() {
