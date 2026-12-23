@@ -3028,6 +3028,171 @@ fn a_failed_plugin_can_be_restarted() {
 }
 
 #[test]
+fn delayed_startup_fixture() {
+    let Some(path) = std::env::args_os().find_map(|arg| {
+        arg.to_str().and_then(|s| s.strip_prefix("XCMD_STARTUP_GATE=").map(std::path::PathBuf::from))
+    }) else { return };
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if path.exists() {
+        println!();
+        xcmd_plugin_local::run();
+    }
+}
+
+#[test]
+fn startup_returns_before_a_plugin_handshake_finishes() {
+    let gate = tempfile::tempdir().unwrap();
+    let path = gate.path().join("release");
+    let mut registry = registry_of(&[("local", "files", "Local files")]);
+    registry.entries[0].launch = Launch::Program {
+        program: std::env::current_exe().unwrap(),
+        args: vec![
+            "--exact".into(), "app::key_tests::delayed_startup_fixture".into(), "--nocapture".into(), "--".into(),
+            format!("XCMD_STARTUP_GATE={}", path.display()).into(),
+        ],
+    };
+    let ctx = egui::Context::default();
+    let mut app = XcmdApp::new(&ctx, Settings::default(), Restorer::new(None, false), registry);
+    assert!(app.starting_plugins.contains_key(&LOCAL), "the unfinished handshake must not block startup");
+    assert!(app.panel(0).listing.is_loading());
+    let mut frame = eframe::Frame::_new_kittest();
+    ctx.run_ui(egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+        ..Default::default()
+    }, |ui| eframe::App::ui(&mut app, ui, &mut frame)).drop_without_applying_deltas();
+    assert!(app.starting_plugins.contains_key(&LOCAL), "the app can draw while the handshake waits");
+    std::fs::write(&path, b"ready").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.starting_plugins.contains_key(&LOCAL) && Instant::now() < deadline {
+        app.poll_starting_plugins();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.hosts[LOCAL].is_some(), "{:?}", app.plugin_errors[LOCAL]);
+    finish_requests(&mut app);
+    assert_eq!(app.panel(0).listing.path, app.hosts[LOCAL].as_ref().unwrap().info.home);
+}
+
+#[test]
+fn restored_tabs_load_as_each_starting_plugin_becomes_ready() {
+    let ctx = egui::Context::default();
+    let (local_tx, local_rx) = mpsc::channel();
+    let (remote_tx, remote_rx) = mpsc::channel();
+    let starting = HashMap::from([
+        (LOCAL, StartingPlugin { rx: local_rx, cancelled: Arc::new(AtomicBool::new(false)) }),
+        (S3, StartingPlugin { rx: remote_rx, cancelled: Arc::new(AtomicBool::new(false)) }),
+    ]);
+    let mut settings = Settings::default();
+    settings.tabs[1] = vec![
+        SavedTab::new("/first", Sort::default()).with_plugin("s3.files"),
+        SavedTab::new("/second", Sort::default()).with_plugin("s3.files"),
+    ];
+    let mut app = XcmdApp::with_plugins(
+        &ctx, settings, Restorer::new(None, false), vec![], vec![],
+        PluginSlots::fixtures(), Arc::default(), starting,
+    );
+    assert!(app.panel(0).listing.is_loading() && app.panel(1).listing.is_loading());
+    assert!(app.pending.is_empty(), "neither handshake blocks construction");
+    app.activate_tab(1, 1);
+    app.activate_tab(1, 0);
+    assert!(app.starting_plugins.contains_key(&S3), "changing tabs must not restart a pending plugin");
+    app.sync_tabs_setting();
+    assert!(app.settings.tabs[0].is_empty(), "an unresolved home is not saved as drives");
+
+    assert!(remote_tx.send(Ok(fixture_host("remote"))).is_ok());
+    app.poll_starting_plugins();
+    finish_requests(&mut app);
+    assert!(app.hosts[S3].is_some() && app.hosts[LOCAL].is_none());
+    assert_eq!(app.panel(1).listing.path, "/first");
+    assert!(app.sides[1].tabs[1].needs_load, "hidden tabs remain lazy");
+    app.activate_tab(1, 1);
+    finish_requests(&mut app);
+    assert_eq!(app.panel(1).listing.path, "/second");
+
+    assert!(local_tx.send(Ok(fixture_host("local"))).is_ok());
+    app.poll_starting_plugins();
+    finish_requests(&mut app);
+    assert_eq!(app.panel(0).listing.path, "/", "the default tab opens the plugin's home");
+    app.sync_tabs_setting();
+    assert_eq!(app.settings.tabs[0][0].path, "/");
+}
+
+#[test]
+fn leaving_a_loading_home_tab_does_not_restore_it_later() {
+    let ctx = egui::Context::default();
+    let (tx, rx) = mpsc::channel();
+    let starting = HashMap::from([(LOCAL, StartingPlugin { rx, cancelled: Arc::new(AtomicBool::new(false)) })]);
+    let mut app = XcmdApp::with_plugins(
+        &ctx, Settings::default(), Restorer::new(None, false), vec![], vec![],
+        PluginSlots::fixtures(), Arc::default(), starting,
+    );
+    app.select_plugin_place(0, BOOKMARKS, String::new(), false);
+    assert_eq!(app.panel(0).plugin, BOOKMARKS);
+    assert!(tx.send(Ok(fixture_host("local"))).is_ok());
+    app.poll_starting_plugins();
+    finish_requests(&mut app);
+    assert_eq!(app.panel(0).plugin, BOOKMARKS);
+    assert_eq!(app.panel(1).listing.path, "/");
+}
+
+#[test]
+fn starting_plugin_failure_and_cancellation_update_its_tabs() {
+    let ctx = egui::Context::default();
+    let (tx, rx) = mpsc::channel();
+    let flag = Arc::new(AtomicBool::new(false));
+    let starting = HashMap::from([(S3, StartingPlugin { rx, cancelled: flag.clone() })]);
+    let mut settings = Settings::default();
+    settings.tabs[1] = vec![SavedTab::new("/saved", Sort::default()).with_plugin("s3.files")];
+    let mut app = XcmdApp::with_plugins(
+        &ctx, settings, Restorer::new(None, false), vec![Some(fixture_host("local"))], vec![],
+        PluginSlots::fixtures(), Arc::default(), starting,
+    );
+    assert!(tx.send(Err(std::io::Error::other("handshake failed"))).is_ok());
+    app.poll_starting_plugins();
+    assert!(matches!(&app.panel(1).listing.state, LoadState::Failed(e) if e.contains("handshake failed")));
+    assert!(app.plugin_errors[S3].as_deref().is_some_and(|e| e.contains("handshake failed")));
+
+    let (tx, rx) = mpsc::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    app.starting_plugins.insert(S3, StartingPlugin { rx, cancelled: cancelled.clone() });
+    app.stop_plugin(S3, "disabled".into());
+    assert!(cancelled.load(Ordering::Acquire));
+    assert!(tx.send(Ok(fixture_host("remote"))).is_err(), "a cancelled result cannot restart the plugin");
+    assert!(matches!(&app.panel(1).listing.state, LoadState::Failed(e) if e == "disabled"));
+    assert!(flag.load(Ordering::Acquire));
+}
+
+#[test]
+fn replacing_a_plugin_while_it_starts_discards_the_old_handshake() {
+    let ctx = egui::Context::default();
+    let (tx, rx) = mpsc::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let starting = HashMap::from([(S3, StartingPlugin { rx, cancelled: cancelled.clone() })]);
+    let mut settings = Settings::default();
+    settings.tabs[1] = vec![SavedTab::new("/saved", Sort::default()).with_plugin("s3.files")];
+    let old = registry_of(&[("s3", "files", "Amazon S3")]);
+    let mut app = XcmdApp::with_plugins(
+        &ctx, settings, Restorer::new(None, false), vec![Some(fixture_host("local"))], vec![],
+        PluginSlots::fixtures(), Arc::new(old), starting,
+    );
+    let mut replacement = registry_of(&[("s3", "files", "Amazon S3")]);
+    replacement.entries[0].launch = Launch::Program { program: "xcmd-plugin-replacement-missing".into(), args: vec![] };
+    app.apply_registry(replacement);
+    assert!(cancelled.load(Ordering::Acquire));
+    assert!(tx.send(Ok(fixture_host("remote"))).is_err());
+    assert!(app.starting_plugins.contains_key(&S3), "the replacement starts in the background");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.starting_plugins.contains_key(&S3) && Instant::now() < deadline {
+        app.poll_starting_plugins();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.hosts[S3].is_none());
+    assert!(matches!(app.panel(1).listing.state, LoadState::Failed(_)));
+}
+
+#[test]
 fn routes_events_from_additional_plugin_instances() {
     let ctx = egui::Context::default();
     let hosts = [Some(fixture_host("local")), None, None];

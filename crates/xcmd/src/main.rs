@@ -55,6 +55,14 @@ mod updater;
 
 use eframe::egui;
 
+struct WakeOnDrop(xcmd_core::host::Waker);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 /// Window / taskbar icon: the diskette from `assets/icon.svg`, stored as raw
 /// 128×128 RGBA so no image decoder is needed (`assets/` has every format).
 fn app_icon() -> egui::IconData {
@@ -131,12 +139,74 @@ fn main() -> Result<(), eframe::Error> {
     eframe::run_native(
         "Cross Commander",
         options,
-        Box::new(move |cc| {
-            let mut app = app::XcmdApp::new(cc, settings, restorer);
-            if let Some(message) = update_message { app.report_update(message); }
-            Ok(Box::new(app))
-        }),
+        Box::new(move |cc| Ok(Box::new(Startup::new(&cc.egui_ctx, settings, restorer, update_message)?))),
     )
+}
+
+struct Startup {
+    registry: std::sync::mpsc::Receiver<xcmd_core::registry::Registry>,
+    pending: Option<(settings::Settings, placement::Restorer, Option<String>)>,
+    app: Option<app::XcmdApp>,
+    first_frame: bool,
+    error: Option<String>,
+}
+
+impl Startup {
+    fn new(ctx: &egui::Context, settings: settings::Settings, restorer: placement::Restorer, message: Option<String>) -> std::io::Result<Self> {
+        let (tx, registry) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::Builder::new().name("xcmd-plugin-discovery".into()).spawn(move || {
+            let _wake = WakeOnDrop(std::sync::Arc::new(move || ctx.request_repaint()));
+            let tx = tx;
+            let found = xcmd_core::registry::Registry::discover(app::built_in_packages());
+            let _ = tx.send(found);
+        })?;
+        Ok(Self { registry, pending: Some((settings, restorer, message)), app: None, first_frame: true, error: None })
+    }
+}
+
+impl eframe::App for Startup {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        self.app.as_ref().map_or_else(|| visuals.panel_fill.to_normalized_gamma_f32(), |app| app.clear_color(visuals))
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if let Some(app) = &mut self.app { app.raw_input_hook(ctx, input); }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.first_frame {
+            self.first_frame = false;
+            ui.ctx().request_repaint();
+        } else if self.app.is_none() && self.error.is_none() {
+            match self.registry.try_recv() {
+                Ok(registry) => {
+                    let (settings, restorer, message) = self.pending.take().expect("startup settings");
+                    let mut app = app::XcmdApp::new(ui.ctx(), settings, restorer, registry);
+                    if let Some(message) = message { app.report_update(message); }
+                    self.app = Some(app);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let message = "Plugin discovery stopped unexpectedly".to_owned();
+                    eprintln!("xcmd: {message}");
+                    self.error = Some(message);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(app) = &mut self.app {
+            app.ui(ui, frame);
+        } else {
+            ui.centered_and_justified(|ui| {
+                if let Some(error) = &self.error {
+                    ui.label(error);
+                } else {
+                    ui.spinner();
+                    ui.label("Finding plugins…");
+                }
+            });
+        }
+    }
 }
 
 struct UpdateError { message: String }
@@ -144,5 +214,29 @@ struct UpdateError { message: String }
 impl eframe::App for UpdateError {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         ui.label(&self.message);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_draws_before_discovery_and_reports_a_disconnected_worker() {
+        let (tx, registry) = std::sync::mpsc::channel();
+        let mut startup = Startup {
+            registry,
+            pending: Some((settings::Settings::default(), placement::Restorer::new(None, false), None)),
+            app: None,
+            first_frame: true,
+            error: None,
+        };
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        ctx.run_ui(Default::default(), |ui| eframe::App::ui(&mut startup, ui, &mut frame)).drop_without_applying_deltas();
+        assert!(!startup.first_frame && startup.app.is_none() && startup.error.is_none());
+        drop(tx);
+        ctx.run_ui(Default::default(), |ui| eframe::App::ui(&mut startup, ui, &mut frame)).drop_without_applying_deltas();
+        assert_eq!(startup.error.as_deref(), Some("Plugin discovery stopped unexpectedly"));
     }
 }

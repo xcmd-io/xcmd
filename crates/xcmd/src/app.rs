@@ -850,9 +850,36 @@ impl Side {
     }
 }
 
+struct StartingPlugin {
+    rx: Receiver<std::io::Result<PluginHost>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for StartingPlugin {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+fn start_plugin_in_background(launch: &Launch, slot: usize, waker: Waker) -> std::io::Result<StartingPlugin> {
+    let command = launch.command()?;
+    let (tx, rx) = mpsc::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let flag = cancelled.clone();
+    thread::Builder::new().name(format!("xcmd-plugin-start-{slot}")).spawn(move || {
+        let _wake_on_exit = crate::WakeOnDrop(waker.clone());
+        let tx = tx;
+        let result = PluginHost::spawn_cancellable(command, waker, &flag);
+        let _ = tx.send(result);
+    })?;
+    Ok(StartingPlugin { rx, cancelled })
+}
+
 pub struct XcmdApp {
     hosts: Vec<Option<Arc<PluginHost>>>,
     plugin_errors: Vec<Option<String>>,
+    starting_plugins: HashMap<usize, StartingPlugin>,
+    home_tabs: HashSet<u64>,
     columns: Vec<Arc<Columns>>,
     plugin_keys: Vec<String>,
     /// Every package found, and how to start each executable.
@@ -1092,22 +1119,21 @@ fn plugin_disabled_in(settings: &Settings, key: &str) -> bool {
 }
 
 impl XcmdApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings, restorer: Restorer) -> Self {
-        let ctx = cc.egui_ctx.clone();
-        let waker: Waker = Arc::new(move || ctx.request_repaint());
-        let registry = Registry::discover(built_in_packages());
+    pub fn new(ctx: &egui::Context, settings: Settings, restorer: Restorer, registry: Registry) -> Self {
+        let context = ctx.clone();
+        let waker: Waker = Arc::new(move || context.request_repaint());
         for problem in &registry.problems {
             eprintln!("xcmd: plugin: {problem}");
         }
         let slots = PluginSlots::from_registry(&registry);
         let registry = Arc::new(registry);
         crate::containers::set_registry(registry.clone());
-        let mut hosts: Vec<Option<PluginHost>> = (0..slots.keys.len()).map(|_| None).collect();
+        let hosts: Vec<Option<PluginHost>> = (0..slots.keys.len()).map(|_| None).collect();
         let mut errors: Vec<Option<String>> = vec![None; slots.keys.len()];
+        let mut starting_plugins = HashMap::new();
         // Local files now; another file system when first needed (a tab
         // of it, the drive menu, going there), except those of saved tabs.
         let in_tabs: HashSet<&str> = settings.tabs.iter().flatten().map(|t| t.plugin.as_str()).collect();
-        let mut launches = Vec::new();
         for &slot in &slots.file_systems {
             let key = &slots.keys[slot];
             // Not the ones turned off in Settings → Plugins.
@@ -1119,37 +1145,12 @@ impl XcmdApp {
                 continue;
             };
             let name = entry.exe.name.clone().unwrap_or_else(|| key.clone());
-            match entry.launch.command() {
-                Ok(command) => launches.push((slot, name, command)),
+            match start_plugin_in_background(&entry.launch, slot, waker.clone()) {
+                Ok(starting) => { starting_plugins.insert(slot, starting); }
                 Err(e) => errors[slot] = Some(format!("Could not start the {name} plugin: {e}")),
             }
         }
-        // Each plugin's hello handshake can take seconds. Start all the
-        // required plugins together rather than paying that latency serially.
-        std::thread::scope(|scope| {
-            let mut starting = Vec::with_capacity(launches.len());
-            for (slot, name, command) in launches {
-                let plugin_waker = waker.clone();
-                match std::thread::Builder::new()
-                    .name(format!("xcmd-plugin-start-{slot}"))
-                    .spawn_scoped(scope, move || PluginHost::spawn(command, plugin_waker))
-                {
-                    Ok(join) => starting.push((slot, name, join)),
-                    Err(e) => {
-                        errors[slot] = Some(format!("Could not start the {name} plugin: {e}"));
-                    }
-                }
-            }
-            for (slot, name, join) in starting {
-                match join.join().expect("plugin startup thread panicked") {
-                    Ok(host) => hosts[slot] = Some(host),
-                    Err(e) => {
-                        errors[slot] = Some(format!("Could not start the {name} plugin: {e}"));
-                    }
-                }
-            }
-        });
-        let mut app = Self::with_plugins(&cc.egui_ctx, settings, restorer, hosts, errors, slots, registry);
+        let mut app = Self::with_plugins(ctx, settings, restorer, hosts, errors, slots, registry, starting_plugins);
         app.updater = crate::updater::Updater::new();
         app
     }
@@ -1162,7 +1163,7 @@ impl XcmdApp {
         hosts: [Option<PluginHost>; N],
         plugin_errors: [Option<String>; N],
     ) -> Self {
-        Self::with_plugins(ctx, settings, restorer, hosts.into(), plugin_errors.into(), PluginSlots::fixtures(), Arc::default())
+        Self::with_plugins(ctx, settings, restorer, hosts.into(), plugin_errors.into(), PluginSlots::fixtures(), Arc::default(), HashMap::new())
     }
 
     fn with_plugins(
@@ -1173,6 +1174,7 @@ impl XcmdApp {
         plugin_errors: Vec<Option<String>>,
         slots: PluginSlots,
         registry: Arc<Registry>,
+        starting_plugins: HashMap<usize, StartingPlugin>,
     ) -> Self {
         let PluginSlots { keys: plugin_keys, exes: plugin_exes, file_systems } = slots;
         let mut hosts = hosts;
@@ -1225,8 +1227,10 @@ impl XcmdApp {
 
         // Restore the saved tabs (or one tab at home per side).
         let mut next_uid = 1;
+        let mut home_tabs = HashSet::new();
         let mut sides = [0, 1].map(|side| {
             let mut saved = settings.tabs[side].clone();
+            let default_home = saved.is_empty() && starting_plugins.contains_key(&LOCAL);
             if saved.is_empty() {
                 saved.push(SavedTab::new(home.clone(), Sort::default()));
             }
@@ -1236,8 +1240,8 @@ impl XcmdApp {
                     let plugin_index = plugin_keys.iter().position(|key| *key == plugin).unwrap_or(UNKNOWN);
                     let info = info_of(plugin_index);
                     let error = plugin_errors[plugin_index].clone().or_else(|| {
-                        info.is_none().then(|| {
-                            if settings.disabled_plugins.contains(&plugin) {
+                        (info.is_none() && !starting_plugins.contains_key(&plugin_index)).then(|| {
+                            if plugin_disabled_in(&settings, &plugin) {
                                 format!("The {plugin} plugin is disabled in Settings → Plugins")
                             } else {
                                 format!("{plugin} plugin is not available")
@@ -1258,6 +1262,7 @@ impl XcmdApp {
                     let sep = info.as_ref().map(|i| i.sep.clone())
                         .unwrap_or_else(|| if plugin_index != LOCAL && plugin_index != UNKNOWN { "/".into() } else { std::path::MAIN_SEPARATOR.to_string() });
                     let mut p = Panel::new(next_uid, listing, sep.clone());
+                    if default_home { home_tabs.insert(p.uid); }
                     p.plugin = plugin_index;
                     p.plugin_key = plugin;
                     if let Some(info) = &info { p.set_plugin_info(info); }
@@ -1289,6 +1294,8 @@ impl XcmdApp {
         let mut app = XcmdApp {
             hosts: hosts.into_iter().map(|host| host.map(Arc::new)).collect(),
             plugin_errors,
+            starting_plugins,
+            home_tabs,
             columns,
             mount_parents: vec![None; plugin_keys.len()],
             plugin_keys,
@@ -1417,7 +1424,9 @@ impl XcmdApp {
             compare_creating: None,
         };
         for (side, path) in start {
-            app.navigate(side, path, None);
+            if !app.starting_plugins.contains_key(&app.panel(side).plugin) {
+                app.navigate(side, path, None);
+            }
         }
         if let Some(error) = app.theme_error.clone() {
             app.toast(error);
@@ -1526,7 +1535,7 @@ impl XcmdApp {
     /// again (the others when first shown), and the drive menu asks it for
     /// its places when next opened.
     fn restart_plugin(&mut self, plugin: usize) {
-        if !self.file_systems.contains(&plugin) || self.hosts[plugin].is_some() {
+        if !self.file_systems.contains(&plugin) || self.hosts[plugin].is_some() || self.starting_plugins.contains_key(&plugin) {
             return;
         }
         let key = self.plugin_keys[plugin].clone();
@@ -1548,6 +1557,12 @@ impl XcmdApp {
                 return self.toast(message);
             }
         };
+        self.finish_plugin_start(plugin, host);
+        self.toast(format!("The {name} plugin started again"));
+    }
+
+    fn finish_plugin_start(&mut self, plugin: usize, host: PluginHost) {
+        let key = self.plugin_keys[plugin].clone();
         let info = host.info.clone();
         self.columns[plugin] = Arc::new(plugin_columns(&self.settings, &key, info.columns.clone(), None));
         self.hosts[plugin] = Some(Arc::new(host));
@@ -1558,6 +1573,9 @@ impl XcmdApp {
             for (ti, p) in side.tabs.iter_mut().enumerate() {
                 if p.plugin != plugin {
                     continue;
+                }
+                if self.home_tabs.remove(&p.uid) && p.listing.path.is_empty() {
+                    p.listing.path = info.home.clone();
                 }
                 p.set_plugin_info(&info);
                 p.sep = info.sep.clone();
@@ -1571,7 +1589,38 @@ impl XcmdApp {
         for (si, ti, path, cursor) in shown {
             self.navigate_tab(si, ti, path, cursor);
         }
-        self.toast(format!("The {name} plugin started again"));
+        if self.drives.opened().is_some() {
+            self.request_plugin_roots(plugin);
+        }
+    }
+
+    fn poll_starting_plugins(&mut self) {
+        let finished: Vec<_> = self.starting_plugins.iter().filter_map(|(&slot, starting)| {
+            match starting.rx.try_recv() {
+                Ok(result) => Some((slot, result)),
+                Err(mpsc::TryRecvError::Disconnected) => Some((slot, Err(std::io::Error::other("startup thread stopped unexpectedly")))),
+                Err(mpsc::TryRecvError::Empty) => None,
+            }
+        }).collect();
+        for (slot, result) in finished {
+            self.starting_plugins.remove(&slot);
+            match result {
+                Ok(host) => self.finish_plugin_start(slot, host),
+                Err(error) => self.fail_plugin_start(slot, error),
+            }
+        }
+    }
+
+    fn fail_plugin_start(&mut self, slot: usize, error: std::io::Error) {
+        let name = self.plugin_name(&self.plugin_keys[slot]);
+        let message = format!("Could not start the {name} plugin: {error}");
+        self.plugin_errors[slot] = Some(message.clone());
+        for panel in self.sides.iter_mut().flat_map(|side| side.tabs.iter_mut()).filter(|p| p.plugin == slot) {
+            panel.listing = Listing::failed(panel.listing.path.clone(), message.clone());
+            panel.needs_load = false;
+        }
+        self.drives.failed(slot, message.clone());
+        self.toast(message);
     }
 
     /// The status bar's update button, when there is something to do about
@@ -1688,6 +1737,7 @@ impl XcmdApp {
     /// Stops file system `plugin` as if it had exited: its terminals and
     /// forms go, what waits on it fails with `message`, and its tabs say so.
     fn stop_plugin(&mut self, plugin: usize, message: String) {
+        self.starting_plugins.remove(&plugin);
         if let Some(host) = self.hosts[plugin].take() {
             self.plugin_terminals.retain(|(owner, _), _| *owner != plugin);
             self.terminal_windows.retain(|w| w.plugin != Some(plugin));
@@ -1699,10 +1749,10 @@ impl XcmdApp {
             for id in ids {
                 self.handle_response(Response::Error { id, message: message.clone(), code: None });
             }
-            for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()).filter(|p| p.plugin == plugin) {
-                p.listing = Listing::failed(p.listing.path.clone(), message.clone());
-                p.needs_load = false;
-            }
+        }
+        for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()).filter(|p| p.plugin == plugin) {
+            p.listing = Listing::failed(p.listing.path.clone(), message.clone());
+            p.needs_load = false;
         }
         self.plugin_errors[plugin] = None;
         self.drives.forget(plugin);
@@ -1809,6 +1859,7 @@ impl XcmdApp {
         }
         let startable = self.file_systems.contains(&plugin)
             && self.plugin_errors[plugin].is_none()
+            && !self.starting_plugins.contains_key(&plugin)
             && !self.plugin_disabled(&self.plugin_keys[plugin]);
         if startable {
             self.restart_plugin(plugin);
@@ -1818,6 +1869,12 @@ impl XcmdApp {
 
     fn navigate_plugin(&mut self, idx: usize, tab: usize, plugin: usize, path: String, base: Option<String>, select: Option<String>) {
         self.ensure_started(plugin);
+        if self.starting_plugins.contains_key(&plugin) {
+            if self.sides[idx].tabs[tab].plugin != plugin || self.sides[idx].tabs[tab].listing.path != path || base.is_some() {
+                self.toast(format!("{} plugin is still starting", self.plugin_keys[plugin]));
+            }
+            return;
+        }
         // Going anywhere else in a compared tab ends compare mode (reading
         // its folder again doesn't).
         if !self.compare_nav && self.compared(self.sides[idx].tabs[tab].uid) {
@@ -1833,6 +1890,9 @@ impl XcmdApp {
             self.toast(format!("{} plugin is not available", self.plugin_keys[plugin]));
             return;
         };
+        if plugin != LOCAL || !path.is_empty() || base.is_some() {
+            self.home_tabs.remove(&self.sides[idx].tabs[tab].uid);
+        }
         // The Bookmarks location is one place, whose rows the app makes.
         let path = if plugin == BOOKMARKS { String::new() } else { path };
         let bookmark_items = (plugin == BOOKMARKS).then(|| self.bookmark_entries());
@@ -2523,31 +2583,39 @@ impl XcmdApp {
         for plugin in self.file_systems.clone() {
             // Opening the menu asks every file system for its places.
             self.ensure_started(plugin);
-            if let Some(host) = &self.hosts[plugin] {
-                if !host.info.supports(op::ROOTS) {
-                    continue;
-                }
-                let old: Vec<_> = self.pending.iter().filter_map(|(&id, pending)| {
-                    matches!(pending, Pending::Roots(p) if *p == plugin).then_some(id)
-                }).collect();
-                for id in old {
-                    host.cancel(id);
-                    self.pending.remove(&id);
-                }
-                let id = host.next_id();
-                self.drives.loading(plugin, host.info.root_name.as_deref().unwrap_or(&host.info.name));
-                self.drives.set_icon(plugin, host.info.root_icon.as_deref());
-                match host.send(&Request::Roots { id }) {
-                    Ok(()) => {
-                        self.pending.insert(id, Pending::Roots(plugin));
-                        self.request_plugins.insert(id, plugin);
-                    }
-                    Err(e) => self.drives.failed(plugin, e.to_string()),
-                }
+            if self.hosts[plugin].is_some() {
+                self.request_plugin_roots(plugin);
+            } else if self.starting_plugins.contains_key(&plugin) {
+                self.drives.loading(plugin, &self.plugin_name(&self.plugin_keys[plugin]));
             } else if let Some(error) = &self.plugin_errors[plugin] {
                 self.drives.loading(plugin, &self.plugin_keys[plugin]);
                 self.drives.failed(plugin, error.clone());
             }
+        }
+    }
+
+    fn request_plugin_roots(&mut self, plugin: usize) {
+        let Some(host) = &self.hosts[plugin] else { return };
+        if !host.info.supports(op::ROOTS) {
+            self.drives.forget(plugin);
+            return;
+        }
+        let old: Vec<_> = self.pending.iter().filter_map(|(&id, pending)| {
+            matches!(pending, Pending::Roots(p) if *p == plugin).then_some(id)
+        }).collect();
+        for id in old {
+            host.cancel(id);
+            self.pending.remove(&id);
+        }
+        let id = host.next_id();
+        self.drives.loading(plugin, host.info.root_name.as_deref().unwrap_or(&host.info.name));
+        self.drives.set_icon(plugin, host.info.root_icon.as_deref());
+        match host.send(&Request::Roots { id }) {
+            Ok(()) => {
+                self.pending.insert(id, Pending::Roots(plugin));
+                self.request_plugins.insert(id, plugin);
+            }
+            Err(e) => self.drives.failed(plugin, e.to_string()),
         }
     }
 
@@ -3334,7 +3402,7 @@ impl XcmdApp {
     /// Copies the open tabs into the settings (saved with the debounce).
     fn sync_tabs_setting(&mut self) {
         let tabs = [0, 1].map(|i| {
-            self.sides[i].tabs.iter().map(|p| {
+            self.sides[i].tabs.iter().filter(|p| !self.home_tabs.contains(&p.uid) || p.plugin != LOCAL || !p.listing.path.is_empty()).map(|p| {
                 let mut plugin = p.plugin;
                 let mut path = p.listing.path.clone();
                 while let Some(parent) = &self.mount_parents[plugin] {
@@ -3344,7 +3412,11 @@ impl XcmdApp {
                 SavedTab::new(path, p.sort.clone()).with_plugin(&self.plugin_keys[plugin]).with_column_set(p.column_set.as_deref())
             }).collect::<Vec<_>>()
         });
-        let current = [self.sides[0].current, self.sides[1].current];
+        let current = [0, 1].map(|i| {
+            self.sides[i].tabs[..self.sides[i].current].iter()
+                .filter(|p| !self.home_tabs.contains(&p.uid) || p.plugin != LOCAL || !p.listing.path.is_empty())
+                .count().min(tabs[i].len().saturating_sub(1))
+        });
         if tabs != self.settings.tabs || current != self.settings.current_tab || self.active != self.settings.active_panel {
             self.settings.tabs = tabs;
             self.settings.current_tab = current;
@@ -3423,6 +3495,7 @@ impl eframe::App for XcmdApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
         self.popup_open = egui::Popup::is_any_open(ctx);
+        self.poll_starting_plugins();
         self.updater.poll(ctx, self.settings.auto_restart_updates);
         self.poll_plugin_jobs(ctx);
         self.show_offers(ctx);

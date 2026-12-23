@@ -148,6 +148,16 @@ impl XcmdApp {
     }
 
     pub(super) fn apply_registry(&mut self, registry: Registry) {
+        let changed_starting: Vec<usize> = self.starting_plugins.keys().copied().filter(|&slot| {
+            let key = &self.plugin_keys[slot];
+            match (self.registry.entry(key), registry.entry(key)) {
+                (Some(old), Some(new)) => old.launch != new.launch,
+                _ => false,
+            }
+        }).collect();
+        for &slot in &changed_starting {
+            self.starting_plugins.remove(&slot);
+        }
         let found: Vec<(String, xcmd_protocol::manifest::Executable)> = registry
             .serving(xcmd_protocol::manifest::role::FILESYSTEM)
             .filter(|e| e.key != crate::settings::LOCAL_KEY)
@@ -212,6 +222,16 @@ impl XcmdApp {
         self.pack_formats = None;
         self.pack_formats_rx = None;
         self.registry = registry;
+        for slot in changed_starting {
+            if !self.file_systems.contains(&slot) || self.plugin_disabled(&self.plugin_keys[slot]) {
+                continue;
+            }
+            let Some(entry) = self.registry.entry(&self.plugin_keys[slot]) else { continue };
+            match start_plugin_in_background(&entry.launch, slot, self.waker.clone()) {
+                Ok(starting) => { self.starting_plugins.insert(slot, starting); }
+                Err(error) => self.fail_plugin_start(slot, error),
+            }
+        }
     }
 
     /// What Settings → Plugins lists of the packages found, and of those

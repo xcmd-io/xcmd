@@ -126,6 +126,9 @@ impl XcmdApp {
                         return "is disabled in Settings → Plugins".to_owned();
                     }
                     let index = (0..self.plugin_keys.len()).find(|&j| self.plugin_keys[j] == key);
+                    if index.is_some_and(|j| self.starting_plugins.contains_key(&j)) {
+                        return "is starting".to_owned();
+                    }
                     match index.and_then(|j| self.plugin_errors.get(j).cloned().flatten()) {
                         Some(_) => "didn't start".to_owned(),
                         None => "isn't installed".to_owned(),

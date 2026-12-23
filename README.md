@@ -1657,7 +1657,10 @@ fails the build; accept the license or add a `clarify` entry in `about.toml`.
 
 Settings → **Plugins** lists every plugin with its icon, name and version:
 Local files, SFTP, Amazon S3, and the archive plugins (asked when the section
-is first shown). Each is **Ready**, **Not installed** (with the file to put
+is first shown). At startup, plugin discovery and the file systems needed by
+restored tabs run in the background. Tabs show **Loading…** until their plugin
+is ready; a failed plugin shows its error. Each plugin is **Starting…**,
+**Ready**, **Not installed** (with the file to put
 next to xcmd) or **Failed** (with why); one that can't change anything says
 **Read only**. Each one's switch, before its icon, enables or disables it at once
 (saved as `disabled_plugins` in `[app]`): a disabled SFTP or S3 isn't started,

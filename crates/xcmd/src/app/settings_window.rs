@@ -59,6 +59,7 @@ impl XcmdApp {
                 _ if off => crate::settings_dlg::PluginStatus::Disabled,
                 (_, Some(error)) => crate::settings_dlg::PluginStatus::Failed(error.clone()),
                 (Some(_), None) => crate::settings_dlg::PluginStatus::Ready,
+                (None, None) if self.starting_plugins.contains_key(&index) => crate::settings_dlg::PluginStatus::Starting,
                 (None, None) => crate::settings_dlg::PluginStatus::NotInstalled("Not started yet".to_owned()),
             };
             PluginView {

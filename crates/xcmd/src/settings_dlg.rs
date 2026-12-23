@@ -164,6 +164,7 @@ pub enum AvailableAction {
 /// Whether a plugin can be used.
 pub enum PluginStatus {
     Ready,
+    Starting,
     /// Not there: where its file goes.
     NotInstalled(String),
     /// It didn't start, or stopped: why.
@@ -3073,6 +3074,7 @@ fn plugin_card(ui: &mut Ui, theme: &Theme, p: &PluginView, package: Option<&Pack
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let (text, color) = match &p.status {
                         PluginStatus::Ready => ("Ready", theme.text),
+                        PluginStatus::Starting => ("Starting…", theme.muted),
                         PluginStatus::NotInstalled(_) => ("Not installed", theme.muted),
                         PluginStatus::Failed(_) => ("Failed", theme.error),
                         PluginStatus::Checking => ("Checking…", theme.muted),
