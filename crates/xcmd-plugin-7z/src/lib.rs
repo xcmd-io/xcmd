@@ -5,8 +5,10 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
 
-use sevenz_rust2::{ArchiveReader, ArchiveWriter, BlockDecoder, Password};
+use sevenz_rust2::encoder_options::Lzma2Options;
+use sevenz_rust2::{ArchiveReader, ArchiveWriter, BlockDecoder, EncoderConfiguration, EncoderMethod, Password};
 use xcmd_container::{EditPlan, Origin, Output, Source};
+use xcmd_protocol::{level, ContainerOptions};
 
 mod provider;
 pub use provider::{info as plugin_info, run};
@@ -50,6 +52,27 @@ pub struct Archive {
     metadata: sevenz_rust2::Archive,
     entries: BTreeMap<String, Entry>,
     identity: Arc<()>,
+    /// Made from an empty snapshot (Pack): nothing to keep of an original.
+    new: bool,
+}
+
+/// The coders for new and replaced files: LZMA2 at the level's preset,
+/// or stored. None: the writer's default (LZMA2 at 7-Zip's normal level).
+fn content_methods(options: &ContainerOptions) -> io::Result<Option<Vec<EncoderConfiguration>>> {
+    let preset = match options.level.as_deref() {
+        None => return Ok(None),
+        Some(level::STORE) => return Ok(Some(vec![EncoderConfiguration::new(EncoderMethod::COPY)])),
+        Some(level::FAST) => 1,
+        Some(level::NORMAL) => 6,
+        Some(level::BEST) => 9,
+        Some(other) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Unknown compression level \"{other}\""),
+            ))
+        }
+    };
+    Ok(Some(vec![Lzma2Options::from_level(preset).into()]))
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -164,6 +187,16 @@ fn file_type(entry: &sevenz_rust2::ArchiveEntry) -> (bool, bool) {
 /// Indexes an immutable 7z source by its header without extracting its contents.
 pub fn open(source: impl Source + 'static) -> io::Result<Archive> {
     let mut source: Box<dyn Source> = Box::new(source);
+    // Empty: a new archive (`container.create`).
+    if source.seek(SeekFrom::End(0))? == 0 {
+        return Ok(Archive {
+            source: Mutex::new(source),
+            metadata: sevenz_rust2::Archive::default(),
+            entries: BTreeMap::new(),
+            identity: Arc::new(()),
+            new: true,
+        });
+    }
     source.seek(SeekFrom::Start(0))?;
     let reader =
         ArchiveReader::new_with_memory_limit(&mut source, Password::empty(), MEMORY_LIMIT_KB)
@@ -236,6 +269,7 @@ pub fn open(source: impl Source + 'static) -> io::Result<Archive> {
         metadata,
         entries,
         identity: Arc::new(()),
+        new: false,
     })
 }
 
@@ -410,38 +444,44 @@ impl Archive {
                 "Edit plan belongs to another 7z",
             ));
         }
+        let methods = content_methods(plan.options())?;
         let mut source = self
             .source
             .lock()
             .map_err(|_| io::Error::other("7z source lock failed"))?;
-        self.verify_rewrite_safe(&mut source, output)?;
-        source.seek(SeekFrom::Start(0))?;
-        let mut reader =
-            ArchiveReader::new_with_memory_limit(&mut *source, Password::empty(), MEMORY_LIMIT_KB)
-                .map_err(convert)?;
-        reader.set_thread_count(1);
         // Decode solid blocks once rather than starting over for every member.
         let mut data = tempfile::tempfile()?;
         let mut offsets = BTreeMap::new();
-        reader
-            .for_each_entries(|entry, contents| {
-                let start = data.stream_position()?;
-                let count = copy(
-                    contents,
-                    &mut CheckedWriter {
-                        output: &mut data,
-                        check: output,
-                    },
-                )?;
-                if count != entry.size {
-                    return Err(invalid("Incomplete 7z entry").into());
-                }
-                offsets.insert(path(&entry.name, entry.is_directory)?, (start, count));
-                Ok(true)
-            })
-            .map_err(convert)?;
-        drop(reader);
+        if !self.new {
+            self.verify_rewrite_safe(&mut source, output)?;
+            source.seek(SeekFrom::Start(0))?;
+            let mut reader =
+                ArchiveReader::new_with_memory_limit(&mut *source, Password::empty(), MEMORY_LIMIT_KB)
+                    .map_err(convert)?;
+            reader.set_thread_count(1);
+            reader
+                .for_each_entries(|entry, contents| {
+                    let start = data.stream_position()?;
+                    let count = copy(
+                        contents,
+                        &mut CheckedWriter {
+                            output: &mut data,
+                            check: output,
+                        },
+                    )?;
+                    if count != entry.size {
+                        return Err(invalid("Incomplete 7z entry").into());
+                    }
+                    offsets.insert(path(&entry.name, entry.is_directory)?, (start, count));
+                    Ok(true)
+                })
+                .map_err(convert)?;
+            drop(reader);
+        }
         let mut writer = ArchiveWriter::new(InterruptibleOutput(output)).map_err(convert)?;
+        if let Some(methods) = methods {
+            writer.set_content_methods(methods);
+        }
         for planned in plan.entries() {
             if matches!(planned.origin, Origin::ImplicitDirectory) {
                 continue;

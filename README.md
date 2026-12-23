@@ -2111,8 +2111,8 @@ selected items, or the one under the cursor, into a new archive in the
 other panel's folder. Its window asks for the folder and the archive's
 name: a folder's name, a file's name without its extension, or for several
 items the name of the folder they are in. **Format** offers the kinds of
-archive the plugins can make: ZIP, TAR, TAR.GZ, TAR.XZ, TAR.BZ2 and TAR.ZST,
-and for a single file also GZ, XZ, BZ2 and ZST, which hold just that file and keep its whole name
+archive the plugins can make: ZIP, 7z, TAR, TAR.GZ, TAR.XZ, TAR.BZ2 and
+TAR.ZST, and for a single file also GZ, XZ, BZ2 and ZST, which hold just that file and keep its whole name
 (`notes.txt.gz`). Choosing a format changes the name's extension, and typing
 an extension chooses the format. The formats are what the plugins say they
 can make: the first time, the window asks them, which takes a moment, and
@@ -2242,6 +2242,11 @@ checksum, cannot be read as files. Rewriting decompresses
 and recompresses data and can require substantial temporary disk space. The
 decoder's header and dictionary memory limits are each 256 MiB.
 
+`Alt+F5` makes new 7z archives, which can always be edited again. Their
+files are compressed with LZMA2 at 7-Zip's levels 1 (Fast), 6 (Normal) and 9
+(Best), or stored (Store), each file on its own (not solid). Files added to
+an existing archive are compressed at Normal.
+
 ### RAR archives
 
 The bundled RAR provider recognizes `.rar` names and RAR 1.3, RAR 4 and RAR 5
@@ -2317,7 +2322,7 @@ terminal's ``Ctrl+` `` and `Ctrl+O`, which use Control there too. Settings →
 | `F6`                        | Move to the other panel        |
 | `Shift+F5`                  | Copy within the folder (new name) |
 | `Shift+F6`                  | Rename / move from the item's folder |
-| `Alt+F5`                    | Pack into a new archive (ZIP, TAR, TAR.GZ, TAR.XZ, TAR.ZST…) in the other panel's folder |
+| `Alt+F5`                    | Pack into a new archive (ZIP, 7z, TAR, TAR.GZ, TAR.XZ, TAR.ZST…) in the other panel's folder |
 | `Alt+Shift+F5`              | Move into an archive: pack, then delete the originals |
 | `Ctrl+Shift+F5`             | Create a symbolic link to the item in the other panel's folder |
 | `Alt+F9`                    | Extract the archives into the other panel's folder |

@@ -252,6 +252,17 @@
             "bytes": "377abcaf271c"
           }
         ]
+      },
+      "create": {
+        "extensions": [
+          "7z"
+        ],
+        "levels": [
+          "store",
+          "fast",
+          "normal",
+          "best"
+        ]
       }
     },
     {
