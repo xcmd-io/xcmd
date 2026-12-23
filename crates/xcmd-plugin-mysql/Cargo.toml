@@ -1,0 +1,25 @@
+[package]
+name = "xcmd-plugin-mysql"
+description = "MySQL and MariaDB plugin for Cross Commander: browse databases and their objects, view tables, run SQL"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+xcmd-protocol = { path = "../xcmd-protocol" }
+xcmd-plugin-kit = { path = "../xcmd-plugin-kit", features = ["sql"] }
+xcmd-core = { path = "../xcmd-core" }
+# Pure Rust, TLS through rustls with ring (as the other plugins), and
+# MariaDB's ed25519 sign-in.
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls-ring", "client_ed25519"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+base64 = "0.22"
+sha2 = "0.10"
+zeroize = "1"
+
+[dev-dependencies]
+tempfile = "3"

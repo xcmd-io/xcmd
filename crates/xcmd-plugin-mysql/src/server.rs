@@ -1,0 +1,573 @@
+//! MySQL and MariaDB themselves: connecting, signing in, and running
+//! queries on a few connections kept open per saved connection.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use mysql_async::consts::{ColumnType, StatusFlags};
+use mysql_async::prelude::Queryable;
+use mysql_async::{Column, Conn, DriverError, Error as MyError, Opts, OptsBuilder, Params, Row, SslOpts, Value};
+use tokio::sync::{mpsc, watch};
+use xcmd_plugin_kit::{Failure, Job, Result};
+use xcmd_protocol::code;
+use zeroize::Zeroizing;
+
+use crate::catalog::{Cell, ConsoleColumn, Event, Query, Ran, RowStream, Rows, Server, Session};
+use crate::connection::{self, Address, Connection, Tls};
+
+/// How long connecting may take.
+const TIMEOUT: Duration = Duration::from_secs(30);
+/// Connections kept open per saved connection, for listings read side by
+/// side.
+const IDLE: usize = 4;
+/// How long the server waits for the grid to read on (seconds), longer
+/// than the grid keeps a query open while no one asks (its default of 60
+/// would end the query under a grid left alone).
+pub const NET_WRITE_TIMEOUT: u64 = 900;
+
+/// Access denied (wrong user or password; for socket sign-in, the wrong
+/// account on this computer).
+const ACCESS_DENIED: [u16; 2] = [1045, 1698];
+
+/// Finds a saved connection by name: its name as saved, and its settings.
+pub type Lookup = Box<dyn Fn(&str) -> Result<(String, Connection)> + Send + Sync>;
+
+pub struct MySql {
+    idle: Mutex<HashMap<String, Vec<Conn>>>,
+    /// Passwords that worked, while the plugin runs, so more connections
+    /// open without asking again.
+    passwords: Mutex<HashMap<String, Zeroizing<String>>>,
+    /// Servers that didn't offer TLS (with `tls = "preferred"`).
+    plain: Mutex<HashMap<String, bool>>,
+    lookup: Lookup,
+}
+
+impl MySql {
+    /// Saved connections from `xcmd.toml`.
+    pub fn new() -> Self {
+        Self::with_lookup(Box::new(connection::find))
+    }
+
+    pub fn with_lookup(lookup: Lookup) -> Self {
+        Self { idle: Mutex::default(), passwords: Mutex::default(), plain: Mutex::default(), lookup }
+    }
+
+    /// Uses `password` for connection `conn` as if it had worked before
+    /// (tests against a real server).
+    #[cfg(test)]
+    pub fn remember_password(&self, conn: &str, password: &str) {
+        self.passwords.lock().unwrap().insert(conn.to_owned(), Zeroizing::new(password.to_owned()));
+    }
+
+    fn take(&self, conn: &str) -> Option<Conn> {
+        self.idle.lock().unwrap().get_mut(conn).and_then(Vec::pop)
+    }
+
+    fn give_back(&self, conn: &str, client: Conn) {
+        let mut idle = self.idle.lock().unwrap();
+        let clients = idle.entry(conn.to_owned()).or_default();
+        if clients.len() < IDLE {
+            clients.push(client);
+        }
+    }
+
+    /// Opens a connection to `name`, signing in with the password that
+    /// worked before, the saved one, or one asked for (again, while it
+    /// fails). Asks once whether to trust an untrusted certificate. Also
+    /// returns how it connected, for connecting again (to stop a query).
+    async fn connect(&self, job: &mut Job, name: &str) -> Result<(Conn, Opts)> {
+        let (name, mut connection) = (self.lookup)(name)?;
+        let secret = connection.secret();
+        let mut problem: Option<String> = None;
+        loop {
+            // Asked again after a failure; otherwise the one that worked
+            // before, or the saved one.
+            let remembered = if problem.is_none() { self.passwords.lock().unwrap().get(&name).cloned() } else { None };
+            let known = match remembered {
+                Some(p) => Some(p),
+                None if problem.is_none() => secret.get(job).await.unwrap_or(None),
+                None => None,
+            };
+            let (password, save) = match known {
+                Some(p) => (p, false),
+                None => connection::ask_password(&connection, problem.as_deref(), job).await?,
+            };
+            let address = connection.address()?;
+            let plain = self.plain.lock().unwrap().get(&name).copied().unwrap_or(false);
+            let tls = match (connection.tls, &address) {
+                (_, Address::Socket(_)) | (Tls::Disabled, _) => false,
+                (Tls::Preferred, _) => !plain,
+                (Tls::Required, _) => true,
+            };
+            let opts = options(&connection, &address, &password, tls);
+            match open(opts.clone(), job).await {
+                Ok(conn) => {
+                    if save {
+                        secret.set_or_confirm(&password, job).await?;
+                    }
+                    self.passwords.lock().unwrap().insert(name.clone(), password);
+                    return Ok((conn, opts));
+                }
+                Err(Opening::Cancelled) => return Err(Failure::cancelled()),
+                Err(Opening::Failed(MyError::Driver(DriverError::NoClientSslFlagFromServer))) if connection.tls == Tls::Preferred => {
+                    self.plain.lock().unwrap().insert(name.clone(), true);
+                    // Tried again at once, without TLS (and without asking).
+                    self.passwords.lock().unwrap().insert(name.clone(), password);
+                }
+                Err(Opening::Failed(MyError::Driver(DriverError::NoClientSslFlagFromServer))) => {
+                    return Err(Failure::new(
+                        "connect",
+                        format!("{} doesn't offer TLS, and the connection requires it (tls = \"required\").", connection.server),
+                    ));
+                }
+                Err(Opening::Failed(MyError::Server(e))) if ACCESS_DENIED.contains(&e.code) => {
+                    self.passwords.lock().unwrap().remove(&name);
+                    problem = Some(format!("Sign-in failed: {}", e.message));
+                }
+                Err(Opening::Failed(ref error)) if !connection.trust_server_certificate && untrusted_certificate(error).is_some() => {
+                    let message = untrusted_certificate(error).unwrap_or_default();
+                    connection = connection::ask_trust(&name, &connection, &message, job).await?;
+                    self.passwords.lock().unwrap().insert(name.clone(), password);
+                }
+                Err(Opening::Failed(error)) => return Err(connect_failure(&connection, error)),
+            }
+        }
+    }
+}
+
+impl Default for MySql {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// How to connect: with TLS (`tls`), the certificate checked unless the
+/// connection trusts the server.
+fn options(connection: &Connection, address: &Address, password: &str, tls: bool) -> Opts {
+    let mut builder = OptsBuilder::default()
+        .user(Some(connection.user.clone()))
+        .pass(Some(password.to_owned()))
+        .tcp_nodelay(true)
+        .stmt_cache_size(16)
+        .connect_attribute("program_name", "Cross Commander");
+    builder = match address {
+        Address::Tcp { host, port } => builder.ip_or_hostname(host.clone()).tcp_port(*port),
+        Address::Socket(path) => builder.socket(Some(path.clone())).prefer_socket(true),
+    };
+    if tls {
+        let trust = connection.trust_server_certificate;
+        builder = builder.ssl_opts(SslOpts::default().with_danger_accept_invalid_certs(trust).with_danger_skip_domain_validation(trust));
+    }
+    builder.into()
+}
+
+enum Opening {
+    Cancelled,
+    Failed(MyError),
+}
+
+async fn open(opts: Opts, job: &mut Job) -> std::result::Result<Conn, Opening> {
+    tokio::select! {
+        result = tokio::time::timeout(TIMEOUT, Conn::new(opts)) => match result {
+            Ok(result) => result.map_err(Opening::Failed),
+            Err(_) => Err(Opening::Failed(MyError::Io(mysql_async::IoError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "The server didn't answer in 30 seconds",
+            ))))),
+        },
+        _ = job.cancelled() => Err(Opening::Cancelled),
+    }
+}
+
+/// The server's certificate wasn't trusted: why (from rustls).
+fn untrusted_certificate(error: &MyError) -> Option<String> {
+    let MyError::Io(io) = error else { return None };
+    let message = io.to_string();
+    let lower = message.to_lowercase();
+    (lower.contains("certificate") && !lower.contains("client certificate")).then_some(message)
+}
+
+/// Why connecting failed, said so that it can be fixed.
+fn connect_failure(connection: &Connection, error: MyError) -> Failure {
+    match &error {
+        MyError::Io(mysql_async::IoError::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => Failure::new(
+            "connect",
+            format!(
+                "{} refused the connection. Is MariaDB or MySQL running there, and does it listen on the network \
+(bind-address, skip-networking)?",
+                connection.server
+            ),
+        ),
+        MyError::Io(e) => Failure::new("connect", format!("Can't reach {}: {e}", connection.server)),
+        _ => failure(error),
+    }
+}
+
+/// An error from the server, as the user sees it.
+pub fn failure(error: MyError) -> Failure {
+    match error {
+        MyError::Server(e) => {
+            let code = match e.code {
+                // Access denied: to a database, a table, a command.
+                1044 | 1045 | 1142 | 1143 | 1227 | 1370 => code::ACCESS_DENIED,
+                // Unknown database, table.
+                1049 | 1146 => code::NOT_FOUND,
+                _ => "sql",
+            };
+            Failure::new(code, format!("{} (error {})", e.message, e.code))
+        }
+        error => Failure::new("sql", error.to_string()),
+    }
+}
+
+fn is_number(kind: ColumnType) -> bool {
+    use ColumnType::*;
+    matches!(kind, MYSQL_TYPE_TINY | MYSQL_TYPE_SHORT | MYSQL_TYPE_LONG | MYSQL_TYPE_INT24 | MYSQL_TYPE_LONGLONG | MYSQL_TYPE_FLOAT | MYSQL_TYPE_DOUBLE | MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL)
+}
+
+fn is_integer(kind: ColumnType) -> bool {
+    use ColumnType::*;
+    matches!(kind, MYSQL_TYPE_TINY | MYSQL_TYPE_SHORT | MYSQL_TYPE_LONG | MYSQL_TYPE_INT24 | MYSQL_TYPE_LONGLONG)
+}
+
+/// Bytes of a binary string (charset 63, `binary`), not text.
+fn is_binary(column: &Column) -> bool {
+    use ColumnType::*;
+    column.character_set() == 63
+        && matches!(
+            column.column_type(),
+            MYSQL_TYPE_STRING | MYSQL_TYPE_VAR_STRING | MYSQL_TYPE_VARCHAR | MYSQL_TYPE_BLOB | MYSQL_TYPE_TINY_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB | MYSQL_TYPE_GEOMETRY
+        )
+}
+
+/// A date or time value as MySQL writes it.
+fn date_text(value: &Value) -> Option<String> {
+    let frac = |us: u32| if us == 0 { String::new() } else { format!(".{us:06}") };
+    match *value {
+        Value::Date(y, m, d, 0, 0, 0, 0) => Some(format!("{y:04}-{m:02}-{d:02}")),
+        Value::Date(y, m, d, h, mi, s, us) => Some(format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02}{}", frac(us))),
+        Value::Time(neg, days, h, mi, s, us) => {
+            let hours = u64::from(days) * 24 + u64::from(h);
+            Some(format!("{}{hours:02}:{mi:02}:{s:02}{}", if neg { "-" } else { "" }, frac(us)))
+        }
+        _ => None,
+    }
+}
+
+/// A value read for the plugin itself.
+fn cell(value: Value, column: &Column) -> Cell {
+    match value {
+        Value::NULL => Cell::Null,
+        Value::Int(i) => Cell::Int(i),
+        Value::UInt(u) => i64::try_from(u).map_or_else(|_| Cell::Text(u.to_string()), Cell::Int),
+        Value::Float(f) => Cell::Float(f64::from(f)),
+        Value::Double(f) => Cell::Float(f),
+        Value::Bytes(bytes) => {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            if is_integer(column.column_type()) {
+                text.parse().map_or(Cell::Text(text), Cell::Int)
+            } else {
+                Cell::Text(text)
+            }
+        }
+        other => date_text(&other).map_or(Cell::Null, Cell::Text),
+    }
+}
+
+/// A value as the console shows it (None: NULL): binary strings in hex,
+/// as `mysql --binary-as-hex` does.
+fn shown(value: Value, column: &Column) -> Option<String> {
+    Some(match value {
+        Value::NULL => return None,
+        Value::Bytes(bytes) if is_binary(column) => {
+            // Enough for the widest a console cell gets.
+            let mut hex: String = "0x".to_owned() + &bytes.iter().take(64).map(|b| format!("{b:02X}")).collect::<String>();
+            if bytes.len() > 64 {
+                hex.push('…');
+            }
+            hex
+        }
+        Value::Bytes(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Value::Int(i) => i.to_string(),
+        Value::UInt(u) => u.to_string(),
+        Value::Float(f) => f.to_string(),
+        Value::Double(f) => f.to_string(),
+        other => date_text(&other)?,
+    })
+}
+
+fn rows(found: Vec<Row>) -> Rows {
+    found
+        .into_iter()
+        .map(|row| {
+            let columns = row.columns();
+            row.unwrap().into_iter().zip(columns.iter()).map(|(v, c)| cell(v, c)).collect()
+        })
+        .collect()
+}
+
+/// Runs `sql`: as a prepared statement with its parameters, or as text
+/// (`SHOW` can't be prepared everywhere).
+async fn run(conn: &mut Conn, sql: &str, params: &[String]) -> mysql_async::Result<Rows> {
+    let found: Vec<Row> = if params.is_empty() {
+        conn.query(sql).await?
+    } else {
+        let params = Params::Positional(params.iter().map(|p| Value::from(p.as_str())).collect());
+        conn.exec(sql, params).await?
+    };
+    Ok(rows(found))
+}
+
+impl Server for MySql {
+    type Session = MySession;
+
+    async fn session(&self, job: &mut Job, conn: &str) -> Result<MySession> {
+        let (conn, opts) = self.connect(job, conn).await?;
+        Ok(MySession { conn, opts })
+    }
+
+    async fn query(&self, job: &mut Job, conn: &str, query: &Query) -> Result<Rows> {
+        let (sql, params) = query.sql();
+        // A kept connection may have been closed by the server meanwhile
+        // (wait_timeout): then once more, on a new one.
+        for _ in 0..2 {
+            let (mut client, kept) = match self.take(conn) {
+                Some(client) => (client, true),
+                None => (self.connect(job, conn).await?.0, false),
+            };
+            let result = tokio::select! {
+                result = run(&mut client, &sql, &params) => result,
+                // Dropping the connection reads what is left of the result,
+                // which is small for these queries.
+                _ = job.cancelled() => return Err(Failure::cancelled()),
+            };
+            match result {
+                Ok(rows) => {
+                    self.give_back(conn, client);
+                    return Ok(rows);
+                }
+                Err(MyError::Io(_) | MyError::Driver(_)) if kept => continue,
+                Err(error @ MyError::Server(_)) => {
+                    self.give_back(conn, client);
+                    return Err(failure(error));
+                }
+                Err(error) => return Err(failure(error)),
+            }
+        }
+        Err(Failure::new("sql", "The connection to the server keeps closing"))
+    }
+
+    async fn stream(&self, job: &mut Job, conn: &str, sql: String) -> Result<RowStream> {
+        // Its own connection: it is busy while the rows are open.
+        let (mut client, _) = self.connect(job, conn).await?;
+        client.query_drop(format!("SET SESSION net_write_timeout = {NET_WRITE_TIMEOUT}")).await.map_err(failure)?;
+        let (tx, rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            let read = async {
+                let mut result = client.query_iter(sql).await?;
+                while let Some(row) = result.next().await? {
+                    let cells = row
+                        .unwrap()
+                        .into_iter()
+                        .map(|v| match v {
+                            Value::Bytes(b) => Cell::Text(String::from_utf8_lossy(&b).into_owned()),
+                            _ => Cell::Null,
+                        })
+                        .collect();
+                    // Closed: the rows aren't wanted any more.
+                    if tx.send(Ok(cells)).await.is_err() {
+                        break;
+                    }
+                }
+                mysql_async::Result::Ok(())
+            };
+            if let Err(error) = read.await {
+                let _ = tx.send(Err(failure(error))).await;
+            }
+            // Closing the connection stops the query; dropping it would
+            // read the rest first.
+            let _ = tokio::time::timeout(Duration::from_secs(5), client.disconnect()).await;
+        });
+        Ok(rx)
+    }
+
+    async fn forget(&self, conn: &str) {
+        self.idle.lock().unwrap().remove(conn);
+        self.passwords.lock().unwrap().remove(conn);
+        self.plain.lock().unwrap().remove(conn);
+    }
+}
+
+/// The console's connection.
+pub struct MySession {
+    conn: Conn,
+    /// To connect again, to kill a running statement.
+    opts: Opts,
+}
+
+/// Stops what connection `id` runs, from a connection of its own.
+async fn kill(opts: Opts, id: u32) {
+    if let Ok(Ok(mut conn)) = tokio::time::timeout(Duration::from_secs(10), Conn::new(opts)).await {
+        let _ = conn.query_drop(format!("KILL QUERY {id}")).await;
+        let _ = conn.disconnect().await;
+    }
+}
+
+/// The first word of a statement, past comments.
+fn first_word(sql: &str) -> String {
+    let mut rest = sql.trim_start();
+    loop {
+        if let Some(r) = rest.strip_prefix("/*").filter(|r| !r.starts_with('!')) {
+            rest = r.split_once("*/").map_or("", |(_, r)| r).trim_start();
+        } else if rest.starts_with('#') || rest.starts_with("-- ") || rest.starts_with("--\t") || rest.starts_with("--\n") {
+            rest = rest.split_once('\n').map_or("", |(_, r)| r).trim_start();
+        } else {
+            break;
+        }
+    }
+    rest.chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>().to_ascii_uppercase()
+}
+
+/// Runs one statement, sending its result sets, rows and outcome.
+async fn statement(conn: &mut Conn, sql: &str, events: &mpsc::Sender<Event>) -> mysql_async::Result<()> {
+    let send = |event: Event| async move {
+        // The console went away: nothing more to show.
+        let _ = events.send(event).await;
+    };
+    let mut result = match conn.query_iter(sql).await {
+        Ok(result) => result,
+        Err(MyError::Server(e)) => {
+            send(Event::Error { code: e.code, state: e.state, message: e.message }).await;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    loop {
+        let columns = result.columns().filter(|c| !c.is_empty());
+        match columns {
+            Some(columns) => {
+                send(Event::Columns(columns.iter().map(|c| ConsoleColumn { name: c.name_str().into_owned(), number: is_number(c.column_type()) }).collect())).await;
+                let mut n = 0u64;
+                loop {
+                    match result.next().await {
+                        Ok(Some(row)) => {
+                            n += 1;
+                            let values = row.unwrap().into_iter().zip(columns.iter()).map(|(v, c)| shown(v, c)).collect();
+                            send(Event::Row(values)).await;
+                        }
+                        Ok(None) => break,
+                        Err(MyError::Server(e)) => {
+                            send(Event::Set(n)).await;
+                            send(Event::Error { code: e.code, state: e.state, message: e.message }).await;
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                send(Event::Set(n)).await;
+            }
+            None => {
+                send(Event::Done { affected: result.affected_rows(), info: result.info().into_owned() }).await;
+                if result.is_empty() {
+                    break;
+                }
+                match result.next().await {
+                    Ok(_) => {}
+                    Err(MyError::Server(e)) => {
+                        send(Event::Error { code: e.code, state: e.state, message: e.message }).await;
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                }
+                // Nothing moved on: done (rather than around again).
+                if result.columns().filter(|c| !c.is_empty()).is_none() && !result.is_empty() {
+                    break;
+                }
+                continue;
+            }
+        }
+        if result.is_empty() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// What follows a statement: its warnings, whether a transaction is open,
+/// and (after `USE`, `DROP`) the database.
+async fn afterwards(conn: &mut Conn, sql: &str, events: &mpsc::Sender<Event>) -> mysql_async::Result<()> {
+    if conn.get_warnings() > 0 {
+        let warnings: Vec<Row> = conn.query("SHOW WARNINGS").await?;
+        for row in warnings {
+            let values = row.unwrap();
+            let text = |i: usize| match values.get(i) {
+                Some(Value::Bytes(b)) => String::from_utf8_lossy(b).into_owned(),
+                Some(Value::Int(n)) => n.to_string(),
+                Some(Value::UInt(n)) => n.to_string(),
+                _ => String::new(),
+            };
+            let _ = events.send(Event::Warning { level: text(0), code: text(1).parse().unwrap_or(0), message: text(2) }).await;
+        }
+    }
+    let open = conn.last_ok_packet().is_some_and(|ok| ok.status_flags().contains(StatusFlags::SERVER_STATUS_IN_TRANS));
+    let _ = events.send(Event::Transaction(open)).await;
+    if matches!(first_word(sql).as_str(), "USE" | "DROP") {
+        let db: Vec<Option<String>> = conn.query("SELECT DATABASE()").await?;
+        let _ = events.send(Event::Database(db.into_iter().next().flatten().unwrap_or_default())).await;
+    }
+    Ok(())
+}
+
+impl Session for MySession {
+    async fn run(&mut self, sql: &str, events: &mpsc::Sender<Event>, stop: &mut watch::Receiver<bool>) -> Result<Ran> {
+        let id = self.conn.id();
+        let opts = self.opts.clone();
+        let ran = {
+            let work = statement(&mut self.conn, sql, events);
+            tokio::pin!(work);
+            tokio::select! {
+                result = &mut work => result.map(|()| Ran::Done),
+                _ = async { stop.wait_for(|&s| s).await.is_ok() } => {
+                    // Killed, it ends at once with an error ("Query
+                    // execution was interrupted").
+                    kill(opts, id).await;
+                    (&mut work).await.map(|()| Ran::Stopped)
+                }
+            }
+        };
+        let ran = ran.map_err(failure)?;
+        match afterwards(&mut self.conn, sql, events).await {
+            Ok(()) | Err(MyError::Server(_)) => Ok(ran),
+            Err(e) => Err(failure(e)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_and_times_are_written_as_mysql_does() {
+        assert_eq!(date_text(&Value::Date(2024, 3, 5, 0, 0, 0, 0)).unwrap(), "2024-03-05");
+        assert_eq!(date_text(&Value::Date(2024, 3, 5, 10, 20, 30, 0)).unwrap(), "2024-03-05 10:20:30");
+        assert_eq!(date_text(&Value::Date(2024, 3, 5, 10, 20, 30, 1500)).unwrap(), "2024-03-05 10:20:30.001500");
+        assert_eq!(date_text(&Value::Time(true, 1, 2, 3, 4, 0)).unwrap(), "-26:03:04");
+    }
+
+    #[test]
+    fn the_first_word_is_found_past_comments() {
+        assert_eq!(first_word("  /* x */ -- y\n# z\nuse shop"), "USE");
+        assert_eq!(first_word("DROP DATABASE x"), "DROP");
+        assert_eq!(first_word("/*!40101 SET x=1 */"), "");
+    }
+
+    #[test]
+    fn an_untrusted_certificate_is_told_apart_from_other_failures() {
+        let io = |m: &str| MyError::Io(mysql_async::IoError::Io(std::io::Error::other(m.to_owned())));
+        assert!(untrusted_certificate(&io("invalid peer certificate: UnknownIssuer")).is_some());
+        assert!(untrusted_certificate(&io("connection refused")).is_none());
+        assert!(untrusted_certificate(&io("the server asked for a client certificate")).is_none());
+    }
+}

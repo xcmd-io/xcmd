@@ -1,0 +1,26 @@
+{
+  "manifest": 1,
+  "id": "mysql",
+  "name": "MariaDB / MySQL",
+  "description": "Databases, tables and a SQL console for MariaDB and MySQL",
+  "contributes": [
+    {
+      "type": "executable",
+      "id": "servers",
+      "path": "bin/xcmd-plugin-mysql",
+      "roles": [
+        "filesystem"
+      ],
+      "name": "MariaDB / MySQL",
+      "root_name": "MariaDB / MySQL",
+      "root_icon": "database",
+      "actions": [
+        {
+          "id": "new-connection",
+          "title": "New MariaDB / MySQL connection…",
+          "palette": true
+        }
+      ]
+    }
+  ]
+}

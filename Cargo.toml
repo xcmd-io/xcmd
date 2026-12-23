@@ -13,6 +13,7 @@ members = [
     "crates/xcmd-plugin-sftp",
     "crates/xcmd-plugin-kit",
     "crates/xcmd-plugin-mssql",
+    "crates/xcmd-plugin-mysql",
     "crates/xcmd-plugin-tar",
     "crates/xcmd-compressed",
     "crates/xcmd-plugin-gz",
@@ -31,7 +32,7 @@ members = [
 ]
 # `cargo run` / `cargo build` at the root build the app, with only the local
 # plugin built in. Use `cargo build --workspace` to also get the plugin
-# executables (archives, S3, SFTP, SQL Server), which xcmd finds next to
+# executables (archives, S3, SFTP, SQL Server, MySQL), which xcmd finds next to
 # itself, and `cargo test --workspace` to run every test.
 default-members = ["crates/xcmd"]
 

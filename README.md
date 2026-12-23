@@ -2164,6 +2164,81 @@ To load it from somewhere else, put its package folder in
 feature on; building it needs the Kerberos headers (`libkrb5-dev`) and
 libclang.
 
+### MariaDB / MySQL plugin (in development)
+
+Build `xcmd-plugin-mysql` next to xcmd to browse MariaDB (10.3 or later)
+and MySQL (5.7 or later) the way the SQL Server plugin browses SQL Server:
+the same tree of folders with columns of their own, the grid for tables'
+rows and a SQL console. It talks to the server directly: no client library
+is needed.
+
+```powershell
+cargo build --release -p xcmd-plugin-mysql
+```
+
+**New connection…** in the **MariaDB / MySQL** node asks for a name, the
+server (`host`, `host:port`, `[IPv6]:port`, or on Linux and macOS a Unix
+socket's path such as `/run/mysqld/mysqld.sock`), the user and,
+optionally, the database to open first. A password is asked for when
+connecting (leave it empty for accounts that sign in by socket);
+**Connect and save password** keeps it in the OS credential store. The
+connection is encrypted when the server can be (`tls = "required"` to
+insist, `"disabled"` never); if its certificate isn't trusted (MySQL and
+MariaDB make their own, self-signed ones), you are asked once whether to
+trust that server. MariaDB's ed25519 sign-in works too.
+
+```
+/prod                                databases: Size, Character set, Collation
+/prod/shop                           Tables, Views, Procedures, Functions, Events
+/prod/shop/Tables                    customers …: Rows, Size, Engine, Created, Modified, Comment
+/prod/shop/Tables/customers          Columns, Keys, Constraints, Triggers, Indexes, Create.sql
+/prod/shop/Tables/customers/Columns  id, name …: #, Type, Null, Default, Extra
+/prod/shop/Procedures                refresh_totals.sql …: Definer, Created, Modified
+```
+
+A database is MySQL's schema, so objects are named by their names alone.
+The system databases (`mysql`, `sys`, `information_schema`,
+`performance_schema`) are hidden items. A database's size is added up only
+for the databases on screen, since that can take a while on big servers.
+Row counts and sizes are the server's estimates. **F3** on a `.sql` file
+shows what `SHOW CREATE` says, ready to run again (procedures, functions,
+triggers and events between `DELIMITER` lines, as `mysqldump` writes
+them).
+
+**F3 on a table or view** opens its rows in the grid, as for SQL Server:
+one query, read only as far as the grid needs, sorted on the server by any
+column. InnoDB reads from a snapshot and blocks no one; for other engines
+(MyISAM, Aria) writes wait while the rows are open, which the footer says,
+and the query is closed after a minute without reading (otherwise after 5
+minutes: an open query also holds the table's metadata lock, which an
+`ALTER TABLE` waits for). Values cut short are read whole by the primary
+key, or a unique index without NULLs.
+
+**The console** splits statements as the `mysql` client does: at `;` (or
+the delimiter `DELIMITER` sets), at `\G` (rows shown one at a time) and
+`\g`, and always on **F5** or **Ctrl+E**. A procedure's, function's,
+trigger's or event's `BEGIN … END` runs at its `END;` without changing the
+delimiter. The prompt is `prod/shop>` (`prod/shop*>` while a transaction
+is open; `->`, `'>` or `` `> `` while a statement isn't finished). Results
+show as `mysql` shows them (`3 rows in set`, `Query OK, 1 row affected`,
+warnings, `ERROR 1054 (42S22): …`), binary values in hex. **Ctrl+C** stops
+a running statement (`KILL QUERY`). `source file.sql` (or `\. file.sql`,
+`:r`) runs a script, `\x` shows every result a row at a time, `exit`,
+`quit` or `\q` closes it. The history is kept in `mysql-history.txt`.
+
+```toml
+[plugin.mysql.connections.prod]
+server = "db.example.com:3306"
+user = "reporting"
+database = "shop"             # opened first (optional)
+tls = "preferred"             # or "required", "disabled"
+trust_server_certificate = false
+read_only = true              # browsing only (the default)
+
+[plugin.mysql]
+console_rows = 500            # rows of a console result shown at most
+```
+
 ### S3 plugin
 
 Build `xcmd-plugin-s3` next to xcmd to browse Amazon S3 or an S3-compatible
@@ -2581,8 +2656,9 @@ crates/
   xcmd-plugin-s3     S3 and compatible object-store plugin
   xcmd-plugin-sftp   SSH/SFTP plugin with saved connections and OS credentials
   xcmd-plugin-mssql  Microsoft SQL Server plugin: databases and objects as folders, scripts, rows, a SQL console
+  xcmd-plugin-mysql  MariaDB and MySQL plugin: databases and objects as folders, scripts, rows, a SQL console
   xcmd-plugin-kit    what network plugins share: request loop, forms, saved connections, passwords,
-                     file systems on servers, TLS with pinned certificates
+                     file systems on servers, TLS with pinned certificates, the SQL console and grid
   xcmd-plugin-ftp    FTP and FTPS plugin
   xcmd-plugin-webdav WebDAV plugin (Nextcloud, ownCloud, NAS…)
   xcmd-plugin-smb    SMB (Windows file sharing) plugin
