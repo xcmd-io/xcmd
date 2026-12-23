@@ -2320,7 +2320,7 @@ fn f3_on_a_table_opens_its_rows_in_a_grid() {
     grid.want(0, 30);
     wait(grid, "rows", &|g| g.row(29).is_some());
     assert_eq!(grid.row(3).unwrap()[1], xcmd_protocol::RowValue::Text("n3".into()));
-    assert!(grid.row(crate::grid::PAGE + 1).is_some(), "and the next page");
+    wait(grid, "next page", &|g| g.row(crate::grid::PAGE + 1).is_some());
     // A selection copies as tab-separated text (NULL as nothing).
     grid.move_to(2, 0, false);
     grid.move_to(3, 2, true);
