@@ -8,6 +8,8 @@ pub mod connections;
 pub mod credentials;
 #[cfg(feature = "server")]
 pub mod server;
+#[cfg(feature = "sql")]
+pub mod sql;
 #[cfg(feature = "tls")]
 pub mod tls;
 

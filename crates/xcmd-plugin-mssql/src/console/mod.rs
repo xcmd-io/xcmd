@@ -7,15 +7,14 @@
 //! with input is in `editor`, when a batch runs in `split`, and how results
 //! look in `table`.
 
-pub mod editor;
 pub mod split;
-pub mod table;
+pub use xcmd_plugin_kit::sql::{editor, table};
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::time::Instant;
 
 use base64::Engine;
+use xcmd_plugin_kit::sql::{home, History, Term};
 use tokio::sync::{mpsc, watch};
 use xcmd_plugin_kit::{send, Failure, Job, Result};
 use xcmd_protocol::{code, Request, Response};
@@ -29,8 +28,6 @@ use table::{ResultSet, DIM, RED, RESET, YELLOW};
 
 /// Rows of a result shown at most (`[plugin.mssql] console_rows`).
 const ROWS: usize = 500;
-/// History entries kept.
-const HISTORY: usize = 500;
 
 const HELP: &str = "\
 A batch runs on a line holding only GO (GO 3: three times), on Enter after a trailing ;
@@ -41,34 +38,6 @@ the lines, then the history. Ctrl+C stops a running batch, or clears what was ty
   :on error exit|ignore   whether a script stops at its first error
   \\x                      shows rows one by one, a line per column (again: as tables)
   exit                    closes the console (an open transaction is rolled back)";
-
-/// Output to the terminal, sent in pieces the protocol allows.
-struct Term {
-    id: u64,
-    buf: String,
-}
-
-impl Term {
-    fn flush(&mut self) {
-        let text = std::mem::take(&mut self.buf);
-        let mut rest = text.as_str();
-        while !rest.is_empty() {
-            let mut end = rest.len().min(8192);
-            while !rest.is_char_boundary(end) {
-                end -= 1;
-            }
-            let data = base64::engine::general_purpose::STANDARD.encode(&rest.as_bytes()[..end]);
-            send(Response::ShellData { id: self.id, data });
-            rest = &rest[end..];
-        }
-    }
-
-    fn line(&mut self, text: &str) {
-        self.buf.push_str(text);
-        self.buf.push_str(RESET);
-        self.buf.push_str("\r\n");
-    }
-}
 
 /// What batches sent back, being shown: the result set read so far, the
 /// database and transaction, whether there were errors.
@@ -152,37 +121,7 @@ pub struct Console<'a, S: Server> {
     exit_on_error: bool,
     /// Closing with a transaction open was warned about.
     warned: bool,
-    history: Option<PathBuf>,
-}
-
-/// Where the history is kept: next to the settings.
-fn history_file() -> Option<PathBuf> {
-    Some(xcmd_core::config::config_file()?.parent()?.join("mssql-history.txt"))
-}
-
-fn load_history(path: Option<&PathBuf>) -> Vec<String> {
-    let Some(text) = path.and_then(|p| std::fs::read_to_string(p).ok()) else { return Vec::new() };
-    let entries: Vec<String> = text.lines().filter_map(history_entry).collect();
-    let keep = entries.len().saturating_sub(HISTORY);
-    let entries = entries[keep..].to_vec();
-    // Grown twice as long: written again, as long as kept.
-    if keep > HISTORY {
-        if let Some(path) = path {
-            let _ = std::fs::write(path, entries.iter().map(|e| json_string(e) + "\n").collect::<String>());
-        }
-    }
-    entries
-}
-
-/// `text` as a history line: a TOML string, its line breaks escaped.
-fn json_string(text: &str) -> String {
-    toml::Value::String(text.to_owned()).to_string()
-}
-
-/// A history line read back.
-fn history_entry(line: &str) -> Option<String> {
-    let table: toml::Table = toml::from_str(&format!("e = {line}")).ok()?;
-    table.get("e")?.as_str().map(str::to_owned)
+    history: History,
 }
 
 /// The database a place is in.
@@ -209,7 +148,7 @@ pub async fn run<S: Server>(server: &S, mut job: Job, path: &str, cols: u16) -> 
         Ok(Some(toml::Value::Integer(n))) if n > 0 => n as usize,
         _ => ROWS,
     };
-    let history = history_file();
+    let history = History::next_to_settings("mssql-history.txt");
     let width = usize::from(cols).max(20);
     let mut console = Console {
         server,
@@ -218,7 +157,7 @@ pub async fn run<S: Server>(server: &S, mut job: Job, path: &str, cols: u16) -> 
         conn: conn.clone(),
         session: None,
         view: View {
-            out: Term { id, buf: String::new() },
+            out: Term::new(id),
             set: None,
             limit,
             vertical: false,
@@ -229,7 +168,7 @@ pub async fn run<S: Server>(server: &S, mut job: Job, path: &str, cols: u16) -> 
             errors: false,
             line: 0,
         },
-        editor: Editor::new(load_history(history.as_ref()), width),
+        editor: Editor::new(history.load(), width),
         keys: Keys::default(),
         typed: VecDeque::new(),
         cwd: place.path(),
@@ -462,14 +401,7 @@ impl<S: Server> Console<'_, S> {
 
     fn remember(&mut self, entry: &str) {
         self.editor.remember(entry);
-        if let Some(path) = &self.history {
-            use std::io::Write;
-            if !entry.trim().is_empty() {
-                if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                    let _ = writeln!(file, "{}", json_string(entry));
-                }
-            }
-        }
+        self.history.append(entry);
     }
 
     async fn command(&mut self, command: &str) -> Result<()> {
@@ -611,8 +543,4 @@ impl<S: Server> Console<'_, S> {
         self.view.out.flush();
         Ok(go_on)
     }
-}
-
-fn home() -> PathBuf {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_default()
 }

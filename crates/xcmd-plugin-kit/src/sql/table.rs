@@ -4,7 +4,13 @@
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::catalog::ConsoleColumn;
+/// A column of a console result: its name, and whether it holds numbers
+/// (shown right-aligned).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsoleColumn {
+    pub name: String,
+    pub number: bool,
+}
 
 pub const DIM: &str = "\x1b[2m";
 pub const BOLD: &str = "\x1b[1m";

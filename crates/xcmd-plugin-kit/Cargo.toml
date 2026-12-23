@@ -21,9 +21,12 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = { version = "1", optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 sha2 = { version = "0.10", optional = true }
+unicode-width = { version = "0.2", optional = true }
 
 [features]
 server = ["dep:tempfile", "dep:base64"]
+# `sql`: the SQL plugins' console and grid.
+sql = ["dep:base64", "dep:unicode-width"]
 tls = ["dep:rustls", "dep:webpki-roots", "dep:rustls-native-certs", "dep:sha2"]
 
 [target.'cfg(windows)'.dependencies]

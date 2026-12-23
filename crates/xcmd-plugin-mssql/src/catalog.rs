@@ -62,13 +62,7 @@ pub type Rows = Vec<Vec<Cell>>;
 /// server waits while they aren't. Dropping it stops the query.
 pub type RowStream = tokio::sync::mpsc::Receiver<Result<Vec<Cell>>>;
 
-/// A column of a console result: its name, and whether it holds numbers
-/// (shown right-aligned).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConsoleColumn {
-    pub name: String,
-    pub number: bool,
-}
+pub use xcmd_plugin_kit::sql::table::ConsoleColumn;
 
 /// What a batch run in the console sends back, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]

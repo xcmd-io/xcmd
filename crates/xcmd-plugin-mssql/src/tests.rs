@@ -459,7 +459,7 @@ fn a_tables_rows_are_read_as_far_as_asked_and_a_little_more() {
         assert_eq!(rows[0], [RowValue::Int(100), RowValue::Text("note 100".into())]);
         assert_eq!(rows.len(), 3);
         // Read ahead past it, then the server is kept waiting.
-        let ahead = 103 + crate::rows::READ_AHEAD;
+        let ahead = 103 + xcmd_plugin_kit::sql::grid::READ_AHEAD;
         wait_for(&sink, "read ahead", |r| matches!(r, Response::RowsStatus { read, .. } if *read == ahead).then_some(()));
         std::thread::sleep(std::time::Duration::from_millis(100));
         let read = sent.load(Ordering::Relaxed) as u64;
@@ -510,7 +510,7 @@ fn an_idle_query_is_closed_and_run_again_past_the_rows_read() {
     // Asked nothing for a while: closed. Then past what was read: run
     // again, the rows read before skipped.
     std::thread::sleep(std::time::Duration::from_millis(300));
-    let past = 3 + crate::rows::READ_AHEAD + 5;
+    let past = 3 + xcmd_plugin_kit::sql::grid::READ_AHEAD + 5;
     handle.command(Request::RowsFetch { id: 52, target: 50, offset: past, limit: 2, to_end: false });
     let rows = wait_for(&sink, "rows past", |r| match r {
         Response::Rows { id: 52, rows, .. } => Some(rows.clone()),
