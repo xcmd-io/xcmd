@@ -151,7 +151,8 @@ pub mod root {
     pub const DRIVE: &str = "drive";
     /// A USB stick, a memory card…
     pub const REMOVABLE: &str = "removable";
-    /// A network share or drive.
+    /// A network share or drive; from a plugin that isn't `local`, a server
+    /// (a saved connection).
     pub const NETWORK: &str = "network";
     /// A CD, DVD or Blu-ray drive.
     pub const OPTICAL: &str = "optical";
@@ -161,6 +162,8 @@ pub mod root {
     pub const ROOT: &str = "root";
     /// Any other folder worth starting from.
     pub const FOLDER: &str = "folder";
+    /// An account or a set of credentials (an AWS profile).
+    pub const PROFILE: &str = "profile";
 }
 
 /// Icons a plugin can give the items of a folder (`icon` of a layout,

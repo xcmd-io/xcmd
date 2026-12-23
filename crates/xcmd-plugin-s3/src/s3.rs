@@ -2259,7 +2259,7 @@ pub async fn handle(
                     Root::new(
                         format!("/{}", paths::profile_component(&name)),
                         name,
-                        root::NETWORK,
+                        root::PROFILE,
                     )
                 })
                 .collect();

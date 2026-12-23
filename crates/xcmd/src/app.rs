@@ -2617,7 +2617,7 @@ impl XcmdApp {
         }
         let id = host.next_id();
         self.drives.loading(plugin, host.info.root_name.as_deref().unwrap_or(&host.info.name));
-        self.drives.set_icon(plugin, host.info.root_icon.as_deref());
+        self.drives.set_icons(plugin, &host.info);
         match host.send(&Request::Roots { id }) {
             Ok(()) => {
                 self.pending.insert(id, Pending::Roots(plugin));

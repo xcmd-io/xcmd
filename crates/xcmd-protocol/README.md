@@ -353,7 +353,7 @@ Responses: one or more `roots`, then `done`:
 | path        | What xcmd `list`s when the place is chosen (required)      |         |
 | name        | Shown first, and typed to choose it from the keyboard (`C:\` by `c`) | path |
 | label       | Shown after the name, dimmed: a volume label, a share, a description | none |
-| kind        | What it is: `drive`, `removable`, `network`, `optical`, `home`, `root`, `folder`, or another word. xcmd shows every place as a folder; the kind is for later uses, such as ejecting a USB stick | none |
+| kind        | What it is: `drive`, `removable`, `network`, `optical`, `home`, `root`, `folder`, `profile` (an account or a set of credentials), or another word. xcmd draws the place's icon by it: a `network` place is a network drive if the plugin is `local`, else a server; without a kind, or with one it doesn't know, a folder. A plugin's `root_item_icon` comes first | none |
 
 Each `roots` is the whole list so far and replaces the one before, so a
 plugin can answer at once with what it knows and again when something

@@ -16,8 +16,9 @@ use crate::autoscroll::Area as _;
 use eframe::egui::{
     self, accesskit, pos2, vec2, Context, FontId, Id, Key, Margin, Modifiers, Order, Rect, Sense, Stroke,
 };
-use xcmd_protocol::{Root, RootAction};
+use xcmd_protocol::{root, Root, RootAction};
 
+use crate::panel::ObjectIcon;
 use crate::theme::Theme;
 
 const WIDTH: f32 = 320.0;
@@ -33,12 +34,59 @@ struct Group {
     /// The heading, as the plugin names it (until it answers: its name).
     name: String,
     icon: crate::tabs::RootIcon,
+    /// Its places' own icon, if it names one (`root_item_icon`: SQL
+    /// Server's servers), as its panel shows them.
+    item_icon: Option<ObjectIcon>,
+    /// Its paths are this computer's: a network place is a network drive
+    /// (another plugin's is a server).
+    local: bool,
     path: Option<String>,
     places: Vec<Root>,
     /// What the plugin offers to do from its node (New connection…),
     /// shown after its places.
     actions: Vec<RootAction>,
     state: State,
+}
+
+/// What a place or bookmark is drawn as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaceIcon {
+    Folder,
+    Drive,
+    /// A USB stick.
+    Removable,
+    /// A drive on a network cable.
+    Network,
+    /// A disc.
+    Optical,
+    Home,
+    /// A saved connection's server.
+    Server,
+    /// A set of credentials (an AWS profile).
+    Profile,
+    /// As the plugin's own panel draws it.
+    Object(ObjectIcon),
+    /// A plugin's top level (a bookmark of it).
+    Top(crate::tabs::RootIcon),
+}
+
+impl Group {
+    /// What its place `r` is drawn as, by its kind.
+    fn place_icon(&self, r: &Root) -> PlaceIcon {
+        if let Some(icon) = self.item_icon {
+            return PlaceIcon::Object(icon);
+        }
+        match r.kind.as_deref() {
+            Some(root::DRIVE | root::ROOT) => PlaceIcon::Drive,
+            Some(root::REMOVABLE) => PlaceIcon::Removable,
+            Some(root::NETWORK) if self.local => PlaceIcon::Network,
+            Some(root::NETWORK) => PlaceIcon::Server,
+            Some(root::OPTICAL) => PlaceIcon::Optical,
+            Some(root::HOME) => PlaceIcon::Home,
+            Some(root::PROFILE) => PlaceIcon::Profile,
+            _ => PlaceIcon::Folder,
+        }
+    }
 }
 
 #[derive(PartialEq)]
@@ -213,15 +261,35 @@ impl DriveMenu {
         match self.groups.iter_mut().find(|g| g.plugin == plugin) {
             Some(g) => g.state = State::Loading,
             None => {
-                self.groups.push(Group { plugin, name: name.to_owned(), icon: crate::tabs::RootIcon::Drive, path: None, places: Vec::new(), actions: Vec::new(), state: State::Loading });
+                self.groups.push(Group { plugin, name: name.to_owned(), icon: crate::tabs::RootIcon::Drive, item_icon: None, local: false, path: None, places: Vec::new(), actions: Vec::new(), state: State::Loading });
                 self.groups.sort_by_key(|g| g.plugin);
             }
         }
     }
 
-    pub fn set_icon(&mut self, plugin: usize, icon: Option<&str>) {
+    /// How plugin `plugin` and its places are drawn, as its `hello` says.
+    pub fn set_icons(&mut self, plugin: usize, info: &xcmd_protocol::PluginInfo) {
         if let Some(group) = self.groups.iter_mut().find(|g| g.plugin == plugin) {
-            group.icon = crate::tabs::RootIcon::from_name(icon);
+            group.icon = crate::tabs::RootIcon::from_name(info.root_icon.as_deref());
+            group.item_icon = info.root_item_icon.as_deref().and_then(ObjectIcon::from_name);
+            group.local = info.local;
+        }
+    }
+
+    /// What bookmark `b` is drawn as: a listed place (a drive, a server) as
+    /// that place, a plugin's top level as the plugin, any other a folder.
+    fn bookmark_icon(&self, b: &BookmarkRow) -> PlaceIcon {
+        let Some(g) = self.groups.iter().find(|g| Some(g.plugin) == b.plugin) else { return PlaceIcon::Folder };
+        let same = |path: &str| {
+            let trim = |p: &str| p.trim_end_matches(['/', '\\']).to_lowercase();
+            trim(path) == trim(&b.path)
+        };
+        if let Some(r) = g.places.iter().find(|r| same(&r.path)) {
+            g.place_icon(r)
+        } else if b.path.is_empty() || g.path.as_deref().is_some_and(same) {
+            PlaceIcon::Top(g.icon)
+        } else {
+            PlaceIcon::Folder
         }
     }
 
@@ -750,7 +818,7 @@ impl DriveMenu {
                                 if resp.hovered() {
                                     hovered = Some(at);
                                 }
-                                let elided = place_row(ui, theme, indented(rect), r, lit || resp.hovered(), lit && keyboard, false);
+                                let elided = place_row(ui, theme, indented(rect), r, g.place_icon(r), lit || resp.hovered(), lit && keyboard, false);
                                 if lit && keyboard {
                                     resp.request_focus();
                                 }
@@ -834,7 +902,7 @@ impl DriveMenu {
                                 let r = Root { path: b.path.clone(), name: b.name.clone(), label: Some(b.label.clone()), kind: None };
                                 let is_current = self.bookmarked == Some(bi);
                                 let dim = b.unavailable.is_some();
-                                let elided = place_row(ui, theme, indented(rect), &r, lit || resp.hovered(), lit && keyboard, dim);
+                                let elided = place_row(ui, theme, indented(rect), &r, self.bookmark_icon(b), lit || resp.hovered(), lit && keyboard, dim);
                                 if lit && keyboard {
                                     resp.request_focus();
                                 }
@@ -986,7 +1054,7 @@ pub(crate) fn plus_mark(p: &egui::Painter, c: egui::Pos2, theme: &Theme) {
 }
 
 /// "Add bookmark…" (or, `remove`, a removal): a + or − where
-/// places have their folder icon.
+/// places have their icon.
 fn action_row(ui: &egui::Ui, theme: &Theme, rect: Rect, text: &str, remove: bool, lit: bool, focused: bool) {
     let p = ui.painter();
     if lit {
@@ -1006,11 +1074,68 @@ fn action_row(ui: &egui::Ui, theme: &Theme, rect: Rect, text: &str, remove: bool
     p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, theme.text);
 }
 
-/// A place (or bookmark): its folder icon, name and label. `dim`: a
+/// Draws `icon` centered on `c`, in the lines of the headings' icons
+/// (folders and a plugin's own icons as the panels draw them).
+fn place_icon(p: &egui::Painter, c: egui::Pos2, theme: &Theme, icon: PlaceIcon) {
+    use egui::{Shape, StrokeKind::Middle};
+    let color = theme.file_icon;
+    let stroke = Stroke::new(1.2_f32, color);
+    match icon {
+        PlaceIcon::Folder => crate::panel::folder_icon(p, c, theme.folder, theme.folder_edge),
+        PlaceIcon::Object(icon) => crate::panel::object_icon(p, c, theme, icon),
+        PlaceIcon::Top(icon) => crate::tabs::root_icon(p, c, color, icon),
+        PlaceIcon::Drive => crate::tabs::drive_icon(p, c, color),
+        // A stick standing on its body, its plug with two contacts up.
+        PlaceIcon::Removable => {
+            p.rect_stroke(Rect::from_min_max(c + vec2(-4.0, -1.5), c + vec2(4.0, 6.5)), 1.5, stroke, Middle);
+            p.add(Shape::line(vec![c + vec2(-2.75, -1.5), c + vec2(-2.75, -6.5), c + vec2(2.75, -6.5), c + vec2(2.75, -1.5)], stroke));
+            for x in [-1.1, 1.1] {
+                p.rect_filled(Rect::from_center_size(c + vec2(x, -4.2), vec2(1.1, 1.4)), 0.0, color);
+            }
+        }
+        // A drive, and under it the cable it hangs on.
+        PlaceIcon::Network => {
+            let body = Rect::from_min_max(c + vec2(-7.0, -6.0), c + vec2(7.0, 1.0));
+            p.rect_stroke(body, 2.0, stroke, Middle);
+            p.circle_filled(pos2(body.right() - 3.5, body.center().y), 1.3, color);
+            p.hline(body.left() + 2.5..=body.left() + 6.5, body.center().y, Stroke::new(1.0_f32, color.gamma_multiply(0.7)));
+            p.vline(c.x, c.y + 1.0..=c.y + 5.0, stroke);
+            p.hline(c.x - 7.0..=c.x + 7.0, c.y + 5.0, stroke);
+            p.circle_filled(c + vec2(0.0, 5.0), 1.9, color);
+        }
+        PlaceIcon::Optical => {
+            p.circle_stroke(c, 6.5, stroke);
+            p.circle_stroke(c, 1.8, stroke);
+        }
+        // A roof with eaves over the walls, and a door.
+        PlaceIcon::Home => {
+            p.add(Shape::line(vec![c + vec2(-7.0, 0.0), c + vec2(0.0, -6.5), c + vec2(7.0, 0.0)], stroke));
+            p.add(Shape::line(vec![c + vec2(-5.0, -1.5), c + vec2(-5.0, 6.0), c + vec2(5.0, 6.0), c + vec2(5.0, -1.5)], stroke));
+            p.add(Shape::line(vec![c + vec2(-1.5, 6.0), c + vec2(-1.5, 2.0), c + vec2(1.5, 2.0), c + vec2(1.5, 6.0)], stroke));
+        }
+        // Two units of a rack, each with its light.
+        PlaceIcon::Server => {
+            for y in [-3.25, 3.25] {
+                let unit = Rect::from_center_size(c + vec2(0.0, y), vec2(13.0, 5.5));
+                p.rect_stroke(unit, 1.5, stroke, Middle);
+                p.circle_filled(pos2(unit.left() + 3.0, unit.center().y), 1.1, color);
+                p.hline(unit.left() + 6.0..=unit.right() - 2.5, unit.center().y, Stroke::new(1.0_f32, color.gamma_multiply(0.7)));
+            }
+        }
+        // A person: head and shoulders.
+        PlaceIcon::Profile => {
+            p.circle_stroke(c - vec2(0.0, 3.25), 2.9, stroke);
+            let shoulders = (0..=16).map(|i| std::f32::consts::PI * (1.0 + i as f32 / 16.0)).map(|a| c + vec2(5.5 * a.cos(), 6.25 + 4.75 * a.sin()));
+            p.add(Shape::closed_line(shoulders.collect(), stroke));
+        }
+    }
+}
+
+/// A place (or bookmark): its icon, name and label. `dim`: a
 /// bookmark whose plugin isn't available. Returns whether the text was
 /// shortened to fit.
 #[allow(clippy::too_many_arguments)]
-fn place_row(ui: &egui::Ui, theme: &Theme, rect: Rect, r: &Root, lit: bool, focused: bool, dim: bool) -> bool {
+fn place_row(ui: &egui::Ui, theme: &Theme, rect: Rect, r: &Root, icon: PlaceIcon, lit: bool, focused: bool, dim: bool) -> bool {
     let p = ui.painter();
     if lit {
         theme.fill(p, rect, 6.0, theme.selection);
@@ -1019,8 +1144,7 @@ fn place_row(ui: &egui::Ui, theme: &Theme, rect: Rect, r: &Root, lit: bool, focu
         p.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Middle);
     }
     let c = pos2(rect.left() + 18.0, rect.center().y);
-    // Each place is a folder to go into; the group's heading has the drive.
-    crate::panel::folder_icon(p, c, theme.folder, theme.folder_edge);
+    place_icon(p, c, theme, icon);
     let name_x = rect.left() + 34.0;
     let right = rect.right() - 10.0;
     let label_room = if r.label.as_ref().is_some_and(|label| !label.is_empty()) {
@@ -1052,7 +1176,6 @@ fn place_row(ui: &egui::Ui, theme: &Theme, rect: Rect, r: &Root, lit: bool, focu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xcmd_protocol::root;
 
     #[test]
     fn location_text_fits_and_reports_truncation() {
@@ -1068,7 +1191,7 @@ mod tests {
             let mut truncated = false;
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(WIDTH - 12.0, ROW_H));
-                truncated = place_row(ui, &theme, rect, &r, false, false, false);
+                truncated = place_row(ui, &theme, rect, &r, PlaceIcon::Drive, false, false, false);
             });
             let text: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) => Some((text, shape.clip_rect)),
@@ -1084,6 +1207,72 @@ mod tests {
             }
             assert_eq!(truncated, expected_name || expected_label);
             output.drop_without_applying_deltas();
+        }
+    }
+
+    /// A menu of a local plugin, SFTP (no item icon), S3 and SQL Server.
+    fn menu_of_kinds() -> DriveMenu {
+        let info = |json: &str| match xcmd_protocol::Response::from_line(json) {
+            Ok(xcmd_protocol::Response::Hello { info, .. }) => info,
+            _ => panic!("not a hello: {json}"),
+        };
+        let mut m = DriveMenu::default();
+        for (plugin, name, extra, places) in [
+            (0, "Drives", r#""local":true"#, vec![
+                Root::new("C:\\", "C:\\", root::DRIVE), Root::new("E:\\", "E:\\", root::REMOVABLE), Root::new("Z:\\", "Z:\\", root::NETWORK),
+                Root::new("D:\\", "D:\\", root::OPTICAL), Root::new("C:\\Users\\me", "Home", root::HOME), Root::new("C:\\src", "src", root::FOLDER),
+            ]),
+            (1, "SFTP", r#""root_icon":"terminal""#, vec![Root::new("/web", "web", root::NETWORK)]),
+            (2, "AWS S3", r#""root_icon":"bucket""#, vec![Root::new("/default", "default", root::PROFILE), Root::new("/x", "x", "something new")]),
+            (3, "SQL Server", r#""root_icon":"database","root_item_icon":"server""#, vec![Root::new("/db", "db", root::NETWORK)]),
+        ] {
+            m.loading(plugin, name);
+            m.set_icons(plugin, &info(&format!(r#"{{"id":0,"type":"hello","name":"{name}","protocol":1,"sep":"/","home":"/","columns":[{{"key":"name","label":"Name","type":"name"}}],{extra}}}"#)));
+            m.set(plugin, name.into(), Some(String::new()), places);
+            m.finished(plugin);
+        }
+        m
+    }
+
+    #[test]
+    fn places_are_drawn_as_what_they_are() {
+        use PlaceIcon::*;
+        let m = menu_of_kinds();
+        let icons: Vec<Vec<_>> = m.groups.iter().map(|g| g.places.iter().map(|r| g.place_icon(r)).collect()).collect();
+        assert_eq!(icons, [
+            vec![Drive, Removable, Network, Optical, Home, Folder],
+            vec![Server],
+            vec![Profile, Folder],
+            vec![Object(ObjectIcon::Server)],
+        ]);
+    }
+
+    #[test]
+    fn a_bookmark_of_a_place_is_drawn_as_that_place() {
+        let m = menu_of_kinds();
+        let icon = |plugin, path: &str| m.bookmark_icon(&BookmarkRow { name: "b".into(), plugin, path: path.into(), label: String::new(), unavailable: None });
+        assert_eq!(icon(Some(0), "c:\\"), PlaceIcon::Drive);
+        assert_eq!(icon(Some(0), "C:\\Windows"), PlaceIcon::Folder);
+        assert_eq!(icon(Some(1), "/web/"), PlaceIcon::Server);
+        assert_eq!(icon(Some(1), "/web/srv"), PlaceIcon::Folder);
+        assert_eq!(icon(Some(2), ""), PlaceIcon::Top(crate::tabs::RootIcon::Bucket));
+        assert_eq!(icon(None, "/web"), PlaceIcon::Folder, "its plugin isn't available");
+    }
+
+    #[test]
+    fn place_icons_are_visibly_distinct() {
+        use PlaceIcon::*;
+        let theme = Theme::light();
+        let ctx = Context::default();
+        let mut drawn: Vec<Vec<egui::Shape>> = Vec::new();
+        for icon in [Folder, Drive, Removable, Network, Optical, Home, Server, Profile, Object(ObjectIcon::Server)] {
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| place_icon(ui.painter(), pos2(100.0, 100.0), &theme, icon));
+            let shapes: Vec<_> = output.shapes.iter().map(|s| s.shape.clone()).collect();
+            output.drop_without_applying_deltas();
+            let bounds = shapes.iter().fold(Rect::NOTHING, |r, s| r.union(s.visual_bounding_rect()));
+            assert!(Rect::from_center_size(pos2(100.0, 100.0), vec2(17.0, 17.0)).contains_rect(bounds), "{icon:?}: {bounds:?}");
+            assert!(!drawn.contains(&shapes), "{icon:?} looks like another");
+            drawn.push(shapes);
         }
     }
 
