@@ -19,6 +19,7 @@
 //! * [`goto`] — reading where "Go to" should go.
 
 pub mod detect;
+pub mod csv;
 pub mod diff;
 pub mod doc;
 pub mod encoding;

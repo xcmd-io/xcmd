@@ -377,6 +377,8 @@ impl XcmdApp {
         // Cells to view in windows of their own (F3 in a grid).
         let mut cells: Vec<Viewer> = self.grids.iter_mut().filter_map(|w| w.grid.take_cell_window(ctx)).collect();
         cells.extend(self.pane.as_mut().and_then(|p| p.grid.as_mut()).and_then(|g| g.take_cell_window(ctx)));
+        cells.extend(self.pane.as_mut().and_then(|p| p.viewer.take_cell_window(ctx)));
+        cells.extend(self.viewers.iter_mut().filter_map(|w| w.viewer.take_cell_window(ctx)));
         for viewer in cells {
             self.move_to_window(ctx, viewer);
         }

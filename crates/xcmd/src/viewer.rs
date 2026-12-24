@@ -39,6 +39,8 @@ use crate::picture::{self, Decoder};
 use crate::theme::Theme;
 
 mod compare;
+mod csv;
+mod csv_source;
 
 const HEADER_H: f32 = 38.0;
 /// The search bar's height: a footer's, like the list's search box.
@@ -73,6 +75,7 @@ pub enum Mode {
     Text,
     Hex,
     Image,
+    Table,
 }
 
 /// Where a value viewed from a file made for it is from: `at`, a table,
@@ -378,6 +381,10 @@ pub struct Viewer {
     /// The mode chosen by hand, kept for files of that kind (text, binary;
     /// an image or not).
     chosen: Option<((Kind, bool), Mode)>,
+    csv: Option<csv::Table>,
+    csv_separator: Option<xcmd_core::view::csv::Separator>,
+    csv_menu: Option<usize>,
+    csv_button: Rect,
     /// The shown file's mode has been decided.
     mode_set: bool,
     wrap: bool,
@@ -524,6 +531,10 @@ impl Viewer {
             next: None,
             mode: Mode::Text,
             chosen: None,
+            csv: None,
+            csv_separator: None,
+            csv_menu: None,
+            csv_button: Rect::NOTHING,
             mode_set: false,
             wrap: false,
             format: false,
@@ -623,6 +634,8 @@ impl Viewer {
                 self.loader.cancel();
                 self.shown = None;
                 self.next = None;
+                self.csv = None;
+                self.csv_menu = None;
                 self.language = None;
                 self.language_target = Target::Nothing;
             }
@@ -674,6 +687,9 @@ impl Viewer {
         self.jump = None;
         self.asked.clear();
         self.mode_set = false;
+        self.csv = None;
+        self.csv_separator = None;
+        self.csv_menu = None;
         self.grab = None;
         self.at_end = false;
         self.seen_version = 0;
@@ -703,7 +719,7 @@ impl Viewer {
         let field = |bar: &str| egui::Id::unique((bar, self.uid)).with("field");
         let target = if self.lang_menu.is_some() {
             Some(egui::Id::unique(("xcmd-viewer-language-search", self.uid)))
-        } else if self.enc_menu.is_some() {
+        } else if self.enc_menu.is_some() || self.csv_menu.is_some() {
             self.menu_node
         } else if self.goto.is_some() {
             Some(field("xcmd-viewer-goto"))
@@ -729,6 +745,7 @@ impl Viewer {
             && !self.find.as_ref().is_some_and(|f| f.typing)
             && self.goto.is_none()
             && self.enc_menu.is_none()
+            && self.csv_menu.is_none()
             && self.lang_menu.is_none()
     }
 
@@ -739,6 +756,12 @@ impl Viewer {
 
     /// Ctrl+C: copies the selection (as text, or in Hex as hex digits).
     pub fn copy(&mut self) {
+        if self.mode == Mode::Table {
+            if let Some(table) = &mut self.csv {
+                table.grid.input(&self.ctx, &egui::Event::Copy, true);
+            }
+            return;
+        }
         self.ops.push(Op::Copy);
     }
 
@@ -763,6 +786,9 @@ impl Viewer {
         if mode == Mode::Image && kind.is_some_and(|(_, image)| !image) {
             return self.say("This is not an image");
         }
+        if mode == Mode::Table && !self.is_csv() {
+            return self.say("This is not a CSV file");
+        }
         // Keep the place: the same bytes at the top.
         match (self.mode, mode) {
             (Mode::Text, Mode::Hex) => self.hex_top = self.top.row / self.bpr as u64,
@@ -772,6 +798,15 @@ impl Viewer {
         self.pending = 0;
         self.autoscroll = None;
         self.mode = mode;
+        if mode == Mode::Table {
+            self.close_find();
+            self.goto = None;
+            self.lang_menu = None;
+            self.anchor = self.caret;
+        } else {
+            self.csv_menu = None;
+            self.csv = None;
+        }
         // (Not for a stream's two sides: they are one file.)
         if let (Some(kind), None) = (kind, &self.packed) {
             self.chosen = Some((kind, mode));
@@ -884,6 +919,11 @@ impl Viewer {
     /// The archive shown, if Enter asked for it to be opened as a folder.
     pub fn take_archive_request(&mut self) -> Option<Target> {
         std::mem::take(&mut self.archive_request).then(|| self.target.clone())
+            .or_else(|| self.csv.as_mut().and_then(|table| table.grid.take_archive_request()))
+    }
+
+    pub fn take_cell_window(&mut self, ctx: &egui::Context) -> Option<Viewer> {
+        self.csv.as_mut().and_then(|table| table.grid.take_cell_window(ctx))
     }
 
     /// The size in the footer: of a compressed stream, its format and
@@ -913,8 +953,15 @@ impl Viewer {
     /// An input event, while the viewer has the keyboard: keys, and text
     /// typed or pasted into the search field. `None`: not the viewer's.
     pub fn input(&mut self, e: &egui::Event, in_window: bool) -> Option<Option<Action>> {
-        if self.enc_menu.is_some() || self.lang_menu.is_some() {
+        if self.enc_menu.is_some() || self.lang_menu.is_some() || self.csv_menu.is_some() {
             return self.menu_input(e);
+        }
+        if self.mode == Mode::Table {
+            if let Some(table) = self.csv.as_mut().filter(|table| table.grid.pane_focused()) {
+                if let Some(action) = table.grid.input(&self.ctx, e, in_window) {
+                    return Some(action);
+                }
+            }
         }
         if self.goto.is_some() {
             return self.goto_input(e);
@@ -1005,7 +1052,7 @@ impl Viewer {
 
     /// Ctrl+F, F7, /: opens the search bar, or puts the keyboard back in it.
     fn open_find(&mut self) {
-        if self.mode == Mode::Image {
+        if matches!(self.mode, Mode::Image | Mode::Table) {
             return self.say("Search works in Text and Hex (1, 2)");
         }
         let origin = self.selection().0;
@@ -1077,6 +1124,21 @@ impl Viewer {
 
     /// Keys while a footer menu is open: ↑ ↓ Home End, Enter, Esc.
     fn menu_input(&mut self, e: &egui::Event) -> Option<Option<Action>> {
+        if let Some(lit) = self.csv_menu {
+            if let egui::Event::Key { key, pressed: true, .. } = e {
+                match key {
+                    Key::ArrowDown => self.csv_menu = Some((lit + 1) % 4),
+                    Key::ArrowUp => self.csv_menu = Some((lit + 3) % 4),
+                    Key::Home | Key::PageUp => self.csv_menu = Some(0),
+                    Key::End | Key::PageDown => self.csv_menu = Some(3),
+                    Key::Enter | Key::Space => self.choose_csv_separator(lit),
+                    Key::Escape | Key::Tab => self.csv_menu = None,
+                    _ => return None,
+                }
+                return Some(None);
+            }
+            return None;
+        }
         if self.lang_menu.is_some() {
             return self.language_menu_input(e);
         }
@@ -1174,10 +1236,11 @@ impl Viewer {
 
     /// E: opens the encoding menu (in Text).
     fn open_encoding_menu(&mut self) {
-        if self.mode != Mode::Text || self.shown.is_none() {
+        if !matches!(self.mode, Mode::Text | Mode::Table) || self.shown.is_none() {
             return;
         }
         self.lang_menu = None;
+        self.csv_menu = None;
         let lit = self.encoding.and_then(|e| encoding::ALL.iter().position(|a| *a == e)).map_or(0, |k| k + 1);
         self.enc_menu = Some(lit);
     }
@@ -1420,7 +1483,7 @@ impl Viewer {
 
     /// Ctrl+G: the Go to bar (in place of the search bar, while it is open).
     fn open_goto(&mut self) {
-        if self.mode == Mode::Image {
+        if matches!(self.mode, Mode::Image | Mode::Table) {
             return self.say("Go to works in Text and Hex (1, 2)");
         }
         self.goto = Some(GoTo { edit: LineEdit::new(""), running: None, status: None });
@@ -1814,6 +1877,18 @@ impl Viewer {
         if self.autoscroll.take().is_some() && key == Key::Escape {
             return Some(None);
         }
+        if self.mode == Mode::Table {
+            if let Some(table) = &mut self.csv {
+                let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: m };
+                if let Some(action) = table.grid.input(&self.ctx, &event, in_window) {
+                    return Some(action);
+                }
+            }
+            if matches!(key, Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight |
+                Key::PageUp | Key::PageDown | Key::Home | Key::End | Key::Space) {
+                return Some(None);
+            }
+        }
         let ext = m.shift;
         let mv = |motion| Some(Op::Move(motion, ext));
         if self.mode == Mode::Image && !m.command {
@@ -2034,14 +2109,19 @@ impl Viewer {
         if let (Some(d), false) = (detected, self.mode_set) {
             self.mode = match (self.force_mode.take(), self.chosen) {
                 (Some(mode), _) => mode,
-                (None, chosen) => match chosen {
-                Some((kind, mode)) if kind == (d.kind, d.image.is_some()) => mode,
-                _ if d.image.is_some() => Mode::Image,
-                _ if d.kind == Kind::Text => Mode::Text,
-                _ => Mode::Hex,
-                },
+                (None, Some((kind, mode))) if kind == (d.kind, d.image.is_some()) && (mode != Mode::Table || self.is_csv()) => mode,
+                (None, _) if self.is_csv() && d.kind == Kind::Text => Mode::Table,
+                (None, _) if d.image.is_some() => Mode::Image,
+                (None, _) if d.kind == Kind::Text => Mode::Text,
+                (None, _) => Mode::Hex,
             };
             self.mode_set = true;
+            if self.mode == Mode::Table {
+                self.close_find();
+                self.goto = None;
+                self.lang_menu = None;
+                self.anchor = self.caret;
+            }
         }
         self.sniff();
         self.poll_packed();
@@ -2051,7 +2131,7 @@ impl Viewer {
         let shown_encoding = file.as_ref().and_then(|v| match &mut *v.state() {
             FileState::Open { doc, detected, version, change, .. } => {
                 let wanted = self.encoding.unwrap_or(detected.encoding);
-                if self.mode == Mode::Text && doc.encoding() != wanted {
+                if matches!(self.mode, Mode::Text | Mode::Table) && doc.encoding() != wanted {
                     let relines = !(doc.encoding().ascii_newlines() && wanted.ascii_newlines());
                     doc.set_encoding(wanted);
                     if relines {
@@ -2068,7 +2148,7 @@ impl Viewer {
             _ => None,
         });
         self.header(ui, header, &look, detected.is_some(), is_image, &mut actions);
-        if over && self.mode != Mode::Image && self.lang_menu.is_none() && self.enc_menu.is_none() {
+        if over && !matches!(self.mode, Mode::Image | Mode::Table) && self.lang_menu.is_none() && self.enc_menu.is_none() && self.csv_menu.is_none() {
             self.wheel_input(ui);
         }
 
@@ -2137,9 +2217,9 @@ impl Viewer {
         // In Text: encoding and language buttons, as in an editor's status bar.
         self.enc_button = Rect::NOTHING;
         self.lang_button = Rect::NOTHING;
-        let text_file = self.mode == Mode::Text && matches!(self.target, Target::File { .. } | Target::RemoteFile { .. });
+        let text_file = matches!(self.mode, Mode::Text | Mode::Table) && matches!(self.target, Target::File { .. } | Target::RemoteFile { .. });
         if let (Some((e, ends)), true) = (shown_encoding, text_file) {
-            x += painter.text(pos2(x, y), Align2::LEFT_CENTER, "Text  ·", font.clone(), theme.muted).width() + 4.0;
+            x += painter.text(pos2(x, y), Align2::LEFT_CENTER, if self.mode == Mode::Table { "Table  ·" } else { "Text  ·" }, font.clone(), theme.muted).width() + 4.0;
             let label = format!("{}{}", e.label(), if self.encoding.is_some() { " •" } else { "" });
             let w = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), theme.text)).size().x;
             let r = Rect::from_min_size(pos2(x, y - 10.0), vec2(w + 14.0, 20.0));
@@ -2165,39 +2245,43 @@ impl Viewer {
             }
             self.enc_button = r;
             x = r.right() + 4.0;
-            let language = self.language.as_deref().map_or_else(
-                || {
-                    if self.syntax.detecting_language() {
-                        "Detecting".to_owned()
-                    } else {
-                        self.syntax.language().map(language_label).unwrap_or_else(|| "Plain Text".to_owned())
-                    }
-                },
-                language_label,
-            );
-            let label = format!("{}{}", language, if self.language.is_some() { " •" } else { "" });
-            let w = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), theme.text)).size().x;
-            let r = Rect::from_min_size(pos2(x, y - 10.0), vec2(w + 14.0, 20.0));
-            let lang_id = egui::Id::unique(("xcmd-viewer-language", self.uid));
-            let resp = ui.interact(r, lang_id, Sense::click());
-            let open = self.lang_menu.is_some();
-            ak_button(ui.ctx(), lang_id, r, &format!("Highlighting language: {language} (L)"), Ak::Button, true);
-            ui.ctx().accesskit_node_builder(lang_id, |b| b.set_expanded(open));
-            if open {
-                draw_on(&painter, r, theme);
-            } else if resp.hovered() {
-                painter.rect_filled(r, 5.0, theme.hover);
-            }
-            painter.text(pos2(r.left() + 7.0, y), Align2::LEFT_CENTER, label, font.clone(), theme.text);
-            if crate::dialog::on_hover_keys(resp, theme, &format!("Highlighting language: {language} (L)")).clicked() {
+            if self.mode == Mode::Table {
+                x = self.csv_separator_button(ui, &painter, x, y, theme, &font);
+            } else {
+                let language = self.language.as_deref().map_or_else(
+                    || {
+                        if self.syntax.detecting_language() {
+                            "Detecting".to_owned()
+                        } else {
+                            self.syntax.language().map(language_label).unwrap_or_else(|| "Plain Text".to_owned())
+                        }
+                    },
+                    language_label,
+                );
+                let label = format!("{}{}", language, if self.language.is_some() { " •" } else { "" });
+                let w = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), theme.text)).size().x;
+                let r = Rect::from_min_size(pos2(x, y - 10.0), vec2(w + 14.0, 20.0));
+                let lang_id = egui::Id::unique(("xcmd-viewer-language", self.uid));
+                let resp = ui.interact(r, lang_id, Sense::click());
+                let open = self.lang_menu.is_some();
+                ak_button(ui.ctx(), lang_id, r, &format!("Highlighting language: {language} (L)"), Ak::Button, true);
+                ui.ctx().accesskit_node_builder(lang_id, |b| b.set_expanded(open));
                 if open {
-                    self.lang_menu = None;
-                } else {
-                    self.open_language_menu();
+                    draw_on(&painter, r, theme);
+                } else if resp.hovered() {
+                    painter.rect_filled(r, 5.0, theme.hover);
                 }
+                painter.text(pos2(r.left() + 7.0, y), Align2::LEFT_CENTER, label, font.clone(), theme.text);
+                if crate::dialog::on_hover_keys(resp, theme, &format!("Highlighting language: {language} (L)")).clicked() {
+                    if open {
+                        self.lang_menu = None;
+                    } else {
+                        self.open_language_menu();
+                    }
+                }
+                self.lang_button = r;
+                x = r.right() + 4.0;
             }
-            self.lang_button = r;
-            x = r.right() + 4.0;
             // How its lines end (in what has been read of it).
             if let Some(ends) = ends {
                 x += painter.text(pos2(x, y), Align2::LEFT_CENTER, "·  ", font.clone(), theme.muted).width();
@@ -2219,11 +2303,13 @@ impl Viewer {
         match detected {
             Some(d) if text_file => {
                 self.encoding_menu(ui.ctx(), theme, d.encoding);
-                self.language_menu(ui.ctx(), theme);
+                if self.mode == Mode::Table { self.csv_separator_menu(ui.ctx(), theme); }
+                else { self.language_menu(ui.ctx(), theme); }
             }
             _ => {
                 self.enc_menu = None;
                 self.lang_menu = None;
+                self.csv_menu = None;
             }
         }
     }
@@ -2365,7 +2451,7 @@ impl Viewer {
         is_image: bool,
         actions: &mut Vec<Action>,
     ) {
-        let x = self.header_controls(ui, header, look, has_file, is_image, self.format_kind.is_some(), actions);
+        let x = self.header_controls(ui, header, look, has_file, is_image, self.format_kind.is_some(), self.is_csv(), actions);
         self.header_name(ui, header, look, x);
     }
 
@@ -2378,6 +2464,7 @@ impl Viewer {
         has_file: bool,
         is_image: bool,
         format_supported: bool,
+        table_supported: bool,
         actions: &mut Vec<Action>,
     ) -> f32 {
         let theme = look.theme;
@@ -2425,6 +2512,11 @@ impl Viewer {
             let (r, clicked) = header_button(ui, theme, id.with("image"), &mut x, y, 52.0, image_mode && has_file, has_file, "Image (3)", Ak::Radio(image_mode && has_file));
             label(r, "Image", has_file);
             image = clicked;
+        }
+        if table_supported {
+            let (r, table) = header_button(ui, theme, id.with("table"), &mut x, y, 48.0, self.mode == Mode::Table && has_file, has_file, "CSV table", Ak::Radio(self.mode == Mode::Table && has_file));
+            label(r, "Table", has_file);
+            if table { self.set_mode(Mode::Table, kind); }
         }
         let (r, hex) = header_button(ui, theme, id.with("hex"), &mut x, y, 40.0, self.mode == Mode::Hex && has_file, has_file, "Hex (2)", Ak::Radio(self.mode == Mode::Hex && has_file));
         label(r, "Hex", has_file);
@@ -2589,6 +2681,11 @@ impl Viewer {
             drop(state);
             return self.image_body(ui, body, theme, view, &detected, len, modified);
         }
+        if self.mode == Mode::Table {
+            let (encoding, len, version) = (doc.encoding(), doc.len(), *version);
+            drop(state);
+            return self.csv_body(ui, body, theme, view, encoding, detected.bom, version, len);
+        }
         let font = FontId::monospace(FONT_SIZE);
         let char_w = ui.fonts_mut(|f| f.layout_no_wrap("0123456789".to_owned(), font.clone(), Color32::WHITE)).size().x / 10.0;
         // A scrollbar along the bottom (Text, not wrapped, a line wider than the view).
@@ -2609,6 +2706,7 @@ impl Viewer {
             Mode::Text => self.text_body(ui, &p, doc, content, track, htrack, char_w, &font, theme, &mut want),
             Mode::Hex => self.hex_body(ui, &p, doc, content, track, char_w, &font, theme, &mut want),
             Mode::Image => String::new(), // see `image_body`
+            Mode::Table => String::new(), // see `csv_body`
         };
         let mut left = match self.mode {
             // "Text · <encoding button>" come first (see `show`).
@@ -3673,6 +3771,10 @@ impl Viewer {
         }
     }
 
+    fn is_csv(&self) -> bool {
+        self.shown_name().rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("csv"))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn hex_body(
         &mut self,
@@ -4457,6 +4559,7 @@ fn describe(d: &Detected, encoding: Encoding, mode: Mode, size: &str, error: Opt
         Mode::Text => "Text",
         Mode::Hex => "Hex",
         Mode::Image => "Image",
+        Mode::Table => "Table",
     };
     let mut s = format!("{mode}  ·  {what}  ·  {size}");
     if let Some(e) = error {

@@ -1626,6 +1626,17 @@ fn plugin_fixture() {
                     vec![Response::Data { id, size: bytes.len() as u64, revision: current, data: STANDARD.encode(&bytes[start..end]) }, done()]
                 }
             }
+            Request::Read { path, offset, length, revision, .. } if path.ends_with("table.csv") => {
+                let bytes = format!("Name,Value\nz,2\na,1\n{}", format!("z,{}\n", "x".repeat(90)).repeat(140)).into_bytes();
+                if let Some(path) = std::env::var_os("XCMD_TEST_CSV_READ_LOG") {
+                    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+                    writeln!(log, "{offset} {length}").unwrap();
+                }
+                assert!(revision.as_deref().is_none_or(|value| value == "v1"));
+                let start = (offset as usize).min(bytes.len());
+                let end = start.saturating_add(length as usize).min(bytes.len());
+                vec![Response::Data { id, size: bytes.len() as u64, revision: "v1".into(), data: STANDARD.encode(&bytes[start..end]) }, done()]
+            }
             Request::Read { path, offset: 0, length, .. } if path.ends_with("picture.png") && (length == 0 || length == 70) => vec![
                 Response::Data { id, size: 70, revision: "v1".into(), data: if length == 0 { "" } else { "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==" }.into() },
                 done(),

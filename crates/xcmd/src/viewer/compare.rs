@@ -687,7 +687,7 @@ impl Comparison {
         let before = (viewer.mode, viewer.wrap, viewer.format);
         let is_image = viewer.shown_kind().is_some_and(|(_, image)| image);
         let mut actions = Vec::new();
-        let mut x = viewer.header_controls(ui, header, look, has_file, is_image, format, &mut actions) - 6.0;
+        let mut x = viewer.header_controls(ui, header, look, has_file, is_image, format, false, &mut actions) - 6.0;
         self.sync_controls(left, before);
         let y = header.center().y;
         for (key, label, width, on, enabled, tip) in [

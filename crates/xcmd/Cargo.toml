@@ -28,6 +28,8 @@ resvg = "0.50"
 # The main window's native handle, to keep dialog windows above it (owner.rs).
 raw-window-handle = "0.6"
 tempfile = "3"
+# CSV sorting uses a temporary, disk-backed index.
+rusqlite = { version = "0.40", features = ["bundled", "hooks"] }
 portable-pty = "0.9"
 wezterm-term = { git = "https://github.com/wezterm/wezterm", rev = "89e01990a5ad0b30e67d84d68b2fc4ad4eb71276" }
 base64 = "0.22"

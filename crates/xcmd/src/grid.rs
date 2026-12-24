@@ -15,6 +15,7 @@
 //! written to a file of its own for that (see `scratch`).
 
 use std::collections::HashMap;
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,6 +47,69 @@ const PANE_MIN: f32 = 80.0;
 const BINARY_W: f32 = 140.0;
 /// Characters of a value shown in a cell.
 const SHOWN: usize = 300;
+
+/// A nonblocking response stream; dropping it cancels unfinished work.
+pub(crate) trait GridReplies: Send {
+    fn next(&mut self) -> Option<Response>;
+}
+
+impl GridReplies for Replies {
+    fn next(&mut self) -> Option<Response> {
+        self.recv_timeout(Duration::ZERO).ok()
+    }
+}
+
+/// Supplies the same row, status and cell responses as a table plugin.
+pub(crate) trait GridSource: Send + Sync {
+    fn next_id(&self) -> u64;
+    fn request(&self, request: &Request) -> io::Result<Box<dyn GridReplies>>;
+    fn name(&self) -> &str;
+    fn separator(&self) -> &str;
+    fn column_key(&self, _index: usize, column: &GridColumn) -> String {
+        column.name.clone()
+    }
+    fn cache_pages(&self) -> usize {
+        usize::MAX
+    }
+    fn page_size(&self) -> u64 {
+        PAGE
+    }
+    fn sorting_label(&self) -> &str {
+        "sorting on the server…"
+    }
+    fn unavailable(&self) -> &'static str {
+        "The plugin isn't answering"
+    }
+    fn unavailable_cell(&self) -> &'static str {
+        "only its start: the plugin isn't answering"
+    }
+    fn missing_value(&self) -> Option<RowValue> {
+        None
+    }
+    fn copy_full_cell(&self) -> bool {
+        false
+    }
+}
+
+struct PluginSource(Arc<PluginHost>);
+
+impl GridSource for PluginSource {
+    fn next_id(&self) -> u64 {
+        self.0.next_id()
+    }
+
+    fn request(&self, request: &Request) -> io::Result<Box<dyn GridReplies>> {
+        self.0.request(request).map(|replies| Box::new(replies) as Box<dyn GridReplies>)
+    }
+
+    fn name(&self) -> &str {
+        &self.0.info.name
+    }
+
+    fn separator(&self) -> &str {
+        &self.0.info.sep
+    }
+}
 
 /// What the table is: its columns, about how many rows, whether whole
 /// values can be read, a note (`Dirty read`).
@@ -80,7 +144,7 @@ struct CellPane {
     /// rows were read again).
     at: Option<(u64, usize)>,
     /// Its whole value, being read.
-    fetch: Option<Replies>,
+    fetch: Option<Box<dyn GridReplies>>,
     /// The file it is shown from, removed when another is shown.
     file: Option<PathBuf>,
     /// It has the keyboard (not the rows).
@@ -95,7 +159,7 @@ enum Content {
     Bytes(Vec<u8>, Option<&'static str>),
     Null,
     /// Being read whole.
-    Fetch(Replies),
+    Fetch(Box<dyn GridReplies>),
     /// Its row isn't read yet.
     Missing,
 }
@@ -112,11 +176,11 @@ struct Layout {
 impl Layout {
     /// Lays out `columns` so: the shown in their order, then any new ones;
     /// true if it had widths.
-    fn apply(&self, columns: &[GridColumn], view: &mut Vec<usize>, widths: &mut [f32]) -> bool {
-        let place = |name: &str| columns.iter().position(|c| c.name == name);
+    fn apply(&self, columns: &[String], view: &mut Vec<usize>, widths: &mut [f32]) -> bool {
+        let place = |name: &str| columns.iter().position(|c| c == name);
         let mut shown: Vec<usize> = self.shown.iter().filter_map(|n| place(n)).collect();
         for (c, column) in columns.iter().enumerate() {
-            if !shown.contains(&c) && !self.hidden.contains(&column.name) {
+            if !shown.contains(&c) && !self.hidden.contains(column) {
                 shown.push(c);
             }
         }
@@ -204,11 +268,11 @@ fn unhex(text: &str) -> Vec<u8> {
 }
 
 pub struct Grid {
-    host: Arc<PluginHost>,
+    source: Box<dyn GridSource>,
     pub path: String,
     /// The table's name, as its folder's item is named.
     pub name: String,
-    open: Option<Replies>,
+    open: Option<Box<dyn GridReplies>>,
     /// The open table's request id.
     open_id: u64,
     pub schema: Option<Schema>,
@@ -216,8 +280,8 @@ pub struct Grid {
     pub error: Option<String>,
     pub sort: Vec<SortKey>,
     pages: HashMap<u64, Vec<Vec<RowValue>>>,
-    fetching: HashMap<u64, Replies>,
-    to_end: Option<Replies>,
+    fetching: HashMap<u64, Box<dyn GridReplies>>,
+    to_end: Option<Box<dyn GridReplies>>,
     /// Go to the last row once all are read (Ctrl+End).
     go_end: bool,
     /// The cell with the cursor (row, column), and where a selection
@@ -242,7 +306,8 @@ pub struct Grid {
     pane: Option<CellPane>,
     /// A cell's value being read to be viewed in a window (F3), and the
     /// viewer's target once it is: the app opens the window.
-    window_fetch: Option<(u64, usize, Replies)>,
+    window_fetch: Option<(u64, usize, Box<dyn GridReplies>)>,
+    copy_fetch: Option<(Box<dyn GridReplies>, egui::Context, Option<String>)>,
     cell_window: Option<CellWindow>,
     /// Rows that fit (as last drawn).
     fit: u64,
@@ -257,8 +322,12 @@ pub struct Grid {
 
 impl Grid {
     pub fn new(host: Arc<PluginHost>, path: String, name: String) -> Self {
+        Self::with_source(Box::new(PluginSource(host)), path, name)
+    }
+
+    pub(crate) fn with_source(source: Box<dyn GridSource>, path: String, name: String) -> Self {
         let mut grid = Grid {
-            host,
+            source,
             path,
             name,
             open: None,
@@ -282,6 +351,7 @@ impl Grid {
             fitted: false,
             pane: None,
             window_fetch: None,
+            copy_fetch: None,
             cell_window: None,
             fit: 20,
             wheel: 0.0,
@@ -308,18 +378,19 @@ impl Grid {
             pane.fetch = None;
         }
         self.window_fetch = None;
-        self.open_id = self.host.next_id();
+        self.copy_fetch = None;
+        self.open_id = self.source.next_id();
         let request = Request::RowsOpen { id: self.open_id, path: self.path.clone(), sort: self.sort.clone() };
-        match self.host.request(&request) {
+        match self.source.request(&request) {
             Ok(replies) => self.open = Some(replies),
-            Err(e) => self.error = Some(format!("The plugin isn't answering: {e}")),
+            Err(e) => self.error = Some(format!("{}: {e}", self.source.unavailable())),
         }
     }
 
     /// Takes what the plugin sent; true if anything changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
-        let next = |r: &mut Replies| r.recv_timeout(Duration::ZERO).ok();
+        let next = |r: &mut Box<dyn GridReplies>| r.next();
         let key = self.layout_key();
         if let Some(open) = &mut self.open {
             while let Some(response) = next(open) {
@@ -332,7 +403,8 @@ impl Grid {
                             // As the columns were left the last time this
                             // table was shown (while the app runs).
                             if let Some(kept) = kept_layout(&key) {
-                                self.fitted |= kept.apply(&columns, &mut self.view, &mut self.widths);
+                                let keys = columns.iter().enumerate().map(|(i, c)| self.source.column_key(i, c)).collect::<Vec<_>>();
+                                self.fitted |= kept.apply(&keys, &mut self.view, &mut self.widths);
                             }
                         }
                         self.cursor.1 = self.cursor.1.min(self.view.len().saturating_sub(1));
@@ -379,9 +451,20 @@ impl Grid {
         if let Some(replies) = &mut self.to_end {
             while let Some(response) = next(replies) {
                 changed = true;
-                if matches!(response, Response::Done { .. } | Response::Error { .. }) {
-                    self.to_end = None;
-                    break;
+                match response {
+                    Response::Done { .. } => {
+                        self.to_end = None;
+                        break;
+                    }
+                    Response::Error { message, code, .. } => {
+                        if code.as_deref() != Some(xcmd_protocol::code::CANCELLED) {
+                            self.error = Some(message);
+                        }
+                        self.go_end = false;
+                        self.to_end = None;
+                        break;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -391,7 +474,7 @@ impl Grid {
             self.move_to(self.status.read.saturating_sub(1), self.cursor.1, false);
             changed = true;
         }
-        let fetched = self.pane.as_mut().and_then(|p| Some((p.at?, Self::fetched(p.fetch.as_mut()?)?)));
+        let fetched = self.pane.as_mut().and_then(|p| Some((p.at?, Self::fetched(p.fetch.as_deref_mut()?)?)));
         if let Some(((row, column), content)) = fetched {
             changed = true;
             let target = self.cell_target(row, column, content);
@@ -401,11 +484,33 @@ impl Grid {
             }
         }
         if let Some((row, column, replies)) = &mut self.window_fetch {
-            if let Some(content) = Self::fetched(replies) {
+            if let Some(content) = Self::fetched(replies.as_mut()) {
                 changed = true;
                 let (row, column) = (*row, *column);
                 self.window_fetch = None;
                 self.cell_window = Some(CellWindow::Read(self.cell_target(row, column, content)));
+            }
+        }
+        let copied = self.copy_fetch.as_mut().and_then(|(replies, _, _)| Self::fetched(replies.as_mut()));
+        if let Some(content) = copied {
+            changed = true;
+            let (_, ctx, header) = self.copy_fetch.take().expect("pending cell copy");
+            match content {
+                Content::Bytes(bytes, None) => match String::from_utf8(bytes) {
+                    Ok(value) => {
+                        let text = match header {
+                            Some(header) => format!("{header}\n{value}\n"),
+                            None => value,
+                        };
+                        ctx.copy_text(text);
+                        self.message = Some("Copied".into());
+                    }
+                    Err(error) => self.message = Some(format!("Couldn't copy the cell: {error}")),
+                },
+                Content::Bytes(bytes, Some(note)) => {
+                    self.message = Some(format!("Couldn't copy the cell: {note}: {}", String::from_utf8_lossy(&bytes)));
+                }
+                _ => self.message = Some("Couldn't copy the cell".into()),
             }
         }
         changed
@@ -417,7 +522,8 @@ impl Grid {
             || self.to_end.is_some()
             || self.pane.as_ref().is_some_and(|p| p.fetch.is_some())
             || self.window_fetch.is_some()
-            || self.schema.is_none()
+            || self.copy_fetch.is_some()
+            || self.schema.is_none() && self.error.is_none()
     }
 
     /// Rows there are, as far as known: all read, or about as many as the
@@ -437,17 +543,19 @@ impl Grid {
 
     /// Where this table's column layout is kept while the app runs.
     fn layout_key(&self) -> String {
-        format!("{}\n{}", self.host.info.name, self.path)
+        format!("{}\n{}", self.source.name(), self.path)
     }
 
     /// Keeps the columns' layout for this table (while the app runs).
     fn keep_layout(&self) {
         let Some(schema) = &self.schema else { return };
-        let names = |places: &mut dyn Iterator<Item = usize>| places.filter_map(|c| schema.columns.get(c).map(|c| c.name.clone())).collect::<Vec<_>>();
+        let names = |places: &mut dyn Iterator<Item = usize>| {
+            places.filter_map(|i| schema.columns.get(i).map(|c| self.source.column_key(i, c))).collect::<Vec<_>>()
+        };
         let layout = Layout {
             shown: names(&mut self.view.iter().copied()),
             hidden: names(&mut (0..schema.columns.len()).filter(|c| !self.view.contains(c))),
-            widths: schema.columns.iter().map(|c| c.name.clone()).zip(self.widths.iter().copied()).collect(),
+            widths: schema.columns.iter().enumerate().map(|(i, c)| self.source.column_key(i, c)).zip(self.widths.iter().copied()).collect(),
         };
         if let Ok(mut kept) = LAYOUTS.lock() {
             kept.insert(self.layout_key(), layout);
@@ -514,33 +622,44 @@ impl Grid {
 
     /// Row `row`'s values, if they are here.
     pub fn row(&self, row: u64) -> Option<&Vec<RowValue>> {
-        self.pages.get(&(row / PAGE))?.get((row % PAGE) as usize)
+        let size = self.source.page_size();
+        self.pages.get(&(row / size))?.get((row % size) as usize)
     }
 
     /// Asks for the pages of rows `first..first + count` (and the next) that
     /// aren't here, a few at once; forgets pages far from them.
     pub fn want(&mut self, first: u64, count: u64) {
-        if self.open.is_none() || self.schema.is_none() {
+        if self.open.is_none() || self.schema.is_none() || self.error.is_some() {
             return;
         }
-        let (from, to) = (first / PAGE, (first + count) / PAGE + 1);
+        let size = self.source.page_size();
+        let (from, to) = (first / size, first.saturating_add(count) / size + 1);
         self.pages.retain(|&p, _| p + KEEP >= from && p <= to + KEEP);
+        let visible_pages = usize::try_from(to - from + 1).unwrap_or(usize::MAX);
+        while self.pages.len() > self.source.cache_pages().max(visible_pages) {
+            let farthest = self.pages.keys().max_by_key(|&&p| p.abs_diff(from)).copied();
+            if let Some(page) = farthest {
+                self.pages.remove(&page);
+            } else {
+                break;
+            }
+        }
         for page in from..=to {
             if self.fetching.len() >= IN_FLIGHT {
                 break;
             }
-            let past_end = self.status.complete && page * PAGE >= self.status.read;
+            let past_end = self.status.complete && page * size >= self.status.read;
             if self.pages.contains_key(&page) || self.fetching.contains_key(&page) || past_end {
                 continue;
             }
-            let id = self.host.next_id();
-            let request = Request::RowsFetch { id, target: self.open_id, offset: page * PAGE, limit: PAGE, to_end: false };
-            match self.host.request(&request) {
+            let id = self.source.next_id();
+            let request = Request::RowsFetch { id, target: self.open_id, offset: page * size, limit: size, to_end: false };
+            match self.source.request(&request) {
                 Ok(replies) => {
                     self.fetching.insert(page, replies);
                 }
                 Err(e) => {
-                    self.error = Some(format!("The plugin isn't answering: {e}"));
+                    self.error = Some(format!("{}: {e}", self.source.unavailable()));
                     break;
                 }
             }
@@ -555,7 +674,7 @@ impl Grid {
             self.message = Some(format!("{} ({}) can't be sorted by", c.name, c.sql));
             return;
         }
-        let name = c.name.clone();
+        let name = self.source.column_key(column, c);
         let at = self.sort.iter().position(|k| k.column == name);
         match (at, more) {
             (Some(i), _) if !self.sort[i].desc => self.sort[i].desc = true,
@@ -578,11 +697,11 @@ impl Grid {
             return self.move_to(self.status.read.saturating_sub(1), self.cursor.1, false);
         }
         if self.to_end.is_none() {
-            let id = self.host.next_id();
+            let id = self.source.next_id();
             let request = Request::RowsFetch { id, target: self.open_id, offset: 0, limit: 0, to_end: true };
-            match self.host.request(&request) {
+            match self.source.request(&request) {
                 Ok(replies) => self.to_end = Some(replies),
-                Err(e) => self.error = Some(format!("The plugin isn't answering: {e}")),
+                Err(e) => self.error = Some(format!("{}: {e}", self.source.unavailable())),
             }
         }
         self.go_end = true;
@@ -632,23 +751,29 @@ impl Grid {
             out.push_str(&names.join("\t"));
             out.push('\n');
         }
-        let mut missing = 0;
-        for r in rows {
-            let Some(row) = self.row(r) else {
-                missing += 1;
-                continue;
-            };
-            let cells: Vec<String> = columns.clone().map(|c| self.column_at(c).and_then(|c| row.get(c)).map(copied).unwrap_or_default()).collect();
-            out.push_str(&cells.join("\t"));
-            out.push('\n');
+        let mut missing = rows.end().saturating_sub(*rows.start()).saturating_add(1);
+        let mut pages = self.pages.iter().collect::<Vec<_>>();
+        pages.sort_unstable_by_key(|(page, _)| **page);
+        let size = self.source.page_size();
+        for (&page, values) in pages {
+            for (index, row) in values.iter().take(size as usize).enumerate() {
+                let Some(r) = page.checked_mul(size).and_then(|start| start.checked_add(index as u64)) else { continue };
+                if !rows.contains(&r) {
+                    continue;
+                }
+                let cells: Vec<String> = columns.clone().map(|c| self.column_at(c).and_then(|c| row.get(c)).map(copied).unwrap_or_default()).collect();
+                out.push_str(&cells.join("\t"));
+                out.push('\n');
+                missing = missing.saturating_sub(1);
+            }
         }
         (out, missing)
     }
 
     /// A cell's value whole, as the plugin sent it: None while it is
     /// still coming.
-    fn fetched(replies: &mut Replies) -> Option<Content> {
-        while let Ok(response) = replies.recv_timeout(Duration::ZERO) {
+    fn fetched(replies: &mut dyn GridReplies) -> Option<Content> {
+        while let Some(response) = replies.next() {
             match response {
                 Response::CellValue { text, binary, cut, .. } => {
                     let bytes = if binary { unhex(&text) } else { text.into_bytes() };
@@ -667,17 +792,18 @@ impl Grid {
     /// the plugin whole if it was cut short.
     fn content(&self, row: u64, column: usize) -> Content {
         let Some(schema) = &self.schema else { return Content::Missing };
-        let Some(value) = self.row(row).and_then(|r| r.get(column)).cloned() else { return Content::Missing };
+        let Some(values) = self.row(row) else { return Content::Missing };
+        let Some(value) = values.get(column).cloned().or_else(|| self.source.missing_value()) else { return Content::Missing };
         let binary = schema.columns.get(column).is_some_and(|c| c.kind == "binary");
         let bytes = |text: &str| if binary { unhex(text) } else { text.as_bytes().to_vec() };
         match value {
             RowValue::Null => Content::Null,
             RowValue::Cut { text, .. } if schema.cells => {
-                let id = self.host.next_id();
-                let name = schema.columns[column].name.clone();
-                match self.host.request(&Request::Cell { id, target: self.open_id, row, column: name }) {
+                let id = self.source.next_id();
+                let name = self.source.column_key(column, &schema.columns[column]);
+                match self.source.request(&Request::Cell { id, target: self.open_id, row, column: name }) {
                     Ok(replies) => Content::Fetch(replies),
-                    Err(_) => Content::Bytes(bytes(&text), Some("only its start: the plugin isn't answering")),
+                    Err(_) => Content::Bytes(bytes(&text), Some(self.source.unavailable_cell())),
                 }
             }
             RowValue::Cut { text, .. } => Content::Bytes(bytes(&text), Some("only its start: the table has no key to read it by")),
@@ -811,10 +937,17 @@ impl Grid {
         self.pane.as_mut()?.viewer.take_archive_request()
     }
 
+    pub(crate) fn pane_focused(&self) -> bool {
+        self.pane.as_ref().is_some_and(|p| p.focused)
+    }
+
     /// A cell to view in a window of its own (F3), once its value is
     /// read: the viewer below the rows as it was (its mode, scroll,
     /// selection…), or a new one.
     pub fn take_cell_window(&mut self, ctx: &egui::Context) -> Option<Viewer> {
+        if let Some(viewer) = self.pane.as_mut().and_then(|p| p.viewer.take_cell_window(ctx)) {
+            return Some(viewer);
+        }
         Some(match self.cell_window.take()? {
             CellWindow::Moved(viewer) => *viewer,
             CellWindow::Read(target) => {
@@ -876,6 +1009,12 @@ impl Grid {
         let (row, column) = self.cursor;
         let fit = self.fit.max(1);
         let select = m.shift;
+        if self.go_end
+            && matches!(key, Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::PageUp | Key::PageDown | Key::Space | Key::Home | Key::End)
+            && !(*key == Key::End && m.command)
+        {
+            self.stop();
+        }
         match key {
             Key::Escape if self.pane.is_some() => self.close_cell_pane(),
             Key::Escape if self.stop() => self.message = Some("Stopped reading".into()),
@@ -892,7 +1031,7 @@ impl Grid {
             Key::ArrowUp => self.move_to(row.saturating_sub(1), column, select),
             Key::ArrowRight => self.move_to(row, column + 1, select),
             Key::ArrowLeft => self.move_to(row, column.saturating_sub(1), select),
-            Key::PageDown => {
+            Key::PageDown | Key::Space => {
                 self.top = self.top.saturating_add(fit).min(self.rows().saturating_sub(fit));
                 self.move_to(row + fit, column, select);
             }
@@ -922,11 +1061,36 @@ impl Grid {
     }
 
     fn copy_to(&mut self, ctx: &egui::Context, header: bool) {
+        let (rows, columns) = self.selection();
+        if self.source.copy_full_cell() && rows.start() == rows.end() && columns.start() == columns.end() {
+            let row = *rows.start();
+            if let Some(column) = self.column_at(*columns.start()) {
+                if matches!(self.row(row).and_then(|r| r.get(column)), Some(RowValue::Cut { .. })) {
+                    match self.content(row, column) {
+                        Content::Fetch(replies) => {
+                            let name = header.then(|| self.schema.as_ref().and_then(|s| s.columns.get(column)).map_or("", |c| c.name.as_str()).to_owned());
+                            self.copy_fetch = Some((replies, ctx.clone(), name));
+                            self.message = Some("Copying…".into());
+                        }
+                        _ => self.message = Some("Couldn't read the whole cell to copy".into()),
+                    }
+                    return;
+                }
+            }
+        }
+        let clipped = self.source.copy_full_cell() && self.pages.iter().any(|(&page, values)| {
+            values.iter().take(self.source.page_size() as usize).enumerate().any(|(i, row)| {
+                let Some(r) = page.checked_mul(self.source.page_size()).and_then(|start| start.checked_add(i as u64)) else { return false };
+                rows.contains(&r) && columns.clone().any(|c| self.column_at(c).and_then(|c| row.get(c)).is_some_and(|v| matches!(v, RowValue::Cut { .. })))
+            })
+        });
         let (text, missing) = self.copy(header);
         ctx.copy_text(text);
-        self.message = Some(match missing {
-            0 => "Copied".into(),
-            n => format!("Copied; {n} rows weren't read and were left out (select fewer, or scroll through them first)"),
+        self.message = Some(match (missing, clipped) {
+            (0, false) => "Copied".into(),
+            (0, true) => "Copied previews of long cells; select one cell to copy it in full".into(),
+            (n, false) => format!("Copied; {n} rows weren't read and were left out (select fewer, or scroll through them first)"),
+            (n, true) => format!("Copied previews of long cells; {n} rows weren't read and were left out"),
         });
     }
 
@@ -978,7 +1142,7 @@ impl Grid {
     fn title(&self, ui: &mut Ui, header: Rect, look: &Look<'_>, right: f32) {
         let theme = look.theme;
         let color = if look.focused || look.in_window { theme.text } else { theme.muted };
-        let sep = self.host.info.sep.clone();
+        let sep = self.source.separator().to_owned();
         let max_w = (right - header.left() - 20.0).max(30.0);
         let (galley, _) = crate::panel::elide_name(ui, &self.name, FontId::proportional(15.0), color, false, max_w, &sep);
         let y = header.center().y;
@@ -1001,7 +1165,7 @@ impl Grid {
     /// The rows, their header, the value pane and the footer, in `ui`'s
     /// space. The cursor's cell has the accent border only while the grid
     /// has the keyboard (`focused`); otherwise it is shaded as selected.
-    fn rows_ui(&mut self, ui: &mut Ui, theme: &Theme, focused: bool) {
+    pub(crate) fn rows_ui(&mut self, ui: &mut Ui, theme: &Theme, focused: bool) {
         self.poll();
         self.follow_cell();
         // A cell for a window: the app opens it next frame. (Not asked for
@@ -1166,7 +1330,26 @@ impl Grid {
         // readable.
         let mut faded = cells.clone();
         faded.set_opacity(0.55);
+        let waiting_for_sorted_rows = !self.sort.is_empty()
+            && self.pages.is_empty()
+            && self.error.is_none()
+            && (self.status.sorting || !self.fetching.is_empty());
+        if waiting_for_sorted_rows {
+            let text = if self.status.sorting {
+                if self.status.read == 0 {
+                    self.source.sorting_label().to_owned()
+                } else {
+                    format!("{} · {} rows read", self.source.sorting_label(), fmt_count(self.status.read))
+                }
+            } else {
+                "Loading sorted rows…".to_owned()
+            };
+            cells.text(body.center(), Align2::CENTER_CENTER, text, font.clone(), theme.muted);
+        }
         for i in 0..=self.fit {
+            if waiting_for_sorted_rows {
+                break;
+            }
             let r = self.top + i;
             if r >= rows {
                 break;
@@ -1196,14 +1379,16 @@ impl Grid {
                     paint.rect_stroke(cell.shrink(0.5), CornerRadius::ZERO, Stroke::new(1.5, theme.accent), StrokeKind::Inside);
                 }
                 let column = &schema.columns[s];
-                let (text, color) = match values.and_then(|v| v.get(s)) {
+                let fallback = values.filter(|row| row.get(s).is_none()).and_then(|_| self.source.missing_value());
+                let value = values.and_then(|row| row.get(s)).or(fallback.as_ref());
+                let (text, color) = match value {
                     None => ("…".to_owned(), theme.faint),
                     Some(RowValue::Null) => ("NULL".to_owned(), theme.faint),
                     Some(v) => (shown(v), theme.text),
                 };
                 let inner = cell.shrink2(vec2(6.0, 0.0));
                 let cell_painter = paint.with_clip_rect(inner.intersect(paint.clip_rect()));
-                let right = column.kind == "number" && values.and_then(|v| v.get(s)).is_some_and(|v| !matches!(v, RowValue::Null));
+                let right = column.kind == "number" && value.is_some_and(|v| !matches!(v, RowValue::Null));
                 // Too long for the column: cut with …, whole when hovered.
                 let galley = crate::panel::elide_end(ui, &text, font.clone(), color, inner.width().max(8.0));
                 // (A cut galley still holds the whole text: `elided` says.)
@@ -1243,7 +1428,7 @@ impl Grid {
             // The label as the file list's: muted, the sorted column's in
             // text color with an arrow after it (before it, right-aligned),
             // and a key column's in the accent color.
-            let sorted = self.sort.iter().position(|k| k.column == column.name);
+            let sorted = self.sort.iter().position(|k| k.column == self.source.column_key(s, column));
             let color = if column.key { theme.accent } else if sorted.is_some() { theme.text } else { theme.muted };
             let number = (sorted.is_some() && self.sort.len() > 1).then(|| sorted.map_or(0, |i| i + 1).to_string());
             let small = FontId::proportional(10.0);
@@ -1344,7 +1529,7 @@ impl Grid {
             self.cell_pane(ui, rect, theme, focused, footer.top() - full.top());
         }
         self.footer(ui, &painter, footer, theme);
-        if self.busy() || !self.status.complete && self.status.read < self.top + self.fit {
+        if self.error.is_none() && (self.busy() || !self.status.complete && self.status.read < self.top + self.fit) {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
     }
@@ -1441,7 +1626,7 @@ impl Grid {
         let mut parts = vec![format!("Row {} of {of}", fmt_count(self.cursor.0 + 1))];
         if !self.status.complete {
             parts.push(if self.status.sorting {
-                "sorting on the server…".to_owned()
+                format!("{} · {} rows read", self.source.sorting_label(), fmt_count(self.status.read))
             } else if self.to_end.is_some() {
                 format!("reading: {} so far (Esc stops)", fmt_count(self.status.read))
             } else {
@@ -1449,7 +1634,11 @@ impl Grid {
             });
         }
         if !self.sort.is_empty() {
-            let by: Vec<String> = self.sort.iter().map(|k| format!("{}{}", k.column, if k.desc { " ▼" } else { "" })).collect();
+            let by: Vec<String> = self.sort.iter().map(|k| {
+                let name = schema.columns.iter().enumerate().find(|(i, c)| self.source.column_key(*i, c) == k.column)
+                    .map_or(k.column.as_str(), |(_, c)| c.name.as_str());
+                format!("{}{}", name, if k.desc { " ▼" } else { "" })
+            }).collect();
             parts.push(format!("sorted by {}", by.join(", ")));
         }
         if let Some(note) = &schema.note {
@@ -1641,6 +1830,110 @@ impl Drop for Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+
+    struct TestReplies(VecDeque<Response>);
+
+    impl GridReplies for TestReplies {
+        fn next(&mut self) -> Option<Response> {
+            self.0.pop_front()
+        }
+    }
+
+    struct TestSource {
+        next: AtomicU64,
+        requests: Arc<Mutex<Vec<Request>>>,
+    }
+
+    impl GridSource for TestSource {
+        fn next_id(&self) -> u64 {
+            self.next.fetch_add(1, Ordering::Relaxed)
+        }
+
+        fn request(&self, request: &Request) -> io::Result<Box<dyn GridReplies>> {
+            self.requests.lock().unwrap().push(request.clone());
+            let responses = match request {
+                Request::RowsOpen { id, .. } => vec![
+                    Response::Schema {
+                        id: *id,
+                        columns: vec![GridColumn {
+                            name: "value".into(),
+                            kind: "text".into(),
+                            sql: String::new(),
+                            null: false,
+                            key: false,
+                            sortable: true,
+                        }],
+                        rows_estimate: Some(1),
+                        cells: true,
+                        note: None,
+                    },
+                    Response::RowsStatus { id: *id, read: 1, complete: true, sorting: false, reopened: false },
+                ],
+                Request::RowsFetch { id, offset, .. } => vec![
+                    Response::Rows { id: *id, offset: *offset, rows: vec![vec![RowValue::Cut { text: "start".into(), len: 20 }]] },
+                    Response::Done { id: *id, path: None, parent: None, name: None },
+                ],
+                Request::Cell { id, .. } => vec![Response::CellValue { id: *id, text: "complete value".into(), binary: false, cut: false }],
+                _ => panic!("unexpected grid request"),
+            };
+            Ok(Box::new(TestReplies(responses.into())))
+        }
+
+        fn name(&self) -> &str {
+            "test source"
+        }
+
+        fn separator(&self) -> &str {
+            "/"
+        }
+    }
+
+    #[test]
+    fn grid_routes_rows_sort_and_cells_to_non_plugin_source() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let source = TestSource { next: AtomicU64::new(1), requests: requests.clone() };
+        let mut grid = Grid::with_source(Box::new(source), "/test-source-grid".into(), "test".into());
+        assert!(grid.poll());
+        grid.want(0, 1);
+        assert!(grid.poll());
+        assert_eq!(grid.rows(), 1);
+        assert_eq!(grid.copy(false), ("start\n".into(), 0));
+        let Content::Fetch(mut replies) = grid.content(0, 0) else { panic!("expected full cell request") };
+        let Some(Content::Bytes(value, None)) = Grid::fetched(replies.as_mut()) else { panic!("expected full cell value") };
+        assert_eq!(value, b"complete value");
+        grid.anchor = Some((0, 0));
+        grid.cursor = (1_000_000_000, 0);
+        assert_eq!(grid.copy(false), ("start\n".into(), 1_000_000_000));
+        grid.status.complete = false;
+        grid.go_to_end();
+        assert!(grid.go_end);
+        let event = egui::Event::Key { key: Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        assert_eq!(grid.input(&egui::Context::default(), &event, true), Some(None));
+        assert!(!grid.go_end);
+        assert!(grid.to_end.is_none());
+        grid.sort_by(0, false);
+        assert!(matches!(requests.lock().unwrap().last(), Some(Request::RowsOpen { sort, .. }) if sort == &[SortKey { column: "value".into(), desc: false }]));
+    }
+
+    #[test]
+    fn sorting_shows_progress_instead_of_cell_placeholders() {
+        let source = TestSource { next: AtomicU64::new(1), requests: Arc::new(Mutex::new(Vec::new())) };
+        let mut grid = Grid::with_source(Box::new(source), "/sorting-grid".into(), "test".into());
+        grid.poll();
+        grid.sort = vec![SortKey { column: "value".into(), desc: false }];
+        grid.status = Status { read: 1_234, complete: false, sorting: true, reopened: false };
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 500.0))), ..Default::default() },
+            |ui| grid.rows_ui(ui, &Theme::light(), true),
+        );
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "sorting on the server… · 1,234 rows read")));
+        assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "…")));
+        output.drop_without_applying_deltas();
+    }
 
     #[test]
     fn binary_values_are_read_back_from_hex() {

@@ -418,12 +418,37 @@ moves the keyboard into the viewer and back. Anything that uses the covered
 panel (a click on its tabs, `Ctrl+U`, its drive menu…) closes the quick
 view first.
 
-The viewer shows **Text** (`1` or `T`), **Hex** (`2` or `H`) or **Image**
-(`3` or `I`). Which one is chosen from the start of the file: images (PNG,
+The viewer shows **Text** (`1` or `T`), **Hex** (`2` or `H`), **Image**
+(`3` or `I`), or **Table** for CSV files. The initial mode is chosen from the
+start of the file: images (PNG,
 JPEG, GIF, WebP, BMP, ICO, SVG) as images, text in UTF-8, UTF-16 (with or
 without a byte order mark) or Windows-1252, and anything else as hex. A
-mode you pick stays for the files of the same kind that follow. `W` wraps
-long lines.
+mode you pick stays for the files of the same kind that follow. CSV files
+default to Table mode when no applicable mode was picked; Table mode applies
+only to CSV files. `W` wraps long lines in Text mode.
+
+CSV files open in **Table** mode by default, with the first record as column
+headers. Comma, semicolon and tab separators are detected automatically; use
+the **Separator** button in the status bar to choose one explicitly or return
+to automatic detection. The table uses the same grid as database tables:
+select and copy cells, resize, reorder or hide columns, and open a cell below
+the table with Enter or in a window with F3. Click a column header to sort;
+Shift-click adds another sort column. CSV sorting compares decoded text
+lexically, with missing fields treated as empty. Small files already cached by
+the viewer are reused; otherwise sorting reads the file. Files up to 4 MiB
+use an in-memory sort index, unless it exceeds 16 MiB; larger
+files and indexes use a temporary disk-backed index. Temporary files contain
+CSV values and are removed when the sort is closed. The grid shows progress
+until the sorted rows are ready. A single cell is copied in full;
+multi-cell copies use bounded previews for long values and include only rows
+currently cached by the grid.
+
+Scroll bars navigate large tables; jumping to the end may take time while
+records are read. The encoding button also applies to the table. Select
+**Text** (`1` or `T`) to view the original file or search it. Table parsing
+supports quoted and multiline fields; malformed records, records over 16 MiB
+and records with more than 16,384 fields are reported as errors without
+changing the file.
 
 A compressed stream (gzip, xz, bzip2, zstd: whatever an archive plugin opens that holds
 one file), recognized by its first bytes whatever its name, shows what it
