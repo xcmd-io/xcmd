@@ -70,6 +70,48 @@ pub struct ArchiveEntry<'a> {
     pub hidden: Option<bool>,
 }
 
+#[derive(Clone, Debug)]
+pub struct OwnedArchiveEntry {
+    pub path: String,
+    pub directory: bool,
+    pub size: u64,
+    pub link: bool,
+    pub readable: bool,
+    pub mtime: Option<i64>,
+    pub mode: Option<u32>,
+    pub hidden: Option<bool>,
+}
+
+impl OwnedArchiveEntry {
+    pub fn as_entry(&self) -> ArchiveEntry<'_> {
+        ArchiveEntry {
+            path: &self.path,
+            directory: self.directory,
+            size: self.size,
+            link: self.link,
+            readable: self.readable,
+            mtime: self.mtime,
+            mode: self.mode,
+            hidden: self.hidden,
+        }
+    }
+}
+
+impl From<ArchiveEntry<'_>> for OwnedArchiveEntry {
+    fn from(entry: ArchiveEntry<'_>) -> Self {
+        Self {
+            path: entry.path.to_owned(),
+            directory: entry.directory,
+            size: entry.size,
+            link: entry.link,
+            readable: entry.readable,
+            mtime: entry.mtime,
+            mode: entry.mode,
+            hidden: entry.hidden,
+        }
+    }
+}
+
 /// The properties of archive entries (`props`), for a provider's `hello`:
 /// Modified, and Permissions and Hidden where the format has them;
 /// editable (with `set_meta`) when `edit`.
@@ -92,7 +134,7 @@ fn props<A: ContainerArchive>(archive: &A, id: u64, path: &str, names: &[String]
     let mut items = Vec::new();
     for name in names {
         let full = if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
-        let Some(entry) = archive.entry(&full) else { continue };
+        let Some(entry) = archive.lookup(&full)? else { continue };
         let mut values = Vec::new();
         if let Some(t) = entry.mtime {
             values.push(("modified".to_owned(), PropValue::Int(t)));
@@ -118,6 +160,20 @@ pub trait ContainerArchive: Send + Sync + 'static {
     fn entries_from<'a>(&'a self, start: &str) -> Box<dyn Iterator<Item = ArchiveEntry<'a>> + 'a>;
     fn entry(&self, path: &str) -> Option<ArchiveEntry<'_>>;
     fn read_file(&self, path: &str, output: &mut dyn Write, limit: u64) -> io::Result<u64>;
+
+    fn lookup(&self, path: &str) -> io::Result<Option<OwnedArchiveEntry>> {
+        Ok(self.entry(path).map(Into::into))
+    }
+
+    /// Return an on-demand listing, or None to use the indexed entries.
+    fn list_directory(&self, _path: &str) -> io::Result<Option<Vec<OwnedArchiveEntry>>> {
+        Ok(None)
+    }
+
+    /// Fill a file range directly, or return false to use the materialized cache.
+    fn read_range(&self, _path: &str, _offset: u64, _buf: &mut [u8]) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 pub trait ContainerStaging<A: ContainerArchive + ?Sized>: Send + 'static {
@@ -245,7 +301,7 @@ fn list<A: ContainerArchive>(
     let relative = path.trim_start_matches('/');
     if !relative.is_empty()
         && !archive
-            .entry(relative)
+            .lookup(relative)?
             .is_some_and(|entry| entry.directory)
     {
         return Err(io::Error::new(
@@ -259,8 +315,12 @@ fn list<A: ContainerArchive>(
         format!("{relative}/")
     };
     let mut items = Vec::with_capacity(BATCH_SIZE);
-    for entry in archive.entries_from(&prefix)
-    {
+    let listing = archive.list_directory(relative)?;
+    let entries: Box<dyn Iterator<Item = ArchiveEntry<'_>> + '_> = match &listing {
+        Some(entries) => Box::new(entries.iter().map(OwnedArchiveEntry::as_entry)),
+        None => archive.entries_from(&prefix),
+    };
+    for entry in entries {
         cancelled(cancel)?;
         let Some(name) = entry.path.strip_prefix(&prefix) else {
             break;
@@ -278,7 +338,7 @@ fn list<A: ContainerArchive>(
             } else {
                 Kind::File
             },
-            hidden: name.starts_with('.'),
+            hidden: name.starts_with('.') || entry.hidden.unwrap_or(false),
             link: entry.link,
             values: vec![if entry.directory {
                 Value::Null
@@ -393,7 +453,7 @@ fn read<A: ContainerArchive>(
     }
     let path = normalize(path, None)?;
     let entry = archive
-        .entry(path.trim_start_matches('/'))
+        .lookup(path.trim_start_matches('/'))?
         .filter(|entry| !entry.directory)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Archive file not found"))?;
     if !entry.readable {
@@ -424,55 +484,57 @@ fn read<A: ContainerArchive>(
     cancelled(cancel)?;
     let mut bytes = Vec::new();
     if length != 0 {
-        let mut last_progress = Instant::now();
-        let mut cache = loop {
-            cancelled(cancel)?;
-            match cache.try_lock() {
-                Ok(cache) => break cache,
-                Err(TryLockError::WouldBlock) => {
-                    if last_progress.elapsed() >= PROGRESS_INTERVAL {
-                        send(progress(id, Some(&path), 0, Some(entry.size)));
-                        last_progress = Instant::now();
-                    }
-                    thread::sleep(Duration::from_millis(20));
-                }
-                Err(TryLockError::Poisoned(_)) => {
-                    return Err(io::Error::other("Archive read cache failed"))
-                }
-            }
-        };
-        if !cache
-            .as_ref()
-            .is_some_and(|cached| cached.path == entry.path)
-        {
-            let mut file = tempfile::tempfile()?;
-            with_progress(
-                id,
-                Some(&path),
-                Some(entry.size),
-                PROGRESS_INTERVAL,
-                send,
-                |progress| {
-                    archive.read_file(
-                        entry.path,
-                        &mut CancelWriter {
-                            file: &mut file,
-                            cancel,
-                            progress,
-                        },
-                        u64::MAX,
-                    )
-                },
-            )?;
-            *cache = Some(CachedEntry {
-                path: entry.path.to_owned(),
-                file,
-            });
-        }
-        let file = &mut cache.as_mut().expect("cache populated").file;
-        file.seek(SeekFrom::Start(offset))?;
         bytes.resize((end - offset) as usize, 0);
-        file.read_exact(&mut bytes)?;
+        if !archive.read_range(&entry.path, offset, &mut bytes)? {
+            let mut last_progress = Instant::now();
+            let mut cache = loop {
+                cancelled(cancel)?;
+                match cache.try_lock() {
+                    Ok(cache) => break cache,
+                    Err(TryLockError::WouldBlock) => {
+                        if last_progress.elapsed() >= PROGRESS_INTERVAL {
+                            send(progress(id, Some(&path), 0, Some(entry.size)));
+                            last_progress = Instant::now();
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(TryLockError::Poisoned(_)) => {
+                        return Err(io::Error::other("Archive read cache failed"))
+                    }
+                }
+            };
+            if !cache
+                .as_ref()
+                .is_some_and(|cached| cached.path == entry.path)
+            {
+                let mut file = tempfile::tempfile()?;
+                with_progress(
+                    id,
+                    Some(&path),
+                    Some(entry.size),
+                    PROGRESS_INTERVAL,
+                    send,
+                    |progress| {
+                        archive.read_file(
+                            &entry.path,
+                            &mut CancelWriter {
+                                file: &mut file,
+                                cancel,
+                                progress,
+                            },
+                            u64::MAX,
+                        )
+                    },
+                )?;
+                *cache = Some(CachedEntry {
+                    path: entry.path.to_owned(),
+                    file,
+                });
+            }
+            let file = &mut cache.as_mut().expect("cache populated").file;
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut bytes)?;
+        }
     }
     cancelled(cancel)?;
     send(Response::Data {

@@ -141,9 +141,9 @@ fn observed(key: &str) -> Option<bool> {
     OBSERVED.lock().ok()?.iter().find(|(k, _)| k == key).map(|(_, r)| *r)
 }
 /// The archive plugins xcmd comes with, by key.
-pub const BUNDLED: [&str; 9] = [
-    "archives.7z", "archives.bz2", "archives.gz", "archives.iso", "archives.rar", "archives.tar", "archives.xz", "archives.zip",
-    "archives.zst",
+pub const BUNDLED: [&str; 10] = [
+    "archives.7z", "archives.bz2", "archives.gz", "archives.iso", "archives.rar", "archives.tar", "archives.vhdx", "archives.xz",
+    "archives.zip", "archives.zst",
 ];
 
 /// A key's contribution id (`zip` of `archives.zip`).
@@ -184,6 +184,7 @@ pub fn bundled_name(key: &str) -> String {
         "bz2" => "bzip2 stream".into(),
         "gz" => "Gzip stream".into(),
         "iso" => "Disc image".into(),
+        "vhdx" => "VHDX disk image".into(),
         "rar" => "RAR archive".into(),
         "tar" => "TAR archive".into(),
         "xz" => "XZ stream".into(),

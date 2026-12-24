@@ -2532,6 +2532,21 @@ disk images (`.img`, `.vhd`), packet-written discs (UDF virtual
 partitions), and HFS hybrid parts of Mac discs. Images are recognized by
 their `.iso` extension.
 
+### Virtual disks (VHDX)
+
+Enter or `Ctrl+PgDn` on a `.vhdx` opens it read-only. Fixed and dynamic
+images can contain an unpartitioned filesystem or GPT/MBR partitions,
+including MBR logical partitions. NTFS, FAT/FAT32 and ext4 are supported.
+An image with multiple partitions shows each as a numbered folder; opening
+an unsupported or encrypted partition reports an error.
+
+Directories and file ranges are read on demand, including over remote
+sources. Differencing disks and images with a pending VHDX log are not
+supported. NTFS compressed or encrypted files, filesystem links and special
+files cannot be opened; names that cannot be represented by the container
+protocol are reported as errors. A directory is limited to one million
+entries and 64 MiB of names.
+
 ### TAR and compressed streams
 
 `Ctrl+PgDn` also opens TAR, GZ, XZ, BZ2 and ZST files with the TAR, gzip,
@@ -2682,6 +2697,7 @@ crates/
   xcmd-plugin-bz2    bzip2 provider
   xcmd-plugin-zst    Zstandard provider
   xcmd-plugin-iso    ISO 9660 and UDF disc image provider (read-only)
+  xcmd-plugin-vhdx   VHDX virtual disk image provider (read-only)
   xcmd               the egui/eframe application
 docs/                website and documentation
 assets/              application icon: icon.svg (source), icon-small.svg (16–32 px),

@@ -2,7 +2,7 @@
   "manifest": 1,
   "id": "archives",
   "name": "Archives",
-  "description": "Browse, edit and create ZIP, TAR, gzip, XZ, bzip2, Zstandard, 7z and RAR archives, and browse ISO and UDF disc images",
+  "description": "Browse, edit and create ZIP, TAR, gzip, XZ, bzip2, Zstandard, 7z and RAR archives, and browse ISO, UDF and VHDX images",
   "contributes": [
     {
       "type": "executable",
@@ -302,6 +302,17 @@
         "extensions": [
           "iso"
         ]
+      }
+    },
+    {
+      "type": "executable",
+      "id": "vhdx",
+      "path": "bin/xcmd-plugin-vhdx",
+      "roles": ["container"],
+      "name": "VHDX disk image",
+      "match": {
+        "extensions": ["vhdx"],
+        "signatures": [{"bytes": "7668647866696c65"}]
       }
     }
   ]
