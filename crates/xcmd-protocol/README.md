@@ -708,7 +708,8 @@ Plugins advertising `remove_if_revision` accept both of these requests:
 {"id":32,"op":"remove_empty_dir","path":"/bucket/folder"}
 ```
 
-The first removes a file only if its revision from `read` still matches.
+The first removes a file only if its revision from `read` still matches (a
+plugin whose server can't do both in one step compares immediately before).
 The second removes only an empty folder; it must never remove children or
 discard data stored in a folder marker. Both return `done` or `error`.
 An interrupted request can have an uncertain outcome and must not be blindly

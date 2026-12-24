@@ -895,10 +895,10 @@ context menu for that item. Shift+click still selects a range.
   there already is asked about as above; a file and a folder of the same name
   can only be skipped. On a plugin, a file is replaced only if it doesn't
   change meanwhile. A failed or stopped folder copy may leave completed items
-  at the destination. Into an open archive, existing items are refused. Moves from local files
-  (on Windows, Linux and macOS), writable ZIPs and plugins supporting
-  conditional source removal (such as S3) copy first and then remove the
-  source; if removal fails, the copies remain and source removal may be
+  at the destination. Into an open archive, existing items are refused.
+  Moves from local files (on Windows, Linux and macOS), writable archives and
+  plugins supporting conditional source removal (S3, SFTP, FTP, WebDAV, SMB,
+  Android and the cloud drives) copy first and then remove the source; if removal fails, the copies remain and source removal may be
   partial. Local-source moves check the copied sources before removing them.
   An item in which anything was skipped stays whole at the source.
   If a source change is detected, the move reports an error. Temporary staged sources
@@ -1870,8 +1870,9 @@ symbolic link stays, and the file it leads to is replaced. SFTP can't check
 and replace in one step: with `posix-rename`, a change that someone else makes
 in the moment between the two is lost.
 
-SFTP v3 has no conditional delete either, so cross-plugin moves from SFTP are
-not supported. Range reads check file size and modification
+SFTP v3 has no conditional delete either: a move to another plugin removes
+each original only if it is still as it was copied, checked right before.
+Range reads check file size and modification
 time before and after reading; SFTP's seconds-resolution metadata cannot
 detect a same-size rewrite that preserves that timestamp. Terminal support
 for remote plugins remains disabled.

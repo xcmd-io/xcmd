@@ -173,7 +173,7 @@ pub fn info(name: &str, package: &str, root_columns: Vec<ColumnDef>, connection:
 pub fn info_of(name: &str, package: &str, contribution: &str, root_columns: Vec<ColumnDef>, connection: Vec<PropDecl>, mtime: bool) -> PluginInfo {
     let mut props = vec![if mtime { PropDecl::new("modified", "Modified", PropType::DateTime, group::TIMES).edit() } else { PropDecl::new("modified", "Modified", PropType::DateTime, group::TIMES) }];
     props.extend(connection);
-    let mut ops = vec![op::ROOTS, op::REORDER, op::READ, op::WRITE, op::MKDIR, op::RENAME, op::DELETE, op::COPY, op::MOVE, op::SIZE, op::PROPS, op::SET_PROPS];
+    let mut ops = vec![op::ROOTS, op::REORDER, op::READ, op::WRITE, op::REMOVE_IF_REVISION, op::MKDIR, op::RENAME, op::DELETE, op::COPY, op::MOVE, op::SIZE, op::PROPS, op::SET_PROPS];
     if mtime {
         ops.push(op::MTIME);
     }
@@ -791,6 +791,7 @@ impl<B: Backend> Plugin for Remote<B> {
             | Request::Copy { path, .. }
             | Request::Read { path, .. }
             | Request::Size { path, .. }
+            | Request::RemoveIfRevision { path, .. }
             | Request::RemoveEmptyDir { path, .. }
             | Request::SetMtime { path, .. }
             | Request::Props { path, .. }
@@ -924,6 +925,13 @@ impl<B: Backend> Plugin for Remote<B> {
                     }
                     send(Response::Size { id, name: folder, bytes: totals.0, files: totals.1, folders: totals.2, complete: true, partial: false });
                 }
+                done(id, None, None);
+            }
+            Request::RemoveIfRevision { revision, .. } => {
+                // `changed` if it isn't at that revision (checked right
+                // before: few servers do both in one step).
+                session.read(&remote, 0, 0, Some(&revision)).await?;
+                session.remove_file(&remote).await?;
                 done(id, None, None);
             }
             Request::RemoveEmptyDir { .. } => {

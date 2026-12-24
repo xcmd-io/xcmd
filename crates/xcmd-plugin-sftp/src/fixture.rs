@@ -639,7 +639,21 @@ async fn replaces_files(fixture: &Fixture, session: &Session, connection: &Conne
     stage_chunk(&writes, 70, 0, "ZG9uZQ==").unwrap();
     handle(Request::WriteCommit { id: 70 }, &clients, &writes, job).await.unwrap();
     assert_eq!(text("/doc").as_deref(), Some("done"));
-    fixture.files.lock().unwrap().remove("/doc");
+    // Removed (the end of a move elsewhere) only as it was read.
+    let revision = match clients.slot("server").await.lock().await.as_ref() {
+        Some(session) => revision_of(session, "/doc").await,
+        None => unreachable!(),
+    };
+    let remove = |revision: String| Request::RemoveIfRevision { id: 71, path: "/server/doc".into(), revision };
+    fixture.files.lock().unwrap().insert("/doc".into(), Some(b"longer now".to_vec()));
+    assert_eq!(handle(remove(revision), &clients, &writes, job).await.unwrap_err().code, "changed");
+    assert_eq!(text("/doc").as_deref(), Some("longer now"));
+    let revision = match clients.slot("server").await.lock().await.as_ref() {
+        Some(session) => revision_of(session, "/doc").await,
+        None => unreachable!(),
+    };
+    handle(remove(revision), &clients, &writes, job).await.unwrap();
+    assert_eq!(text("/doc"), None);
 }
 
 #[test]

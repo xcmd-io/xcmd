@@ -286,6 +286,12 @@ fn files_are_written_read_and_replaced_only_at_their_revision() {
     assert_ne!(now, revision);
     let stale = ask(&plugin, Request::Read { id: 9, path: "/files/home/a.txt".into(), offset: 0, length: 3, revision: Some(revision) }, &[]);
     assert_eq!(error(&stale).as_deref(), Some(CHANGED));
+    // Removed (the end of a move elsewhere) only at its revision.
+    let remove = |revision: &str| Request::RemoveIfRevision { id: 16, path: "/files/home/a.txt".into(), revision: revision.into() };
+    assert_eq!(error(&ask(&plugin, remove("old"), &[])).as_deref(), Some(CHANGED));
+    assert!(disk(|d| d.items.contains_key("/home/a.txt")));
+    assert_eq!(error(&ask(&plugin, remove(&now), &[])), None);
+    assert!(disk(|d| !d.items.contains_key("/home/a.txt")));
     // Empty files, and a staged write that is aborted or out of order.
     assert_eq!(error(&put(&plugin, 14, "/files/home/empty", b"", None)), None);
     ask(&plugin, Request::WriteBegin { id: 15, path: "/files/home/b".into(), size: 4, revision: None, mtime: None }, &[]);

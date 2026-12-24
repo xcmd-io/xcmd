@@ -58,6 +58,7 @@ pub fn info() -> PluginInfo {
             op::REORDER,
             op::READ,
             op::WRITE,
+            op::REMOVE_IF_REVISION,
             op::MKDIR,
             op::RENAME,
             op::DELETE,
@@ -1341,6 +1342,7 @@ pub async fn handle(
         | Request::Delete { path, .. }
         | Request::Copy { path, .. }
         | Request::Read { path, .. }
+        | Request::RemoveIfRevision { path, .. }
         | Request::RemoveEmptyDir { path, .. }
         | Request::SetMtime { path, .. }
         | Request::Props { path, .. }
@@ -1528,6 +1530,16 @@ pub async fn handle(
                     Some(revision) => replace(session, &remote, revision, &mut stage.file, stage.mtime, job).await?,
                     None => upload(sftp, &remote, &mut stage.file, stage.mtime, job).await?,
                 }
+                done(id, None, None);
+            }
+            Request::RemoveIfRevision { revision: expected, .. } => {
+                // Checked right before, as SFTP can't do both in one step. A
+                // link isn't what was read, but what it leads to.
+                let attrs = sftp.symlink_metadata(&remote).await?;
+                if !attrs.is_regular() || revision(&session.connection, &remote, &attrs)? != expected {
+                    return Err(Failure::new("changed", "The file changed on the server; it was not removed"));
+                }
+                sftp.remove_file(&remote).await?;
                 done(id, None, None);
             }
             Request::RemoveEmptyDir { .. } => {
