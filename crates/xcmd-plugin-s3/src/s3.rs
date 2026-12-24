@@ -12,7 +12,7 @@ use aws_sdk_s3::Client;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use tokio::sync::{mpsc, Mutex, OnceCell};
 use xcmd_protocol::{
-    ask, code, root, Choice, Entry, Kind, NameRules, Request, Response, Root, Value, UploadProgress};
+    ask, code, root, Choice, Entry, ItemInfo, Kind, NameRules, Request, Response, Root, Value, UploadProgress};
 
 use crate::{paths, send, Answer, Job, Writes};
 
@@ -549,6 +549,15 @@ pub(crate) struct Object {
     key: String,
     etag: String,
     size: i64,
+    /// Last modified (Unix seconds).
+    modified: Option<i64>,
+}
+
+impl Object {
+    /// It as a question about it shows it.
+    fn info(&self) -> ItemInfo {
+        ItemInfo { is_dir: false, size: u64::try_from(self.size).ok(), modified: self.modified }
+    }
 }
 
 enum Item {
@@ -556,7 +565,7 @@ enum Item {
     Folder(Vec<Object>),
 }
 
-fn object(key: String, etag: Option<&str>, size: Option<i64>) -> Result<Object, Failure> {
+fn object(key: String, etag: Option<&str>, size: Option<i64>, modified: Option<i64>) -> Result<Object, Failure> {
     let etag = etag.ok_or_else(|| Failure::other(format!("S3 omitted the ETag for {key:?}")))?;
     let size = size
         .filter(|size| *size >= 0)
@@ -565,6 +574,7 @@ fn object(key: String, etag: Option<&str>, size: Option<i64>) -> Result<Object, 
         key,
         etag: etag.to_owned(),
         size,
+        modified,
     })
 }
 
@@ -583,6 +593,7 @@ async fn head(
             key.to_owned(),
             info.e_tag(),
             info.content_length(),
+            info.last_modified().map(|t| t.secs()),
         )?)),
         Err(error)
             if error
@@ -628,7 +639,7 @@ async fn objects(
                     "S3 returned an unexpected key {key:?}"
                 )));
             }
-            objects.push(object(key, item.e_tag(), item.size())?);
+            objects.push(object(key, item.e_tag(), item.size(), item.last_modified().map(|t| t.secs()))?);
         }
         if !page.is_truncated().unwrap_or(false) {
             return Ok(objects);
@@ -1352,6 +1363,8 @@ async fn ask_overwrite(
     id: u64,
     q: u64,
     name: &str,
+    src: &Object,
+    dst: &Object,
 ) -> Result<(bool, bool), Failure> {
     send(Response::Ask {
         id,
@@ -1364,8 +1377,8 @@ async fn ask_overwrite(
             Choice::new("skip", "Skip"),
         ],
         all: true,
-        src: None,
-        dst: None,
+        src: Some(src.info()),
+        dst: Some(dst.info()),
     });
     loop {
         job.check()?;
@@ -2086,12 +2099,12 @@ async fn transfer(
             }
             validate_destination(&dst_client, job, &dst_bucket, &dest_key).await?;
             let existing = head(&dst_client, job, &dst_bucket, &dest_key).await?;
-            if existing.is_some() {
+            if let Some(there) = &existing {
                 let overwrite = if let Some(value) = always {
                     value
                 } else {
                     q += 1;
-                    let (value, all) = ask_overwrite(job, answers, id, q, &dest_key).await?;
+                    let (value, all) = ask_overwrite(job, answers, id, q, &dest_key, object, there).await?;
                     if all {
                         always = Some(value);
                     }
@@ -2357,6 +2370,7 @@ mod tests {
             key: key.into(),
             etag: "\"etag\"".into(),
             size: 1,
+            modified: None,
         }
     }
 

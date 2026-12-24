@@ -1544,8 +1544,13 @@ fn refuses_to_overwrite_a_target_changed_while_waiting_for_an_answer() {
         );
         match host.wait(Duration::from_millis(100)) {
             Some(HostEvent::Response(Response::Ask {
-                id: question_id, q, ..
-            })) if question_id == id => break q,
+                id: question_id, q, src, dst, ..
+            })) if question_id == id => {
+                // Both are described, so that they can be compared.
+                let there = s3.store.lock().unwrap()["dest/source"].len() as u64;
+                assert_eq!((src.unwrap().size, dst.unwrap().size), (Some(6), Some(there)));
+                break q;
+            }
             Some(HostEvent::Response(Response::Error { message, .. })) => panic!("{message}"),
             Some(HostEvent::Exited) => panic!("plugin exited"),
             _ => {}
