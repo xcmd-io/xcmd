@@ -390,6 +390,19 @@ pub fn compare_with(left: &Listing, right: &Listing, sort: &Sort, opts: &Options
     Pairs { items, rows, counts, generations: [left.generation(), right.generation()] }
 }
 
+/// The side with the later time, if a file's times (`[left, right]`)
+/// differ, by the rules of compare mode ([`Options`]).
+pub fn newer(sizes: [Option<i64>; 2], times: [Option<i64>; 2], opts: &Options) -> Option<Side> {
+    let [Some(a), Some(b)] = times else { return None };
+    let d = (a - b).abs();
+    if d <= TIME_TOLERANCE || (opts.ignore_hour && (d - HOUR).abs() <= TIME_TOLERANCE) {
+        return None;
+    }
+    let newer = if a > b { Side::Left } else { Side::Right };
+    let copied = opts.loses_times[newer.index()] && sizes[0].is_some() && sizes[0] == sizes[1];
+    (!copied).then_some(newer)
+}
+
 /// An item on both sides: which of its cells differ.
 fn paired(lp: usize, l: &Row, lc: &Columns, rp: usize, r: &Row, rc: &Columns, opts: &Options) -> Pair {
     let is_dir = l.entry.is_dir();
@@ -401,17 +414,9 @@ fn paired(lp: usize, l: &Row, lc: &Columns, rp: usize, r: &Row, rc: &Columns, op
         (Some((a, ca)), Some((b, cb))) => ca == cb && a != b,
         _ => false,
     };
-    let (time_differs, newer) = match (is_dir, time_of(l, lc), time_of(r, rc)) {
-        (false, Some(a), Some(b)) => {
-            let d = (a - b).abs();
-            let same = d <= TIME_TOLERANCE || (opts.ignore_hour && (d - HOUR).abs() <= TIME_TOLERANCE);
-            let newer = if a > b { Side::Left } else { Side::Right };
-            let sizes = (size_of(l, lc), size_of(r, rc));
-            let copied = opts.loses_times[newer.index()] && sizes.0.is_some() && sizes.0 == sizes.1;
-            if same || copied { (false, None) } else { (true, Some(newer)) }
-        }
-        _ => (false, None),
-    };
+    let sizes = [size_of(l, lc), size_of(r, rc)].map(|size| size.map(|(size, _)| size));
+    let newer = if is_dir { None } else { newer(sizes, [time_of(l, lc), time_of(r, rc)], opts) };
+    let time_differs = newer.is_some();
     Pair {
         left: Some(lp),
         right: Some(rp),

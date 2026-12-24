@@ -272,6 +272,7 @@ fn remote_fixture() {
                         info: Box::new(info),
                     }])
                 }
+                Request::List { path, .. } if path.ends_with("/unreadable") => Err("Access denied".into()),
                 Request::List { path, .. } => {
                     let entries = std::fs::read_dir(remote_path(&root, &path))
                         .map_err(|e| e.to_string())?
@@ -418,6 +419,9 @@ fn remote_fixture() {
                     Ok(vec![done()])
                 }
                 Request::Mkdir { path, name, .. } => {
+                    if remote_path(&root, &path).join(&name).is_dir() {
+                        return Ok(vec![Response::error(id, code::EXISTS, "Folder already exists")]);
+                    }
                     std::fs::create_dir(remote_path(&root, &format!("{path}/{name}")))
                         .map_err(|e| e.to_string())?;
                     Ok(vec![done()])
@@ -1009,4 +1013,318 @@ fn properties_form_changes_permissions_and_asks_before_changing_inside_folders()
     assert_eq!(mode(&dir.join("f").join("x.sh")), 0o720);
     assert_eq!(mode(&dir.join("f")), 0o775);
     assert!(app.message.contains("Properties completed"), "{}", app.message);
+}
+
+mod differences {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Mutex};
+    use xcmd_core::compare::Options;
+    use xcmd_core::copy_differences::{plan, run, Group, Job, Outcome, Plan, Seen, Total, Why};
+
+    const OLD: i64 = 1_400_000_000;
+    const NEW: i64 = 1_600_000_000;
+    const ALL: [bool; 4] = [true; 4];
+
+    /// Two folders and how to get at them.
+    struct Pair {
+        dirs: [tempfile::TempDir; 2],
+        hosts: [Arc<PluginHost>; 2],
+        paths: [String; 2],
+    }
+
+    /// Local to a plugin's folder, the other way, and within one plugin.
+    fn pairs() -> Vec<Pair> {
+        [(true, false), (false, true), (true, true)]
+            .map(|(from_here, to_here)| {
+                let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+                let host = |s: usize, here: bool| Arc::new(if here { local_host(dirs[s].path()) } else { remote_host(dirs[s].path(), false, false) });
+                let from = host(0, from_here);
+                let to = if from_here && to_here { from.clone() } else { host(1, to_here) };
+                let path = |s: usize, here: bool| if here { dirs[s].path().to_str().unwrap().to_owned() } else { "/".to_owned() };
+                let paths = [path(0, from_here), path(1, to_here)];
+                Pair { hosts: [from, to], paths, dirs }
+            })
+            .into()
+    }
+
+    impl Pair {
+        fn put(&self, side: usize, name: &str, text: &str, time: i64) {
+            let path = remote_path(self.dirs[side].path(), name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            xcmd_core::transfer::set_local_mtime(&path, time).unwrap();
+        }
+
+        fn folder(&self, side: usize, name: &str) {
+            std::fs::create_dir_all(remote_path(self.dirs[side].path(), name)).unwrap();
+        }
+
+        fn read(&self, side: usize, name: &str) -> String {
+            std::fs::read_to_string(remote_path(self.dirs[side].path(), name)).unwrap_or_default()
+        }
+
+        fn job(&self) -> Job {
+            Job {
+                source: self.hosts[0].clone(),
+                source_dir: self.paths[0].clone(),
+                target: self.hosts[1].clone(),
+                target_dir: self.paths[1].clone(),
+                missing: Vec::new(),
+                only: None,
+                options: Options { case_sensitive: true, ..Options::default() },
+                contents: HashMap::new(),
+            }
+        }
+
+        fn run(&self, plan: &Plan, chosen: [bool; 4]) -> Outcome {
+            let (_answers, answered) = mpsc::channel();
+            let outcome = Mutex::default();
+            let last = Mutex::new((0, 0));
+            run(plan, chosen, 7, &answered, &Arc::default(), &outcome, &|response| match response {
+                // Only goes up, to the totals.
+                Response::Progress { done, total, bytes, total_bytes, .. } => {
+                    let mut last = last.lock().unwrap();
+                    assert!(done >= last.0 && bytes >= last.1 && done <= total.unwrap() && bytes <= total_bytes.unwrap());
+                    *last = (done, bytes);
+                }
+                other => panic!("{other:?}"),
+            })
+            .unwrap();
+            outcome.into_inner().unwrap()
+        }
+    }
+
+    fn find(job: &Job) -> Plan {
+        plan(job, &Arc::default(), &|_| {}).unwrap()
+    }
+
+    /// Each file with its group, by `/`.
+    fn found(plan: &Plan) -> Vec<(String, Group)> {
+        plan.files.iter().map(|file| (file.shown.replace('\\', "/"), file.group)).collect()
+    }
+
+    #[test]
+    fn brings_a_folder_up_to_date() {
+        for p in pairs() {
+            for (name, here, there) in [("same.txt", OLD, OLD), ("a/newer.txt", NEW, OLD), ("a/older.txt", OLD, NEW)] {
+                p.put(0, name, "here ", here);
+                p.put(1, name, "there", there);
+            }
+            p.put(0, "a/sized.txt", "longer", OLD);
+            p.put(1, "a/sized.txt", "short", OLD);
+            p.put(0, "a/new.txt", "new", OLD);
+            p.put(0, "b/c/deep.txt", "deep", OLD);
+            p.folder(0, "b/empty");
+            p.put(1, "mine.txt", "mine", NEW);
+            p.put(1, "a/mine.txt", "mine", NEW);
+            let job = p.job();
+            let found_ = find(&job);
+            assert_eq!(
+                found(&found_),
+                [
+                    ("same.txt".to_owned(), Group::New),
+                    ("a/new.txt".to_owned(), Group::New),
+                    ("a/newer.txt".to_owned(), Group::Newer),
+                    ("a/older.txt".to_owned(), Group::Older),
+                    ("a/sized.txt".to_owned(), Group::Unclear),
+                    ("b/c/deep.txt".to_owned(), Group::New),
+                ][1..]
+            );
+            assert_eq!(found_.total(Group::New), Total { files: 2, folders: 3, bytes: 7 });
+            assert_eq!(found_.total(Group::Newer), Total { files: 1, folders: 0, bytes: 5 });
+            assert!(found_.left_out.is_empty());
+
+            // Only the groups chosen.
+            assert_eq!(p.run(&found_, [false, true, false, false]), Outcome { files: 1, ..Outcome::default() });
+            assert_eq!([p.read(1, "a/newer.txt"), p.read(1, "a/older.txt"), p.read(1, "a/new.txt")], ["here ", "there", ""]);
+            assert!(!p.dirs[1].path().join("b").exists());
+
+            let found_ = find(&job);
+            assert_eq!(p.run(&found_, [true, true, false, false]), Outcome { files: 2, folders: 3, ..Outcome::default() });
+            assert_eq!([p.read(1, "a/new.txt"), p.read(1, "b/c/deep.txt"), p.read(1, "a/sized.txt")], ["new", "deep", "short"]);
+            assert!(p.dirs[1].path().join("b").join("empty").is_dir());
+            assert_eq!(mtime(&remote_path(p.dirs[1].path(), "b/c/deep.txt")), Some(OLD), "the time comes along");
+
+            // What is left is what wasn't chosen, and then nothing.
+            let found_ = find(&job);
+            assert_eq!(found(&found_), [("a/older.txt".to_owned(), Group::Older), ("a/sized.txt".to_owned(), Group::Unclear)]);
+            assert_eq!(p.run(&found_, ALL).files, 2);
+            let found_ = find(&job);
+            assert!(found_.files.is_empty() && found_.total(Group::New) == Total::default());
+            // Nothing there was deleted.
+            assert_eq!([p.read(1, "mine.txt"), p.read(1, "a/mine.txt")], ["mine", "mine"]);
+        }
+    }
+
+    #[test]
+    fn leaves_what_changed_since_it_was_compared() {
+        for p in pairs() {
+            for name in ["grew.txt", "touched.txt", "kept.txt"] {
+                p.put(0, name, "here", NEW);
+                p.put(1, name, "there", OLD);
+            }
+            p.put(0, "appears.txt", "here", NEW);
+            p.put(0, "folder/inside.txt", "here", NEW);
+            let found = find(&p.job());
+            assert_eq!(found.files.len(), 5);
+            p.put(1, "grew.txt", "there, longer", OLD);
+            p.put(1, "touched.txt", "their", OLD + 60);
+            p.put(1, "appears.txt", "there", OLD);
+            p.put(1, "folder/inside.txt", "there", OLD);
+            let done = p.run(&found, ALL);
+            assert_eq!((done.files, done.changed, done.skipped), (1, 4, 0));
+            assert_eq!(
+                ["grew.txt", "touched.txt", "appears.txt", "folder/inside.txt", "kept.txt"].map(|name| p.read(1, name)),
+                ["there, longer", "their", "there", "there", "here"]
+            );
+        }
+    }
+
+    #[test]
+    fn leaves_out_what_cannot_be_told_or_copied() {
+        for p in pairs() {
+            p.put(0, "kind", "a file", OLD);
+            p.folder(1, "kind");
+            p.put(0, "fine/ok.txt", "ok", OLD);
+            p.put(0, "Two.txt", "1", OLD);
+            p.put(1, "two.txt", "2 2", OLD);
+            p.put(1, "TWO.txt", "3 3", OLD);
+            let mut job = p.job();
+            // (One file where the system ignores case.)
+            job.options.case_sensitive = false;
+            let one = std::fs::read_dir(p.dirs[1].path()).unwrap().count() == 2;
+            let mut left_out = vec![(Why::OtherKind, "kind".to_owned())];
+            if !one {
+                left_out.push((Why::Ambiguous, "Two.txt".to_owned()));
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink("ok.txt", p.dirs[0].path().join("fine").join("link")).unwrap();
+                // (The fixture's listings say nothing of links.)
+                if p.hosts[0].info.local {
+                    left_out.insert(1, (Why::Link, format!("fine{}link", std::path::MAIN_SEPARATOR)));
+                } else {
+                    std::fs::remove_file(p.dirs[0].path().join("fine").join("link")).unwrap();
+                }
+            }
+            let found = find(&job);
+            let mut there = found.left_out.clone();
+            there.sort_by_key(|(_, name)| name.clone());
+            left_out.sort_by_key(|(_, name)| name.clone());
+            assert_eq!(there, left_out);
+            // A new folder with something left out in it goes without it.
+            let done = p.run(&found, [true, false, false, false]);
+            assert_eq!((done.files, done.folders), (1, 1));
+            assert_eq!(p.read(1, "fine/ok.txt"), "ok");
+            assert!(std::fs::symlink_metadata(p.dirs[1].path().join("fine").join("link")).is_err());
+        }
+    }
+
+    /// A folder that can't be read, on either side: nothing in it is taken
+    /// for missing.
+    #[test]
+    fn a_folder_that_cannot_be_read_is_left_alone() {
+        for p in pairs().into_iter().take(2) {
+            for side in [0, 1] {
+                p.put(side, "sub/unreadable/a.txt", "a", OLD);
+                p.put(side, "sub/b.txt", if side == 0 { "here" } else { "there" }, OLD);
+            }
+            let found_ = find(&p.job());
+            assert_eq!(found_.left_out.len(), 1);
+            assert_eq!(found_.left_out[0].0, Why::Unreadable);
+            assert_eq!(found(&found_), [("sub/b.txt".to_owned(), Group::Unclear)]);
+        }
+    }
+
+    #[test]
+    fn follows_the_rules_and_the_scope_of_compare_mode() {
+        for p in pairs() {
+            let sep = p.hosts.each_ref().map(|host| host.info.sep.clone());
+            let at = |side: usize, name: &str| xcmd_core::path::join(&p.paths[side], &name.replace('/', &sep[side]), &sep[side]);
+            for (name, time) in [("copied.bin", NEW), ("edited.bin", OLD), ("dir/x.bin", NEW)] {
+                p.put(0, name, "12345", OLD);
+                p.put(1, name, "54321", time);
+            }
+            p.put(0, "other.txt", "new", OLD);
+            let mut job = p.job();
+            assert_eq!(found(&find(&job)), [("copied.bin".to_owned(), Group::Older), ("other.txt".to_owned(), Group::New), ("dir/x.bin".to_owned(), Group::Older)]);
+            // Compared contents decide, for files as they were then.
+            let seen = |modified| Seen { size: Some(5), modified: Some(modified) };
+            job.contents.insert((at(0, "copied.bin"), at(1, "copied.bin")), ([seen(OLD), seen(NEW)], true));
+            job.contents.insert((at(0, "edited.bin"), at(1, "edited.bin")), ([seen(OLD), seen(OLD)], false));
+            job.contents.insert((at(0, "dir/x.bin"), at(1, "dir/x.bin")), ([seen(OLD), seen(OLD)], true));
+            let expected = [("edited.bin".to_owned(), Group::Unclear), ("other.txt".to_owned(), Group::New), ("dir/x.bin".to_owned(), Group::Older)];
+            assert_eq!(found(&find(&job)), expected);
+            // A folder with the same contents: its files too.
+            let folder = |side: usize| Seen { size: None, modified: mtime(&p.dirs[side].path().join("dir")) };
+            job.contents.insert((at(0, "dir"), at(1, "dir")), ([folder(0), folder(1)], true));
+            assert_eq!(found(&find(&job)), expected[..2]);
+            // A target that keeps no times.
+            job.contents.clear();
+            job.options.loses_times = [false, true];
+            assert_eq!(found(&find(&job)), [("other.txt".to_owned(), Group::New)]);
+            // Only some of the items.
+            job.options.loses_times = [false; 2];
+            job.only = Some(HashSet::from(["dir".to_owned()]));
+            assert_eq!(found(&find(&job)), [("dir/x.bin".to_owned(), Group::Older)]);
+        }
+    }
+
+    #[test]
+    fn makes_the_target_folder_and_keeps_its_names() {
+        for p in pairs() {
+            let sep = p.hosts[1].info.sep.clone();
+            p.put(0, "a.txt", "a", OLD);
+            p.put(0, "sub/b.txt", "b", OLD);
+            let mut job = p.job();
+            let one = xcmd_core::path::join(&p.paths[1], "one", &sep);
+            let two = xcmd_core::path::join(&one, "two", &sep);
+            job.missing = vec![one, two.clone()];
+            job.target_dir = two;
+            let found = find(&job);
+            assert_eq!(p.run(&found, ALL).files, 2);
+            assert_eq!([p.read(1, "one/two/a.txt"), p.read(1, "one/two/sub/b.txt")], ["a", "b"]);
+
+            // Names that differ in case are one file, named as it is there.
+            p.put(0, "Case.txt", "newer", NEW);
+            p.put(1, "case.TXT", "older", OLD);
+            let mut job = p.job();
+            job.options.case_sensitive = false;
+            job.only = Some(HashSet::from(["case.txt".to_owned()]));
+            let found = find(&job);
+            assert_eq!(p.run(&found, ALL), Outcome { files: 1, ..Outcome::default() });
+            assert_eq!(p.read(1, "case.TXT"), "newer");
+            let names: Vec<String> = std::fs::read_dir(p.dirs[1].path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            assert_eq!(names.iter().filter(|name| name.to_lowercase() == "case.txt").count(), 1);
+        }
+    }
+
+    #[test]
+    fn stops_and_goes_on_where_it_was() {
+        for p in pairs() {
+            for i in 0..40 {
+                p.put(0, &format!("folder{i}/a.txt"), "a", NEW);
+                p.put(1, &format!("folder{i}/a.txt"), "there", OLD);
+            }
+            let found = find(&p.job());
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let (_answers, answered) = mpsc::channel();
+            let outcome = Mutex::default();
+            let stop = cancelled.clone();
+            let result = run(&found, ALL, 7, &answered, &cancelled, &outcome, &|_| stop.store(true, Ordering::Release));
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+            let done = outcome.into_inner().unwrap().files;
+            assert!(done < 40, "{done}");
+            let rest = find(&p.job());
+            assert!(rest.files.len() <= 40 - done);
+            assert_eq!(p.run(&rest, ALL).files, rest.files.len());
+            assert!(find(&p.job()).files.is_empty());
+
+            // Stopped while reading.
+            let stop = Arc::new(AtomicBool::new(true));
+            assert!(plan(&p.job(), &stop, &|_| {}).is_err());
+        }
+    }
 }

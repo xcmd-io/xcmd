@@ -171,7 +171,7 @@ pub fn list(host: &Arc<PluginHost>, dir: &str, cancel: &AtomicBool) -> io::Resul
     }
 }
 
-fn check_component(name: &str, sep: &str, rules: &xcmd_protocol::NameRules) -> io::Result<()> {
+pub(crate) fn check_component(name: &str, sep: &str, rules: &xcmd_protocol::NameRules) -> io::Result<()> {
     rules
         .check(name)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;

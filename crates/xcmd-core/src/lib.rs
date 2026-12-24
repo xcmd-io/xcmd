@@ -28,6 +28,7 @@ pub mod columns;
 pub mod compare;
 pub mod compare_content;
 pub mod config;
+pub mod copy_differences;
 pub mod cross_transfer;
 pub mod fmt;
 pub mod shell;
