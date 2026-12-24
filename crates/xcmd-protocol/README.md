@@ -592,6 +592,13 @@ revision still matches, or the destination is still absent for a creation.
 A plugin whose server can't compare and replace in one step (SFTP) compares
 immediately before it replaces.
 
+xcmd's `write_commit` carries `"progress":true`: a plugin that uploads the
+staged bytes only now may then answer with any number of `progress` responses
+before the final one, a few times a second at most, with the `bytes` sent so
+far and `total_bytes`. xcmd moves its progress bar by them, and waits as long
+as they keep coming; without a word from the plugin it gives up after 30
+minutes. Without the member, a plugin must not send them.
+
 `{"id":30,"op":"write_abort"}` discards a transaction before commit and
 ends it with `done`; it may be sent while waiting for `write_ready`. Staged
 data is discarded when the plugin exits or the

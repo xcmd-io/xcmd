@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use serde::{de::DeserializeOwned, Serialize};
 use xcmd_protocol::props::{group, PropChange, PropDecl, PropItem, PropType, PropValue};
-use xcmd_protocol::{code, item_icon, op, root, Choice, ColumnDef, ColumnType, Entry, FormField, Kind, NameRules, PluginInfo, Request, Response, Root, RootAction, Value, MAX_READ_BYTES, MAX_WRITE_BYTES, PROTOCOL_VERSION};
+use xcmd_protocol::{code, item_icon, op, root, Choice, ColumnDef, ColumnType, Entry, FormField, Kind, NameRules, PluginInfo, Request, Response, Root, RootAction, Value, MAX_READ_BYTES, MAX_WRITE_BYTES, PROTOCOL_VERSION, UploadProgress};
 
 use crate::connections::{validate_name, Store};
 use crate::credentials::Secret;
@@ -95,7 +95,8 @@ pub trait Session: Send + Sync + 'static {
     fn read(&self, path: &str, offset: u64, length: u64, expected: Option<&str>) -> impl Future<Output = Result<(Meta, Vec<u8>)>> + Send;
     /// Writes `size` bytes of `file` to `path` if it is as `expect`s
     /// (`changed` or `exists` if not), with modification time `mtime`
-    /// where the server keeps one given.
+    /// where the server keeps one given. Tells `job` how much is
+    /// [`uploaded`](Job::uploaded).
     fn write(&self, path: &str, file: std::fs::File, size: u64, expect: &Expect, mtime: Option<i64>, job: &Job) -> impl Future<Output = Result<()>> + Send;
     fn mkdir(&self, path: &str) -> impl Future<Output = Result<()>> + Send;
     /// Renames or moves; the destination doesn't exist (checked before).
@@ -828,13 +829,14 @@ impl<B: Backend> Plugin for Remote<B> {
                 send(Response::Data { id, size: meta.size, revision: meta.revision, data: base64::engine::general_purpose::STANDARD.encode(bytes) });
                 done(id, None, None);
             }
-            Request::WriteCommit { .. } => {
+            Request::WriteCommit { progress, .. } => {
                 let mut stage = staged.unwrap();
                 if stage.offset != stage.size {
                     return Err(Failure::new(code::INVALID_PATH, "Write transaction is incomplete"));
                 }
                 stage.file.seek(SeekFrom::Start(0))?;
                 let expect = stage.revision.map_or(Expect::Absent, Expect::Revision);
+                job.upload = progress.then(|| UploadProgress::new(id, stage.size));
                 session.write(&remote, stage.file, stage.size, &expect, stage.mtime, &job).await?;
                 done(id, None, None);
             }

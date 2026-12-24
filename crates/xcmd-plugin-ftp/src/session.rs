@@ -332,6 +332,7 @@ impl Ftp {
                     }
                     data.write_all(&buffer[..n]).await.map_err(|e| Failure::new("io", format!("Uploading: {e}")))?;
                     sent += n as u64;
+                    job.uploaded(sent);
                 }
                 data.shutdown().await.map_err(|e| Failure::new("io", format!("Uploading: {e}")))
             }

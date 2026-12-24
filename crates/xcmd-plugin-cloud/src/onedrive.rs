@@ -201,6 +201,7 @@ impl Session for OneDrive {
                 return Err(conflict(&reply, expect, "Uploading"));
             }
             offset += n;
+            job.uploaded(offset);
         }
         Ok(())
     }

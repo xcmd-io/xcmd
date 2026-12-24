@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use xcmd_protocol::{
     code, group, op, Choice, ColumnDef, ColumnType, Entry, Kind, NameRules, PluginInfo, PropChange, PropDecl, PropItem,
-    PropType, PropValue, Request, Response, Root, Value, MAX_READ_BYTES, MAX_WRITE_BYTES, PROTOCOL_VERSION,
+    PropType, PropValue, Request, Response, Root, UploadProgress, Value, MAX_READ_BYTES, MAX_WRITE_BYTES, PROTOCOL_VERSION,
 };
 
 use crate::connections::{self, Connection};
@@ -851,6 +851,7 @@ fn beside(path: &str, stage: &NamedTempFile, kind: &str) -> Result<String> {
 async fn send_staged(mut target: russh_sftp::client::fs::File, stage: &mut NamedTempFile, job: &Job) -> Result<()> {
     stage.seek(SeekFrom::Start(0))?;
     let mut buffer = vec![0u8; 64 * 1024];
+    let mut sent = 0;
     loop {
         job.check()?;
         let n = stage.read(&mut buffer)?;
@@ -858,6 +859,10 @@ async fn send_staged(mut target: russh_sftp::client::fs::File, stage: &mut Named
             break;
         }
         target.write_all(&buffer[..n]).await?;
+        sent += n as u64;
+        if let Some(progress) = job.upload.as_ref().and_then(|upload| upload.sent(sent)) {
+            send(progress);
+        }
     }
     target.shutdown().await?;
     job.check()
@@ -1518,8 +1523,9 @@ pub async fn handle(
                 }
                 done(id, Some(dst), None);
             }
-            Request::WriteCommit { .. } => {
+            Request::WriteCommit { progress, .. } => {
                 let stage = staged.as_mut().unwrap();
+                job.upload = progress.then(|| UploadProgress::new(id, stage.size));
                 if stage.offset != stage.size {
                     return Err(Failure::new(
                         code::INVALID_PATH,

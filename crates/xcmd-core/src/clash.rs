@@ -17,7 +17,7 @@ use crate::cross_transfer::list;
 use crate::find::Slots;
 use crate::host::PluginHost;
 use crate::path;
-use crate::transfer::{create_local, replace_local, unix_seconds, write_with_mtime};
+use crate::transfer::{unix_seconds, write_local, write_reporting, Upload};
 use crate::view::source::{ByteSource, PluginFile};
 
 /// The user's answer to a question: its number, the choice, and whether it
@@ -32,6 +32,17 @@ pub enum Placed {
     Replaced(u64),
     /// The one there stays.
     Skipped,
+}
+
+/// How far one item is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Step {
+    /// A question follows.
+    Asking,
+    /// This many bytes were given to the plugin, which uploads them after.
+    Preparing(u64),
+    /// This many bytes are at the destination.
+    Written(u64),
 }
 
 /// The clashes of one operation: what its destination has, and the answers
@@ -153,28 +164,28 @@ impl<'a> Clashes<'a> {
     }
 
     /// Writes the file `open` gives (`src`) to `path` of `host`, asking
-    /// first if one is there. `asking` is called before each question.
-    /// Files left out aren't opened.
+    /// first if one is there. `tell` hears how far it is. Files left out
+    /// aren't opened.
     pub fn place(
         &mut self,
         host: &Arc<PluginHost>,
         path: &str,
         src: ItemInfo,
         open: &mut dyn FnMut() -> io::Result<Box<dyn ByteSource>>,
-        asking: &dyn Fn(),
+        tell: &dyn Fn(Step),
     ) -> io::Result<Placed> {
         let name = path::file_name(path, &host.info.sep);
         let mut found = self.at(host, path);
         let mut in_the_way = found.is_some();
         loop {
             if in_the_way {
-                asking();
+                tell(Step::Asking);
                 if !self.replaces(&name, src, found)? {
                     return Ok(Placed::Skipped);
                 }
             }
             let mut source = open()?;
-            match write_file(host, path, source.as_mut(), src.modified, in_the_way, self.cancelled) {
+            match write_file(host, path, source.as_mut(), src.modified, in_the_way, self.cancelled, tell) {
                 Ok(()) if in_the_way => return Ok(Placed::Replaced(source.len())),
                 Ok(()) => return Ok(Placed::New(source.len())),
                 // Made meanwhile, or not seen in the listing.
@@ -190,23 +201,32 @@ impl<'a> Clashes<'a> {
 
 /// Writes `source` as file `path` of `host`: over the one there with
 /// `replace`, else only if there is none (`AlreadyExists`).
-pub fn write_file(
+fn write_file(
     host: &Arc<PluginHost>,
     path: &str,
     source: &mut dyn ByteSource,
     modified: Option<i64>,
     replace: bool,
     cancelled: &Arc<AtomicBool>,
+    tell: &dyn Fn(Step),
 ) -> io::Result<()> {
-    match (host.info.local, replace) {
-        (true, false) => create_local(Path::new(path), source, modified, cancelled),
-        (true, true) => replace_local(Path::new(path), source, modified, cancelled),
-        (false, false) => write_with_mtime(host, path, None, modified, source, cancelled),
-        (false, true) => {
-            // Replaced only as it is now (a conditional write).
+    if host.info.local {
+        return write_local(Path::new(path), source, modified, replace, cancelled, &|bytes| tell(Step::Written(bytes)));
+    }
+    let tell = |step| {
+        tell(match step {
+            Upload::Staged(bytes) => Step::Preparing(bytes),
+            Upload::Sent(bytes) => Step::Written(bytes),
+        })
+    };
+    // Replaced only as it is now (a conditional write).
+    let revision = match replace {
+        true => {
             let there = PluginFile::open(host.clone(), path.to_owned(), cancelled.clone())
                 .map_err(|error| io::Error::new(error.kind(), format!("{path} can't be replaced: {error}")))?;
-            write_with_mtime(host, path, Some(there.revision()), modified, source, cancelled)
+            Some(there.revision().to_owned())
         }
-    }
+        false => None,
+    };
+    write_reporting(host, path, revision.as_deref(), modified, source, cancelled, &tell)
 }

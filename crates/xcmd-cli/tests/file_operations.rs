@@ -328,6 +328,9 @@ fn remote_fixture() {
                     revision,
                     ..
                 } => {
+                    if length > 0 && std::env::var_os("XCMD_CLI_REMOTE_DELAY").is_some() {
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
                     let data =
                         std::fs::read(remote_path(&root, &path)).map_err(|e| e.to_string())?;
                     let current = STANDARD.encode(&data);
@@ -379,8 +382,19 @@ fn remote_fixture() {
                         offset: stage.data.len() as u64,
                     }])
                 }
-                Request::WriteCommit { .. } => {
+                Request::WriteCommit { progress, .. } => {
                     let stage = staged.remove(&id).unwrap();
+                    // Uploads in two halves, telling after the first.
+                    let half = progress.then(|| Response::Progress {
+                        id,
+                        done: 0,
+                        total: None,
+                        bytes: stage.data.len() as u64 / 2,
+                        total_bytes: Some(stage.data.len() as u64),
+                        current: None,
+                        skipped: 0,
+                        waiting: None,
+                    });
                     if let Some(revision) = &stage.revision {
                         let there = std::fs::read(&stage.path).map_err(|e| e.to_string())?;
                         if STANDARD.encode(there) != *revision {
@@ -397,7 +411,7 @@ fn remote_fixture() {
                     if let Some(time) = stage.mtime.and_then(xcmd_core::transfer::from_unix_seconds) {
                         file.set_modified(time).map_err(|e| e.to_string())?;
                     }
-                    Ok(vec![done()])
+                    Ok(half.into_iter().chain([done()]).collect())
                 }
                 Request::WriteAbort { .. } => {
                     staged.remove(&id);
@@ -802,6 +816,31 @@ fn copies_between_plugins_merge_folders_and_ask_about_files() {
         assert_eq!(read("docs"), "a file");
         assert!(to.1.join("top.txt").is_dir());
     }
+}
+
+/// A big file's bar moves while it is written: read from a plugin, or
+/// uploaded by it.
+#[test]
+fn copies_between_plugins_tell_how_far_a_file_is() {
+    let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let local = Arc::new(local_host(here.path()));
+    let remote = Arc::new(remote_host(there.path(), false, true));
+    const SIZE: u64 = 3 << 20;
+    std::fs::write(here.path().join("big.iso"), vec![7u8; SIZE as usize]).unwrap();
+    let here_path = here.path().to_str().unwrap();
+    let told = |sent: &[Response]| -> Vec<(u64, String)> {
+        sent.iter().filter_map(|r| if let Response::Progress { bytes, current, .. } = r { Some((*bytes, current.clone().unwrap())) } else { None }).collect()
+    };
+    let up = told(&copy_answering((&local, here_path), (&remote, "/"), &[("big.iso", false)], &[], false));
+    assert!(up.is_sorted_by_key(|(bytes, _)| *bytes), "{up:?}");
+    assert!(up.iter().any(|(bytes, current)| *bytes == 0 && current.starts_with("Preparing big.iso: ") && current.ends_with(" of 3.0 MB")), "{up:?}");
+    assert_eq!(up.last(), Some(&(SIZE, "big.iso".to_owned())));
+
+    std::fs::remove_file(here.path().join("big.iso")).unwrap();
+    let down = told(&copy_answering((&remote, "/"), (&local, here_path), &[("big.iso", false)], &[], false));
+    assert!(down.is_sorted_by_key(|(bytes, _)| *bytes), "{down:?}");
+    assert!(down.iter().any(|(bytes, _)| (1..SIZE).contains(bytes)), "{down:?}");
+    assert_eq!(std::fs::metadata(here.path().join("big.iso")).unwrap().len(), SIZE);
 }
 
 #[test]

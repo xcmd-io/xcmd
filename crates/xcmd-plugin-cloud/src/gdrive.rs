@@ -272,6 +272,7 @@ impl Session for GoogleDrive {
                 return Err(failure(&reply, "Uploading"));
             }
             offset += n;
+            job.uploaded(offset);
         }
         Ok(())
     }

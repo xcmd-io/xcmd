@@ -12,8 +12,7 @@ use aws_sdk_s3::Client;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use tokio::sync::{mpsc, Mutex, OnceCell};
 use xcmd_protocol::{
-    ask, code, root, Choice, Entry, Kind, NameRules, Request, Response, Root, Value,
-};
+    ask, code, root, Choice, Entry, Kind, NameRules, Request, Response, Root, Value, UploadProgress};
 
 use crate::{paths, send, Answer, Job, Writes};
 
@@ -923,7 +922,7 @@ async fn read(
 }
 
 #[allow(deprecated)]
-async fn commit_write(clients: &Clients, job: &Job, stage: StagedWrite) -> Result<(), Failure> {
+async fn commit_write(clients: &Clients, job: &Job, stage: StagedWrite, progress: Option<UploadProgress>) -> Result<(), Failure> {
     const PART_SIZE: u64 = 16 * 1024 * 1024;
     let (_, bucket, prefix) = location(&stage.path)?;
     let key = prefix
@@ -1081,6 +1080,9 @@ async fn commit_write(clients: &Clients, job: &Job, stage: StagedWrite) -> Resul
                     .build(),
             );
             offset += length;
+            if let Some(progress) = progress.as_ref().and_then(|progress| progress.sent(offset)) {
+                send(progress);
+            }
         }
         let mut complete = client
             .complete_multipart_upload()
@@ -2184,10 +2186,11 @@ pub async fn handle(
             )
             .await
         }
-        Request::WriteCommit { .. } => {
+        Request::WriteCommit { progress, .. } => {
             let stage = take_write(&writes, id)?;
+            let progress = progress.then(|| UploadProgress::new(id, stage.size));
             job.check()?;
-            commit_write(&clients, &job, stage).await?;
+            commit_write(&clients, &job, stage, progress).await?;
             Ok(())
         }
         Request::WriteBegin { .. } | Request::WriteCompareBegin { .. } | Request::WriteChunk { .. } | Request::WriteAbort { .. } => {

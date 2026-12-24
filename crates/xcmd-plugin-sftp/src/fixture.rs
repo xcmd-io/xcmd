@@ -637,7 +637,7 @@ async fn replaces_files(fixture: &Fixture, session: &Session, connection: &Conne
     let writes = Writes::default();
     stage_write(&writes, 70, "/server/doc".into(), 4, Some(revision), None).unwrap();
     stage_chunk(&writes, 70, 0, "ZG9uZQ==").unwrap();
-    handle(Request::WriteCommit { id: 70 }, &clients, &writes, job).await.unwrap();
+    handle(Request::WriteCommit { id: 70, progress: true }, &clients, &writes, job).await.unwrap();
     assert_eq!(text("/doc").as_deref(), Some("done"));
     // Removed (the end of a move elsewhere) only as it was read.
     let revision = match clients.slot("server").await.lock().await.as_ref() {
@@ -688,6 +688,9 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             })
             .collect();
         assert_eq!(props.len(), 1, "one answer, without the missing item");
+        // The write that asked for it told how far its upload was.
+        let uploads = stdout.lines().filter_map(|line| Response::from_line(line).ok());
+        assert!(uploads.into_iter().any(|r| matches!(r, Response::Progress { id: 70, bytes: 4, total_bytes: Some(4), .. })));
         assert_eq!(props[0].len(), 1);
         assert_eq!(props[0][0].get("mode"), Some(&PropValue::Int(0o600)));
         assert_eq!(props[0][0].get("modified"), Some(&PropValue::Int(1_400_000_000)));
@@ -830,6 +833,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             id: 0,
             cancelled: create_cancelled,
             commands: None,
+            upload: None,
             answers: create_receiver,
             q: 0,
         };
@@ -894,6 +898,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             id: 1,
             cancelled,
             commands: None,
+            upload: None,
             answers: receiver,
             q: 0,
         };
@@ -1124,6 +1129,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
                 cancelled,
                 answers,
                 commands: Some(commands),
+                upload: None,
                 q: 0,
             };
             tokio::time::timeout(
@@ -1180,6 +1186,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             cancelled,
             answers,
             commands: Some(commands),
+            upload: None,
             q: 0,
         };
         // Consume earlier starts before waiting for the channel being cancelled.
@@ -1521,6 +1528,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
                 id: 3,
                 cancelled,
                 commands: None,
+                upload: None,
                 answers: receiver,
                 q: 0,
             };
@@ -1572,6 +1580,7 @@ fn answering(answers: &[(&str, &[(&str, &str)])]) -> Job {
         id: 7,
         cancelled,
         commands: None,
+        upload: None,
         answers: receiver,
         q: 0,
     }

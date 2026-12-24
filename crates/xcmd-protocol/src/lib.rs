@@ -304,6 +304,43 @@ pub mod ask {
     }
 }
 
+/// How much of a committed write a plugin has sent on to its server, for
+/// plugins that stage writes and upload at the commit.
+#[derive(Debug)]
+pub struct UploadProgress {
+    id: u64,
+    total: u64,
+    /// The bytes last told, and when.
+    last: std::sync::Mutex<(u64, Option<std::time::Instant>)>,
+}
+
+impl UploadProgress {
+    /// Of request `id`, a file of `total` bytes.
+    pub fn new(id: u64, total: u64) -> Self {
+        UploadProgress { id, total, last: std::sync::Mutex::new((0, None)) }
+    }
+
+    /// `bytes` are sent: what to tell xcmd, if it is time to (five times a
+    /// second at most, and never less than before, as when it is sent again).
+    pub fn sent(&self, bytes: u64) -> Option<Response> {
+        let mut last = self.last.lock().ok()?;
+        if bytes <= last.0 || last.1.is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(200)) {
+            return None;
+        }
+        *last = (bytes, Some(std::time::Instant::now()));
+        Some(Response::Progress {
+            id: self.id,
+            done: 0,
+            total: None,
+            bytes,
+            total_bytes: Some(self.total),
+            current: None,
+            skipped: 0,
+            waiting: None,
+        })
+    }
+}
+
 /// Size and date of an item, in an `ask` (e.g. both sides of a name clash).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ItemInfo {
@@ -1515,8 +1552,9 @@ pub enum Request {
     WriteCompareBegin { id: u64, path: String, expected_size: u64, size: u64 },
     /// Appends base64-encoded bytes at the current staged offset.
     WriteChunk { id: u64, offset: u64, data: String },
-    /// Atomically commits a completed staged write.
-    WriteCommit { id: u64 },
+    /// Atomically commits a completed staged write. `progress`: xcmd takes
+    /// `progress` responses (`bytes` sent on) until the final one.
+    WriteCommit { id: u64, progress: bool },
     /// Discards an uncommitted staged write.
     WriteAbort { id: u64 },
     /// Begin a rewrite; input bytes are concatenated in the listed order.
@@ -1793,8 +1831,11 @@ impl Request {
                 o.int("offset", *offset as i64);
                 o.str("data", data);
             }
-            Request::WriteCommit { .. } => {
+            Request::WriteCommit { progress, .. } => {
                 o.str("op", "write_commit");
+                if *progress {
+                    o.raw("progress", "true");
+                }
             }
             Request::WriteAbort { .. } => {
                 o.str("op", "write_abort");
@@ -2061,7 +2102,7 @@ impl Request {
                 offset: v.get("offset").and_then(Json::as_u64).ok_or("invalid \"offset\"")?,
                 data: s("data").ok_or("missing \"data\"")?,
             },
-            "write_commit" => Request::WriteCommit { id },
+            "write_commit" => Request::WriteCommit { id, progress: v.get("progress").and_then(Json::as_bool).unwrap_or(false) },
             "write_abort" => Request::WriteAbort { id },
             "container_begin" => Request::ContainerBegin {
                 id,
@@ -3071,7 +3112,8 @@ mod tests {
             Request::WriteBegin { id: 13, path: "/old".into(), size: 0, revision: None, mtime: Some(-86_400) },
             Request::WriteCompareBegin { id: 14, path: "/file".into(), expected_size: 12, size: 34 },
             Request::WriteChunk { id: 12, offset: 0, data: "YWJj".into() },
-            Request::WriteCommit { id: 12 },
+            Request::WriteCommit { id: 12, progress: false },
+            Request::WriteCommit { id: 12, progress: true },
             Request::WriteAbort { id: 13 },
             Request::ContainerBegin { id: 20, inputs: vec![0, 7], options: ContainerOptions::default(), changes: vec![
                 ContainerChange::Mkdir { path: "a".into(), parents: true, meta: EntryMeta::default() },

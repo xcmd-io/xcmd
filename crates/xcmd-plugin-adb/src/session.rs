@@ -224,6 +224,7 @@ impl Session for Device {
                     let room = left.min(buffer.len() as u64) as usize;
                     let n = file.read(&mut buffer[..room])?;
                     left -= n as u64;
+                    job.uploaded(size - left);
                     Ok(n)
                 })
                 .await

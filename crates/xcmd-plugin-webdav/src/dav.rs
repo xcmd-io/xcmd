@@ -3,7 +3,7 @@
 //! blocking thread, and an upload stops when its job is cancelled.
 
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -63,13 +63,15 @@ pub struct Dav {
 enum Body<'a> {
     None,
     Text(&'a str),
-    File(&'a mut std::fs::File, u64, &'a AtomicBool),
+    /// The file, its size, whether to stop, and how much was sent.
+    File(&'a mut std::fs::File, u64, &'a AtomicBool, &'a AtomicU64),
 }
 
 /// A file being sent, stopped when `cancel` is set.
 struct Cancellable<'a> {
     file: &'a mut std::fs::File,
     cancel: &'a AtomicBool,
+    sent: &'a AtomicU64,
 }
 
 impl Read for Cancellable<'_> {
@@ -77,7 +79,9 @@ impl Read for Cancellable<'_> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
         }
-        self.file.read(buffer)
+        let n = self.file.read(buffer)?;
+        self.sent.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
     }
 }
 
@@ -258,16 +262,17 @@ impl Inner {
             let result = match &mut body {
                 Body::None => request.call(),
                 Body::Text(text) => request.set("Content-Type", "application/xml; charset=utf-8").send_string(text),
-                Body::File(file, size, cancel) => {
+                Body::File(file, size, cancel, sent) => {
+                    sent.store(0, Ordering::Relaxed);
                     file.seek(SeekFrom::Start(0))?;
-                    request.set("Content-Length", &size.to_string()).send(Cancellable { file, cancel })
+                    request.set("Content-Length", &size.to_string()).send(Cancellable { file, cancel, sent })
                 }
             };
             let (status, response) = match result {
                 Ok(response) => (response.status(), response),
                 Err(ureq::Error::Status(status, response)) => (status, response),
                 Err(ureq::Error::Transport(error)) => {
-                    if matches!(&body, Body::File(_, _, cancel) if cancel.load(Ordering::Relaxed)) {
+                    if matches!(&body, Body::File(_, _, cancel, _) if cancel.load(Ordering::Relaxed)) {
                         return Err(Failure::cancelled());
                     }
                     // A dropped connection (a server's idle timeout, a
@@ -429,6 +434,8 @@ impl Session for Dav {
         let (path, expect) = (path.to_owned(), expect.clone());
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
+        let sent = Arc::new(AtomicU64::new(0));
+        let count = sent.clone();
         let upload = self.blocking(move |dav| {
             let mut headers = Vec::new();
             match &expect {
@@ -444,7 +451,7 @@ impl Session for Dav {
                 // Nextcloud and ownCloud keep it.
                 headers.push(("X-OC-Mtime", mtime.to_string()));
             }
-            let (status, response) = dav.send("PUT", &dav.url(&path, false), &headers, Body::File(&mut file, size, &flag), "Uploading")?;
+            let (status, response) = dav.send("PUT", &dav.url(&path, false), &headers, Body::File(&mut file, size, &flag, &count), "Uploading")?;
             match status {
                 200..=299 => {
                     // Elsewhere the time is set after (best effort).
@@ -462,6 +469,7 @@ impl Session for Dav {
             tokio::select! {
                 result = &mut upload => return result,
                 _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                    job.uploaded(sent.load(Ordering::Relaxed));
                     if job.is_cancelled() {
                         cancel.store(true, Ordering::Relaxed);
                     }

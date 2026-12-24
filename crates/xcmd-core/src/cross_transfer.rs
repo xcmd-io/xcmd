@@ -1,5 +1,6 @@
 //! File copies between independent plugin path spaces.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::io;
 use std::path::Path;
@@ -8,7 +9,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::clash::{Answer, Clashes, Placed};
+use crate::clash::{Answer, Clashes, Placed, Step};
 use crate::host::PluginHost;
 use crate::path;
 use crate::view::source::{ByteSource, LocalFile, PluginFile};
@@ -388,6 +389,16 @@ fn make_directory(host: &Arc<PluginHost>, path: &str, existing: bool, cancel: &A
     }
 }
 
+/// What is shown while `current` is read for a plugin that uploads it
+/// afterwards: "Preparing docs/a.iso: 12 MB of 1.2 GB".
+pub fn preparing(current: &str, read: u64, size: Option<u64>) -> String {
+    let read = crate::fmt::size(read);
+    match size {
+        Some(size) => format!("Preparing {current}: {read} of {}", crate::fmt::size(size)),
+        None => format!("Preparing {current}: {read}"),
+    }
+}
+
 /// What became of a folder at the destination.
 enum Merged {
     Created,
@@ -404,7 +415,7 @@ fn merge_directory(
     host: &Arc<PluginHost>,
     path: &str,
     src: ItemInfo,
-    asking: &dyn Fn(),
+    tell: &dyn Fn(Step),
     cancel: &AtomicBool,
 ) -> io::Result<Merged> {
     let mut found = clashes.at(host, path);
@@ -423,7 +434,7 @@ fn merge_directory(
     if found.is_none_or(|found| found.is_dir) {
         return Ok(Merged::There);
     }
-    asking();
+    tell(Step::Asking);
     clashes.replaces(&path::file_name(path, &host.info.sep), src, found)?;
     Ok(Merged::Skipped)
 }
@@ -503,7 +514,7 @@ pub fn copy(request: Copy<'_>, send: impl Fn(Response)) {
                 waiting: None,
             });
         };
-        let mut last_sent: Option<Instant> = None;
+        let last_sent = Cell::new(None::<Instant>);
         let mut removals = Vec::new();
         let mut clashes = Clashes::new(request.id, request.answers, &request.cancelled, &send);
         // Copied whole: only these leave the source of a move.
@@ -529,18 +540,31 @@ pub fn copy(request: Copy<'_>, send: impl Fn(Response)) {
                     .strip_prefix(request.dir)
                     .map_or(entry.source.as_str(), |inside| inside.trim_start_matches(&request.source.info.sep))
                     .to_owned();
-                if last_sent.is_none_or(|at| at.elapsed() >= Duration::from_millis(100)) {
-                    progress(done, bytes, skipped, &current);
-                    last_sent = Some(Instant::now());
-                }
+                // Ten times a second at most, except before a question.
+                let written = Cell::new(0);
+                let tell = |step: Step| {
+                    let now = step == Step::Asking;
+                    if !now && last_sent.get().is_some_and(|at| at.elapsed() < Duration::from_millis(100)) {
+                        return;
+                    }
+                    last_sent.set(Some(Instant::now()));
+                    if let Step::Written(part) = step {
+                        written.set(part.max(written.get()));
+                    }
+                    let current = match step {
+                        Step::Preparing(read) => preparing(&current, read, entry.size),
+                        _ => current.clone(),
+                    };
+                    progress(done, bytes.saturating_add(written.get()).min(total_bytes), skipped, &current);
+                };
+                tell(Step::Written(0));
                 let src = ItemInfo {
                     is_dir: entry.directory,
                     size: entry.size,
                     modified: entry.modified,
                 };
-                let asking = || progress(done, bytes, skipped, &current);
                 if entry.directory {
-                    let merged = merge_directory(&mut clashes, &request.destination, &entry.destination, src, &asking, &request.cancelled)?;
+                    let merged = merge_directory(&mut clashes, &request.destination, &entry.destination, src, &tell, &request.cancelled)?;
                     done += 1;
                     match merged {
                         Merged::Created => {
@@ -582,7 +606,7 @@ pub fn copy(request: Copy<'_>, send: impl Fn(Response)) {
                     revision = Some(file.revision().to_owned());
                     Ok(Box::new(file))
                 };
-                match clashes.place(&request.destination, &entry.destination, src, &mut open, &asking)? {
+                match clashes.place(&request.destination, &entry.destination, src, &mut open, &tell)? {
                     Placed::New(written) | Placed::Replaced(written) => {
                         partially_written = true;
                         if let (Some(local), Some(snapshot)) = (&mut local_move, &snapshot) {

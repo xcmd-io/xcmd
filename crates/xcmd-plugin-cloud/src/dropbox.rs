@@ -201,6 +201,7 @@ impl Session for Dropbox {
         }
         let session = started.json()["session_id"].clone();
         let mut offset = PART;
+        job.uploaded(offset);
         while size - offset > PART {
             job.check()?;
             let bytes = crate::chunk(&mut file, PART)?;
@@ -209,6 +210,7 @@ impl Session for Dropbox {
                 return Err(failure(&reply, "Uploading"));
             }
             offset += PART;
+            job.uploaded(offset);
         }
         job.check()?;
         let last = crate::chunk(&mut file, size - offset)?;

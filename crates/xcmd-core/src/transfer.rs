@@ -13,6 +13,9 @@ use xcmd_protocol::{code, op, Request, Response, MAX_WRITE_BYTES};
 use crate::host::{PluginHost, Replies};
 use crate::view::source::ByteSource;
 
+/// How long a commit may take without a word from the plugin.
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
 fn plugin_error(code: Option<String>, message: String) -> io::Error {
     let kind = match code.as_deref() {
         Some(code::CANCELLED) => io::ErrorKind::Interrupted,
@@ -93,6 +96,29 @@ pub fn write_with_mtime(
     source: &mut dyn ByteSource,
     cancelled: &AtomicBool,
 ) -> io::Result<()> {
+    write_reporting(host, path, revision, mtime, source, cancelled, &|_| {})
+}
+
+/// How far a write to a plugin is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Upload {
+    /// The plugin has this many bytes, and hasn't begun to send them on.
+    Staged(u64),
+    /// It has sent on this many: 0 once it has them all, then as many as it
+    /// reports.
+    Sent(u64),
+}
+
+/// Like [`write_with_mtime`], telling how far it is.
+pub fn write_reporting(
+    host: &Arc<PluginHost>,
+    path: &str,
+    revision: Option<&str>,
+    mtime: Option<i64>,
+    source: &mut dyn ByteSource,
+    cancelled: &AtomicBool,
+    tell: &dyn Fn(Upload),
+) -> io::Result<()> {
     if !host.info.supports(op::WRITE) {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "Destination plugin cannot write files"));
     }
@@ -108,7 +134,7 @@ pub fn write_with_mtime(
         mtime: mtime.filter(|_| host.info.supports(op::MTIME)),
     };
     let mut commit_started = false;
-    write_staged(host, begin, &mut [source], cancelled, &mut commit_started)
+    write_staged(host, begin, &mut [source], cancelled, &mut commit_started, tell)
 }
 
 #[derive(Debug)]
@@ -136,7 +162,7 @@ pub fn write_compared(
         id: host.next_id(), path: path.to_owned(), expected_size: expected.len(), size: replacement.len(),
     };
     let mut commit_started = false;
-    write_staged(host, begin, &mut [expected, replacement], cancelled, &mut commit_started)
+    write_staged(host, begin, &mut [expected, replacement], cancelled, &mut commit_started, &|_| {})
         .map_err(|error| WriteFailure { error, may_have_changed: commit_started })
 }
 
@@ -146,6 +172,7 @@ fn write_staged(
     sources: &mut [&mut dyn ByteSource],
     cancelled: &AtomicBool,
     commit_started: &mut bool,
+    tell: &dyn Fn(Upload),
 ) -> io::Result<()> {
     if cancelled.load(Ordering::Acquire) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "Transfer cancelled"));
@@ -181,6 +208,7 @@ fn write_staged(
             }
             offset += count as u64;
             source_offset += count as u64;
+            tell(Upload::Staged(offset));
             ready(host, &mut replies, id, offset, cancelled)?;
         }
     }
@@ -188,20 +216,26 @@ fn write_staged(
         return Err(abort(host, &mut replies, id, io::Error::new(io::ErrorKind::Interrupted, "Transfer cancelled")));
     }
     *commit_started = true;
-    host.send(&Request::WriteCommit { id }).map_err(|error| io::Error::other(format!("Could not send write commit; its outcome is uncertain: {error}")))?;
-    let mut deadline = Instant::now() + Duration::from_secs(30 * 60);
+    tell(Upload::Sent(0));
+    host.send(&Request::WriteCommit { id, progress: true }).map_err(|error| io::Error::other(format!("Could not send write commit; its outcome is uncertain: {error}")))?;
+    let mut deadline = Instant::now() + COMMIT_TIMEOUT;
     let mut cancel_sent = false;
     loop {
         if cancelled.load(Ordering::Acquire) && !cancel_sent {
             host.cancel(id);
             cancel_sent = true;
         }
-        replies.extend_deadline_for_form(&mut deadline, Duration::from_secs(30 * 60));
+        replies.extend_deadline_for_form(&mut deadline, COMMIT_TIMEOUT);
         if Instant::now() >= deadline {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "Write commit timed out; its outcome is uncertain"));
         }
         match replies.recv_timeout(Duration::from_millis(100)) {
             Ok(Response::Done { .. }) => return Ok(()),
+            // Still uploading, however long it takes.
+            Ok(Response::Progress { bytes, .. }) => {
+                deadline = Instant::now() + COMMIT_TIMEOUT;
+                tell(Upload::Sent(bytes));
+            }
             Ok(Response::Error { code, message, .. }) => return Err(plugin_error(code, message)),
             Ok(_) => return Err(io::Error::other("Unexpected commit response; its outcome is uncertain")),
             Err(RecvTimeoutError::Disconnected) => return Err(io::Error::other("Plugin stopped during commit; its outcome is uncertain")),
@@ -289,7 +323,7 @@ pub fn create_local(
     mtime: Option<i64>,
     cancelled: &AtomicBool,
 ) -> io::Result<()> {
-    write_local(path, source, mtime, false, cancelled)
+    write_local(path, source, mtime, false, cancelled, &|_| {})
 }
 
 /// Like [`create_local`], but a file already at `path` is replaced (at
@@ -300,15 +334,18 @@ pub fn replace_local(
     mtime: Option<i64>,
     cancelled: &AtomicBool,
 ) -> io::Result<()> {
-    write_local(path, source, mtime, true, cancelled)
+    write_local(path, source, mtime, true, cancelled, &|_| {})
 }
 
-fn write_local(
+/// [`replace_local`] with `replace`, else [`create_local`]; tells how many
+/// bytes are written.
+pub fn write_local(
     path: &Path,
     source: &mut dyn ByteSource,
     mtime: Option<i64>,
     replace: bool,
     cancelled: &AtomicBool,
+    written: &dyn Fn(u64),
 ) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Destination has no parent"))?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
@@ -325,6 +362,7 @@ fn write_local(
         }
         staged.write_all(&buffer[..count])?;
         offset += count as u64;
+        written(offset);
     }
     if cancelled.load(Ordering::Acquire) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "Transfer cancelled"));

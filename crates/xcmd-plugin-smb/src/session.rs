@@ -204,6 +204,7 @@ impl Session for Smb {
                 }
                 writer.write_chunk(&buffer[..n]).await.map_err(|e| failure(e, "Uploading"))?;
                 sent += n as u64;
+                job.uploaded(sent);
             }
             Ok(())
         }

@@ -177,7 +177,7 @@ pub fn run() {
                     Err(error) => { writes.remove(&id); send_write_error(id, error); }
                 }
             }
-            Request::WriteCommit { id } => {
+            Request::WriteCommit { id, .. } => {
                 if let Some(write) = writes.remove(&id) {
                     spawn_job(&jobs, id, move |cancel| match write.commit(cancel) {
                         Ok(()) => send(&Response::Done { id, path: None, parent: None, name: None }),

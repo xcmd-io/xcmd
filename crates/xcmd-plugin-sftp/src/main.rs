@@ -8,7 +8,7 @@ use std::io::{self, BufRead, Write};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{mpsc, watch};
-use xcmd_protocol::{code, Choice, FormField, Request, Response};
+use xcmd_protocol::{code, Choice, FormField, Request, Response, UploadProgress};
 
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -57,6 +57,8 @@ struct Job {
     answers: mpsc::UnboundedReceiver<Answer>,
     q: u64,
     commands: Option<mpsc::Receiver<Request>>,
+    /// Of a write xcmd wants to hear about.
+    upload: Option<UploadProgress>,
 }
 
 struct Running {
@@ -299,6 +301,7 @@ fn main() -> io::Result<()> {
                         answers: receiver,
                         q: 0,
                         commands: is_shell.then_some(command_receiver),
+                        upload: None,
                     };
                     // Dropping an in-flight mutation can hide its result. Network operations
                     // finish first; cancellation is checked between operations instead.

@@ -894,7 +894,9 @@ context menu for that item. Shift+click still selects a range.
   absolute. Folders that exist on both sides are merged, and a file that is
   there already is asked about as above; a file and a folder of the same name
   can only be skipped. On a plugin, a file is replaced only if it doesn't
-  change meanwhile. A failed or stopped folder copy may leave completed items
+  change meanwhile. Files for a server are first handed to its plugin (the
+  window says "Preparing"), and the bar then follows the upload.
+  A failed or stopped folder copy may leave completed items
   at the destination. Into an open archive, existing items are refused.
   Moves from local files (on Windows, Linux and macOS), writable archives and
   plugins supporting conditional source removal (S3, SFTP, FTP, WebDAV, SMB,

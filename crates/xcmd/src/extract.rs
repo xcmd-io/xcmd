@@ -7,6 +7,7 @@
 //! written when Stop was pressed never appears. What was finished stays.
 //! Files that are there already are asked about, as Copy does.
 
+use std::cell::Cell;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,8 +15,8 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use xcmd_core::clash::{Answer, Clashes, Placed};
-use xcmd_core::cross_transfer::{ensure_directory, list, set_folder_time, tree_with};
+use xcmd_core::clash::{Answer, Clashes, Placed, Step};
+use xcmd_core::cross_transfer::{ensure_directory, list, preparing, set_folder_time, tree_with};
 use xcmd_core::host::PluginHost;
 use xcmd_core::path;
 use xcmd_core::view::source::{ByteSource, LocalFile, PluginFile};
@@ -137,12 +138,12 @@ pub fn extract(request: &Extract, outcome: &Mutex<Outcome>, send: impl Fn(Respon
         }
     };
     let (mut done, mut total, mut bytes, mut total_bytes) = (0u64, 0u64, 0u64, 0u64);
-    let mut last_sent: Option<Instant> = None;
-    let progress = |done, total, bytes, total_bytes, current: String, skipped, last_sent: &mut Option<Instant>, now: bool| {
-        if !now && last_sent.is_some_and(|at: Instant| at.elapsed() < Duration::from_millis(100)) {
+    let last_sent = Cell::new(None::<Instant>);
+    let progress = |done, total, bytes, total_bytes, current: String, skipped, now: bool| {
+        if !now && last_sent.get().is_some_and(|at: Instant| at.elapsed() < Duration::from_millis(100)) {
             return;
         }
-        *last_sent = Some(Instant::now());
+        last_sent.set(Some(Instant::now()));
         send(Response::Progress {
             id: request.id,
             done,
@@ -159,7 +160,7 @@ pub fn extract(request: &Extract, outcome: &Mutex<Outcome>, send: impl Fn(Respon
     for (index, archive) in request.archives.iter().enumerate() {
         stopped(&request.cancelled)?;
         let name = path::file_name(archive, &request.source.info.sep);
-        progress(done, total, bytes, total_bytes, format!("Opening {name}"), skipped, &mut last_sent, true);
+        progress(done, total, bytes, total_bytes, format!("Opening {name}"), skipped, true);
         let host = Arc::new(open(&request.source, archive, &request.cancelled).map_err(|error| {
             if error.kind() == io::ErrorKind::Interrupted {
                 error
@@ -227,14 +228,25 @@ pub fn extract(request: &Extract, outcome: &Mutex<Outcome>, send: impl Fn(Respon
                     continue;
                 }
                 let current = format!("{name}: {inside}");
-                progress(done, total, bytes, total_bytes, current.clone(), skipped, &mut last_sent, false);
+                progress(done, total, bytes, total_bytes, current.clone(), skipped, false);
                 let src = ItemInfo { is_dir: false, size: entry.size, modified: entry.modified };
                 let mut open = || -> io::Result<Box<dyn ByteSource>> {
                     Ok(Box::new(PluginFile::open(host.clone(), entry.source.clone(), request.cancelled.clone())?))
                 };
-                // The question shows how far it is.
-                let asking = || progress(done, total, bytes, total_bytes, current.clone(), skipped, &mut None, true);
-                let size = match clashes.place(destination, &entry.destination, src, &mut open, &asking)? {
+                let written = Cell::new(0);
+                let tell = |step: Step| {
+                    if let Step::Written(part) = step {
+                        written.set(part.max(written.get()));
+                    }
+                    let current = match step {
+                        Step::Preparing(read) => preparing(&current, read, entry.size),
+                        _ => current.clone(),
+                    };
+                    let bytes = bytes.saturating_add(written.get()).min(total_bytes);
+                    // The question shows how far it is.
+                    progress(done, total, bytes, total_bytes, current, skipped, step == Step::Asking);
+                };
+                let size = match clashes.place(destination, &entry.destination, src, &mut open, &tell)? {
                     Placed::New(size) => {
                         update(&|o| o.files += 1);
                         size
@@ -260,7 +272,7 @@ pub fn extract(request: &Extract, outcome: &Mutex<Outcome>, send: impl Fn(Respon
         for (folder, modified) in folder_times.into_iter().rev() {
             set_folder_time(destination, &folder, modified, &request.cancelled)?;
         }
-        progress(done, total, bytes, total_bytes, format!("{name}: done"), skipped, &mut last_sent, true);
+        progress(done, total, bytes, total_bytes, format!("{name}: done"), skipped, true);
     }
     Ok(())
 }

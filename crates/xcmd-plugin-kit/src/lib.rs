@@ -19,7 +19,7 @@ use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, watch};
-use xcmd_protocol::{code, Choice, FormField, PluginInfo, Request, Response};
+use xcmd_protocol::{code, Choice, FormField, PluginInfo, Request, Response, UploadProgress};
 
 pub type Result<T> = std::result::Result<T, Failure>;
 
@@ -84,6 +84,8 @@ pub struct Job {
     q: u64,
     /// The requests sent to this session (`shell_input`, …), if it is one.
     pub commands: Option<mpsc::Receiver<Request>>,
+    /// Of a write xcmd wants to hear about.
+    upload: Option<UploadProgress>,
 }
 
 impl Job {
@@ -93,7 +95,15 @@ impl Job {
         let (cancel, cancelled) = watch::channel(false);
         let (answer, answers) = mpsc::unbounded_channel();
         let (command, commands) = mpsc::channel(64);
-        (Job { id, cancelled, answers, q: 0, commands: Some(commands) }, JobHandle { cancel, answer, command })
+        (Job { id, cancelled, answers, q: 0, commands: Some(commands), upload: None }, JobHandle { cancel, answer, command })
+    }
+
+    /// `bytes` of the file being written are sent (all told, not since the
+    /// last time); tells xcmd, if it wants to know.
+    pub fn uploaded(&self, bytes: u64) {
+        if let Some(progress) = self.upload.as_ref().and_then(|upload| upload.sent(bytes)) {
+            send(progress);
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -363,7 +373,7 @@ pub fn run<P: Plugin>(plugin: P) -> io::Result<()> {
                 let plugin = plugin.clone();
                 let finished = finished_tx.clone();
                 runtime.spawn(async move {
-                    let job = Job { id, cancelled: cancellation, answers: receiver, q: 0, commands: command_receiver };
+                    let job = Job { id, cancelled: cancellation, answers: receiver, q: 0, commands: command_receiver, upload: None };
                     if let Err(error) = plugin.handle(request, job).await {
                         send(error.response(id));
                     }

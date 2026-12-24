@@ -616,7 +616,7 @@ fn staged_writes_are_conditional_and_reject_invalid_sequences() {
         collect(&host, target, None)
     };
     let commit = |target| {
-        host.send(&Request::WriteCommit { id: target }).unwrap();
+        host.send(&Request::WriteCommit { id: target, progress: false }).unwrap();
         collect(&host, target, None)
     };
     let abort = |target| {
@@ -698,8 +698,12 @@ fn staged_writes_use_conditional_multipart_completion() {
         host.send(&Request::WriteChunk { id: transaction, offset, data: STANDARD.encode(bytes) }).unwrap();
         assert!(matches!(collect(&host, transaction, None).last(), Some(Response::WriteReady { offset: actual, .. }) if *actual == offset + bytes.len() as u64));
     }
-    host.send(&Request::WriteCommit { id: transaction }).unwrap();
-    success(&collect(&host, transaction, None));
+    host.send(&Request::WriteCommit { id: transaction, progress: true }).unwrap();
+    let committed = collect(&host, transaction, None);
+    success(&committed);
+    // Told how much was uploaded, after its first part of 16 MiB.
+    let told = |r: &Response| matches!(r, Response::Progress { bytes, total_bytes: Some(total), .. } if *bytes == 16 << 20 && *total == size as u64);
+    assert!(committed.iter().any(told), "{committed:?}");
     assert_eq!(
         s3.store.lock().unwrap().get("large.zip").unwrap(),
         &contents

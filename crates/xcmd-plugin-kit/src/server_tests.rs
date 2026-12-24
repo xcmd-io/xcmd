@@ -79,7 +79,8 @@ impl Session for Mem {
             Ok((meta, bytes[start..end].to_vec()))
         })
     }
-    async fn write(&self, path: &str, file: std::fs::File, size: u64, expect: &Expect, mtime: Option<i64>, _: &Job) -> Result<()> {
+    async fn write(&self, path: &str, file: std::fs::File, size: u64, expect: &Expect, mtime: Option<i64>, job: &Job) -> Result<()> {
+        job.uploaded(size);
         let bytes = read_all(file)?;
         assert_eq!(bytes.len() as u64, size);
         disk(|d| {
@@ -243,7 +244,7 @@ fn put(plugin: &Arc<Remote<Memory>>, id: u64, path: &str, bytes: &[u8], revision
     if !bytes.is_empty() {
         all.extend(ask(plugin, Request::WriteChunk { id, offset: 0, data: b64 }, &[]));
     }
-    all.extend(ask(plugin, Request::WriteCommit { id }, &[]));
+    all.extend(ask(plugin, Request::WriteCommit { id, progress: false }, &[]));
     all
 }
 
@@ -286,6 +287,16 @@ fn files_are_written_read_and_replaced_only_at_their_revision() {
     assert_ne!(now, revision);
     let stale = ask(&plugin, Request::Read { id: 9, path: "/files/home/a.txt".into(), offset: 0, length: 3, revision: Some(revision) }, &[]);
     assert_eq!(error(&stale).as_deref(), Some(CHANGED));
+    // How far the upload is, only if xcmd asks.
+    for progress in [false, true] {
+        let revision = read(&plugin, "/files/home/a.txt", None).1;
+        ask(&plugin, Request::WriteBegin { id: 17, path: "/files/home/a.txt".into(), size: 3, revision: Some(revision), mtime: None }, &[]);
+        ask(&plugin, Request::WriteChunk { id: 17, offset: 0, data: "dHdv".into() }, &[]);
+        let told = ask(&plugin, Request::WriteCommit { id: 17, progress }, &[]);
+        assert_eq!(told.iter().any(|r| matches!(r, Response::Progress { bytes: 3, total_bytes: Some(3), .. })), progress, "{told:?}");
+        assert!(matches!(told.last(), Some(Response::Done { .. })));
+    }
+    let now = read(&plugin, "/files/home/a.txt", None).1;
     // Removed (the end of a move elsewhere) only at its revision.
     let remove = |revision: &str| Request::RemoveIfRevision { id: 16, path: "/files/home/a.txt".into(), revision: revision.into() };
     assert_eq!(error(&ask(&plugin, remove("old"), &[])).as_deref(), Some(CHANGED));
@@ -297,7 +308,7 @@ fn files_are_written_read_and_replaced_only_at_their_revision() {
     ask(&plugin, Request::WriteBegin { id: 15, path: "/files/home/b".into(), size: 4, revision: None, mtime: None }, &[]);
     let wrong = ask(&plugin, Request::WriteChunk { id: 15, offset: 2, data: "YWI=".into() }, &[]);
     assert_eq!(error(&wrong).as_deref(), Some(code::INVALID_PATH));
-    assert_eq!(error(&ask(&plugin, Request::WriteCommit { id: 15 }, &[])).as_deref(), Some(code::NOT_FOUND));
+    assert_eq!(error(&ask(&plugin, Request::WriteCommit { id: 15, progress: false }, &[])).as_deref(), Some(code::NOT_FOUND));
 }
 
 #[test]
