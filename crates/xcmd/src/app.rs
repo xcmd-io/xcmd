@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -550,6 +550,9 @@ struct OpenOp {
     /// plugins, Extract); None: to the plugin.
     answers: Option<Sender<xcmd_core::clash::Answer>>,
     cross_move_source: Option<Arc<PluginHost>>,
+    /// The items of such a move that were copied whole, which alone leave
+    /// the archive; None: all of them.
+    cross_move_complete: Option<Arc<Mutex<Vec<String>>>>,
     cross_move_copied: bool,
     sep: String,
     dir: String,

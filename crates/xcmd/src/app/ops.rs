@@ -58,7 +58,7 @@ impl XcmdApp {
         let win = self.new_window(ctx, title);
         let folders: Vec<String> = targets.iter().filter(|(_, d)| *d).map(|(n, _)| n.clone()).collect();
         let groups = op_groups(&dir, &names, &folders, &sep);
-        self.ops.push(OpenOp { uid, plugin, destination_plugin: plugin, cross_cancel: None, answers: None, cross_move_source: None, cross_move_copied: false, sep, dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new(), groups, group: 0, whole: None, group_folder: None });
+        self.ops.push(OpenOp { uid, plugin, destination_plugin: plugin, cross_cancel: None, answers: None, cross_move_source: None, cross_move_complete: None, cross_move_copied: false, sep, dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new(), groups, group: 0, whole: None, group_folder: None });
     }
 
     /// F5 (Copy), F6 (Move): the selection, or else the item under the
@@ -161,7 +161,7 @@ impl XcmdApp {
         let win = self.new_window(ctx, title).with_width(TRANSFER_WIDTH);
         let folders: Vec<String> = targets.iter().filter(|(_, d)| *d).map(|(n, _)| n.clone()).collect();
         let groups = op_groups(&dir, &names, &folders, sep);
-        self.ops.push(OpenOp { uid, plugin, destination_plugin, cross_cancel: None, answers: None, cross_move_source: None, cross_move_copied: false, sep: sep.to_owned(), dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new(), groups, group: 0, whole: None, group_folder: None });
+        self.ops.push(OpenOp { uid, plugin, destination_plugin, cross_cancel: None, answers: None, cross_move_source: None, cross_move_complete: None, cross_move_copied: false, sep: sep.to_owned(), dir, names, folders, dlg, win, req: None, started: Instant::now(), arrived: Vec::new(), groups, group: 0, whole: None, group_folder: None });
     }
 
     /// Draws the Delete dialogs and acts on what was done in them.
@@ -443,6 +443,7 @@ impl XcmdApp {
                 Ok(id) => {
                     let o = &mut self.ops[k];
                     o.cross_move_source = if moving && self.mount_parents[source_plugin].is_some() { move_source } else { None };
+                    o.cross_move_complete = None;
                     o.cross_move_copied = false;
                     o.req = Some(id);
                     o.started = Instant::now();
@@ -533,18 +534,21 @@ impl XcmdApp {
                     let deferred_move = o.cross_move_source.is_some();
                     let cancelled = Arc::new(AtomicBool::new(false));
                     let worker_cancelled = cancelled.clone();
-                    // A copy asks about what is there; a move refuses it.
                     let (answers_tx, answers) = std::sync::mpsc::channel();
-                    let asks = !moving;
+                    let complete = Arc::new(Mutex::new(Vec::new()));
+                    o.cross_move_complete = deferred_move.then(|| complete.clone());
                     let tx = self.transfer_tx.clone();
                     let waker = self.waker.clone();
                     let spawn = thread::Builder::new().name("xcmd-cross-transfer".into()).spawn(move || {
                         crate::cross_transfer::copy(crate::cross_transfer::Copy {
                             id, source, destination, dir: &path, dst: &dst, names: &names, folders: &folders,
-                            rename_to: rename_to.as_deref(), moving: moving && !deferred_move, answers: asks.then_some(&answers), cancelled: worker_cancelled,
+                            rename_to: rename_to.as_deref(), moving: moving && !deferred_move, answers: &answers, cancelled: worker_cancelled,
                         }, |response| {
                             // Archive moves report items only after committing source removal.
-                            if deferred_move && matches!(response, Response::Item { .. }) { return; }
+                            if let (true, Response::Item { name, .. }) = (deferred_move, &response) {
+                                if let Ok(mut complete) = complete.lock() { complete.push(name.clone()); }
+                                return;
+                            }
                             if tx.send(response).is_ok() { waker(); }
                         });
                     });
@@ -553,7 +557,7 @@ impl XcmdApp {
                         return;
                     }
                     o.cross_cancel = Some(cancelled);
-                    o.answers = asks.then_some(answers_tx);
+                    o.answers = Some(answers_tx);
                     o.req = Some(id);
                     o.started = Instant::now();
                     o.arrived.clear();
@@ -704,6 +708,18 @@ impl XcmdApp {
         let dst = to.or_else(|| o.dlg.dest.as_ref().map(|d| d.dir.trim().to_owned())).unwrap_or_default();
         let past = op.past();
         let same_dir = dst == dir;
+        // A move between plugins leaves an item whole at the source if
+        // anything in it was skipped.
+        let between_plugins = o.plugin != o.destination_plugin;
+        let stay = if op == Op::Move && between_plugins {
+            match &names.iter().filter(|name| !arrived.contains(name)).collect::<Vec<_>>()[..] {
+                [] => String::new(),
+                [one] => format!("; “{one}” stays"),
+                more => format!("; {} stay", fmt::plural(more.len(), "item", "items")),
+            }
+        } else {
+            String::new()
+        };
         // Show what arrived: re-read the destination wherever it is shown,
         // with the cursor on the item if it was one.
         if !dst.is_empty() || self.hosts[o.destination_plugin].as_ref().is_some_and(|h| !h.info.local && h.info.home.is_empty()) {
@@ -742,6 +758,10 @@ impl XcmdApp {
                     ([name], [new]) if new != name && op == Op::Move && same_dir => format!("Renamed “{name}” to “{new}”"),
                     ([name], [new]) if new != name => format!("{} “{name}” as “{new}”", op.verb_past()),
                     ([name], [_]) => format!("{} “{name}”", op.verb_past()),
+                    ([name], _) if is_dir && !stay.is_empty() => format!(
+                        "“{name}” stays: {} in it skipped, the rest copied",
+                        fmt::plural(skipped as usize, "item", "items")
+                    ),
                     ([name], _) if is_dir => format!(
                         "“{name}” was not {past} completely: {} skipped",
                         fmt::plural(skipped as usize, "item", "items")
@@ -749,7 +769,7 @@ impl XcmdApp {
                     ([name], _) => format!("“{name}” was skipped"),
                     (_, a) if a.len() == n => format!("{}: {}", op.verb_past(), fmt::plural(n, "item", "items")),
                     (_, a) => format!(
-                        "{}: {} of {}; {} skipped",
+                        "{}: {} of {}; {} skipped{stay}",
                         op.verb_past(),
                         a.len(),
                         fmt::plural(n, "item", "items"),
@@ -758,8 +778,17 @@ impl XcmdApp {
                 });
             }
             Some((code, _)) if code.as_deref() == Some(code::CANCELLED) => {
+                let first_group = self.ops[k].group == 0;
                 self.ops.remove(k);
-                self.toast(format!("Stopped. {} {past} before that.", fmt::plural(done as usize, "item was", "items were")));
+                let count = fmt::plural(done as usize, "item was", "items were");
+                self.toast(if op != Op::Move || !between_plugins {
+                    format!("Stopped. {count} {past} before that.")
+                } else if first_group {
+                    // The originals go last.
+                    format!("Stopped. {count} copied before that; the originals stay.")
+                } else {
+                    "Stopped.".to_owned()
+                });
             }
             Some((_, message)) => {
                 // Refused before starting (no such folder…): back to the form.

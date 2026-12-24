@@ -82,8 +82,18 @@ impl XcmdApp {
         let stopped = cancelled || o.cross_cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire));
         let same_snapshot = self.hosts[plugin].as_ref().is_some_and(|host| Arc::ptr_eq(host, &source));
         let rename = o.dlg.dest.as_ref().and_then(|dest| dest.name.clone());
-        let items: Vec<_> = o.names.iter().map(|name| (name.clone(), Some(rename.clone().unwrap_or_else(|| name.clone())))).collect();
-        let paths = o.names.iter().map(|name| path::join(&dir, name, "/").trim_start_matches('/').to_owned()).collect();
+        let names = match &o.cross_move_complete {
+            Some(complete) => complete.lock().map(|names| names.clone()).unwrap_or_default(),
+            None => o.names.clone(),
+        };
+        let items: Vec<_> = names.iter().map(|name| (name.clone(), Some(rename.clone().unwrap_or_else(|| name.clone())))).collect();
+        let paths: Vec<_> = names.iter().map(|name| path::join(&dir, name, "/").trim_start_matches('/').to_owned()).collect();
+        // Nothing was copied whole: the archive stays as it is.
+        if paths.is_empty() && !stopped {
+            self.ops[k].cross_move_source = None;
+            self.handle_response(Response::Done { id, path: destination, parent: None, name: None });
+            return;
+        }
         self.ops[k].cross_move_copied = true;
         if stopped || !same_snapshot {
             let reason = if stopped { "Move stopped" } else { "Source archive changed during the copy" };

@@ -1943,7 +1943,9 @@ fn conditional_cross_plugin_folder_moves_copy_before_removing() {
         let destination = temp.path().join("destination");
         std::fs::create_dir(&destination).unwrap();
         if blocked {
+            // The file is there already, and skipped below.
             std::fs::create_dir(destination.join("folder")).unwrap();
+            std::fs::write(destination.join("folder").join("notes.txt"), b"mine").unwrap();
         }
         let mut command = Command::new(std::env::current_exe().unwrap());
         command.args(["--exact", "app::key_tests::plugin_fixture", "--nocapture"]);
@@ -1953,6 +1955,8 @@ fn conditional_cross_plugin_folder_moves_copy_before_removing() {
         let destination_host = Arc::new(fixture_host("local"));
         let names = vec!["folder".to_owned()];
         let responses = std::cell::RefCell::new(Vec::new());
+        let (answer, answers) = std::sync::mpsc::channel();
+        answer.send((1, "skip".to_owned(), false)).unwrap();
         crate::cross_transfer::copy(crate::cross_transfer::Copy {
             id: 100,
             source,
@@ -1963,12 +1967,15 @@ fn conditional_cross_plugin_folder_moves_copy_before_removing() {
             folders: &names,
             rename_to: None,
             moving: true,
-            answers: None,
+            answers: &answers,
             cancelled: Arc::new(AtomicBool::new(false)),
         }, |response| responses.borrow_mut().push(response));
         let responses = responses.into_inner();
         if blocked {
-            assert!(matches!(responses.last(), Some(Response::Error { .. })));
+            // The folder stays whole at the source, and isn't reported.
+            assert!(matches!(responses.last(), Some(Response::Done { .. })));
+            assert!(!responses.iter().any(|r| matches!(r, Response::Item { .. })));
+            assert_eq!(std::fs::read(destination.join("folder").join("notes.txt")).unwrap(), b"mine");
             assert!(!log.exists());
             continue;
         }
@@ -4449,17 +4456,23 @@ fn moves_a_zip_folder_to_local_only_after_the_copy_completes() {
     let panel = app.panel_mut(0);
     panel.cursor = panel.listing.position_of("folder").unwrap() + usize::from(panel.has_up());
     app.active = 0;
+    // Something in it is there already and skipped: the archive stays as it
+    // is.
     std::fs::create_dir(destination.join("folder")).unwrap();
+    std::fs::write(destination.join("folder").join("data.txt"), b"mine").unwrap();
     app.start_transfer(&ctx, Op::Move, false);
     assert_eq!(app.ops.len(), 1);
     app.op_action(0, OpAction::Start);
+    answer_question(&mut app, "skip");
     finish_requests(&mut app);
-    assert!(app.ops[0].dlg.dest.as_ref().unwrap().error.is_some());
+    assert!(app.ops.is_empty());
+    assert_eq!(app.toast.as_ref().unwrap().0, "“folder” stays: 1 item in it skipped, the rest copied");
     assert_eq!(std::fs::read(&archive).unwrap(), original);
-    app.op_action(0, OpAction::Close);
-    std::fs::remove_dir(destination.join("folder")).unwrap();
+    assert_eq!(std::fs::read(destination.join("folder").join("data.txt")).unwrap(), b"mine");
+    // Overwritten: moved.
     app.start_transfer(&ctx, Op::Move, false);
     app.op_action(0, OpAction::Start);
+    answer_question(&mut app, "overwrite");
     finish_requests(&mut app);
     assert!(app.ops.is_empty());
     assert_eq!(std::fs::read(destination.join("folder").join("data.txt")).unwrap(), b"data");
@@ -4467,6 +4480,38 @@ fn moves_a_zip_folder_to_local_only_after_the_copy_completes() {
     let updated = xcmd_plugin_zip::open(std::fs::File::open(&archive).unwrap()).unwrap();
     assert!(!updated.entries().any(|entry| entry.path == "folder"));
     assert_no_move_or_archive_staging(dir.path());
+}
+
+#[test]
+fn a_move_out_of_a_zip_removes_only_what_was_copied_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("archive.zip");
+    std::fs::write(&archive, zip_data(&[("docs/a.txt", b"a"), ("docs/b.txt", b"b"), ("top.txt", b"top")])).unwrap();
+    let destination = dir.path().join("destination");
+    std::fs::create_dir_all(destination.join("docs")).unwrap();
+    std::fs::write(destination.join("docs").join("a.txt"), b"mine").unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    let parent = dir.path().to_str().unwrap().to_owned();
+    app.navigate(0, parent.clone(), None);
+    app.navigate(1, destination.to_str().unwrap().to_owned(), None);
+    finish_requests(&mut app);
+    app.enter_container_with_command(0, archive.to_str().unwrap().into(), parent, "archive.zip".into(), container_provider("archive.zip").unwrap(), zip_fixture_command());
+    finish_mount(&mut app);
+    app.panel_mut(0).selected = ["docs", "top.txt"].map(String::from).into();
+    app.active = 0;
+    app.start_transfer(&ctx, Op::Move, false);
+    app.op_action(0, OpAction::Start);
+    answer_question(&mut app, "skip");
+    finish_requests(&mut app);
+    assert_eq!(app.toast.as_ref().unwrap().0, "Moved: 1 of 2 items; 1 item skipped; “docs” stays");
+    let left = xcmd_plugin_zip::open(std::fs::File::open(&archive).unwrap()).unwrap();
+    let mut left: Vec<_> = left.entries().filter(|entry| !entry.directory).map(|entry| entry.path.to_string()).collect();
+    left.sort();
+    assert_eq!(left, ["docs/a.txt", "docs/b.txt"], "docs stays whole");
+    assert_eq!(std::fs::read(destination.join("top.txt")).unwrap(), b"top");
+    assert_eq!(std::fs::read(destination.join("docs").join("a.txt")).unwrap(), b"mine");
 }
 
 #[test]

@@ -27,6 +27,11 @@ impl LocalMove {
         });
     }
 
+    /// Leaves item `path` where it is: it wasn't copied whole.
+    pub fn leave(&mut self, path: &Path) {
+        self.roots.retain(|root| root.path != path);
+    }
+
     /// Adds `path`, copied as `snapshot` (None: a folder), to the root it is
     /// in.
     pub fn add(&mut self, path: &Path, snapshot: Option<File>) -> io::Result<()> {

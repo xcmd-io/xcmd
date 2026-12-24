@@ -542,12 +542,15 @@ fn cross_plugin_folders_copy_and_move_with_worker_forms_and_questions() {
     std::fs::remove_file(remote.path().join("folder").join("other.txt")).unwrap();
     xcmd_core::transfer::set_local_mtime(&remote.path().join("folder"), FOLDER_TIME).unwrap();
 
-    // A move still refuses what is there.
+    // A move asks too; what is skipped stays.
     select(&mut app, 0, "folder");
     key(&mut app, KeyCode::F(6), KeyModifiers::NONE);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    wait_for(&mut app, |app| app.forms.front().is_some_and(|form| form.title == "notes.txt"));
+    let form = app.forms.front_mut().unwrap();
+    form.focus = form.choices.iter().position(|c| c.key == "skip").unwrap();
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     idle(&mut app);
-    assert!(app.message.contains("exists"), "{}", app.message);
     assert!(local.path().join("folder").join("notes.txt").is_file());
 
     panel_path(&mut app, 0, 0, local.path().to_str().unwrap());
@@ -700,7 +703,7 @@ fn copy_answering(
             folders: &folders,
             rename_to: None,
             moving,
-            answers: Some(&rx),
+            answers: &rx,
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         },
         |response| sent.borrow_mut().push(response),
@@ -821,6 +824,66 @@ fn moves_several_items_between_plugins() {
     }
 }
 
+/// Whatever is skipped, its original is never removed, and neither is
+/// anything else in the item it is in.
+#[test]
+fn moves_leave_items_with_something_skipped_whole() {
+    let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let local = Arc::new(local_host(here.path()));
+    let remote = Arc::new(remote_host(there.path(), false, false));
+    let here_path = here.path().to_str().unwrap();
+    let sides = [((&local, here_path), (&remote, "/"), &here, &there), ((&remote, "/"), (&local, here_path), &there, &here)];
+    let files = |root: &Path| {
+        let mut found = Vec::new();
+        let mut folders = vec![root.to_owned()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.file_name().unwrap() != "begin.log" {
+                    let name = path.strip_prefix(root).unwrap().components().map(|c| c.as_os_str().to_str().unwrap()).collect::<Vec<_>>().join("/");
+                    found.push(format!("{name}={}", std::fs::read_to_string(&path).unwrap()));
+                }
+            }
+        }
+        found.sort();
+        found
+    };
+    for (from, to, source, destination) in sides {
+        for root in [source.path(), destination.path()] {
+            for entry in std::fs::read_dir(root).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }.unwrap();
+            }
+        }
+        for (root, name, text) in [
+            (source, "docs/sub/a.txt", "a"), (source, "docs/b.txt", "b"), (source, "more/c.txt", "c"), (source, "top.txt", "top"),
+            (destination, "docs/sub/a.txt", "there"), (destination, "more/c.txt", "there"),
+        ] {
+            let path = remote_path(root.path(), name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        // docs/sub/a.txt is skipped, more/c.txt overwritten.
+        let sent = copy_answering(from, to, &[("docs", true), ("more", true), ("top.txt", false)], &[("skip", false), ("overwrite", false)], true);
+        assert!(matches!(sent.last(), Some(Response::Done { .. })), "{:?}", sent.last());
+        let moved: Vec<&str> = sent.iter().filter_map(|r| if let Response::Item { name, .. } = r { Some(name.as_str()) } else { None }).collect();
+        assert_eq!(moved, ["more", "top.txt"]);
+        assert_eq!(files(source.path()), ["docs/b.txt=b", "docs/sub/a.txt=a"], "docs stays whole");
+        assert_eq!(files(destination.path()), ["docs/b.txt=b", "docs/sub/a.txt=there", "more/c.txt=c", "top.txt=top"]);
+
+        // Everything skipped, or stopped at the question: all stays.
+        for answers in [&[("skip", true)][..], &[]] {
+            let before = (files(source.path()), files(destination.path()));
+            let sent = copy_answering(from, to, &[("docs", true)], answers, true);
+            assert!(!sent.iter().any(|r| matches!(r, Response::Item { .. })));
+            assert_eq!(files(source.path()), before.0);
+            assert_eq!(files(destination.path()).iter().find(|f| f.contains("a.txt")).unwrap(), "docs/sub/a.txt=there");
+        }
+    }
+}
+
 #[test]
 fn remote_moves_without_conditional_removal_fail_before_copying() {
     let remote = tempfile::tempdir().unwrap();
@@ -844,7 +907,7 @@ fn remote_moves_without_conditional_removal_fail_before_copying() {
             folders: &[],
             rename_to: None,
             moving: true,
-            answers: None,
+            answers: &std::sync::mpsc::channel().1,
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         },
         |response| *result.borrow_mut() = Some(response),

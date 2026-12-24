@@ -504,6 +504,7 @@ impl XcmdApp {
             cross_cancel: None,
             answers: None,
             cross_move_source: None,
+            cross_move_complete: None,
             cross_move_copied: false,
             sep,
             dir,

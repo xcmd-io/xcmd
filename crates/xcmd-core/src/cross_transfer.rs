@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::clash::{write_file, Answer, Clashes, Placed};
+use crate::clash::{Answer, Clashes, Placed};
 use crate::host::PluginHost;
 use crate::path;
 use crate::view::source::{ByteSource, LocalFile, PluginFile};
@@ -24,9 +24,9 @@ pub struct Copy<'a> {
     pub folders: &'a [String],
     pub rename_to: Option<&'a str>,
     pub moving: bool,
-    /// The answers to questions about items that are there already: folders
-    /// are merged and files asked about. None: any such item is an error.
-    pub answers: Option<&'a Receiver<Answer>>,
+    /// The answers to questions about files that are there already (folders
+    /// are merged).
+    pub answers: &'a Receiver<Answer>,
     pub cancelled: Arc<AtomicBool>,
 }
 
@@ -505,9 +505,13 @@ pub fn copy(request: Copy<'_>, send: impl Fn(Response)) {
         };
         let mut last_sent: Option<Instant> = None;
         let mut removals = Vec::new();
-        let mut clashes = request.answers.map(|answers| Clashes::new(request.id, answers, &request.cancelled, &send));
+        let mut clashes = Clashes::new(request.id, request.answers, &request.cancelled, &send);
+        // Copied whole: only these leave the source of a move.
+        let mut complete = Vec::new();
         for (name, target, entries) in items {
             let skipped_before = skipped;
+            let removals_before = removals.len();
+            let root = entries[0].source.clone();
             // Folder times are set once everything in them is written.
             let mut folder_times = Vec::new();
             // A folder left out: all it holds is, too.
@@ -536,29 +540,20 @@ pub fn copy(request: Copy<'_>, send: impl Fn(Response)) {
                 };
                 let asking = || progress(done, bytes, skipped, &current);
                 if entry.directory {
-                    let created = match &mut clashes {
-                        None => {
-                            create_directory(&request.destination, &entry.destination, &request.cancelled)?;
-                            true
-                        }
-                        Some(clashes) => {
-                            match merge_directory(clashes, &request.destination, &entry.destination, src, &asking, &request.cancelled)? {
-                                Merged::Created => true,
-                                Merged::There => false,
-                                Merged::Skipped => {
-                                    skipped += 1;
-                                    done += 1;
-                                    left_out = Some(path::join(&entry.source, "", &request.source.info.sep));
-                                    continue;
-                                }
+                    let merged = merge_directory(&mut clashes, &request.destination, &entry.destination, src, &asking, &request.cancelled)?;
+                    done += 1;
+                    match merged {
+                        Merged::Created => {
+                            partially_written = true;
+                            if let Some(modified) = entry.modified {
+                                folder_times.push((entry.destination.clone(), modified));
                             }
                         }
-                    };
-                    done += 1;
-                    if created {
-                        partially_written = true;
-                        if let Some(modified) = entry.modified {
-                            folder_times.push((entry.destination.clone(), modified));
+                        Merged::There => {}
+                        Merged::Skipped => {
+                            skipped += 1;
+                            left_out = Some(path::join(&entry.source, "", &request.source.info.sep));
+                            continue;
                         }
                     }
                     if conditional_move {
@@ -568,14 +563,13 @@ pub fn copy(request: Copy<'_>, send: impl Fn(Response)) {
                     }
                     continue;
                 }
-                // (Kept until the file is written.)
+                // What was read, for removing the source only if it is still
+                // that. (Opened again after a clash: the last one counts.)
                 let mut snapshot = None;
+                let mut revision = None;
                 let mut open = || -> io::Result<Box<dyn ByteSource>> {
                     if request.source.info.local {
                         let taken = crate::mount::local_snapshot(Path::new(&entry.source), &request.cancelled)?;
-                        if let Some(local) = &mut local_move {
-                            local.add(Path::new(&entry.source), Some(taken.reopen()?))?;
-                        }
                         let file = LocalFile::open(taken.path())?;
                         snapshot = Some(taken);
                         return Ok(Box::new(file));
@@ -585,26 +579,18 @@ pub fn copy(request: Copy<'_>, send: impl Fn(Response)) {
                         entry.source.clone(),
                         request.cancelled.clone(),
                     )?;
-                    if conditional_move {
-                        removals.push(Removal::File {
-                            path: entry.source.clone(),
-                            revision: file.revision().to_owned(),
-                        });
-                    }
+                    revision = Some(file.revision().to_owned());
                     Ok(Box::new(file))
                 };
-                let placed = match &mut clashes {
-                    Some(clashes) => clashes.place(&request.destination, &entry.destination, src, &mut open, &asking)?,
-                    None => {
-                        let mut source = open()?;
-                        write_file(&request.destination, &entry.destination, source.as_mut(), entry.modified, false, &request.cancelled)?;
-                        Placed::New(source.len())
-                    }
-                };
-                drop(snapshot);
-                match placed {
+                match clashes.place(&request.destination, &entry.destination, src, &mut open, &asking)? {
                     Placed::New(written) | Placed::Replaced(written) => {
                         partially_written = true;
+                        if let (Some(local), Some(snapshot)) = (&mut local_move, &snapshot) {
+                            local.add(Path::new(&entry.source), Some(snapshot.reopen()?))?;
+                        }
+                        if let (true, Some(revision)) = (conditional_move, revision) {
+                            removals.push(Removal::File { path: entry.source.clone(), revision });
+                        }
                         // (Never past a total that lacks a size.)
                         bytes = bytes.saturating_add(written).min(total_bytes);
                     }
@@ -619,8 +605,16 @@ pub fn copy(request: Copy<'_>, send: impl Fn(Response)) {
             for (folder, modified) in folder_times.into_iter().rev() {
                 set_folder_time(&request.destination, &folder, modified, &request.cancelled)?;
             }
-            // An item with something left out isn't reported as done.
-            if !request.moving && skipped == skipped_before {
+            // An item with something left out isn't reported as done, and
+            // stays whole at the source.
+            if skipped > skipped_before {
+                removals.truncate(removals_before);
+                if let Some(local) = &mut local_move {
+                    local.leave(Path::new(&root));
+                }
+            } else if request.moving {
+                complete.push((name, target));
+            } else {
                 send(Response::Item {
                     id: request.id,
                     name: name.clone(),
@@ -629,7 +623,7 @@ pub fn copy(request: Copy<'_>, send: impl Fn(Response)) {
             }
             progress(done, bytes, skipped, name);
         }
-        if conditional_move || local_move.is_some() {
+        if !complete.is_empty() {
             if let Some(local) = local_move {
                 local.remove(&request.cancelled).map_err(|error| {
                     io::Error::other(format!("{error}; copied items remain at the destination"))
@@ -638,11 +632,11 @@ pub fn copy(request: Copy<'_>, send: impl Fn(Response)) {
                 remove_copied(&request.source, removals, &request.cancelled)
                     .map_err(|error| io::Error::other(format!("{error}; copied items remain at the destination and source removal may be partial")))?;
             }
-            for name in request.names {
+            for (name, target) in complete {
                 send(Response::Item {
                     id: request.id,
                     name: name.clone(),
-                    to: Some(request.rename_to.unwrap_or(name).to_owned()),
+                    to: Some(target.to_owned()),
                 });
             }
         }
@@ -658,8 +652,8 @@ pub fn copy(request: Copy<'_>, send: impl Fn(Response)) {
         Err(error) => Response::Error {
             id: request.id,
             code: match error.kind() {
-                // Stopping a copy is no failure: what was copied stays.
-                io::ErrorKind::Interrupted if partially_written && request.answers.is_none() => None,
+                // Stopped while copying: no failure, what was copied stays
+                // (and so do a move's originals).
                 io::ErrorKind::Interrupted => Some(code::CANCELLED.into()),
                 io::ErrorKind::AlreadyExists => Some(code::EXISTS.into()),
                 io::ErrorKind::NotFound => Some(code::NOT_FOUND.into()),

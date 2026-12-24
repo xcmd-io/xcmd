@@ -895,12 +895,12 @@ context menu for that item. Shift+click still selects a range.
   there already is asked about as above; a file and a folder of the same name
   can only be skipped. On a plugin, a file is replaced only if it doesn't
   change meanwhile. A failed or stopped folder copy may leave completed items
-  at the destination. Into an open archive, and in moves, existing items are
-  refused. Moves from local files
+  at the destination. Into an open archive, existing items are refused. Moves from local files
   (on Windows, Linux and macOS), writable ZIPs and plugins supporting
   conditional source removal (such as S3) copy first and then remove the
   source; if removal fails, the copies remain and source removal may be
   partial. Local-source moves check the copied sources before removing them.
+  An item in which anything was skipped stays whole at the source.
   If a source change is detected, the move reports an error. Temporary staged sources
   are normally removed or restored; if restoration fails, their paths are
   reported for recovery. Other cross-plugin moves, symbolic links,
@@ -1625,8 +1625,8 @@ Cancel focused. Plugin questions and authentication forms appear as dialogs;
 Enter overwrites in a name clash and skips in the others. Progress and errors appear in the status row; Esc cancels a
 running operation, and quitting is blocked until its result arrives.
 Only one operation runs at a time, but browsing remains available.
-Copies between local, S3, and SFTP plugins merge folders and ask about
-existing files; moves refuse existing items. Symbolic links are not followed. Moves remove sources only after
+Copies and moves between local, S3, and SFTP plugins merge folders and ask
+about existing files. Symbolic links are not followed. Moves remove sources only after
 copying and verifying them; remote moves require revision-conditional
 removal support. Errors explicitly report partial copies or uncertain
 outcomes; cancellation does not roll back completed writes.
