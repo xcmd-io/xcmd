@@ -32,11 +32,20 @@ pub struct Endpoints {
 }
 
 /// The app registration the user made (or the build carries).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Client {
     pub id: String,
     /// Google's installed apps have one (not secret there).
     pub secret: Option<String>,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("id", &self.id)
+            .field("secret", &self.secret.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
 }
 
 /// Tokens from the token endpoint.
@@ -147,20 +156,25 @@ pub async fn sign_in(e: &Endpoints, client: &Client, job: &mut Job, open: impl F
             let redirect = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
             let url = authorize_url(e, client, Some(&redirect), &challenge, &state);
             let opened = open(&url);
-            let waiting = tokio::spawn(receive(listener, state));
+            let waiting = receive(listener, state);
+            tokio::pin!(waiting);
             let how = if opened { "Your browser opened the sign-in page." } else { "Open this address in your browser:" };
-            let answer = job
-                .form(&format!("Sign in to {}", e.name), format!("{how}\n{url}\n\nSign in there and allow Cross Commander, then choose Continue."), Vec::new(), vec![Choice::new("continue", "Continue")])
-                .await?;
-            if answer.choice != "continue" {
-                waiting.abort();
-                return Err(Failure::cancelled());
-            }
-            let code = match tokio::time::timeout(Duration::from_secs(5), waiting).await {
-                Ok(Ok(Ok(code))) => code,
-                Ok(Ok(Err(why))) => return Err(Failure::new(code::ACCESS_DENIED, format!("Not signed in: {why}"))),
-                _ => return Err(Failure::new(code::ACCESS_DENIED, "Not signed in: the browser didn't come back. Sign in, then choose Continue.")),
+            let title = format!("Sign in to {}", e.name);
+            let mut message = format!("{how}\n{url}\n\nSign in there and allow Cross Commander. This window closes when the browser returns.");
+            let code = loop {
+                tokio::select! {
+                    result = &mut waiting => {
+                        break result.map_err(|why| Failure::new(code::ACCESS_DENIED, format!("Not signed in: {why}")))?;
+                    }
+                    answer = job.form(&title, message.clone(), Vec::new(), vec![Choice::new("continue", "Continue")]) => {
+                        if answer?.choice != "continue" {
+                            return Err(Failure::cancelled());
+                        }
+                        message = format!("Still waiting for the browser. Finish signing in and allow Cross Commander.\n{url}");
+                    }
+                }
             };
+            job.check()?;
             exchange(e, client, &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", &redirect), ("code_verifier", &verifier)]).await
         }
         Redirect::Paste => {

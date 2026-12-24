@@ -2007,7 +2007,8 @@ Install the **OneDrive**, **Dropbox** or **Google Drive** package
 xcmd-plugin-cloud`. **New connection…** in a node of the drive menu asks
 only for a name; when the connection first opens, your browser opens the
 service's sign-in page. Sign in, allow Cross Commander, then choose
-**Continue** in xcmd (for Dropbox, paste the code its page shows). The
+**Continue** in xcmd for Dropbox, after pasting the code its page shows.
+OneDrive and Google Drive finish automatically when the browser returns. The
 lasting sign-in (a refresh token) goes to the OS credential store, so the
 next time connects at once; several connections can sign in to several
 accounts. Paths are `/connection/folder/file`.
@@ -2029,6 +2030,14 @@ client_id = "…"     # files.metadata.read, files.content.read and .write
 client_id = "…"     # client ID for a Desktop app
 client_secret = "…"
 ```
+
+For your own Google app, xcmd asks for the client secret when a connection
+needs it and saves it in plaintext in that connection's settings. A secret
+configured under `[plugin.gdrive]` is used with its client ID (or any
+client ID if no plugin-wide ID is set). Changing a connection's client ID
+discards its saved secret.
+To replace a connection's saved secret, remove its `client_secret` and
+`client_secret_id` from that connection in `settings.toml`; xcmd asks again.
 
 Files are read in ranges and written back only while they are as they
 were read: OneDrive compares eTags (`If-Match`), Dropbox uploads in

@@ -169,37 +169,77 @@ async fn tokens_are_refreshed_rotated_and_renewed_on_401() {
     assert!(*count.lock().unwrap() >= 2);
 }
 
+fn browser_returns(url: &str, delay: std::time::Duration) -> bool {
+    let find = |k: &str| url.split('&').find_map(|p| p.strip_prefix(&format!("{k}="))).map(|v| percent_encoding::percent_decode_str(v).decode_utf8_lossy().into_owned()).unwrap();
+    let (redirect, state) = (find("redirect_uri"), find("state"));
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        let address = redirect.trim_start_matches("http://");
+        let mut s = TcpStream::connect(address).unwrap();
+        for piece in ["GET /?code=good&state=".to_owned(), format!("{state} HTTP/1.1\r\n"), "Host: x\r\n\r\n".to_owned()] {
+            s.write_all(piece.as_bytes()).unwrap();
+            s.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let mut page = String::new();
+        let _ = s.read_to_string(&mut page);
+        assert!(page.contains("signed in"), "{page}");
+    });
+    true
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn signing_in_through_the_loopback_redirect() {
-    let count = Arc::new(Mutex::new(0));
-    let token = token_server(count);
+    let _lock = xcmd_plugin_kit::capture_lock();
+    let token = token_server(Arc::new(Mutex::new(0)));
+    let e = endpoints(&token);
+    let (mut job, _handle) = Job::detached(1);
+    let _sink = xcmd_plugin_kit::capture();
+    let open = |url: &str| browser_returns(url, std::time::Duration::ZERO);
+    let signing = tokio::spawn(async move { oauth::sign_in(&e, &Client { id: "test".into(), secret: None }, &mut job, open).await });
+    let tokens = tokio::time::timeout(std::time::Duration::from_secs(5), signing).await.unwrap().unwrap().unwrap();
+    assert_eq!(tokens.refresh.as_deref(), Some("r-new"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn continuing_before_browser_sign_in_keeps_waiting() {
+    let _lock = xcmd_plugin_kit::capture_lock();
+    let token = token_server(Arc::new(Mutex::new(0)));
     let e = endpoints(&token);
     let (mut job, handle) = Job::detached(1);
-    let _sink = xcmd_plugin_kit::capture();
-    // The "browser": follows the URL's redirect with a code.
-    let open = |url: &str| {
-        let find = |k: &str| url.split('&').find_map(|p| p.strip_prefix(&format!("{k}="))).map(|v| percent_encoding::percent_decode_str(v).decode_utf8_lossy().into_owned()).unwrap();
-        let (redirect, state) = (find("redirect_uri"), find("state"));
-        std::thread::spawn(move || {
-            let address = redirect.trim_start_matches("http://");
-            let mut s = TcpStream::connect(address).unwrap();
-            // In pieces, as a browser may send it.
-            for piece in ["GET /?code=good&state=".to_owned(), format!("{state} HTTP/1.1\r\n"), "Host: x\r\n\r\n".to_owned()] {
-                s.write_all(piece.as_bytes()).unwrap();
-                s.flush().unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            let mut page = String::new();
-            let _ = s.read_to_string(&mut page);
-            assert!(page.contains("signed in"), "{page}");
-        });
+    let sink = xcmd_plugin_kit::capture();
+    handle.answer(1, "continue", &[]);
+    let open = |url: &str| browser_returns(url, std::time::Duration::from_millis(5500));
+    let signing = tokio::spawn(async move { oauth::sign_in(&e, &Client { id: "test".into(), secret: None }, &mut job, open).await });
+    let tokens = tokio::time::timeout(std::time::Duration::from_secs(15), signing).await.unwrap().unwrap().unwrap();
+    assert_eq!(tokens.refresh.as_deref(), Some("r-new"));
+    assert!(sink.lock().unwrap().iter().any(|r| matches!(r, xcmd_protocol::Response::Form { message, .. } if message.contains("Still waiting"))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_for_browser_sign_in_can_be_cancelled() {
+    let _lock = xcmd_plugin_kit::capture_lock();
+    let e = endpoints("http://127.0.0.1:9");
+    let (mut job, handle) = Job::detached(1);
+    let sink = xcmd_plugin_kit::capture();
+    handle.answer(1, "continue", &[]);
+    let address = Arc::new(Mutex::new(String::new()));
+    let found = address.clone();
+    let open = move |url: &str| {
+        let redirect = url.split('&').find_map(|p| p.strip_prefix("redirect_uri=")).unwrap();
+        *found.lock().unwrap() = percent_encoding::percent_decode_str(redirect).decode_utf8_lossy().trim_start_matches("http://").to_owned();
         true
     };
     let signing = tokio::spawn(async move { oauth::sign_in(&e, &Client { id: "test".into(), secret: None }, &mut job, open).await });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    handle.answer(1, "continue", &[]);
-    let tokens = signing.await.unwrap().unwrap();
-    assert_eq!(tokens.refresh.as_deref(), Some("r-new"));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !sink.lock().unwrap().iter().any(|r| matches!(r, xcmd_protocol::Response::Form { message, .. } if message.contains("Still waiting"))) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    handle.cancel();
+    assert_eq!(signing.await.unwrap().unwrap_err().code, code::CANCELLED);
+    let address = address.lock().unwrap().clone();
+    assert!(tokio::net::TcpStream::connect(address).await.is_err(), "cancelled sign-in must close its listener");
 }
 
 /// Upload sessions: id → (the file's path, bytes so far, what else it has).
@@ -597,4 +637,99 @@ async fn google_drive() {
     let server = gdrive_server(files.clone());
     let session = crate::gdrive::GoogleDrive::with_base(api(&token).await, &format!("{server}/drive/v3"), &format!("{server}/upload/drive/v3"));
     common(&session, &files, true).await;
+}
+
+struct TestDrive;
+
+impl crate::Service for TestDrive {
+    const STORE: xcmd_plugin_kit::connections::Store = xcmd_plugin_kit::connections::Store { id: "testdrive", label: "Google Drive" };
+    const PROGRAM: &'static str = "test";
+    const PACKAGE: &'static str = "testdrive";
+    const BUILT_IN: Option<&'static str> = Some("built-in-id");
+    const BUILT_IN_SECRET: Option<&'static str> = Some("built-in-secret");
+    const REQUIRES_CLIENT_SECRET: bool = true;
+    const HELP: &'static str = "Register an app";
+    type Session = crate::gdrive::GoogleDrive;
+
+    fn endpoints() -> Endpoints {
+        unreachable!()
+    }
+
+    fn session(_: Arc<Api>) -> Self::Session {
+        unreachable!()
+    }
+}
+
+#[test]
+fn google_client_secret_prompt_and_existing_settings() {
+    const CHILD: &str = "XCMD_TEST_CLIENT_SECRET_PROMPT";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::google_client_secret_prompt_and_existing_settings", "--nocapture"])
+            .env(CHILD, "1")
+            .env("XCMD_CONFIG_DIR", dir.path())
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    use crate::{Cloud, Config};
+    use std::marker::PhantomData;
+    use xcmd_plugin_kit::server::Backend;
+    use xcmd_protocol::{PropChange, PropValue, Response};
+
+    let _lock = xcmd_plugin_kit::capture_lock();
+    let sink = xcmd_plugin_kit::capture();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let cloud = Cloud::<TestDrive>(PhantomData);
+    let mut config = Config { key: "key".into(), client_id: None, client_secret: None, client_secret_id: None };
+
+    let (mut job, _handle) = Job::detached(1);
+    runtime.block_on(cloud.prepare(&mut config, &mut job)).unwrap();
+    assert!(sink.lock().unwrap().is_empty(), "the built-in app needs no prompt");
+
+    config.client_id = Some("custom-id".into());
+    assert!(Cloud::<TestDrive>::client(&config).unwrap().secret.is_none(), "a built-in secret belongs only to its own app");
+    let (mut job, handle) = Job::detached(2);
+    handle.answer(1, "cancel", &[]);
+    let before = config.clone();
+    assert_eq!(runtime.block_on(cloud.prepare(&mut config, &mut job)).unwrap_err().code, code::CANCELLED);
+    assert_eq!(config, before);
+    sink.lock().unwrap().clear();
+
+    let (mut job, handle) = Job::detached(3);
+    handle.answer(1, "save", &[("client_secret", "  ")]);
+    handle.answer(2, "save", &[("client_secret", "custom-secret")]);
+    runtime.block_on(cloud.prepare(&mut config, &mut job)).unwrap();
+    let forms = sink.lock().unwrap();
+    assert_eq!(forms.len(), 2);
+    assert!(forms.iter().all(|r| matches!(r, Response::Form { fields, message, .. }
+        if fields.len() == 1 && fields[0].secret && message.contains("plaintext"))));
+    drop(forms);
+    assert_eq!(Cloud::<TestDrive>::client(&config).unwrap().secret.as_deref(), Some("custom-secret"));
+    assert!(!format!("{config:?}").contains("custom-secret"));
+    assert!(!format!("{:?}", Cloud::<TestDrive>::client(&config).unwrap()).contains("custom-secret"));
+    let store = <TestDrive as crate::Service>::STORE;
+    store.insert("account", &config).unwrap();
+    config = store.load::<Config>().unwrap().remove("account").unwrap();
+    sink.lock().unwrap().clear();
+    let (mut job, _handle) = Job::detached(4);
+    runtime.block_on(cloud.prepare(&mut config, &mut job)).unwrap();
+    assert!(sink.lock().unwrap().is_empty(), "a saved secret needs no prompt");
+
+    let changed = cloud.edit(&config, &[("client_id".into(), PropChange::Set(PropValue::Text("another-id".into())))]).unwrap();
+    assert!(changed.client_secret.is_none() && changed.client_secret_id.is_none());
+    assert!(Cloud::<TestDrive>::client(&changed).unwrap().secret.is_none());
+    let mut inherited = config.clone();
+    inherited.client_id = Some("another-id".into());
+    assert!(Cloud::<TestDrive>::client(&inherited).unwrap().secret.is_none(), "a saved secret belongs only to its app");
+
+    let file = std::path::Path::new(&std::env::var_os("XCMD_CONFIG_DIR").unwrap()).join("settings.toml");
+    std::fs::write(file, "[plugin.testdrive]\nclient_secret = \"legacy-secret\"\n").unwrap();
+    assert_eq!(Cloud::<TestDrive>::client(&changed).unwrap().secret.as_deref(), Some("legacy-secret"));
+    assert_eq!(Cloud::<TestDrive>::client(&config).unwrap().secret.as_deref(), Some("custom-secret"));
+    let file = std::path::Path::new(&std::env::var_os("XCMD_CONFIG_DIR").unwrap()).join("settings.toml");
+    std::fs::write(file, "[plugin.testdrive]\nclient_id = \"global-id\"\nclient_secret = \"global-secret\"\n").unwrap();
+    assert!(Cloud::<TestDrive>::client(&changed).unwrap().secret.is_none(), "a plugin-wide secret belongs to its configured app");
 }

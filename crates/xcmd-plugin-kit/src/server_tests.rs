@@ -173,6 +173,16 @@ impl Backend for Memory {
     fn secret(&self, config: &Config) -> Option<Secret> {
         matches!(config.host.as_str(), "locked" | "oauth").then(|| Secret::new("xcmd.memtest", format!("me@{}", config.host)))
     }
+    async fn prepare(&self, config: &mut Config, job: &mut Job) -> Result<()> {
+        if config.host == "setup" {
+            let answer = job.form("Complete settings", String::new(), Vec::new(), vec![Choice::new("continue", "Continue")]).await?;
+            if answer.choice != "continue" {
+                return Err(Failure::cancelled());
+            }
+            config.host = "plain".into();
+        }
+        Ok(())
+    }
     async fn connect(&self, config: &Config, password: Option<&str>) -> std::result::Result<Mem, ConnectError> {
         match (config.host.as_str(), password, config.pin.as_deref()) {
             ("locked", Some("open sesame"), _) | ("oauth", Some("refresh-token"), _) | ("plain", ..) | ("selfsigned", _, Some("AA:BB")) => Ok(Mem { copies: false }),
@@ -267,6 +277,24 @@ fn the_top_level_lists_connections_and_opens_at_home() {
     assert!(matches!(&home[0], Response::Location { path, parent: Some(p), .. } if path == "/files/home" && p == "/files"), "{home:?}");
     let roots = ask(&plugin, Request::Roots { id: 3 }, &[]);
     assert!(matches!(&roots[0], Response::Roots { items, actions, .. } if items.len() == 2 && actions[0].id == NEW_CONNECTION));
+}
+
+#[test]
+fn completing_connection_settings_is_saved_and_cancellation_does_not_save() {
+    let _lock = capture_lock();
+    let _dir = setup();
+    Memory::STORE.insert("setup", &Config { host: "setup".into(), pin: None }).unwrap();
+    let plugin = Arc::new(Remote::new(Memory));
+    let request = || Request::List { id: 8, path: "/setup".into(), base: None };
+    let cancelled = ask(&plugin, request(), &[("cancel", &[])]);
+    assert_eq!(error(&cancelled).as_deref(), Some(code::CANCELLED));
+    assert_eq!(Memory::STORE.load::<Config>().unwrap()["setup"].host, "setup");
+    let opened = ask(&plugin, request(), &[("continue", &[])]);
+    assert_eq!(error(&opened), None);
+    assert_eq!(Memory::STORE.load::<Config>().unwrap()["setup"].host, "plain");
+    let reopened = ask(&Arc::new(Remote::new(Memory)), request(), &[]);
+    assert_eq!(error(&reopened), None);
+    assert!(!reopened.iter().any(|r| matches!(r, Response::Form { .. })));
 }
 
 #[test]

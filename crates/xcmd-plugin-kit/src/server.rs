@@ -142,6 +142,11 @@ pub trait Backend: Send + Sync + 'static {
     fn edit(&self, config: &Self::Config, set: &[(String, PropChange)]) -> Result<Self::Config>;
     /// Where its password is saved; None: it has none (anonymous).
     fn secret(&self, config: &Self::Config) -> Option<Secret>;
+    /// Completes connection settings before connecting. Changes are saved
+    /// only if the connection hasn't changed while the user was answering.
+    fn prepare(&self, _config: &mut Self::Config, _job: &mut Job) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
     fn connect(&self, config: &Self::Config, password: Option<&str>) -> impl Future<Output = std::result::Result<Self::Session, ConnectError>> + Send;
     /// The connection trusting a certificate (its fingerprint).
     fn trust(&self, config: &Self::Config, fingerprint: &str) -> Self::Config;
@@ -390,6 +395,11 @@ impl<B: Backend> Remote<B> {
             return Ok(session.clone());
         }
         let mut config = self.connection(name).await?;
+        let before = config.clone();
+        self.backend.prepare(&mut config, job).await?;
+        if config != before {
+            B::STORE.replace(name, &before, &config, "The connection changed meanwhile; try again")?;
+        }
         let secret = self.backend.secret(&config);
         let mut password = match &secret {
             Some(secret) => secret.get(job).await?,

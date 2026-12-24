@@ -46,7 +46,8 @@ impl Service for GoogleDrive {
     const PACKAGE: &'static str = "gdrive";
     const BUILT_IN: Option<&'static str> = option_env!("XCMD_GDRIVE_CLIENT_ID");
     const BUILT_IN_SECRET: Option<&'static str> = option_env!("XCMD_GDRIVE_CLIENT_SECRET");
-    const HELP: &'static str = "create one at console.cloud.google.com (enable the Google Drive API; Credentials → OAuth client ID → Desktop app), then put its client ID and secret in [plugin.gdrive] client_id and client_secret.";
+    const REQUIRES_CLIENT_SECRET: bool = true;
+    const HELP: &'static str = "create one at console.cloud.google.com (enable the Google Drive API; Credentials → OAuth client ID → Desktop app), then enter its client ID in the connection's settings or in [plugin.gdrive] client_id. Its client secret is requested when needed.";
     type Session = GoogleDrive;
 
     fn endpoints() -> Endpoints {
