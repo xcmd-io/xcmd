@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
 
-use xcmd_protocol::{ask, Choice, ItemInfo, Response};
+use xcmd_protocol::{ask, ItemInfo, Response};
 
 use crate::cross_transfer::list;
 use crate::find::Slots;
@@ -112,29 +112,16 @@ impl<'a> Clashes<'a> {
     /// nothing is known about it); else it is left out. A file and a folder
     /// never replace each other, whatever was answered for the rest.
     pub fn replaces(&mut self, name: &str, src: ItemInfo, dst: Option<ItemInfo>) -> io::Result<bool> {
-        let kinds_differ = src.is_dir || dst.is_some_and(|dst| dst.is_dir);
         let choice = match &self.always {
             Some(choice) => choice.clone(),
-            None => self.ask(name, kinds_differ, src, dst)?,
+            None => self.ask(name, src, dst)?,
         };
-        Ok(match choice.as_str() {
-            _ if kinds_differ => false,
-            "overwrite" => true,
-            "overwrite_older" => matches!((dst.and_then(|dst| dst.modified), src.modified), (Some(dst), Some(src)) if dst < src),
-            _ => false,
-        })
+        Ok(ask::replaces(&choice, src, dst))
     }
 
-    fn ask(&mut self, name: &str, kinds_differ: bool, src: ItemInfo, dst: Option<ItemInfo>) -> io::Result<String> {
+    fn ask(&mut self, name: &str, src: ItemInfo, dst: Option<ItemInfo>) -> io::Result<String> {
         self.q += 1;
-        let skip = Choice::new("skip", "Skip");
-        let (message, choices) = if kinds_differ {
-            let what = if src.is_dir { "file" } else { "folder" };
-            (format!("The destination has a {what} named “{name}”, so it can't be replaced."), vec![skip])
-        } else {
-            let choices = vec![Choice::new("overwrite", "Overwrite"), Choice::new("overwrite_older", "Overwrite if older"), skip];
-            (format!("“{name}” already exists in the destination."), choices)
-        };
+        let (message, choices) = ask::exists(name, src, dst);
         (self.send)(Response::Ask {
             id: self.id,
             q: self.q,

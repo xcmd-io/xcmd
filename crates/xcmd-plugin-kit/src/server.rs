@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use serde::{de::DeserializeOwned, Serialize};
 use xcmd_protocol::props::{group, PropChange, PropDecl, PropItem, PropType, PropValue};
-use xcmd_protocol::{code, item_icon, op, root, Choice, ColumnDef, ColumnType, Entry, FormField, Kind, NameRules, PluginInfo, Request, Response, Root, RootAction, Value, MAX_READ_BYTES, MAX_WRITE_BYTES, PROTOCOL_VERSION, UploadProgress};
+use xcmd_protocol::{code, item_icon, op, root, Choice, ColumnDef, ColumnType, Entry, FormField, Kind, NameRules, PluginInfo, Request, Response, Root, RootAction, Value, MAX_READ_BYTES, MAX_WRITE_BYTES, PROTOCOL_VERSION, UploadProgress, ItemInfo};
 
 use crate::connections::{validate_name, Store};
 use crate::credentials::Secret;
@@ -329,19 +329,24 @@ struct Progress {
     id: u64,
     done: u64,
     bytes: u64,
+    skipped: u64,
     last: Instant,
 }
 
 impl Progress {
     fn new(id: u64) -> Self {
-        Self { id, done: 0, bytes: 0, last: Instant::now() - Duration::from_secs(1) }
+        Self { id, done: 0, bytes: 0, skipped: 0, last: Instant::now() - Duration::from_secs(1) }
     }
 
     fn tick(&mut self, current: &str) {
         if self.last.elapsed() >= Duration::from_millis(200) {
-            self.last = Instant::now();
-            send(Response::Progress { id: self.id, done: self.done, total: None, bytes: self.bytes, total_bytes: None, current: Some(current.to_owned()), skipped: 0, waiting: None });
+            self.tell(current);
         }
+    }
+
+    fn tell(&mut self, current: &str) {
+        self.last = Instant::now();
+        send(Response::Progress { id: self.id, done: self.done, total: None, bytes: self.bytes, total_bytes: None, current: Some(current.to_owned()), skipped: self.skipped, waiting: None });
     }
 }
 
@@ -635,8 +640,9 @@ async fn remove_tree<S: Session>(session: &S, path: &str, item: &RemoteEntry, pr
     Ok(())
 }
 
-/// A file's bytes, read through this computer into a temporary file.
-async fn download<S: Session>(session: &S, path: &str, progress: &mut Progress, job: &Job) -> Result<(std::fs::File, u64)> {
+/// A file's bytes, read through this computer into a temporary file, with
+/// its size and revision.
+async fn download<S: Session>(session: &S, path: &str, progress: &mut Progress, job: &Job) -> Result<(std::fs::File, Meta)> {
     let mut file = tempfile::tempfile()?;
     let (meta, _) = session.read(path, 0, 0, None).await?;
     let mut offset = 0;
@@ -652,7 +658,7 @@ async fn download<S: Session>(session: &S, path: &str, progress: &mut Progress, 
         progress.tick(path);
     }
     file.seek(SeekFrom::Start(0))?;
-    Ok((file, meta.size))
+    Ok((file, meta))
 }
 
 /// Copies `from` (of `source`) to `to` (of `target`), folders with all
@@ -674,11 +680,61 @@ async fn copy_tree<S: Session>(source: &S, from: &str, item: &RemoteEntry, targe
             let _ = target.set_mtime(to, mtime).await;
         }
     } else {
-        let (file, size) = download(source, from, progress, job).await?;
-        target.write(to, file, size, &Expect::Absent, item.mtime, job).await?;
+        let (file, meta) = download(source, from, progress, job).await?;
+        target.write(to, file, meta.size, &Expect::Absent, item.mtime, job).await?;
     }
     progress.done += 1;
     Ok(())
+}
+
+/// Copies or moves `from` (of `source`) to `to` (of `target`): folders are
+/// merged with those there, and files there are asked about. False if
+/// something was left out (and so, of a move, is still at the source).
+#[allow(clippy::too_many_arguments)]
+async fn place<S: Session>(source: &S, from: &str, item: &RemoteEntry, target: &S, to: &str, moving: bool, progress: &mut Progress, job: &mut Job) -> Result<bool> {
+    job.check()?;
+    let same = std::ptr::eq(source, target);
+    let Some(there) = target.stat(to).await? else {
+        if moving && same {
+            source.rename(from, to).await?;
+            progress.done += 1;
+        } else {
+            copy_tree(source, from, item, target, to, progress, job).await?;
+            if moving {
+                remove_tree(source, from, item, &mut Progress::new(progress.id), job).await?;
+            }
+        }
+        return Ok(true);
+    };
+    let real_dir = |item: &RemoteEntry| item.directory && !item.link;
+    if real_dir(item) && real_dir(&there) {
+        let mut complete = true;
+        for child in source.list(from, job).await? {
+            let (a, b) = (format!("{}/{}", from.trim_end_matches('/'), child.name), format!("{}/{}", to.trim_end_matches('/'), child.name));
+            complete &= Box::pin(place(source, &a, &child, target, &b, moving, progress, job)).await?;
+        }
+        if moving && complete {
+            source.remove_dir(from).await?;
+        }
+        progress.done += 1;
+        return Ok(complete);
+    }
+    let info = |item: &RemoteEntry| ItemInfo { is_dir: item.directory, size: item.size.filter(|_| !item.directory), modified: item.mtime };
+    progress.tell(from);
+    if !job.replaces(&there.name, info(item), info(&there)).await? {
+        progress.skipped += 1;
+        return Ok(false);
+    }
+    // Replaced only as it is now, and of a move, removed only as it was read.
+    let (now, _) = target.read(to, 0, 0, None).await?;
+    let (file, meta) = download(source, from, progress, job).await?;
+    target.write(to, file, meta.size, &Expect::Revision(now.revision), item.mtime, job).await?;
+    if moving {
+        source.read(from, 0, 0, Some(&meta.revision)).await?;
+        source.remove_file(from).await?;
+    }
+    progress.done += 1;
+    Ok(true)
 }
 
 /// Adds up a folder: (bytes, files, folders), sending the total so far.
@@ -902,19 +958,12 @@ impl<B: Backend> Plugin for Remote<B> {
                         return Err(Failure::new(code::INVALID_PATH, "Cannot copy or move an item into itself"));
                     }
                     let item = session.stat(&from).await?.ok_or_else(|| Failure::new(code::NOT_FOUND, format!("“{source_name}” is gone")))?;
-                    if target.stat(&into).await?.is_some() {
-                        return Err(Failure::new(code::EXISTS, format!("“{to}” already exists in the destination")));
+                    // An item with something left out isn't reported as done.
+                    if place(&*session, &from, &item, &*target, &into, move_items, &mut progress, &mut job).await? {
+                        send(Response::Item { id, name: source_name.clone(), to: (to != source_name).then_some(to) });
                     }
-                    if move_items && same {
-                        session.rename(&from, &into).await?;
-                    } else {
-                        copy_tree(&*session, &from, &item, &*target, &into, &mut progress, &job).await?;
-                        if move_items {
-                            remove_tree(&*session, &from, &item, &mut Progress::new(id), &job).await?;
-                        }
-                    }
-                    send(Response::Item { id, name: source_name.clone(), to: (to != source_name).then_some(to) });
                 }
+                progress.tell("");
                 done(id, Some(dst), None);
             }
             Request::Size { names, .. } => {

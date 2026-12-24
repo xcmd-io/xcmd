@@ -19,7 +19,7 @@ use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, watch};
-use xcmd_protocol::{code, Choice, FormField, PluginInfo, Request, Response, UploadProgress};
+use xcmd_protocol::{ask, code, Choice, FormField, ItemInfo, PluginInfo, Request, Response, UploadProgress};
 
 pub type Result<T> = std::result::Result<T, Failure>;
 
@@ -65,6 +65,8 @@ pub struct Answer {
     pub q: u64,
     pub choice: String,
     pub values: BTreeMap<String, String>,
+    /// For the rest too (an answer to a question, not to a form).
+    pub all: bool,
 }
 
 impl Drop for Answer {
@@ -86,6 +88,9 @@ pub struct Job {
     pub commands: Option<mpsc::Receiver<Request>>,
     /// Of a write xcmd wants to hear about.
     upload: Option<UploadProgress>,
+    /// The answer given for the rest of the questions about items that are
+    /// there already.
+    always: Option<String>,
 }
 
 impl Job {
@@ -95,7 +100,7 @@ impl Job {
         let (cancel, cancelled) = watch::channel(false);
         let (answer, answers) = mpsc::unbounded_channel();
         let (command, commands) = mpsc::channel(64);
-        (Job { id, cancelled, answers, q: 0, commands: Some(commands), upload: None }, JobHandle { cancel, answer, command })
+        (Job { id, cancelled, answers, q: 0, commands: Some(commands), upload: None, always: None }, JobHandle { cancel, answer, command })
     }
 
     /// `bytes` of the file being written are sent (all told, not since the
@@ -121,6 +126,42 @@ impl Job {
             if self.cancelled.changed().await.is_err() {
                 // No one can cancel it any more.
                 std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// Whether `name` (`src`) replaces what is there already (`dst`): asks,
+    /// unless an answer was given for the rest.
+    pub async fn replaces(&mut self, name: &str, src: ItemInfo, dst: ItemInfo) -> Result<bool> {
+        if let Some(choice) = &self.always {
+            return Ok(ask::replaces(choice, src, Some(dst)));
+        }
+        self.check()?;
+        self.q += 1;
+        let (message, choices) = ask::exists(name, src, Some(dst));
+        send(Response::Ask {
+            id: self.id,
+            q: self.q,
+            kind: ask::EXISTS.into(),
+            name: name.to_owned(),
+            message,
+            choices,
+            all: true,
+            src: Some(src),
+            dst: Some(dst),
+        });
+        loop {
+            tokio::select! {
+                _ = self.cancelled.changed() => return Err(Failure::cancelled()),
+                answer = self.answers.recv() => {
+                    let answer = answer.ok_or_else(Failure::cancelled)?;
+                    if answer.q == self.q {
+                        if answer.all {
+                            self.always = Some(answer.choice.clone());
+                        }
+                        return Ok(ask::replaces(&answer.choice, src, Some(dst)));
+                    }
+                }
             }
         }
     }
@@ -185,12 +226,17 @@ impl JobHandle {
     /// Answers the job's `unlock` number `q` with `key` (or none).
     pub fn unlock_answer(&self, q: u64, key: Option<&xcmd_core::secrets::Key>) {
         let values = key.map(|k| ("key".to_owned(), xcmd_core::secrets::encode_key(k))).into_iter().collect();
-        let _ = self.answer.send(Answer { q, choice: "unlock".into(), values });
+        let _ = self.answer.send(Answer { q, choice: "unlock".into(), values, all: false });
+    }
+
+    /// Answers its question number `q` about an item that is there already.
+    pub fn choose(&self, q: u64, choice: &str, all: bool) {
+        let _ = self.answer.send(Answer { q, choice: choice.to_owned(), values: BTreeMap::new(), all });
     }
 
     pub fn answer(&self, q: u64, choice: &str, values: &[(&str, &str)]) {
         let values = values.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
-        let _ = self.answer.send(Answer { q, choice: choice.to_owned(), values });
+        let _ = self.answer.send(Answer { q, choice: choice.to_owned(), values, all: false });
     }
 }
 
@@ -342,7 +388,7 @@ pub fn run<P: Plugin>(plugin: P) -> io::Result<()> {
             }
             Request::FormAnswer { target, q, choice, values, .. } => {
                 if let Some(running) = jobs.get(&target) {
-                    if running.answers.send(Answer { q, choice, values }).is_err() {
+                    if running.answers.send(Answer { q, choice, values, all: false }).is_err() {
                         eprintln!("{program}: request {target} no longer accepts answers");
                     }
                 }
@@ -350,7 +396,12 @@ pub fn run<P: Plugin>(plugin: P) -> io::Result<()> {
             Request::UnlockAnswer { target, q, key, .. } => {
                 if let Some(running) = jobs.get(&target) {
                     let values = key.into_iter().map(|k| ("key".to_owned(), k)).collect();
-                    let _ = running.answers.send(Answer { q, choice: "unlock".into(), values });
+                    let _ = running.answers.send(Answer { q, choice: "unlock".into(), values, all: false });
+                }
+            }
+            Request::Answer { target, q, choice, all, .. } => {
+                if let Some(running) = jobs.get(&target) {
+                    let _ = running.answers.send(Answer { q, choice, values: BTreeMap::new(), all });
                 }
             }
             request => {
@@ -373,7 +424,7 @@ pub fn run<P: Plugin>(plugin: P) -> io::Result<()> {
                 let plugin = plugin.clone();
                 let finished = finished_tx.clone();
                 runtime.spawn(async move {
-                    let job = Job { id, cancelled: cancellation, answers: receiver, q: 0, commands: command_receiver, upload: None };
+                    let job = Job { id, cancelled: cancellation, answers: receiver, q: 0, commands: command_receiver, upload: None, always: None };
                     if let Err(error) = plugin.handle(request, job).await {
                         send(error.response(id));
                     }

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use tempfile::NamedTempFile;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use xcmd_protocol::{
-    code, group, op, Choice, ColumnDef, ColumnType, Entry, Kind, NameRules, PluginInfo, PropChange, PropDecl, PropItem,
+    code, group, op, Choice, ColumnDef, ColumnType, Entry, ItemInfo, Kind, NameRules, PluginInfo, PropChange, PropDecl, PropItem,
     PropType, PropValue, Request, Response, Root, UploadProgress, Value, MAX_READ_BYTES, MAX_WRITE_BYTES, PROTOCOL_VERSION,
 };
 
@@ -20,7 +21,7 @@ use crate::connections::{self, Connection};
 
 /// The drive menu's New connection… (`root_action`).
 const NEW_CONNECTION: &str = "new-connection";
-use crate::{send, Failure, Job, Result};
+use crate::{send, Copying, Failure, Job, Result};
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 type Writes = Mutex<HashMap<u64, StagedWrite>>;
@@ -108,10 +109,23 @@ pub(crate) async fn network<T>(
 struct ServerKey {
     keys: mpsc::UnboundedSender<(String, oneshot::Sender<bool>)>,
     accepted: Option<String>,
+    /// Set once the server says it is OpenSSH.
+    openssh: Arc<AtomicBool>,
 }
 
 impl client::Handler for ServerKey {
     type Error = russh::Error;
+
+    async fn kex_done(
+        &mut self,
+        _: Option<&[u8]>,
+        _: &russh::Names,
+        session: &mut client::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        let id = String::from_utf8_lossy(session.remote_sshid()).into_owned();
+        self.openssh.store(id.contains("OpenSSH"), Ordering::Relaxed);
+        Ok(())
+    }
 
     async fn check_server_key(
         &mut self,
@@ -141,6 +155,8 @@ struct Session {
     ssh: client::Handle<ServerKey>,
     sftp: SftpSession,
     connection: Connection,
+    /// The server is OpenSSH (see [`make_link`]).
+    openssh: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -199,12 +215,14 @@ async fn connect(name: &str, connection: &Connection, job: &mut Job) -> Result<S
         keepalive_max: 3,
         ..Default::default()
     };
+    let openssh = Arc::new(AtomicBool::new(false));
     let handshake = client::connect_stream(
         Arc::new(config),
         stream,
         ServerKey {
             keys,
             accepted: None,
+            openssh: openssh.clone(),
         },
     );
     tokio::pin!(handshake);
@@ -252,6 +270,7 @@ async fn connect(name: &str, connection: &Connection, job: &mut Job) -> Result<S
     Ok(Session {
         ssh,
         sftp,
+        openssh,
         connection: trusted,
     })
 }
@@ -860,9 +879,7 @@ async fn send_staged(mut target: russh_sftp::client::fs::File, stage: &mut Named
         }
         target.write_all(&buffer[..n]).await?;
         sent += n as u64;
-        if let Some(progress) = job.upload.as_ref().and_then(|upload| upload.sent(sent)) {
-            send(progress);
-        }
+        job.sent(sent);
     }
     target.shutdown().await?;
     job.check()
@@ -966,35 +983,46 @@ async fn replace(
             return Err(changed());
         }
         job.check()?;
-        if sftp.posix_rename(&temporary, &target).await? {
-            return Ok(());
-        }
-        // Without that extension: two renames, neither of which overwrites.
         let aside = beside(&target, stage, "old")?;
-        sftp.rename(&target, &aside).await?;
-        let swapped = async {
-            if !unchanged(&sftp.metadata(&aside).await?)? {
-                return Err(changed());
-            }
-            sftp.rename(&temporary, &target).await?;
-            Ok(())
-        }
-        .await;
-        if let Err(failure) = swapped {
-            return Err(match sftp.rename(&aside, &target).await {
-                Ok(()) => failure,
-                Err(error) => Failure::new(
-                    "sftp",
-                    format!("{}; the file is now at {aside} and could not be renamed back: {error}", failure.message),
-                ),
-            });
-        }
-        // The file is replaced: a leftover isn't a reason to say it failed.
-        let _ = sftp.remove_file(&aside).await;
-        Ok(())
+        put_over(sftp, &temporary, &target, &aside, |attrs| if unchanged(attrs)? { Ok(()) } else { Err(changed()) }).await
     }
     .await;
     cleaned_up(sftp, &temporary, result).await
+}
+
+/// Renames `from` onto `target`, a file or link that is there. Where the
+/// server can't in one step, `target` is moved to `aside` meanwhile, is
+/// `check`ed there, and is put back if anything fails.
+async fn put_over(
+    sftp: &SftpSession,
+    from: &str,
+    target: &str,
+    aside: &str,
+    check: impl Fn(&FileAttributes) -> Result<()>,
+) -> Result<()> {
+    if sftp.posix_rename(from, target).await? {
+        return Ok(());
+    }
+    // Two renames, neither of which overwrites.
+    sftp.rename(target, aside).await?;
+    let swapped = async {
+        check(&sftp.symlink_metadata(aside).await?)?;
+        sftp.rename(from, target).await?;
+        Ok(())
+    }
+    .await;
+    if let Err(failure) = swapped {
+        return Err(match sftp.rename(aside, target).await {
+            Ok(()) => failure,
+            Err(error) => Failure::new(
+                "sftp",
+                format!("{}; the file is now at {aside} and could not be renamed back: {error}", failure.message),
+            ),
+        });
+    }
+    // It is replaced: a leftover isn't a reason to say it failed.
+    let _ = sftp.remove_file(aside).await;
+    Ok(())
 }
 
 /// Gives `path`, a new file, the owner, group and permissions of the file
@@ -1050,68 +1078,190 @@ async fn delete_tree(sftp: &SftpSession, path: String, job: &Job) -> Result<()> 
     Ok(())
 }
 
-async fn copy_tree(
-    sftp: &SftpSession,
-    source: String,
-    destination: String,
-    job: &Job,
-) -> Result<()> {
-    let mut stack = vec![(source, destination)];
-    // Folder times are set once everything in them is copied.
-    let mut folders = Vec::new();
-    while let Some((source, destination)) = stack.pop() {
+/// The item at `path` itself (not what a link leads to); None if there is
+/// none.
+async fn stat(sftp: &SftpSession, path: &str) -> Result<Option<FileAttributes>> {
+    match sftp.symlink_metadata(path).await {
+        Ok(attrs) => Ok(Some(attrs)),
+        Err(russh_sftp::client::error::Error::Status(status)) if status.status_code == StatusCode::NoSuchFile => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn inside(folder: &str, name: &str) -> String {
+    format!("{}/{name}", folder.trim_end_matches('/'))
+}
+
+/// Adds up what copying `path` takes: its items and their bytes.
+async fn count_tree(sftp: &SftpSession, path: String, job: &Job, total: &mut (u64, u64)) -> Result<()> {
+    let mut stack = vec![path];
+    while let Some(path) = stack.pop() {
         job.check()?;
-        if exists(sftp, &destination).await? {
-            return Err(Failure::new(code::EXISTS, "Destination already exists"));
-        }
-        let attrs = sftp.symlink_metadata(&source).await?;
-        if attrs.is_symlink() {
-            let target = sftp.read_link(&source).await?;
-            sftp.symlink(&destination, target).await?;
-        } else if attrs.is_dir() {
-            sftp.create_dir(&destination).await?;
-            if let Some(mtime) = attrs.mtime {
-                folders.push((destination.clone(), mtime));
-            }
-            for item in sftp.read_dir(&source).await? {
-                let name = item.file_name();
-                child_name(&name)?;
-                stack.push((
-                    format!("{}/{name}", source.trim_end_matches('/')),
-                    format!("{}/{name}", destination.trim_end_matches('/')),
-                ));
+        let attrs = sftp.symlink_metadata(&path).await?;
+        total.0 += 1;
+        if attrs.is_dir() {
+            for item in sftp.read_dir(&path).await? {
+                let attrs = item.metadata();
+                if attrs.is_dir() {
+                    stack.push(inside(&path, &item.file_name().to_string()));
+                } else {
+                    total.0 += 1;
+                    total.1 += if attrs.is_regular() { attrs.size.unwrap_or(0) } else { 0 };
+                }
             }
         } else if attrs.is_regular() {
-            let before = attrs;
-            let mut file = sftp.open(&source).await?;
-            let mut stage = NamedTempFile::new()?;
-            let mut buffer = vec![0u8; 64 * 1024];
-            loop {
-                job.check()?;
-                let n = file.read(&mut buffer).await?;
-                if n == 0 {
-                    break;
-                }
-                stage.write_all(&buffer[..n])?;
-            }
-            let after = file.metadata().await?;
-            if before.size != after.size || before.mtime != after.mtime {
-                return Err(Failure::new("changed", "Source changed while copying"));
-            }
-            file.shutdown().await?;
-            upload(sftp, &destination, &mut stage, after.mtime.map(i64::from), job).await?;
-        } else {
-            return Err(Failure::new(
-                code::UNSUPPORTED,
-                "Cannot copy a special SFTP file",
-            ));
+            total.1 += attrs.size.unwrap_or(0);
         }
     }
-    for (folder, mtime) in folders.into_iter().rev() {
-        job.check()?;
-        let _ = set_times(sftp, &folder, i64::from(mtime)).await;
-    }
     Ok(())
+}
+
+/// Copies or moves `source` to `destination` on the same server: folders are
+/// merged with those there, and files there are asked about. False if
+/// something was left out (and so, of a move, is still at the source).
+async fn place(session: &Session, source: &str, destination: &str, moving: bool, job: &mut Job) -> Result<bool> {
+    let sftp = &session.sftp;
+    job.check()?;
+    let attrs = sftp.symlink_metadata(source).await?;
+    if let Some(copying) = &mut job.copying {
+        copying.current = source.to_owned();
+    }
+    job.copied(0, false);
+    let complete = match stat(sftp, destination).await? {
+        None if moving => {
+            sftp.rename(source, destination).await?;
+            true
+        }
+        None => {
+            if !attrs.is_dir() {
+                copy_one(session, source, &attrs, destination, false, job).await?;
+                true
+            } else {
+                sftp.create_dir(destination).await?;
+                let complete = place_all(session, source, destination, moving, job).await?;
+                // Once everything in it is copied.
+                if let Some(mtime) = attrs.mtime {
+                    let _ = set_times(sftp, destination, i64::from(mtime)).await;
+                }
+                complete
+            }
+        }
+        Some(there) if attrs.is_dir() && there.is_dir() => {
+            let complete = place_all(session, source, destination, moving, job).await?;
+            if moving && complete {
+                sftp.remove_dir(source).await?;
+            }
+            complete
+        }
+        Some(there) => {
+            // What a link there leads to counts: a folder isn't replaced.
+            let leads_to = if there.is_symlink() { sftp.metadata(destination).await.ok() } else { None };
+            let info = |attrs: &FileAttributes| ItemInfo {
+                is_dir: attrs.is_dir(),
+                size: attrs.size.filter(|_| attrs.is_regular()),
+                modified: attrs.mtime.map(i64::from),
+            };
+            let name = destination.rsplit('/').next().unwrap_or(destination);
+            job.copied(0, true);
+            if job.replaces(name, info(&attrs), info(leads_to.as_ref().unwrap_or(&there))).await? {
+                if moving {
+                    let id = |attrs: &FileAttributes| (attrs.size, attrs.mtime, attrs.permissions);
+                    let same = |now: &FileAttributes| id(now) == id(&there);
+                    let changed = || Failure::new("changed", format!("“{name}” changed in the destination; it was not replaced"));
+                    if !same(&sftp.symlink_metadata(destination).await?) {
+                        return Err(changed());
+                    }
+                    let stage = NamedTempFile::new()?;
+                    let aside = beside(destination, &stage, "old")?;
+                    put_over(sftp, source, destination, &aside, |now| if same(now) { Ok(()) } else { Err(changed()) }).await?;
+                } else {
+                    copy_one(session, source, &attrs, destination, true, job).await?;
+                }
+                true
+            } else {
+                if let Some(copying) = &mut job.copying {
+                    copying.skipped += 1;
+                }
+                false
+            }
+        }
+    };
+    if let (Some(copying), false) = (&mut job.copying, moving) {
+        copying.done += 1;
+        copying.bytes += if attrs.is_regular() { attrs.size.unwrap_or(0) } else { 0 };
+    }
+    Ok(complete)
+}
+
+/// [`place`]s everything in folder `source` in folder `destination`.
+async fn place_all(session: &Session, source: &str, destination: &str, moving: bool, job: &mut Job) -> Result<bool> {
+    let mut complete = true;
+    for item in session.sftp.read_dir(source).await? {
+        let name = item.file_name().to_string();
+        child_name(&name)?;
+        complete &= Box::pin(place(session, &inside(source, &name), &inside(destination, &name), moving, job)).await?;
+    }
+    Ok(complete)
+}
+
+/// Makes symbolic link `link`, which leads to `target`.
+///
+/// OpenSSH takes the two the other way round than the standard says, and
+/// keeps doing so for its clients' sake.
+async fn make_link(session: &Session, link: &str, target: &str) -> Result<()> {
+    let sftp = &session.sftp;
+    if session.openssh.load(Ordering::Relaxed) {
+        sftp.symlink(target, link).await?;
+    } else {
+        sftp.symlink(link, target).await?;
+    }
+    match stat(sftp, link).await? {
+        Some(attrs) if attrs.is_symlink() => Ok(()),
+        _ => Err(Failure::new("sftp", format!("The server didn't make the link {link}"))),
+    }
+}
+
+/// Copies a file (through this computer) or a link; over the one there with
+/// `over`.
+async fn copy_one(session: &Session, source: &str, attrs: &FileAttributes, destination: &str, over: bool, job: &mut Job) -> Result<()> {
+    let sftp = &session.sftp;
+    let mut stage = NamedTempFile::new()?;
+    if attrs.is_symlink() {
+        let target = sftp.read_link(source).await?.to_string();
+        if !over {
+            return make_link(session, destination, &target).await;
+        }
+        let temporary = beside(destination, &stage, "upload")?;
+        make_link(session, &temporary, &target).await?;
+        let aside = beside(destination, &stage, "old")?;
+        let result = put_over(sftp, &temporary, destination, &aside, |_| Ok(())).await;
+        return cleaned_up(sftp, &temporary, result).await;
+    }
+    if !attrs.is_regular() {
+        return Err(Failure::new(code::UNSUPPORTED, "Cannot copy a special SFTP file"));
+    }
+    let mut file = sftp.open(source).await?;
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        job.check()?;
+        let n = file.read(&mut buffer).await?;
+        if n == 0 {
+            break;
+        }
+        stage.write_all(&buffer[..n])?;
+    }
+    let after = file.metadata().await?;
+    if attrs.size != after.size || attrs.mtime != after.mtime {
+        return Err(Failure::new("changed", "Source changed while copying"));
+    }
+    file.shutdown().await?;
+    let mtime = after.mtime.map(i64::from);
+    if over {
+        let expected = revision(&session.connection, destination, &sftp.metadata(destination).await?)?;
+        replace(session, destination, &expected, &mut stage, mtime, job).await
+    } else {
+        upload(sftp, destination, &mut stage, mtime, job).await
+    }
 }
 
 pub async fn handle(
@@ -1496,6 +1646,22 @@ pub async fn handle(
                         "A renamed copy requires exactly one item",
                     ));
                 }
+                let mut total = (names.len() as u64, 0);
+                if !move_items {
+                    total = (0, 0);
+                    for source_name in &names {
+                        count_tree(sftp, child(&remote, source_name)?, job, &mut total).await?;
+                    }
+                }
+                job.copying = Some(Copying {
+                    done: 0,
+                    total: total.0,
+                    bytes: 0,
+                    total_bytes: total.1,
+                    skipped: 0,
+                    current: String::new(),
+                    last: Mutex::new(None),
+                });
                 for source_name in names {
                     let to = rename_to.as_deref().unwrap_or(&source_name);
                     let source = child(&remote, &source_name)?;
@@ -1506,21 +1672,19 @@ pub async fn handle(
                             "Cannot copy or move an item into itself",
                         ));
                     }
-                    if exists(sftp, &destination).await? {
-                        return Err(Failure::new(code::EXISTS, "Destination already exists"));
+                    // An item with something left out isn't reported as done.
+                    if place(session, &source, &destination, move_items, job).await? {
+                        send(Response::Item {
+                            id,
+                            name: source_name.clone(),
+                            to: (to != source_name).then(|| to.to_owned()),
+                        });
                     }
-                    job.check()?;
-                    if move_items {
-                        sftp.rename(&source, &destination).await?;
-                    } else {
-                        copy_tree(sftp, source, destination, job).await?;
+                    if let (Some(copying), true) = (&mut job.copying, move_items) {
+                        copying.done += 1;
                     }
-                    send(Response::Item {
-                        id,
-                        name: source_name.clone(),
-                        to: (to != source_name).then(|| to.to_owned()),
-                    });
                 }
+                job.copied(0, true);
                 done(id, Some(dst), None);
             }
             Request::WriteCommit { progress, .. } => {

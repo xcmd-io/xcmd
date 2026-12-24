@@ -3,7 +3,7 @@ use super::*;
 use keyring::credential::{CredentialApi, CredentialBuilderApi};
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 
 use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session as SshSession};
 use russh::{Channel, ChannelId};
@@ -346,6 +346,13 @@ impl Fs {
                 None => kept.remove(&to),
             };
         }
+        // What is in a folder goes with it.
+        let inside = format!("{from}/");
+        let moved: Vec<_> = files.keys().filter(|path| path.starts_with(&inside)).cloned().collect();
+        for path in moved {
+            let data = files.remove(&path).unwrap();
+            files.insert(format!("{to}/{}", &path[inside.len()..]), data);
+        }
         files.insert(to, data);
         Ok(())
     }
@@ -465,6 +472,11 @@ impl russh_sftp::server::Handler for Fs {
             id,
             files: vec![File::dummy(self.fixture.links.lock().unwrap().get(&path).cloned().unwrap_or(path))],
         })
+    }
+    /// As the standard has it: the link, then what it leads to.
+    async fn symlink(&mut self, id: u32, link: String, target: String) -> std::result::Result<Status, StatusCode> {
+        self.fixture.links.lock().unwrap().insert(link, target);
+        Ok(ok(id))
     }
     async fn opendir(&mut self, id: u32, path: String) -> std::result::Result<Handle, StatusCode> {
         self.listed.remove(&path);
@@ -618,6 +630,17 @@ async fn replaces_files(fixture: &Fixture, session: &Session, connection: &Conne
         fixture.links.lock().unwrap().clear();
         fixture.files.lock().unwrap().remove("/link");
 
+        // A link is made as the server wants it: OpenSSH takes the two the
+        // other way round (which this one doesn't).
+        make_link(session, "/new-link", "doc").await.unwrap();
+        assert_eq!(fixture.links.lock().unwrap().get("/new-link").map(String::as_str), Some("doc"));
+        fixture.links.lock().unwrap().clear();
+        session.openssh.store(true, Ordering::Relaxed);
+        make_link(session, "/new-link", "doc").await.unwrap_err();
+        assert_eq!(fixture.links.lock().unwrap().get("doc").map(String::as_str), Some("/new-link"));
+        session.openssh.store(false, Ordering::Relaxed);
+        fixture.links.lock().unwrap().clear();
+
         // The last rename fails: the old file is there as before.
         let revision = revision_of(session, "/doc").await;
         *fixture.refuse_rename_to.lock().unwrap() = Some("/doc".into());
@@ -654,6 +677,77 @@ async fn replaces_files(fixture: &Fixture, session: &Session, connection: &Conne
     };
     handle(remove(revision), &clients, &writes, job).await.unwrap();
     assert_eq!(text("/doc"), None);
+}
+
+/// Copies and moves on the same server: merged folders, and questions.
+async fn copies_and_moves_within(fixture: &Fixture, session: &Session, connection: &Connection, job: &mut Job) {
+    let set = |items: &[(&str, Option<&str>)]| {
+        let mut files = fixture.files.lock().unwrap();
+        files.retain(|path, _| !path.starts_with("/in/") && !path.starts_with("/out/"));
+        fixture.times.lock().unwrap().retain(|path, _| !path.starts_with("/in/") && !path.starts_with("/out/"));
+        for (path, text) in items {
+            files.insert((*path).to_owned(), text.map(|text| text.as_bytes().to_vec()));
+        }
+    };
+    let state = || -> Vec<String> {
+        let files = fixture.files.lock().unwrap();
+        files
+            .iter()
+            .filter(|(path, _)| path.starts_with("/in/") || path.starts_with("/out/"))
+            .map(|(path, data)| data.as_ref().map_or_else(|| format!("{path}/"), |data| format!("{path}={}", String::from_utf8_lossy(data))))
+            .collect()
+    };
+    let before = [
+        ("/in", None), ("/in/docs", None), ("/in/docs/a", Some("new a")), ("/in/docs/b", Some("b")), ("/in/docs/sub", None), ("/in/docs/sub/c", Some("c")),
+        ("/out", None), ("/out/docs", None), ("/out/docs/a", Some("old a")), ("/out/docs/mine", Some("mine")),
+    ];
+    fixture.posix_rename.store(true, Ordering::Relaxed);
+    let known = Connection { host_key: session.connection.host_key.clone(), ..connection.clone() };
+    let posix = connect("server", &known, job).await.unwrap();
+    fixture.posix_rename.store(false, Ordering::Relaxed);
+    let clients = Clients::default();
+    *clients.slot("server").await.lock().await = Some(posix);
+    let plain = Clients::default();
+    *plain.slot("server").await.lock().await = Some(connect("server", &known, job).await.unwrap());
+    for (clients, one_step) in [(&clients, true), (&plain, false)] {
+        for (moving, choice) in [(false, "skip"), (false, "overwrite"), (false, "overwrite_older"), (true, "skip"), (true, "overwrite")] {
+            set(&before);
+            fixture.times.lock().unwrap().extend([("/in/docs/a".to_owned(), 5), ("/out/docs/a".to_owned(), 9)]);
+            let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+            let (answers, receiver) = mpsc::unbounded_channel();
+            answers.send(crate::Answer { q: 1, choice: choice.into(), values: BTreeMap::new(), all: true }).unwrap();
+            let mut job = Job { id: 72, cancelled, commands: None, upload: None, always: None, copying: None, answers: receiver, q: 0 };
+            let request = Request::Copy { id: 72, path: "/server/in".into(), names: vec!["docs".into()], dst: "/server/out".into(), rename_to: None, move_items: moving };
+            handle(request, clients, &Writes::default(), &mut job).await.unwrap();
+            assert_eq!(job.q, 1, "only a is there already");
+            let replaced = choice == "overwrite";
+            let copying = job.copying.unwrap();
+            assert_eq!(copying.skipped, u64::from(!replaced));
+            assert_eq!(copying.done, copying.total);
+            let a = if replaced { "/out/docs/a=new a" } else { "/out/docs/a=old a" };
+            let out = ["/out/docs/", a, "/out/docs/b=b", "/out/docs/mine=mine", "/out/docs/sub/", "/out/docs/sub/c=c"];
+            let kept: &[&str] = match (moving, replaced) {
+                (false, _) => &["/in/docs/", "/in/docs/a=new a", "/in/docs/b=b", "/in/docs/sub/", "/in/docs/sub/c=c"],
+                // What was skipped stays, in its folder.
+                (true, false) => &["/in/docs/", "/in/docs/a=new a"],
+                (true, true) => &[],
+            };
+            assert_eq!(state(), [kept, &out].concat(), "moving: {moving}, {choice}, one step: {one_step}");
+        }
+        // A file in the way of a folder: only skipped, with all in it.
+        set(&[("/in", None), ("/in/docs", None), ("/in/docs/a", Some("a")), ("/out", None), ("/out/docs", Some("a file"))]);
+        let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+        let (answers, receiver) = mpsc::unbounded_channel();
+        answers.send(crate::Answer { q: 1, choice: "overwrite".into(), values: BTreeMap::new(), all: false }).unwrap();
+        let mut job = Job { id: 73, cancelled, commands: None, upload: None, always: None, copying: None, answers: receiver, q: 0 };
+        let request = Request::Copy { id: 73, path: "/server/in".into(), names: vec!["docs".into()], dst: "/server/out".into(), rename_to: None, move_items: true };
+        handle(request, clients, &Writes::default(), &mut job).await.unwrap();
+        assert_eq!(state(), ["/in/docs/", "/in/docs/a=a", "/out/docs=a file"]);
+    }
+    set(&[]);
+    let mut files = fixture.files.lock().unwrap();
+    files.remove("/in");
+    files.remove("/out");
 }
 
 #[test]
@@ -820,6 +914,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             create_answers
                 .send(crate::Answer {
                     q,
+                    all: false,
                     choice: "save".into(),
                     values: BTreeMap::from([
                         ("host".into(), "127.0.0.1".into()),
@@ -834,6 +929,8 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             cancelled: create_cancelled,
             commands: None,
             upload: None,
+            always: None,
+            copying: None,
             answers: create_receiver,
             q: 0,
         };
@@ -883,6 +980,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
         answers
             .send(crate::Answer {
                 q: 1,
+                all: false,
                 choice: "trust".into(),
                 values: BTreeMap::new(),
             })
@@ -890,6 +988,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
         answers
             .send(crate::Answer {
                 q: 2,
+                all: false,
                 choice: "connect".into(),
                 values: BTreeMap::from([("password".into(), "fixture-password".into())]),
             })
@@ -899,6 +998,8 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             cancelled,
             commands: None,
             upload: None,
+            always: None,
+            copying: None,
             answers: receiver,
             q: 0,
         };
@@ -986,9 +1087,8 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             code::EXISTS
         );
         replaces_files(&fixture, &session, &connection, &mut job).await;
-        copy_tree(&session.sftp, "/upload".into(), "/copy".into(), &job)
-            .await
-            .unwrap();
+        assert!(place(&session, "/upload", "/copy", false, &mut job).await.unwrap());
+        copies_and_moves_within(&fixture, &session, &connection, &mut job).await;
         assert_eq!(fixture.times.lock().unwrap().get("/copy"), Some(&1_600_000_000));
         session.sftp.create_dir("/folder").await.unwrap();
         set_times(&session.sftp, "/folder", 1_500_000_000).await.unwrap();
@@ -1130,6 +1230,8 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
                 answers,
                 commands: Some(commands),
                 upload: None,
+                always: None,
+                copying: None,
                 q: 0,
             };
             tokio::time::timeout(
@@ -1187,6 +1289,8 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             answers,
             commands: Some(commands),
             upload: None,
+            always: None,
+            copying: None,
             q: 0,
         };
         // Consume earlier starts before waiting for the channel being cancelled.
@@ -1513,6 +1617,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             answers
                 .send(crate::Answer {
                     q: 1,
+                    all: false,
                     choice: "connect".into(),
                     values: BTreeMap::from([("password".into(), "fixture-password".into())]),
                 })
@@ -1520,6 +1625,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             answers
                 .send(crate::Answer {
                     q: 2,
+                    all: false,
                     choice: choice.into(),
                     values: BTreeMap::new(),
                 })
@@ -1529,6 +1635,8 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
                 cancelled,
                 commands: None,
                 upload: None,
+                always: None,
+                copying: None,
                 answers: receiver,
                 q: 0,
             };
@@ -1570,6 +1678,7 @@ fn answering(answers: &[(&str, &[(&str, &str)])]) -> Job {
         sender
             .send(crate::Answer {
                 q: i as u64 + 1,
+                all: false,
                 choice: (*choice).into(),
                 values: values.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
             })
@@ -1581,6 +1690,8 @@ fn answering(answers: &[(&str, &[(&str, &str)])]) -> Job {
         cancelled,
         commands: None,
         upload: None,
+        always: None,
+        copying: None,
         answers: receiver,
         q: 0,
     }

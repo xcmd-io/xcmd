@@ -326,11 +326,9 @@ fn folders_are_made_renamed_copied_moved_sized_and_deleted() {
     assert_eq!(error(&copied), None, "{copied:?}");
     assert_eq!(disk(|d| d.items["/files/home/c/b/f.txt".strip_prefix("/files").unwrap()].1.clone()), b"12345");
     assert_eq!(disk(|d| d.items["/home/c/g.txt"].2), 1_700_000_000);
-    // Into itself, onto what exists.
+    // Into itself.
     let into = ask(&plugin, Request::Copy { id: 6, path: "/files/home".into(), names: vec!["a".into()], dst: "/files/home/a/b".into(), rename_to: None, move_items: false }, &[]);
     assert_eq!(error(&into).as_deref(), Some(code::INVALID_PATH));
-    let onto = ask(&plugin, Request::Copy { id: 7, path: "/files/home".into(), names: vec!["a".into()], dst: "/files/home".into(), rename_to: Some("c".into()), move_items: false }, &[]);
-    assert_eq!(error(&onto).as_deref(), Some(code::EXISTS));
     let renamed = ask(&plugin, Request::Rename { id: 8, path: "/files/home".into(), name: "c".into(), to: "d".into() }, &[]);
     assert_eq!(error(&renamed), None);
     assert_eq!(error(&ask(&plugin, Request::Rename { id: 9, path: "/files/home".into(), name: "d".into(), to: "a".into() }, &[])).as_deref(), Some(code::EXISTS));
@@ -341,6 +339,57 @@ fn folders_are_made_renamed_copied_moved_sized_and_deleted() {
     assert!(disk(|d| !d.items.keys().any(|p| p.starts_with("/home/d"))));
     let listed = ask(&plugin, Request::List { id: 12, path: "/files/home".into(), base: None }, &[]);
     assert_eq!(names(&listed), ["a"]);
+}
+
+/// Runs `request`, answering its question with `choice` for the rest.
+fn choosing(plugin: &Arc<Remote<Memory>>, request: Request, choice: &str) -> Vec<Response> {
+    let sink = capture();
+    let (job, handle) = Job::detached(request.id());
+    handle.choose(1, choice, true);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(plugin.clone().handle(request, job)).unwrap();
+    let responses = std::mem::take(&mut *sink.lock().unwrap());
+    responses
+}
+
+#[test]
+fn copies_and_moves_merge_folders_and_ask_about_files() {
+    let _lock = capture_lock();
+    let _dir = setup();
+    let plugin = Arc::new(Remote::new(Memory));
+    // The same connection (a move renames), and two (it copies, then removes).
+    for other in ["files", "dav"] {
+        for (moving, choice) in [(false, "skip"), (false, "overwrite"), (true, "skip"), (true, "overwrite")] {
+            for folder in ["in/docs/sub", "out/docs"] {
+                ask(&plugin, Request::Mkdir { id: 1, path: "/files/home".into(), name: folder.into() }, &[]);
+            }
+            for (path, text) in [("in/docs/a", "new a"), ("in/docs/sub/c", "c"), ("out/docs/a", "old"), ("out/docs/mine", "mine")] {
+                assert_eq!(error(&put(&plugin, 2, &format!("/files/home/{path}"), text.as_bytes(), None)), None);
+            }
+            let copy = Request::Copy { id: 3, path: "/files/home/in".into(), names: vec!["docs".into()], dst: format!("/{other}/home/out"), rename_to: None, move_items: moving };
+            let sent = choosing(&plugin, copy, choice);
+            let asked: Vec<_> = sent.iter().filter_map(|r| if let Response::Ask { name, src, dst, .. } = r { Some((name.as_str(), src.unwrap().size, dst.unwrap().size)) } else { None }).collect();
+            assert_eq!(asked, [("a", Some(5), Some(3))], "{sent:?}");
+            let replaced = choice == "overwrite";
+            assert_eq!(sent.iter().any(|r| matches!(r, Response::Item { .. })), replaced, "done only if nothing was left out");
+            assert!(matches!(sent.last(), Some(Response::Done { .. })));
+            let mut state: Vec<String> = disk(|d| {
+                let inside = d.items.iter().filter(|(path, _)| path.starts_with("/home/in/") || path.starts_with("/home/out/"));
+                inside.map(|(path, item)| if item.0 { format!("{path}/") } else { format!("{path}={}", String::from_utf8_lossy(&item.1)) }).collect()
+            });
+            state.sort();
+            let a = if replaced { "/home/out/docs/a=new a" } else { "/home/out/docs/a=old" };
+            let kept: &[&str] = match (moving, replaced) {
+                (false, _) => &["/home/in/docs/", "/home/in/docs/a=new a", "/home/in/docs/sub/", "/home/in/docs/sub/c=c"],
+                (true, false) => &["/home/in/docs/", "/home/in/docs/a=new a"],
+                (true, true) => &[],
+            };
+            let mut expected = [kept, &["/home/out/docs/", a, "/home/out/docs/mine=mine", "/home/out/docs/sub/", "/home/out/docs/sub/c=c"]].concat();
+            expected.sort();
+            assert_eq!(state, expected, "to {other}, moving: {moving}, {choice}");
+            ask(&plugin, Request::Delete { id: 4, path: "/files/home".into(), names: vec!["in".into(), "out".into()], trash: false }, &[]);
+        }
+    }
 }
 
 #[test]

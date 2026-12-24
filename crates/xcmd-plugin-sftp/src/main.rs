@@ -6,9 +6,10 @@ mod sftp;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, Write};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
-use xcmd_protocol::{code, Choice, FormField, Request, Response, UploadProgress};
+use xcmd_protocol::{ask, code, Choice, FormField, ItemInfo, Request, Response, UploadProgress};
 
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -41,6 +42,8 @@ struct Answer {
     q: u64,
     choice: String,
     values: BTreeMap<String, String>,
+    /// For the rest too (an answer to a question, not to a form).
+    all: bool,
 }
 
 impl Drop for Answer {
@@ -59,6 +62,22 @@ struct Job {
     commands: Option<mpsc::Receiver<Request>>,
     /// Of a write xcmd wants to hear about.
     upload: Option<UploadProgress>,
+    /// The answer given for the rest of the questions about items that are
+    /// there already.
+    always: Option<String>,
+    /// How far a copy within the server is.
+    copying: Option<Copying>,
+}
+
+/// The progress of a copy within the server, told a few times a second.
+struct Copying {
+    done: u64,
+    total: u64,
+    bytes: u64,
+    total_bytes: u64,
+    skipped: u64,
+    current: String,
+    last: Mutex<Option<Instant>>,
 }
 
 struct Running {
@@ -88,6 +107,71 @@ impl Job {
                 }
             }
         }
+    }
+
+    /// Whether `name` (`src`) replaces what is there already (`dst`): asks,
+    /// unless an answer was given for the rest.
+    async fn replaces(&mut self, name: &str, src: ItemInfo, dst: ItemInfo) -> Result<bool> {
+        if let Some(choice) = &self.always {
+            return Ok(ask::replaces(choice, src, Some(dst)));
+        }
+        self.check()?;
+        self.q += 1;
+        let (message, choices) = ask::exists(name, src, Some(dst));
+        send(Response::Ask {
+            id: self.id,
+            q: self.q,
+            kind: ask::EXISTS.into(),
+            name: name.to_owned(),
+            message,
+            choices,
+            all: true,
+            src: Some(src),
+            dst: Some(dst),
+        });
+        loop {
+            tokio::select! {
+                _ = self.cancelled.changed() => return Err(Failure::new(code::CANCELLED, "Cancelled")),
+                answer = self.answers.recv() => {
+                    let answer = answer.ok_or_else(|| Failure::new(code::CANCELLED, "Cancelled"))?;
+                    if answer.q == self.q {
+                        if answer.all {
+                            self.always = Some(answer.choice.clone());
+                        }
+                        return Ok(ask::replaces(&answer.choice, src, Some(dst)));
+                    }
+                }
+            }
+        }
+    }
+
+    /// `bytes` of the file being written are sent.
+    fn sent(&self, bytes: u64) {
+        if let Some(progress) = self.upload.as_ref().and_then(|upload| upload.sent(bytes)) {
+            send(progress);
+        }
+        self.copied(bytes, false);
+    }
+
+    /// `part` bytes of the current file of a copy are written; tells xcmd if
+    /// it is time to, or `now`.
+    fn copied(&self, part: u64, now: bool) {
+        let Some(copying) = &self.copying else { return };
+        let mut last = copying.last.lock().unwrap();
+        if !now && last.is_some_and(|at| at.elapsed() < Duration::from_millis(200)) {
+            return;
+        }
+        *last = Some(Instant::now());
+        send(Response::Progress {
+            id: self.id,
+            done: copying.done,
+            total: Some(copying.total),
+            bytes: (copying.bytes + part).min(copying.total_bytes),
+            total_bytes: Some(copying.total_bytes),
+            current: Some(copying.current.clone()),
+            skipped: copying.skipped,
+            waiting: None,
+        });
     }
 
     fn check(&self) -> Result<()> {
@@ -223,7 +307,7 @@ fn main() -> io::Result<()> {
                 ..
             } => {
                 if let Some(running) = jobs.get(&target) {
-                    if running.answers.send(Answer { q, choice, values }).is_err() {
+                    if running.answers.send(Answer { q, choice, values, all: false }).is_err() {
                         eprintln!("xcmd-plugin-sftp: request {target} no longer accepts answers");
                     }
                 }
@@ -231,7 +315,12 @@ fn main() -> io::Result<()> {
             Request::UnlockAnswer { target, q, key, .. } => {
                 if let Some(running) = jobs.get(&target) {
                     let values = key.into_iter().map(|k| ("key".to_owned(), k)).collect();
-                    let _ = running.answers.send(Answer { q, choice: "unlock".into(), values });
+                    let _ = running.answers.send(Answer { q, choice: "unlock".into(), values, all: false });
+                }
+            }
+            Request::Answer { target, q, choice, all, .. } => {
+                if let Some(running) = jobs.get(&target) {
+                    let _ = running.answers.send(Answer { q, choice, values: BTreeMap::new(), all });
                 }
             }
             Request::WriteBegin {
@@ -302,6 +391,8 @@ fn main() -> io::Result<()> {
                         q: 0,
                         commands: is_shell.then_some(command_receiver),
                         upload: None,
+                        always: None,
+                        copying: None,
                     };
                     // Dropping an in-flight mutation can hide its result. Network operations
                     // finish first; cancellation is checked between operations instead.

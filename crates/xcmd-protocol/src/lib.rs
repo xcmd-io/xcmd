@@ -294,6 +294,36 @@ pub mod ask {
     /// and a folder), `keep_both` (copy under a new name) and `skip`.
     pub const EXISTS: &str = "exists";
 
+    /// The question about item `name` (`src`), of which there is one already
+    /// (`dst`; None if nothing is known about it), and its choices. A file
+    /// and a folder can't replace each other, only be skipped.
+    pub fn exists(name: &str, src: super::ItemInfo, dst: Option<super::ItemInfo>) -> (String, Vec<super::Choice>) {
+        let skip = super::Choice::new("skip", "Skip");
+        if kinds_differ(src, dst) {
+            let what = if src.is_dir { "file" } else { "folder" };
+            return (format!("The destination has a {what} named “{name}”, so it can't be replaced."), vec![skip]);
+        }
+        let overwrite = super::Choice::new("overwrite", "Overwrite");
+        let older = super::Choice::new("overwrite_older", "Overwrite if older");
+        (format!("“{name}” already exists in the destination."), vec![overwrite, older, skip])
+    }
+
+    /// Whether `src` replaces `dst` with answer `choice` to [`exists`] (or to
+    /// an earlier one, given for the rest).
+    pub fn replaces(choice: &str, src: super::ItemInfo, dst: Option<super::ItemInfo>) -> bool {
+        match choice {
+            _ if kinds_differ(src, dst) => false,
+            "overwrite" => true,
+            "overwrite_older" => matches!((dst.and_then(|dst| dst.modified), src.modified), (Some(dst), Some(src)) if dst < src),
+            _ => false,
+        }
+    }
+
+    /// (Two folders don't come here: they are merged.)
+    fn kinds_differ(src: super::ItemInfo, dst: Option<super::ItemInfo>) -> bool {
+        src.is_dir || dst.is_some_and(|dst| dst.is_dir)
+    }
+
     /// The choice Enter takes, by its place in `choices`. A name clash goes
     /// on with what was asked for: `overwrite`. Every other question is about
     /// something the user hasn't agreed to, so it takes `skip`. None if the

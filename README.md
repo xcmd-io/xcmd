@@ -903,6 +903,8 @@ context menu for that item. Shift+click still selects a range.
   Android and the cloud drives) copy first and then remove the source; if removal fails, the copies remain and source removal may be
   partial. Local-source moves check the copied sources before removing them.
   An item in which anything was skipped stays whole at the source.
+  Within one server or drive (SFTP, FTP, WebDAV, SMB, Android, cloud
+  drives) only the skipped files stay.
   If a source change is detected, the move reports an error. Temporary staged sources
   are normally removed or restored; if restoration fails, their paths are
   reported for recovery. Other cross-plugin moves, symbolic links,
@@ -1859,6 +1861,8 @@ The plugin supports browsing, the internal viewer, folder creation, rename,
 permanent recursive deletion, and copies/moves within one connection.
 Copies to/from local files and other plugins use staged transfers. Uploads
 use a temporary remote file followed by a non-overwriting SFTP rename.
+Copies and moves within one connection merge folders and ask about existing
+files as local ones do; a move renames what isn't there yet on the server.
 Failed directory operations may
 leave completed items. Cross-connection copies within SFTP currently need
 an intermediate local folder.
