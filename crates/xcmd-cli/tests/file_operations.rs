@@ -671,13 +671,14 @@ fn native_progress_and_cancellation_use_plugin_responses() {
     );
 }
 
-/// Copies `names` of `dir` to `dst` between plugins, answering the questions
+/// Copies or moves `names` of `dir` to `dst` between plugins, answering the questions
 /// in order; what was sent.
 fn copy_answering(
     (source, dir): (&Arc<PluginHost>, &str),
     (destination, dst): (&Arc<PluginHost>, &str),
     names: &[(&str, bool)],
     answers: &[(&str, bool)],
+    moving: bool,
 ) -> Vec<Response> {
     let (tx, rx) = std::sync::mpsc::channel();
     for (i, (choice, all)) in answers.iter().enumerate() {
@@ -698,7 +699,7 @@ fn copy_answering(
             names: &names,
             folders: &folders,
             rename_to: None,
-            moving: false,
+            moving,
             answers: Some(&rx),
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         },
@@ -743,7 +744,7 @@ fn copies_between_plugins_merge_folders_and_ask_about_files() {
         };
         let read = |name: &str| std::fs::read_to_string(remote_path(to.1, name)).unwrap_or_default();
         let run = |answers: &[(&str, bool)]| {
-            let sent = copy_answering((from.0, from.2), (to.0, to.2), &[("docs", true), ("top.txt", false)], answers);
+            let sent = copy_answering((from.0, from.2), (to.0, to.2), &[("docs", true), ("top.txt", false)], answers, false);
             let asked: Vec<String> = sent.iter().filter_map(|r| if let Response::Ask { name, .. } = r { Some(name.clone()) } else { None }).collect();
             let items: Vec<String> = sent.iter().filter_map(|r| if let Response::Item { name, .. } = r { Some(name.clone()) } else { None }).collect();
             // Bytes and items only go up, to the totals.
@@ -797,6 +798,26 @@ fn copies_between_plugins_merge_folders_and_ask_about_files() {
         assert!(items.is_empty());
         assert_eq!(read("docs"), "a file");
         assert!(to.1.join("top.txt").is_dir());
+    }
+}
+
+#[test]
+fn moves_several_items_between_plugins() {
+    let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let local = Arc::new(local_host(here.path()));
+    let remote = Arc::new(remote_host(there.path(), false, false));
+    std::fs::create_dir_all(here.path().join("docs").join("sub")).unwrap();
+    std::fs::write(here.path().join("docs").join("sub").join("a.txt"), "a").unwrap();
+    std::fs::write(here.path().join("top.txt"), "top").unwrap();
+    let here_path = here.path().to_str().unwrap();
+    let items = [("docs", true), ("top.txt", false)];
+    let sides = [((&local, here_path), (&remote, "/"), &here, &there), ((&remote, "/"), (&local, here_path), &there, &here)];
+    for (from, to, source, destination) in sides {
+        let sent = copy_answering(from, to, &items, &[], true);
+        assert!(matches!(sent.last(), Some(Response::Done { .. })), "{:?}", sent.last());
+        assert_eq!(std::fs::read(destination.path().join("docs").join("sub").join("a.txt")).unwrap(), b"a");
+        assert_eq!(std::fs::read(destination.path().join("top.txt")).unwrap(), b"top");
+        assert!(!source.path().join("docs").exists() && !source.path().join("top.txt").exists());
     }
 }
 

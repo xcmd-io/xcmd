@@ -27,15 +27,18 @@ impl LocalMove {
         });
     }
 
+    /// Adds `path`, copied as `snapshot` (None: a folder), to the root it is
+    /// in.
     pub fn add(&mut self, path: &Path, snapshot: Option<File>) -> io::Result<()> {
-        let root = self
+        let (root, relative) = self
             .roots
-            .last_mut()
-            .ok_or_else(|| io::Error::other("Missing move root"))?;
-        let relative = path
-            .strip_prefix(&root.path)
-            .map_err(|_| io::Error::other("Move entry is outside its source"))?;
-        if root.entries.insert(relative.to_owned(), snapshot).is_some() {
+            .iter_mut()
+            .find_map(|root| {
+                let relative = path.strip_prefix(&root.path).ok()?.to_owned();
+                Some((root, relative))
+            })
+            .ok_or_else(|| io::Error::other("Move entry is outside its source"))?;
+        if root.entries.insert(relative, snapshot).is_some() {
             return Err(io::Error::other("Duplicate source entry"));
         }
         Ok(())
