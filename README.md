@@ -728,7 +728,10 @@ panels are drawn joined, as one, with both their tabs active.
   time differs; the cells that differ are highlighted, and the newer time is
   drawn stronger. Times up to 2 seconds apart count as the same (FAT keeps
   times in 2-second steps); *Ignore 1 h* in the compare bar also lets times
-  exactly an hour apart count as the same (daylight saving time). A folder
+  exactly an hour apart count as the same (daylight saving time). S3 and
+  other plugins that can't keep a file's time give a copy the time it was
+  made, so a newer file of the same size there counts as the same (`Space`
+  tells for certain). A folder
   on both sides counts as the same until its contents are compared, or
   until sizes added up show it differs (a remembered size, shown dimmed, is
   only compared with another remembered one).

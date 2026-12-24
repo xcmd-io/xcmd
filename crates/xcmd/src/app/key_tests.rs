@@ -1472,8 +1472,15 @@ fn plugin_fixture() {
     if matches!(name.as_str(), "conditional-remote" | "conditional-stale") {
         info.ops.push(op::REMOVE_IF_REVISION.into());
     }
-    if matches!(name.as_str(), "write-remote" | "write-tree" | "write-change" | "archive-store") {
+    if matches!(name.as_str(), "write-remote" | "write-tree" | "write-change" | "archive-store" | "no-times") {
         info.ops.push(op::WRITE.into());
+    }
+    if name == "no-times" {
+        info.columns = vec![
+            xcmd_protocol::ColumnDef::new("name", "Name", xcmd_protocol::ColumnType::Name),
+            xcmd_protocol::ColumnDef::new("size", "Size", xcmd_protocol::ColumnType::Size),
+            xcmd_protocol::ColumnDef::new("modified", "Modified", xcmd_protocol::ColumnType::DateTime),
+        ];
     }
     let mut writes: HashMap<u64, (String, u64, String)> = HashMap::new();
     let mut shell_paths: HashMap<u64, String> = HashMap::new();
@@ -1542,6 +1549,15 @@ fn plugin_fixture() {
                 } else {
                     vec![]
                 } },
+                done(),
+            ],
+            // Files copied there long after they were changed.
+            Request::List { path, .. } if name == "no-times" => vec![
+                Response::Location { id, path, parent: None, layout: None },
+                Response::Items { id, items: ["copied.txt", "other.txt"].map(|n| Entry {
+                    name: n.into(), kind: xcmd_protocol::Kind::File, hidden: false, link: false,
+                    values: vec![xcmd_protocol::Value::Int(5), xcmd_protocol::Value::Int(32_503_680_000)],
+                }).to_vec() },
                 done(),
             ],
             Request::List { path, .. } if name == "shell-fixture" => vec![
@@ -5702,6 +5718,30 @@ fn compare_mode_lists_both_folders_as_one_and_moves_them_together() {
     app.sync_compare();
     assert!(app.compare.is_none());
     assert!(app.sides[0].tabs.iter().all(|t| t.compare.is_none()));
+}
+
+#[test]
+fn compare_mode_knows_copies_on_plugins_that_keep_no_times() {
+    let here = tempfile::tempdir().unwrap();
+    std::fs::write(here.path().join("copied.txt"), "12345").unwrap();
+    std::fs::write(here.path().join("other.txt"), "123456").unwrap();
+    let ctx = egui::Context::default();
+    let hosts = [Some(fixture_host("local-files")), Some(fixture_host("no-times")), None];
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, here.path().to_str().unwrap().to_owned(), None);
+    app.navigate_plugin(1, 0, 1, "/bucket".into(), None, None);
+    finish_requests(&mut app);
+    app.active = 0;
+    app.toggle_compare();
+    let states = |app: &XcmdApp| -> Vec<String> {
+        let pairs = &app.panel(0).compare.as_ref().expect("compare mode").pairs;
+        pairs.items.iter().map(|p| format!("{}{}", p.state.marker(), p.name)).collect()
+    };
+    assert_eq!(states(&app), ["copied.txt", "~other.txt"]);
+    // Swapped: it is the left one that keeps no times now.
+    app.run(&ctx, CommandId::SwapPanels);
+    app.sync_compare();
+    assert_eq!(states(&app), ["copied.txt", "~other.txt"]);
 }
 
 #[test]

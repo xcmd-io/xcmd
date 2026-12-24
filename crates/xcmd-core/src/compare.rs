@@ -196,6 +196,10 @@ pub struct Options {
     pub ignore_hour: bool,
     /// Pairs that are the same are not listed.
     pub only_differences: bool,
+    /// Per side (left, right): its plugin can't keep a file's time, so a
+    /// copy has the time it was made (S3). A newer file of the same size
+    /// there counts as the same: it is most likely the copy.
+    pub loses_times: [bool; 2],
 }
 
 /// The pairs, sorted, as both panels list them.
@@ -401,7 +405,10 @@ fn paired(lp: usize, l: &Row, lc: &Columns, rp: usize, r: &Row, rc: &Columns, op
         (false, Some(a), Some(b)) => {
             let d = (a - b).abs();
             let same = d <= TIME_TOLERANCE || (opts.ignore_hour && (d - HOUR).abs() <= TIME_TOLERANCE);
-            if same { (false, None) } else { (true, Some(if a > b { Side::Left } else { Side::Right })) }
+            let newer = if a > b { Side::Left } else { Side::Right };
+            let sizes = (size_of(l, lc), size_of(r, rc));
+            let copied = opts.loses_times[newer.index()] && sizes.0.is_some() && sizes.0 == sizes.1;
+            if same || copied { (false, None) } else { (true, Some(newer)) }
         }
         _ => (false, None),
     };
@@ -556,6 +563,24 @@ mod tests {
         assert_eq!(shown(&run(&left, &right, sensitive())), ["~dst.bin time>", "~far.bin time>", "=fat.bin"]);
         let hour = Options { ignore_hour: true, ..sensitive() };
         assert_eq!(shown(&run(&left, &right, hour)), ["=dst.bin", "~far.bin time>", "=fat.bin"]);
+    }
+
+    #[test]
+    fn a_newer_copy_is_the_same_where_times_are_lost() {
+        let left = listing(vec![file("copy", 5, 100), file("edited", 5, 900), file("grown", 6, 100), file("kept", 5, 100)]);
+        let right = listing_with(vec![rfile("copy", 5, 800), rfile("edited", 5, 800), rfile("grown", 5, 800), rfile("kept", 5, 100)], other_cols());
+        assert_eq!(shown(&run(&left, &right, sensitive())), ["~copy time>", "~edited time<", "~grown size time>", "=kept"]);
+        // Only a newer one of the same size, and only on that side.
+        let lost = Options { loses_times: [false, true], ..sensitive() };
+        assert_eq!(shown(&run(&left, &right, lost)), ["=copy", "~edited time<", "~grown size time>", "=kept"]);
+        let other = Options { loses_times: [true, false], ..sensitive() };
+        assert_eq!(shown(&run(&left, &right, other)), ["~copy time>", "=edited", "~grown size time>", "=kept"]);
+        // An unknown size says nothing.
+        let mut unsized_ = rfile("copy", 5, 800);
+        unsized_.values[1] = Value::Null;
+        let right = listing_with(vec![unsized_], other_cols());
+        let left = listing(vec![file("copy", 5, 100)]);
+        assert_eq!(shown(&run(&left, &right, lost)), ["~copy time>"]);
     }
 
     #[test]

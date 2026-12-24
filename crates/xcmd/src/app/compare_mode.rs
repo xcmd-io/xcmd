@@ -156,7 +156,11 @@ impl XcmdApp {
             return self.toast("Both panels show the same folder: open another one in one of them to compare");
         }
         let sensitive = |plugin: usize| self.hosts[plugin].as_ref().is_none_or(|h| h.info.names.case_sensitive);
-        let opts = Options { case_sensitive: sensitive(roots[0].0) && sensitive(roots[1].0), ..Options::default() };
+        let opts = Options {
+            case_sensitive: sensitive(roots[0].0) && sensitive(roots[1].0),
+            loses_times: [0, 1].map(|s| self.loses_times(roots[s].0)),
+            ..Options::default()
+        };
         let uids = [self.panel(0).uid, self.panel(1).uid];
         let root_names = [self.panel(0).display_path(), self.panel(1).display_path()];
         let a = self.active;
@@ -200,6 +204,13 @@ impl XcmdApp {
         let what = summary(&c.pairs.counts).unwrap_or_else(|| "no differences".to_owned());
         let msg = format!("Comparing {} with {}: {what}", c.root_names[0], c.root_names[1]);
         self.announce(msg);
+    }
+
+    /// Files copied to this plugin get the time of the copy: it takes files
+    /// but no times (as S3; archives keep them).
+    fn loses_times(&self, plugin: usize) -> bool {
+        self.mount_parents[plugin].is_none()
+            && self.hosts[plugin].as_ref().is_some_and(|h| !h.info.local && h.info.supports(op::WRITE) && !h.info.supports(op::MTIME))
     }
 
     /// Back to the usual panels: each tab stays in its folder, with the
@@ -479,6 +490,7 @@ impl XcmdApp {
             c.uids.swap(0, 1);
             c.roots.swap(0, 1);
             c.root_names.swap(0, 1);
+            c.opts.loses_times.swap(0, 1);
             for n in &mut c.rel {
                 n.swap(0, 1);
             }
