@@ -17,6 +17,7 @@ use std::sync::Arc;
 use eframe::egui::{self, pos2, FontId, Rect, Ui};
 use xcmd_core::compare::{self, Content, Options, Pairs, Side as CompareSide};
 use xcmd_core::compare_content::{self, Comparer, Job, PluginReader, Reader, Verdict};
+use xcmd_core::copy_differences;
 use xcmd_core::listing::FolderSize;
 use xcmd_core::listing::Sort;
 use xcmd_core::path;
@@ -117,11 +118,15 @@ pub(super) struct BarView {
     counts: compare::Counts,
     only_differences: bool,
     ignore_hour: bool,
+    /// Why the differences can't be copied to the right, to the left.
+    blocked: [Option<&'static str>; 2],
 }
 
 pub(super) enum BarAction {
     OnlyDifferences,
     IgnoreHour,
+    CopyRight,
+    CopyLeft,
     Close,
 }
 
@@ -1002,16 +1007,63 @@ impl XcmdApp {
             counts: c.pairs.counts,
             only_differences: c.opts.only_differences,
             ignore_hour: c.opts.ignore_hour,
+            blocked: [0, 1].map(|source| self.differences_blocked(source)),
         })
     }
 
-    pub(super) fn compare_bar_action(&mut self, a: BarAction) {
+    pub(super) fn compare_bar_action(&mut self, ctx: &egui::Context, a: BarAction) {
         use crate::palette::CommandId as C;
         match a {
             BarAction::OnlyDifferences => self.compare_command(C::CompareOnlyDifferences),
             BarAction::IgnoreHour => self.compare_command(C::CompareIgnoreHour),
+            BarAction::CopyRight => self.start_copy_differences(ctx, true),
+            BarAction::CopyLeft => self.start_copy_differences(ctx, false),
             BarAction::Close => self.end_compare(),
         }
+    }
+
+    /// What *Copy differences* compares, from side `source` (0 left, 1
+    /// right) to the other: the compared folders as the panels show them,
+    /// by the same rules.
+    pub(super) fn differences_job(&self, source: usize) -> Option<copy_differences::Job> {
+        let c = self.compare.as_ref()?;
+        let target = 1 - source;
+        let (from, to) = (self.panel(source), self.panel(target));
+        let (here, there) = (self.hosts[from.plugin].clone()?, self.hosts[to.plugin].clone()?);
+        let mut missing = Vec::new();
+        if to.listing.missing {
+            // Its folders above that may be missing too, below the compared
+            // one.
+            let names: Vec<String> = c.rel.iter().map(|names| names[target].clone()).collect();
+            let root = &c.roots[target].1;
+            missing = (1..=names.len()).map(|n| compare::below(root, &names[..n], &there.info.sep, there.info.local)).collect();
+            if missing.is_empty() {
+                missing.push(to.listing.path.clone());
+            }
+        }
+        let mut contents = HashMap::new();
+        for (key, found) in &c.content {
+            let same = match found {
+                Content::Same => true,
+                Content::Differ(_) => false,
+                _ => continue,
+            };
+            let (a, b) = (&key[source], &key[target]);
+            if (a.0, b.0) == (from.plugin, to.plugin) {
+                let seen = [a, b].map(|k| copy_differences::Seen { size: k.2, modified: k.3 });
+                contents.insert((a.1.clone(), b.1.clone()), (seen, same));
+            }
+        }
+        Some(copy_differences::Job {
+            source: here,
+            source_dir: from.listing.path.clone(),
+            target: there,
+            target_dir: to.listing.path.clone(),
+            missing,
+            only: self.differences_scope(c.opts.case_sensitive),
+            options: Options { loses_times: [c.opts.loses_times[source], c.opts.loses_times[target]], ..c.opts },
+            contents,
+        })
     }
 }
 
@@ -1071,6 +1123,21 @@ pub(super) fn compare_bar(ui: &mut Ui, rect: Rect, view: &BarView, theme: &Theme
         let w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font.clone(), theme.text)).size().x + 16.0;
         let (r, clicked) = header_button(ui, theme, id.with(label), &mut x, y, w, on, true, tip, Ak::Toggle(on));
         painter.text(r.center(), egui::Align2::CENTER_CENTER, label, font.clone(), theme.text);
+        if clicked {
+            actions.push(action);
+        }
+    }
+    // Then the copies, each its way.
+    x -= 10.0;
+    let copies = [
+        ("Copy →", "Copy differences to the right: what is new or changed on the left", view.blocked[0], BarAction::CopyRight),
+        ("← Copy", "Copy differences to the left: what is new or changed on the right", view.blocked[1], BarAction::CopyLeft),
+    ];
+    for (label, tip, blocked, action) in copies {
+        let w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font.clone(), theme.text)).size().x + 16.0;
+        let tip = blocked.map_or_else(|| tip.to_owned(), |why| format!("{tip}\n{why}"));
+        let (r, clicked) = header_button(ui, theme, id.with(label), &mut x, y, w, false, blocked.is_none(), &tip, Ak::Button);
+        painter.text(r.center(), egui::Align2::CENTER_CENTER, label, font.clone(), if blocked.is_none() { theme.text } else { theme.disabled });
         if clicked {
             actions.push(action);
         }

@@ -271,7 +271,8 @@ impl XcmdApp {
             | CommandId::Edit | CommandId::EditNew | CommandId::FindFiles | CommandId::RevealItem
             | CommandId::MultiRename | CommandId::OpenContainer | CommandId::Compare | CommandId::Properties
             | CommandId::ChangeAttributes | CommandId::OpenSystemProperties
-            | CommandId::CompareOnlyDifferences | CommandId::CompareIgnoreHour | CommandId::SelectDifferences => {
+            | CommandId::CompareOnlyDifferences | CommandId::CompareIgnoreHour | CommandId::SelectDifferences
+            | CommandId::CopyDifferencesRight | CommandId::CopyDifferencesLeft => {
                 self.toast("In Bookmarks: Enter goes to one, F2 renames, F8 removes, F7 adds");
             }
             _ => return false,

@@ -783,6 +783,18 @@ panels are drawn joined, as one, with both their tabs active.
   not on the other side creates it first (the dialog says so). *Compare: select differences* selects, on
   each side, what is only there or newer there (items that differ only in
   size are left out).
+* **Copy →** and **← Copy** in the bar (*Compare: copy differences to the
+  right* / *to the left* in the command palette) bring one side up to date
+  with the other: the selected items, or else all, with everything in their
+  folders, hidden items included. A window opens, compares both sides all
+  the way down, and shows how much is new, newer at the source, newer at the
+  target, or changed without the times telling which is newer; the first two
+  are checked. *List them* shows the files. Enter copies, without asking about
+  files that are there: one that is no longer as it was compared is left as
+  it is, and counted at the end. **Nothing is ever deleted.** Folders that
+  can't be read, symbolic links, and a file and a folder of the same name are
+  left out, and listed. Copying again after stopping copies the rest. It works
+  between any two plugins, but not into an open archive.
 * `F3` compares the selected files in the [comparison viewer](#comparing-files),
   including a file present on only one side; `Shift+F3` on a pair of files
   compares them in the panels. Ordinary F3 outside compare

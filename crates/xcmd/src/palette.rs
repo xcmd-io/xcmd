@@ -59,6 +59,9 @@ pub enum CommandId {
     CompareIgnoreHour,
     /// Compare mode: selects what is newer or only on each side.
     SelectDifferences,
+    /// Compare mode: copies what is new or newer on one side to the other.
+    CopyDifferencesRight,
+    CopyDifferencesLeft,
     /// Compare mode: the cursor to the next / previous pair of files that
     /// differ (Alt+↓ / Alt+↑; outside compare mode Alt+↑ goes up).
     NextChangedFile,
@@ -230,6 +233,8 @@ const NAMED: &[CommandId] = {
         C::CompareOnlyDifferences,
         C::CompareIgnoreHour,
         C::SelectDifferences,
+        C::CopyDifferencesRight,
+        C::CopyDifferencesLeft,
         C::NextChangedFile,
         C::PrevChangedFile,
         C::CopyToClipboard,
@@ -336,6 +341,8 @@ impl CommandId {
             C::CompareOnlyDifferences => "compare-only-differences",
             C::CompareIgnoreHour => "compare-ignore-hour",
             C::SelectDifferences => "select-differences",
+            C::CopyDifferencesRight => "copy-differences-right",
+            C::CopyDifferencesLeft => "copy-differences-left",
             C::NextChangedFile => "next-changed-file",
             C::PrevChangedFile => "prev-changed-file",
             C::CopyToClipboard => "copy-to-clipboard",
@@ -522,6 +529,8 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::CompareOnlyDifferences, title: "Compare: show only differences (or all items)", hints: "" },
     Command { id: CommandId::CompareIgnoreHour, title: "Compare: ignore time differences of exactly one hour (or not)", hints: "" },
     Command { id: CommandId::SelectDifferences, title: "Compare: select differences", hints: "" },
+    Command { id: CommandId::CopyDifferencesRight, title: "Compare: copy differences to the right…", hints: "" },
+    Command { id: CommandId::CopyDifferencesLeft, title: "Compare: copy differences to the left…", hints: "" },
     Command { id: CommandId::NextChangedFile, title: "Compare: next changed file", hints: "" },
     Command { id: CommandId::PrevChangedFile, title: "Compare: previous changed file", hints: "" },
     Command { id: CommandId::CopyToClipboard, title: "Copy to clipboard", hints: "Ctrl+C" },

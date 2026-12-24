@@ -21,6 +21,7 @@ use eframe::egui::{
 use xcmd_protocol::{ask, Choice, ItemInfo};
 
 use crate::dialog::{alt_key, caption, context_box, focus_ring, footer, heading, key_badge, keyed_caption, plain_fill, pointer_state, Button};
+use crate::differences::DifferencesForm;
 use crate::fmt;
 use crate::prompt::{name_selection, Check};
 use crate::drives::PlaceIcon;
@@ -43,6 +44,8 @@ pub enum Op {
     Pack,
     /// What archives hold, out of them (Alt+F9).
     Extract,
+    /// What differs in compare mode, to the other side.
+    Differences,
 }
 
 impl Op {
@@ -54,6 +57,7 @@ impl Op {
             Op::Move => "Move",
             Op::Pack => "Pack",
             Op::Extract => "Extract",
+            Op::Differences => "Copy differences",
         }
     }
 
@@ -66,6 +70,7 @@ impl Op {
             Op::Move => "moved".into(),
             Op::Pack => "packed".into(),
             Op::Extract => "extracted".into(),
+            Op::Differences => "copied".into(),
         }
     }
 
@@ -605,6 +610,8 @@ pub struct OpDialog {
     pub pack: Option<PackForm>,
     /// Extract: how.
     pub extract: Option<ExtractForm>,
+    /// Copy differences: what differs, and what of it to copy.
+    pub differences: Option<DifferencesForm>,
     /// Copy and Move of search results: whether the items keep their
     /// folders (their paths from the searched folder); None elsewhere.
     pub keep_folders: Option<bool>,
@@ -641,6 +648,7 @@ impl OpDialog {
             dest: None,
             pack: None,
             extract: None,
+            differences: None,
             keep_folders: None,
             clashes: Vec::new(),
             stage: Stage::Confirm,
@@ -724,6 +732,7 @@ impl OpDialog {
                 Op::Move => "move".into(),
                 Op::Pack => "pack".into(),
                 Op::Extract => "extract".into(),
+                Op::Differences => "copy".into(),
             };
             return format!("Waiting to {what}");
         }
@@ -737,6 +746,7 @@ impl OpDialog {
             Op::Move => "Moving".into(),
             Op::Pack => "Packing".into(),
             Op::Extract => "Extracting".into(),
+            Op::Differences => "Copying differences".into(),
         }
     }
 
@@ -790,7 +800,7 @@ impl OpDialog {
                 None => self.done as f32 / total as f32,
             });
         }
-        if self.op.is_transfer() || self.op == Op::Extract {
+        if self.op.is_transfer() || matches!(self.op, Op::Extract | Op::Differences) {
             if let Some(tb) = self.total_bytes.filter(|&b| b > 0) {
                 return Some(self.bytes as f32 / tb as f32);
             }
@@ -817,6 +827,19 @@ impl OpDialog {
         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
         let mut action = None;
         match &mut self.stage {
+            Stage::Confirm if self.differences.is_some() => {
+                caption(ui, theme, "From");
+                context_box(ui, theme, &self.path, self.icon);
+                if let Some(d) = &self.dest {
+                    ui.add_space(8.0);
+                    caption(ui, theme, "To");
+                    context_box(ui, theme, &d.dir, d.icon);
+                }
+                if let Some(form) = &mut self.differences {
+                    let ours = own_window || self.has_focus;
+                    (action, self.has_focus) = form.ui(ui, theme, own_window, ours);
+                }
+            }
             Stage::Confirm if self.dest.is_some() => action = self.transfer_form(ui, theme, own_window, &check),
             Stage::Confirm if self.entries_of.is_some() => {
                 let of = self.entries_of.clone().unwrap_or_default();
@@ -957,6 +980,7 @@ impl OpDialog {
                 let message = message.clone();
                 let past = self.op.past();
                 let title = match &self.several {
+                    _ if self.op == Op::Differences => format!("Not everything could be {past}"),
                     Some(_) => format!("Not everything could be {past}"),
                     None if self.is_dir => format!("The folder could not be {past}"),
                     None => format!("The file could not be {past}"),
@@ -1421,7 +1445,7 @@ fn status_line(ui: &mut Ui, theme: &Theme, problem: Option<&str>, preview: Optio
 }
 
 /// A thin bar; `None` while the total isn't known (counting).
-fn progress_bar(ui: &mut Ui, theme: &Theme, fraction: Option<f32>) {
+pub(crate) fn progress_bar(ui: &mut Ui, theme: &Theme, fraction: Option<f32>) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(3), theme.border);

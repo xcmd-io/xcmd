@@ -293,6 +293,10 @@ impl XcmdApp {
         if self.ops[k].dlg.op == Op::Extract && matches!(action, OpAction::Start) {
             return self.start_extract_op(k);
         }
+        // And Copy differences.
+        if self.ops[k].dlg.op == Op::Differences && matches!(action, OpAction::Start) {
+            return self.start_differences_op(k);
+        }
         // A question of a worker of our own (a plugin's: below).
         let action = match (action, &self.ops[k].answers) {
             (OpAction::Answer { q, choice, all }, Some(answers)) => {
@@ -625,6 +629,9 @@ impl XcmdApp {
         }
         if self.ops[k].dlg.op == Op::Extract {
             return self.extract_finished(k, to, error);
+        }
+        if self.ops[k].dlg.op == Op::Differences {
+            return self.differences_finished(k, error);
         }
         // Items in several folders: on to the next one.
         if error.is_none() && self.ops[k].group + 1 < self.ops[k].groups.len() {

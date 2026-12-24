@@ -5744,6 +5744,164 @@ fn compare_mode_knows_copies_on_plugins_that_keep_no_times() {
     assert_eq!(states(&app), ["copied.txt", "~other.txt"]);
 }
 
+/// Compare mode on two folders of this computer, and a way to wait for the
+/// window that copies their differences to have compared them.
+fn comparing(ctx: &egui::Context, before: &std::path::Path, after: &std::path::Path) -> XcmdApp {
+    let hosts = [Some(fixture_host("local-files")), None, None];
+    let mut app = XcmdApp::with_hosts(ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+    app.navigate(0, before.to_str().unwrap().to_owned(), None);
+    app.navigate(1, after.to_str().unwrap().to_owned(), None);
+    finish_requests(&mut app);
+    app.active = 0;
+    app.toggle_compare();
+    app
+}
+
+fn compared_differences(app: &mut XcmdApp) -> &mut crate::differences::DifferencesForm {
+    let form = app.ops.last_mut().expect("the window").dlg.differences.as_mut().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while form.plan().is_none() {
+        assert!(Instant::now() < deadline, "not compared");
+        std::thread::sleep(Duration::from_millis(5));
+        form.receive();
+    }
+    form
+}
+
+#[test]
+fn compare_mode_copies_differences_all_the_way_down() {
+    let (before, after) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let put = |dir: &std::path::Path, folder: &str, name: &str, text: &str, time: i64| {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+        let file = dir.join(folder).join(name);
+        std::fs::write(&file, text).unwrap();
+        xcmd_core::transfer::set_local_mtime(&file, time).unwrap();
+    };
+    let (old, new) = (1_400_000_000, 1_600_000_000);
+    put(before.path(), "docs", "a.txt", "new a", new);
+    put(after.path(), "docs", "a.txt", "old a", old);
+    put(before.path(), "docs", "b.txt", "old b", old);
+    put(after.path(), "docs", "b.txt", "new b", new);
+    put(before.path(), "added", "c.txt", "c", old);
+    put(before.path(), "other", "d.txt", "d", old);
+    put(after.path(), "docs", "mine.txt", "mine", old);
+    let read = |folder: &str, name: &str| std::fs::read_to_string(after.path().join(folder).join(name)).unwrap_or_default();
+    let ctx = egui::Context::default();
+    let mut app = comparing(&ctx, before.path(), after.path());
+
+    // Only what is selected, on either side.
+    app.panel_mut(0).selected.insert("added".into());
+    app.run(&ctx, CommandId::CopyDifferencesRight);
+    let form = compared_differences(&mut app);
+    assert_eq!((form.total().files, form.total().folders), (1, 1));
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert!(app.ops.is_empty(), "done");
+    assert_eq!(app.toast.as_ref().unwrap().0, "Copied 1 file");
+    assert_eq!([read("added", "c.txt"), read("other", "d.txt"), read("docs", "a.txt")], ["c", "", "old a"]);
+    assert!(app.panel(0).selected.is_empty());
+
+    // All of it; what is newer there only if asked for.
+    app.sync_compare();
+    app.run(&ctx, CommandId::CopyDifferencesRight);
+    let form = compared_differences(&mut app);
+    assert_eq!(form.groups(), [true, true, false, false]);
+    assert_eq!(form.total().files, 2);
+    // The same window again, compared anew.
+    app.run(&ctx, CommandId::CopyDifferencesRight);
+    assert_eq!(app.ops.len(), 1);
+    compared_differences(&mut app);
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert_eq!(app.toast.as_ref().unwrap().0, "Copied 2 files");
+    assert_eq!([read("other", "d.txt"), read("docs", "a.txt"), read("docs", "b.txt"), read("docs", "mine.txt")], ["d", "new a", "new b", "mine"]);
+    app.sync_compare();
+    assert!(app.compare.is_some(), "still comparing");
+    let counts = app.panel(0).compare.as_ref().unwrap().pairs.counts;
+    assert_eq!((counts.new, counts.deleted, counts.changed), (0, 0, 0));
+
+    // The other way.
+    app.run(&ctx, CommandId::CopyDifferencesLeft);
+    assert_eq!(compared_differences(&mut app).total().files, 2);
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert_eq!(std::fs::read_to_string(before.path().join("docs").join("b.txt")).unwrap(), "new b");
+    app.sync_compare();
+    app.run(&ctx, CommandId::CopyDifferencesRight);
+    assert_eq!(compared_differences(&mut app).total(), Default::default());
+
+    // Closed: its worker stops. Outside compare mode: nothing opens.
+    let stop = app.ops[0].dlg.differences.as_ref().unwrap().stop.clone();
+    app.op_action(0, OpAction::Close);
+    assert!(stop.load(std::sync::atomic::Ordering::Acquire));
+    app.end_compare();
+    app.run(&ctx, CommandId::CopyDifferencesRight);
+    assert!(app.ops.is_empty());
+}
+
+#[test]
+fn compare_mode_copies_differences_into_a_folder_that_is_missing() {
+    let (before, after) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let deep = before.path().join("one").join("two");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("a.txt"), "a").unwrap();
+    let ctx = egui::Context::default();
+    let mut app = comparing(&ctx, before.path(), after.path());
+    for name in ["one", "two"] {
+        let row = app.panel(0).compare.as_ref().unwrap().pairs.find(name, true).unwrap() + 1;
+        app.panel_mut(0).set_cursor_row(row);
+        app.sync_compare();
+        app.open_at_cursor(0);
+        finish_requests(&mut app);
+        app.sync_compare();
+    }
+    assert!(app.panel(1).listing.missing);
+    assert!(app.differences_blocked(1).is_some(), "nothing there to copy to the left");
+    app.run(&ctx, CommandId::CopyDifferencesLeft);
+    assert!(app.ops.is_empty());
+    app.run(&ctx, CommandId::CopyDifferencesRight);
+    compared_differences(&mut app);
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert_eq!(std::fs::read_to_string(after.path().join("one").join("two").join("a.txt")).unwrap(), "a");
+    app.sync_compare();
+    assert!(!app.panel(1).listing.missing && app.compare.is_some());
+}
+
+/// The window drawn: Enter does nothing until the folders are compared,
+/// then copies.
+#[test]
+fn copy_differences_starts_with_enter() {
+    let (before, after) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(before.path().join("a.txt"), "a").unwrap();
+    let ctx = egui::Context::default();
+    let mut app = comparing(&ctx, before.path(), after.path());
+    app.run(&ctx, CommandId::CopyDifferencesRight);
+    let theme = Theme::light();
+    let press = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+    let draw = |dlg: &mut OpDialog, events: Vec<egui::Event>| {
+        let mut action = None;
+        let output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 700.0))),
+            events, ..Default::default()
+        }, |ui| action = dlg.ui(ui, &theme, true, |_, _| Ok(None)));
+        output.drop_without_applying_deltas();
+        action
+    };
+    let mut early = OpDialog::new(Op::Differences, "x".into(), true, None);
+    early.differences = Some(crate::differences::DifferencesForm::new());
+    draw(&mut early, vec![]);
+    assert!(draw(&mut early, vec![press(egui::Key::Enter)]).is_none());
+    compared_differences(&mut app);
+    let dlg = &mut app.ops[0].dlg;
+    draw(dlg, vec![]);
+    // The list of files, by its key.
+    let alt_l = egui::Event::Key { key: egui::Key::L, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::ALT };
+    draw(dlg, vec![alt_l]);
+    assert!(matches!(draw(dlg, vec![press(egui::Key::Enter)]), Some(OpAction::Start)));
+    assert!(matches!(draw(dlg, vec![press(egui::Key::Escape)]), Some(OpAction::Close)));
+}
+
 #[test]
 fn compare_mode_sizes_both_sides_moves_through_history_and_creates_missing_folders() {
     let (before, after) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

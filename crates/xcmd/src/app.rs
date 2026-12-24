@@ -44,6 +44,7 @@ mod archive_edits;
 mod bookmarks;
 mod columns;
 mod compare_mode;
+mod copy_differences;
 mod drag_drop;
 mod editing;
 mod events;
@@ -3047,6 +3048,8 @@ impl XcmdApp {
             CommandId::CompareOnlyDifferences | CommandId::CompareIgnoreHour | CommandId::SelectDifferences => {
                 self.compare_command(cmd)
             }
+            CommandId::CopyDifferencesRight => self.start_copy_differences(ctx, true),
+            CommandId::CopyDifferencesLeft => self.start_copy_differences(ctx, false),
             CommandId::NextChangedFile => self.go_to_changed_file(true),
             CommandId::PrevChangedFile => self.go_to_changed_file(false),
             CommandId::CopyToClipboard => self.copy_to_clipboard(false),
@@ -4008,7 +4011,7 @@ impl eframe::App for XcmdApp {
             self.terminal_action(ctx, action);
         }
         for a in bar_actions {
-            self.compare_bar_action(a);
+            self.compare_bar_action(ctx, a);
         }
         for a in diff_actions {
             self.diff_action(ctx, a);
