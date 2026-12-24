@@ -385,7 +385,7 @@ fn remote_fixture() {
                 Request::WriteCommit { progress, .. } => {
                     let stage = staged.remove(&id).unwrap();
                     // Uploads in two halves, telling after the first.
-                    let half = progress.then(|| Response::Progress {
+                    let half = progress.then_some(Response::Progress {
                         id,
                         done: 0,
                         total: None,
