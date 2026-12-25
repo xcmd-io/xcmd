@@ -301,7 +301,7 @@ mod tests {
             let lost = Config { host: "lost.internal".into(), ..config.clone() };
             assert!(matches!(Backend_.connect_through(&lost, Some("secret"), &client).await, Err(ConnectError::Failed(e)) if e.message.contains("can't connect to lost.internal:445")));
 
-            if real.is_some() {
+            if let Some(real) = real {
                 let config = Config { host: "real.internal".into(), ..config };
                 let smb = Backend_.connect_through(&config, Some("secret"), &client).await.ok().unwrap();
                 assert!(smb.list("/", &job).await.unwrap().iter().any(|s| s.name.eq_ignore_ascii_case("files")));
@@ -345,7 +345,7 @@ mod tests {
                 let (delete, handle) = Job::detached(9);
                 handle.answer(1, "connect", &[("password", "secret")]);
                 let request = xcmd_protocol::Request::Delete { id: 9, path: "/nas/files".into(), names: vec!["outer".into()], trash: false };
-                let direct = Config { host: "127.0.0.1".into(), port: real.unwrap(), ssh: None, ..config.clone() };
+                let direct = Config { host: "127.0.0.1".into(), port: real, ssh: None, ..config.clone() };
                 STORE.replace("nas", &config, &direct, "changed").unwrap();
                 xcmd_plugin_kit::Plugin::handle(plugin, request, delete).await.unwrap();
                 assert!(smb.stat("/files/outer").await.unwrap().is_none());

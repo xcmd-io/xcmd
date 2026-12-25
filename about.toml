@@ -86,32 +86,32 @@ license = "MIT"
 checksum = "9eff396a99bafd208e7126602420d6864f6066c08b84485a5b032320a9c01997"
 [wezterm-bidi.clarify]
 license = "MIT AND Unicode-DFS-2016"
-override-git-commit = "89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+override-git-commit = "5bd1a6af071cb65279e1bd0bd2aa2b455adb0050"
 [[wezterm-bidi.clarify.git]]
 path = "LICENSE.md"
 license = "MIT"
 checksum = "37db33bbbd7348969eda397b89a16f252d56c1ca7481b6ccaf56ccdcbab5dcca"
 [wezterm-cell.clarify]
 license = "MIT"
-override-git-commit = "89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+override-git-commit = "5bd1a6af071cb65279e1bd0bd2aa2b455adb0050"
 [[wezterm-cell.clarify.git]]
 path = "LICENSE.md"
 checksum = "37db33bbbd7348969eda397b89a16f252d56c1ca7481b6ccaf56ccdcbab5dcca"
 [wezterm-char-props.clarify]
 license = "MIT"
-override-git-commit = "89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+override-git-commit = "5bd1a6af071cb65279e1bd0bd2aa2b455adb0050"
 [[wezterm-char-props.clarify.git]]
 path = "LICENSE.md"
 checksum = "37db33bbbd7348969eda397b89a16f252d56c1ca7481b6ccaf56ccdcbab5dcca"
 [wezterm-escape-parser.clarify]
 license = "MIT"
-override-git-commit = "89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+override-git-commit = "5bd1a6af071cb65279e1bd0bd2aa2b455adb0050"
 [[wezterm-escape-parser.clarify.git]]
 path = "LICENSE.md"
 checksum = "37db33bbbd7348969eda397b89a16f252d56c1ca7481b6ccaf56ccdcbab5dcca"
 [wezterm-surface.clarify]
 license = "MIT"
-override-git-commit = "89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+override-git-commit = "5bd1a6af071cb65279e1bd0bd2aa2b455adb0050"
 [[wezterm-surface.clarify.git]]
 path = "LICENSE.md"
 checksum = "37db33bbbd7348969eda397b89a16f252d56c1ca7481b6ccaf56ccdcbab5dcca"

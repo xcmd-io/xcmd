@@ -31,7 +31,7 @@ tempfile = "3"
 # CSV sorting uses a temporary, disk-backed index.
 rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
 portable-pty = "0.9"
-wezterm-term = { git = "https://github.com/wezterm/wezterm", rev = "89e01990a5ad0b30e67d84d68b2fc4ad4eb71276" }
+wezterm-term = { git = "https://github.com/wezterm/wezterm", rev = "5bd1a6af071cb65279e1bd0bd2aa2b455adb0050" }
 base64 = "0.23"
 toml = "1"
 sha2 = "0.11"

@@ -291,7 +291,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
  "wl-clipboard-rs",
  "x11rb 0.13.2",
 ]
@@ -2642,7 +2642,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2838,7 +2838,7 @@ dependencies = [
 [[package]]
 name = "filedescriptor"
 version = "0.8.3"
-source = "git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276#89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+source = "git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050#5bd1a6af071cb65279e1bd0bd2aa2b455adb0050"
 dependencies = [
  "libc",
  "thiserror 2.0.24",
@@ -7705,7 +7705,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.7",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7796,12 +7796,12 @@ dependencies = [
 [[package]]
 name = "termwiz"
 version = "0.24.0"
-source = "git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276#89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+source = "git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050#5bd1a6af071cb65279e1bd0bd2aa2b455adb0050"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
  "fancy-regex 0.14.0",
- "filedescriptor 0.8.3 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
+ "filedescriptor 0.8.3 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
  "finl_unicode 1.3.0",
  "fixedbitset 0.4.2",
  "image",
@@ -7824,14 +7824,14 @@ dependencies = [
  "ucd-trie",
  "unicode-segmentation",
  "vtparse 0.7.0",
- "wezterm-bidi 0.2.3 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
- "wezterm-blob-leases 0.1.1 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
+ "wezterm-bidi 0.2.3 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
+ "wezterm-blob-leases 0.1.1 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
  "wezterm-cell",
  "wezterm-char-props",
- "wezterm-color-types 0.3.0 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
- "wezterm-dynamic 0.2.1 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
+ "wezterm-color-types 0.3.0 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
+ "wezterm-dynamic 0.2.1 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
  "wezterm-escape-parser",
- "wezterm-input-types 0.1.0 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
+ "wezterm-input-types 0.1.0 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
  "wezterm-surface",
  "windows-sys 0.61.2",
 ]
@@ -8496,7 +8496,7 @@ dependencies = [
 [[package]]
 name = "vtparse"
 version = "0.7.0"
-source = "git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276#89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+source = "git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050#5bd1a6af071cb65279e1bd0bd2aa2b455adb0050"
 dependencies = [
  "utf8parse",
 ]
@@ -8784,10 +8784,10 @@ dependencies = [
 [[package]]
 name = "wezterm-bidi"
 version = "0.2.3"
-source = "git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276#89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+source = "git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050#5bd1a6af071cb65279e1bd0bd2aa2b455adb0050"
 dependencies = [
  "log",
- "wezterm-dynamic 0.2.1 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
+ "wezterm-dynamic 0.2.1 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
 ]
 
 [[package]]
@@ -8806,7 +8806,7 @@ dependencies = [
 [[package]]
 name = "wezterm-blob-leases"
 version = "0.1.1"
-source = "git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276#89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+source = "git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050#5bd1a6af071cb65279e1bd0bd2aa2b455adb0050"
 dependencies = [
  "getrandom 0.3.4",
  "log",
@@ -8818,7 +8818,7 @@ dependencies = [
 [[package]]
 name = "wezterm-cell"
 version = "0.1.0"
-source = "git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276#89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+source = "git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050#5bd1a6af071cb65279e1bd0bd2aa2b455adb0050"
 dependencies = [
  "finl_unicode 1.3.0",
  "image",
@@ -8827,17 +8827,17 @@ dependencies = [
  "serde",
  "sha2 0.10.9",
  "thiserror 2.0.24",
- "wezterm-blob-leases 0.1.1 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
+ "wezterm-blob-leases 0.1.1 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
  "wezterm-char-props",
- "wezterm-color-types 0.3.0 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
- "wezterm-dynamic 0.2.1 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
+ "wezterm-color-types 0.3.0 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
+ "wezterm-dynamic 0.2.1 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
  "wezterm-escape-parser",
 ]
 
 [[package]]
 name = "wezterm-char-props"
 version = "0.1.3"
-source = "git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276#89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+source = "git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050#5bd1a6af071cb65279e1bd0bd2aa2b455adb0050"
 dependencies = [
  "phf 0.11.3",
  "serde",
@@ -8859,13 +8859,13 @@ dependencies = [
 [[package]]
 name = "wezterm-color-types"
 version = "0.3.0"
-source = "git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276#89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+source = "git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050#5bd1a6af071cb65279e1bd0bd2aa2b455adb0050"
 dependencies = [
  "csscolorparser",
  "deltae",
  "num-traits",
  "serde",
- "wezterm-dynamic 0.2.1 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
+ "wezterm-dynamic 0.2.1 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
 ]
 
 [[package]]
@@ -8884,13 +8884,13 @@ dependencies = [
 [[package]]
 name = "wezterm-dynamic"
 version = "0.2.1"
-source = "git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276#89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+source = "git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050#5bd1a6af071cb65279e1bd0bd2aa2b455adb0050"
 dependencies = [
  "log",
  "ordered-float",
  "strsim",
  "thiserror 2.0.24",
- "wezterm-dynamic-derive 0.1.1 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
+ "wezterm-dynamic-derive 0.1.1 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
 ]
 
 [[package]]
@@ -8907,7 +8907,7 @@ dependencies = [
 [[package]]
 name = "wezterm-dynamic-derive"
 version = "0.1.1"
-source = "git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276#89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+source = "git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050#5bd1a6af071cb65279e1bd0bd2aa2b455adb0050"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8917,7 +8917,7 @@ dependencies = [
 [[package]]
 name = "wezterm-escape-parser"
 version = "0.1.0"
-source = "git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276#89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+source = "git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050#5bd1a6af071cb65279e1bd0bd2aa2b455adb0050"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
@@ -8933,10 +8933,10 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.24",
  "vtparse 0.7.0",
- "wezterm-blob-leases 0.1.1 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
- "wezterm-color-types 0.3.0 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
- "wezterm-dynamic 0.2.1 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
- "wezterm-input-types 0.1.0 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
+ "wezterm-blob-leases 0.1.1 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
+ "wezterm-color-types 0.3.0 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
+ "wezterm-dynamic 0.2.1 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
+ "wezterm-input-types 0.1.0 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
  "windows-sys 0.61.2",
 ]
 
@@ -8956,18 +8956,18 @@ dependencies = [
 [[package]]
 name = "wezterm-input-types"
 version = "0.1.0"
-source = "git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276#89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+source = "git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050#5bd1a6af071cb65279e1bd0bd2aa2b455adb0050"
 dependencies = [
  "bitflags 1.3.2",
  "euclid",
  "serde",
- "wezterm-dynamic 0.2.1 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
+ "wezterm-dynamic 0.2.1 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
 ]
 
 [[package]]
 name = "wezterm-surface"
 version = "0.1.0"
-source = "git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276#89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+source = "git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050#5bd1a6af071cb65279e1bd0bd2aa2b455adb0050"
 dependencies = [
  "bitflags 2.13.2",
  "fancy-regex 0.14.0",
@@ -8976,19 +8976,19 @@ dependencies = [
  "ordered-float",
  "siphasher",
  "unicode-segmentation",
- "wezterm-bidi 0.2.3 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
+ "wezterm-bidi 0.2.3 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
  "wezterm-cell",
  "wezterm-char-props",
- "wezterm-color-types 0.3.0 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
- "wezterm-dynamic 0.2.1 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
+ "wezterm-color-types 0.3.0 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
+ "wezterm-dynamic 0.2.1 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
  "wezterm-escape-parser",
- "wezterm-input-types 0.1.0 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
+ "wezterm-input-types 0.1.0 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
 ]
 
 [[package]]
 name = "wezterm-term"
 version = "0.1.0"
-source = "git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276#89e01990a5ad0b30e67d84d68b2fc4ad4eb71276"
+source = "git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050#5bd1a6af071cb65279e1bd0bd2aa2b455adb0050"
 dependencies = [
  "anyhow",
  "bitflags 1.3.2",
@@ -9009,9 +9009,9 @@ dependencies = [
  "termwiz 0.24.0",
  "unicode-normalization",
  "url",
- "wezterm-bidi 0.2.3 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
+ "wezterm-bidi 0.2.3 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
  "wezterm-cell",
- "wezterm-dynamic 0.2.1 (git+https://github.com/wezterm/wezterm?rev=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276)",
+ "wezterm-dynamic 0.2.1 (git+https://github.com/wezterm/wezterm?rev=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050)",
  "wezterm-escape-parser",
  "wezterm-surface",
 ]
@@ -9163,7 +9163,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -9621,7 +9621,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
