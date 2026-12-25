@@ -4,6 +4,7 @@
 
 mod agent;
 mod auth;
+pub mod tunnel;
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +17,7 @@ use xcmd_protocol::{code, Choice};
 
 use crate::credentials::Secret;
 use crate::{Failure, Job, Result};
+use tunnel::{Hop, Stream};
 
 pub use agent::path as agent_path;
 pub use auth::forget_unlocked_keys;
@@ -38,12 +40,15 @@ pub struct Server {
     pub identity_file: Option<String>,
     /// Whether the SSH agent may be asked.
     pub agent: bool,
+    /// The SSH server to go through to it, by name (see [`Hop`]). None:
+    /// straight to it.
+    pub through: Option<String>,
 }
 
 impl Server {
-    /// `user@host:port`: what its password is saved for.
+    /// What its password is saved for (see [`account_through`]).
     pub fn account(&self) -> String {
-        account(&self.username, &self.host, self.port)
+        account_through(&self.username, &self.host, self.port, self.through.as_deref())
     }
 
     /// Its saved password.
@@ -55,6 +60,16 @@ impl Server {
 /// `user@host:port`.
 pub fn account(username: &str, host: &str, port: u16) -> String {
     format!("{username}@{}:{port}", host.to_lowercase())
+}
+
+/// The [`account`], and the SSH server gone through to it: behind another,
+/// `localhost` (say) is another server.
+pub fn account_through(username: &str, host: &str, port: u16, through: Option<&str>) -> String {
+    let account = account(username, host, port);
+    match through {
+        None => account,
+        Some(name) => format!("{account} via {}", Hop::parse(name).map_or_else(|_| name.to_owned(), |hop| hop.name())),
+    }
 }
 
 /// The saved password of `account` (see [`account`]). Named after the SFTP
@@ -70,6 +85,8 @@ pub struct Client {
     pub host_key: String,
     /// The server says it is OpenSSH.
     pub openssh: Arc<AtomicBool>,
+    /// The connection it goes through, which lasts as long.
+    _through: Option<Arc<Client>>,
 }
 
 /// `future`, for at most [`TIMEOUT`].
@@ -117,13 +134,23 @@ impl client::Handler for ServerKey {
 }
 
 /// Connects to `server` and logs in. A server without a `host_key` is asked
-/// about; `trust` saves the fingerprint the user trusted. Nothing secret is
+/// about, unless the user trusted that key for the same server elsewhere
+/// (as an SFTP connection, or for tunnels); `trust` saves the fingerprint the user trusted. Nothing secret is
 /// sent before the key is known to be right.
 pub async fn connect(server: &Server, job: &mut Job, mut trust: impl FnMut(&str) -> Result<()> + Send) -> Result<Client> {
     job.check()?;
-    let stream = tokio::time::timeout(TIMEOUT, tokio::net::TcpStream::connect((server.host.as_str(), server.port)))
-        .await
-        .map_err(|_| Failure::new("connection", format!("{} connection timed out", server.service)))??;
+    let (stream, through): (Box<dyn Stream>, _) = match &server.through {
+        Some(name) => {
+            let through = tunnel::tunnel(name, job).await?;
+            (through.open(&server.host, server.port).await?, Some(through))
+        }
+        None => {
+            let stream = tokio::time::timeout(TIMEOUT, tokio::net::TcpStream::connect((server.host.as_str(), server.port)))
+                .await
+                .map_err(|_| Failure::new("connection", format!("{} connection timed out", server.service)))??;
+            (Box::new(stream), None)
+        }
+    };
     let (keys, mut receiver) = mpsc::unbounded_channel();
     let config = client::Config { keepalive_interval: Some(Duration::from_secs(30)), keepalive_max: 3, ..Default::default() };
     let openssh = Arc::new(AtomicBool::new(false));
@@ -145,13 +172,20 @@ pub async fn connect(server: &Server, job: &mut Job, mut trust: impl FnMut(&str)
                     }
                     Some(_) => {}
                     None => {
-                        let answer = job.form(
+                        // (Behind an SSH server, the same address is another.)
+                        let known = if server.through.is_none() { tunnel::known_keys(&server.host, server.port)? } else { Vec::new() };
+                        let warning = match known.first() {
+                            Some(other) if !known.contains(&fingerprint) => format!("\nAnother connection trusts this server with a different key: {other}. The server may have changed, or this isn't it."),
+                            _ => String::new(),
+                        };
+                        let trusted = known.contains(&fingerprint);
+                        let answer = if trusted { None } else { Some(job.form(
                             &format!("Verify {} server", server.service),
-                            format!("{}\nSSH host key: {fingerprint}\nVerify this fingerprint with the server administrator before trusting it.", server.account()),
+                            format!("{}\nSSH host key: {fingerprint}\nVerify this fingerprint with the server administrator before trusting it.{warning}", server.account()),
                             Vec::new(),
                             vec![Choice::new("trust", "Trust and connect")],
-                        ).await?;
-                        if answer.choice != "trust" {
+                        ).await?) };
+                        if answer.is_some_and(|answer| answer.choice != "trust") {
                             return Err(Failure::new(code::CANCELLED, "Cancelled"));
                         }
                         trust(&fingerprint)?;
@@ -167,5 +201,5 @@ pub async fn connect(server: &Server, job: &mut Job, mut trust: impl FnMut(&str)
     };
     auth::authenticate(&mut handle, server, job).await?;
     job.check()?;
-    Ok(Client { handle, host_key, openssh })
+    Ok(Client { handle, host_key, openssh, _through: through })
 }

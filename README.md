@@ -1793,11 +1793,12 @@ connection (or use **F6** within `/` to change its name), and **F8** removes
 the bookmark, not the server's files. Connection bookmarks cannot be copied
 or moved into a remote directory.
 **Alt+Enter** on saved connections opens their settings on a **Connection**
-tab: hostname, port, username, private key file and whether to use the SSH
-agent, for one connection or several at once (**Ctrl+Z** undoes the
-change). A new hostname or port is another server, so its key is verified
-again on the next connection. When the account (username, hostname, port)
-changes, its saved password is forgotten unless another connection uses it.
+tab: hostname, port, username, private key file, whether to use the SSH
+agent, and the SSH tunnel, for one connection or several at once (**Ctrl+Z**
+undoes the change). A new hostname, port or tunnel is another server, so its
+key is verified again on the next connection. When the account (username,
+hostname, port, tunnel) changes, its saved password is forgotten unless
+another connection uses it.
 To load it from somewhere else, put its package folder in
 `XCMD_PLUGIN_PATH`.
 
@@ -1924,6 +1925,40 @@ Range reads check file size and modification
 time before and after reading; SFTP's seconds-resolution metadata cannot
 detect a same-size rewrite that preserves that timestamp. Terminal support
 for remote plugins remains disabled.
+
+#### SSH tunnels
+
+A server that can only be reached from another one (a bastion, or jump host)
+is connected to through it, as `ssh -J` does: open **SSH tunnel** in the new
+connection's form and enter that SSH server. The connection's own hostname is
+then as the SSH server knows it: `localhost` is the SSH server itself.
+
+An SSH server is entered once. The `▾` of the tunnel's **Host** lists those
+used before and the servers of your SFTP connections; picking one fills in the
+rest. Its key and password are the same ones an SFTP connection to it uses, so
+they aren't asked about twice. It has to allow TCP forwarding; it needn't offer
+SFTP or a shell.
+
+The SSH servers are saved for all plugins, by `user@host` (and `:port`, unless
+it is 22):
+
+```toml
+[ssh."alice@bastion.example.com"]
+# host_key is added after you approve the server's fingerprint.
+# Optional, as for a connection:
+identity_file = "~/.ssh/id_ed25519_work"
+agent = false
+
+[plugin.sftp.connections."Inner server"]
+host = "inner.example.com"
+port = 22
+username = "alice"
+ssh = "alice@bastion.example.com"
+```
+
+A change to an SSH server is for every connection through it. It is forgotten
+when the last of them is removed, and its password too, unless an SFTP
+connection uses the same account.
 
 ### FTP plugin
 

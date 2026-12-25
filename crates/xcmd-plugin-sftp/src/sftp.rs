@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
@@ -97,11 +97,9 @@ impl From<russh_sftp::client::error::Error> for Failure {
 }
 
 struct Session {
-    ssh: client::Handle<ssh::ServerKey>,
+    client: ssh::Client,
     sftp: SftpSession,
     connection: Connection,
-    /// The server is OpenSSH (see [`make_link`]).
-    openssh: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -123,7 +121,7 @@ impl Clients {
         };
         if guard
             .as_ref()
-            .is_some_and(|s| s.ssh.is_closed() || s.connection != *connection)
+            .is_some_and(|s| s.client.handle.is_closed() || s.connection != *connection)
         {
             *guard = None;
         }
@@ -147,26 +145,21 @@ impl Clients {
 }
 
 async fn connect(name: &str, connection: &Connection, job: &mut Job) -> Result<Session> {
-    let ssh::Client {
-        handle: ssh,
-        host_key,
-        openssh,
-    } = ssh::connect(&connection.server(), job, |fingerprint| {
+    let client = ssh::connect(&connection.server(), job, |fingerprint| {
         Ok(connections::trust(name, connection, fingerprint)?)
     })
     .await?;
     let trusted = Connection {
-        host_key: Some(host_key),
+        host_key: Some(client.host_key.clone()),
         ..connection.clone()
     };
-    let channel = network(ssh.channel_open_session()).await?;
+    let channel = network(client.handle.channel_open_session()).await?;
     network(channel.request_subsystem(true, "sftp")).await?;
     let sftp = SftpSession::new(channel.into_stream()).await?;
     sftp.set_timeout(TIMEOUT.as_secs());
     Ok(Session {
-        ssh,
+        client,
         sftp,
-        openssh,
         connection: trusted,
     })
 }
@@ -246,9 +239,13 @@ fn props_decls() -> Vec<PropDecl> {
             .only(Kind::Dir)
             .hint("empty: your SSH agent and the usual keys in ~/.ssh"),
         PropDecl::new("agent", "Use the SSH agent", PropType::Flag, CONNECTION).edit().only(Kind::Dir),
+        PropDecl::new("ssh", "SSH tunnel", PropType::Text, CONNECTION)
+            .edit()
+            .only(Kind::Dir)
+            .hint("the SSH server to go through: user@host or user@host:port; empty: none"),
         PropDecl::new("host_key", "Server key", PropType::Text, CONNECTION)
             .only(Kind::Dir)
-            .hint("verified again on the next connection when the hostname or port changes"),
+            .hint("verified again on the next connection when the hostname, port or tunnel changes"),
     ]
 }
 
@@ -263,12 +260,13 @@ fn connection_values(c: &Connection) -> Vec<(String, PropValue)> {
         ("username".into(), PropValue::Text(c.username.clone())),
         ("identity_file".into(), PropValue::Text(c.identity_file.clone().unwrap_or_default())),
         ("agent".into(), PropValue::Bool(c.uses_agent())),
+        ("ssh".into(), PropValue::Text(c.ssh.clone().unwrap_or_default())),
         ("host_key".into(), PropValue::Text(c.host_key.clone().unwrap_or_else(|| "Not verified yet".into()))),
     ]
 }
 
-/// Connection `c` with the Connection tab's changes. A new hostname or port
-/// is another server: its key is verified again on the next connection.
+/// Connection `c` with the Connection tab's changes. A new hostname, port or
+/// tunnel is another server: its key is verified again on the next connection.
 fn edit_connection(c: &Connection, set: &[(String, PropChange)]) -> Result<Connection> {
     let invalid = |message: String| Failure::new(code::INVALID_VALUE, message);
     let text = |key: &str, value: &PropValue| match value {
@@ -295,6 +293,10 @@ fn edit_connection(c: &Connection, set: &[(String, PropChange)]) -> Result<Conne
                 let file = text(key, value)?;
                 new.identity_file = (!file.is_empty()).then_some(file);
             }
+            "ssh" => {
+                let hop = text(key, value)?;
+                new.ssh = if hop.is_empty() { None } else { Some(ssh::tunnel::Hop::parse(&hop)?.name()) };
+            }
             "agent" => {
                 let on = value.as_bool().ok_or_else(|| invalid("agent must be on or off".into()))?;
                 // On is the default, so it isn't written.
@@ -303,7 +305,7 @@ fn edit_connection(c: &Connection, set: &[(String, PropChange)]) -> Result<Conne
             other => return Err(invalid(format!("{other} isn't a setting of a saved connection"))),
         }
     }
-    if !new.host.eq_ignore_ascii_case(&c.host) || new.port != c.port {
+    if !new.host.eq_ignore_ascii_case(&c.host) || new.port != c.port || new.ssh != c.ssh {
         new.host_key = None;
     }
     new.validate().map_err(|e| invalid(e.message))?;
@@ -1106,7 +1108,7 @@ async fn place_all(session: &Session, source: &str, destination: &str, moving: b
 /// keeps doing so for its clients' sake.
 async fn make_link(session: &Session, link: &str, target: &str) -> Result<()> {
     let sftp = &session.sftp;
-    if session.openssh.load(Ordering::Relaxed) {
+    if session.client.openssh.load(Ordering::Relaxed) {
         sftp.symlink(target, link).await?;
     } else {
         sftp.symlink(link, target).await?;
@@ -1208,7 +1210,10 @@ pub async fn handle(
                     // The top level's columns: Address, Server key, Login.
                     let values = saved.get(&name).map_or_else(Vec::new, |c| {
                         vec![
-                            Value::Text(format!("{}@{}:{}", c.username, c.host, c.port)),
+                            Value::Text(match &c.ssh {
+                                None => format!("{}@{}:{}", c.username, c.host, c.port),
+                                Some(ssh) => format!("{}@{}:{} via {ssh}", c.username, c.host, c.port),
+                            }),
                             Value::Text(if c.host_key.is_some() { "Trusted" } else { "Not yet" }.into()),
                             Value::Text(c.login()),
                         ]
@@ -1659,6 +1664,10 @@ fn shell_key(name: &str, connection: &Connection) -> String {
             .unwrap_or_default()
             .as_bytes(),
     );
+    if let Some(ssh) = &connection.ssh {
+        digest.update([0]);
+        digest.update(ssh.as_bytes());
+    }
     format!("{name}:{:x}", digest.finalize())
 }
 
@@ -1857,7 +1866,7 @@ async fn shell(path: &str, cols: u16, rows: u16, clients: &Clients, job: &mut Jo
         .remove(name)
         .ok_or_else(|| Failure::new(code::NOT_FOUND, "SFTP connection not found"))?;
     let session = clients.session(name, &connection, job).await?;
-    let mut channel = network(session.as_ref().unwrap().ssh.channel_open_session()).await?;
+    let mut channel = network(session.as_ref().unwrap().client.handle.channel_open_session()).await?;
     drop(session);
     let mut commands = job
         .commands

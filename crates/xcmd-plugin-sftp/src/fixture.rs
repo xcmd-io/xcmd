@@ -3,7 +3,7 @@ use super::*;
 use keyring::credential::{CredentialApi, CredentialBuilderApi};
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Duration;
 
 use xcmd_protocol::Choice;
@@ -94,6 +94,10 @@ struct Fixture {
     signatures: Arc<Mutex<Vec<String>>>,
     /// An accepted key is only half: a password must follow.
     key_then_password: Arc<AtomicBool>,
+    /// Where it forwards to: the port on this computer for each host and
+    /// port it knows.
+    forwards: Arc<Mutex<HashMap<(String, u32), u16>>>,
+    refuse_forwarding: Arc<AtomicBool>,
 }
 
 impl russh::server::Server for Fixture {
@@ -175,6 +179,34 @@ impl russh::server::Handler for Ssh {
     ) -> std::result::Result<(), Self::Error> {
         self.channels.insert(channel.id(), channel);
         reply.accept().await;
+        Ok(())
+    }
+
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host: &str,
+        port: u32,
+        _: &str,
+        _: u32,
+        reply: ChannelOpenHandle,
+        _: &mut SshSession,
+    ) -> std::result::Result<(), Self::Error> {
+        use russh::ChannelOpenFailure::{AdministrativelyProhibited, ConnectFailed};
+        if self.fixture.refuse_forwarding.load(Ordering::Relaxed) {
+            reply.reject(AdministrativelyProhibited).await;
+            return Ok(());
+        }
+        let known = self.fixture.forwards.lock().unwrap().get(&(host.to_owned(), port)).copied();
+        let Some(port) = known else {
+            reply.reject(ConnectFailed).await;
+            return Ok(());
+        };
+        let mut target = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        reply.accept().await;
+        tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut channel.into_stream(), &mut target).await;
+        });
         Ok(())
     }
 
@@ -638,10 +670,10 @@ async fn replaces_files(fixture: &Fixture, session: &Session, connection: &Conne
         make_link(session, "/new-link", "doc").await.unwrap();
         assert_eq!(fixture.links.lock().unwrap().get("/new-link").map(String::as_str), Some("doc"));
         fixture.links.lock().unwrap().clear();
-        session.openssh.store(true, Ordering::Relaxed);
+        session.client.openssh.store(true, Ordering::Relaxed);
         make_link(session, "/new-link", "doc").await.unwrap_err();
         assert_eq!(fixture.links.lock().unwrap().get("doc").map(String::as_str), Some("/new-link"));
-        session.openssh.store(false, Ordering::Relaxed);
+        session.client.openssh.store(false, Ordering::Relaxed);
         fixture.links.lock().unwrap().clear();
 
         // The last rename fails: the old file is there as before.
@@ -906,6 +938,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             host_key: None,
             identity_file: None,
             agent: None,
+            ssh: None,
         };
         let (mut create_job, create) = detached(0);
         for (q, configured_port) in [(1, 0), (2, port)] {
@@ -1680,6 +1713,7 @@ fn live_key_and_agent_authentication() {
             host_key: Some(host_key.clone()),
             identity_file: None,
             agent: Some(false),
+            ssh: None,
         };
         let accept = |keys: &[&PrivateKey]| {
             *fixture.keys.lock().unwrap() = keys.iter().map(|k| k.public_key().clone()).collect();
@@ -1960,5 +1994,164 @@ fn connection_properties() {
         run(set(&["a", "b"], &[("agent", PropValue::Bool(false))])).await.unwrap();
         assert_eq!((get("a").agent, get("b").agent), (Some(false), Some(false)));
         println!("CONNECTION_PROPERTIES_DONE");
+    });
+}
+
+/// Two servers: one reached only through the other, by a name only that one
+/// knows.
+#[test]
+fn live_connections_through_an_ssh_server() {
+    const TEST: &str = "sftp::fixture::live_connections_through_an_ssh_server";
+    if std::env::var_os("XCMD_SFTP_FIXTURE_CHILD").is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env("XCMD_SFTP_FIXTURE_CHILD", "1")
+            .env("APPDATA", directory.path())
+            .env("HOME", directory.path())
+            .env("USERPROFILE", directory.path())
+            .env("XDG_CONFIG_HOME", directory.path())
+            .env_remove("SSH_AUTH_SOCK")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+        assert!(stdout.contains("TUNNEL_TESTS_DONE"), "{stdout}");
+        let forms: Vec<_> = stdout
+            .lines()
+            .filter_map(|l| Response::from_line(l).ok())
+            .filter_map(|r| if let Response::Form { title, message, sections, .. } = r { Some((title, message, sections)) } else { None })
+            .collect();
+        // The section opens by itself for what is wrong in it.
+        assert_eq!(forms[0].2.iter().map(|s| s.open).collect::<Vec<_>>(), [false]);
+        assert_eq!(forms[1].2.iter().map(|s| s.open).collect::<Vec<_>>(), [true]);
+        assert!(forms[1].1.contains("The SSH tunnel needs"), "{}", forms[1].1);
+        let titles: Vec<&str> = forms[2..6].iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(titles, ["Verify SSH tunnel server", "SSH tunnel authentication", "Verify SFTP server", "SFTP authentication"]);
+        assert!(forms[4].1.contains("fixture@inner.example:2200 via fixture@127.0.0.1:"), "{}", forms[4].1);
+        assert_eq!(forms.iter().filter(|f| f.1.contains("trusts this server with a different key")).count(), 1);
+        return;
+    }
+    use russh::keys::{Algorithm, PrivateKey};
+    use russh::MethodKind::Password;
+    use xcmd_plugin_kit::ssh;
+    keyring::set_default_credential_builder(Box::new(TestCredentials::default()));
+    let rng = &mut rand::rng();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        // The user's own agent is never asked.
+        xcmd_core::config::update(|config| {
+            let missing = if cfg!(windows) { r"\\.\pipe\xcmd-sftp-test-no-agent" } else { "/nonexistent/agent.sock" };
+            *config = format!("[plugin.sftp]\nagent_path = '{missing}'\n").parse().unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let (bastion, inner) = (Fixture::default(), Fixture::default());
+        inner.files.lock().unwrap().extend([("/".to_owned(), None), ("/f".to_owned(), Some(b"inside".to_vec()))]);
+        bastion.files.lock().unwrap().insert("/".into(), None);
+        let inner_port = serve(&inner, PrivateKey::random(rng, Algorithm::Ed25519).unwrap(), &[Password]).await;
+        let port = serve(&bastion, PrivateKey::random(rng, Algorithm::Ed25519).unwrap(), &[Password]).await;
+        bastion.forwards.lock().unwrap().insert(("inner.example".into(), 2200), inner_port);
+        let hop = format!("fixture@127.0.0.1:{port}");
+        let port = port.to_string();
+        let get = |name: &str| connections::load().unwrap().remove(name).unwrap();
+        let saved_hop = || xcmd_core::config::load().unwrap().get("ssh").and_then(|t| t.get(&hop)).cloned();
+        let logins = |fixture: &Fixture| fixture.passwords.load(Ordering::Relaxed);
+        let make = |name: &str| Request::Mkdir { id: 5, path: String::new(), name: name.into() };
+        let remove = |name: &str| Request::Delete { id: 6, path: String::new(), names: vec![name.into()], trash: false };
+
+        // Entered in the form, wrong at first.
+        let base = [("host", "inner.example"), ("port", "2200"), ("username", "fixture"), ("ssh_host", "127.0.0.1"), ("ssh_port", port.as_str())];
+        let with = |more: &[(&'static str, &'static str)]| [&base[..], more].concat();
+        let clients = Clients::default();
+        let mut job = answering(&[("save", &base), ("save", &with(&[("ssh_username", "fixture")]))]);
+        handle(make("a"), &clients, &Writes::default(), &mut job).await.unwrap();
+        let a = get("a");
+        assert_eq!(a.ssh.as_deref(), Some(hop.as_str()));
+        assert!(saved_hop().is_some());
+
+        // Both servers are verified and logged in to.
+        let password: (&str, &[(&str, &str)]) = ("connect", &[("password", "fixture-password")]);
+        let mut job = answering(&[("trust", &[]), password, ("trust", &[]), password]);
+        let session = connect("a", &a, &mut job).await.unwrap();
+        assert_eq!(job.asked(), 4);
+        assert!(matches!(read_file(&session, 2, "/f", 0, 6, None).await.unwrap(), Response::Data { size: 6, .. }));
+        assert!(get("a").host_key.is_some());
+        let hop_key = saved_hop().unwrap()["host_key"].as_str().unwrap().to_owned();
+        assert_ne!(get("a").host_key, Some(hop_key.clone()));
+        // Its password isn't for the same address reached straight.
+        assert!(saved_password(&get("a")).await.is_some());
+        assert!(saved_password(&Connection { ssh: None, ..get("a") }).await.is_none());
+
+        // Another through the same one shares its connection.
+        connections::insert("b", &get("a")).unwrap();
+        let before = logins(&bastion);
+        let mut job = answering(&[]);
+        let second = connect("b", &get("b"), &mut job).await.unwrap();
+        assert_eq!((logins(&bastion), logins(&inner)), (before, 2));
+        drop((session, second));
+
+        // An SFTP connection to the SSH server itself: its key is trusted
+        // already, and its password saved.
+        let straight = Connection { host: "127.0.0.1".into(), port: port.parse().unwrap(), username: "fixture".into(), ..Default::default() };
+        connections::insert("c", &straight).unwrap();
+        connect("c", &straight, &mut answering(&[])).await.unwrap();
+        assert_eq!(get("c").host_key.as_deref(), Some(hop_key.as_str()));
+        // With only another key known for it, that is said.
+        let other = |config: &mut toml::Table, key: &str| {
+            config["ssh"][&hop]["host_key"] = key.into();
+            config["plugin"]["sftp"]["connections"]["c"]["host_key"] = key.into();
+            Ok(())
+        };
+        xcmd_core::config::update(|config| other(config, "SHA256:other")).unwrap();
+        let error = connect("d", &straight, &mut answering(&[("cancel", &[])])).await.err().unwrap();
+        assert_eq!(error.code, code::CANCELLED);
+        // The SSH server's own key changed: nothing goes through it.
+        let error = connect("a", &get("a"), &mut answering(&[])).await.err().unwrap();
+        assert_eq!(error.code, "host_key_changed");
+        assert!(error.message.starts_with(&format!("SSH tunnel through {hop}: ")), "{}", error.message);
+        xcmd_core::config::update(|config| other(config, &hop_key)).unwrap();
+
+        // Why it can't go on from there.
+        let nowhere = Connection { host: "nowhere.example".into(), ..get("a") };
+        let error = connect("a", &nowhere, &mut answering(&[])).await.err().unwrap();
+        assert!(error.message.contains("can't connect to nowhere.example:2200"), "{}", error.message);
+        bastion.refuse_forwarding.store(true, Ordering::Relaxed);
+        let error = connect("a", &get("a"), &mut answering(&[])).await.err().unwrap();
+        assert!(error.message.contains("AllowTcpForwarding"), "{}", error.message);
+        bastion.refuse_forwarding.store(false, Ordering::Relaxed);
+
+        // Another key for an SSH server others use is asked about.
+        let changed = with(&[("ssh_username", "fixture"), ("ssh_identity_file", "~/k")]);
+        let error = handle(make("e"), &clients, &Writes::default(), &mut answering(&[("save", &changed), ("back", &[]), ("cancel", &[])])).await.unwrap_err();
+        assert_eq!(error.code, code::CANCELLED);
+        assert!(saved_hop().unwrap().get("identity_file").is_none() && !connections::load().unwrap().contains_key("e"));
+        handle(make("e"), &clients, &Writes::default(), &mut answering(&[("save", &changed), ("change", &[])])).await.unwrap();
+        assert_eq!(saved_hop().unwrap()["identity_file"].as_str(), Some("~/k"));
+
+        // Properties: another way there is another server.
+        let set = |value: &str| Request::SetProps {
+            id: 7, path: String::new(), names: vec!["e".into()], recurse: false,
+            set: vec![("ssh".into(), PropChange::Set(PropValue::Text(value.into())))],
+        };
+        connections::trust("e", &get("e"), "SHA256:e").unwrap();
+        let error = handle(set("bastion"), &clients, &Writes::default(), &mut answering(&[])).await.unwrap_err();
+        assert_eq!(error.code, code::INVALID_VALUE);
+        handle(set("me@Bastion.example"), &clients, &Writes::default(), &mut answering(&[])).await.unwrap();
+        assert_eq!((get("e").ssh.as_deref(), get("e").host_key), (Some("me@bastion.example"), None));
+        assert!(xcmd_core::config::load().unwrap()["ssh"].get("me@bastion.example").is_some());
+
+        // The SSH server is forgotten with the last connection through it,
+        // its password with the last use of the account.
+        for name in ["e", "a"] {
+            handle(remove(name), &clients, &Writes::default(), &mut answering(&[])).await.unwrap();
+        }
+        assert!(saved_hop().is_some());
+        handle(remove("b"), &clients, &Writes::default(), &mut answering(&[])).await.unwrap();
+        assert!(xcmd_core::config::load().unwrap()["ssh"].as_table().unwrap().is_empty());
+        assert!(!ssh::tunnel::is_hop(&straight.credential_id()).unwrap());
+        assert!(saved_password(&straight).await.is_some(), "c still has it");
+        handle(remove("c"), &clients, &Writes::default(), &mut answering(&[])).await.unwrap();
+        assert!(saved_password(&straight).await.is_none());
+        println!("TUNNEL_TESTS_DONE");
     });
 }

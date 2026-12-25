@@ -1,0 +1,459 @@
+//! Reaching a server through another, an SSH server that forwards to it
+//! (as `ssh -J` does): the SSH servers used for that, shared by all plugins
+//! (`[ssh."user@host"]` in the settings file), the section of a connection's
+//! form where one is entered, and the forwarding itself.
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock, Weak};
+
+use russh::ChannelOpenFailure;
+use serde::Deserialize;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Mutex as AsyncMutex;
+use xcmd_protocol::{code, Choice, FormField, FormSection, Suggestion};
+
+use super::{account, connect, Client, Server, TIMEOUT};
+use crate::{Failure, Job, Result};
+
+/// The table of the SSH servers.
+const TABLE: &str = "ssh";
+
+/// A connection to a server, straight or through another.
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+/// An SSH server to go through: which one, as whom. Written `user@host`,
+/// with `:port` unless it is 22, and the host in lower case; that is its
+/// name in the settings, and in the connections that use it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hop {
+    pub username: String,
+    pub host: String,
+    pub port: u16,
+}
+
+impl Hop {
+    pub fn new(username: &str, host: &str, port: u16) -> Result<Self> {
+        let (username, host) = (username.trim(), host.trim());
+        let odd = |c: char| c.is_whitespace() || c.is_control() || "@/[]".contains(c);
+        if host.is_empty() || host.contains(odd) || port == 0 || username.is_empty() || username.chars().any(char::is_control) {
+            return Err(Failure::new(code::INVALID_VALUE, "The SSH tunnel needs a hostname, a port from 1 to 65535, and a username"));
+        }
+        Ok(Self { username: username.to_owned(), host: host.to_lowercase(), port })
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        let invalid = || Failure::new(code::INVALID_VALUE, "Enter the SSH server of the tunnel as user@host or user@host:port");
+        let (username, address) = text.trim().rsplit_once('@').ok_or_else(invalid)?;
+        let (host, port) = match address.strip_prefix('[') {
+            Some(rest) => {
+                let (host, after) = rest.split_once(']').ok_or_else(invalid)?;
+                let port = if after.is_empty() { None } else { Some(after.strip_prefix(':').ok_or_else(invalid)?) };
+                (host, port)
+            }
+            // (More than one colon: an IPv6 address.)
+            None if address.matches(':').count() == 1 => address.split_once(':').map_or((address, None), |(h, p)| (h, Some(p))),
+            None => (address, None),
+        };
+        let port = port.map_or(Ok(22), |p| p.parse().map_err(|_| invalid()))?;
+        Self::new(username, host, port).map_err(|_| invalid())
+    }
+
+    pub fn name(&self) -> String {
+        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
+        match self.port {
+            22 => format!("{}@{host}", self.username),
+            port => format!("{}@{host}:{port}", self.username),
+        }
+    }
+
+    /// What its password is saved for: the same as for an SFTP connection
+    /// to it.
+    pub fn account(&self) -> String {
+        account(&self.username, &self.host, self.port)
+    }
+
+    /// The server, with what is saved about it.
+    fn server(&self) -> Result<Server> {
+        let entry = entry(&xcmd_core::config::load()?, self).unwrap_or_default();
+        Ok(Server {
+            service: "SSH tunnel",
+            host: self.host.clone(),
+            port: self.port,
+            username: self.username.clone(),
+            host_key: entry.host_key,
+            identity_file: entry.identity_file,
+            agent: entry.agent != Some(false),
+            through: None,
+        })
+    }
+}
+
+/// What is saved about a [`Hop`]. Members of a later version are let be.
+#[derive(Clone, Debug, Default, Deserialize)]
+struct Entry {
+    host_key: Option<String>,
+    identity_file: Option<String>,
+    agent: Option<bool>,
+}
+
+/// A saved SFTP connection, as far as it matters here.
+#[derive(Deserialize)]
+struct Sftp {
+    host: String,
+    port: u16,
+    username: String,
+    ssh: Option<String>,
+    #[serde(flatten)]
+    entry: Entry,
+}
+
+/// The saved SSH servers.
+fn hops(config: &toml::Table) -> Vec<(Hop, Entry)> {
+    let Some(table) = config.get(TABLE).and_then(toml::Value::as_table) else { return Vec::new() };
+    table.iter().filter_map(|(name, v)| Some((Hop::parse(name).ok()?, v.clone().try_into().ok()?))).collect()
+}
+
+fn entry(config: &toml::Table, hop: &Hop) -> Option<Entry> {
+    hops(config).into_iter().find(|(h, _)| h == hop).map(|(_, e)| e)
+}
+
+/// The SFTP connections that go straight to their server, by name.
+fn sftp(config: &toml::Table) -> Vec<(String, Hop, Entry)> {
+    let connections = config.get("plugin").and_then(|p| p.get("sftp")).and_then(|s| s.get("connections")).and_then(toml::Value::as_table);
+    connections
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, v)| {
+            let c: Sftp = v.clone().try_into().ok()?;
+            let hop = Hop::new(&c.username, &c.host, c.port).ok()?;
+            c.ssh.is_none().then_some((name.clone(), hop, c.entry))
+        })
+        .collect()
+}
+
+/// How many saved connections, of all plugins, go through `hop`.
+fn users(config: &toml::Table, hop: &Hop) -> usize {
+    let plugins = config.get("plugin").and_then(toml::Value::as_table);
+    plugins
+        .into_iter()
+        .flat_map(|p| p.values())
+        .filter_map(|p| p.get("connections").and_then(toml::Value::as_table))
+        .flat_map(|c| c.values())
+        .filter_map(|c| c.get(TABLE).and_then(toml::Value::as_str))
+        .filter(|name| Hop::parse(name).as_ref().ok() == Some(hop))
+        .count()
+}
+
+/// The keys the user trusted `host` with, for a connection straight to it.
+pub(super) fn known_keys(host: &str, port: u16) -> Result<Vec<String>> {
+    let config = xcmd_core::config::load()?;
+    let all = hops(&config).into_iter().chain(sftp(&config).into_iter().map(|(_, hop, entry)| (hop, entry)));
+    Ok(all.filter(|(hop, _)| hop.host == host.to_lowercase() && hop.port == port).filter_map(|(_, entry)| entry.host_key).collect())
+}
+
+/// Whether `account` is an SSH server's that connections go through: then
+/// its password is still needed.
+pub fn is_hop(account: &str) -> Result<bool> {
+    Ok(hops(&xcmd_core::config::load()?).iter().any(|(hop, _)| hop.account() == account))
+}
+
+/// Changes what is saved about `hop` (made if it isn't there).
+fn update(hop: &Hop, change: impl FnOnce(&mut toml::Table)) -> Result<()> {
+    xcmd_core::config::update(|config| {
+        let broken = || std::io::Error::other("Invalid SSH server configuration");
+        let table = config
+            .entry(TABLE)
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .ok_or_else(broken)?;
+        // (By hand, it may be written another way.)
+        let name = table.keys().find(|name| Hop::parse(name).as_ref().ok() == Some(hop)).cloned().unwrap_or_else(|| hop.name());
+        let entry = table.entry(name).or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        change(entry.as_table_mut().ok_or_else(broken)?);
+        Ok(())
+    })
+    .map_err(|error| Failure::new("configuration", error.to_string()))
+}
+
+/// Saves `hop` if it isn't yet, with the key settings of an SFTP connection
+/// to the same account, if there is one.
+pub fn adopt(hop: &Hop) -> Result<()> {
+    let config = xcmd_core::config::load()?;
+    if entry(&config, hop).is_some() {
+        return Ok(());
+    }
+    let like = sftp(&config).into_iter().find(|(_, h, _)| h == hop).map(|(_, _, e)| e).unwrap_or_default();
+    update(hop, |entry| {
+        if let Some(file) = like.identity_file {
+            entry.insert("identity_file".into(), file.into());
+        }
+        if let Some(agent) = like.agent {
+            entry.insert("agent".into(), agent.into());
+        }
+    })
+}
+
+/// After a connection through `name` was removed: forgets the SSH server if
+/// no other goes through it, and its password if no SFTP connection has it.
+pub async fn release(name: &str) -> Result<()> {
+    let hop = Hop::parse(name)?;
+    let config = xcmd_core::config::load()?;
+    if users(&config, &hop) > 0 || entry(&config, &hop).is_none() {
+        return Ok(());
+    }
+    xcmd_core::config::update(|config| {
+        // (Unless one was added meanwhile.)
+        if users(config, &hop) == 0 {
+            if let Some(table) = config.get_mut(TABLE).and_then(toml::Value::as_table_mut) {
+                table.retain(|name, _| Hop::parse(name).as_ref().ok() != Some(&hop));
+            }
+        }
+        Ok(())
+    })?;
+    if !sftp(&config).iter().any(|(_, h, _)| h.account() == hop.account()) {
+        super::password(&hop.account()).forget().await?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- the form
+
+const HOST: &str = "ssh_host";
+const PORT: &str = "ssh_port";
+const USERNAME: &str = "ssh_username";
+const IDENTITY_FILE: &str = "ssh_identity_file";
+
+/// The section of a connection's form for its tunnel, `open` or not.
+pub fn section(open: bool) -> FormSection {
+    FormSection { key: TABLE.into(), label: "SSH tunnel".into(), open, summary: format!("{{{USERNAME}}}@{{{HOST}}}"), empty: "none".into() }
+}
+
+/// The section's fields, with what was entered in them already (`values`).
+/// Suggested are the SSH servers used before, and those of saved SFTP
+/// connections.
+pub fn fields(values: &BTreeMap<String, String>) -> Result<Vec<FormField>> {
+    let field = |key: &str, label: &str, value: &str| FormField {
+        key: key.into(),
+        label: label.into(),
+        value: values.get(key).map_or(value, String::as_str).to_owned(),
+        section: Some(TABLE.into()),
+        ..Default::default()
+    };
+    Ok(vec![
+        FormField { suggestions: suggestions([HOST, PORT, USERNAME, IDENTITY_FILE], true)?, ..field(HOST, "Host", "") },
+        field(PORT, "Port", "22"),
+        field(USERNAME, "Username", ""),
+        field(IDENTITY_FILE, "Private key file", ""),
+    ])
+}
+
+/// The saved SSH servers as suggestions that fill in the fields `keys`: the
+/// host, the port, the username and the private key file. With `also_sftp`,
+/// those of SFTP connections too.
+pub fn suggestions(keys: [&str; 4], also_sftp: bool) -> Result<Vec<Suggestion>> {
+    let config = xcmd_core::config::load()?;
+    let mut all: Vec<(String, Hop, Entry)> = hops(&config).into_iter().map(|(hop, entry)| (hop.name(), hop, entry)).collect();
+    if also_sftp {
+        for (name, hop, entry) in sftp(&config) {
+            if !all.iter().any(|(_, h, _)| *h == hop) {
+                all.push((format!("{} (SFTP: {name})", hop.name()), hop, entry));
+            }
+        }
+    }
+    let suggestion = |(label, hop, entry): (String, Hop, Entry)| {
+        let values = [hop.host, hop.port.to_string(), hop.username, entry.identity_file.unwrap_or_default()];
+        Suggestion { label, values: keys.map(str::to_owned).into_iter().zip(values).collect() }
+    };
+    Ok(all.into_iter().map(suggestion).collect())
+}
+
+/// The SSH server entered in the section and its private key file. None
+/// without a host: no tunnel.
+pub fn entered(values: &BTreeMap<String, String>) -> Result<Option<(Hop, Option<String>)>> {
+    let value = |key: &str| values.get(key).map_or("", |v| v.trim());
+    if value(HOST).is_empty() {
+        return Ok(None);
+    }
+    let hop = Hop::new(value(USERNAME), value(HOST), value(PORT).parse().unwrap_or(0))?;
+    Ok(Some((hop, Some(value(IDENTITY_FILE).to_owned()).filter(|f| !f.is_empty()))))
+}
+
+/// Saves the SSH server entered. If other connections go through it with
+/// another private key, asks first; false: not to be changed.
+pub async fn save(hop: &Hop, identity_file: Option<&str>, job: &mut Job) -> Result<bool> {
+    adopt(hop)?;
+    let config = xcmd_core::config::load()?;
+    let before = entry(&config, hop).unwrap_or_default().identity_file;
+    if before.as_deref() == identity_file {
+        return Ok(true);
+    }
+    let others = users(&config, hop);
+    if others > 0 {
+        let key = |file: Option<&str>| file.map_or("your SSH agent and the usual keys".to_owned(), str::to_owned);
+        let who = if others == 1 { "Another connection goes".to_owned() } else { format!("{others} other connections go") };
+        let answer = job
+            .form(
+                "Change the SSH server's key?",
+                format!("{who} through {}, logging in with {}. This changes it to {} for all of them.", hop.name(), key(before.as_deref()), key(identity_file)),
+                Vec::new(),
+                vec![Choice::new("change", "Change for all"), Choice::new("back", "Back")],
+            )
+            .await?;
+        if answer.choice != "change" {
+            return Ok(false);
+        }
+    }
+    update(hop, |entry| match identity_file {
+        Some(file) => {
+            entry.insert("identity_file".into(), file.into());
+        }
+        None => {
+            entry.remove("identity_file");
+        }
+    })?;
+    Ok(true)
+}
+
+// ---------------------------------------------------------- the forwarding
+
+/// The connection to an SSH server, as long as something goes through it.
+struct Open {
+    server: Server,
+    client: Weak<Client>,
+}
+
+/// One per SSH server, by name: what goes through the same one shares its
+/// connection, and waits while it is being made.
+type Slots = AsyncMutex<HashMap<String, Arc<AsyncMutex<Option<Open>>>>>;
+
+fn slots() -> &'static Slots {
+    static SLOTS: OnceLock<Slots> = OnceLock::new();
+    SLOTS.get_or_init(Default::default)
+}
+
+/// The connection to SSH server `name` (see [`Hop`]), made if there is none.
+/// It lasts as long as what is returned.
+// (Boxed: connecting may go through a tunnel, and this connects.)
+pub fn tunnel<'a>(name: &'a str, job: &'a mut Job) -> Pin<Box<dyn Future<Output = Result<Arc<Client>>> + Send + 'a>> {
+    Box::pin(async move {
+        let hop = Hop::parse(name)?;
+        let slot = slots().lock().await.entry(hop.name()).or_default().clone();
+        let mut slot = tokio::select! {
+            slot = slot.lock_owned() => slot,
+            _ = job.cancelled() => return Err(Failure::cancelled()),
+        };
+        let mut server = hop.server()?;
+        if let Some(open) = slot.as_ref().filter(|open| open.server == server) {
+            if let Some(client) = open.client.upgrade().filter(|c| !c.handle.is_closed()) {
+                return Ok(client);
+            }
+        }
+        *slot = None;
+        let saved = |fingerprint: &str| {
+            update(&hop, |entry| {
+                entry.insert("host_key".into(), fingerprint.into());
+            })
+        };
+        let client = connect(&server, job, saved).await.map_err(|error| match error.code {
+            code::CANCELLED => error,
+            code => Failure::new(code, format!("SSH tunnel through {name}: {}", error.message)),
+        })?;
+        server.host_key = Some(client.host_key.clone());
+        let client = Arc::new(client);
+        *slot = Some(Open { server, client: Arc::downgrade(&client) });
+        Ok(client)
+    })
+}
+
+impl Client {
+    /// A connection from this SSH server on to `host` (as it knows it).
+    pub async fn open(&self, host: &str, port: u16) -> Result<Box<dyn Stream>> {
+        let opened = tokio::time::timeout(TIMEOUT, self.handle.channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0));
+        let why = match opened.await {
+            Ok(Ok(channel)) => return Ok(Box::new(channel.into_stream())),
+            Ok(Err(russh::Error::ChannelOpenFailure(ChannelOpenFailure::AdministrativelyProhibited))) => {
+                format!("The SSH server doesn't allow forwarding to {host}:{port}. Ask its administrator about AllowTcpForwarding and PermitOpen.")
+            }
+            Ok(Err(russh::Error::ChannelOpenFailure(ChannelOpenFailure::ConnectFailed))) => {
+                format!("The SSH server can't connect to {host}:{port}. The address is as seen from the SSH server.")
+            }
+            Ok(Err(error)) => format!("The SSH server didn't forward to {host}:{port}: {error}"),
+            Err(_) => format!("The SSH server didn't connect to {host}:{port} in time."),
+        };
+        Err(Failure::new("connection", why))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_servers_are_named_by_user_host_and_port() {
+        let name = |text: &str| Hop::parse(text).map(|h| h.name());
+        for (text, expected) in [
+            ("alice@Bastion.example.com", "alice@bastion.example.com"),
+            (" alice@bastion:22 ", "alice@bastion"),
+            ("alice@bastion:2222", "alice@bastion:2222"),
+            ("alice@corp@bastion", "alice@corp@bastion"),
+            ("alice@::1", "alice@[::1]"),
+            ("alice@[::1]:2222", "alice@[::1]:2222"),
+        ] {
+            assert_eq!(name(text).unwrap(), expected, "{text}");
+            assert_eq!(name(expected).unwrap(), expected, "reads what it writes");
+        }
+        for bad in ["", "bastion", "@bastion", "alice@", "alice@bastion:", "alice@bastion:0", "alice@bastion:70000", "alice@two words", "alice@[::1", "alice@[::1]x"] {
+            assert!(name(bad).is_err(), "{bad}");
+        }
+        assert!(Hop::new("alice", "bob@bastion", 22).is_err());
+        assert_eq!(Hop::parse("alice@Bastion").unwrap().account(), "alice@bastion:22");
+    }
+
+    #[test]
+    fn what_is_entered_in_the_section() {
+        let values = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect::<BTreeMap<_, _>>();
+        assert_eq!(entered(&values(&[(PORT, "22")])).unwrap(), None);
+        assert_eq!(entered(&values(&[(HOST, " "), (USERNAME, "alice")])).unwrap(), None, "no host: no tunnel");
+        let (hop, key) = entered(&values(&[(HOST, "bastion"), (PORT, "2222"), (USERNAME, "alice"), (IDENTITY_FILE, " ")])).unwrap().unwrap();
+        assert_eq!((hop.name().as_str(), key), ("alice@bastion:2222", None));
+        for bad in [&[(HOST, "bastion"), (PORT, "22")][..], &[(HOST, "bastion"), (USERNAME, "a"), (PORT, "x")], &[(HOST, "a@b"), (USERNAME, "a"), (PORT, "22")]] {
+            assert!(entered(&values(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn connections_of_all_plugins_share_ssh_servers() {
+        let config: toml::Table = r#"
+            [ssh."alice@Bastion"]
+            host_key = "SHA256:b"
+            from_a_later_version = 1
+            [ssh."not one"]
+            [plugin.mysql.connections.shop]
+            server = "db"
+            ssh = "alice@bastion:22"
+            [plugin.sftp.connections.inner]
+            host = "inner"
+            port = 22
+            username = "bob"
+            ssh = "alice@bastion"
+            [plugin.sftp.connections.box]
+            host = "Box"
+            port = 2222
+            username = "carol"
+            host_key = "SHA256:c"
+            identity_file = "~/k"
+        "#
+        .parse()
+        .unwrap();
+        let hop = Hop::parse("alice@bastion").unwrap();
+        assert_eq!(users(&config, &hop), 2);
+        assert_eq!(entry(&config, &hop).unwrap().host_key.as_deref(), Some("SHA256:b"));
+        assert_eq!(hops(&config).len(), 1);
+        let sftp = sftp(&config);
+        assert_eq!(sftp.len(), 1, "not one that goes through a tunnel itself");
+        assert_eq!((sftp[0].1.name().as_str(), sftp[0].2.identity_file.as_deref()), ("carol@box:2222", Some("~/k")));
+    }
+}

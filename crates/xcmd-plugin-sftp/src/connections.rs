@@ -21,6 +21,10 @@ pub struct Connection {
     /// `false`: never ask the SSH agent. Unset means true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<bool>,
+    /// The SSH server to go through (`user@host`, `user@host:port`), which
+    /// `[ssh]` has more about. The host is then as that server knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<String>,
 }
 
 impl Connection {
@@ -49,6 +53,9 @@ impl Connection {
                 "The private key file must be a path, or left empty",
             ));
         }
+        if let Some(ssh) = &self.ssh {
+            ssh::tunnel::Hop::parse(ssh)?;
+        }
         Ok(())
     }
 
@@ -71,7 +78,7 @@ impl Connection {
     }
 
     pub fn credential_id(&self) -> String {
-        ssh::account(&self.username, &self.host, self.port)
+        ssh::account_through(&self.username, &self.host, self.port, self.ssh.as_deref())
     }
 
     /// Its saved password: one per account, shared by connections to it.
@@ -89,6 +96,7 @@ impl Connection {
             host_key: self.host_key.clone(),
             identity_file: self.identity_file.clone(),
             agent: self.uses_agent(),
+            through: self.ssh.clone(),
         }
     }
 }
@@ -254,7 +262,13 @@ pub async fn edit(name: &str, before: &Connection, after: &Connection) -> Result
     })
     .map_err(config_error)?;
     let old = before.credential_id();
-    if after.credential_id() != old && !load()?.values().any(|c| c.credential_id() == old) {
+    if let Some(ssh) = &after.ssh {
+        ssh::tunnel::adopt(&ssh::tunnel::Hop::parse(ssh)?)?;
+    }
+    if after.credential_id() != old
+        && !load()?.values().any(|c| c.credential_id() == old)
+        && !ssh::tunnel::is_hop(&old)?
+    {
         before.secret().forget().await?;
     }
     Ok(())
@@ -296,6 +310,7 @@ pub async fn remove(name: &str) -> Result<()> {
     if !connections
         .values()
         .any(|c| c.credential_id() == connection.credential_id())
+        && !ssh::tunnel::is_hop(&connection.credential_id())?
     {
         connection.secret().forget().await?;
     }
@@ -306,7 +321,11 @@ pub async fn remove(name: &str) -> Result<()> {
         })?;
         Ok(())
     })
-    .map_err(config_error)
+    .map_err(config_error)?;
+    if let Some(ssh) = &connection.ssh {
+        ssh::tunnel::release(ssh).await?;
+    }
+    Ok(())
 }
 
 fn config_error(error: std::io::Error) -> Failure {
@@ -370,6 +389,7 @@ async fn ask_new(name: Option<&str>, job: &mut Job) -> Result<String> {
         ("username".into(), String::new()),
         ("identity_file".into(), String::new()),
     ]);
+    let mut tunnel_open = false;
     let note = "Leave the private key empty to use your SSH agent and the usual keys in ~/.ssh. \
 A password is requested only if the server needs one, and saved only in the OS credential store.";
     let mut message = match name {
@@ -381,23 +401,30 @@ A password is requested only if the server needs one, and saved only in the OS c
         if name.is_none() {
             fields.push(field("name", "Name", &values["name"]));
         }
-        fields.push(field("host", "Hostname", &values["host"]));
+        fields.push(FormField {
+            suggestions: ssh::tunnel::suggestions(["host", "port", "username", "identity_file"], false)?,
+            ..field("host", "Hostname", &values["host"])
+        });
         fields.push(field("port", "Port", &values["port"]));
         fields.push(field("username", "Username", &values["username"]));
         fields.push(FormField {
             required: false,
             ..field("identity_file", "Private key file", &values["identity_file"])
         });
+        fields.extend(ssh::tunnel::fields(&values)?);
+        let sections = vec![ssh::tunnel::section(tunnel_open)];
         let answer = job
-            .form("New SFTP connection", message.clone(), fields, vec![Choice::new("save", "Save")])
+            .form_with("New SFTP connection", message.clone(), sections, fields, vec![Choice::new("save", "Save")])
             .await?;
         if answer.choice != "save" {
             return Err(Failure::new(code::CANCELLED, "Cancelled"));
         }
         values = ["name", "host", "port", "username", "identity_file"]
             .into_iter()
-            .map(|key| (key.to_owned(), answer.values.get(key).cloned().unwrap_or_default().trim().to_owned()))
+            .map(|key| (key.to_owned(), String::new()))
+            .chain(answer.values.iter().map(|(key, value)| (key.clone(), value.trim().to_owned())))
             .collect();
+        tunnel_open = false;
         let chosen = name.map_or_else(|| values["name"].clone(), str::to_owned);
         if name.is_none() {
             // The name asked for here: refused names ask again, with why.
@@ -410,6 +437,14 @@ A password is requested only if the server needs one, and saved only in the OS c
                 continue;
             }
         }
+        let tunnel = match ssh::tunnel::entered(&values) {
+            Ok(tunnel) => tunnel,
+            Err(error) => {
+                message = format!("{}\n{note}", error.message);
+                tunnel_open = true;
+                continue;
+            }
+        };
         let connection = Connection {
             host: values["host"].clone(),
             port: values["port"].parse().unwrap_or(0),
@@ -417,9 +452,16 @@ A password is requested only if the server needs one, and saved only in the OS c
             host_key: None,
             identity_file: Some(values["identity_file"].clone()).filter(|f| !f.is_empty()),
             agent: None,
+            ssh: tunnel.as_ref().map(|(hop, _)| hop.name()),
         };
         match connection.validate() {
             Ok(()) => {
+                if let Some((hop, key)) = &tunnel {
+                    if !ssh::tunnel::save(hop, key.as_deref(), job).await? {
+                        tunnel_open = true;
+                        continue;
+                    }
+                }
                 insert(&chosen, &connection)?;
                 return Ok(chosen);
             }
@@ -480,6 +522,7 @@ mod tests {
             host_key: None,
             identity_file: None,
             agent: None,
+            ssh: None,
         };
         assert!(connection.validate().is_ok());
         assert!(Connection {
