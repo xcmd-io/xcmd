@@ -3812,7 +3812,7 @@ fn object_image(icon: ObjectIcon, side: u32, dark: bool) -> Option<egui::ColorIm
             svg = svg.replace(light, dark);
         }
     }
-    let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).ok()?;
+    let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default(), &resvg::usvg::Resolvers::default()).ok()?;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(side, side)?;
     let scale = side as f32 / tree.size().width().max(tree.size().height());
     resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
@@ -4289,7 +4289,7 @@ mod tests {
             assert_eq!(ObjectIcon::from_name(icon.name()), Some(icon));
             for dark in [false, true] {
                 let image = object_image(icon, 32, dark).unwrap_or_else(|| panic!("{icon:?} doesn't draw"));
-                let drawn = image.pixels.iter().filter(|p| p.a() > 0).count();
+                let drawn = image.pixels().iter().filter(|p| p.a() > 0).count();
                 assert!(drawn > 60, "{icon:?} (dark {dark}): {drawn} pixels");
             }
         }

@@ -19,12 +19,12 @@ rawzip = "0.5"
 xcmd-core = { path = "../xcmd-core" }
 xcmd-protocol = { path = "../xcmd-protocol" }
 xcmd-plugin-local = { path = "../xcmd-plugin-local" }
-eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11"] }
-fontdb = "0.16"
-skrifa = "0.44"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11"] }
+fontdb = "0.24"
+skrifa = "0.50"
 # Decoding images for the viewer's Image mode.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
-resvg = "0.50"
+resvg = "0.51"
 # The main window's native handle, to keep dialog windows above it (owner.rs).
 raw-window-handle = "0.6"
 tempfile = "3"
@@ -40,12 +40,12 @@ zeroize = "1"
 semver = "1"
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-irosashi = "0.3.2"
+irosashi = "0.5"
 
 # Windows' list of installed programs, to find editors (editors.rs).
 [target.'cfg(windows)'.dependencies]
-winreg = "0.10"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+winreg = "0.56"
+windows = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(unix)'.dependencies]
 tar = "0.4"
@@ -64,7 +64,8 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
 ] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
-zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+zbus = { version = "6.8", default-features = false, features = ["proxy", "default-rt"] }
+futures-lite = "2"
 
 # Files on the clipboard (os_clip.rs). All three are already in the build
 # through eframe's clipboard (arboard).
@@ -73,7 +74,7 @@ version = "3.7"
 default-features = false
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-x11rb = "0.13"
+x11rb = "0.14"
 wl-clipboard-rs = "0.9.3"
 
 [dev-dependencies]

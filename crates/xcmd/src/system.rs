@@ -314,8 +314,8 @@ mod imp {
     use std::sync::OnceLock;
 
     use eframe::egui;
-    use zbus::blocking::{Connection, Proxy};
-    use zbus::zvariant::{OwnedValue, Value};
+    use futures_lite::StreamExt;
+    use zbus::{Connection, OwnedVariant, Proxy, Variant};
 
     use super::Contrast;
 
@@ -357,7 +357,7 @@ mod imp {
         if STARTED.swap(true, Ordering::AcqRel) {
             return;
         }
-        let _ = std::thread::Builder::new().name("xcmd-portal-settings".into()).spawn(follow);
+        let _ = std::thread::Builder::new().name("xcmd-portal-settings".into()).spawn(|| zbus::block_on(follow()));
     }
 
     fn set(flag: &AtomicBool, on: bool) {
@@ -368,29 +368,29 @@ mod imp {
 
     /// Reads the settings, then follows them until the session ends. Without a
     /// session bus or a portal it gives up quietly: motion stays on.
-    fn follow() {
-        let Ok(conn) = Connection::session() else { return };
-        let Ok(proxy) = Proxy::new(&conn, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings")
+    async fn follow() {
+        let Ok(conn) = Connection::session().await else { return };
+        let Ok(proxy) = Proxy::new(&conn, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings").await
         else {
             return;
         };
         // The portal's own key (xdg-desktop-portal 1.21 and later), or
         // GNOME's from before it.
-        let own = read(&proxy, APPEARANCE, REDUCED_MOTION).and_then(|v| reduced_motion(&v));
+        let own = read(&proxy, APPEARANCE, REDUCED_MOTION).await.and_then(|v| reduced_motion(&v));
         match own {
             Some(reduced) => set(&REDUCED, reduced),
             None => {
-                if let Some(reduced) = read(&proxy, GNOME, ENABLE_ANIMATIONS).and_then(|v| animations_off(&v)) {
+                if let Some(reduced) = read(&proxy, GNOME, ENABLE_ANIMATIONS).await.and_then(|v| animations_off(&v)) {
                     set(&REDUCED, reduced);
                 }
             }
         }
-        if let Some(more) = read(&proxy, APPEARANCE, CONTRAST).and_then(|v| more_contrast_value(&v)) {
+        if let Some(more) = read(&proxy, APPEARANCE, CONTRAST).await.and_then(|v| more_contrast_value(&v)) {
             set(&MORE, more);
         }
-        let Ok(signals) = proxy.receive_signal("SettingChanged") else { return };
-        for msg in signals {
-            let Ok((namespace, key, value)) = msg.body().deserialize::<(String, String, OwnedValue)>() else { continue };
+        let Ok(mut signals) = proxy.receive_signal("SettingChanged").await else { return };
+        while let Some(msg) = signals.next().await {
+            let Ok((namespace, key, value)) = msg.body().deserialize::<(String, String, OwnedVariant)>() else { continue };
             let (flag, on) = match (namespace.as_str(), key.as_str()) {
                 (APPEARANCE, REDUCED_MOTION) => (&REDUCED, reduced_motion(&value)),
                 (GNOME, ENABLE_ANIMATIONS) if own.is_none() => (&REDUCED, animations_off(&value)),
@@ -405,37 +405,37 @@ mod imp {
 
     /// A setting's value: `ReadOne` (version 2), or `Read`, whose answer
     /// older portals wrap in one variant too many.
-    fn read(proxy: &Proxy<'_>, namespace: &str, key: &str) -> Option<OwnedValue> {
-        proxy
-            .call::<_, _, OwnedValue>("ReadOne", &(namespace, key))
-            .or_else(|_| proxy.call::<_, _, OwnedValue>("Read", &(namespace, key)))
-            .ok()
+    async fn read(proxy: &Proxy<'_>, namespace: &str, key: &str) -> Option<OwnedVariant> {
+        match proxy.call::<_, _, OwnedVariant>("ReadOne", &(namespace, key)).await {
+            Ok(value) => Some(value),
+            Err(_) => proxy.call::<_, _, OwnedVariant>("Read", &(namespace, key)).await.ok(),
+        }
     }
 
-    fn unwrap<'v, 'a>(v: &'v Value<'a>) -> &'v Value<'a> {
+    fn unwrap<'v, 'a>(v: &'v Variant<'a>) -> &'v Variant<'a> {
         match v {
-            Value::Value(inner) => unwrap(inner),
+            Variant::Variant(inner) => unwrap(inner),
             v => v,
         }
     }
 
     /// `reduced-motion`: 1 asks for less motion; 0 and anything unknown don't.
-    pub(super) fn reduced_motion(v: &Value<'_>) -> Option<bool> {
+    pub(super) fn reduced_motion(v: &Variant<'_>) -> Option<bool> {
         match unwrap(v) {
-            Value::U32(n) => Some(*n == 1),
+            Variant::U32(n) => Some(*n == 1),
             _ => None,
         }
     }
 
     /// `contrast`: 1 asks for more; 0 and anything unknown don't.
-    pub(super) fn more_contrast_value(v: &Value<'_>) -> Option<bool> {
+    pub(super) fn more_contrast_value(v: &Variant<'_>) -> Option<bool> {
         reduced_motion(v)
     }
 
     /// GNOME's `enable-animations`: off asks for less motion.
-    pub(super) fn animations_off(v: &Value<'_>) -> Option<bool> {
+    pub(super) fn animations_off(v: &Variant<'_>) -> Option<bool> {
         match unwrap(v) {
-            Value::Bool(on) => Some(!on),
+            Variant::Bool(on) => Some(!on),
             _ => None,
         }
     }
@@ -507,17 +507,17 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
     #[test]
     fn portal_values() {
-        use zbus::zvariant::Value;
-        assert_eq!(imp::reduced_motion(&Value::U32(1)), Some(true));
-        assert_eq!(imp::reduced_motion(&Value::U32(0)), Some(false));
-        assert_eq!(imp::reduced_motion(&Value::U32(7)), Some(false), "unknown: no preference");
-        assert_eq!(imp::reduced_motion(&Value::Value(Box::new(Value::U32(1)))), Some(true), "Read's extra wrapping");
-        assert_eq!(imp::reduced_motion(&Value::Bool(true)), None);
-        assert_eq!(imp::animations_off(&Value::Bool(false)), Some(true));
-        assert_eq!(imp::animations_off(&Value::Bool(true)), Some(false));
-        assert_eq!(imp::animations_off(&Value::U32(1)), None);
-        assert_eq!(imp::more_contrast_value(&Value::U32(1)), Some(true));
-        assert_eq!(imp::more_contrast_value(&Value::U32(0)), Some(false));
+        use zbus::Variant;
+        assert_eq!(imp::reduced_motion(&Variant::U32(1)), Some(true));
+        assert_eq!(imp::reduced_motion(&Variant::U32(0)), Some(false));
+        assert_eq!(imp::reduced_motion(&Variant::U32(7)), Some(false), "unknown: no preference");
+        assert_eq!(imp::reduced_motion(&Variant::Variant(Box::new(Variant::U32(1)))), Some(true), "Read's extra wrapping");
+        assert_eq!(imp::reduced_motion(&Variant::Bool(true)), None);
+        assert_eq!(imp::animations_off(&Variant::Bool(false)), Some(true));
+        assert_eq!(imp::animations_off(&Variant::Bool(true)), Some(false));
+        assert_eq!(imp::animations_off(&Variant::U32(1)), None);
+        assert_eq!(imp::more_contrast_value(&Variant::U32(1)), Some(true));
+        assert_eq!(imp::more_contrast_value(&Variant::U32(0)), Some(false));
     }
 
     #[test]

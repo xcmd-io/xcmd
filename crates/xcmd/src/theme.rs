@@ -1038,7 +1038,9 @@ fn high_contrast_style(style: &mut Style, c: &Contrast) {
     v.selection.bg_fill = c.highlight;
     v.selection.stroke = line(c.highlight_text);
     v.text_edit_bg_color = Some(c.window);
-    v.code_bg_color = c.window;
+    v.code.bg_color = c.window;
+    v.code.stroke = line(c.window_text);
+    v.code.text_color = Some(c.window_text);
     v.warn_fg_color = c.window_text;
     v.error_fg_color = c.window_text;
     v.window_shadow = egui::Shadow::NONE;

@@ -236,7 +236,7 @@ struct ShownPicture {
 }
 
 fn upload_picture(ctx: &egui::Context, uid: u64, p: picture::Picture) -> Arc<ShownPicture> {
-    let raster_side = p.image.size[0].max(p.image.size[1]) as u32;
+    let raster_side = p.image.resolution()[0].max(p.image.resolution()[1]) as u32;
     let mut options = egui::TextureOptions::LINEAR;
     options.magnification = egui::TextureFilter::Nearest;
     options.mipmap_mode = Some(egui::TextureFilter::Linear);
@@ -4443,6 +4443,7 @@ fn known_language_label(language: &str) -> Option<&'static str> {
         "nginx" => Some("Nginx"),
         "nim" => Some("Nim"),
         "nix" => Some("Nix"),
+        "nsis" => Some("NSIS"),
         "nushell" => Some("Nushell"),
         "objective-c" => Some("Objective-C"),
         "objective-cpp" => Some("Objective-C++"),
@@ -4474,6 +4475,7 @@ fn known_language_label(language: &str) -> Option<&'static str> {
         "racket" => Some("Racket"),
         "raku" => Some("Raku"),
         "razor" => Some("ASP.NET Razor"),
+        "rbs" => Some("RBS"),
         "reg" => Some("Windows Registry Script"),
         "regexp" => Some("Regular Expression"),
         "rel" => Some("Rel"),

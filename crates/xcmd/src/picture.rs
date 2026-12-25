@@ -163,18 +163,12 @@ pub fn decode_bytes(bytes: &[u8], max_side: u32) -> Answer {
 }
 
 fn decode_svg(bytes: &[u8], max_side: u32) -> Answer {
-    static FONTS: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
-    let mut options = resvg::usvg::Options {
-        fontdb: FONTS.get_or_init(|| {
-            let mut fonts = resvg::usvg::fontdb::Database::new();
-            fonts.load_system_fonts();
-            Arc::new(fonts)
-        }).clone(),
-        ..resvg::usvg::Options::default()
-    };
+    // (The system's fonts are loaded once an image has text.)
+    static FONTS: OnceLock<resvg::usvg::FontdbResolver> = OnceLock::new();
+    let mut resolvers = resvg::usvg::Resolvers { font: FONTS.get_or_init(resvg::usvg::FontdbResolver::system), ..Default::default() };
     // SVGs from plugins must not read arbitrary files from the local machine.
-    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
-    let tree = Arc::new(resvg::usvg::Tree::from_data(bytes, &options)
+    resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
+    let tree = Arc::new(resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default(), &resolvers)
         .map_err(|error| format!("The image is damaged ({error})"))?);
     let size = tree.size();
     if size.width() > MAX_SIDE as f32 || size.height() > MAX_SIDE as f32 || max_side == 0 {
@@ -220,10 +214,10 @@ mod tests {
     fn decodes_and_scales_down() {
         let p = decode_bytes(&png(300, 200), 4096).unwrap();
         assert_eq!((p.width, p.height), (300, 200));
-        assert_eq!(p.image.size, [300, 200]);
+        assert_eq!(p.image.resolution(), [300, 200]);
         let p = decode_bytes(&png(3000, 1000), 1500).unwrap();
         assert_eq!((p.width, p.height), (3000, 1000), "the size in the file");
-        assert_eq!(p.image.size, [1500, 500], "scaled to fit, proportions kept");
+        assert_eq!(p.image.resolution(), [1500, 500], "scaled to fit, proportions kept");
         assert!(decode_bytes(b"not an image at all", 4096).is_err());
         let mut broken = png(50, 50);
         broken.truncate(60);
@@ -238,15 +232,30 @@ mod tests {
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="100"><rect width="300" height="100" fill="#ff0000" opacity="0.5"/></svg>"##;
         let picture = decode_bytes(svg, 150).unwrap();
         assert_eq!((picture.width, picture.height), (300, 100));
-        assert_eq!(picture.image.size, [150, 50]);
-        let pixel = picture.image.pixels[0];
+        assert_eq!(picture.image.resolution(), [150, 50]);
+        let pixel = picture.image.pixels()[0];
         assert_eq!((pixel.r(), pixel.g(), pixel.b(), pixel.a()), (128, 0, 0, 128));
         let zoomed = rasterize_svg(picture.svg.unwrap(), 600).unwrap();
         assert_eq!((zoomed.width, zoomed.height), (300, 100));
-        assert_eq!(zoomed.image.size, [600, 200]);
-        assert_eq!(zoomed.image.pixels[0], pixel);
+        assert_eq!(zoomed.image.resolution(), [600, 200]);
+        assert_eq!(zoomed.image.pixels()[0], pixel);
         assert!(decode_bytes(br#"<svg width="999999" height="1"/>"#, 4096).is_err());
         assert!(decode_bytes(br#"<svg width="10">"#, 4096).is_err());
+    }
+
+    #[test]
+    fn an_svg_reads_no_files_here_not_even_through_one_inside_it() {
+        use base64::Engine;
+        let path = std::env::temp_dir().join(format!("xcmd-svg-secret-{}.png", std::process::id()));
+        std::fs::write(&path, png(10, 10)).unwrap();
+        let svg = |href: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="{href}"/></svg>"#);
+        let data = |mime: &str, bytes: &[u8]| format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+        let drawn = |svg: String| decode_bytes(svg.as_bytes(), 10).unwrap().image.pixels().iter().any(|p| p.a() > 0);
+        assert!(drawn(svg(&data("image/png", &png(10, 10)))), "an image in it is drawn");
+        let file = path.to_string_lossy().into_owned();
+        assert!(!drawn(svg(&file)));
+        assert!(!drawn(svg(&data("image/svg+xml", svg(&file).as_bytes()))));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -258,7 +267,7 @@ mod tests {
         assert_eq!((picture.width, picture.height), (20, 10));
         std::fs::remove_file(path).unwrap();
         let zoomed = decoder.rasterize_svg(picture.svg.unwrap(), 100).recv_timeout(std::time::Duration::from_secs(10)).unwrap().unwrap();
-        assert_eq!(zoomed.image.size, [100, 50]);
+        assert_eq!(zoomed.image.resolution(), [100, 50]);
     }
 
     #[test]

@@ -11,8 +11,8 @@ rust-version.workspace = true
 xcmd-core = { path = "../xcmd-core" }
 xcmd-protocol = { path = "../xcmd-protocol" }
 xcmd-plugin-local = { path = "../xcmd-plugin-local" }
-crossterm = "0.28"
-ratatui = "0.29"
+crossterm = "0.29"
+ratatui = "0.30"
 
 [dev-dependencies]
 base64 = "0.23"
