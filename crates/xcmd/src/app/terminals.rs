@@ -226,7 +226,7 @@ impl XcmdApp {
         let response = ui.put(input_rect, egui::TextEdit::singleline(&mut self.terminal_command)
             .id(id).font(font).text_color(theme.text).align(egui::Align2::LEFT_CENTER).frame(egui::Frame::NONE).interactive(enabled)
             .hint_text(if enabled { "" } else { "Terminal unavailable for this location" }));
-        if response.clicked() { self.terminal_focus = true; }
+        if response.clicked() || response.secondary_clicked() { self.terminal_focus = true; }
         if !self.terminal_focus && response.has_focus() { ui.memory_mut(|m| m.surrender_focus(id)); }
         if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             self.terminal_focus = enabled;

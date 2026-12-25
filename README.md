@@ -819,6 +819,9 @@ panel commands, including New folder, Paste and Refresh.
 On Windows, Shift+right-click a local file or folder to open its system
 context menu for that item. Shift+click still selects a range.
 
+Right-click a text field (in a dialog, the path, a search box) for Cut, Copy,
+Paste and Select all. A right-click in selected text keeps it selected.
+
 * **New folder (`F7`):** opens a small window showing the full path of the
   folder it will create in. Type a name and press Enter. Use `/` (or `\` on
   Windows) to create folders inside folders in one go, e.g. `src/util`. If

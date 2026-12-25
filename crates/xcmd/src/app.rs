@@ -1201,6 +1201,7 @@ impl XcmdApp {
         let (keymap, key_problems) = Keymap::new(&settings.keys);
         hosts.resize_with(plugin_keys.len(), || None);
         plugin_errors.resize_with(plugin_keys.len(), || None);
+        crate::edit_menu::install(ctx);
         let mut fonts = crate::fonts::install(ctx);
         let mut font_error = None;
         let file_font = fonts.file_list_font(ctx, &settings.file_font_family, settings.file_font_size)
@@ -3532,7 +3533,7 @@ impl eframe::App for XcmdApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
-        self.popup_open = egui::Popup::is_any_open(ctx);
+        self.popup_open = egui::Popup::is_any_open(ctx) || crate::edit_menu::is_open(ctx);
         self.poll_starting_plugins();
         self.updater.poll(ctx, self.settings.auto_restart_updates);
         self.poll_plugin_jobs(ctx);
@@ -4223,6 +4224,7 @@ impl eframe::App for XcmdApp {
         update_title(ctx, &self.panel(self.active).listing.path);
         // Middle-button autoscroll outside the panels and the viewer.
         crate::autoscroll::finish(ctx, &theme);
+        crate::edit_menu::finish(ctx);
     }
 }
 

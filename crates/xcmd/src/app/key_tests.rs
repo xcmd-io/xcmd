@@ -505,6 +505,80 @@ fn clicking_beyond_an_inactive_panels_crumbs_edits_its_path_in_place() {
     }
 }
 
+/// The path being edited (egui's field) and the search box (our own): a
+/// right-click opens the text's menu, which leaves the field as it is and
+/// acts on it.
+#[test]
+fn a_right_click_in_the_path_or_the_search_box_opens_the_texts_menu() {
+    for search in [false, true] {
+        let ctx = egui::Context::default();
+        let hosts = [Some(fixture_host("local")), None, None];
+        let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), hosts, [None, None, None]);
+        finish_requests(&mut app);
+        app.active = 0;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut time = 0.0;
+        let mut run = |app: &mut XcmdApp, events: Vec<egui::Event>| {
+            time += 0.1;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), time: Some(time), events, ..Default::default() };
+            let output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+            let copied = output.platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            });
+            output.drop_without_applying_deltas();
+            copied
+        };
+        run(&mut app, vec![]);
+        if search {
+            app.panel_mut(0).open_filter();
+        } else {
+            app.run(&ctx, CommandId::GoTo);
+        }
+        run(&mut app, vec![]);
+        run(&mut app, vec![egui::Event::Text("/el".into())]);
+        run(&mut app, vec![]);
+        let text = |app: &XcmdApp| {
+            let panel = app.panel(0);
+            if search { panel.search.as_ref().map(|s| s.edit.text().to_owned()) } else { panel.path_edit.as_ref().map(|e| e.text.clone()) }
+        };
+        let typed = text(&app).expect("the field");
+        let id = if search { egui::Id::unique(("xcmd-quick-search-field", 0_usize, app.panel(0).uid)) } else { egui::Id::unique(("xcmd-path-edit", app.panel(0).uid)) };
+        let rect = ctx.read_response(id).expect("the field shown").rect;
+        let pos = pos2(rect.left() + rect.width() / 2.0, rect.center().y);
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        for events in [vec![egui::Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], vec![]] {
+            run(&mut app, events);
+        }
+        assert!(crate::edit_menu::is_open(&ctx), "search: {search}");
+        assert_eq!(text(&app).as_ref(), Some(&typed));
+        // Esc closes the menu, not the field.
+        run(&mut app, vec![key(egui::Key::Escape)]);
+        assert!(!crate::edit_menu::is_open(&ctx));
+        assert_eq!(text(&app).as_ref(), Some(&typed));
+        // Select all, then Copy (the second item).
+        for item in [egui::Key::ArrowUp, egui::Key::ArrowDown] {
+            for events in [vec![egui::Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], vec![], vec![key(item)]] {
+                run(&mut app, events);
+            }
+            if item == egui::Key::ArrowDown {
+                run(&mut app, vec![key(item)]);
+                assert_eq!(run(&mut app, vec![key(egui::Key::Enter)]).as_ref(), Some(&typed), "search: {search}");
+            } else {
+                run(&mut app, vec![key(egui::Key::Enter)]);
+            }
+        }
+        assert_eq!(text(&app).as_ref(), Some(&typed));
+        // Pasted text, as eframe sends it, goes into the field.
+        for events in [vec![button(true)], vec![button(false)], vec![], vec![key(egui::Key::ArrowDown)], vec![key(egui::Key::ArrowDown)], vec![key(egui::Key::ArrowDown)],
+            vec![key(egui::Key::Enter)], vec![egui::Event::Paste("/new".into())], vec![]] {
+            run(&mut app, events);
+        }
+        assert_eq!(text(&app).as_deref(), Some("/new"), "search: {search}");
+    }
+}
+
 #[test]
 fn ctrl_l_edits_the_active_panels_path() {
     let ctx = egui::Context::default();

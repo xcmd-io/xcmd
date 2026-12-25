@@ -242,6 +242,7 @@ fn suggesting_field(ui: &mut egui::Ui, theme: &Theme, id: egui::Id, field: &mut 
     let mut list = List::of(ui, id);
     let focused = ui.memory(|m| m.has_focus(id));
     let margin = egui::Margin { left: 10, right: CHEVRON as i8, top: 8, bottom: 8 };
+    crate::edit_menu::set_secret(ui.ctx(), id, field.secret);
     let response = dialog::field_box_with(ui, theme, focused || list.open, margin, |ui| {
         egui::TextEdit::singleline(&mut field.value)
             .id(id)

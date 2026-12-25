@@ -1354,6 +1354,9 @@ pub(crate) fn text_aligned(
         if area.clicked() && enabled {
             ui.memory_mut(|m| m.request_focus(id));
         }
+        if area.secondary_clicked() && enabled {
+            crate::edit_menu::open_for(ui.ctx(), id);
+        }
         (right - w - 2.0).max(left)
     } else {
         left

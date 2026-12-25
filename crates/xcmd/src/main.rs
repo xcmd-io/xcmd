@@ -21,6 +21,7 @@ mod os_drag;
 mod os_open;
 mod os_context_menu;
 mod dialog;
+mod edit_menu;
 mod differences;
 mod editors;
 mod drives;

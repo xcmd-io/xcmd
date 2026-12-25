@@ -3481,16 +3481,24 @@ fn caret_at(ui: &Ui, text: &str, x: f32) -> usize {
 
 /// The mouse in a field whose text starts at `text_x`: a press puts the
 /// caret there (with Shift it selects up to there), dragging selects, a
-/// double-click selects all.
+/// double-click selects all. A right-click in the selection keeps it, and
+/// one anywhere opens the text's menu.
 pub(crate) fn field_mouse(ui: &Ui, resp: &egui::Response, edit: &mut LineEdit, text_x: f32, max_w: f32) {
     if resp.double_clicked() {
         edit.select_all();
         return;
     }
+    if resp.secondary_clicked() {
+        return crate::edit_menu::open(ui.ctx(), resp.id, edit.selection().is_some());
+    }
     let Some(pos) = resp.interact_pointer_pos() else { return };
     let at = caret_at(ui, edit.text(), pos.x - text_x + scroll_shift(ui, edit, max_w));
-    let (pressed, shift) = ui.input(|i| (i.pointer.any_pressed(), i.modifiers.shift));
-    if pressed {
+    let (pressed, right, shift) = ui.input(|i| (i.pointer.any_pressed(), i.pointer.button_down(egui::PointerButton::Secondary), i.modifiers.shift));
+    if right {
+        if pressed && !edit.selection().is_some_and(|(from, to)| (from..=to).contains(&at)) {
+            edit.set_caret(at, false);
+        }
+    } else if pressed {
         edit.set_caret(at, shift);
     } else if resp.dragged() {
         edit.set_caret(at, true);

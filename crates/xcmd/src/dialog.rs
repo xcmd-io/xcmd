@@ -233,6 +233,9 @@ impl DialogWindow {
             // It was created hidden, so it didn't take the focus then.
             ctx.send_viewport_cmd_to(self.viewport, egui::ViewportCommand::Focus);
         }
+        if self.frames == 0 {
+            crate::edit_menu::close(ctx, self.viewport);
+        }
         self.frames = self.frames.saturating_add(1);
         if !visible {
             ctx.request_repaint(); // on to the frame that shows it
@@ -263,10 +266,12 @@ impl DialogWindow {
                 let frame = egui::Frame::NONE.fill(theme.raised);
                 let r = egui::CentralPanel::default().frame(frame).show(ui, |ui| contents(ui, true)).inner;
                 crate::app::wheel_zoom(ui.ctx(), &mut zoom_wheel);
+                crate::edit_menu::finish(ui.ctx());
                 return (Shown { inner: Some(r), close_requested }, false, 0.0);
             }
             let (r, height) = fill_window(ui, theme, |ui| contents(ui, true));
             crate::app::wheel_zoom(ui.ctx(), &mut zoom_wheel);
+            crate::edit_menu::finish(ui.ctx());
             (Shown { inner: Some(r), close_requested }, false, height)
         });
         self.embedded = embedded;
@@ -465,6 +470,7 @@ pub fn text_field(
 ) -> Response {
     let ctx = ui.ctx().clone();
     let focused = ctx.memory(|m| m.has_focus(id));
+    crate::edit_menu::set_secret(&ctx, id, secret);
     field_box(ui, theme, focused, |ui| {
             let out = egui::TextEdit::singleline(text)
                 .id(id)
