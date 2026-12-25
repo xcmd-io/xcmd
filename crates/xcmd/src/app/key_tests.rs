@@ -5953,6 +5953,94 @@ fn refreshing_a_deleted_folder_says_so() {
     assert!(app.panel(0).listing.missing && app.panel(0).listing.is_empty());
 }
 
+/// What other programs do in the folders shown shows by itself.
+#[test]
+fn panels_update_by_themselves() {
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let put = |dir: &std::path::Path, name: &str| std::fs::write(dir.join(name), name).unwrap();
+    for name in ["b.txt", "d.txt", "f.txt"] {
+        put(one.path(), name);
+        put(two.path(), name);
+    }
+    let ctx = egui::Context::default();
+    let mut app = comparing(&ctx, one.path(), two.path());
+    app.end_compare();
+    let names = |app: &XcmdApp, side: usize| -> Vec<String> {
+        let l = &app.panel(side).listing;
+        (0..l.len()).map(|i| l.get(i).unwrap().entry.name.clone()).collect()
+    };
+    let until = |app: &mut XcmdApp, blocked: bool, what: &str, done: &dyn Fn(&XcmdApp) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done(app) {
+            assert!(Instant::now() < deadline, "{what}");
+            app.follow(false, blocked);
+            app.process_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    app.panel_mut(0).select_name("d.txt");
+    app.panel_mut(0).selected.extend(["b.txt".to_owned(), "f.txt".to_owned()]);
+    app.follow(false, false);
+    until(&mut app, false, "looked at", &|app| app.live.looked());
+    // Added before the cursor, and removed after it.
+    put(one.path(), "a.txt");
+    std::fs::remove_file(one.path().join("f.txt")).unwrap();
+    until(&mut app, false, "a change shows", &|app| names(app, 0) == ["a.txt", "b.txt", "d.txt"]);
+    assert_eq!(app.panel(0).cursor_name().as_deref(), Some("d.txt"));
+    assert_eq!(app.panel(0).selected, HashSet::from(["b.txt".to_owned()]), "what is still there stays selected");
+    assert_eq!(names(&app, 1), ["b.txt", "d.txt", "f.txt"]);
+
+    // Not while the mouse is pressed or a menu is open, but right after.
+    put(two.path(), "g.txt");
+    until(&mut app, true, "noticed", &|app| app.live.waiting());
+    app.process_events();
+    assert_eq!(names(&app, 1).len(), 3);
+    until(&mut app, false, "after it", &|app| names(app, 1).len() == 4);
+
+    // A tab nobody looked at meanwhile is read again when shown.
+    app.new_tab(0, two.path().to_str().unwrap().to_owned(), true);
+    finish_requests(&mut app);
+    app.follow(false, false);
+    put(one.path(), "h.txt");
+    app.activate_tab(0, 0);
+    until(&mut app, false, "the other tab", &|app| names(app, 0).contains(&"h.txt".to_owned()));
+
+    // The folder goes, and comes back.
+    std::fs::remove_dir_all(one.path()).unwrap();
+    until(&mut app, false, "gone", &|app| app.panel(0).listing.missing && app.pending.is_empty());
+    while std::fs::create_dir(one.path()).is_err() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    put(one.path(), "again.txt");
+    until(&mut app, false, "back", &|app| names(app, 0) == ["again.txt"]);
+}
+
+/// Compare mode: both sides, and the marks with them.
+#[test]
+fn compare_mode_updates_by_itself() {
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for dir in [&one, &two] {
+        std::fs::write(dir.path().join("c.txt"), "x").unwrap();
+    }
+    let ctx = egui::Context::default();
+    let mut app = comparing(&ctx, one.path(), two.path());
+    app.panel_mut(0).set_cursor_row(1);
+    app.sync_compare();
+    let marks = |app: &XcmdApp| -> Vec<String> {
+        app.panel(0).compare.as_ref().unwrap().pairs.items.iter().map(|p| format!("{}{}", p.state.marker(), p.name)).collect()
+    };
+    let scroll = app.panel(0).scroll_offset();
+    std::fs::write(two.path().join("a.txt"), "x").unwrap();
+    let dir = app.panel(1).listing.path.clone();
+    app.reread_quietly(&dir);
+    finish_requests(&mut app);
+    assert_eq!(marks(&app), ["+a.txt", "c.txt"]);
+    assert_eq!(app.panel(0).cursor, 2, "still on c.txt");
+    for side in 0..2 {
+        assert_eq!(app.panel(side).scroll_offset(), scroll + app.panel(side).row_height(), "which stays in its place");
+    }
+}
+
 /// A tab's history goes on after a restart, and lists where it was.
 #[test]
 fn a_tabs_history_is_saved_and_listed() {

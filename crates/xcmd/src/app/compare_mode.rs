@@ -55,12 +55,23 @@ pub(super) struct Compare {
     filter: Option<String>,
     /// The pairs must be made again (the options changed).
     stale: bool,
+    /// Made again because a folder changed by itself: the rows in view stay
+    /// where they are.
+    in_place: bool,
     /// What comparing contents found (Space, Alt+Shift+Enter), by the two
     /// items as they were.
     content: HashMap<ContentKey, Content>,
     /// Comparisons of contents running.
     runs: Vec<ContentRun>,
     next_run: u64,
+}
+
+impl Compare {
+    /// The pairs are about to be made again because a folder changed by
+    /// itself: the rows in view stay where they are.
+    pub(super) fn keep_in_place(&mut self) {
+        self.in_place = true;
+    }
 }
 
 /// Two compared items as they were: on each side its plugin, path, size
@@ -192,6 +203,7 @@ impl XcmdApp {
             sort: sort.clone(),
             filter: filter.clone(),
             stale: true,
+            in_place: false,
             content: HashMap::new(),
             runs: Vec::new(),
             next_run: 1,
@@ -549,7 +561,9 @@ impl XcmdApp {
             }
         }
 
-        // The pairs, made again when either list changed.
+        // The pairs, made again when either list changed. `moved`: by how
+        // many rows the one held on to did.
+        let mut moved = None;
         let (l, r) = (&self.panel(0).listing, &self.panel(1).listing);
         if c.stale || !c.pairs.current(l, r) {
             let pairs = if c.content.is_empty() && c.runs.is_empty() {
@@ -576,6 +590,13 @@ impl XcmdApp {
                 };
                 compare::compare_with(l, r, &c.sort, &c.opts, &found)
             };
+            // The row to hold on to: the cursor's, if it is in view, else the
+            // first one there.
+            let held = std::mem::take(&mut c.in_place).then(|| {
+                let view = &self.panel(0).visible;
+                let row = if view.contains(&c.row) || view.is_empty() { c.row } else { view.start };
+                (row, row.checked_sub(1).and_then(|i| c.pairs.get(i)).map(|p| (p.name.clone(), p.is_dir)))
+            });
             c.pairs = Arc::new(pairs);
             c.stale = false;
             for s in 0..2 {
@@ -589,6 +610,14 @@ impl XcmdApp {
             } else {
                 c.row = 0;
             }
+            // The row it is on now (one that went: nothing moves).
+            moved = held.and_then(|(from, item)| {
+                let to = match item {
+                    Some((name, dir)) => c.pairs.find(&name, dir)? + 1,
+                    None => 0,
+                };
+                Some(to as f32 - from as f32)
+            });
             changed = true;
         }
 
@@ -601,6 +630,12 @@ impl XcmdApp {
             }
         }
         c.row = self.panel(0).cursor;
+        if let Some(rows) = moved {
+            c.scroll = (c.scroll + rows * self.panel(0).row_height()).max(0.0);
+            for s in 0..2 {
+                self.panel_mut(s).scroll_to(c.scroll);
+            }
+        }
         let offsets = [self.panel(0).scroll_offset(), self.panel(1).scroll_offset()];
         if (offsets[0] - offsets[1]).abs() > 0.5 {
             let from = [a, 1 - a].into_iter().find(|&s| (offsets[s] - c.scroll).abs() > 0.5).unwrap_or(a);

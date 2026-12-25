@@ -122,6 +122,7 @@ impl XcmdApp {
     pub(super) fn handle_response(&mut self, resp: Response) {
         let Some(&plugin) = self.request_plugins.get(&resp.id()) else { return };
         let Some(resp) = self.path_names_response(resp) else { return };
+        let Some(resp) = self.reread_response(resp) else { return };
         let Some(resp) = self.multi_rename_response(plugin, resp) else { return };
         let Some(resp) = self.properties_response(plugin, resp) else { return };
         match resp {

@@ -55,6 +55,7 @@ mod history;
 mod item_icons;
 mod keys;
 mod links;
+mod live;
 mod mounts;
 mod multi_rename;
 mod open_path;
@@ -425,6 +426,8 @@ enum Pending {
     /// Folder `dir`'s folders, as read so far, for the path being edited
     /// in tab `uid` to suggest from.
     PathNames { uid: u64, plugin: usize, dir: String, names: Vec<String> },
+    /// A local folder shown, read again beside the panels.
+    Reread(live::Reread),
 }
 
 /// What the open prompt dialog asks for.
@@ -1043,6 +1046,8 @@ pub struct XcmdApp {
     updater: crate::updater::Updater,
     /// What the update's helper said after the restart, until shown.
     update_result: Option<String>,
+    /// The folders shown are kept up to date.
+    live: live::Live,
     /// The list of the active tab's history (Alt+↓), while it is open.
     history_menu: Option<history::HistoryMenu>,
     /// A path given on the command line, waiting for the local plugin.
@@ -1337,6 +1342,7 @@ impl XcmdApp {
             edits: Edits::new(waker.clone()),
             edit_saves: HashMap::new(),
             new_files: HashMap::new(),
+            live: live::Live::new(waker.clone()),
             waker,
             cache: DirCache::new(CACHE_DIRS, CACHE_BYTES),
             size_cache: SizeCache::default(),
@@ -1910,6 +1916,9 @@ impl XcmdApp {
                 self.end_compare();
             }
         }
+        if plugin == LOCAL {
+            self.drop_rereads(&path);
+        }
         let host = self.hosts[plugin].clone();
         let Some(info) = self.plugin_info(plugin) else {
             self.sides[idx].tabs[tab].history_nav = false;
@@ -2286,6 +2295,7 @@ impl XcmdApp {
             Pending::PropsGet { .. } | Pending::PropsSize { .. } | Pending::PropsSet { .. } | Pending::PropsPrincipals { .. }
             | Pending::PropsMtime { .. } | Pending::PropsUndo { .. } => true,
             Pending::PathNames { uid, .. } => *uid != closed.uid,
+            Pending::Reread(_) => true,
         });
         let path = closed.listing.path.clone();
         let history = [self.saved_visits(&closed.back), self.saved_visits(&closed.forward)];
@@ -2560,9 +2570,10 @@ impl XcmdApp {
             if p.plugin != LOCAL || p.in_search() || p.list_req.is_some() || p.listing.path.is_empty() {
                 continue;
             }
-            let (path, name) = (p.listing.path.clone(), p.cursor_name());
-            self.cache.remove(&(LOCAL, path.clone()));
-            self.navigate_tab(idx, tab, path, name);
+            let path = p.listing.path.clone();
+            if !self.rereading(&path) {
+                self.reread_quietly(&path);
+            }
         }
     }
 
@@ -3581,6 +3592,7 @@ impl eframe::App for XcmdApp {
         }
         self.offer_for_searches();
         self.sync_compare();
+        self.follow_folders(ctx);
         if let Some((_, at)) = &self.toast {
             let stays = if self.toast_long { 10 } else { 4 };
             let left = Duration::from_secs(stays).saturating_sub(at.elapsed());

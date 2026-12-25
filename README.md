@@ -709,10 +709,15 @@ are selected and their size.
   match folders only (`build*/`). `*.*` means everything.
 
 Going to another folder clears the selection; refreshing keeps it.
-`Ctrl+R` refreshes the active panel. Coming back to xcmd from another program
-refreshes both panels' local folders on its own, keeping the cursor and the
-selection; remote and archive folders, and search results, are left as they
-are (`Ctrl+R` reads them again).
+Local folders update by themselves: what other programs add, change or
+delete in them shows within about 2 seconds, also while another window has
+the focus (not while xcmd is minimized). The cursor, the selection and the
+rows in view stay where they are, and it waits while a mouse button is down
+or a menu is open. In a folder of more than 2,000 items, a file that only
+grows shows its new size with the next item added or removed there. Folders
+on network drives are read again when you come back to xcmd from another
+program; remote and archive folders, and search results, are left as they
+are. `Ctrl+R` refreshes the active panel.
 
 ## Comparing folders
 

@@ -159,6 +159,9 @@ pub struct ColumnSetMenu {
     pub shown: Option<String>,
 }
 
+/// How far from a row that went another is looked for, to hold on to.
+const ROWS_AROUND: usize = 500;
+
 /// A press on the column header that is being dragged.
 enum ColDrag {
     /// On the gap beside column `key`: resizes it. `grow` is +1 when the
@@ -572,6 +575,10 @@ impl Panel {
         }
     }
 
+    pub fn row_height(&self) -> f32 {
+        self.row_height
+    }
+
     /// Where the list is scrolled to.
     pub fn scroll_offset(&self) -> f32 {
         self.scroll_offset
@@ -627,6 +634,54 @@ impl Panel {
         if let Some(name) = keep {
             self.select_name(&name);
         }
+    }
+
+    /// The folder was read again beside the list: `items` are all it holds
+    /// now. The cursor's row stays where it is on the screen (if it is in
+    /// view, else the first row in view does), and everything goes around
+    /// it. False if nothing changed.
+    pub fn replace_items(&mut self, items: Vec<xcmd_protocol::Entry>) -> bool {
+        // Compare mode's rows are the pairs: the app keeps them in place.
+        if self.compare.is_some() {
+            if !self.listing.replace_items(items) {
+                return false;
+            }
+            self.details_requested.clear();
+            self.refresh();
+            return true;
+        }
+        let name_at = |i: usize| match self.item(i) {
+            Some(Item::Up) => Some(UP_NAME.to_owned()),
+            Some(Item::Row(r)) => Some(r.entry.name.clone()),
+            None => None,
+        };
+        // Rows that may still be there after: the cursor's, else those
+        // below it, else those above (the nearest first).
+        let around = |i: usize| (i..self.ui_len()).take(ROWS_AROUND).chain((0..i).rev().take(ROWS_AROUND)).filter_map(|i| Some((i, name_at(i)?))).collect::<Vec<_>>();
+        let cursor = around(self.cursor);
+        let fixed = if self.visible.contains(&self.cursor) || self.visible.is_empty() { cursor.clone() } else { around(self.visible.start) };
+        let (scroll, scrolls) = (self.scroll_offset, self.scroll_to_cursor);
+        if !self.listing.replace_items(items) {
+            return false;
+        }
+        self.details_requested.clear();
+        self.anchor = None;
+        self.refresh();
+        let row_of = |p: &Panel, name: &str| if name == UP_NAME { Some(0) } else { p.listing.position_of(name).and_then(|at| p.ui_row(at)) };
+        if self.pending_select.is_none() {
+            // Its item gone: on the one that took its place.
+            if let Some(row) = cursor.iter().find_map(|(_, name)| row_of(self, name)) {
+                self.cursor = row;
+            }
+        }
+        // Not scrolled to the cursor by this, but by as much as the rows moved.
+        self.scroll_to_cursor = scrolls;
+        if let Some((from, to)) = fixed.iter().find_map(|(from, name)| Some((*from, row_of(self, name)?))) {
+            if from != to {
+                self.scroll_to((scroll + (to as f32 - from as f32) * self.row_height).max(0.0));
+            }
+        }
+        true
     }
 
     pub fn refresh(&mut self) {
@@ -4339,6 +4394,51 @@ mod tests {
         listing.finish(Some("/".to_owned()));
         listing.refresh_view();
         Panel::new(1, listing, "/".to_owned())
+    }
+
+    /// Items that come and go by themselves go around what is in view.
+    #[test]
+    fn rows_stay_in_place_when_the_folder_changes() {
+        let entry = |n: String| Entry { name: n, kind: Kind::File, hidden: false, link: false, values: Vec::new() };
+        let all = |skip: &[usize], more: &[&str]| -> Vec<Entry> {
+            (0..100).filter(|i| !skip.contains(i)).map(|i| entry(format!("m{i:02}"))).chain(more.iter().map(|n| entry(n.to_string()))).collect()
+        };
+        let names: Vec<String> = (0..100).map(|i| format!("m{i:02}")).collect();
+        // The cursor at item 40 (row 41, after ".."), rows 30 to 50 in view.
+        let panel = |cursor: &str| {
+            let mut p = panel_with(&names.iter().map(String::as_str).collect::<Vec<_>>());
+            p.row_height = 20.0;
+            p.viewport_h = 400.0;
+            p.select_name(cursor);
+            (p.scroll_offset, p.visible, p.scroll_to_cursor) = (605.0, 30..51, false);
+            p
+        };
+        let state = |p: &Panel| (p.cursor_name().unwrap(), p.scroll_offset, p.scroll_to_cursor);
+
+        let mut p = panel("m40");
+        assert!(!p.replace_items(all(&[], &[])));
+        assert_eq!(state(&p), ("m40".into(), 605.0, false));
+        // Two added above, one gone above, some below.
+        assert!(p.replace_items(all(&[3, 60, 61], &["a1", "a2", "z"])));
+        assert_eq!(state(&p), ("m40".into(), 625.0, false));
+        // The cursor's item gone: on the next one, in its place.
+        let mut p = panel("m40");
+        assert!(p.replace_items(all(&[40], &["a1"])));
+        assert_eq!((state(&p).0, p.cursor), ("m41".into(), 42));
+        // The last items gone, the cursor's too: on the one before.
+        let mut p = panel("m99");
+        assert!(p.replace_items(all(&[98, 99], &[])));
+        assert_eq!(state(&p), ("m97".into(), 605.0, false));
+        // The cursor out of view: the first row in view stays, and nothing
+        // scrolls to the cursor.
+        let mut p = panel("m02");
+        assert!(p.replace_items(all(&[10, 11, 12], &[])));
+        assert_eq!(state(&p), ("m02".into(), 545.0, false));
+        // On "..": it stays at the top.
+        let mut p = panel(UP_NAME);
+        (p.scroll_offset, p.visible) = (0.0, 0..20);
+        assert!(p.replace_items(all(&[], &["a1"])));
+        assert_eq!(state(&p), (UP_NAME.into(), 0.0, false));
     }
 
     #[test]

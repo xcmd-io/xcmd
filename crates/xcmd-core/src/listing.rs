@@ -560,6 +560,25 @@ impl Listing {
         }
     }
 
+    /// The folder was read again beside this listing (which stayed as it
+    /// was meanwhile): `items` are all it holds now. False if that is what
+    /// was here already.
+    pub fn replace_items(&mut self, items: Vec<Entry>) -> bool {
+        let same = items.len() == self.rows.len()
+            && items.iter().all(|e| self.row_by_name(&e.name).is_some_and(|r| r.entry == *e));
+        if same {
+            return false;
+        }
+        for row in &mut self.rows {
+            row.fresh = false;
+        }
+        self.arrivals = 0;
+        self.apply_items(items);
+        self.rows.retain(|r| r.fresh);
+        self.refresh_view();
+        true
+    }
+
     /// Removes rows by name (an item renamed or deleted by an operation).
     /// Returns how many there were. The view is rebuilt at once: it holds
     /// positions in the rows, which would otherwise point past the end.
@@ -932,6 +951,22 @@ mod tests {
         // Unknown column keys fall back to the name.
         assert_eq!(order(&mut l, sort("nope", false)), ["folder", "a.zip", "b.txt", "c.dll", "d.dll"]);
         assert_eq!(l.stats().bytes, 2022, "the size column is summed");
+    }
+
+    #[test]
+    fn items_read_again_beside_it_are_taken_over_at_once() {
+        let mut l = Listing::new("/".into(), None, Sort::default(), false, cols());
+        l.apply_items(vec![e("a", false, 1), e("b", false, 2), e("c", false, 3)]);
+        l.finish(None);
+        l.refresh_view();
+        let before = l.generation();
+        assert!(!l.replace_items(vec![e("c", false, 3), e("a", false, 1), e("b", false, 2)]), "the same, in another order");
+        assert_eq!(l.generation(), before);
+        assert!(l.replace_items(vec![e("d", false, 4), e("c", false, 30), e("a", false, 1)]));
+        assert_eq!(names(&l), ["a", "c", "d"]);
+        assert!(l.row_by_name("b").is_none() && !l.is_dirty());
+        assert_eq!(l.row_by_name("c").unwrap().entry, e("c", false, 30));
+        assert_eq!(l.state, LoadState::Complete);
     }
 
     #[test]

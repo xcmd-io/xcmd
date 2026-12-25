@@ -382,6 +382,9 @@ impl XcmdApp {
             }
         }
         self.cache.remove(&(plugin, dir.to_owned()));
+        if plugin == super::LOCAL {
+            self.drop_rereads(dir);
+        }
     }
 
     /// Puts the cursor of tab `uid` on `name` after an operation in `dir`.
