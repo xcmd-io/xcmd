@@ -518,7 +518,8 @@ fn make_entry(name: String, link: bool, meta: io::Result<fs::Metadata>, dir_hint
         ),
         Err(_) => (if dir_hint { Kind::Dir } else { Kind::File }, 0, None, false, Value::Null),
     };
-    let hidden = attr_hidden || (cfg!(unix) && name.starts_with('.'));
+    // (What xcmd is still writing is hidden on Windows too.)
+    let hidden = attr_hidden || (cfg!(unix) && name.starts_with('.')) || xcmd_core::folder_watch::is_working_file(&name);
     let size = if kind == Kind::Dir { Value::Null } else { Value::Int(size as i64) };
     let modified = mtime.map_or(Value::Null, Value::Int);
     Entry { name, kind, hidden, link, values: vec![size, modified, attrs] }

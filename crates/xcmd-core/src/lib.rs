@@ -35,6 +35,7 @@ pub mod shell;
 pub mod size_cache;
 pub mod edit;
 pub mod find;
+pub mod folder_watch;
 pub mod host;
 pub mod listing;
 pub mod local_move;
