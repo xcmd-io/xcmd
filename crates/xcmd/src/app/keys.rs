@@ -473,6 +473,10 @@ impl XcmdApp {
                 KeyAction::Run(CommandId::PrevChangedFile) if self.compare.is_none() && !self.orderable_list(self.active) => {
                     self.run(ctx, CommandId::GoUp)
                 }
+                // Alt+↓ there: the tab's history as a list.
+                KeyAction::Run(CommandId::NextChangedFile) if self.compare.is_none() && !self.orderable_list(self.active) => {
+                    self.run(ctx, CommandId::FolderHistory)
+                }
                 KeyAction::Run(c) => self.run(ctx, c),
             }
         }

@@ -19,6 +19,8 @@ pub enum CommandId {
     /// The folder the tab showed before (Alt+←) / after (Alt+→).
     Back,
     Forward,
+    /// The folders the tab showed, as a list (Alt+↓ outside compare mode).
+    FolderHistory,
     /// From the other panel: the left (right) panel opens the folder under
     /// the cursor there (or that panel's folder, with the cursor on a file).
     /// From this panel: it shows the other panel's folder. As in Total
@@ -217,6 +219,7 @@ const NAMED: &[CommandId] = {
         C::GoHome,
         C::Back,
         C::Forward,
+        C::FolderHistory,
         C::FolderToLeft,
         C::FolderToRight,
         C::GoTo,
@@ -325,6 +328,7 @@ impl CommandId {
             C::GoHome => "go-home",
             C::Back => "back",
             C::Forward => "forward",
+            C::FolderHistory => "folder-history",
             C::FolderToLeft => "folder-to-left",
             C::FolderToRight => "folder-to-right",
             C::GoTo => "go-to",
@@ -467,7 +471,7 @@ impl Command {
     pub fn group(&self) -> usize {
         use CommandId as C;
         match self.id {
-            C::Open | C::OpenContainer | C::GoUp | C::GoTo | C::GoHome | C::Back | C::Forward | C::Refresh
+            C::Open | C::OpenContainer | C::GoUp | C::GoTo | C::GoHome | C::Back | C::Forward | C::FolderHistory | C::Refresh
             | C::Bookmarks | C::ToggleBookmark | C::DrivesLeft | C::DrivesRight => 0,
             C::Copy | C::Move | C::CopyHere | C::MoveHere | C::Pack | C::PackMove | C::Extract | C::CalcSizes | C::CopyToClipboard
             | C::CutToClipboard | C::Paste | C::Edit | C::EditNew | C::NewFolder | C::SymbolicLink | C::HardLink | C::Rename
@@ -516,6 +520,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::GoHome, title: "Go to home folder", hints: "" },
     Command { id: CommandId::Back, title: "Back (previous folder)", hints: "Mouse back" },
     Command { id: CommandId::Forward, title: "Forward", hints: "Mouse forward" },
+    Command { id: CommandId::FolderHistory, title: "Folder history…", hints: "Alt+↓" },
     Command { id: CommandId::Refresh, title: "Refresh", hints: "" },
     Command { id: CommandId::Copy, title: "Copy to other panel…", hints: "" },
     Command { id: CommandId::Move, title: "Move to other panel…", hints: "" },

@@ -5935,6 +5935,81 @@ fn compare_mode_lists_both_folders_as_one_and_moves_them_together() {
     assert!(app.sides[0].tabs.iter().all(|t| t.compare.is_none()));
 }
 
+/// A tab's history goes on after a restart, and lists where it was.
+#[test]
+fn a_tabs_history_is_saved_and_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    for name in ["a", "b", "c", "d"] {
+        std::fs::create_dir(folder(name)).unwrap();
+        for file in ["1.txt", "2.txt"] {
+            std::fs::write(dir.path().join(name).join(file), "x").unwrap();
+        }
+    }
+    let ctx = egui::Context::default();
+    let start = |settings: Settings| {
+        let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), [Some(fixture_host("local-files")), None, None], [None, None, None]);
+        finish_requests(&mut app);
+        app.active = 0;
+        app
+    };
+    let mut app = start(Settings::default());
+    app.panel_mut(0).back.clear();
+    for name in ["a", "b", "c", "b", "d"] {
+        app.navigate(0, folder(name), None);
+        finish_requests(&mut app);
+        app.panel_mut(0).set_cursor_row(2);
+    }
+    app.panel_mut(0).back.remove(0); // where it started
+    app.go_history(0, true);
+    finish_requests(&mut app);
+    assert_eq!(app.panel(0).listing.path, folder("b"));
+    app.sync_tabs_setting();
+
+    // Closed and started again: back and forward, with the cursor.
+    let mut app = start(app.settings.clone());
+    assert_eq!(app.panel(0).listing.path, folder("b"));
+    app.open_history(&ctx);
+    let labels: Vec<String> = app.history_menu.as_ref().unwrap().labels();
+    assert_eq!(labels, [folder("d"), folder("b"), folder("c"), folder("a")], "each once, the latest first");
+    app.go_history(0, false);
+    finish_requests(&mut app);
+    assert_eq!((app.panel(0).listing.path.clone(), app.panel(0).cursor_name().as_deref()), (folder("d"), Some("2.txt")));
+
+    // The list: down twice, Enter. The others stay in the history.
+    let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+    app.open_history(&ctx);
+    assert!(app.overlay_open(), "the panel gets no keys meanwhile");
+    let frame = |app: &mut XcmdApp, events: Vec<egui::Event>| {
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))), focused: true, events, ..Default::default() };
+        ctx.run_ui(input, |ui| app.show_history(ui.ctx())).drop_without_applying_deltas();
+    };
+    frame(&mut app, vec![]);
+    frame(&mut app, vec![key(egui::Key::ArrowDown), key(egui::Key::ArrowDown)]);
+    frame(&mut app, vec![key(egui::Key::Enter)]);
+    finish_requests(&mut app);
+    assert!(app.history_menu.is_none());
+    assert_eq!((app.panel(0).listing.path.clone(), app.panel(0).cursor_name().as_deref()), (folder("a"), Some("2.txt")));
+    assert_eq!((app.panel(0).back.len(), app.panel(0).forward.len()), (0, 4));
+    // Esc closes it, and goes nowhere.
+    app.open_history(&ctx);
+    frame(&mut app, vec![key(egui::Key::Escape)]);
+    assert!(app.history_menu.is_none());
+    assert_eq!(app.panel(0).listing.path, folder("a"));
+
+    // A tab closed and opened again has it too.
+    app.new_tab(0, folder("c"), true);
+    finish_requests(&mut app);
+    app.navigate(0, folder("d"), None);
+    finish_requests(&mut app);
+    app.close_tab(0, 1);
+    app.reopen_tab();
+    finish_requests(&mut app);
+    app.go_history(0, true);
+    finish_requests(&mut app);
+    assert_eq!(app.panel(0).listing.path, folder("c"));
+}
+
 /// `xcmd <path>`: a file in its folder, with the cursor on it, once the
 /// local plugin is there; a tab showing the folder is used.
 #[test]

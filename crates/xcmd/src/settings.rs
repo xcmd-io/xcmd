@@ -169,11 +169,49 @@ pub struct SavedTab {
     /// What its folder is drawn as, where the path doesn't tell (a
     /// database's table): see `PlaceIcon::saved`.
     pub icon: Option<String>,
+    /// The places before and after it in the tab's history, the nearest
+    /// last.
+    pub back: Vec<SavedVisit>,
+    pub forward: Vec<SavedVisit>,
+}
+
+/// A folder in a saved tab's history, with the item the cursor was on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedVisit {
+    pub plugin: String,
+    pub path: String,
+    pub select: Option<String>,
+}
+
+fn visits_to_setting(visits: &[SavedVisit]) -> toml::Value {
+    toml::Value::Array(visits.iter().map(|v| {
+        let mut t = toml::Table::new();
+        t.insert("path".into(), v.path.clone().into());
+        if v.plugin != LOCAL_KEY {
+            t.insert("plugin".into(), v.plugin.clone().into());
+        }
+        if let Some(item) = &v.select {
+            t.insert("item".into(), item.clone().into());
+        }
+        toml::Value::Table(t)
+    }).collect())
+}
+
+fn parse_visits(value: Option<&toml::Value>) -> Vec<SavedVisit> {
+    let entries = value.and_then(toml::Value::as_array).into_iter().flatten().filter_map(toml::Value::as_table);
+    entries.filter_map(|t| {
+        let text = |key: &str| t.get(key).and_then(toml::Value::as_str);
+        Some(SavedVisit {
+            plugin: text("plugin").unwrap_or(LOCAL_KEY).to_owned(),
+            path: text("path")?.to_owned(),
+            select: text("item").map(str::to_owned),
+        })
+    }).collect()
 }
 
 impl SavedTab {
     pub fn new(path: impl Into<String>, sort: Sort) -> Self {
-        SavedTab { path: path.into(), sort, plugin: LOCAL_KEY.into(), column_set: None, icon: None }
+        SavedTab { path: path.into(), sort, plugin: LOCAL_KEY.into(), column_set: None, icon: None, back: Vec::new(), forward: Vec::new() }
     }
 
     pub fn with_plugin(mut self, plugin: &str) -> Self {
@@ -183,6 +221,11 @@ impl SavedTab {
 
     pub fn with_column_set(mut self, set: Option<&str>) -> Self {
         self.column_set = set.map(str::to_owned);
+        self
+    }
+
+    pub fn with_history(mut self, [back, forward]: [Vec<SavedVisit>; 2]) -> Self {
+        (self.back, self.forward) = (back, forward);
         self
     }
 
@@ -563,7 +606,8 @@ impl Settings {
                     let sort = tab.get("sort").and_then(toml::Value::as_str).and_then(parse_sort).unwrap_or_default();
                     let plugin = tab.get("plugin").and_then(toml::Value::as_str).unwrap_or(LOCAL_KEY);
                     let set = tab.get("column_set").and_then(toml::Value::as_str).filter(|n| !n.is_empty());
-                    s.tabs[side].push(SavedTab::new(path, sort).with_plugin(plugin).with_column_set(set).with_icon(tab.get("icon").and_then(toml::Value::as_str)));
+                    s.tabs[side].push(SavedTab::new(path, sort).with_plugin(plugin).with_column_set(set).with_icon(tab.get("icon").and_then(toml::Value::as_str))
+                        .with_history([parse_visits(tab.get("back")), parse_visits(tab.get("forward"))]));
                 }
             }
         }
@@ -638,6 +682,11 @@ impl Settings {
                 if let Some(icon) = &tab.icon {
                     t.insert("icon".into(), icon.clone().into());
                 }
+                for (key, visits) in [("back", &tab.back), ("forward", &tab.forward)] {
+                    if !visits.is_empty() {
+                        t.insert(key.into(), visits_to_setting(visits));
+                    }
+                }
                 toml::Value::Table(t)
             }).collect();
             app.insert(format!("{name}_tabs"), toml::Value::Array(tabs));
@@ -654,6 +703,25 @@ pub fn config_file() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tabs_history_round_trips_and_tolerates_hand_edits() {
+        use super::*;
+        let visit = |plugin: &str, path: &str, select: Option<&str>| SavedVisit { plugin: plugin.into(), path: path.into(), select: select.map(str::to_owned) };
+        let mut s = Settings::default();
+        s.tabs[0].push(SavedTab::new("C:\\", Sort::default()).with_history([
+            vec![visit(LOCAL_KEY, "C:\\a", Some("b.txt")), visit("sftp", "/srv/www", None)],
+            vec![visit(LOCAL_KEY, "", None)],
+        ]));
+        let saved = s.to_table();
+        let tab = &saved["left_tabs"][0];
+        assert!(tab["back"][0].get("plugin").is_none() && tab["back"][1].get("item").is_none(), "only what is needed");
+        let text = toml::to_string(&toml::Table::from_iter([("app".to_owned(), toml::Value::Table(saved))])).unwrap();
+        assert_eq!(Settings::from_config(&toml::from_str(&text).unwrap()).unwrap().tabs, s.tabs);
+        let edited = "[[app.left_tabs]]\npath = '/a'\nback = [1, { plugin = 'x' }, { path = '/b', item = 3 }]\nforward = 'no'\n";
+        let tab = &Settings::from_config(&toml::from_str(edited).unwrap()).unwrap().tabs[0][0];
+        assert_eq!((&tab.back[..], tab.forward.len()), (&[visit(LOCAL_KEY, "/b", None)][..], 0));
+    }
+
     #[test]
     fn bookmarks_round_trip_and_tolerate_hand_edits() {
         use super::*;

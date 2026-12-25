@@ -1210,7 +1210,12 @@ panel you're in, they show the other panel's folder in it.
 
 Each tab remembers the folders it showed: `Alt+←` and `Alt+→` (or the
 mouse's back and forward buttons) go back and forward, with the cursor on
-the item it was on. The history isn't kept after closing xcmd.
+the item it was on. `Alt+↓` (*Folder history…* in the command palette) lists
+them, the latest at the top: ↑ ↓ and `Enter`, or a click, go straight to one,
+and the others stay in the history. (In compare mode and in lists you put in
+order, `Alt+↓` has another job.) The last 20 places each way are saved with
+the tab and are back on the next start; so are those of a tab closed and
+opened again. Searches and folders inside archives aren't saved.
 
 Drag a tab to move it: the other tabs slide aside to show where it will go,
 and dragging near either end of the strip scrolls it. Drop it on the other
@@ -2737,6 +2742,7 @@ terminal's ``Ctrl+` `` and `Ctrl+O`, which use Control there too. Settings →
 | `Ctrl+PgDn` | Open folder, or browse a file with a matching container plugin |
 | `Backspace`, `Ctrl+PgUp`, `Alt+↑`  | Parent folder (`Alt+↑` not in compare mode) |
 | `Alt+←` / `Alt+→`, mouse back / forward buttons | Back / forward in the tab's history |
+| `Alt+↓` | The tab's history as a list (not in compare mode) |
 | `Tab`                       | Switch panel                   |
 | `Ctrl+L`, double-click address | Go to path (also `~/…` and paths relative to the current folder) |
 | `Alt+F1` / `Alt+F2`, path's icon | Drives and places of the left / right panel (current tab) |

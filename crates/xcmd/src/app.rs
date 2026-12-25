@@ -51,6 +51,7 @@ mod events;
 mod extract;
 mod find_files;
 mod folder_sizes;
+mod history;
 mod item_icons;
 mod keys;
 mod links;
@@ -1042,6 +1043,8 @@ pub struct XcmdApp {
     updater: crate::updater::Updater,
     /// What the update's helper said after the restart, until shown.
     update_result: Option<String>,
+    /// The list of the active tab's history (Alt+↓), while it is open.
+    history_menu: Option<history::HistoryMenu>,
     /// A path given on the command line, waiting for the local plugin.
     to_open: Option<std::path::PathBuf>,
     /// The update failed: why, the backups' folder if any, and its window.
@@ -1252,7 +1255,7 @@ impl XcmdApp {
             }
             let tabs = saved
                 .into_iter()
-                .map(|SavedTab { path, sort, plugin, column_set, icon }| {
+                .map(|SavedTab { path, sort, plugin, column_set, icon, back, forward }| {
                     let plugin_index = plugin_keys.iter().position(|key| *key == plugin).unwrap_or(UNKNOWN);
                     let info = info_of(plugin_index);
                     let error = plugin_errors[plugin_index].clone().or_else(|| {
@@ -1285,6 +1288,8 @@ impl XcmdApp {
                     p.sort = sort;
                     p.column_set = column_set;
                     p.needs_load = error.is_none();
+                    p.back = history::restored_visits(back, &plugin_keys);
+                    p.forward = history::restored_visits(forward, &plugin_keys);
                     p.saved_icon = icon.as_deref().and_then(crate::drives::PlaceIcon::from_saved);
                     p
                 })
@@ -1402,6 +1407,7 @@ impl XcmdApp {
             settings,
             updater: crate::updater::Updater::disabled(),
             update_result: None,
+            history_menu: None,
             to_open: None,
             update_failure: None,
             toast_long: false,
@@ -2282,10 +2288,11 @@ impl XcmdApp {
             Pending::PathNames { uid, .. } => *uid != closed.uid,
         });
         let path = closed.listing.path.clone();
+        let history = [self.saved_visits(&closed.back), self.saved_visits(&closed.forward)];
         if !closed.in_search() && (closed.listing.row_count() > 0 || closed.listing.state == LoadState::Complete) {
             self.cache.put((closed.plugin, path.clone()), closed.listing.into_cached());
         }
-        let saved = SavedTab::new(path, closed.sort.clone()).with_plugin(&closed.plugin_key).with_column_set(closed.column_set.as_deref());
+        let saved = SavedTab::new(path, closed.sort.clone()).with_plugin(&closed.plugin_key).with_column_set(closed.column_set.as_deref()).with_history(history);
         self.closed_tabs.push((side, saved, closed.plugin));
         if self.closed_tabs.len() > CLOSED_TABS {
             self.closed_tabs.remove(0);
@@ -2352,6 +2359,9 @@ impl XcmdApp {
                     return;
                 }
                 self.new_tab_with_set(side, plugin, tab.path, Some(tab.sort), tab.column_set, true, false);
+                let (back, forward) = (history::restored_visits(tab.back, &self.plugin_keys), history::restored_visits(tab.forward, &self.plugin_keys));
+                let p = self.panel_mut(side);
+                (p.back, p.forward) = (back, forward);
             }
             None => self.toast("No closed tabs to reopen"),
         }
@@ -2537,27 +2547,6 @@ impl XcmdApp {
         let Some(parent) = p.listing.parent.clone().or_else(|| path::parent(&cur, &p.sep)) else { return };
         let select = path::file_name(&cur, &p.sep);
         self.navigate(idx, parent, Some(select));
-    }
-
-    /// Alt+← / Alt+→: the folder this tab showed before / after, with the
-    /// cursor on the item it was on then.
-    /// A search in the history shows again: its items as they were kept
-    /// (with the folders' listings), or the offer to search again.
-    fn go_history(&mut self, idx: usize, back: bool) {
-        // Compare mode: both tabs together, if both places pair up.
-        if self.compared(self.panel(idx).uid) && self.compare_history(back) {
-            return;
-        }
-        let p = self.panel_mut(idx);
-        let here = p.visit();
-        let (from, to) = if back { (&mut p.back, &mut p.forward) } else { (&mut p.forward, &mut p.back) };
-        // Entries for the place shown now (left and come back to) are skipped.
-        let Some(visit) = std::iter::from_fn(|| from.pop()).find(|v| !v.same(&here)) else { return };
-        to.push(here);
-        p.history_nav = true;
-        p.next_search = visit.search;
-        let tab = self.sides[idx].current;
-        self.navigate_plugin(idx, tab, visit.plugin, visit.path, None, visit.select);
     }
 
     /// The app got the focus back: each panel's shown tab, if it is a
@@ -3134,6 +3123,7 @@ impl XcmdApp {
             }
             CommandId::Back => self.go_history(a, true),
             CommandId::Forward => self.go_history(a, false),
+            CommandId::FolderHistory => self.open_history(ctx),
             CommandId::FolderToLeft | CommandId::FolderToRight => {
                 // As in Total Commander. Towards the other panel: it opens
                 // the folder under the cursor ([..]: the parent), or this
@@ -3334,6 +3324,7 @@ impl XcmdApp {
             || self.theme_editor.as_ref().is_some_and(|w| w.win.embedded && w.e.has_focus)
             || self.theme_deletion.as_ref().is_some_and(|d| d.win.embedded && d.has_focus)
             || self.drives.is_open()
+            || self.history_menu.is_some()
             || self.popup_open
             // A viewer window drawn inside the main window takes its keys.
             || self.viewers.iter().any(|w| w.win.embedded)
@@ -3449,6 +3440,7 @@ impl XcmdApp {
                 }
                 let icon = if plugin == p.plugin { self.tab_icon(p) } else { self.location_icon(plugin, &path) };
                 SavedTab::new(path, p.sort.clone()).with_plugin(&self.plugin_keys[plugin]).with_column_set(p.column_set.as_deref()).with_icon(icon.saved())
+                    .with_history([self.saved_visits(&p.back), self.saved_visits(&p.forward)])
             }).collect::<Vec<_>>()
         });
         let current = [0, 1].map(|i| {
@@ -3604,6 +3596,7 @@ impl eframe::App for XcmdApp {
         }
         // First: an open drive menu has the keyboard to itself.
         self.drive_menu(ctx);
+        self.show_history(ctx);
         self.handle_keys(ctx);
         self.sync_compare();
         self.cancel_moved_mounts();
