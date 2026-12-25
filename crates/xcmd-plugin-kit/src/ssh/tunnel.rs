@@ -387,9 +387,106 @@ impl Client {
     }
 }
 
+/// For a client that only takes an address: a port on this computer that
+/// goes on to `host` (as the SSH server knows it) for one connection, to be
+/// made at once. The tunnel lasts as long as that connection.
+pub async fn local(client: &Arc<Client>, host: &str, port: u16) -> Result<u16> {
+    // First, so that a failure is this one's error, not the client's.
+    let mut stream = client.open(host, port).await?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let local = listener.local_addr()?.port();
+    let client = client.clone();
+    tokio::spawn(async move {
+        let accepted = tokio::time::timeout(TIMEOUT, listener.accept()).await;
+        drop(listener);
+        if let Ok(Ok((mut socket, _))) = accepted {
+            socket.set_nodelay(true).ok();
+            let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+        }
+        drop(client);
+    });
+    Ok(local)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In a process and folder of its own (the settings).
+    #[test]
+    fn a_local_port_goes_through_the_tunnel_once() {
+        const CHILD: &str = "XCMD_TEST_KIT_TUNNEL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let data = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "ssh::tunnel::tests::a_local_port_goes_through_the_tunnel_once", "--nocapture"])
+                .env(CHILD, "1")
+                .env(xcmd_core::config::CONFIG_DIR_VAR, data.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        use crate::ssh::testing::TestServer;
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            // It sends back what it gets, until the end.
+            let echo = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = echo.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = echo.accept().await {
+                    tokio::spawn(async move {
+                        let (mut read, mut write) = socket.split();
+                        let _ = tokio::io::copy(&mut read, &mut write).await;
+                    });
+                }
+            });
+            let server = TestServer::start(&[("echo.example", 7, port)]).await;
+            let settings = server.settings();
+            xcmd_core::config::update(|config| {
+                *config = settings.parse().unwrap();
+                Ok(())
+            })
+            .unwrap();
+            let (mut job, handle) = Job::detached(1);
+            handle.leave(); // Nothing is asked.
+            let client = tunnel(&server.name(), &mut job).await.unwrap();
+            for text in ["one", "two"] {
+                let local = local(&client, "echo.example", 7).await.unwrap();
+                let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+                socket.write_all(text.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+                let mut back = String::new();
+                socket.read_to_string(&mut back).await.unwrap();
+                assert_eq!(back, text);
+                assert!(tokio::net::TcpStream::connect(("127.0.0.1", local)).await.is_err(), "for one connection only");
+            }
+            assert_eq!(server.forwarded.load(Ordering::Relaxed), 2);
+            // Much, both ways at once: more than any buffer or window.
+            let much: Vec<u8> = (0..12_000_000u32).map(|n| (n % 251) as u8).collect();
+            let port = local(&client, "echo.example", 7).await.unwrap();
+            let (mut read, mut write) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap().into_split();
+            let sent = much.clone();
+            tokio::spawn(async move {
+                write.write_all(&sent).await.unwrap();
+                write.shutdown().await.unwrap();
+            });
+            let mut back = Vec::new();
+            tokio::time::timeout(TIMEOUT, read.read_to_end(&mut back)).await.expect("it doesn't stall").unwrap();
+            assert!(back == much);
+            let error = local(&client, "nowhere.example", 7).await.unwrap_err();
+            assert!(error.message.contains("can't connect to nowhere.example:7"), "{}", error.message);
+
+            // Used while anything holds it, and made again after.
+            assert!(Arc::ptr_eq(&client, &tunnel(&server.name(), &mut job).await.unwrap()));
+            assert_eq!(server.logins.load(Ordering::Relaxed), 1);
+            drop(client);
+            tunnel(&server.name(), &mut job).await.unwrap();
+            assert_eq!(server.logins.load(Ordering::Relaxed), 2);
+        });
+    }
 
     #[test]
     fn ssh_servers_are_named_by_user_host_and_port() {

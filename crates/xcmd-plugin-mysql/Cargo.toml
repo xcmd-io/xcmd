@@ -9,7 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 xcmd-protocol = { path = "../xcmd-protocol" }
-xcmd-plugin-kit = { path = "../xcmd-plugin-kit", features = ["sql"] }
+xcmd-plugin-kit = { path = "../xcmd-plugin-kit", features = ["sql", "ssh"] }
 xcmd-core = { path = "../xcmd-core" }
 # Pure Rust, TLS through rustls with ring (as the other plugins), and
 # MariaDB's ed25519 sign-in.
@@ -22,4 +22,5 @@ sha2 = "0.10"
 zeroize = "1"
 
 [dev-dependencies]
+xcmd-plugin-kit = { path = "../xcmd-plugin-kit", features = ["ssh-testing"] }
 tempfile = "3"

@@ -2166,6 +2166,10 @@ TCP. Elsewhere, and for other servers, it is TCP: SQL Server Express
 accepts TCP/IP connections once that is turned on in SQL Server
 Configuration Manager.
 
+A server behind a bastion is reached through **SSH tunnel** in the form, as
+for [SFTP](#ssh-tunnels): the server is then as the SSH server knows it, always
+by TCP, and a named instance needs its port (`host\instance,port`).
+
 The tree, with columns of its own at each level:
 
 ```
@@ -2280,6 +2284,14 @@ connection is encrypted when the server can be (`tls = "required"` to
 insist, `"disabled"` never); if its certificate isn't trusted (MySQL and
 MariaDB make their own, self-signed ones), you are asked once whether to
 trust that server. MariaDB's ed25519 sign-in works too.
+
+A server that only an SSH server can reach, or that only listens on its own
+`localhost`, is reached through **SSH tunnel** in the form, as for
+[SFTP](#ssh-tunnels): the server is then as the SSH server knows it. The client
+library only connects to addresses, so xcmd opens a port on `127.0.0.1` for
+each connection, which takes that one connection only. An existing connection
+goes through one with `ssh = "user@host"` in its settings (the same for SQL
+Server).
 
 ```
 /prod                                databases: Size, Character set, Collation

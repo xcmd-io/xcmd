@@ -15,7 +15,7 @@ kerberos = ["tiberius/integrated-auth-gssapi"]
 
 [dependencies]
 xcmd-protocol = { path = "../xcmd-protocol" }
-xcmd-plugin-kit = { path = "../xcmd-plugin-kit", features = ["sql"] }
+xcmd-plugin-kit = { path = "../xcmd-plugin-kit", features = ["sql", "ssh"] }
 tiberius = { package = "tiberius-ng", version = "0.13.2", default-features = false, features = ["tds80", "rustls", "sql-browser-tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
 tokio-util = { version = "0.7", features = ["compat"] }
@@ -26,6 +26,10 @@ sha2 = "0.10"
 zeroize = "1"
 futures-util = "0.3"
 xcmd-core = { path = "../xcmd-core" }
+
+[dev-dependencies]
+tempfile = "3"
+xcmd-plugin-kit = { path = "../xcmd-plugin-kit", features = ["ssh-testing"] }
 
 # Windows sign-in through SSPI, as the current user or with a DOMAIN\name
 # and password. (Elsewhere tiberius would use sspi-rs for the latter, whose

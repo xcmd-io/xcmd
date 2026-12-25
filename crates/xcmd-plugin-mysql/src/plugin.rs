@@ -142,6 +142,9 @@ impl<S: Server> MySqlPlugin<S> {
                     if !saved.values().any(|c| c.secret() == gone.secret()) {
                         gone.secret().forget().await?;
                     }
+                    if let Some(ssh) = &gone.ssh {
+                        xcmd_plugin_kit::ssh::tunnel::release(ssh).await?;
+                    }
                     self.server.forget(&name).await;
                     send(Response::Item { id, name, to: None });
                 }
@@ -273,7 +276,7 @@ impl<S: Server> MySqlPlugin<S> {
                     .map(|name| {
                         let c = &saved[&name];
                         Entry {
-                            values: vec![Value::Text(c.server.clone()), Value::Text(c.user.clone()), Value::Text(c.database.clone())],
+                            values: vec![Value::Text(c.place()), Value::Text(c.user.clone()), Value::Text(c.database.clone())],
                             ..folder(&name)
                         }
                     })

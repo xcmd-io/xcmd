@@ -4,6 +4,8 @@
 
 mod agent;
 mod auth;
+#[cfg(any(test, feature = "ssh-testing"))]
+pub mod testing;
 pub mod tunnel;
 
 use std::future::Future;
@@ -65,7 +67,12 @@ pub fn account(username: &str, host: &str, port: u16) -> String {
 /// The [`account`], and the SSH server gone through to it: behind another,
 /// `localhost` (say) is another server.
 pub fn account_through(username: &str, host: &str, port: u16, through: Option<&str>) -> String {
-    let account = account(username, host, port);
+    via(account(username, host, port), through)
+}
+
+/// `account` on a server, or the server, and the SSH server gone through to
+/// it, if any.
+pub fn via(account: String, through: Option<&str>) -> String {
     match through {
         None => account,
         Some(name) => format!("{account} via {}", Hop::parse(name).map_or_else(|_| name.to_owned(), |hop| hop.name())),

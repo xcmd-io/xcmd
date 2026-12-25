@@ -1,4 +1,4 @@
-//! Saved connections: `[plugin.mysql.connections.<name>]` in `xcmd.toml`.
+//! Saved connections: `[plugin.mysql.connections.<name>]` in the settings file.
 //! Passwords are kept in the OS credential store, never in the file.
 
 use std::collections::BTreeMap;
@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use xcmd_plugin_kit::connections::{validate_name, Store};
 use xcmd_plugin_kit::credentials::Secret;
+use xcmd_plugin_kit::ssh::{self, tunnel};
 use xcmd_plugin_kit::{field, Failure, Job, Result};
 use xcmd_protocol::{code, Choice, FormField};
 
@@ -34,6 +35,10 @@ pub struct Connection {
     /// (the console still runs anything). New connections are read-only.
     #[serde(default = "yes")]
     pub read_only: bool,
+    /// The SSH server to go through (`user@host`, `user@host:port`), which
+    /// `[ssh]` has more about. The server is then as that one knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -80,6 +85,7 @@ impl Connection {
             tls: Tls::default(),
             trust_server_certificate: false,
             read_only: true,
+            ssh: None,
         }
     }
 
@@ -115,7 +121,13 @@ impl Connection {
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.address()?;
+        let address = self.address()?;
+        if let Some(ssh) = &self.ssh {
+            tunnel::Hop::parse(ssh)?;
+            if matches!(address, Address::Socket(_)) {
+                return Err(Failure::new(code::INVALID_VALUE, "Through an SSH tunnel, enter the server as host or host:port (localhost is the SSH server itself), not a socket"));
+            }
+        }
         if self.user.is_empty() {
             return Err(Failure::new(code::INVALID_VALUE, "Enter the user to sign in as"));
         }
@@ -128,7 +140,12 @@ impl Connection {
     /// Its saved password's place in the credential store: one per account
     /// on a server, shared by connections to it.
     pub fn secret(&self) -> Secret {
-        Secret::new("xcmd.mysql", format!("{}@{}", self.user, self.server.trim().to_lowercase()))
+        Secret::new("xcmd.mysql", ssh::via(format!("{}@{}", self.user, self.server.trim().to_lowercase()), self.ssh.as_deref()))
+    }
+
+    /// The server, and how it is reached if not straight.
+    pub fn place(&self) -> String {
+        ssh::via(self.server.clone(), self.ssh.as_deref())
     }
 }
 
@@ -160,20 +177,35 @@ A password is asked for when connecting and kept only in the OS credential store
     let mut values: BTreeMap<String, String> = ["name", "server", "user", "database"].into_iter().map(|k| (k.to_owned(), String::new())).collect();
     values.insert("server".into(), "localhost".into());
     let mut message = note.to_owned();
+    let mut tunnel_open = false;
     loop {
-        let fields = vec![
+        let mut fields = vec![
             field("name", "Name", &values["name"]),
             field("server", "Server", &values["server"]),
             field("user", "User", &values["user"]),
             FormField { required: false, ..field("database", "Database", &values["database"]) },
         ];
-        let answer = job.form("New MariaDB / MySQL connection", message.clone(), fields, vec![Choice::new("save", "Save")]).await?;
+        fields.extend(tunnel::fields(&values)?);
+        let sections = vec![tunnel::section(tunnel_open)];
+        let answer = job.form_with("New MariaDB / MySQL connection", message.clone(), sections, fields, vec![Choice::new("save", "Save")]).await?;
         if answer.choice != "save" {
             return Err(Failure::cancelled());
         }
-        values = values.keys().map(|k| (k.clone(), answer.values.get(k).map_or("", |v| v.trim()).to_owned())).collect();
+        values.extend(answer.values.iter().map(|(k, v)| (k.clone(), v.trim().to_owned())));
+        tunnel_open = false;
         let name = values["name"].clone();
-        let connection = Connection::new(&values["server"], &values["user"], &values["database"]);
+        let through = match tunnel::entered(&values) {
+            Ok(through) => through,
+            Err(error) => {
+                message = format!("{}\n{note}", error.message);
+                tunnel_open = true;
+                continue;
+            }
+        };
+        let connection = Connection {
+            ssh: through.as_ref().map(|(hop, _)| hop.name()),
+            ..Connection::new(&values["server"], &values["user"], &values["database"])
+        };
         let problem = match (validate_name(&name), connection.validate()) {
             (Err(e), _) | (_, Err(e)) => Some(e.message),
             _ if load()?.contains_key(&name) => Some(format!("A connection named “{name}” exists already.")),
@@ -182,6 +214,12 @@ A password is asked for when connecting and kept only in the OS credential store
         match problem {
             Some(problem) => message = format!("{problem}\n{note}"),
             None => {
+                if let Some((hop, key)) = &through {
+                    if !tunnel::save(hop, key.as_deref(), job).await? {
+                        tunnel_open = true;
+                        continue;
+                    }
+                }
                 STORE.insert(&name, &connection)?;
                 return Ok(name);
             }
@@ -192,7 +230,7 @@ A password is asked for when connecting and kept only in the OS credential store
 /// Asks for the password of `connection` (`problem`: why again). Returns
 /// it and whether to save it.
 pub async fn ask_password(connection: &Connection, problem: Option<&str>, job: &mut Job) -> Result<(zeroize::Zeroizing<String>, bool)> {
-    let who = format!("{} on {}", connection.user, connection.server);
+    let who = format!("{} on {}", connection.user, connection.place());
     let message = match problem {
         Some(problem) => format!("{problem}\n{who}"),
         None => who,
@@ -222,7 +260,7 @@ pub async fn ask_trust(name: &str, connection: &Connection, error: &str, job: &m
                 "{}\n{error}\n\nThe server's certificate wasn't issued by an authority this computer trusts (MySQL and MariaDB \
 make their own, self-signed ones). Connect anyway? The connection stays encrypted, but the server can't be verified. \
 “{name}” will remember this.",
-                connection.server
+                connection.place()
             ),
             Vec::new(),
             vec![Choice::new("trust", "Trust this server")],

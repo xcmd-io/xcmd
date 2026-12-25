@@ -29,7 +29,9 @@ russh = { version = "0.65", default-features = false, features = ["ring", "rsa"]
 server = ["dep:tempfile", "dep:base64"]
 # `sql`: the SQL plugins' console and grid.
 sql = ["dep:base64", "dep:unicode-width"]
-ssh = ["dep:russh", "tokio/net"]
+ssh = ["dep:russh", "tokio/net", "tokio/io-util"]
+# A server for tests (dev-dependencies only).
+ssh-testing = ["ssh"]
 tls = ["dep:rustls", "dep:webpki-roots", "dep:rustls-native-certs", "dep:sha2"]
 
 [target.'cfg(windows)'.dependencies]

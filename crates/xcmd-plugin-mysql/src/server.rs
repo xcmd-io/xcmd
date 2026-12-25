@@ -2,13 +2,14 @@
 //! queries on a few connections kept open per saved connection.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mysql_async::consts::{ColumnType, StatusFlags};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Column, Conn, DriverError, Error as MyError, Opts, OptsBuilder, Params, Row, SslOpts, Value};
 use tokio::sync::{mpsc, watch};
+use xcmd_plugin_kit::ssh::{self, tunnel::{self, tunnel}};
 use xcmd_plugin_kit::{Failure, Job, Result};
 use xcmd_protocol::code;
 use zeroize::Zeroizing;
@@ -44,7 +45,7 @@ pub struct MySql {
 }
 
 impl MySql {
-    /// Saved connections from `xcmd.toml`.
+    /// Saved connections from the settings file.
     pub fn new() -> Self {
         Self::with_lookup(Box::new(connection::find))
     }
@@ -76,7 +77,7 @@ impl MySql {
     /// worked before, the saved one, or one asked for (again, while it
     /// fails). Asks once whether to trust an untrusted certificate. Also
     /// returns how it connected, for connecting again (to stop a query).
-    async fn connect(&self, job: &mut Job, name: &str) -> Result<(Conn, Opts)> {
+    async fn connect(&self, job: &mut Job, name: &str) -> Result<(Conn, Way)> {
         let (name, mut connection) = (self.lookup)(name)?;
         let secret = connection.secret();
         let mut problem: Option<String> = None;
@@ -100,16 +101,21 @@ impl MySql {
                 (Tls::Preferred, _) => !plain,
                 (Tls::Required, _) => true,
             };
-            let opts = options(&connection, &address, &password, tls);
-            match open(opts.clone(), job).await {
+            let through = match (&connection.ssh, &address) {
+                (Some(ssh), Address::Tcp { host, port }) => Some((tunnel(ssh, job).await?, host.clone(), *port)),
+                _ => None,
+            };
+            let way = Way { opts: options(&connection, &address, &password, tls), through };
+            match open(&way, job).await {
                 Ok(conn) => {
                     if save {
                         secret.set_or_confirm(&password, job).await?;
                     }
                     self.passwords.lock().unwrap().insert(name.clone(), password);
-                    return Ok((conn, opts));
+                    return Ok((conn, way));
                 }
                 Err(Opening::Cancelled) => return Err(Failure::cancelled()),
+                Err(Opening::Tunnel(failure)) => return Err(failure),
                 Err(Opening::Failed(MyError::Driver(DriverError::NoClientSslFlagFromServer))) if connection.tls == Tls::Preferred => {
                     self.plain.lock().unwrap().insert(name.clone(), true);
                     // Tried again at once, without TLS (and without asking).
@@ -118,7 +124,7 @@ impl MySql {
                 Err(Opening::Failed(MyError::Driver(DriverError::NoClientSslFlagFromServer))) => {
                     return Err(Failure::new(
                         "connect",
-                        format!("{} doesn't offer TLS, and the connection requires it (tls = \"required\").", connection.server),
+                        format!("{} doesn't offer TLS, and the connection requires it (tls = \"required\").", connection.place()),
                     ));
                 }
                 Err(Opening::Failed(MyError::Server(e))) if ACCESS_DENIED.contains(&e.code) => {
@@ -142,6 +148,30 @@ impl Default for MySql {
     }
 }
 
+/// How a connection was made, to make another.
+#[derive(Clone)]
+struct Way {
+    opts: Opts,
+    /// The SSH server to go through, and the server's host and port there.
+    through: Option<(Arc<ssh::Client>, String, u16)>,
+}
+
+impl Way {
+    async fn open(&self) -> std::result::Result<Conn, Opening> {
+        let opts = match &self.through {
+            None => self.opts.clone(),
+            // The client only takes an address: a port here, for this
+            // connection. (Its certificate is still checked for the real
+            // host: see `options`.)
+            Some((client, host, port)) => {
+                let port = tunnel::local(client, host, *port).await.map_err(Opening::Tunnel)?;
+                OptsBuilder::from_opts(self.opts.clone()).ip_or_hostname("127.0.0.1").tcp_port(port).into()
+            }
+        };
+        Conn::new(opts).await.map_err(Opening::Failed)
+    }
+}
+
 /// How to connect: with TLS (`tls`), the certificate checked unless the
 /// connection trusts the server.
 fn options(connection: &Connection, address: &Address, password: &str, tls: bool) -> Opts {
@@ -160,20 +190,26 @@ fn options(connection: &Connection, address: &Address, password: &str, tls: bool
     };
     if tls {
         let trust = connection.trust_server_certificate;
-        builder = builder.ssl_opts(SslOpts::default().with_danger_accept_invalid_certs(trust).with_danger_skip_domain_validation(trust));
+        let mut ssl = SslOpts::default().with_danger_accept_invalid_certs(trust).with_danger_skip_domain_validation(trust);
+        if let (Some(_), Address::Tcp { host, .. }) = (&connection.ssh, address) {
+            ssl = ssl.with_danger_tls_hostname_override(Some(host.clone()));
+        }
+        builder = builder.ssl_opts(ssl);
     }
     builder.into()
 }
 
 enum Opening {
     Cancelled,
+    /// The SSH server didn't go on to the server.
+    Tunnel(Failure),
     Failed(MyError),
 }
 
-async fn open(opts: Opts, job: &mut Job) -> std::result::Result<Conn, Opening> {
+async fn open(way: &Way, job: &mut Job) -> std::result::Result<Conn, Opening> {
     tokio::select! {
-        result = tokio::time::timeout(TIMEOUT, Conn::new(opts)) => match result {
-            Ok(result) => result.map_err(Opening::Failed),
+        result = tokio::time::timeout(TIMEOUT, way.open()) => match result {
+            Ok(result) => result,
             Err(_) => Err(Opening::Failed(MyError::Io(mysql_async::IoError::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "The server didn't answer in 30 seconds",
@@ -199,10 +235,10 @@ fn connect_failure(connection: &Connection, error: MyError) -> Failure {
             format!(
                 "{} refused the connection. Is MariaDB or MySQL running there, and does it listen on the network \
 (bind-address, skip-networking)?",
-                connection.server
+                connection.place()
             ),
         ),
-        MyError::Io(e) => Failure::new("connect", format!("Can't reach {}: {e}", connection.server)),
+        MyError::Io(e) => Failure::new("connect", format!("Can't reach {}: {e}", connection.place())),
         _ => failure(error),
     }
 }
@@ -326,8 +362,8 @@ impl Server for MySql {
     type Session = MySession;
 
     async fn session(&self, job: &mut Job, conn: &str) -> Result<MySession> {
-        let (conn, opts) = self.connect(job, conn).await?;
-        Ok(MySession { conn, opts })
+        let (conn, way) = self.connect(job, conn).await?;
+        Ok(MySession { conn, way })
     }
 
     async fn query(&self, job: &mut Job, conn: &str, query: &Query) -> Result<Rows> {
@@ -406,12 +442,12 @@ impl Server for MySql {
 pub struct MySession {
     conn: Conn,
     /// To connect again, to kill a running statement.
-    opts: Opts,
+    way: Way,
 }
 
 /// Stops what connection `id` runs, from a connection of its own.
-async fn kill(opts: Opts, id: u32) {
-    if let Ok(Ok(mut conn)) = tokio::time::timeout(Duration::from_secs(10), Conn::new(opts)).await {
+async fn kill(way: Way, id: u32) {
+    if let Ok(Ok(mut conn)) = tokio::time::timeout(Duration::from_secs(10), way.open()).await {
         let _ = conn.query_drop(format!("KILL QUERY {id}")).await;
         let _ = conn.disconnect().await;
     }
@@ -525,7 +561,7 @@ async fn afterwards(conn: &mut Conn, sql: &str, events: &mpsc::Sender<Event>) ->
 impl Session for MySession {
     async fn run(&mut self, sql: &str, events: &mpsc::Sender<Event>, stop: &mut watch::Receiver<bool>) -> Result<Ran> {
         let id = self.conn.id();
-        let opts = self.opts.clone();
+        let way = self.way.clone();
         let ran = {
             let work = statement(&mut self.conn, sql, events);
             tokio::pin!(work);
@@ -534,7 +570,7 @@ impl Session for MySession {
                 _ = async { stop.wait_for(|&s| s).await.is_ok() } => {
                     // Killed, it ends at once with an error ("Query
                     // execution was interrupted").
-                    kill(opts, id).await;
+                    kill(way, id).await;
                     (&mut work).await.map(|()| Ran::Stopped)
                 }
             }
@@ -587,5 +623,100 @@ mod tests {
         assert!(untrusted_certificate(&io("invalid peer certificate: UnknownIssuer")).is_some());
         assert!(untrusted_certificate(&io("connection refused")).is_none());
         assert!(untrusted_certificate(&io("the server asked for a client certificate")).is_none());
+    }
+
+    /// In a process of its own, with its own settings and saved passwords.
+    #[test]
+    fn a_server_behind_an_ssh_server() {
+        const CHILD: &str = "XCMD_TEST_TUNNEL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let data = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "server::tests::a_server_behind_an_ssh_server", "--nocapture"])
+                .env(CHILD, "1")
+                .env(xcmd_core::config::CONFIG_DIR_VAR, data.path())
+                .env(xcmd_core::secrets::SECRETS_VAR, "file")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        use std::sync::atomic::Ordering;
+        use tokio::io::AsyncWriteExt;
+        use xcmd_plugin_kit::ssh::testing::TestServer;
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            // A MySQL server that is full: it says so instead of a greeting.
+            let full = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = full.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = full.accept().await {
+                    let mut packet = vec![0xff];
+                    packet.extend(1040u16.to_le_bytes());
+                    packet.extend(b"Too many connections");
+                    let mut bytes = vec![packet.len() as u8, 0, 0, 0];
+                    bytes.extend(packet);
+                    socket.write_all(&bytes).await.unwrap();
+                }
+            });
+            let bastion = TestServer::start(&[("db.internal", 3306, port)]).await;
+            let settings = bastion.settings();
+            xcmd_core::config::update(|config| {
+                *config = settings.parse().unwrap();
+                Ok(())
+            })
+            .unwrap();
+            let bastion_port = bastion.port.to_string();
+            let entered = |name: &'static str, server: &'static str| {
+                vec![("name", name), ("server", server), ("user", "app"), ("ssh_host", "127.0.0.1"), ("ssh_port", bastion_port.as_str()), ("ssh_username", "tester")]
+            };
+
+            // Entered in the form (a socket isn't for there), and saved.
+            let (mut job, handle) = Job::detached(1);
+            handle.answer(1, "save", &entered("shop", "/run/mysqld/mysqld.sock"));
+            handle.answer(2, "save", &entered("shop", "db.internal"));
+            handle.answer(3, "save", &entered("lost", "nowhere.internal:3307"));
+            handle.leave();
+            assert_eq!(connection::ask_new(&mut job).await.unwrap(), "shop");
+            assert_eq!(connection::ask_new(&mut job).await.unwrap(), "lost");
+            assert_eq!(job.asked(), 3);
+            let (_, shop) = connection::find("shop").unwrap();
+            assert_eq!(shop.ssh, Some(bastion.name()));
+            assert_eq!(shop.secret().account, format!("app@db.internal via {}", bastion.name()));
+            assert_eq!(shop.place(), format!("db.internal via {}", bastion.name()));
+
+            // The server there answers, by the name only the SSH server knows.
+            let mysql = MySql::new();
+            mysql.remember_password("shop", "x");
+            mysql.remember_password("lost", "x");
+            let error = mysql.session(&mut job, "shop").await.err().unwrap();
+            assert!(error.message.contains("Too many connections"), "{}", error.message);
+            assert_eq!(bastion.forwarded.load(Ordering::Relaxed), 1);
+            let error = mysql.session(&mut job, "lost").await.err().unwrap();
+            assert!(error.message.contains("can't connect to nowhere.internal:3307"), "{}", error.message);
+
+            // Another connection the same way (to stop a query) goes through
+            // too; its certificate is checked for the real name.
+            let way = Way {
+                opts: options(&shop, &shop.address().unwrap(), "x", true),
+                through: Some((tunnel(&bastion.name(), &mut job).await.unwrap(), "db.internal".into(), 3306)),
+            };
+            for n in 2..4 {
+                assert!(matches!(way.open().await, Err(Opening::Failed(MyError::Server(e))) if e.code == 1040));
+                assert_eq!(bastion.forwarded.load(Ordering::Relaxed), n);
+            }
+            assert_eq!(way.opts.ssl_opts().unwrap().tls_hostname_override(), Some("db.internal"));
+            assert!(!way.opts.prefer_socket());
+
+            // The SSH server is forgotten with the last connection to it.
+            let hops = || xcmd_core::config::load().unwrap()["ssh"].as_table().unwrap().len();
+            let plugin = std::sync::Arc::new(crate::plugin::MySqlPlugin { server: mysql });
+            for (name, left) in [("shop", 1), ("lost", 0)] {
+                let (job, _handle) = Job::detached(9);
+                let request = xcmd_protocol::Request::Delete { id: 9, path: String::new(), names: vec![name.into()], trash: false };
+                xcmd_plugin_kit::Plugin::handle(plugin.clone(), request, job).await.unwrap();
+                assert_eq!(hops(), left);
+            }
+        });
     }
 }

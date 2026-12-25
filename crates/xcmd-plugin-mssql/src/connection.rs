@@ -1,4 +1,4 @@
-//! Saved connections: `[plugin.mssql.connections.<name>]` in `xcmd.toml`.
+//! Saved connections: `[plugin.mssql.connections.<name>]` in the settings file.
 //! Passwords are kept in the OS credential store, never in the file.
 
 use std::collections::BTreeMap;
@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use xcmd_plugin_kit::connections::{validate_name, Store};
 use xcmd_plugin_kit::credentials::Secret;
+use xcmd_plugin_kit::ssh::{self, tunnel};
 use xcmd_plugin_kit::{field, Failure, Job, Result};
 use xcmd_protocol::{code, Choice, FormField};
 
@@ -34,6 +35,10 @@ pub struct Connection {
     /// (the console still runs anything). New connections are read-only.
     #[serde(default = "yes")]
     pub read_only: bool,
+    /// The SSH server to go through (`user@host`, `user@host:port`), which
+    /// `[ssh]` has more about. The server is then as that one knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<String>,
     /// How tables' rows are read for viewing (see [`GridIsolation`]).
     #[serde(default, skip_serializing_if = "GridIsolation::is_default")]
     pub grid_isolation: GridIsolation,
@@ -166,6 +171,7 @@ impl Connection {
             encryption: Encryption::default(),
             trust_server_certificate: false,
             read_only: true,
+            ssh: None,
             grid_isolation: GridIsolation::Auto,
         }
     }
@@ -206,7 +212,17 @@ impl Connection {
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.address()?;
+        let address = self.address()?;
+        if let Some(ssh) = &self.ssh {
+            tunnel::Hop::parse(ssh)?;
+            if matches!(address.transport, Transport::Pipe(_)) {
+                return Err(Failure::new(code::INVALID_VALUE, "A named pipe can't be reached through an SSH tunnel: enter the server as host or host,port"));
+            }
+            // (SQL Browser, which knows the port, answers by UDP.)
+            if address.instance.is_some() && address.port.is_none() {
+                return Err(Failure::new(code::INVALID_VALUE, "Through an SSH tunnel, a named instance needs its port: host\\instance,port"));
+            }
+        }
         if self.user.chars().any(char::is_control) || self.database.chars().any(char::is_control) {
             return Err(Failure::new(code::INVALID_VALUE, "The user and the database can't contain control characters"));
         }
@@ -216,7 +232,12 @@ impl Connection {
     /// Its saved password's place in the credential store: one per
     /// account on a server, shared by connections to it.
     pub fn secret(&self) -> Secret {
-        Secret::new("xcmd.mssql", format!("{}@{}", self.user, self.server.trim().to_lowercase()))
+        Secret::new("xcmd.mssql", ssh::via(format!("{}@{}", self.user, self.server.trim().to_lowercase()), self.ssh.as_deref()))
+    }
+
+    /// The server, and how it is reached if not straight.
+    pub fn place(&self) -> String {
+        ssh::via(self.server.clone(), self.ssh.as_deref())
     }
 
     /// The Sign-in column.
@@ -286,20 +307,35 @@ or a SQL Server login. A password is asked for when connecting and kept only in 
     let mut values: BTreeMap<String, String> =
         ["name", "server", "user", "database"].into_iter().map(|k| (k.to_owned(), String::new())).collect();
     let mut message = note.to_owned();
+    let mut tunnel_open = false;
     loop {
-        let fields = vec![
+        let mut fields = vec![
             field("name", "Name", &values["name"]),
             field("server", "Server", &values["server"]),
             FormField { required: false, ..field("user", "User", &values["user"]) },
             FormField { required: false, ..field("database", "Database", &values["database"]) },
         ];
-        let answer = job.form("New SQL Server connection", message.clone(), fields, vec![Choice::new("save", "Save")]).await?;
+        fields.extend(tunnel::fields(&values)?);
+        let sections = vec![tunnel::section(tunnel_open)];
+        let answer = job.form_with("New SQL Server connection", message.clone(), sections, fields, vec![Choice::new("save", "Save")]).await?;
         if answer.choice != "save" {
             return Err(Failure::cancelled());
         }
-        values = values.keys().map(|k| (k.clone(), answer.values.get(k).map_or("", |v| v.trim()).to_owned())).collect();
+        values.extend(answer.values.iter().map(|(k, v)| (k.clone(), v.trim().to_owned())));
+        tunnel_open = false;
         let name = values["name"].clone();
-        let connection = Connection::new(&values["server"], &values["user"], &values["database"]);
+        let through = match tunnel::entered(&values) {
+            Ok(through) => through,
+            Err(error) => {
+                message = format!("{}\n{note}", error.message);
+                tunnel_open = true;
+                continue;
+            }
+        };
+        let connection = Connection {
+            ssh: through.as_ref().map(|(hop, _)| hop.name()),
+            ..Connection::new(&values["server"], &values["user"], &values["database"])
+        };
         let problem = match (validate_name(&name), connection.validate()) {
             (Err(e), _) | (_, Err(e)) => Some(e.message),
             _ if load()?.contains_key(&name) => Some(format!("A connection named “{name}” exists already.")),
@@ -308,6 +344,12 @@ or a SQL Server login. A password is asked for when connecting and kept only in 
         match problem {
             Some(problem) => message = format!("{problem}\n{note}"),
             None => {
+                if let Some((hop, key)) = &through {
+                    if !tunnel::save(hop, key.as_deref(), job).await? {
+                        tunnel_open = true;
+                        continue;
+                    }
+                }
                 STORE.insert(&name, &connection)?;
                 return Ok(name);
             }
@@ -323,8 +365,8 @@ pub async fn ask_password(connection: &Connection, problem: Option<&str>, job: &
         SignIn::Integrated => String::new(),
     };
     let message = match problem {
-        Some(problem) => format!("{problem}\n{who} on {}", connection.server),
-        None => format!("{who} on {}", connection.server),
+        Some(problem) => format!("{problem}\n{who} on {}", connection.place()),
+        None => format!("{who} on {}", connection.place()),
     };
     let mut answer = job
         .form(
@@ -351,7 +393,7 @@ pub async fn ask_trust(name: &str, connection: &Connection, error: &str, job: &m
                 "{}\n{error}\n\nThe server's certificate wasn't issued by an authority this computer trusts (often a server's own, \
 self-signed certificate). Connect anyway? The connection stays encrypted, but the server can't be verified. \
 “{name}” will remember this.",
-                connection.server
+                connection.place()
             ),
             Vec::new(),
             vec![Choice::new("trust", "Trust this server")],

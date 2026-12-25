@@ -2,11 +2,12 @@
 //! connections kept open per saved connection.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, SqlBrowser};
 use tokio::net::TcpStream;
+use xcmd_plugin_kit::ssh::{self, tunnel::tunnel};
 use xcmd_plugin_kit::{Failure, Job, Result};
 use xcmd_protocol::code;
 use zeroize::Zeroizing;
@@ -20,6 +21,8 @@ use crate::paths::quote;
 
 type Sql = Client<Link>;
 
+/// The usual port.
+const PORT: u16 = 1433;
 /// How long connecting may take.
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Connections kept open per saved connection, for listings read side by
@@ -41,7 +44,7 @@ pub struct SqlServer {
 }
 
 impl SqlServer {
-    /// Saved connections from `xcmd.toml`.
+    /// Saved connections from the settings file.
     pub fn new() -> Self {
         Self::with_lookup(Box::new(connection::find))
     }
@@ -102,15 +105,30 @@ impl SqlServer {
             };
             let auth = auth(&sign_in, password.as_deref().map(String::as_str))?;
             // A local server by its named pipe, then TCP (see `Address::routes`).
+            let through = match &connection.ssh {
+                Some(name) => Some(tunnel(name, job).await?),
+                None => None,
+            };
             let routes = match routed {
                 Some(_) => vec![Route::Tcp],
+                None if through.is_some() => vec![Route::Tcp],
                 None => connection.address()?.routes(cfg!(windows), &computer_name()),
             };
             let mut pipe_failed: Option<String> = None;
             let mut opened = Err(Opening::Cancelled);
             for (i, route) in routes.iter().enumerate() {
                 let config = config(&connection, auth.clone(), routed.as_ref(), route)?;
-                opened = open(config, route, job).await;
+                let forward = match &through {
+                    None => None,
+                    Some(client) => {
+                        let (host, port) = match &routed {
+                            Some((host, port)) => (host.clone(), *port),
+                            None => connection.address().map(|a| (a.host, a.port.unwrap_or(PORT)))?,
+                        };
+                        Some((client.clone(), host, port))
+                    }
+                };
+                opened = open(config, route, forward, job).await;
                 match (&opened, route) {
                     // Not there (pipes off, another instance's name): next.
                     // (Its certificate not trusted: there, so asked about.)
@@ -133,6 +151,7 @@ impl SqlServer {
                     return Ok(client);
                 }
                 Err(Opening::Cancelled) => return Err(Failure::cancelled()),
+                Err(Opening::Tunnel(failure)) => return Err(failure),
                 Err(Opening::Failed(tiberius::error::Error::Routing { host, port })) => routed = Some((host, port)),
                 Err(Opening::Failed(tiberius::error::Error::Server(e))) if e.code() == LOGIN_FAILED && !matches!(sign_in, SignIn::Integrated) => {
                     self.passwords.lock().unwrap().remove(&name);
@@ -405,6 +424,8 @@ fn cell(data: ColumnData<'static>) -> Cell {
 
 enum Opening {
     Cancelled,
+    /// The SSH server didn't go on to the server.
+    Tunnel(Failure),
     Failed(tiberius::error::Error),
 }
 
@@ -425,10 +446,20 @@ fn computer_name() -> String {
 }
 
 /// Opens a connection by `route`, a named pipe or TCP (finding a named
-/// instance's port through SQL Browser), and signs in.
-async fn open(config: Config, route: &Route, job: &mut Job) -> std::result::Result<Sql, Opening> {
+/// instance's port through SQL Browser), or through the SSH server of
+/// `forward` to its host and port, and signs in.
+async fn open(config: Config, route: &Route, forward: Option<(Arc<ssh::Client>, String, u16)>, job: &mut Job) -> std::result::Result<Sql, Opening> {
+    // (Before the rest, to tell its failures apart.)
+    let forwarded = match forward {
+        None => None,
+        Some((client, host, port)) => Some(tokio::select! {
+            stream = client.open(&host, port) => Link::ssh(stream.map_err(Opening::Tunnel)?, client.clone()),
+            _ = job.cancelled() => return Err(Opening::Cancelled),
+        }),
+    };
     let connect = async {
         let link = match route {
+            _ if forwarded.is_some() => forwarded.expect("just checked"),
             Route::Tcp => {
                 let tcp = TcpStream::connect_named(&config).await?;
                 tcp.set_nodelay(true)?;
@@ -531,7 +562,7 @@ fn connect_failure(connection: &Connection, error: tiberius::error::Error, pipe_
             format!(
                 "Can't reach {}, neither by its named pipe ({pipe}) nor by TCP ({message}). Is SQL Server running? \
 If it is, turn on Named Pipes or TCP/IP for it in SQL Server Configuration Manager.",
-                connection.server
+                connection.place()
             ),
         ),
         (tiberius::error::Error::Io { kind: std::io::ErrorKind::ConnectionRefused, .. }, None) => Failure::new(
@@ -539,10 +570,10 @@ If it is, turn on Named Pipes or TCP/IP for it in SQL Server Configuration Manag
             format!(
                 "{} refused the connection. Is SQL Server running there, and does it accept TCP/IP connections? \
 (SQL Server Express doesn't by default: turn TCP/IP on in SQL Server Configuration Manager.)",
-                connection.server
+                connection.place()
             ),
         ),
-        (tiberius::error::Error::Io { message, .. }, None) => Failure::new("connect", format!("Can't reach {}: {message}", connection.server)),
+        (tiberius::error::Error::Io { message, .. }, None) => Failure::new("connect", format!("Can't reach {}: {message}", connection.place())),
         _ => failure(error),
     }
 }
@@ -595,5 +626,79 @@ mod tests {
         assert!(untrusted_certificate(&tiberius::error::Error::Tls("invalid peer certificate: Expired".into())).is_some());
         assert!(untrusted_certificate(&io("connection refused")).is_none());
         assert!(untrusted_certificate(&io("the server asked for a client certificate")).is_none());
+    }
+
+    /// In a process of its own, with its own settings and saved passwords.
+    #[test]
+    fn a_server_behind_an_ssh_server() {
+        const CHILD: &str = "XCMD_TEST_TUNNEL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let data = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "server::tests::a_server_behind_an_ssh_server", "--nocapture"])
+                .env(CHILD, "1")
+                .env(xcmd_core::config::CONFIG_DIR_VAR, data.path())
+                .env(xcmd_core::secrets::SECRETS_VAR, "file")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        use std::sync::atomic::Ordering;
+        use tokio::io::AsyncReadExt;
+        use xcmd_plugin_kit::ssh::testing::TestServer;
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            // Takes the client's first byte (its prelogin's), and hangs up.
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (first, mut firsts) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let _ = first.send(socket.read_u8().await.unwrap_or(0));
+                }
+            });
+            let bastion = TestServer::start(&[("db.internal", 1433, port), ("db.internal", 1500, port)]).await;
+            let settings = bastion.settings();
+            xcmd_core::config::update(|config| {
+                *config = settings.parse().unwrap();
+                Ok(())
+            })
+            .unwrap();
+            let bastion_port = bastion.port.to_string();
+            let entered = |name: &'static str, server: &'static str| {
+                vec![("name", name), ("server", server), ("user", "sa"), ("ssh_host", "127.0.0.1"), ("ssh_port", bastion_port.as_str()), ("ssh_username", "tester")]
+            };
+
+            // A pipe isn't for there, and an instance needs its port.
+            let (mut job, handle) = Job::detached(1);
+            let servers = [("shop", r"np:.\SQLEXPRESS"), ("shop", r"db.internal\SALES"), ("shop", "db.internal"), ("sales", r"db.internal\SALES,1500"), ("local", "localhost")];
+            for (q, (name, server)) in servers.into_iter().enumerate() {
+                handle.answer(q as u64 + 1, "save", &entered(name, server));
+            }
+            handle.leave();
+            for name in ["shop", "sales", "local"] {
+                assert_eq!(connection::ask_new(&mut job).await.unwrap(), name);
+            }
+            assert_eq!(job.asked(), 5);
+            let (_, shop) = connection::find("shop").unwrap();
+            assert_eq!(shop.server, "db.internal");
+            assert_eq!(shop.secret().account, format!("sa@db.internal via {}", bastion.name()));
+
+            let server = SqlServer::new();
+            for (n, name) in ["shop", "sales"].into_iter().enumerate() {
+                server.remember_password(name, "x");
+                let error = server.session(&mut job, name).await.err().unwrap();
+                assert!(error.message.contains(" via "), "{}", error.message);
+                assert_eq!(firsts.recv().await, Some(0x12), "a TDS prelogin");
+                assert_eq!(bastion.forwarded.load(Ordering::Relaxed), n + 1);
+            }
+            // `localhost` is the SSH server, never this computer (nor its
+            // named pipe).
+            server.remember_password("local", "x");
+            let error = server.session(&mut job, "local").await.err().unwrap();
+            assert!(error.message.contains("can't connect to localhost:1433"), "{}", error.message);
+            assert!(firsts.try_recv().is_err());
+        });
     }
 }
