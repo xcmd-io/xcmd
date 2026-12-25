@@ -65,7 +65,18 @@ fn key() -> PrivateKey {
 }
 
 fn config() -> Arc<russh::server::Config> {
-    Arc::new(russh::server::Config { keys: vec![key()], ..Default::default() })
+    let mut config = russh::server::Config::default();
+    config.keys = vec![key()];
+    Arc::new(config)
+}
+
+/// Connects to `port` here, with as little room on the way as Windows'
+/// connections have: elsewhere, more would hide what waits for what.
+async fn connect(port: u16) -> std::io::Result<TcpStream> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.set_recv_buffer_size(16 * 1024)?;
+    socket.set_send_buffer_size(16 * 1024)?;
+    socket.connect(([127, 0, 0, 1], port).into()).await
 }
 
 impl russh::server::Server for TestServer {
@@ -96,7 +107,7 @@ impl russh::server::Handler for TestServer {
     ) -> Result<(), Self::Error> {
         let place = u16::try_from(port).ok().and_then(|port| self.places.get(&(host.to_owned(), port)));
         let Some(mut target) = (match place {
-            Some(&port) => TcpStream::connect(("127.0.0.1", port)).await.ok(),
+            Some(&port) => connect(port).await.ok(),
             None => None,
         }) else {
             reply.reject(ChannelOpenFailure::ConnectFailed).await;

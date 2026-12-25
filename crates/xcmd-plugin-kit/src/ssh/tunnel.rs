@@ -433,7 +433,12 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             // It sends back what it gets, until the end.
-            let echo = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            // With as little room as Windows' connections have.
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_recv_buffer_size(16 * 1024).unwrap();
+            socket.set_send_buffer_size(16 * 1024).unwrap();
+            socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+            let echo = socket.listen(16).unwrap();
             let port = echo.local_addr().unwrap().port();
             tokio::spawn(async move {
                 while let Ok((mut socket, _)) = echo.accept().await {
@@ -473,6 +478,9 @@ mod tests {
                 write.write_all(&sent).await.unwrap();
                 write.shutdown().await.unwrap();
             });
+            // Read only once everything on the way is full: from then on,
+            // each waits for the next.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             let mut back = Vec::new();
             tokio::time::timeout(TIMEOUT, read.read_to_end(&mut back)).await.expect("it doesn't stall").unwrap();
             assert!(back == much);

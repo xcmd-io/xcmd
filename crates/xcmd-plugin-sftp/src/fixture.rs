@@ -295,29 +295,32 @@ impl russh::server::Handler for Ssh {
             while let Some(message) = channel.wait().await {
                 match message {
                     russh::ChannelMsg::Data { data } => {
-                        fixture.shell_input.lock().unwrap().push(data.to_vec());
-                        if data.as_ref() == b"exit\r" {
-                            channel.exit_status(0).await.unwrap();
-                            channel.close().await.unwrap();
-                            break;
-                        }
-                        let path = if data.starts_with(b"cd -- ")
-                            || data.starts_with(xcmd_core::shell::BASH_CD_KEY.as_bytes())
-                        {
-                            "/changed"
-                        } else {
-                            "/"
-                        };
-                        let prompt = format!(
-                            "\r\n\x1b]1337;SetUserVar=XCMD_SHELL={}\x07$ {}",
-                            base64::engine::general_purpose::STANDARD.encode(path),
-                            if native {
-                                "\x1b]1337;SetUserVar=XCMD_SHELL_CD=cmVhZHk=\x07"
-                            } else {
-                                ""
+                        // (What was waiting comes as one.)
+                        for line in data.split_inclusive(|b| *b == b'\r') {
+                            fixture.shell_input.lock().unwrap().push(line.to_vec());
+                            if line == b"exit\r" {
+                                channel.exit_status(0).await.unwrap();
+                                channel.close().await.unwrap();
+                                return;
                             }
-                        );
-                        channel.data_bytes(prompt.into_bytes()).await.unwrap();
+                            let path = if line.starts_with(b"cd -- ")
+                                || line.starts_with(xcmd_core::shell::BASH_CD_KEY.as_bytes())
+                            {
+                                "/changed"
+                            } else {
+                                "/"
+                            };
+                            let prompt = format!(
+                                "\r\n\x1b]1337;SetUserVar=XCMD_SHELL={}\x07$ {}",
+                                base64::engine::general_purpose::STANDARD.encode(path),
+                                if native {
+                                    "\x1b]1337;SetUserVar=XCMD_SHELL_CD=cmVhZHk=\x07"
+                                } else {
+                                    ""
+                                }
+                            );
+                            channel.data_bytes(prompt.into_bytes()).await.unwrap();
+                        }
                     }
                     russh::ChannelMsg::Close => break,
                     _ => {}
@@ -920,12 +923,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
         let server_task = tokio::spawn(async move {
             server
                 .run_on_socket(
-                    Arc::new(russh::server::Config {
-                        keys: vec![key],
-                        methods: [russh::MethodKind::Password].as_slice().into(),
-                        auth_rejection_time: Duration::ZERO,
-                        ..Default::default()
-                    }),
+                    server_config(key, &[russh::MethodKind::Password]),
                     &listener,
                 )
                 .await
@@ -1623,17 +1621,20 @@ async fn save_password(connection: &Connection, password: &str) {
     connection.secret().set(password, &mut detached(0).0).await.unwrap();
 }
 
+fn server_config(host: russh::keys::PrivateKey, methods: &[russh::MethodKind]) -> Arc<russh::server::Config> {
+    let mut config = russh::server::Config::default();
+    config.keys = vec![host];
+    config.methods = methods.into();
+    config.auth_rejection_time = Duration::ZERO;
+    Arc::new(config)
+}
+
 /// Starts the fixture server taking `methods`; returns its port.
 async fn serve(fixture: &Fixture, host: russh::keys::PrivateKey, methods: &[russh::MethodKind]) -> u16 {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut server = fixture.clone();
-    let config = Arc::new(russh::server::Config {
-        keys: vec![host],
-        methods: methods.into(),
-        auth_rejection_time: Duration::ZERO,
-        ..Default::default()
-    });
+    let config = server_config(host, methods);
     tokio::spawn(async move { server.run_on_socket(config, &listener).await.unwrap() });
     port
 }

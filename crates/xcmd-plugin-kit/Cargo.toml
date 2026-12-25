@@ -23,7 +23,9 @@ rustls-native-certs = { version = "0.8", optional = true }
 sha2 = { version = "0.10", optional = true }
 unicode-width = { version = "0.2", optional = true }
 # `ssh`: SSH servers and logging in to them.
-russh = { version = "0.65", default-features = false, features = ["ring", "rsa"], optional = true }
+# (All that users' keys and servers may need; its defaults, without
+# compression and the newest signatures.)
+russh = { version = "0.67.1", default-features = false, features = ["ring", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "hash-sha1", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-encryption", "key-rsa"], optional = true }
 
 [features]
 server = ["dep:tempfile", "dep:base64"]
