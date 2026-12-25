@@ -396,10 +396,33 @@ impl Keymap {
         self.actions.get(&Chord::from_event(key, m)).copied()
     }
 
+    /// What a key event does: by what `key` is in the keyboard's layout or,
+    /// if that does nothing, by its place (`physical`) for the keys that
+    /// layouts move: `` ` `` (see [`is_backtick`]), and `.`, which with Shift
+    /// can arrive as ">", which has no key of its own.
+    pub fn event_action(&self, key: Key, physical: Option<Key>, m: Modifiers) -> Option<KeyAction> {
+        self.action(key, m).or_else(|| {
+            let place = if is_backtick(key, physical) { Key::Backtick } else { physical.filter(|k| *k == Key::Period)? };
+            self.action(place, m)
+        })
+    }
+
     /// The keys that run `cmd`, in order.
     pub fn keys_of(&self, cmd: CommandId) -> impl Iterator<Item = Chord> + '_ {
         self.bindings.iter().filter(move |(_, a)| *a == KeyAction::Run(cmd)).map(|(c, _)| *c)
     }
+}
+
+/// Whether a key event is the `` ` `` key: by its character, or by its place
+/// left of 1, where other layouts have another one (";" on Slovak and Czech
+/// ones). Not where that is a key egui zooms with (Hungarian has 0 there).
+pub fn is_backtick(key: Key, physical: Option<Key>) -> bool {
+    key == Key::Backtick || (physical == Some(Key::Backtick) && !zooms(key))
+}
+
+/// The keys egui zooms with, with the command key.
+fn zooms(key: Key) -> bool {
+    matches!(key, Key::Plus | Key::Equals | Key::Minus | Key::Num0)
 }
 
 /// A modifier key itself (egui reports them as keys too, each side apart).
@@ -461,7 +484,7 @@ fn unbindable(defaults: &Keymap, chord: Chord) -> Option<&'static str> {
         if !chord.shift && matches!(chord.key, Key::C | Key::X | Key::V | Key::Insert) {
             return Some("is the clipboard's");
         }
-        if matches!(chord.key, Key::Plus | Key::Equals | Key::Minus | Key::Num0) {
+        if zooms(chord.key) {
             return Some("zooms");
         }
     }
@@ -494,6 +517,29 @@ mod tests {
                 panic!("{key} bound twice: {before:?} and {action:?}");
             }
         }
+    }
+
+    #[test]
+    fn backtick_is_found_by_its_place_on_other_layouts() {
+        let run = |keymap: &Keymap, key, m| keymap.event_action(key, Some(Key::Backtick), m);
+        let toggle = Some(KeyAction::Run(CommandId::ToggleTerminal));
+        let keymap = Keymap::default();
+        assert_eq!(run(&keymap, Key::Backtick, Modifiers::CTRL), toggle);
+        // Slovak and Czech.
+        assert_eq!(run(&keymap, Key::Semicolon, Modifiers::CTRL), toggle);
+        assert_eq!(run(&keymap, Key::Semicolon, Modifiers::NONE), None);
+        assert_eq!(run(&keymap, Key::Semicolon, Modifiers::CTRL | Modifiers::ALT), None);
+        // ";" in its US place isn't it.
+        assert_eq!(keymap.event_action(Key::Semicolon, Some(Key::Semicolon), Modifiers::CTRL), None);
+        // Hungarian: Ctrl+0 resets the zoom.
+        assert_eq!(run(&keymap, Key::Num0, Modifiers::CTRL), None);
+        // A key of the user's for the character goes first.
+        let (keymap, problems) = Keymap::new(&[("new-folder".to_owned(), vec!["Control+;".to_owned()])].into());
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(run(&keymap, Key::Semicolon, Modifiers::CTRL), Some(KeyAction::Run(CommandId::NewFolder)));
+        // Without its default key, the place does nothing either.
+        let (keymap, _) = Keymap::new(&[("toggle-terminal".to_owned(), vec!["Ctrl+J".to_owned()])].into());
+        assert_eq!(run(&keymap, Key::Semicolon, Modifiers::CTRL), None);
     }
 
     #[test]

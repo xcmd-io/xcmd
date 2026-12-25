@@ -269,7 +269,9 @@ impl Capture {
             for event in std::mem::take(&mut input.events) {
                 update(self);
                 match &event {
-                    egui::Event::Key { key: egui::Key::Backtick, pressed, modifiers, .. } => {
+                    egui::Event::Key { key, physical_key, pressed, modifiers, .. }
+                        if crate::keymap::is_backtick(*key, *physical_key) =>
+                    {
                         if *pressed && modifiers.ctrl && !modifiers.alt && !modifiers.shift {
                             self.shortcut.get_or_insert((now, event.clone(), false));
                         } else if !pressed && self.shortcut.is_some() {
@@ -292,7 +294,8 @@ impl Capture {
                     }
                 }
             }
-            if !input.key_down(egui::Key::Backtick) {
+            // Down by the name it was pressed as (layouts differ).
+            if matches!(&self.shortcut, Some((_, egui::Event::Key { key, .. }, _)) if !input.key_down(*key)) {
                 self.shortcut = None;
             }
             if let Some((start, _, false)) = self.shortcut {
@@ -2137,10 +2140,16 @@ mod tests {
 
     #[test]
     fn capture_shortcut_distinguishes_taps_holds_and_focus_loss() {
+        capture_shortcut_with(egui::Key::Backtick);
+        // The same key on a Slovak or Czech layout.
+        capture_shortcut_with(egui::Key::Semicolon);
+    }
+
+    fn capture_shortcut_with(logical: egui::Key) {
         let ctx = egui::Context::default();
         let mut capture = Capture::default();
         let key = |pressed, repeat| egui::Event::Key {
-            key: egui::Key::Backtick, physical_key: None, pressed, repeat,
+            key: logical, physical_key: Some(egui::Key::Backtick), pressed, repeat,
             modifiers: egui::Modifiers::CTRL,
         };
         let frame = |capture: &mut Capture, time, mut events: Vec<egui::Event>, focused| {

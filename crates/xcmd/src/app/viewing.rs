@@ -207,7 +207,9 @@ impl XcmdApp {
         ctx.input_mut(|i| {
             i.events.retain(|e| {
                 let action = match e {
-                    egui::Event::Key { key, pressed: true, modifiers, .. } => keymap.action(*key, *modifiers),
+                    egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
+                        keymap.event_action(*key, *physical_key, *modifiers)
+                    }
                     _ => None,
                 };
                 // Before the viewer takes their keys for itself (F3): Ctrl+Shift+F3

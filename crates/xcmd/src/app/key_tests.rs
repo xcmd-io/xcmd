@@ -1087,6 +1087,16 @@ fn terminal_visibility_shortcut() {
     assert_eq!(app.terminal_focus, app.terminal_enabled(), "shown, it takes the keyboard");
     press(&mut app, Modifiers::NONE);
     assert!(app.settings.show_terminal);
+    // On a Slovak or Czech layout the same key is ";".
+    for shown in [false, true] {
+        app.terminal_focus = true;
+        let event = |pressed| egui::Event::Key {
+            key: Key::Semicolon, physical_key: Some(Key::Backtick), pressed, repeat: false, modifiers: Modifiers::CTRL,
+        };
+        ctx.run_ui(egui::RawInput { events: vec![event(true), event(false)], ..Default::default() }, |_| app.handle_keys(&ctx))
+            .drop_without_applying_deltas();
+        assert_eq!(app.settings.show_terminal, shown);
+    }
     if app.terminal_enabled() {
         // Esc gives the keyboard back to the list; Ctrl+` takes it
         // into the terminal again, still shown.
@@ -6079,16 +6089,6 @@ fn own_commands_run_from_the_palette() {
     assert!(run(&mut app, 2, &refused).starts_with("Could not run “Wrong”: “%x” in"));
 }
 
-/// What other programs do in the folders shown shows by itself.
-#[test]
-fn panels_update_by_themselves() {
-    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let put = |dir: &std::path::Path, name: &str| std::fs::write(dir.join(name), name).unwrap();
-    for name in ["b.txt", "d.txt", "f.txt"] {
-        put(one.path(), name);
-        put(two.path(), name);
-    }
-    let ctx = egui::Context::default();
 /// Settings → Commands: a command is added, changed, moved and deleted in
 /// the settings file, and its key and context menu follow.
 #[test]
@@ -6187,6 +6187,16 @@ fn own_command_windows_draw() {
     assert_eq!(app.own_commands.forms.len(), 1);
 }
 
+/// What other programs do in the folders shown shows by itself.
+#[test]
+fn panels_update_by_themselves() {
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let put = |dir: &std::path::Path, name: &str| std::fs::write(dir.join(name), name).unwrap();
+    for name in ["b.txt", "d.txt", "f.txt"] {
+        put(one.path(), name);
+        put(two.path(), name);
+    }
+    let ctx = egui::Context::default();
     let mut app = comparing(&ctx, one.path(), two.path());
     app.end_compare();
     let names = |app: &XcmdApp, side: usize| -> Vec<String> {

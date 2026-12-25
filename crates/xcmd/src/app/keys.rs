@@ -70,8 +70,8 @@ impl XcmdApp {
         let terminal_shortcuts = ctx.input_mut(|input| {
             let mut shortcuts = Vec::new();
             input.events.retain(|event| {
-                let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = event else { return true };
-                match self.keymap.action(*key, *modifiers) {
+                let egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers, .. } = event else { return true };
+                match self.keymap.event_action(*key, *physical_key, *modifiers) {
                     Some(KeyAction::Run(cmd @ (CommandId::ToggleTerminal | CommandId::ExpandTerminal))) => {
                         // Held down, expanding repeats; showing doesn't.
                         if cmd == CommandId::ExpandTerminal || !repeat {
@@ -594,11 +594,9 @@ pub(super) fn starts_search(t: &str) -> bool {
 /// Shift+Delete here: there is no text to cut in the panels.
 pub(super) fn event_action(keymap: &Keymap, e: &egui::Event, held: Modifiers) -> Option<KeyAction> {
     match e {
-        // With Shift, "." can arrive as ">", which has no key of its own:
-        // Cmd+Shift+. (macOS) is found by the key's place instead.
-        egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => keymap
-            .action(*key, *modifiers)
-            .or_else(|| physical_key.filter(|k| *k == Key::Period).and_then(|k| keymap.action(k, *modifiers))),
+        egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
+            keymap.event_action(*key, *physical_key, *modifiers)
+        }
         egui::Event::Cut if held.shift && !held.command => keymap.action(Key::Delete, held),
         // Ctrl+X, Ctrl+C (and Ctrl+Insert): egui sends these instead of keys.
         egui::Event::Cut if held.command => Some(KeyAction::Run(CommandId::CutToClipboard)),
