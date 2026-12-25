@@ -463,10 +463,6 @@ fn a_tables_rows_are_read_as_far_as_asked_and_a_little_more() {
         });
         assert_eq!(columns.iter().map(|c| (c.name.as_str(), c.kind.as_str(), c.key)).collect::<Vec<_>>(), [("id", "number", true), ("notes", "text", false)]);
         assert_eq!((estimate, cells, note), (Some(30_000), true, None));
-        assert_eq!(
-            streamed.lock().unwrap()[0],
-            "SELECT `id`, LEFT(`notes`, 1000), CHAR_LENGTH(`notes`), LENGTH(`notes`), `id` FROM `shop`.`customers`"
-        );
 
         handle.command(Request::RowsFetch { id: 51, target: 50, offset: 100, limit: 3, to_end: false });
         let rows = wait_for(&sink, "rows", |r| match r {
@@ -474,6 +470,11 @@ fn a_tables_rows_are_read_as_far_as_asked_and_a_little_more() {
             _ => None,
         });
         assert_eq!(rows[0], [RowValue::Int(100), RowValue::Text("note 100".into())]);
+        // (The columns are sent before the query is run, the rows after.)
+        assert_eq!(
+            streamed.lock().unwrap()[0],
+            "SELECT `id`, LEFT(`notes`, 1000), CHAR_LENGTH(`notes`), LENGTH(`notes`), `id` FROM `shop`.`customers`"
+        );
         // Read ahead past it, then the server is kept waiting.
         let ahead = 103 + xcmd_plugin_kit::sql::grid::READ_AHEAD;
         wait_for(&sink, "read ahead", |r| matches!(r, Response::RowsStatus { read, .. } if *read == ahead).then_some(()));

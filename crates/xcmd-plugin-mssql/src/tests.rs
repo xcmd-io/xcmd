@@ -449,7 +449,6 @@ fn a_tables_rows_are_read_as_far_as_asked_and_a_little_more() {
         });
         assert_eq!(columns.iter().map(|c| (c.name.as_str(), c.kind.as_str(), c.key)).collect::<Vec<_>>(), [("Id", "number", true), ("Notes", "text", false)]);
         assert_eq!((estimate, cells, note.as_deref()), (Some(30_000), true, Some("Dirty read")));
-        assert!(streamed.lock().unwrap()[0].starts_with("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;\nSELECT [Id], LEFT([Notes], 1000)"));
 
         handle.command(Request::RowsFetch { id: 51, target: 50, offset: 100, limit: 3, to_end: false });
         let rows = wait_for(&sink, "rows", |r| match r {
@@ -458,6 +457,8 @@ fn a_tables_rows_are_read_as_far_as_asked_and_a_little_more() {
         });
         assert_eq!(rows[0], [RowValue::Int(100), RowValue::Text("note 100".into())]);
         assert_eq!(rows.len(), 3);
+        // (The columns are sent before the query is run, the rows after.)
+        assert!(streamed.lock().unwrap()[0].starts_with("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;\nSELECT [Id], LEFT([Notes], 1000)"));
         // Read ahead past it, then the server is kept waiting.
         let ahead = 103 + xcmd_plugin_kit::sql::grid::READ_AHEAD;
         wait_for(&sink, "read ahead", |r| matches!(r, Response::RowsStatus { read, .. } if *read == ahead).then_some(()));
