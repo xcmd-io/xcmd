@@ -367,20 +367,98 @@ mod tests {
         assert!(error.to_string().contains("without loss"));
     }
 
-    #[test]
-    fn rejects_a_pending_vhdx_log() {
-        let mut bytes = image("fat");
+    /// Marks the image as having a log to replay, written under `LOG_GUID`.
+    fn set_log_guid(bytes: &mut [u8]) {
         for header in [65536, 131072] {
-            bytes[header + 48] = 1;
-            bytes[header + 4..header + 8].fill(0);
-            let checksum = vhdkit::crc32c::checksum(&bytes[header..header + 4096]);
-            bytes[header + 4..header + 8].copy_from_slice(&checksum.to_le_bytes());
+            bytes[header + 48..header + 64].copy_from_slice(&LOG_GUID);
+            seal(&mut bytes[header..header + 4096]);
         }
+    }
+
+    const LOG_GUID: [u8; 16] = [7; 16];
+
+    /// Fills in the checksum of a VHDX header or log entry.
+    fn seal(bytes: &mut [u8]) {
+        bytes[4..8].fill(0);
+        let checksum = vhdkit::crc32c::checksum(bytes);
+        bytes[4..8].copy_from_slice(&checksum.to_le_bytes());
+    }
+
+    /// Moves the 4 KiB sectors at `offsets` into one log entry, leaving
+    /// garbage in their place, as if the disk was in use.
+    fn move_to_log(bytes: &mut [u8], offsets: &[usize]) {
+        const SEQUENCE: u64 = 0x5a3c_91e7_0000_1f42;
+        let mut entry = vec![0; 4096 * (1 + offsets.len())];
+        let length = entry.len() as u32;
+        let file_len = bytes.len() as u64 / (1024 * 1024) * (1024 * 1024);
+        entry[..4].copy_from_slice(b"loge");
+        entry[8..12].copy_from_slice(&length.to_le_bytes());
+        entry[16..24].copy_from_slice(&SEQUENCE.to_le_bytes());
+        entry[24..28].copy_from_slice(&(offsets.len() as u32).to_le_bytes());
+        entry[32..48].copy_from_slice(&LOG_GUID);
+        entry[48..56].copy_from_slice(&file_len.to_le_bytes());
+        entry[56..64].copy_from_slice(&file_len.to_le_bytes());
+        for (i, &offset) in offsets.iter().enumerate() {
+            let sector = &mut bytes[offset..offset + 4096];
+            let descriptor = &mut entry[64 + 32 * i..96 + 32 * i];
+            descriptor[..4].copy_from_slice(b"desc");
+            descriptor[4..8].copy_from_slice(&sector[4092..]);
+            descriptor[8..16].copy_from_slice(&sector[..8]);
+            descriptor[16..24].copy_from_slice(&(offset as u64).to_le_bytes());
+            descriptor[24..32].copy_from_slice(&SEQUENCE.to_le_bytes());
+            let data = &mut entry[4096 * (1 + i)..4096 * (2 + i)];
+            data[..4].copy_from_slice(b"data");
+            data[4..8].copy_from_slice(&((SEQUENCE >> 32) as u32).to_le_bytes());
+            data[8..4092].copy_from_slice(&sector[8..4092]);
+            data[4092..].copy_from_slice(&(SEQUENCE as u32).to_le_bytes());
+            sector.fill(0xff);
+        }
+        seal(&mut entry);
+        let log = u64::from_le_bytes(bytes[65536 + 72..65536 + 80].try_into().unwrap()) as usize;
+        bytes[log..log + entry.len()].copy_from_slice(&entry);
+        set_log_guid(bytes);
+    }
+
+    #[test]
+    fn a_disk_in_use_is_read_with_its_log_applied() {
+        let mut bytes = image("fat");
+        let regions = 196608;
+        let bat = (0..2)
+            .find_map(|i| {
+                let entry = regions + 16 + i * 32;
+                (bytes[entry..entry + 16] == *vhdkit::Guid::REGION_BAT.as_bytes()).then(|| {
+                    u64::from_le_bytes(bytes[entry + 16..entry + 24].try_into().unwrap()) as usize
+                })
+            })
+            .unwrap();
+        let data = bytes
+            .windows(15)
+            .position(|window| window == b"hello from vhdx")
+            .unwrap()
+            / 4096
+            * 4096;
+        move_to_log(&mut bytes, &[bat, data]);
+        let archive = open(Box::new(Cursor::new(bytes))).unwrap();
+        let listing = archive.listing("").unwrap();
+        let file = listing
+            .entries
+            .iter()
+            .find(|entry| entry.path.eq_ignore_ascii_case("hello.txt"))
+            .unwrap();
+        let mut whole = Vec::new();
+        archive.read_file(&file.path, &mut whole, 15).unwrap();
+        assert_eq!(whole, b"hello from vhdx");
+    }
+
+    #[test]
+    fn rejects_a_pending_log_without_valid_entries() {
+        let mut bytes = image("fat");
+        set_log_guid(&mut bytes);
         let error = match open(Box::new(Cursor::new(bytes))) {
-            Ok(_) => panic!("a VHDX with a pending log was accepted"),
+            Ok(_) => panic!("a VHDX with an unreadable log was accepted"),
             Err(error) => error,
         };
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("log"), "{error}");
     }
 

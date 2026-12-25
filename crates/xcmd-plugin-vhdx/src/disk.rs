@@ -118,12 +118,14 @@ pub(crate) fn open(mut source: Box<dyn Source>) -> io::Result<Vec<Volume>> {
         reader: source,
         last_error: None,
     }));
+    // A disk in use (or not closed cleanly) has changes that are only in its
+    // log. They are applied in memory; the file is never written.
     let image = Image::open(
         ImageSource {
             source: source.clone(),
             len,
         },
-        &OpenOptions::new(),
+        &OpenOptions::new().with_log_replay(true),
     )
     .map_err(|error| image_error(error, &source))?;
     if image.has_parent() {

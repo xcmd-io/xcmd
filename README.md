@@ -2705,9 +2705,12 @@ An image with multiple partitions shows each as a numbered folder; opening
 an unsupported or encrypted partition reports an error.
 
 Directories and file ranges are read on demand, including over remote
-sources. Differencing disks and images with a pending VHDX log are not
-supported. NTFS compressed or encrypted files, filesystem links and special
-files cannot be opened; names that cannot be represented by the container
+sources. A disk that is in use, or wasn't closed cleanly, opens as it was
+last written to the image: its VHDX log is applied in memory and the file is
+never changed. Recent changes may be missing, and once the image changes on
+disk xcmd asks to open it again. Differencing disks are not supported.
+NTFS compressed or encrypted files, filesystem links and special files
+cannot be opened; names that cannot be represented by the container
 protocol are reported as errors. A directory is limited to one million
 entries and 64 MiB of names.
 
