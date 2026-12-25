@@ -4,6 +4,7 @@
 
 mod agent;
 mod auth;
+mod config;
 #[cfg(any(test, feature = "ssh-testing"))]
 pub mod testing;
 pub mod tunnel;

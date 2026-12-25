@@ -252,7 +252,9 @@ pub fn fields(values: &BTreeMap<String, String>) -> Result<Vec<FormField>> {
 
 /// The saved SSH servers as suggestions that fill in the fields `keys`: the
 /// host, the port, the username and the private key file. With `also_sftp`,
-/// those of SFTP connections too.
+/// those of SFTP connections too. Then the hosts in `~/.ssh/config`; for a
+/// connection's own fields, with the section's filled in for one that is
+/// reached through another.
 pub fn suggestions(keys: [&str; 4], also_sftp: bool) -> Result<Vec<Suggestion>> {
     let config = xcmd_core::config::load()?;
     let mut all: Vec<(String, Hop, Entry)> = hops(&config).into_iter().map(|(hop, entry)| (hop.name(), hop, entry)).collect();
@@ -263,11 +265,31 @@ pub fn suggestions(keys: [&str; 4], also_sftp: bool) -> Result<Vec<Suggestion>> 
             }
         }
     }
-    let suggestion = |(label, hop, entry): (String, Hop, Entry)| {
-        let values = [hop.host, hop.port.to_string(), hop.username, entry.identity_file.unwrap_or_default()];
-        Suggestion { label, values: keys.map(str::to_owned).into_iter().zip(values).collect() }
+    let filled = |keys: [&str; 4], hop: Hop, identity_file: Option<String>| {
+        let values = [hop.host, hop.port.to_string(), hop.username, identity_file.unwrap_or_default()];
+        keys.map(str::to_owned).into_iter().zip(values).collect::<BTreeMap<_, _>>()
     };
-    Ok(all.into_iter().map(suggestion).collect())
+    let known: Vec<Hop> = all.iter().map(|(_, hop, _)| hop.clone()).collect();
+    let mut suggestions: Vec<Suggestion> = all.into_iter().map(|(label, hop, entry)| Suggestion { label, values: filled(keys, hop, entry.identity_file) }).collect();
+    let own = keys[0] == HOST;
+    for host in super::config::hosts() {
+        // One behind another can't be gone through itself.
+        if known.contains(&host.server) || (own && host.jump.is_some()) {
+            continue;
+        }
+        let mut values = filled(keys, host.server.clone(), host.identity_file);
+        if !own {
+            // A connection's server: also how it is reached.
+            match host.jump {
+                Some((jump, key)) => values.extend(filled([HOST, PORT, USERNAME, IDENTITY_FILE], jump, key)),
+                None => {
+                    values.insert(HOST.into(), String::new());
+                }
+            }
+        }
+        suggestions.push(Suggestion { label: format!("{} (ssh: {})", host.server.name(), host.alias), values });
+    }
+    Ok(suggestions)
 }
 
 /// The SSH server entered in the section and its private key file. None

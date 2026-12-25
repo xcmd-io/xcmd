@@ -1934,10 +1934,21 @@ connection's form and enter that SSH server. The connection's own hostname is
 then as the SSH server knows it: `localhost` is the SSH server itself.
 
 An SSH server is entered once. The `▾` of the tunnel's **Host** lists those
-used before and the servers of your SFTP connections; picking one fills in the
+used before, the servers of your SFTP connections and the hosts named in your
+`~/.ssh/config`; picking one fills in the
 rest. Its key and password are the same ones an SFTP connection to it uses, so
 they aren't asked about twice. It has to allow TCP forwarding; it needn't offer
 SFTP or a shell.
+
+From `~/.ssh/config` (and what it includes), `HostName`, `User`, `Port`,
+`IdentityFile` and a single `ProxyJump` are filled in; a new SFTP connection's
+**Hostname** suggests those hosts too, with the tunnel for one behind a
+`ProxyJump`. They are copied into the connection: a later change to the file
+doesn't change it. Hosts reached by a `ProxyCommand` or several jumps aren't
+suggested, and `Match` blocks other than `Match all` are ignored.
+
+FTP, WebDAV, SMB, SQL Server and MariaDB / MySQL connections have the same
+section.
 
 The SSH servers are saved for all plugins, by `user@host` (and `:port`, unless
 it is 22):

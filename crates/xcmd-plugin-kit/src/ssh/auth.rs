@@ -264,7 +264,7 @@ fn readable_public_key(text: &str) -> Option<PublicKey> {
     None
 }
 
-fn home() -> Option<PathBuf> {
+pub(super) fn home() -> Option<PathBuf> {
     ["HOME", "USERPROFILE"]
         .into_iter()
         .filter_map(std::env::var_os)
