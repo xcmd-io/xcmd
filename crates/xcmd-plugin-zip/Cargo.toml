@@ -11,7 +11,7 @@ rust-version.workspace = true
 rawzip = "0.5"
 flate2 = "1"
 # Local time for the MS-DOS times of new entries.
-chrono = { version = "0.4.38", default-features = false, features = ["clock", "std"] }
+jiff = { version = "1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 base64 = "0.23"
 xcmd-protocol = { path = "../xcmd-protocol" }
 xcmd-container = { path = "../xcmd-container" }

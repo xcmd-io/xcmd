@@ -22,13 +22,12 @@ pub fn time(mtime: Option<i64>) -> String {
     let Some(secs) = mtime else {
         return String::new();
     };
-    match chrono::DateTime::from_timestamp(secs, 0) {
-        Some(utc) => utc
-            .with_timezone(&chrono::Local)
-            .format("%Y-%m-%d %H:%M")
-            .to_string(),
-        None => String::new(),
-    }
+    local(secs).map_or_else(String::new, |t| t.strftime("%Y-%m-%d %H:%M").to_string())
+}
+
+/// `secs` (Unix time) as local date and time; None if out of range.
+pub(crate) fn local(secs: i64) -> Option<jiff::civil::DateTime> {
+    Some(jiff::tz::TimeZone::system().to_datetime(jiff::Timestamp::from_second(secs).ok()?))
 }
 
 pub fn plural(n: usize, one: &str, many: &str) -> String {

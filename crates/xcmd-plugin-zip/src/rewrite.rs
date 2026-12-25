@@ -849,19 +849,20 @@ fn now() -> i64 {
 /// MS-DOS time and date (local time, 2 s steps), clamped to the years the
 /// format has (1980 to 2107).
 fn dos_time(mtime: i64) -> (u16, u16) {
-    use chrono::{Datelike, Local, TimeZone, Timelike};
-    let Some(local) = Local.timestamp_opt(mtime, 0).earliest() else {
+    let Ok(at) = jiff::Timestamp::from_second(mtime) else {
         return (0, (1 << 5) | 1);
     };
+    let local = jiff::tz::TimeZone::system().to_datetime(at);
     if local.year() < 1980 {
         return (0, (1 << 5) | 1);
     }
     if local.year() > 2107 {
         return ((23 << 11) | (59 << 5) | 29, (127 << 9) | (12 << 5) | 31);
     }
-    let time = (local.hour() << 11) | (local.minute() << 5) | (local.second() / 2);
-    let date = ((local.year() as u32 - 1980) << 9) | (local.month() << 5) | local.day();
-    (time as u16, date as u16)
+    // (None is negative.)
+    let time = ((local.hour() as u16) << 11) | ((local.minute() as u16) << 5) | (local.second() as u16 / 2);
+    let date = ((local.year() as u16 - 1980) << 9) | ((local.month() as u16) << 5) | local.day() as u16;
+    (time, date)
 }
 
 /// Adds the `UT` extra field with the modification time, when it fits its
@@ -1013,6 +1014,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dos_times_are_local_and_kept_within_their_years() {
+        let local = |text: &str| text.parse::<jiff::civil::DateTime>().unwrap().to_zoned_datetime(jiff::tz::TimeZone::system()).unwrap().timestamp().as_second();
+        assert_eq!(dos_time(local("2026-12-10T22:29:05")), ((22 << 11) | (29 << 5) | 2, (46 << 9) | (12 << 5) | 10));
+        let (first, last) = ((0, (1 << 5) | 1), ((23 << 11) | (59 << 5) | 29, (127 << 9) | (12 << 5) | 31));
+        assert_eq!((dos_time(local("1979-06-01T12:00:00")), dos_time(local("2108-06-01T12:00:00"))), (first, last));
+        assert_eq!(dos_time(i64::MAX), first);
+    }
 
     #[test]
     fn rejects_malformed_zip64_extra_fields() {

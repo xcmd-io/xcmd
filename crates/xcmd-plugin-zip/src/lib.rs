@@ -33,15 +33,24 @@ pub struct Entry {
 }
 
 /// A ZIP time as Unix seconds: the `UT` field's, else the MS-DOS time,
-/// which is local.
+/// which is local. (One the clocks here skipped, from another time zone, is
+/// as much later.)
 fn unix_time(time: rawzip::time::ZipDateTimeKind) -> Option<i64> {
-    use chrono::TimeZone;
     match time {
         rawzip::time::ZipDateTimeKind::Utc(utc) => Some(utc.to_unix()),
-        rawzip::time::ZipDateTimeKind::Local(local) => chrono::Local
-            .with_ymd_and_hms(local.year().into(), local.month().into(), local.day().into(), local.hour().into(), local.minute().into(), local.second().into())
-            .earliest()
-            .map(|t| t.timestamp()),
+        rawzip::time::ZipDateTimeKind::Local(local) => {
+            let part = |n: u8| i8::try_from(n).ok();
+            let time = jiff::civil::DateTime::new(
+                i16::try_from(local.year()).ok()?,
+                part(local.month())?,
+                part(local.day())?,
+                part(local.hour())?,
+                part(local.minute())?,
+                part(local.second())?,
+                0,
+            );
+            jiff::tz::TimeZone::system().to_timestamp(time.ok()?).ok().map(|t| t.as_second())
+        }
     }
 }
 

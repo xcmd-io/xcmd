@@ -335,25 +335,29 @@ fn same(a: &PropValue, b: &PropValue) -> bool {
 }
 
 /// A date and time typed by the user, in local time: `2026-12-10 22:29`,
-/// with seconds, or a date alone (midnight). Seconds since the epoch.
+/// with seconds, or a date alone (midnight). Seconds since the epoch. Of a
+/// time the clocks show twice (set back in autumn), the first; None for one
+/// they skip.
 pub fn parse_local_time(s: &str) -> Option<i64> {
-    use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
+    parse_time_in(s, &jiff::tz::TimeZone::system())
+}
+
+fn parse_time_in(s: &str, zone: &jiff::tz::TimeZone) -> Option<i64> {
+    use jiff::civil::{Date, DateTime, Time};
     let s = s.trim();
-    let naive = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"]
+    let typed = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"]
         .iter()
-        .find_map(|f| NaiveDateTime::parse_from_str(s, f).ok())
-        .or_else(|| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok().and_then(|d| d.and_hms_opt(0, 0, 0)))?;
-    Local.from_local_datetime(&naive).earliest().map(|t| t.timestamp())
+        .find_map(|f| DateTime::strptime(f, s).ok())
+        .or_else(|| Date::strptime("%Y-%m-%d", s).ok().map(|d| d.to_datetime(Time::midnight())))?;
+    let at = zone.to_timestamp(typed).ok()?;
+    (zone.to_datetime(at) == typed).then(|| at.as_second())
 }
 
 /// Seconds since the epoch as the user types them back: local time with
 /// seconds (`2026-12-10 22:29:05`).
 pub fn format_local_time(secs: f64) -> String {
     let whole = secs.floor() as i64;
-    match chrono::DateTime::from_timestamp(whole, 0) {
-        Some(utc) => utc.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string(),
-        None => String::new(),
-    }
+    crate::fmt::local(whole).map_or_else(String::new, |t| t.strftime("%Y-%m-%d %H:%M:%S").to_string())
 }
 
 #[cfg(test)]
@@ -471,5 +475,16 @@ mod tests {
         assert_eq!(parse_local_time("2026-12-10 22:29").unwrap() + 5, t);
         assert!(parse_local_time("2026-12-10").is_some());
         assert!(parse_local_time("yesterday").is_none());
+        assert_eq!(parse_local_time("2026-1-5 9:05"), parse_local_time("2026-01-05 09:05:00"));
+        assert_eq!(format_local_time(1e18), "", "out of range");
+    }
+
+    #[test]
+    fn times_the_clocks_show_twice_or_skip() {
+        let zone = jiff::tz::TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        assert_eq!(parse_time_in("2026-07-01 12:00", &zone), Some(1_782_900_000));
+        assert_eq!(parse_time_in("2026-10-25 02:30", &zone), Some(1_792_888_200), "the first, still summer time");
+        assert_eq!(parse_time_in("2026-03-29 02:30", &zone), None, "from 2 straight to 3");
+        assert_eq!(parse_time_in("2026-03-29 03:00", &zone), Some(1_774_746_000));
     }
 }

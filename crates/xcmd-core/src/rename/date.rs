@@ -1,14 +1,12 @@
 //! Dates in names: `YYYY-MM-DD` style formats, in local time.
 
-use chrono::{Datelike, Timelike};
-
 /// The default format of a date in a name (no `:`, which Windows forbids).
 pub const DEFAULT: &str = "YYYY-MM-DD";
 
 /// Year, month, day, hour, minute, second of `secs` (Unix time) in local time.
 pub fn parts(secs: i64) -> Option<[i64; 6]> {
-    let t = chrono::DateTime::from_timestamp(secs, 0)?.with_timezone(&chrono::Local);
-    Some([t.year() as i64, t.month() as i64, t.day() as i64, t.hour() as i64, t.minute() as i64, t.second() as i64])
+    let t = crate::fmt::local(secs)?;
+    Some([t.year().into(), t.month().into(), t.day().into(), t.hour().into(), t.minute().into(), t.second().into()])
 }
 
 /// `secs` in format `fmt`: `YYYY`, `YY`, `MM`, `DD`, `hh`, `mm`, `ss` are
