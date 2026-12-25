@@ -152,7 +152,10 @@ fn options(connection: &Connection, address: &Address, password: &str, tls: bool
         .stmt_cache_size(16)
         .connect_attribute("program_name", "Cross Commander");
     builder = match address {
-        Address::Tcp { host, port } => builder.ip_or_hostname(host.clone()).tcp_port(*port),
+        // By default (not on Windows) the client asks the server for its
+        // socket and moves to that path on this computer, even when the
+        // server is another one.
+        Address::Tcp { host, port } => builder.ip_or_hostname(host.clone()).tcp_port(*port).prefer_socket(false),
         Address::Socket(path) => builder.socket(Some(path.clone())).prefer_socket(true),
     };
     if tls {
@@ -561,6 +564,21 @@ mod tests {
         assert_eq!(first_word("  /* x */ -- y\n# z\nuse shop"), "USE");
         assert_eq!(first_word("DROP DATABASE x"), "DROP");
         assert_eq!(first_word("/*!40101 SET x=1 */"), "");
+    }
+
+    /// Otherwise the client would leave the server for one on this computer
+    /// whose socket has the same path and that takes the same sign-in.
+    #[test]
+    fn a_server_reached_by_tcp_is_not_swapped_for_a_local_socket() {
+        let opts = |server: &str| {
+            let connection = Connection::new(server, "root", "");
+            options(&connection, &connection.address().unwrap(), "", false)
+        };
+        for server in ["db.example.com", "localhost", "127.0.0.1:3307"] {
+            assert!(!opts(server).prefer_socket(), "{server}");
+            assert_eq!(opts(server).socket(), None, "{server}");
+        }
+        assert_eq!(opts("/run/mysqld/mysqld.sock").socket(), Some("/run/mysqld/mysqld.sock"));
     }
 
     #[test]
