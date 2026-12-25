@@ -4,7 +4,7 @@ A modern, cross-platform, open-source dual-pane file manager written in Rust.
 
 * **Plugins are external processes.** Their content comes from plugins for the
   local file system, SFTP, FTP, WebDAV, SMB, Android (adb), S3, OneDrive,
-  Dropbox, Google Drive, or archives. A plugin is
+  Dropbox, Google Drive, SQL Server, MariaDB / MySQL, or archives. A plugin is
   any executable speaking a small JSON-lines protocol over stdin/stdout, so
   you can write one in any language ([protocol](crates/xcmd-protocol/README.md),
   [Python example](examples/plugins/listdir/listdir.py)).
@@ -16,12 +16,43 @@ A modern, cross-platform, open-source dual-pane file manager written in Rust.
 * **Simple UI with a command palette.** Press `Ctrl+Shift+P` (or `F1`) to find
   any command by typing part of its name. You don't need to learn shortcuts.
 
+## Install
+
+Windows x64, in PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://xcmd.io/install.ps1 | iex"
+```
+
+Linux x64 and macOS (Apple Silicon):
+
+```sh
+curl -fsSL https://xcmd.io/install.sh | sh
+```
+
+This installs xcmd and the Archives plugin: `xcmd.exe` in
+`%LOCALAPPDATA%\Programs\xcmd`, or `xcmd` in `~/.local/bin`. Add other plugins
+in Settings → **Plugins**. To build xcmd yourself, see
+[Build and run](#build-and-run).
+
 ## Status
 
-First milestone: browse folders in two panels, open folders, go up, sort,
-show or hide hidden files, light and dark themes. Now also: create folders,
-rename and delete items, select several items, copy and move, open files,
-search and filter, find files.
+xcmd is in active development, and `main` is published as a prerelease after
+every successful build. The desktop app has:
+
+* two panels with tabs, bookmarks, column sets, search and filter;
+* copying and moving, also between plugins (with
+  [some limits](#creating-folders-renaming-and-deleting)), deleting, links,
+  multi-rename, properties and permissions;
+* finding files, comparing folders and files, and copying the differences;
+* a viewer, a quick view and editing, also of files on servers and in archives;
+* browsing, packing and extracting archives, and browsing disk images;
+* a terminal, your own commands, themes and changeable keys.
+
+The [terminal interface](#terminal-interface-early-milestone) is at an earlier
+stage.
+
+## Icons in the lists
 
 File icons use pictograms and type-associated colors for common document,
 image, media, archive, executable, source-code and configuration formats.
@@ -113,7 +144,8 @@ Synchronization resumes when an interactive program such as Midnight
 Commander exits back to the prompt.
 Local and SSH shells keep
 their buffers when switching panels or connections. Terminal input is disabled
-at the local drives root, the SFTP connections root, and S3 or ZIP locations.
+at the local drives root, the SFTP connections root, and in places whose plugin
+has no shell, such as S3 and archives.
 
 For SFTP, the plugin opens an SSH PTY on the authenticated connection used
 for browsing, with the same host, port, username, credentials, and approved
@@ -728,8 +760,8 @@ the bar says *Roughly*.
 
 ## Selecting
 
-Commands that work on items (Delete for now) act on the selected items, or,
-if nothing is selected, on the item under the cursor. Selected items are
+Commands that work on items, such as Copy and Delete, act on the selected
+items, or, if nothing is selected, on the item under the cursor. Selected items are
 shown in the accent color on a light band with a bar at the left;
 neighboring selected items share one band and one bar. The cursor is an
 outline, so the two never look alike, and the bar stays visible when the
@@ -1005,8 +1037,9 @@ Paste and Select all. A right-click in selected text keeps it selected.
   drives) only the skipped files stay.
   If a source change is detected, the move reports an error. Temporary staged sources
   are normally removed or restored; if restoration fails, their paths are
-  reported for recovery. Other cross-plugin moves, symbolic links,
-  drag-and-drop and metadata preservation between plugins are not yet supported.
+  reported for recovery. Between plugins, modification times are kept where the
+  destination can set them. Not yet supported between plugins: other moves,
+  symbolic links, drag and drop, and keeping permissions and attributes.
 * **Drag and drop:** drag an item, or the selection (drag one of the
   selected items), onto the other panel, onto a folder in either list
   (`..` included), or onto a tab: the Copy window opens with that folder
@@ -1666,8 +1699,9 @@ the current one, where `Alt+←` goes back to what it showed.
 
 `cargo run` builds the app only. The app embeds the local plugin and launches
 it as `xcmd --plugin local` in a separate process. If you build everything
-(`cargo build --workspace`), the standalone `xcmd-plugin-local` executable is
-next to `xcmd`, and xcmd uses that instead.
+(`cargo build --workspace`), the other plugins are next to `xcmd` too, where it
+finds them, and the standalone `xcmd-plugin-local` executable is
+there as well, and xcmd uses that instead.
 
 On Linux, eframe needs the usual X11/Wayland development packages. See
 [eframe](https://github.com/emilk/egui/tree/master/crates/eframe).
@@ -1739,14 +1773,14 @@ Cancel focused. Plugin questions and authentication forms appear as dialogs;
 Enter overwrites in a name clash and skips in the others. Progress and errors appear in the status row; Esc cancels a
 running operation, and quitting is blocked until its result arrives.
 Only one operation runs at a time, but browsing remains available.
-Copies and moves between local, S3, and SFTP plugins merge folders and ask
+Copies and moves between plugins merge folders and ask
 about existing files. Symbolic links are not followed. Moves remove sources only after
 copying and verifying them; remote moves require revision-conditional
 removal support. Errors explicitly report partial copies or uncertain
 outcomes; cancellation does not roll back completed writes.
 
 This is the first milestone, not yet feature parity with the desktop app:
-ZIP mounting, search, viewers (including terminal graphics),
+opening archives, search, viewers (including terminal graphics),
 shell integration, and settings are not implemented yet.
 
 To try a plugin that isn't installed, list its package folder (one with a
@@ -1791,18 +1825,20 @@ whose text adds terms get a full copy. CI generates them for pull requests too,
 so a new dependency whose license isn't in `accepted` (or can't be identified)
 fails the build; accept the license or add a `clarify` entry in `about.toml`.
 
+### Plugins
+
 Settings → **Plugins** lists every plugin with its icon, name and version:
-Local files, SFTP, Amazon S3, and the archive plugins (asked when the section
-is first shown). At startup, plugin discovery and the file systems needed by
+Local files, the installed file systems (SFTP, Amazon S3…) and the archive
+plugins (asked when the section is first shown). At startup, plugin discovery and the file systems needed by
 restored tabs run in the background. Tabs show **Loading…** until their plugin
 is ready; a failed plugin shows its error. Each plugin is **Starting…**,
 **Ready**, **Not installed** (with the file to put
 next to xcmd) or **Failed** (with why); one that can't change anything says
 **Read only**. Each one's switch, before its icon, enables or disables it at once
-(saved as `disabled_plugins` in `[app]`): a disabled SFTP or S3 isn't started,
+(saved as `disabled_plugins` in `[app]`): a disabled file system isn't started,
 leaves the drive menu, and its tabs say so, with **Enable the plugin**; a
 disabled archive plugin no longer opens its archives as folders, nor makes
-them in Pack. Local files is always on. A failed plugin has **Restart** (Local files, SFTP, S3): it is
+them in Pack. Local files is always on. A failed plugin has **Restart** if it is a file system: it is
 started again, its tabs are read again, and the drive menu asks it for its
 places when next opened. Tabs of a failed plugin offer **Restart the plugin**
 under their error too. A failed archive plugin has **Check again**, and is
@@ -1836,15 +1872,15 @@ Nothing that runs by itself offers anything.
 
 ### SFTP plugin
 
-Build the standalone plugin alongside xcmd (use the same debug/release
-profile for both):
+Install the **SFTP** package (Settings → Plugins), or build it alongside xcmd
+(use the same debug/release profile for both):
 
 ```powershell
 cargo build --release -p xcmd-plugin-sftp
 cargo run --release
 ```
 
-Restart xcmd, open **Alt+F1** or **Alt+F2**, and choose the **SFTP** node's
+Open **Alt+F1** or **Alt+F2**, and choose the **SFTP** node's
 name to manage connections, or a saved connection in it to connect
 directly. To add one, choose **New connection…** at the end of the SFTP
 node: a form asks for its name, hostname, port (22 by default), username
@@ -2230,7 +2266,8 @@ listed, but have no bytes to copy: open them at drive.google.com.
 
 ### SQL Server plugin (in development)
 
-Build `xcmd-plugin-mssql` next to xcmd to browse Microsoft SQL Server and
+Install the **SQL Server** package (Settings → Plugins), or build
+`xcmd-plugin-mssql` next to xcmd, to browse Microsoft SQL Server and
 Azure SQL (SQL Server 2017 or later). It talks to the server directly: no
 ODBC driver, sqlcmd or SSMS is needed.
 
@@ -2370,7 +2407,8 @@ libclang.
 
 ### MariaDB / MySQL plugin (in development)
 
-Build `xcmd-plugin-mysql` next to xcmd to browse MariaDB (10.3 or later)
+Install the **MariaDB / MySQL** package (Settings → Plugins), or build
+`xcmd-plugin-mysql` next to xcmd, to browse MariaDB (10.3 or later)
 and MySQL (5.7 or later) the way the SQL Server plugin browses SQL Server:
 the same tree of folders with columns of their own, the grid for tables'
 rows and a SQL console. It talks to the server directly: no client library
@@ -2455,7 +2493,8 @@ console_rows = 500            # rows of a console result shown at most
 
 ### S3 plugin
 
-Build `xcmd-plugin-s3` next to xcmd to browse Amazon S3 or an S3-compatible
+Install the **Amazon S3** package (Settings → Plugins), or build
+`xcmd-plugin-s3` next to xcmd, to browse Amazon S3 or an S3-compatible
 service alongside local files. Each selected AWS profile uses its own
 credentials and region configuration. The SDK discovers each AWS bucket's
 region. On Windows, for example:
@@ -2465,8 +2504,7 @@ cargo build --release -p xcmd-plugin-s3
 cargo run --release
 ```
 
-The app only discovers the S3 executable next to itself. For debug builds,
-omit `--release` from both commands; mixing debug and release builds puts the
+For debug builds, omit `--release` from both commands; mixing debug and release builds puts the
 executables in different directories.
 
 Open **Alt+F1** or **Alt+F2** and choose an entry under **AWS S3**;
@@ -2474,7 +2512,7 @@ its buckets appear in the panel. Profiles come from the standard AWS config
 and credentials files, including `AWS_CONFIG_FILE` and
 `AWS_SHARED_CREDENTIALS_FILE` overrides. Set `AWS_REGION` if a region is not
 configured. A profile can use an environment credential source if configured
-to do so. Restart xcmd after building the plugin.
+to do so. Restart xcmd after building the plugin yourself.
 
 For a compatible service set `XCMD_S3_ENDPOINT` to its endpoint URL; standard
 `AWS_ENDPOINT_URL_S3` and `AWS_ENDPOINT_URL` are also supported. Custom
@@ -2513,8 +2551,10 @@ name; the plugin reports an error instead of silently omitting them.
 
 Press `Ctrl+PgDn` on a ZIP-compatible file to browse it, including archives inside other
 ZIP files, from local files or a plugin supporting `read`. Use `..` to return
-to the containing folder. The built-in ZIP provider runs in a separate process;
-a matching standalone `xcmd-plugin-zip` next to xcmd is used when present.
+to the containing folder. The ZIP provider comes in the **Archives** package
+(Settings → Plugins), with those for the other archive formats and disk images,
+and runs in a separate process; an `xcmd-plugin-zip` you build next to xcmd is
+used instead.
 The ZIP provider advertises extensions including ZIP, JAR, WAR, EAR, APK,
 AAB, CBZ and XPI, and ZIP byte signatures, so archives with other names can
 also be recognized. Plugins named `xcmd-plugin-<id>` next to the app can
@@ -2796,6 +2836,23 @@ On macOS, `Cmd` takes the place of `Ctrl` in these keys, except for the
 terminal's ``Ctrl+` `` and `Ctrl+O`, which use Control there too. Settings →
 **Keyboard** lists them by group, as they are pressed on your system.
 
+To change a command's keys, click it there: **New key** records the next key
+you press, × removes one, and ↺ goes back to the defaults. A key another
+command has is taken from it only after you confirm. Commands without keys can
+be given some too. The changes are saved in the settings file, where a
+command's list replaces its default keys:
+
+```toml
+[app.keys]
+edit = ["F4", "Ctrl+E"]
+refresh = []              # no keys
+go-home = ["Alt+Home"]
+```
+
+`Ctrl` there means `Cmd` on macOS. Keys that move or select in the lists, type
+text, zoom or use the clipboard can't be given to commands. The table shows the
+defaults.
+
 | Key                         | Action                         |
 |-----------------------------|--------------------------------|
 | `Ctrl+Shift+P`, `Ctrl+P`, `F1` | Command palette             |
@@ -2862,6 +2919,9 @@ terminal's ``Ctrl+` `` and `Ctrl+O`, which use Control there too. Settings →
 | `Ctrl+1` … `Ctrl+8`, `Ctrl+9` | Go to tab n / last tab       |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset      |
 | `Ctrl`+mouse wheel, pinch   | Zoom in / out (10 % per notch) |
+| `` Ctrl+` ``                | Show, focus or hide the terminal line |
+| `Ctrl+O`                    | Expand the terminal / back to the panels |
+| `Ctrl+Enter` / `Ctrl+Shift+Enter` | Insert the item's name / full path into the terminal |
 | `Ctrl+,`                    | Settings (also the gear in the status bar) |
 | `Ctrl+Q`                    | Quit                           |
 
@@ -2912,11 +2972,15 @@ crates/
   xcmd-plugin-iso    ISO 9660 and UDF disc image provider (read-only)
   xcmd-plugin-vhdx   VHDX virtual disk image provider (read-only)
   xcmd               the egui/eframe application
-docs/                website and documentation
+  xcmd-cli           the terminal interface; also packages plugins for releases
+packages/            the plugin packages' manifests (plugin.json)
+docs/                website, documentation and install scripts
 assets/              application icon: icon.svg (source), icon-small.svg (16–32 px),
                      png/ (16–1024 px), icon.ico (Windows), icon.icns (macOS)
 examples/plugins/    plugins in other languages
-scripts/             release tooling (third-party license notices)
+scripts/             release tooling (third-party license notices, plugin catalog)
+tests/               test of the Windows install script
+vendor/              patched copies of dependencies (tiberius-ng)
 ```
 
 ### Architecture in brief
