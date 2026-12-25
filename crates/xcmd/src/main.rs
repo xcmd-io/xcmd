@@ -123,6 +123,7 @@ fn main() -> Result<(), eframe::Error> {
         if let Some(stage) = stage { updater::clean_after_restart(stage); }
         Some(message)
     });
+    let path = app::path_argument(&args);
     let settings = settings::Settings::load();
     // Saved geometry, checked against the monitors connected now.
     let geometry = placement::restored(settings.window);
@@ -140,20 +141,22 @@ fn main() -> Result<(), eframe::Error> {
     eframe::run_native(
         "Cross Commander",
         options,
-        Box::new(move |cc| Ok(Box::new(Startup::new(&cc.egui_ctx, settings, restorer, update_message)?))),
+        Box::new(move |cc| Ok(Box::new(Startup::new(&cc.egui_ctx, settings, restorer, update_message, path)?))),
     )
 }
 
 struct Startup {
     registry: std::sync::mpsc::Receiver<xcmd_core::registry::Registry>,
     pending: Option<(settings::Settings, placement::Restorer, Option<String>)>,
+    /// `xcmd <path>`: what to show.
+    path: Option<std::path::PathBuf>,
     app: Option<app::XcmdApp>,
     first_frame: bool,
     error: Option<String>,
 }
 
 impl Startup {
-    fn new(ctx: &egui::Context, settings: settings::Settings, restorer: placement::Restorer, message: Option<String>) -> std::io::Result<Self> {
+    fn new(ctx: &egui::Context, settings: settings::Settings, restorer: placement::Restorer, message: Option<String>, path: Option<std::path::PathBuf>) -> std::io::Result<Self> {
         let (tx, registry) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         std::thread::Builder::new().name("xcmd-plugin-discovery".into()).spawn(move || {
@@ -162,7 +165,7 @@ impl Startup {
             let found = xcmd_core::registry::Registry::discover(app::built_in_packages());
             let _ = tx.send(found);
         })?;
-        Ok(Self { registry, pending: Some((settings, restorer, message)), app: None, first_frame: true, error: None })
+        Ok(Self { registry, pending: Some((settings, restorer, message)), path, app: None, first_frame: true, error: None })
     }
 }
 
@@ -185,6 +188,7 @@ impl eframe::App for Startup {
                     let (settings, restorer, message) = self.pending.take().expect("startup settings");
                     let mut app = app::XcmdApp::new(ui.ctx(), settings, restorer, registry);
                     if let Some(message) = message { app.report_update(message); }
+                    if let Some(path) = self.path.take() { app.open_path(path); }
                     self.app = Some(app);
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -228,6 +232,7 @@ mod tests {
         let mut startup = Startup {
             registry,
             pending: Some((settings::Settings::default(), placement::Restorer::new(None, false), None)),
+            path: None,
             app: None,
             first_frame: true,
             error: None,

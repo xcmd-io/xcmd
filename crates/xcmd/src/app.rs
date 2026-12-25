@@ -56,6 +56,7 @@ mod keys;
 mod links;
 mod mounts;
 mod multi_rename;
+mod open_path;
 mod ops;
 mod pack;
 mod path_bar;
@@ -68,6 +69,8 @@ mod tasks;
 mod terminals;
 mod themes;
 mod viewing;
+
+pub use open_path::path_argument;
 
 use drag_drop::{drag_cursor, drag_label};
 use crate::keymap::{KeyAction, Keymap};
@@ -1039,6 +1042,8 @@ pub struct XcmdApp {
     updater: crate::updater::Updater,
     /// What the update's helper said after the restart, until shown.
     update_result: Option<String>,
+    /// A path given on the command line, waiting for the local plugin.
+    to_open: Option<std::path::PathBuf>,
     /// The update failed: why, the backups' folder if any, and its window.
     update_failure: Option<(String, Option<std::path::PathBuf>, DialogWindow)>,
     toast: Option<(String, Instant)>,
@@ -1396,6 +1401,7 @@ impl XcmdApp {
             settings,
             updater: crate::updater::Updater::disabled(),
             update_result: None,
+            to_open: None,
             update_failure: None,
             toast_long: false,
             toast: None,
@@ -1599,6 +1605,9 @@ impl XcmdApp {
         }
         for (si, ti, path, cursor) in shown {
             self.navigate_tab(si, ti, path, cursor);
+        }
+        if plugin == LOCAL {
+            self.open_waiting_path();
         }
         if self.drives.opened().is_some() {
             self.request_plugin_roots(plugin);

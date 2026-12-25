@@ -5861,6 +5861,47 @@ fn compare_mode_lists_both_folders_as_one_and_moves_them_together() {
     assert!(app.sides[0].tabs.iter().all(|t| t.compare.is_none()));
 }
 
+/// `xcmd <path>`: a file in its folder, with the cursor on it, once the
+/// local plugin is there; a tab showing the folder is used.
+#[test]
+fn a_path_on_the_command_line_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+    for folder in [&one, &two] {
+        std::fs::create_dir(folder).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(folder.join(name), name).unwrap();
+        }
+    }
+    let ctx = egui::Context::default();
+    let (tx, rx) = mpsc::channel();
+    let mut app = XcmdApp::with_hosts(&ctx, Settings::default(), Restorer::new(None, false), [None, None, None], [None, None, None]);
+    app.starting_plugins.insert(LOCAL, StartingPlugin { rx, cancelled: Arc::default() });
+    let side = app.active;
+    app.open_path(two.join("b.txt"));
+    assert!(app.to_open.is_some(), "waits for the plugin");
+    tx.send(Ok(fixture_host("local-files"))).unwrap();
+    app.poll_starting_plugins();
+    finish_requests(&mut app);
+    assert_eq!(app.panel(side).listing.path, two.to_str().unwrap());
+    assert_eq!(app.panel(side).cursor_name().as_deref(), Some("b.txt"));
+
+    // A folder; then the first one again, which another tab shows.
+    app.new_tab(side, two.to_str().unwrap().to_owned(), true);
+    app.open_path(one.clone());
+    finish_requests(&mut app);
+    assert_eq!((app.sides[side].current, app.panel(side).listing.path.as_str()), (1, one.to_str().unwrap()));
+    app.open_path(two.join("c.txt"));
+    finish_requests(&mut app);
+    assert_eq!((app.sides[side].current, app.sides[side].tabs.len()), (0, 2));
+    assert_eq!(app.panel(side).cursor_name().as_deref(), Some("c.txt"));
+
+    // Not there: said, and nothing moves.
+    app.open_path(one.join("gone.txt"));
+    assert!(app.toast.as_ref().unwrap().0.ends_with("doesn't exist"));
+    assert_eq!(app.panel(side).listing.path, two.to_str().unwrap());
+}
+
 #[test]
 fn compare_mode_knows_copies_on_plugins_that_keep_no_times() {
     let here = tempfile::tempdir().unwrap();

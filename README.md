@@ -1600,6 +1600,11 @@ Requires Rust 1.100 or newer.
 cargo run --release
 ```
 
+`xcmd <folder>` starts with that folder in the active panel, and
+`xcmd <file>` with the file's folder and the cursor on the file (`xcmd .`:
+the current folder). It uses the tab that shows the folder already, or else
+the current one, where `Alt+←` goes back to what it showed.
+
 `cargo run` builds the app only. The app embeds the local plugin and launches
 it as `xcmd --plugin local` in a separate process. If you build everything
 (`cargo build --workspace`), the standalone `xcmd-plugin-local` executable is
