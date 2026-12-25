@@ -19,6 +19,8 @@ use unix as sys;
 mod windows;
 #[cfg(windows)]
 use windows as sys;
+#[cfg(windows)]
+pub(crate) use windows::wide;
 
 use std::fs;
 use std::io;

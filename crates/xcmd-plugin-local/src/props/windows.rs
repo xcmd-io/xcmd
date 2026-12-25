@@ -78,7 +78,7 @@ fn own_time(own: &fs::Metadata, key: &str) -> Option<SystemTime> {
 
 /// The path as a NUL-terminated wide string; long absolute paths get the
 /// `\\?\` prefix, since the plain API stops at 260 characters.
-fn wide(path: &Path) -> Vec<u16> {
+pub fn wide(path: &Path) -> Vec<u16> {
     let s = path.as_os_str();
     let text = s.to_string_lossy();
     let mut out: Vec<u16> = if text.len() >= 248 && !text.starts_with(r"\\?\") {

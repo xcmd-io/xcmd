@@ -923,7 +923,11 @@ context menu for that item. Shift+click still selects a range.
   time, also inside a large file. A file is written under a temporary name
   and renamed into place when complete, so an existing file is only ever
   replaced by a complete copy and nothing half-copied is left behind.
-  Modification times and permissions are kept, and links are copied as
+  Files and new folders keep their modification times, permissions and
+  attributes; files also what the system keeps beside them: alternate data
+  streams on Windows (such as the mark of a downloaded file), extended
+  attributes on macOS (such as Finder's tags). An encrypted file that can't
+  stay encrypted where it goes is asked about. Links are copied as
   links. Moving within a drive just renames; across drives each item is
   copied and its original deleted only once all of it was copied. When done,
   the destination panel shows what arrived (a single item under the cursor);

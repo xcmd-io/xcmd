@@ -1105,9 +1105,10 @@ How the local plugin does it:
 * A file is copied to a hidden temporary name (`.name.xcmd-part`) next to
   its target and renamed into place when complete: an existing file is only
   replaced by a complete copy, and a stopped copy leaves nothing behind.
-  Files under 8 MB use the system's copy; larger ones are copied in 1 MB
-  pieces, so progress moves and `cancel` works inside them. Modification
-  times and permissions are kept. Symbolic links are copied as links.
+  Progress moves and `cancel` works inside large files. Modification times,
+  permissions, attributes, streams (Windows) and extended attributes (macOS)
+  are kept; a folder made by the copy gets its times, permissions and
+  attributes once it is filled. Symbolic links are copied as links.
 * Operations on the same drive queue up (see below).
 * `move` renames where it can (same file system). Across file systems each
   item is copied, then deleted once all of it was copied; progress counts the
@@ -1121,6 +1122,7 @@ How the local plugin does it:
 |----------|---------------------------------------------|---------|
 | `exists` | the target name is taken                    | `overwrite`, `overwrite_older`, `skip`; a file and a folder: `keep_both`, `skip` |
 | `error`  | an item can't be read, written or linked    | `retry`, `skip` |
+| `encrypted` | an encrypted file can't stay encrypted at the destination (Windows) | `decrypt`, `skip` |
 
 An `exists` question describes both items, so they can be compared:
 

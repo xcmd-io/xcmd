@@ -5,6 +5,7 @@
 //! launch *itself* as the plugin process (`xcmd --plugin local`) when the
 //! standalone `xcmd-plugin-local` executable is not around.
 
+mod copy_data;
 mod delete;
 mod conditional_write;
 mod job;

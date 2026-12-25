@@ -6,9 +6,10 @@
 //! * Files are copied to a hidden temporary name next to the target and
 //!   renamed into place when complete, so an existing file is replaced only
 //!   by a complete copy, and nothing half-written stays behind when stopped.
-//!   Small files use the system's own copy (fastest); files of 8 MB and more
-//!   are copied in 1 MB pieces, so progress moves and Stop works inside them.
-//!   Modification times and permissions are kept.
+//!   Progress moves and Stop works inside big files.
+//! * Copies keep what belongs to an item besides its bytes: times,
+//!   permissions, attributes, streams (see [`crate::copy_data`]). Folders
+//!   that were there keep their own.
 //! * Moving is a rename where possible (same drive). Across drives, items
 //!   are copied and each source item is deleted only once all of it was
 //!   copied.
@@ -18,8 +19,8 @@
 //! * Symbolic links are copied as links (on Windows creating them may need
 //!   a privilege; otherwise it is a question like any other error).
 
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
@@ -27,12 +28,9 @@ use std::time::UNIX_EPOCH;
 
 use xcmd_protocol::{ask, code, Choice, ItemInfo, Response};
 
+use crate::copy_data::{self, CopyError};
 use crate::job::{display_name, Answer, Cancelled, Job, Outcome};
 use crate::{name_rules, send};
-
-/// Files from this size on are copied piece by piece (progress, Stop).
-const CHUNKED_FROM: u64 = 8 << 20;
-const CHUNK: usize = 1 << 20;
 
 /// Why a transfer ended early.
 enum Stop {
@@ -189,18 +187,24 @@ fn copy_tree(job: &mut Job<'_>, src: &Path, target: &Path, rel: &str, check: boo
     if ft.is_symlink() {
         copy_link(job, src, &target, &meta, rel)
     } else if ft.is_dir() {
-        loop {
+        let made = loop {
             match fs::create_dir(&target) {
-                Ok(()) => break,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => break,
+                Ok(()) => break true,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => break false,
                 Err(e) => {
                     if !job.ask_error(rel, "create the folder for", &e)? {
                         return skip_tree(job, src, true);
                     }
                 }
             }
+        };
+        let outcome = copy_dir_contents(job, src, &target, rel)?;
+        // Once everything is in it: that changes its time, and may not be
+        // allowed any more after.
+        if made {
+            copy_data::finish_folder(src, &target, &meta);
         }
-        copy_dir_contents(job, src, &target, rel)
+        Ok(outcome)
     } else {
         copy_file(job, src, &target, &meta, rel)
     }
@@ -232,15 +236,27 @@ fn copy_dir_contents(job: &mut Job<'_>, src: &Path, target: &Path, rel: &str) ->
 
 /// Copies one file, retrying or skipping on errors as the user decides.
 fn copy_file(job: &mut Job<'_>, src: &Path, target: &Path, meta: &fs::Metadata, rel: &str) -> Result<Outcome, Stop> {
+    let mut decrypt = false;
     loop {
         let before = job.bytes;
-        match copy_file_once(job, src, target, meta) {
+        match copy_file_once(job, src, target, meta, decrypt) {
             Ok(()) => {
                 job.done += 1;
                 job.progress(false);
                 return Ok(Outcome::Done);
             }
             Err(CopyError::Cancelled) => return Err(Stop::Cancelled),
+            Err(CopyError::CannotEncrypt) => {
+                job.bytes = before;
+                let message = format!("“{}” is encrypted, and can't stay so in the destination. Copy it without encryption?", display_name(rel));
+                let choices = vec![Choice::new("decrypt", "Copy without encryption"), Choice::new("skip", "Skip")];
+                if job.ask("encrypted", rel, message, choices)? != "decrypt" {
+                    job.bytes += meta.len();
+                    job.done += 1;
+                    return Ok(job.skip()?);
+                }
+                decrypt = true;
+            }
             Err(CopyError::Io(e)) => {
                 job.bytes = before; // the attempt's bytes don't count
                 if !job.ask_error(rel, "copy", &e)? {
@@ -253,52 +269,12 @@ fn copy_file(job: &mut Job<'_>, src: &Path, target: &Path, meta: &fs::Metadata, 
     }
 }
 
-enum CopyError {
-    Cancelled,
-    Io(io::Error),
-}
-
-impl From<io::Error> for CopyError {
-    fn from(e: io::Error) -> Self {
-        CopyError::Io(e)
-    }
-}
-
 /// Copies to a hidden temporary file next to `target`, then renames it into
 /// place. The temporary file is removed if anything goes wrong.
-fn copy_file_once(job: &mut Job<'_>, src: &Path, target: &Path, meta: &fs::Metadata) -> Result<(), CopyError> {
+fn copy_file_once(job: &mut Job<'_>, src: &Path, target: &Path, meta: &fs::Metadata, decrypt: bool) -> Result<(), CopyError> {
     let tmp = temp_path(target);
     let result = (|| -> Result<(), CopyError> {
-        if meta.len() < CHUNKED_FROM {
-            fs::copy(src, &tmp)?;
-            job.bytes += meta.len();
-            // The system copy keeps times on Windows and macOS, not on Linux.
-            if let Ok(m) = meta.modified() {
-                let _ = File::options().write(true).open(&tmp).and_then(|f| f.set_modified(m));
-            }
-        } else {
-            let mut input = File::open(src)?;
-            let mut output = File::create(&tmp)?;
-            let mut buf = vec![0u8; CHUNK];
-            loop {
-                if job.check_cancel().is_err() {
-                    return Err(CopyError::Cancelled);
-                }
-                let n = input.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                output.write_all(&buf[..n])?;
-                job.bytes += n as u64;
-                job.progress(false);
-            }
-            output.flush()?;
-            if let Ok(m) = meta.modified() {
-                let _ = output.set_modified(m);
-            }
-            drop(output);
-            let _ = fs::set_permissions(&tmp, meta.permissions());
-        }
+        copy_data::copy_file(job, src, &tmp, meta, decrypt)?;
         // Replacing a read-only file fails on Windows: the user chose to overwrite it.
         if let Ok(old) = fs::symlink_metadata(target) {
             if old.permissions().readonly() && !old.is_dir() {

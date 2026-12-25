@@ -794,6 +794,148 @@ fn cancel_during_copy_or_after_completion() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The sizes copied: below and above 8 MB, which were once copied in
+/// different ways (the big ones lost everything but bytes and times).
+#[cfg(any(windows, target_os = "macos"))]
+const SMALL_AND_BIG: [(&str, u64); 2] = [("small.bin", 5), ("big.bin", (9 << 20) + 17)];
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+
+    const READONLY: u32 = 0x1;
+    const HIDDEN: u32 = 0x2;
+    const SYSTEM: u32 = 0x4;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetFileAttributesW(name: *const u16, attributes: u32) -> i32;
+    }
+
+    fn set_attributes(path: &std::path::Path, attributes: u32) {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), attributes) }, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    fn attributes(path: &std::path::Path) -> u32 {
+        std::fs::metadata(path).unwrap().file_attributes() & (READONLY | HIDDEN | SYSTEM)
+    }
+
+    #[test]
+    fn copies_keep_attributes() {
+        let dir = scratch("attributes");
+        std::fs::create_dir_all(dir.join("src").join("folder").join("inside")).unwrap();
+        std::fs::create_dir_all(dir.join("dst")).unwrap();
+        for (name, size) in SMALL_AND_BIG {
+            std::fs::File::create(dir.join("src").join(name)).unwrap().set_len(size).unwrap();
+            set_attributes(&dir.join("src").join(name), HIDDEN | SYSTEM | READONLY);
+        }
+        set_attributes(&dir.join("src").join("folder"), HIDDEN);
+        let host = start();
+        let resps = run_answering(&host, copy_req(&dir.join("src"), &["small.bin", "big.bin", "folder"], "..\\dst", false), no_questions);
+        assert!(matches!(resps.last(), Some(Response::Done { .. })), "{:?}", resps.last());
+        let found = ["small.bin", "big.bin", "folder"].map(|name| (name, attributes(&dir.join("dst").join(name))));
+        assert_eq!(found, [("small.bin", HIDDEN | SYSTEM | READONLY), ("big.bin", HIDDEN | SYSTEM | READONLY), ("folder", HIDDEN)]);
+        assert_eq!(attributes(&dir.join("dst").join("folder").join("inside")), 0);
+        for (name, _) in SMALL_AND_BIG {
+            for side in ["src", "dst"] {
+                set_attributes(&dir.join(side).join(name), 0x80);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Alternate data streams, such as the mark of a downloaded file.
+    #[test]
+    fn copies_keep_streams() {
+        let dir = scratch("streams");
+        std::fs::create_dir_all(dir.join("dst")).unwrap();
+        let stream = |folder: &str, name: &str| dir.join(folder).join(format!("{name}:Zone.Identifier"));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        for (name, size) in SMALL_AND_BIG {
+            std::fs::File::create(dir.join("src").join(name)).unwrap().set_len(size).unwrap();
+            std::fs::write(stream("src", name), b"[ZoneTransfer]\r\nZoneId=3\r\n").expect("this test needs NTFS");
+        }
+        let host = start();
+        let resps = run_answering(&host, copy_req(&dir.join("src"), &["small.bin", "big.bin"], "..\\dst", false), no_questions);
+        assert!(matches!(resps.last(), Some(Response::Done { .. })), "{:?}", resps.last());
+        for (name, size) in SMALL_AND_BIG {
+            assert_eq!(std::fs::metadata(dir.join("dst").join(name)).unwrap().len(), size);
+            let mark = std::fs::read_to_string(stream("dst", name)).unwrap_or_default();
+            assert!(mark.contains("ZoneId=3"), "{name} lost its mark");
+        }
+        // (The streams' bytes aren't counted.)
+        let bytes = resps.iter().rev().find_map(|r| if let Response::Progress { bytes, .. } = r { Some(*bytes) } else { None });
+        assert_eq!(bytes, Some(SMALL_AND_BIG.iter().map(|(_, size)| size).sum()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Extended attributes, such as Finder's tags.
+#[cfg(target_os = "macos")]
+#[test]
+fn copies_keep_extended_attributes() {
+    let xattr = |args: &[&std::ffi::OsStr]| Command::new("xattr").args(args).output().unwrap();
+    let dir = scratch("xattr");
+    std::fs::create_dir_all(dir.join("src/folder")).unwrap();
+    std::fs::create_dir_all(dir.join("dst")).unwrap();
+    for (name, size) in SMALL_AND_BIG {
+        std::fs::File::create(dir.join("src").join(name)).unwrap().set_len(size).unwrap();
+    }
+    for name in ["small.bin", "big.bin", "folder"] {
+        let done = xattr(&["-w".as_ref(), "org.xcmd.test".as_ref(), "kept".as_ref(), dir.join("src").join(name).as_os_str()]);
+        assert!(done.status.success(), "{done:?}");
+    }
+    let host = start();
+    let resps = run_answering(&host, copy_req(&dir.join("src"), &["small.bin", "big.bin", "folder"], "../dst", false), no_questions);
+    assert!(matches!(resps.last(), Some(Response::Done { .. })), "{:?}", resps.last());
+    for name in ["small.bin", "big.bin", "folder"] {
+        let found = xattr(&["-p".as_ref(), "org.xcmd.test".as_ref(), dir.join("dst").join(name).as_os_str()]);
+        assert_eq!(String::from_utf8_lossy(&found.stdout).trim(), "kept", "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A copied folder keeps its time (and mode); one that was there keeps
+/// its own.
+#[test]
+fn copied_folders_keep_their_times() {
+    let dir = scratch("folder-times");
+    for folder in ["src/new/sub", "src/there", "dst/there"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    for file in ["src/new/sub/a.txt", "src/there/b.txt"] {
+        std::fs::write(dir.join(file), "x").unwrap();
+    }
+    const OLD: i64 = 1_500_000_000;
+    let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(OLD as u64);
+    for folder in ["src/new/sub", "src/new", "src/there"] {
+        xcmd_core::transfer::set_local_mtime(&dir.join(folder), OLD).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.join("src/new/sub"), std::fs::Permissions::from_mode(0o500)).unwrap();
+    }
+    let host = start();
+    let resps = run_answering(&host, copy_req(&dir.join("src"), &["new", "there"], "../dst", false), no_questions);
+    assert!(matches!(resps.last(), Some(Response::Done { .. })), "{:?}", resps.last());
+    assert_eq!([mtime(&dir.join("dst/new")), mtime(&dir.join("dst/new/sub"))], [old, old]);
+    assert_ne!(mtime(&dir.join("dst/there")), old);
+    assert!(dir.join("dst/new/sub/a.txt").exists() && dir.join("dst/there/b.txt").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for side in ["src", "dst"] {
+            let sub = dir.join(side).join("new/sub");
+            assert_eq!(std::fs::metadata(&sub).unwrap().permissions().mode() & 0o777, 0o500);
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn stops_inside_a_big_file() {
