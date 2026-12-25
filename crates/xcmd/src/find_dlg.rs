@@ -1226,7 +1226,7 @@ const LIST_ICON_TEXT_X: f32 = 34.0;
 /// A row of a dropdown's (or the Names field's) open list, `width` wide:
 /// lit when `chosen`, or hovered; `icon` before the text if any, the text
 /// ending in … if it doesn't fit (then in full on hover). Clicked: picked.
-fn list_row(ui: &mut Ui, theme: &Theme, text: &str, chosen: bool, icon: Option<crate::tabs::RootIcon>, width: f32) -> egui::Response {
+pub(crate) fn list_row(ui: &mut Ui, theme: &Theme, text: &str, chosen: bool, icon: Option<crate::tabs::RootIcon>, width: f32) -> egui::Response {
     let (row, resp) = ui.allocate_exact_size(vec2(width, LIST_ROW_H), Sense::click());
     let text_x = if icon.is_some() { LIST_ICON_TEXT_X } else { LIST_TEXT_X };
     let p = ui.painter();
@@ -1657,7 +1657,7 @@ fn dropdown_at<T: Copy + PartialEq>(
 /// over it when there isn't room under it in the window (the dialog's is
 /// only as tall as its contents) and there is more over it. With the room
 /// it has there. (How tall it is: as last shown, see [`remember_popup`].)
-fn popup_place(ui: &Ui, id: Id, anchor: Rect) -> (Pos2, f32) {
+pub(crate) fn popup_place(ui: &Ui, id: Id, anchor: Rect) -> (Pos2, f32) {
     let screen = ui.ctx().viewport_rect();
     let want = ui.ctx().data(|d| d.get_temp::<f32>(id.with("height"))).unwrap_or(0.0);
     let below = screen.bottom() - anchor.bottom() - 6.0;
@@ -1670,7 +1670,7 @@ fn popup_place(ui: &Ui, id: Id, anchor: Rect) -> (Pos2, f32) {
 }
 
 /// How tall the popup list `id` was shown (`rect`), for [`popup_place`].
-fn remember_popup(ui: &Ui, id: Id, rect: Rect) {
+pub(crate) fn remember_popup(ui: &Ui, id: Id, rect: Rect) {
     let key = id.with("height");
     let old = ui.ctx().data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
     if (old - rect.height()).abs() > 0.5 {

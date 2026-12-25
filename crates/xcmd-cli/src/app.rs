@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton};
 use xcmd_core::host::{HostEvent, PluginHost, Waker};
 use xcmd_core::listing::{Columns, Listing, Sort};
 use xcmd_core::path;
-use xcmd_protocol::{ask, Choice, FormField, Request, Response, Root};
+use xcmd_protocol::{ask, Choice, FormField, FormSection, Request, Response, Root};
 
 #[path = "operations.rs"]
 mod operations;
@@ -378,15 +378,63 @@ pub struct Form {
     pub q: u64,
     pub title: String,
     pub message: String,
+    /// Whose `open` is as the user left it.
+    pub sections: Vec<FormSection>,
     pub fields: Vec<FormField>,
     pub choices: Vec<Choice>,
+    /// Which of [`Form::rows`] has the keyboard.
     pub focus: usize,
     pub scroll: Option<u16>,
     pub error: Option<String>,
     target: FormTarget,
 }
 
+/// What the keyboard goes through in a [`Form`], by its place in the list
+/// it is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormRow {
+    Field(usize),
+    Section(usize),
+    Choice(usize),
+}
+
 impl Form {
+    /// The fields in no section, each section's line with its fields if it
+    /// is open, and the choices.
+    pub fn rows(&self) -> Vec<FormRow> {
+        let within = |section: Option<&str>| -> Vec<FormRow> {
+            (0..self.fields.len()).filter(|&i| self.fields[i].section.as_deref() == section).map(FormRow::Field).collect()
+        };
+        let mut rows = within(None);
+        for (i, section) in self.sections.iter().enumerate() {
+            rows.push(FormRow::Section(i));
+            if section.open {
+                rows.extend(within(Some(&section.key)));
+            }
+        }
+        rows.extend((0..self.choices.len()).map(FormRow::Choice));
+        rows
+    }
+
+    /// Fills in the next of field `i`'s suggestions after the one filled in
+    /// now (the first, if none is), or the one before it.
+    fn suggest(&mut self, i: usize, next: bool) {
+        let suggestions = self.fields[i].suggestions.clone();
+        let count = suggestions.len();
+        if count == 0 {
+            return;
+        }
+        let filled = |s: &xcmd_protocol::Suggestion| s.values.iter().all(|(k, v)| self.fields.iter().any(|f| f.key == *k && f.value == *v));
+        let at = match (suggestions.iter().position(filled), next) {
+            (Some(at), true) => (at + 1) % count,
+            (Some(at), false) => (at + count - 1) % count,
+            (None, true) => 0,
+            (None, false) => count - 1,
+        };
+        suggestions[at].fill(&mut self.fields);
+        self.error = None;
+    }
+
     fn validate(&self) -> Result<(), String> {
         if let Some(field) = self
             .fields
@@ -1120,6 +1168,7 @@ impl App {
             q,
             title,
             message,
+            sections,
             fields,
             choices,
             ..
@@ -1133,6 +1182,7 @@ impl App {
                     q,
                     title,
                     message,
+                    sections,
                     fields,
                     choices,
                     focus: 0,
@@ -1160,6 +1210,7 @@ impl App {
                         q,
                         title: name,
                         message,
+                        sections: Vec::new(),
                         fields: Vec::new(),
                         focus: ask::default_choice(&kind, &choices).unwrap_or(0),
                         choices,
@@ -1287,8 +1338,25 @@ impl App {
             return;
         }
         let form = self.forms.front_mut().expect("form");
-        let count = form.fields.len() + form.choices.len();
+        let rows = form.rows();
+        let count = rows.len();
+        let row = rows.get(form.focus).copied();
+        let field = match row {
+            Some(FormRow::Field(i)) => Some(i),
+            _ => None,
+        };
         match key.code {
+            KeyCode::Down | KeyCode::Up if key.modifiers == KeyModifiers::CONTROL => {
+                if let Some(i) = field {
+                    form.suggest(i, key.code == KeyCode::Down);
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') if matches!(row, Some(FormRow::Section(_))) => {
+                if let Some(FormRow::Section(i)) = row {
+                    form.sections[i].open = !form.sections[i].open;
+                    form.scroll = None;
+                }
+            }
             KeyCode::Tab | KeyCode::Down if count > 0 => {
                 form.focus = (form.focus + 1) % count;
                 form.scroll = None;
@@ -1299,28 +1367,30 @@ impl App {
             }
             KeyCode::PageUp => form.scroll = Some(form.scroll.unwrap_or(0).saturating_sub(5)),
             KeyCode::PageDown => form.scroll = Some(form.scroll.unwrap_or(0).saturating_add(5)),
-            KeyCode::Backspace if form.focus < form.fields.len() => {
-                form.fields[form.focus].value.pop();
+            KeyCode::Backspace if field.is_some() => {
+                form.fields[field.unwrap_or_default()].value.pop();
                 form.error = None;
             }
-            KeyCode::Char('a' | 'A')
-                if key.modifiers == KeyModifiers::CONTROL && form.focus < form.fields.len() =>
-            {
-                wipe(&mut form.fields[form.focus].value);
+            KeyCode::Char('a' | 'A') if key.modifiers == KeyModifiers::CONTROL && field.is_some() => {
+                wipe(&mut form.fields[field.unwrap_or_default()].value);
                 form.error = None;
             }
             KeyCode::Char(c)
-                if form.focus < form.fields.len()
+                if field.is_some()
                     && !c.is_control()
                     && !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                form.fields[form.focus].value.push(c);
+                form.fields[field.unwrap_or_default()].value.push(c);
                 form.error = None;
             }
             KeyCode::Enter => {
-                let choice = form.focus.saturating_sub(form.fields.len());
+                // In a field, the first choice.
+                let choice = match row {
+                    Some(FormRow::Choice(i)) => i,
+                    _ => 0,
+                };
                 if let FormTarget::Operation(draft) = &form.target {
                     let Some(choice) = form.choices.get(choice) else {
                         return;
@@ -1673,12 +1743,14 @@ mod tests {
             q: 1,
             title: String::new(),
             message: String::new(),
+            sections: Vec::new(),
             fields: vec![FormField {
                 key: "host".into(),
                 label: "Host".into(),
                 value: String::new(),
                 secret: false,
                 required: true,
+                ..Default::default()
             }],
             choices: vec![Choice::new("ok", "OK")],
             focus: 0,
@@ -1689,5 +1761,53 @@ mod tests {
         assert_eq!(form.validate().unwrap_err(), "Host is required");
         form.fields[0].value = "server".into();
         assert!(form.validate().is_ok());
+    }
+
+    #[test]
+    fn form_sections_open_and_suggestions_fill_in() {
+        let field = |key: &str, section: Option<&str>| FormField {
+            key: key.into(),
+            label: key.into(),
+            section: section.map(Into::into),
+            ..Default::default()
+        };
+        let known = |host: &str, user: &str| xcmd_protocol::Suggestion {
+            label: format!("{user}@{host}"),
+            values: [("host".to_owned(), host.to_owned()), ("user".to_owned(), user.to_owned())].into(),
+        };
+        let mut form = Form {
+            plugin: 0,
+            id: 1,
+            q: 1,
+            title: String::new(),
+            message: String::new(),
+            sections: vec![FormSection { key: "ssh".into(), label: "SSH tunnel".into(), ..Default::default() }],
+            fields: vec![
+                FormField { suggestions: vec![known("one", "ann"), known("two", "bob")], ..field("host", Some("ssh")) },
+                field("server", None),
+                field("user", Some("ssh")),
+            ],
+            choices: vec![Choice::new("ok", "OK")],
+            focus: 0,
+            scroll: None,
+            error: None,
+            target: FormTarget::Plugin,
+        };
+        use FormRow::{Choice as Button, Field, Section};
+        assert_eq!(form.rows(), [Field(1), Section(0), Button(0)]);
+        form.sections[0].open = true;
+        assert_eq!(form.rows(), [Field(1), Section(0), Field(0), Field(2), Button(0)]);
+        let values = |form: &Form| [0, 2].map(|i: usize| form.fields[i].value.clone());
+        form.suggest(0, true);
+        assert_eq!(values(&form), ["one", "ann"]);
+        form.suggest(0, true);
+        assert_eq!(values(&form), ["two", "bob"]);
+        form.suggest(0, true);
+        assert_eq!(values(&form), ["one", "ann"], "round again");
+        form.suggest(0, false);
+        assert_eq!(values(&form), ["two", "bob"]);
+        form.fields[0].value = "typed".into();
+        form.suggest(0, false);
+        assert_eq!(values(&form), ["two", "bob"], "from the end, with none filled in");
     }
 }

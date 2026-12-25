@@ -341,6 +341,7 @@ fn field(key: &str, label: &str, value: &str) -> FormField {
         value: value.into(),
         secret: false,
         required: true,
+        ..Default::default()
     }
 }
 

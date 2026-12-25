@@ -1538,7 +1538,7 @@ fn plugin_fixture() {
             Request::List { path, .. } if path == "/crash" => return,
             Request::List { path, .. } if name == "forms-sequence" && path == "/auth" => vec![Response::Form {
                 id, q: 7, title: "Trust".into(), message: "Verify host key".into(),
-                fields: vec![], choices: vec![xcmd_protocol::Choice::new("trust", "Trust")],
+                sections: Vec::new(), fields: vec![], choices: vec![xcmd_protocol::Choice::new("trust", "Trust")],
             }],
             Request::List { path, .. } if name.starts_with("conditional-") => vec![
                 Response::Location { id, path: path.clone(), parent: None, layout: None },
@@ -1731,7 +1731,7 @@ fn plugin_fixture() {
             }
             Request::Mkdir { .. } if name == "forms-sequence" => vec![Response::Form {
                 id, q: 7, title: "Trust".into(), message: "Verify host key".into(),
-                fields: vec![], choices: vec![xcmd_protocol::Choice::new("trust", "Trust")],
+                sections: Vec::new(), fields: vec![], choices: vec![xcmd_protocol::Choice::new("trust", "Trust")],
             }],
             Request::Mkdir { name, .. } => vec![
                 Response::Items { id, items: vec![item(name.clone())] },
@@ -1739,14 +1739,14 @@ fn plugin_fixture() {
             ],
             Request::Read { .. } if name == "forms" => vec![Response::Form {
                 id, q: 7, title: "Test".into(), message: String::new(),
-                fields: vec![], choices: vec![xcmd_protocol::Choice::new("ok", "OK")],
+                sections: Vec::new(), fields: vec![], choices: vec![xcmd_protocol::Choice::new("ok", "OK")],
             }],
             Request::Read { .. } if name == "late-form" => vec![],
             Request::FormAnswer { target, .. } if name == "forms" =>
                 vec![Response::Done { id: target, path: None, parent: None, name: None }],
             Request::FormAnswer { target, q: 7, .. } if name == "forms-sequence" => vec![Response::Form {
                 id: target, q: 8, title: "Credentials".into(), message: String::new(),
-                fields: vec![xcmd_protocol::FormField { key: "password".into(), label: "Password".into(), value: String::new(), secret: true, required: true }],
+                sections: Vec::new(), fields: vec![xcmd_protocol::FormField { key: "password".into(), label: "Password".into(), value: String::new(), secret: true, required: true, ..Default::default() }],
                 choices: vec![xcmd_protocol::Choice::new("connect", "Connect")],
             }],
             Request::FormAnswer { target, q: 8, .. } if name == "forms-sequence" =>
@@ -1754,7 +1754,7 @@ fn plugin_fixture() {
             Request::Cancel { target, .. } if name == "forms" =>
                 vec![Response::error(target, code::CANCELLED, "Cancelled")],
             Request::Cancel { target, .. } if name == "late-form" => vec![
-                Response::Form { id: target, q: 1, title: "Too late".into(), message: String::new(), fields: vec![], choices: vec![xcmd_protocol::Choice::new("ok", "OK")] },
+                Response::Form { id: target, q: 1, title: "Too late".into(), message: String::new(), sections: Vec::new(), fields: vec![], choices: vec![xcmd_protocol::Choice::new("ok", "OK")] },
                 Response::error(target, code::CANCELLED, "Cancelled"),
             ],
             Request::Cancel { .. } => vec![],
@@ -1783,13 +1783,14 @@ fn plugin_forms_focus_cancel_and_gate_enter_submission() {
         let mut replies = host.request(&Request::Read { id, path: "/file".into(), offset: 0, length: 1, revision: None }).unwrap();
         let mut form = loop {
             let event = host.wait(Duration::from_secs(3)).expect("plugin form");
-            if let HostEvent::Response(Response::Form { id, q, title, message, mut fields, choices }) = event {
+            if let HostEvent::Response(Response::Form { id, q, title, message, sections, mut fields, choices }) = event {
                 if with_field {
                     fields.push(xcmd_protocol::FormField {
                         key: "password".into(), label: "Password".into(), value: String::new(), secret: true, required: true,
+                        ..Default::default()
                     });
                 }
-                break crate::plugin_form::PluginForm::new(host.clone(), id, q, title, message, fields, choices);
+                break crate::plugin_form::PluginForm::new(host.clone(), id, q, title, message, sections, fields, choices);
             }
         };
         let theme = Theme::light();
@@ -1819,6 +1820,120 @@ fn plugin_forms_focus_cancel_and_gate_enter_submission() {
             assert!(matches!(reply, Response::Error { code: ref c, .. } if c.as_deref() == Some(xcmd_protocol::code::CANCELLED)));
         }
     }
+}
+
+/// The section opens and closes with its letter, which takes the keyboard
+/// into it; ↓ lists a field's suggestions, and the one picked fills in the
+/// others too. Enter and Escape are the open list's before the form's.
+#[test]
+fn a_forms_section_and_suggestions_by_keyboard() {
+    use xcmd_protocol::{FormField, FormSection, Suggestion};
+    let ctx = egui::Context::default();
+    let host = Arc::new(fixture_host("forms"));
+    let id = host.next_id();
+    let _replies = host.request(&Request::Read { id, path: "/file".into(), offset: 0, length: 1, revision: None }).unwrap();
+    let field = |key: &str, label: &str, section: Option<&str>| FormField { key: key.into(), label: label.into(), section: section.map(Into::into), ..Default::default() };
+    let known = |host: &str, user: &str| Suggestion {
+        label: format!("{user}@{host}"),
+        values: [("host".to_owned(), host.to_owned()), ("user".to_owned(), user.to_owned())].into(),
+    };
+    let mut form = loop {
+        let event = host.wait(Duration::from_secs(3)).expect("plugin form");
+        if let HostEvent::Response(Response::Form { id, q, title, message, choices, .. }) = event {
+            let sections = vec![FormSection { key: "ssh".into(), label: "SSH tunnel".into(), open: false, summary: "{user}@{host}".into(), empty: "none".into() }];
+            let fields = vec![
+                field("server", "Server", None),
+                FormField { suggestions: vec![known("one", "ann"), known("two", "bob")], ..field("host", "Host", Some("ssh")) },
+                field("user", "User", Some("ssh")),
+            ];
+            break crate::plugin_form::PluginForm::new(host.clone(), id, q, title, message, sections, fields, choices);
+        }
+    };
+    let theme = Theme::light();
+    let icon = Arc::new(egui::IconData { rgba: Vec::new(), width: 0, height: 0 });
+    let env = WindowEnv { theme: &theme, icon: &icon, main_window: None };
+    // One frame with a key pressed (or none): whether the form is still
+    // open, and the texts shown.
+    let frame = |form: &mut crate::plugin_form::PluginForm, key: Option<egui::Key>, modifiers: egui::Modifiers| {
+        let events = key.map(|key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }).into_iter().collect();
+        let mut open = false;
+        let output = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 900.0))), events, ..Default::default() },
+            |ui| open = form.show(ui.ctx(), &env),
+        );
+        let texts: Vec<String> = output.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_owned()) } else { None }).collect();
+        output.drop_without_applying_deltas();
+        (open, texts)
+    };
+    let none = egui::Modifiers::NONE;
+    let has = |texts: &[String], text: &str| texts.iter().any(|t| t == text);
+    for _ in 0..3 {
+        frame(&mut form, None, none);
+    }
+    let (_, texts) = frame(&mut form, None, none);
+    assert!(has(&texts, "SSH tunnel") && has(&texts, "none") && has(&texts, "Server"), "{texts:?}");
+    assert!(!has(&texts, "Host"), "closed: {texts:?}");
+    // S is Server's: the section has the next letter of its name's words.
+    frame(&mut form, Some(egui::Key::T), egui::Modifiers::ALT);
+    let (_, texts) = frame(&mut form, None, none);
+    assert!(has(&texts, "Host") && has(&texts, "User"), "{texts:?}");
+    assert!(!has(&texts, "ann@one"), "the list is closed: {texts:?}");
+    // The keyboard is in its first field: ↓ opens the list, Escape closes
+    // only that.
+    frame(&mut form, Some(egui::Key::ArrowDown), none);
+    let (_, texts) = frame(&mut form, None, none);
+    assert!(has(&texts, "ann@one") && has(&texts, "bob@two"), "{texts:?}");
+    assert!(frame(&mut form, Some(egui::Key::Escape), none).0, "the form stays");
+    let (_, texts) = frame(&mut form, None, none);
+    assert!(!has(&texts, "ann@one"), "{texts:?}");
+    // The second one, picked with Enter: which doesn't submit the form.
+    frame(&mut form, Some(egui::Key::ArrowDown), none);
+    frame(&mut form, Some(egui::Key::ArrowDown), none);
+    assert!(frame(&mut form, Some(egui::Key::Enter), none).0, "the form stays");
+    let values: Vec<&str> = form.fields.iter().map(|f| f.value.as_str()).collect();
+    assert_eq!(values, ["", "two", "bob"]);
+    // Its letter closes it again; its line says what is set.
+    frame(&mut form, Some(egui::Key::T), egui::Modifiers::ALT);
+    let (_, texts) = frame(&mut form, None, none);
+    assert!(!has(&texts, "Host") && has(&texts, "bob@two"), "{texts:?}");
+    // A field in it brings the keyboard there, opening it.
+    frame(&mut form, Some(egui::Key::U), egui::Modifiers::ALT);
+    let (_, texts) = frame(&mut form, None, none);
+    assert!(has(&texts, "Host"), "{texts:?}");
+    // With the mouse: a click in the list picks, and the keyboard stays in
+    // the field.
+    form.fields[1].value.clear();
+    frame(&mut form, Some(egui::Key::H), egui::Modifiers::ALT);
+    frame(&mut form, None, none);
+    frame(&mut form, Some(egui::Key::ArrowDown), none);
+    frame(&mut form, None, none);
+    let mouse = |form: &mut crate::plugin_form::PluginForm, text: &str, events: Vec<egui::Event>| {
+        let output = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 900.0))), events, ..Default::default() },
+            |ui| assert!(form.show(ui.ctx(), &env)),
+        );
+        let row = output.shapes.iter().find_map(|s| if let egui::Shape::Text(t) = &s.shape { (t.galley.text() == text).then(|| t.pos + egui::vec2(4.0, 4.0)) } else { None });
+        output.drop_without_applying_deltas();
+        row
+    };
+    let at = mouse(&mut form, "ann@one", vec![]).expect("the list is open");
+    mouse(&mut form, "", vec![egui::Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        mouse(&mut form, "", vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: none }]);
+    }
+    // (The one picked is on the section's line now.)
+    assert!(mouse(&mut form, "bob@two", vec![]).is_none(), "closed");
+    mouse(&mut form, "", vec![egui::Event::Text(".net".into())]);
+    let values: Vec<&str> = form.fields.iter().map(|f| f.value.as_str()).collect();
+    assert_eq!(values, ["", "one.net", "ann"]);
+    let mut frame = |key| {
+        let mut open = false;
+        let events = vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: none }];
+        let output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| open = form.show(ui.ctx(), &env));
+        output.drop_without_applying_deltas();
+        open
+    };
+    assert!(!frame(egui::Key::Escape), "with no list open, Escape cancels");
 }
 
 #[test]

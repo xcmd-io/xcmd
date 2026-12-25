@@ -1071,7 +1071,8 @@ keycap; the keys are the same in every language. Tooltips show the keys
 they name as keycaps too. In Copy and Move, `Alt+T` is **To folder** and `Alt+N`
 the name there; in a question about a name clash, `Alt+D` checks **Do the
 same for the rest**; a plugin's form gives each field a letter of its own
-name. In Find files: `Alt+N` Names, `Alt+T` Containing, `Alt+X` Not
+name, and each section of it one that opens or closes it. (In a field with a ▾,
+`↓` lists what can be picked.) In Find files: `Alt+N` Names, `Alt+T` Containing, `Alt+X` Not
 containing, `Alt+O` Only the selected items, `Alt+F` Files, `Alt+D`
 Folders, `Alt+A` In archives, `Alt+L` In links, `Alt+V` Levels below,
 `Alt+S` Size and date (opening it, to at least), `Alt+M` Modified (and
@@ -1626,7 +1627,8 @@ folder history. F9 (or Alt+F1/F2) opens the places menu.
 Ctrl+Left/Right opens a folder in the indicated panel, and Ctrl+U swaps
 panels. Plugin forms
 support Tab, typing, Ctrl+A to clear a field, Enter to submit, Esc to cancel, and PageUp/PageDown to
-scroll. Ctrl+R refreshes; F10 or Ctrl+Q quits. Some terminals intercept
+scroll; Enter or Space opens and closes a section, and Ctrl+Down/Up goes
+through a field's suggestions. Ctrl+R refreshes; F10 or Ctrl+Q quits. Some terminals intercept
 function-key combinations.
 
 Each panel has its own tabs. Ctrl+T creates a tab at the current folder;

@@ -661,6 +661,7 @@ fn plugin_fixture() {
                 q: 1,
                 title: "Connect".into(),
                 message: "Sign in\nSSH host key: SHA256:fixture".into(),
+                sections: Vec::new(),
                 fields: vec![
                     FormField {
                         key: "username".into(),
@@ -668,6 +669,7 @@ fn plugin_fixture() {
                         value: String::new(),
                         secret: false,
                         required: true,
+                        ..Default::default()
                     },
                     FormField {
                         key: "password".into(),
@@ -675,6 +677,7 @@ fn plugin_fixture() {
                         value: String::new(),
                         secret: true,
                         required: true,
+                        ..Default::default()
                     },
                 ],
                 choices: vec![Choice::new("connect", "Connect")],

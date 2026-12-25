@@ -43,7 +43,7 @@ impl Drop for MasterDialog {
 }
 
 fn secret_field(key: &str, label: &str) -> FormField {
-    FormField { key: key.into(), label: label.into(), value: String::new(), secret: true, required: true }
+    FormField { key: key.into(), label: label.into(), value: String::new(), secret: true, required: true, ..Default::default() }
 }
 
 impl MasterDialog {
@@ -188,7 +188,7 @@ impl XcmdApp {
             ui.push_id("master-password", |ui| {
                 cancel = own_window && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
                 let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                let controls = crate::plugin_form::form_contents(ui, theme, own_window, title, &message, &mut dialog.fields, &choices);
+                let controls = crate::plugin_form::form_contents(ui, theme, own_window, title, &message, &mut [], &mut dialog.fields, &choices);
                 if first {
                     controls.fields.first().unwrap_or(&controls.buttons[0]).request_focus();
                 }

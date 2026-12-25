@@ -201,7 +201,7 @@ pub async fn ask_password(connection: &Connection, problem: Option<&str>, job: &
         .form(
             "Sign in to MariaDB / MySQL",
             message,
-            vec![FormField { key: "password".into(), label: "Password".into(), value: String::new(), secret: true, required: false }],
+            vec![FormField { key: "password".into(), label: "Password".into(), value: String::new(), secret: true, required: false, ..Default::default() }],
             vec![Choice::new("save", "Connect and save password"), Choice::new("connect", "Connect")],
         )
         .await?;

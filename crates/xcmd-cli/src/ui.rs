@@ -14,7 +14,7 @@ use xcmd_core::listing::LoadState;
 use xcmd_core::listing::{split_ext, Columns, Row};
 use xcmd_protocol::{ColumnType, Value};
 
-use crate::app::App;
+use crate::app::{App, FormRow};
 
 fn clean(text: &str) -> String {
     text.chars()
@@ -731,8 +731,15 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             .map(|line| line.chars().count().max(1).div_ceil(width as usize))
             .sum::<usize>()
             .max(1);
-        let height = (form.fields.len() as u16)
-            .saturating_mul(2)
+        let rows = form.rows();
+        let focused = rows.get(form.focus).copied();
+        // A field is its label and its value; the choices share a line.
+        let lines_of = |row: &FormRow| match row {
+            FormRow::Field(_) => 2,
+            FormRow::Section(_) => 1,
+            FormRow::Choice(_) => 0,
+        };
+        let height = (rows.iter().map(lines_of).sum::<usize>() as u16)
             .saturating_add(message_lines as u16)
             .saturating_add(7);
         let area = centered(frame.area(), 70, height);
@@ -748,11 +755,29 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             .map(|line| Line::raw(clean(line)))
             .collect();
         lines.push(Line::default());
-        for (index, field) in form.fields.iter().enumerate() {
+        for row in &rows {
+            let lit = Some(*row) == focused;
+            let field = match *row {
+                FormRow::Field(i) => &form.fields[i],
+                FormRow::Section(i) => {
+                    let section = &form.sections[i];
+                    let text = format!(
+                        "{} {}  {}",
+                        if section.open { "▾" } else { "▸" },
+                        clean(&section.label),
+                        clean(&section.summary_of(&form.fields))
+                    );
+                    let style = Style::default().fg(Color::White);
+                    lines.push(Line::styled(text, if lit { style.bg(Color::Blue) } else { style }));
+                    continue;
+                }
+                FormRow::Choice(_) => break,
+            };
             let label = format!(
-                "{}{}",
+                "{}{}{}",
                 clean(&field.label),
-                if field.required { " *" } else { "" }
+                if field.required { " *" } else { "" },
+                if field.suggestions.is_empty() { "" } else { "  (Ctrl+↓ ↑: suggestions)" }
             );
             lines.push(Line::styled(label, Style::default().fg(Color::Gray)));
             let value = if field.secret {
@@ -763,7 +788,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             lines.push(Line::styled(
                 format!(" {value} "),
                 Style::default()
-                    .bg(if index == form.focus {
+                    .bg(if lit {
                         Color::Blue
                     } else {
                         Color::DarkGray
@@ -780,7 +805,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 Span::styled(
                     format!(" {} ", clean(&choice.label)),
                     Style::default().fg(Color::White).bg(
-                        if form.focus == form.fields.len() + index {
+                        if focused == Some(FormRow::Choice(index)) {
                             Color::Blue
                         } else {
                             Color::DarkGray
@@ -800,11 +825,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         let focus_line =
             message_lines
                 .saturating_add(2)
-                .saturating_add(if form.focus < form.fields.len() {
-                    form.focus * 2 + 1
-                } else {
-                    form.fields.len() * 2 + 1
-                });
+                .saturating_add(rows[..form.focus.min(rows.len())].iter().map(lines_of).sum::<usize>() + 1);
         let automatic = focus_line.saturating_sub(inner.height.saturating_sub(1) as usize) as u16;
         let total_width: usize = lines.iter().map(|line| line.width().max(1)).sum();
         let max_scroll = total_width.min(u16::MAX as usize) as u16;

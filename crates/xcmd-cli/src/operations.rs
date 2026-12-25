@@ -84,6 +84,7 @@ fn field(key: &str, label: &str, value: String, required: bool) -> FormField {
         value,
         secret: false,
         required,
+        ..Default::default()
     }
 }
 
@@ -270,6 +271,7 @@ impl App {
             q: 0,
             title: title.into(),
             message,
+            sections: Vec::new(),
             fields,
             choices: vec![Choice::new("start", title), Choice::new("cancel", "Cancel")],
             focus: if matches!(action, FileAction::Delete { .. }) {

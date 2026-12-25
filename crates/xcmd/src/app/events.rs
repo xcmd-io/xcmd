@@ -31,10 +31,10 @@ impl XcmdApp {
                         self.unlock_asked(host.clone(), id, q, name);
                         continue;
                     }
-                    if let Response::Form { id, q, title, message, fields, choices } = r {
+                    if let Response::Form { id, q, title, message, sections, fields, choices } = r {
                         if !host.is_form_active(id, q) { continue; }
                         self.plugin_forms.retain(|f| !(Arc::ptr_eq(&f.host, &host) && f.target == id));
-                        self.plugin_forms.push(crate::plugin_form::PluginForm::new(host.clone(), id, q, title, message, fields, choices));
+                        self.plugin_forms.push(crate::plugin_form::PluginForm::new(host.clone(), id, q, title, message, sections, fields, choices));
                         continue;
                     }
                     if matches!(r, Response::Done { .. } | Response::Error { .. }) {

@@ -554,6 +554,7 @@ async fn unlock(
                     value: String::new(),
                     secret: true,
                     required: false,
+                    ..Default::default()
                 }],
                 vec![
                     Choice::new("save", "Unlock and save"),
@@ -596,6 +597,7 @@ async fn ask_password(
                 value: String::new(),
                 secret: true,
                 required: false,
+                ..Default::default()
             }],
             vec![Choice::new("connect", "Connect")],
         )
@@ -713,6 +715,7 @@ async fn keyboard_interactive<H: client::Handler>(
                             value: String::new(),
                             secret: !p.echo,
                             required: false,
+                            ..Default::default()
                         })
                         .collect();
                     let mut answer = job

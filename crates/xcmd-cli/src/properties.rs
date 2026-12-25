@@ -191,7 +191,7 @@ impl App {
                     (PropType::DateTime, _) => format!("{} (YYYY-MM-DD HH:MM)", d.label),
                     _ => d.label.clone(),
                 };
-                fields.push(FormField { key: d.key.clone(), label, value: text.clone(), secret: false, required: false });
+                fields.push(FormField { key: d.key.clone(), label, value: text.clone(), secret: false, required: false, ..Default::default() });
                 original.push((d.key.clone(), text));
                 decls.push(d.clone());
                 if let (PropType::Mode, Merged::Same(v)) = (&d.kind, merged) {
@@ -214,6 +214,7 @@ impl App {
                 value: "no".into(),
                 secret: false,
                 required: false,
+                ..Default::default()
             });
             original.push((INSIDE.into(), "no".into()));
         }
@@ -236,6 +237,7 @@ impl App {
             q: 0,
             title: "Properties".into(),
             message: lines.join("\n"),
+            sections: Vec::new(),
             fields,
             choices,
             focus: 0,
@@ -304,6 +306,7 @@ impl App {
             q: 0,
             title: "Change properties".into(),
             message: lines.join("\n"),
+            sections: Vec::new(),
             fields: Vec::new(),
             choices: vec![Choice::new("start", "Apply"), Choice::new("cancel", "Cancel")],
             focus: 1,

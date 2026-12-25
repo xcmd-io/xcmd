@@ -323,7 +323,7 @@ mod tests {
                 }) }),
                 Request::Read { id, .. } => emit(Response::Form {
                     id, q: 1, title: "Test".into(), message: String::new(),
-                    fields: vec![], choices: vec![Choice::new("ok", "OK")],
+                    sections: Vec::new(), fields: vec![], choices: vec![Choice::new("ok", "OK")],
                 }),
                 Request::FormAnswer { target, .. } if mode != "stall" => {
                     emit(Response::Data { id: target, size: 4, revision: "revision".into(), data: "ZGF0YQ==".into() });

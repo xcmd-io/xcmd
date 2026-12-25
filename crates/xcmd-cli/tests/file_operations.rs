@@ -241,6 +241,7 @@ fn remote_fixture() {
                         q: 1,
                         title: "Remote authentication".into(),
                         message: "Continue transfer?".into(),
+                        sections: Vec::new(),
                         fields: Vec::new(),
                         choices: vec![Choice::new("continue", "Continue")],
                     }]);

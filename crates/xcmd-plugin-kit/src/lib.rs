@@ -21,7 +21,7 @@ use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, watch};
-use xcmd_protocol::{ask, code, Choice, FormField, ItemInfo, PluginInfo, Request, Response, UploadProgress};
+use xcmd_protocol::{ask, code, Choice, FormField, FormSection, ItemInfo, PluginInfo, Request, Response, UploadProgress};
 
 pub type Result<T> = std::result::Result<T, Failure>;
 
@@ -202,9 +202,21 @@ impl Job {
     /// Shows a form and waits for the answer. Cancelling the form (or the
     /// request) is `Err(cancelled)`.
     pub async fn form(&mut self, title: &str, message: String, fields: Vec<FormField>, choices: Vec<Choice>) -> Result<Answer> {
+        self.form_with(title, message, Vec::new(), fields, choices).await
+    }
+
+    /// [`Job::form`] with `sections` that some of its fields are in.
+    pub async fn form_with(
+        &mut self,
+        title: &str,
+        message: String,
+        sections: Vec<FormSection>,
+        fields: Vec<FormField>,
+        choices: Vec<Choice>,
+    ) -> Result<Answer> {
         self.check()?;
         self.q += 1;
-        send(Response::Form { id: self.id, q: self.q, title: title.into(), message, fields, choices });
+        send(Response::Form { id: self.id, q: self.q, title: title.into(), message, sections, fields, choices });
         loop {
             tokio::select! {
                 _ = self.cancelled.changed() => return Err(Failure::cancelled()),
@@ -262,7 +274,7 @@ impl JobHandle {
 
 /// A required text field of a form.
 pub fn field(key: &str, label: &str, value: &str) -> FormField {
-    FormField { key: key.into(), label: label.into(), value: value.into(), secret: false, required: true }
+    FormField { key: key.into(), label: label.into(), value: value.into(), secret: false, required: true, ..Default::default() }
 }
 
 /// Where [`send`] writes in tests (see [`capture`]); stdout otherwise.

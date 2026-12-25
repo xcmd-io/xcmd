@@ -421,14 +421,111 @@ impl Choice {
     }
 }
 
+/// A form's `sections` (none if absent).
+fn parse_sections(v: Option<&Json>) -> Result<Vec<FormSection>, &'static str> {
+    let Some(v) = v else { return Ok(Vec::new()) };
+    let mut keys = HashSet::new();
+    v.as_array().ok_or("invalid \"sections\"")?.iter().map(|section| {
+        section.as_object().ok_or("invalid form section")?;
+        let key = section.get("key").and_then(Json::as_str).filter(|s| !s.is_empty()).ok_or("invalid section key")?;
+        if !keys.insert(key.to_owned()) { return Err("duplicate section key"); }
+        let label = section.get("label").and_then(Json::as_str).ok_or("invalid section label")?;
+        let text = |name| match section.get(name) {
+            None => Ok(String::new()),
+            Some(v) => v.as_str().map(str::to_owned).ok_or("invalid section text"),
+        };
+        let open = match section.get("open") {
+            None => false,
+            Some(v) => v.as_bool().ok_or("invalid section flag")?,
+        };
+        Ok(FormSection { key: key.into(), label: label.into(), open, summary: text("summary")?, empty: text("empty")? })
+    }).collect()
+}
+
+/// A form field's `suggestions` (none if absent).
+fn parse_suggestions(v: Option<&Json>) -> Result<Vec<Suggestion>, &'static str> {
+    let Some(v) = v else { return Ok(Vec::new()) };
+    v.as_array().ok_or("invalid field suggestions")?.iter().map(|suggestion| {
+        let label = suggestion.get("label").and_then(Json::as_str).ok_or("invalid suggestion label")?;
+        let values = suggestion.get("values").and_then(Json::as_object).ok_or("invalid suggestion values")?;
+        let values = values.iter()
+            .map(|(k, v)| Ok((k.to_owned(), v.as_str().ok_or("invalid suggestion value")?.to_owned())))
+            .collect::<Result<_, &str>>()?;
+        Ok(Suggestion { label: label.into(), values })
+    }).collect()
+}
+
 /// One editable field in a plugin form.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FormField {
     pub key: String,
     pub label: String,
     pub value: String,
     pub secret: bool,
     pub required: bool,
+    /// The [`FormSection`] it is in, by its key. Then it can't be
+    /// `required`: it may be out of sight.
+    pub section: Option<String>,
+    /// Values to pick from; anything else can still be typed.
+    pub suggestions: Vec<Suggestion>,
+}
+
+/// Something to pick for a [`FormField`]: it fills in the form's fields
+/// it has `values` for (by key).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Suggestion {
+    pub label: String,
+    pub values: BTreeMap<String, String>,
+}
+
+impl Suggestion {
+    pub fn fill(&self, fields: &mut [FormField]) {
+        for field in fields {
+            if let Some(value) = self.values.get(&field.key) {
+                field.value.clone_from(value);
+            }
+        }
+    }
+}
+
+/// Fields of a plugin form shown under a line that opens and closes them,
+/// after the fields that are in no section.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FormSection {
+    pub key: String,
+    pub label: String,
+    /// Shown open at first.
+    pub open: bool,
+    /// What is set there, on its line: text with fields' keys in braces
+    /// (`{user}@{host}`).
+    pub summary: String,
+    /// Its line's text instead while a field `summary` names is empty.
+    pub empty: String,
+}
+
+impl FormSection {
+    /// [`FormSection::summary`] with the values `fields` have now.
+    pub fn summary_of(&self, fields: &[FormField]) -> String {
+        let mut out = String::new();
+        let mut rest = self.summary.as_str();
+        while let Some((before, key, after)) = placeholder(rest) {
+            out.push_str(before);
+            let value = fields.iter().find(|f| f.key == key && !f.secret).map_or("", |f| f.value.trim());
+            if value.is_empty() {
+                return self.empty.clone();
+            }
+            out.push_str(value);
+            rest = after;
+        }
+        out + rest
+    }
+}
+
+/// The first `{key}` in `text`, with what is before and after it.
+fn placeholder(text: &str) -> Option<(&str, &str, &str)> {
+    let (before, rest) = text.split_once('{')?;
+    let (key, after) = rest.split_once('}')?;
+    Some((before, key, after))
 }
 
 // ---------------------------------------------------------------------------
@@ -2287,7 +2384,7 @@ pub enum Response {
         dst: Option<ItemInfo>,
     },
     /// A request-scoped form, possibly without fields for a confirmation.
-    Form { id: u64, q: u64, title: String, message: String, fields: Vec<FormField>, choices: Vec<Choice> },
+    Form { id: u64, q: u64, title: String, message: String, sections: Vec<FormSection>, fields: Vec<FormField>, choices: Vec<Choice> },
     /// `{"id":20,"type":"unlock","q":3}` — inside request `id`: the plugin
     /// needs the key of the saved passwords, kept in files by portable xcmd
     /// (`XCMD_SECRETS=file`). xcmd asks for its master password if it
@@ -2584,11 +2681,26 @@ impl Response {
                 o.str("type", "unlock");
                 o.int("q", *q as i64);
             }
-            Response::Form { q, title, message, fields, choices, .. } => {
+            Response::Form { q, title, message, sections, fields, choices, .. } => {
                 o.str("type", "form");
                 o.int("q", *q as i64);
                 o.str("title", title);
                 o.str("message", message);
+                if !sections.is_empty() {
+                    let out = o.key("sections");
+                    out.push('[');
+                    for (i, section) in sections.iter().enumerate() {
+                        if i != 0 { out.push(','); }
+                        let mut s = ObjWriter::new(String::new());
+                        s.str("key", &section.key);
+                        s.str("label", &section.label);
+                        s.raw("open", if section.open { "true" } else { "false" });
+                        s.str("summary", &section.summary);
+                        s.str("empty", &section.empty);
+                        out.push_str(&s.finish());
+                    }
+                    out.push(']');
+                }
                 let out = o.key("fields");
                 out.push('[');
                 for (i, field) in fields.iter().enumerate() {
@@ -2599,6 +2711,25 @@ impl Response {
                     f.str("value", &field.value);
                     f.raw("secret", if field.secret { "true" } else { "false" });
                     f.raw("required", if field.required { "true" } else { "false" });
+                    if let Some(section) = &field.section {
+                        f.str("section", section);
+                    }
+                    if !field.suggestions.is_empty() {
+                        let out = f.key("suggestions");
+                        out.push('[');
+                        for (i, suggestion) in field.suggestions.iter().enumerate() {
+                            if i != 0 { out.push(','); }
+                            let mut s = ObjWriter::new(String::new());
+                            s.str("label", &suggestion.label);
+                            let mut values = ObjWriter::new(String::new());
+                            for (key, value) in &suggestion.values {
+                                values.str(key, value);
+                            }
+                            s.raw("values", &values.finish());
+                            out.push_str(&s.finish());
+                        }
+                        out.push(']');
+                    }
                     out.push_str(&f.finish());
                 }
                 out.push(']');
@@ -2874,6 +3005,7 @@ impl Response {
                 dst: ItemInfo::from_json(v.get("dst")),
             },
             "form" => {
+                let sections = parse_sections(v.get("sections"))?;
                 let mut keys = HashSet::new();
                 let fields = v.get("fields").and_then(Json::as_array).ok_or("invalid \"fields\"")?
                     .iter().map(|field| {
@@ -2889,8 +3021,31 @@ impl Response {
                             None => Ok(false),
                             Some(v) => v.as_bool().ok_or("invalid field flag"),
                         };
-                        Ok(FormField { key: key.into(), label: label.into(), value: value.into(), secret: flag("secret")?, required: flag("required")? })
+                        let required = flag("required")?;
+                        let section = match field.get("section") {
+                            None => None,
+                            Some(v) => {
+                                let key = v.as_str().ok_or("invalid field section")?;
+                                if !sections.iter().any(|s| s.key == key) { return Err("unknown field section"); }
+                                if required { return Err("a field in a section can't be required"); }
+                                Some(key.to_owned())
+                            }
+                        };
+                        let suggestions = parse_suggestions(field.get("suggestions"))?;
+                        Ok(FormField { key: key.into(), label: label.into(), value: value.into(), secret: flag("secret")?, required, section, suggestions })
                     }).collect::<Result<Vec<_>, &str>>()?;
+                // Neither a suggestion nor a summary has to do with secrets.
+                let plain = |key: &str| fields.iter().any(|f| f.key == key && !f.secret);
+                if !fields.iter().flat_map(|f| &f.suggestions).flat_map(|s| s.values.keys()).all(|k| plain(k)) {
+                    return Err("a suggestion is for an unknown or secret field".into());
+                }
+                for section in &sections {
+                    let mut rest = section.summary.as_str();
+                    while let Some((_, key, after)) = placeholder(rest) {
+                        if !plain(key) { return Err("a summary names an unknown or secret field".into()); }
+                        rest = after;
+                    }
+                }
                 let mut keys = HashSet::new();
                 let choices = v.get("choices").and_then(Json::as_array).ok_or("invalid \"choices\"")?
                     .iter().map(|choice| {
@@ -2906,7 +3061,7 @@ impl Response {
                     q: v.get("q").and_then(Json::as_u64).ok_or("missing \"q\"")?,
                     title: s("title").ok_or("missing \"title\"")?,
                     message: s("message").ok_or("missing \"message\"")?,
-                    fields, choices,
+                    sections, fields, choices,
                 }
             },
             "unlock" => Response::Unlock { id, q: v.get("q").and_then(Json::as_u64).ok_or("missing \"q\"")? },
@@ -3068,7 +3223,7 @@ mod tests {
     fn forms_round_trip_and_default_optional_values() {
         let form = Response::Form {
             id: 8, q: 2, title: "Connect".into(), message: "Credentials".into(),
-            fields: vec![FormField { key: "password".into(), label: "Password".into(), value: "x\"y".into(), secret: true, required: true }],
+            sections: Vec::new(), fields: vec![FormField { key: "password".into(), label: "Password".into(), value: "x\"y".into(), secret: true, required: true, ..Default::default() }],
             choices: vec![Choice::new("ok", "Connect")],
         };
         assert_eq!(Response::from_line(&form.to_line()).unwrap(), form);
@@ -3080,6 +3235,43 @@ mod tests {
         assert!(!fields[0].secret && !fields[0].required);
         assert!(matches!(Request::from_line(r#"{"id":2,"op":"form_answer","target":1,"q":1,"choice":"ok"}"#), Ok(Request::FormAnswer { values, .. }) if values.is_empty()));
         assert!(Response::from_line(r#"{"id":1,"type":"form","q":1,"title":"Confirm","message":"","fields":[],"choices":[{"key":"ok","label":"OK"}]}"#).is_ok());
+    }
+
+    #[test]
+    fn forms_have_sections_and_suggestions() {
+        let field = |key: &str, section: Option<&str>| FormField { key: key.into(), label: key.into(), section: section.map(Into::into), ..Default::default() };
+        let known = Suggestion { label: "alice@bastion".into(), values: BTreeMap::from([("host".into(), "bastion".into()), ("user".into(), "alice".into())]) };
+        let ssh = FormSection { key: "ssh".into(), label: "SSH tunnel".into(), open: false, summary: "{user}@{host}".into(), empty: "none".into() };
+        let form = Response::Form {
+            id: 8, q: 2, title: "New connection".into(), message: String::new(),
+            sections: vec![ssh.clone()],
+            fields: vec![field("server", None), FormField { suggestions: vec![known.clone()], ..field("host", Some("ssh")) }, field("user", Some("ssh"))],
+            choices: vec![Choice::new("save", "Save")],
+        };
+        assert_eq!(Response::from_line(&form.to_line()).unwrap(), form);
+        let Response::Form { mut fields, .. } = form else { unreachable!() };
+        assert_eq!(ssh.summary_of(&fields), "none");
+        known.fill(&mut fields);
+        assert_eq!(ssh.summary_of(&fields), "alice@bastion");
+        assert_eq!(fields[0].value, "", "only the fields it has values for");
+
+        let line = |sections: &str, field: &str| format!(
+            r#"{{"id":1,"type":"form","q":1,"title":"T","message":"","sections":[{sections}],"fields":[{{"key":"p","label":"P","secret":true}},{field}],"choices":[{{"key":"ok","label":"OK"}}]}}"#
+        );
+        let section = r#"{"key":"s","label":"S"}"#;
+        assert!(Response::from_line(&line(section, r#"{"key":"x","label":"X","section":"s"}"#)).is_ok());
+        for (sections, field) in [
+            (section, r#"{"key":"x","label":"X","section":"other"}"#),
+            (section, r#"{"key":"x","label":"X","section":"s","required":true}"#),
+            (r#"{"key":"s","label":"S"},{"key":"s","label":"T"}"#, r#"{"key":"x","label":"X"}"#),
+            (r#"{"key":"s","label":"S","summary":"{p}"}"#, r#"{"key":"x","label":"X"}"#),
+            (r#"{"key":"s","label":"S","summary":"{gone}"}"#, r#"{"key":"x","label":"X"}"#),
+            (section, r#"{"key":"x","label":"X","suggestions":[{"label":"L","values":{"p":"v"}}]}"#),
+            (section, r#"{"key":"x","label":"X","suggestions":[{"label":"L","values":{"gone":"v"}}]}"#),
+            (section, r#"{"key":"x","label":"X","suggestions":[{"values":{"x":"v"}}]}"#),
+        ] {
+            assert!(Response::from_line(&line(sections, field)).is_err(), "{sections} {field}");
+        }
     }
 
     #[test]

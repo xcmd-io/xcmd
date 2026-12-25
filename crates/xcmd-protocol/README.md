@@ -1200,6 +1200,35 @@ are strings keyed by field key; missing `values` means an empty object.
 `cancel` for its target; the original request eventually ends with `done` or
 `error`. Plugins must not log secrets.
 
+Settings most people leave alone can go in **sections**: lines that open and
+close the fields under them, after the fields in no section. A field can also
+have **suggestions** to pick from:
+
+```json
+{"id":20,"type":"form","q":1,"title":"New connection","message":"",
+ "sections":[{"key":"ssh","label":"SSH tunnel","open":false,
+              "summary":"{ssh_user}@{ssh_host}","empty":"none"}],
+ "fields":[{"key":"server","label":"Server","required":true},
+           {"key":"ssh_host","label":"Host","section":"ssh",
+            "suggestions":[{"label":"alice@bastion.example.com",
+                            "values":{"ssh_host":"bastion.example.com","ssh_user":"alice"}}]},
+           {"key":"ssh_user","label":"Username","section":"ssh"}],
+ "choices":[{"key":"save","label":"Save"}]}
+```
+
+| member | meaning |
+|---|---|
+| `sections[].key`, `label` | Unique, and what its line says |
+| `sections[].open` | Shown open at first (default false). Open one that needs something corrected |
+| `sections[].summary` | What is set there, on its line, kept up to date: text with field keys in braces |
+| `sections[].empty` | Shown instead while a field `summary` names is empty |
+| `fields[].section` | The section the field is in |
+| `fields[].suggestions` | What can be picked. Picking one fills in the fields in its `values`; anything else can still be typed |
+
+A field in a section can't be `required`, since it may be out of sight: check
+it yourself and ask again. Summaries and suggestions can't name `secret`
+fields. The answer has the values of all fields, those in closed sections too.
+
 ### Saved passwords (`unlock`)
 
 Portable xcmd keeps saved passwords in its folder, encrypted with a key that
