@@ -4,6 +4,9 @@ use keyring::credential::{CredentialApi, CredentialBuilderApi};
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
+
+use xcmd_protocol::Choice;
 
 use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session as SshSession};
 use russh::{Channel, ChannelId};
@@ -1662,7 +1665,7 @@ fn live_key_and_agent_authentication() {
             Ok(())
         })
         .unwrap();
-        assert_eq!(connections::agent_path().unwrap().as_deref(), Some(agent_path.as_str()));
+        assert_eq!(xcmd_plugin_kit::ssh::agent_path().unwrap().as_deref(), Some(agent_path.as_str()));
 
         let host = PrivateKey::random(rng, Algorithm::Ed25519).unwrap();
         let host_key = host.public_key().fingerprint(HashAlg::Sha256).to_string();
@@ -1741,12 +1744,12 @@ fn live_key_and_agent_authentication() {
         connect("c", &work, &mut job).await.unwrap();
         assert_eq!(job.asked(), 0);
         // …and saved for the next one.
-        crate::auth::forget_unlocked_keys();
+        xcmd_plugin_kit::ssh::forget_unlocked_keys();
         let mut job = answering(&[]);
         connect("c", &work, &mut job).await.unwrap();
         assert_eq!(job.asked(), 0);
         // Cancelling the passphrase form cancels connecting.
-        crate::auth::forget_unlocked_keys();
+        xcmd_plugin_kit::ssh::forget_unlocked_keys();
         let other = PrivateKey::random(rng, Algorithm::Ed25519).unwrap().encrypt(rng, "x").unwrap();
         write_key(&home.join("keys/other"), &openssh(&other));
         let error = connect(

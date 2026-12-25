@@ -22,11 +22,14 @@ webpki-roots = { version = "1", optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 sha2 = { version = "0.10", optional = true }
 unicode-width = { version = "0.2", optional = true }
+# `ssh`: SSH servers and logging in to them.
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa"], optional = true }
 
 [features]
 server = ["dep:tempfile", "dep:base64"]
 # `sql`: the SQL plugins' console and grid.
 sql = ["dep:base64", "dep:unicode-width"]
+ssh = ["dep:russh", "tokio/net"]
 tls = ["dep:rustls", "dep:webpki-roots", "dep:rustls-native-certs", "dep:sha2"]
 
 [target.'cfg(windows)'.dependencies]

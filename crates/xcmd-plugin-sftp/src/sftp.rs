@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use base64::Engine;
 use russh::client;
@@ -11,9 +10,10 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::Mutex as AsyncMutex;
+use xcmd_plugin_kit::ssh::{self, network, TIMEOUT};
 use xcmd_protocol::{
-    code, group, op, Choice, ColumnDef, ColumnType, Entry, ItemInfo, Kind, NameRules, PluginInfo, PropChange, PropDecl, PropItem,
+    code, group, op, ColumnDef, ColumnType, Entry, ItemInfo, Kind, NameRules, PluginInfo, PropChange, PropDecl, PropItem,
     PropType, PropValue, Request, Response, Root, UploadProgress, Value, MAX_READ_BYTES, MAX_WRITE_BYTES, PROTOCOL_VERSION,
 };
 
@@ -23,7 +23,6 @@ use crate::connections::{self, Connection};
 const NEW_CONNECTION: &str = "new-connection";
 use crate::{send, Copying, Failure, Job, Result};
 
-pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 pub type Writes = Mutex<HashMap<u64, StagedWrite>>;
 
 pub fn info() -> PluginInfo {
@@ -97,62 +96,8 @@ impl From<russh_sftp::client::error::Error> for Failure {
     }
 }
 
-pub(crate) async fn network<T>(
-    future: impl std::future::Future<Output = std::result::Result<T, russh::Error>>,
-) -> Result<T> {
-    tokio::time::timeout(TIMEOUT, future)
-        .await
-        .map_err(|_| Failure::new("connection", "SSH operation timed out"))?
-        .map_err(|error| Failure::new("connection", error.to_string()))
-}
-
-struct ServerKey {
-    keys: mpsc::UnboundedSender<(String, oneshot::Sender<bool>)>,
-    accepted: Option<String>,
-    /// Set once the server says it is OpenSSH.
-    openssh: Arc<AtomicBool>,
-}
-
-impl client::Handler for ServerKey {
-    type Error = russh::Error;
-
-    async fn kex_done(
-        &mut self,
-        _: Option<&[u8]>,
-        _: &russh::Names,
-        session: &mut client::Session,
-    ) -> std::result::Result<(), Self::Error> {
-        let id = String::from_utf8_lossy(session.remote_sshid()).into_owned();
-        self.openssh.store(id.contains("OpenSSH"), Ordering::Relaxed);
-        Ok(())
-    }
-
-    async fn check_server_key(
-        &mut self,
-        key: &russh::keys::PublicKeyOrCertificate,
-    ) -> std::result::Result<bool, Self::Error> {
-        let fingerprint = key
-            .public_key()
-            .fingerprint(russh::keys::HashAlg::Sha256)
-            .to_string();
-        // Re-keying must not replace the key approved at initial connection.
-        if let Some(accepted) = &self.accepted {
-            return Ok(accepted == &fingerprint);
-        }
-        let (reply, receiver) = oneshot::channel();
-        if self.keys.send((fingerprint.clone(), reply)).is_err() {
-            return Ok(false);
-        }
-        let accepted = receiver.await.unwrap_or(false);
-        if accepted {
-            self.accepted = Some(fingerprint);
-        }
-        Ok(accepted)
-    }
-}
-
 struct Session {
-    ssh: client::Handle<ServerKey>,
+    ssh: client::Handle<ssh::ServerKey>,
     sftp: SftpSession,
     connection: Connection,
     /// The server is OpenSSH (see [`make_link`]).
@@ -202,67 +147,18 @@ impl Clients {
 }
 
 async fn connect(name: &str, connection: &Connection, job: &mut Job) -> Result<Session> {
-    job.check()?;
-    let stream = tokio::time::timeout(
-        TIMEOUT,
-        tokio::net::TcpStream::connect((connection.host.as_str(), connection.port)),
-    )
-    .await
-    .map_err(|_| Failure::new("connection", "SFTP connection timed out"))??;
-    let (keys, mut receiver) = mpsc::unbounded_channel();
-    let config = client::Config {
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_max: 3,
-        ..Default::default()
+    let ssh::Client {
+        handle: ssh,
+        host_key,
+        openssh,
+    } = ssh::connect(&connection.server(), job, |fingerprint| {
+        Ok(connections::trust(name, connection, fingerprint)?)
+    })
+    .await?;
+    let trusted = Connection {
+        host_key: Some(host_key),
+        ..connection.clone()
     };
-    let openssh = Arc::new(AtomicBool::new(false));
-    let handshake = client::connect_stream(
-        Arc::new(config),
-        stream,
-        ServerKey {
-            keys,
-            accepted: None,
-            openssh: openssh.clone(),
-        },
-    );
-    tokio::pin!(handshake);
-    let mut trusted = connection.clone();
-    let mut deadline = tokio::time::Instant::now() + TIMEOUT;
-    let mut ssh = loop {
-        tokio::select! {
-            result = &mut handshake => break result.map_err(|error| Failure::new("connection", error.to_string()))?,
-            Some((fingerprint, reply)) = receiver.recv() => {
-                match &connection.host_key {
-                    Some(expected) if *expected != fingerprint => {
-                        let _ = reply.send(false);
-                        return Err(Failure::new("host_key_changed", format!(
-                            "SSH host key changed for {}. Expected {expected}, received {fingerprint}. No credentials were sent. Verify the change independently before updating the saved host key.",
-                            connection.credential_id(),
-                        )));
-                    }
-                    Some(_) => {}
-                    None => {
-                        let answer = job.form(
-                            "Verify SFTP server",
-                            format!("{}\nSSH host key: {fingerprint}\nVerify this fingerprint with the server administrator before trusting it.", connection.credential_id()),
-                            Vec::new(), vec![Choice::new("trust", "Trust and connect")],
-                        ).await?;
-                        if answer.choice != "trust" {
-                            return Err(Failure::new(code::CANCELLED, "Cancelled"));
-                        }
-                        connections::trust(name, connection, &fingerprint)?;
-                        trusted.host_key = Some(fingerprint);
-                    }
-                }
-                let _ = reply.send(true);
-                deadline = tokio::time::Instant::now() + TIMEOUT;
-            }
-            _ = job.cancelled() => return Err(Failure::new(code::CANCELLED, "Cancelled")),
-            _ = tokio::time::sleep_until(deadline) => return Err(Failure::new("connection", "SSH handshake timed out")),
-        }
-    };
-    crate::auth::authenticate(&mut ssh, &trusted, job).await?;
-    job.check()?;
     let channel = network(ssh.channel_open_session()).await?;
     network(channel.request_subsystem(true, "sftp")).await?;
     let sftp = SftpSession::new(channel.into_stream()).await?;
@@ -2030,7 +1926,7 @@ async fn shell(path: &str, cols: u16, rows: u16, clients: &Clients, job: &mut Jo
     }.await;
     if let Err(error) = network(channel.close()).await {
         if result.is_ok() {
-            return Err(error);
+            return Err(error.into());
         }
         eprintln!("xcmd-plugin-sftp: shell cleanup failed: {}", error.message);
     }

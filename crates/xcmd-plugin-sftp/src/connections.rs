@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use xcmd_plugin_kit::credentials::Secret;
-use zeroize::Zeroizing;
+use xcmd_plugin_kit::ssh;
 
 use crate::{code, Choice, Failure, FormField, Job, Result};
 
@@ -71,17 +71,25 @@ impl Connection {
     }
 
     pub fn credential_id(&self) -> String {
-        format!(
-            "{}@{}:{}",
-            self.username,
-            self.host.to_lowercase(),
-            self.port
-        )
+        ssh::account(&self.username, &self.host, self.port)
     }
 
     /// Its saved password: one per account, shared by connections to it.
     pub fn secret(&self) -> Secret {
-        Secret::new("xcmd.sftp", self.credential_id())
+        ssh::password(&self.credential_id())
+    }
+
+    /// The server, as the kit connects to it.
+    pub fn server(&self) -> ssh::Server {
+        ssh::Server {
+            service: "SFTP",
+            host: self.host.clone(),
+            port: self.port,
+            username: self.username.clone(),
+            host_key: self.host_key.clone(),
+            identity_file: self.identity_file.clone(),
+            agent: self.uses_agent(),
+        }
     }
 }
 
@@ -119,20 +127,6 @@ pub fn load() -> Result<BTreeMap<String, Connection>> {
 pub fn names() -> Result<Vec<String>> {
     let names = load()?.into_keys().collect();
     Ok(ordered(names, &saved_order()?))
-}
-
-/// `[plugin.sftp] agent_path`: where the SSH agent is, when it isn't
-/// where it usually is (a Unix socket, a Windows pipe, or `pageant`).
-pub fn agent_path() -> Result<Option<String>> {
-    let config = xcmd_core::config::load()?;
-    Ok(config
-        .get("plugin")
-        .and_then(|p| p.get("sftp"))
-        .and_then(|s| s.get("agent_path"))
-        .and_then(toml::Value::as_str)
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned))
 }
 
 fn saved_order() -> Result<Vec<String>> {
@@ -431,69 +425,6 @@ A password is requested only if the server needs one, and saved only in the OS c
             Err(error) => message = error.message,
         }
     }
-}
-
-pub async fn ask_password(
-    connection: &Connection,
-    message: &str,
-    job: &mut Job,
-) -> Result<Zeroizing<String>> {
-    let mut answer = job
-        .form(
-            "SFTP authentication",
-            format!("{}\n{message}", connection.credential_id()),
-            vec![FormField {
-                key: "password".into(),
-                label: "Password".into(),
-                value: String::new(),
-                secret: true,
-                required: false,
-            }],
-            vec![Choice::new("connect", "Connect")],
-        )
-        .await?;
-    if answer.choice != "connect" {
-        return Err(Failure::new(code::CANCELLED, "Cancelled"));
-    }
-    let password = answer
-        .values
-        .remove("password")
-        .ok_or_else(|| Failure::new(code::INVALID_NAME, "Password field is missing"))?;
-    Ok(Zeroizing::new(password))
-}
-
-/// A key's passphrase is the key's, not an account's: one entry per key,
-/// named by its public key's SHA-256 fingerprint (or, for a key whose
-/// public half can't be read without the passphrase, by its path).
-pub fn key_secret(key_id: &str) -> Secret {
-    Secret::new("xcmd.sftp.key", key_id)
-}
-
-/// Saves a passphrase that just unlocked its key. If the credential store
-/// refuses, asks whether to go on without saving, as for passwords.
-pub async fn save_key_passphrase_or_confirm(
-    key_id: &str,
-    passphrase: &str,
-    job: &mut Job,
-) -> Result<()> {
-    let refused = "The key is unlocked, but the OS credential store could not save its passphrase";
-    if let Err(error) = key_secret(key_id).set_or(passphrase, refused, job).await {
-        let answer = job
-            .form(
-                "Passphrase could not be saved",
-                format!(
-                    "{key_id}\n{}\n\nContinue with the unlocked key without saving the passphrase? You will be asked for it again after xcmd restarts. No passphrase will be written to a file.",
-                    error.message,
-                ),
-                Vec::new(),
-                vec![Choice::new("continue", "Continue without saving")],
-            )
-            .await?;
-        if answer.choice != "continue" {
-            return Err(Failure::new(code::CANCELLED, "Cancelled"));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -9681,6 +9681,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "keyring",
+ "russh",
  "rustls 0.23.46",
  "rustls-native-certs",
  "serde",

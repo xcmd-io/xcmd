@@ -1,8 +1,8 @@
 //! What Cross Commander's network plugins (SFTP, SQL Server) share: the
 //! request loop on stdin/stdout ([`run`]), a running request with its forms
 //! and cancellation ([`Job`]), saved connections in `xcmd.toml`
-//! ([`connections`]) and passwords in the OS credential store
-//! ([`credentials`]).
+//! ([`connections`]), passwords in the OS credential store
+//! ([`credentials`]), and SSH servers (`ssh`).
 
 pub mod connections;
 pub mod credentials;
@@ -10,6 +10,8 @@ pub mod credentials;
 pub mod server;
 #[cfg(feature = "sql")]
 pub mod sql;
+#[cfg(feature = "ssh")]
+pub mod ssh;
 #[cfg(feature = "tls")]
 pub mod tls;
 

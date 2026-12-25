@@ -7,11 +7,27 @@ use std::time::Duration;
 
 use russh::keys::agent::client::{AgentClient, AgentStream};
 
+use crate::Result;
+
 pub type Agent = AgentClient<Box<dyn AgentStream + Send + Unpin + 'static>>;
 
 /// How long finding and asking the agent may take before it counts as
 /// not running.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `[plugin.sftp] agent_path`: where the SSH agent is, when it isn't
+/// where it usually is (a Unix socket, a Windows pipe, or `pageant`).
+pub fn path() -> Result<Option<String>> {
+    let config = xcmd_core::config::load()?;
+    Ok(config
+        .get("plugin")
+        .and_then(|p| p.get("sftp"))
+        .and_then(|s| s.get("agent_path"))
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned))
+}
 
 /// The first agent that answers, and what to call it in messages.
 pub async fn connect(path: Option<String>) -> Option<(Agent, &'static str)> {

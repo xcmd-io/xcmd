@@ -12,9 +12,11 @@ use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
 use russh::{MethodKind, MethodSet};
 use zeroize::Zeroizing;
 
-use crate::connections::{self, Connection};
-use crate::sftp::{network, TIMEOUT};
-use crate::{agent, code, Choice, Failure, FormField, Job, Result};
+use xcmd_protocol::{code, Choice, FormField};
+
+use super::{agent, network, Server, TIMEOUT};
+use crate::credentials::Secret;
+use crate::{Failure, Job, Result};
 
 /// At most this many of the agent's keys are offered, so a full agent
 /// doesn't use up the server's `MaxAuthTries`.
@@ -43,10 +45,10 @@ fn step(result: AuthResult) -> Step {
 
 pub async fn authenticate<H: client::Handler>(
     ssh: &mut client::Handle<H>,
-    connection: &Connection,
+    server: &Server,
     job: &mut Job,
 ) -> Result<()> {
-    let mut methods = match network(ssh.authenticate_none(&connection.username)).await? {
+    let mut methods = match network(ssh.authenticate_none(&server.username)).await? {
         AuthResult::Success => return Ok(()),
         AuthResult::Failure {
             remaining_methods, ..
@@ -66,23 +68,23 @@ pub async fn authenticate<H: client::Handler>(
         .into_iter()
         .find(|m| methods.contains(m) && !used.contains(m));
         let Some(method) = next else {
-            return Err(failed(connection, &tried, &methods));
+            return Err(failed(server, &tried, &methods));
         };
         used.push(method);
         let outcome = match method {
-            MethodKind::PublicKey => publickey(ssh, connection, job, &mut tried).await?,
+            MethodKind::PublicKey => publickey(ssh, server, job, &mut tried).await?,
             MethodKind::Password => {
-                password(ssh, connection, job, &mut pending_password, &mut tried).await?
+                password(ssh, server, job, &mut pending_password, &mut tried).await?
             }
             _ => {
-                keyboard_interactive(ssh, connection, job, &mut pending_password, &mut tried)
+                keyboard_interactive(ssh, server, job, &mut pending_password, &mut tried)
                     .await?
             }
         };
         match outcome {
             Step::Success => {
                 if let Some(password) = pending_password {
-                    connection.secret().set_or_confirm(&password, job).await?;
+                    server.secret().set_or_confirm(&password, job).await?;
                 }
                 return Ok(());
             }
@@ -90,7 +92,7 @@ pub async fn authenticate<H: client::Handler>(
             // A password or answers the server refused end it (as before):
             // asking again for another method would only repeat them.
             Step::Failed if method != MethodKind::PublicKey => {
-                return Err(failed(connection, &tried, &methods));
+                return Err(failed(server, &tried, &methods));
             }
             Step::Failed => {}
         }
@@ -99,7 +101,7 @@ pub async fn authenticate<H: client::Handler>(
 
 /// "Authentication failed", saying what was tried and what the server
 /// would take.
-fn failed(connection: &Connection, tried: &[String], methods: &MethodSet) -> Failure {
+fn failed(server: &Server, tried: &[String], methods: &MethodSet) -> Failure {
     let accepts = methods
         .iter()
         .map(<&str>::from)
@@ -115,8 +117,9 @@ fn failed(connection: &Connection, tried: &[String], methods: &MethodSet) -> Fai
         );
     }
     let mut message = format!(
-        "SFTP authentication failed for {}.\nTried: {}.",
-        connection.credential_id(),
+        "{} authentication failed for {}.\nTried: {}.",
+        server.service,
+        server.account(),
         tried.join(", ")
     );
     if !accepts.is_empty() {
@@ -134,7 +137,7 @@ fn unlocked() -> &'static Mutex<HashMap<String, Arc<PrivateKey>>> {
     KEYS.get_or_init(Default::default)
 }
 
-#[cfg(test)]
+/// Tests: as after a restart.
 pub fn forget_unlocked_keys() {
     unlocked().lock().unwrap().clear();
 }
@@ -287,8 +290,8 @@ fn resolve(file: &str) -> Option<PathBuf> {
 }
 
 /// The key files to try: the configured one, or the usual ones that exist.
-fn key_files(connection: &Connection) -> Vec<(PathBuf, KeyFile)> {
-    if let Some(file) = &connection.identity_file {
+fn key_files(server: &Server) -> Vec<(PathBuf, KeyFile)> {
+    if let Some(file) = &server.identity_file {
         return match resolve(file) {
             Some(path) => {
                 let read = KeyFile::read(&path, file.clone());
@@ -329,23 +332,23 @@ async fn rsa_hash<H: client::Handler>(ssh: &client::Handle<H>) -> Result<Option<
 
 async fn publickey<H: client::Handler>(
     ssh: &mut client::Handle<H>,
-    connection: &Connection,
+    server: &Server,
     job: &mut Job,
     tried: &mut Vec<String>,
 ) -> Result<Step> {
-    let user = connection.username.as_str();
+    let user = server.username.as_str();
     let rsa = rsa_hash(ssh).await?;
-    let files = key_files(connection);
+    let files = key_files(server);
     // With a key named, only that key; the agent's copy of it if it has one.
-    let only = connection
+    let only = server
         .identity_file
         .as_ref()
         .map(|_| files.first().and_then(|(_, f)| f.public.clone()));
     let mut offered: Vec<PublicKey> = Vec::new();
 
-    let agent_wanted = connection.uses_agent() && !matches!(only, Some(None));
+    let agent_wanted = server.agent && !matches!(only, Some(None));
     if agent_wanted {
-        if let Some((mut agent, name)) = agent::connect(connections::agent_path()?).await {
+        if let Some((mut agent, name)) = agent::connect(agent::path()?).await {
             let identities =
                 tokio::time::timeout(agent::TIMEOUT, agent.request_identities()).await;
             if let Ok(Ok(identities)) = identities {
@@ -428,13 +431,47 @@ async fn publickey<H: client::Handler>(
         }
     }
     for (path, file) in locked {
-        let key = unlock(&path, &file, connection, job).await?;
+        let key = unlock(&path, &file, server, job).await?;
         let outcome = offer(ssh, user, key, rsa, &file.shown, job, tried).await?;
         if !matches!(outcome, Step::Failed) {
             return Ok(outcome);
         }
     }
     Ok(Step::Failed)
+}
+
+/// A key's passphrase is the key's, not an account's: one entry per key,
+/// named by its public key's SHA-256 fingerprint (or, for a key whose
+/// public half can't be read without the passphrase, by its path).
+fn key_secret(key_id: &str) -> Secret {
+    Secret::new("xcmd.sftp.key", key_id)
+}
+
+/// Saves a passphrase that just unlocked its key. If the credential store
+/// refuses, asks whether to go on without saving, as for passwords.
+async fn save_key_passphrase_or_confirm(
+    key_id: &str,
+    passphrase: &str,
+    job: &mut Job,
+) -> Result<()> {
+    let refused = "The key is unlocked, but the OS credential store could not save its passphrase";
+    if let Err(error) = key_secret(key_id).set_or(passphrase, refused, job).await {
+        let answer = job
+            .form(
+                "Passphrase could not be saved",
+                format!(
+                    "{key_id}\n{}\n\nContinue with the unlocked key without saving the passphrase? You will be asked for it again after xcmd restarts. No passphrase will be written to a file.",
+                    error.message,
+                ),
+                Vec::new(),
+                vec![Choice::new("continue", "Continue without saving")],
+            )
+            .await?;
+        if answer.choice != "continue" {
+            return Err(Failure::new(code::CANCELLED, "Cancelled"));
+        }
+    }
+    Ok(())
 }
 
 /// Logs in with a key file's key.
@@ -471,7 +508,7 @@ async fn offer<H: client::Handler>(
 async fn unlock(
     path: &Path,
     file: &KeyFile,
-    connection: &Connection,
+    server: &Server,
     job: &mut Job,
 ) -> Result<Arc<PrivateKey>> {
     let id = file.id(path);
@@ -479,7 +516,7 @@ async fn unlock(
         return Ok(key.clone());
     }
     let decode = |passphrase: &str| russh::keys::decode_secret_key(&file.text, Some(passphrase));
-    if let Some(saved) = connections::key_secret(&id).get(job).await? {
+    if let Some(saved) = key_secret(&id).get(job).await? {
         if let Ok(key) = decode(&saved) {
             let key = Arc::new(key);
             unlocked().lock().unwrap().insert(id, key.clone());
@@ -508,7 +545,7 @@ async fn unlock(
                 "Unlock SSH key",
                 format!(
                     "{}\n{}{fingerprint}{note}",
-                    connection.credential_id(),
+                    server.account(),
                     file.shown
                 ),
                 vec![FormField {
@@ -531,7 +568,7 @@ async fn unlock(
         match decode(&passphrase) {
             Ok(key) => {
                 if answer.choice == "save" {
-                    connections::save_key_passphrase_or_confirm(&id, &passphrase, job).await?;
+                    save_key_passphrase_or_confirm(&id, &passphrase, job).await?;
                 }
                 let key = Arc::new(key);
                 unlocked().lock().unwrap().insert(id, key.clone());
@@ -544,22 +581,51 @@ async fn unlock(
 
 // ----------------------------------------------- password, keyboard-interactive
 
+async fn ask_password(
+    server: &Server,
+    message: &str,
+    job: &mut Job,
+) -> Result<Zeroizing<String>> {
+    let mut answer = job
+        .form(
+            &format!("{} authentication", server.service),
+            format!("{}\n{message}", server.account()),
+            vec![FormField {
+                key: "password".into(),
+                label: "Password".into(),
+                value: String::new(),
+                secret: true,
+                required: false,
+            }],
+            vec![Choice::new("connect", "Connect")],
+        )
+        .await?;
+    if answer.choice != "connect" {
+        return Err(Failure::new(code::CANCELLED, "Cancelled"));
+    }
+    let password = answer
+        .values
+        .remove("password")
+        .ok_or_else(|| Failure::new(code::INVALID_NAME, "Password field is missing"))?;
+    Ok(Zeroizing::new(password))
+}
+
 async fn password<H: client::Handler>(
     ssh: &mut client::Handle<H>,
-    connection: &Connection,
+    server: &Server,
     job: &mut Job,
     pending_password: &mut Option<Zeroizing<String>>,
     tried: &mut Vec<String>,
 ) -> Result<Step> {
     tried.push("a password".into());
-    let cached = connection.secret().get(job).await?;
+    let cached = server.secret().get(job).await?;
     let had_cached = cached.is_some();
     let mut password = match cached {
         Some(password) => password,
-        None => connections::ask_password(connection, "Enter the account password.", job).await?,
+        None => ask_password(server, "Enter the account password.", job).await?,
     };
     let mut result =
-        network(ssh.authenticate_password(&connection.username, password.as_str())).await?;
+        network(ssh.authenticate_password(&server.username, password.as_str())).await?;
     if matches!(
         result,
         AuthResult::Failure {
@@ -567,8 +633,8 @@ async fn password<H: client::Handler>(
             ..
         }
     ) {
-        password = connections::ask_password(
-            connection,
+        password = ask_password(
+            server,
             if had_cached {
                 "The saved password was rejected. Enter a new password."
             } else {
@@ -577,7 +643,7 @@ async fn password<H: client::Handler>(
             job,
         )
         .await?;
-        result = network(ssh.authenticate_password(&connection.username, password.as_str())).await?;
+        result = network(ssh.authenticate_password(&server.username, password.as_str())).await?;
     }
     let outcome = step(result);
     if !matches!(outcome, Step::Failed) {
@@ -588,14 +654,14 @@ async fn password<H: client::Handler>(
 
 async fn keyboard_interactive<H: client::Handler>(
     ssh: &mut client::Handle<H>,
-    connection: &Connection,
+    server: &Server,
     job: &mut Job,
     pending_password: &mut Option<Zeroizing<String>>,
     tried: &mut Vec<String>,
 ) -> Result<Step> {
     tried.push("keyboard-interactive".into());
     let mut response =
-        network(ssh.authenticate_keyboard_interactive_start(&connection.username, None)).await?;
+        network(ssh.authenticate_keyboard_interactive_start(&server.username, None)).await?;
     let mut retried = false;
     loop {
         job.check()?;
@@ -608,7 +674,7 @@ async fn keyboard_interactive<H: client::Handler>(
             KeyboardInteractiveAuthResponse::Failure { .. } if !retried => {
                 retried = true;
                 response = network(
-                    ssh.authenticate_keyboard_interactive_start(&connection.username, None),
+                    ssh.authenticate_keyboard_interactive_start(&server.username, None),
                 )
                 .await?;
             }
@@ -629,7 +695,7 @@ async fn keyboard_interactive<H: client::Handler>(
                         .trim_end_matches(':')
                         == "password";
                 let cached = if password_prompt && !retried {
-                    connection.secret().get(job).await?
+                    server.secret().get(job).await?
                 } else {
                     None
                 };
@@ -651,8 +717,8 @@ async fn keyboard_interactive<H: client::Handler>(
                         .collect();
                     let mut answer = job
                         .form(
-                            "SFTP authentication",
-                            format!("{}\n{name}\n{instructions}", connection.credential_id()),
+                            &format!("{} authentication", server.service),
+                            format!("{}\n{name}\n{instructions}", server.account()),
                             fields,
                             vec![Choice::new("respond", "Continue")],
                         )
