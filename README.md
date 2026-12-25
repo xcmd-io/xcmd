@@ -2189,7 +2189,11 @@ the catalog, or a synonym's, type's, schema's or user's. Row counts and
 sizes come from the catalog (no `COUNT(*)`). Saved connections are
 reordered with `Alt+↑` / `Alt+↓`, renamed with **F2** and removed with
 **F8** (which forgets the password too, unless another connection uses
-it). Nothing in the server can be changed from the panels yet (the console
+it). **Alt+Enter** shows and changes their settings on a **Connection** tab,
+of one or several at once (**Ctrl+Z** undoes the change): the server, user and
+database, encryption, whether to trust the server's certificate, the SSH
+tunnel, read only, and how the grid reads rows. Another server or tunnel
+means its certificate is asked about again. Nothing in the server can be changed from the panels yet (the console
 runs anything).
 
 **F3 on a table or view** opens its rows in a grid window (with its name
@@ -2252,6 +2256,7 @@ database = "Sales"            # opened first (optional)
 encryption = "mandatory"      # or "strict", "optional"
 trust_server_certificate = false
 read_only = true              # browsing only (the default)
+ssh = "alice@bastion.example.com"  # through this SSH server (optional)
 
 [plugin.mssql]
 console_rows = 500            # rows of a console result shown at most
@@ -2289,9 +2294,10 @@ A server that only an SSH server can reach, or that only listens on its own
 `localhost`, is reached through **SSH tunnel** in the form, as for
 [SFTP](#ssh-tunnels): the server is then as the SSH server knows it. The client
 library only connects to addresses, so xcmd opens a port on `127.0.0.1` for
-each connection, which takes that one connection only. An existing connection
-goes through one with `ssh = "user@host"` in its settings (the same for SQL
-Server).
+each connection, which takes that one connection only.
+
+**Alt+Enter** on saved connections shows and changes their settings, the
+tunnel included, as for SQL Server.
 
 ```
 /prod                                databases: Size, Character set, Collation
@@ -2340,6 +2346,7 @@ database = "shop"             # opened first (optional)
 tls = "preferred"             # or "required", "disabled"
 trust_server_certificate = false
 read_only = true              # browsing only (the default)
+ssh = "alice@bastion.example.com"  # through this SSH server (optional)
 
 [plugin.mysql]
 console_rows = 500            # rows of a console result shown at most

@@ -701,4 +701,112 @@ mod tests {
             assert!(firsts.try_recv().is_err());
         });
     }
+
+    /// Properties of saved connections. (In a process of its own, with its
+    /// own settings and saved passwords.)
+    #[test]
+    fn saved_connections_are_changed_in_properties() {
+        use xcmd_protocol::props::{PropChange, PropItem, PropValue};
+        use xcmd_protocol::{Request, Response};
+        const CHILD: &str = "XCMD_TEST_PROPERTIES_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let data = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "server::tests::saved_connections_are_changed_in_properties", "--nocapture"])
+                .env(CHILD, "1")
+                .env(xcmd_core::config::CONFIG_DIR_VAR, data.path())
+                .env(xcmd_core::secrets::SECRETS_VAR, "file")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let key = xcmd_core::secrets::create(&xcmd_core::secrets::store_dir().unwrap(), "master").unwrap();
+        let sink = xcmd_plugin_kit::capture();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let account = Connection { trust_server_certificate: true, ..Connection::new("db.example.com", "ann", "") };
+        connection::STORE.insert("a", &account).unwrap();
+        connection::STORE.insert("b", &account).unwrap();
+        let (mut job, handle) = Job::detached(1);
+        handle.unlock_answer(1, Some(&key));
+        runtime.block_on(account.secret().set("pw", &mut job)).unwrap();
+        // (Told apart without reading it, which would need the key.)
+        let saved = || {
+            let (package, name) = xcmd_core::secrets::entry_name(&account.secret().service, &account.secret().account);
+            xcmd_core::secrets::has(&xcmd_core::secrets::store_dir().unwrap(), &package, &name)
+        };
+        assert!(saved());
+
+        let server = SqlServer::new();
+        let plugin = std::sync::Arc::new(crate::plugin::Mssql { server });
+        let remembered = |name: &str| plugin.server.passwords.lock().unwrap().contains_key(name);
+        let remember = || ["a", "b"].into_iter().for_each(|name| plugin.server.remember_password(name, "pw"));
+        let run = |request: Request| {
+            sink.lock().unwrap().clear();
+            let (job, _handle) = Job::detached(request.id());
+            let result = runtime.block_on(xcmd_plugin_kit::Plugin::handle(plugin.clone(), request, job));
+            let items: Vec<PropItem> = sink.lock().unwrap().iter().filter_map(|r| if let Response::Props { items, .. } = r { Some(items.clone()) } else { None }).flatten().collect();
+            result.map(|()| items)
+        };
+        let set = |names: &[&str], set: &[(&str, PropValue)]| {
+            let set = set.iter().map(|(k, v)| ((*k).to_owned(), PropChange::Set(v.clone()))).collect();
+            run(Request::SetProps { id: 3, path: String::new(), names: names.iter().map(|n| (*n).to_owned()).collect(), set, recurse: false })
+        };
+        let text = |t: &str| PropValue::Text(t.into());
+        let get = |name: &str| connection::find(name).unwrap().1;
+
+        // Every setting declared has a value, and nothing else does.
+        let shown = run(Request::Props { id: 2, path: String::new(), names: vec!["a".into(), "gone".into()] }).unwrap();
+        assert_eq!(shown.len(), 1);
+        let declared: Vec<String> = connection::declared().into_iter().map(|d| d.key).collect();
+        for key in &declared {
+            assert!(shown[0].get(key).is_some(), "{key}");
+        }
+        assert_eq!(shown[0].values.len(), declared.len());
+        assert_eq!(shown[0].get("trust_server_certificate"), Some(&PropValue::Bool(true)));
+        assert!(run(Request::Props { id: 2, path: "/a".into(), names: vec!["db".into()] }).unwrap().is_empty(), "a database has none");
+
+        // What only the plugin looks at closes nothing.
+        remember();
+        set(&["a", "b"], &[("read_only", PropValue::Bool(false)), ("database", text(" shop "))]).unwrap();
+        assert_eq!((get("a").read_only, get("b").database.as_str()), (false, "shop"));
+        assert!(remembered("a") && remembered("b"));
+        set(&["a"], &[("grid_isolation", text("read_committed"))]).unwrap();
+        assert_eq!(get("a").grid_isolation, connection::GridIsolation::ReadCommitted);
+        assert!(remembered("a"));
+        set(&["a"], &[("encryption", text("strict"))]).unwrap();
+        assert_eq!(get("a").encryption, Encryption::Strict);
+        assert!(!remembered("a") && remembered("b"), "connects again with the new settings");
+        assert!(saved(), "it is still the same account");
+        // An instance needs its port through a tunnel.
+        assert!(set(&["a"], &[("server", text(r"db\SALES")), ("ssh", text("me@bastion"))]).is_err());
+        // No user: Windows sign-in.
+        set(&["b"], &[("user", text(""))]).unwrap();
+        assert_eq!(get("b").sign_in(), SignIn::Integrated);
+        set(&["b"], &[("user", text("ann"))]).unwrap();
+
+        // Refused as a whole, with nothing saved.
+        let before = get("a");
+        for (key, value) in [("server", text("")), ("read_only", text("maybe")), ("ssh", text("bastion")), ("password", text("x"))] {
+            let error = set(&["b", "a"], &[("database", text("other")), (key, value)]).unwrap_err();
+            assert_eq!(error.code, code::INVALID_VALUE, "{key}: {}", error.message);
+            assert_eq!((get("a"), get("b").database.as_str()), (before.clone(), "shop"));
+        }
+        assert_eq!(set(&["a", "gone"], &[("database", text("other"))]).unwrap_err().code, code::NOT_FOUND);
+        assert_eq!(get("a"), before);
+
+        // Another way there is another server: its certificate isn't trusted
+        // yet. The password stays for the other connection.
+        set(&["a"], &[("ssh", text("me@Bastion"))]).unwrap();
+        assert_eq!((get("a").ssh.as_deref(), get("a").trust_server_certificate), (Some("me@bastion"), false));
+        assert!(xcmd_core::config::load().unwrap()["ssh"].get("me@bastion").is_some());
+        assert!(saved());
+        // Unless that is said too; and now no connection has the account.
+        set(&["b"], &[("server", text("other.example.com")), ("trust_server_certificate", PropValue::Bool(true))]).unwrap();
+        assert!(get("b").trust_server_certificate);
+        assert!(!saved());
+        // The same server written another way is no other one.
+        set(&["b"], &[("server", text("OTHER.example.com"))]).unwrap();
+        assert!(get("b").trust_server_certificate);
+    }
 }

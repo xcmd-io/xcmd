@@ -886,6 +886,9 @@ the field takes a name or a number as typed.
 * **SFTP:** mode, owner and group by number (SFTP can't look names up),
   Modified and Accessed. Links are skipped: SFTP would change what they
   point to.
+* **Saved connections** (SFTP, FTP, WebDAV, SMB, the cloud drives, SQL Server,
+  MariaDB / MySQL): their settings, in a group `connection`, for the items of
+  the plugin's top level only.
 * **S3:** storage class, the content headers and user metadata (changed by
   copying each object onto itself, guarded by its ETag on both ends, so
   they have `confirm`), tags (changed in place), and ETag, version and

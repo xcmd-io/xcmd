@@ -6,9 +6,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use xcmd_plugin_kit::connections::{validate_name, Store};
 use xcmd_plugin_kit::credentials::Secret;
+use xcmd_plugin_kit::settings::{self, Settings, CONNECTION};
 use xcmd_plugin_kit::ssh::{self, tunnel};
 use xcmd_plugin_kit::{field, Failure, Job, Result};
-use xcmd_protocol::{code, Choice, FormField};
+use xcmd_protocol::props::{PropChange, PropDecl, PropType, PropValue};
+use xcmd_protocol::{code, Choice, FormField, Kind};
 
 pub const STORE: Store = Store { id: "mysql", label: "MariaDB / MySQL" };
 
@@ -146,6 +148,94 @@ impl Connection {
     /// The server, and how it is reached if not straight.
     pub fn place(&self) -> String {
         ssh::via(self.server.clone(), self.ssh.as_deref())
+    }
+}
+
+/// How `tls` is shown and set.
+const TLS: [(&str, Tls); 3] = [("preferred", Tls::Preferred), ("required", Tls::Required), ("disabled", Tls::Disabled)];
+
+/// The settings Properties shows, of the saved connections only.
+pub fn declared() -> Vec<PropDecl> {
+    vec![
+        PropDecl::new("server", "Server", PropType::Text, CONNECTION).edit().only(Kind::Dir).hint("host, host:port, or the path of a Unix socket"),
+        PropDecl::new("user", "User", PropType::Text, CONNECTION).edit().only(Kind::Dir),
+        PropDecl::new("database", "Database", PropType::Text, CONNECTION).edit().only(Kind::Dir).hint("opened first; empty: the list of databases"),
+        PropDecl::new("tls", "Encryption", PropType::Choice, CONNECTION).edit().only(Kind::Dir).choices(&[
+            ("preferred", "If the server can (TLS)"),
+            ("required", "Always (TLS)"),
+            ("disabled", "Never"),
+        ]),
+        PropDecl::new("trust_server_certificate", "Trust the server's certificate", PropType::Flag, CONNECTION)
+            .edit()
+            .only(Kind::Dir)
+            .hint("without checking who issued it; asked again for another server or tunnel"),
+        PropDecl::new("ssh", "SSH tunnel", PropType::Text, CONNECTION)
+            .edit()
+            .only(Kind::Dir)
+            .hint("the SSH server to go through: user@host or user@host:port; empty: none"),
+        PropDecl::new("read_only", "Read only", PropType::Flag, CONNECTION)
+            .edit()
+            .only(Kind::Dir)
+            .hint("for the panels, which can't change anything in the server yet; the console runs anything"),
+    ]
+}
+
+impl Settings for Connection {
+    const STORE: Store = STORE;
+
+    fn values(&self) -> Vec<(String, PropValue)> {
+        let tls = TLS.iter().find(|(_, tls)| *tls == self.tls).map_or("", |(key, _)| key);
+        vec![
+            ("server".into(), PropValue::Text(self.server.clone())),
+            ("user".into(), PropValue::Text(self.user.clone())),
+            ("database".into(), PropValue::Text(self.database.clone())),
+            ("tls".into(), PropValue::Text(tls.into())),
+            ("trust_server_certificate".into(), PropValue::Bool(self.trust_server_certificate)),
+            ("ssh".into(), PropValue::Text(self.ssh.clone().unwrap_or_default())),
+            ("read_only".into(), PropValue::Bool(self.read_only)),
+        ]
+    }
+
+    fn edit(&self, set: &[(String, PropChange)]) -> Result<Self> {
+        let mut new = self.clone();
+        for (key, change) in set {
+            match key.as_str() {
+                "server" => new.server = settings::text(key, change)?,
+                "user" => new.user = settings::text(key, change)?,
+                "tls" => new.tls = settings::choice(key, change, &TLS)?,
+                "database" => new.database = settings::text(key, change)?,
+                "trust_server_certificate" => new.trust_server_certificate = settings::flag(key, change)?,
+                "read_only" => new.read_only = settings::flag(key, change)?,
+                "ssh" => {
+                    let hop = settings::text(key, change)?;
+                    new.ssh = if hop.is_empty() { None } else { Some(tunnel::Hop::parse(&hop)?.name()) };
+                }
+                other => return Err(settings::unknown(other)),
+            }
+        }
+        // Another server has another certificate.
+        let same = new.server.eq_ignore_ascii_case(&self.server) && new.ssh == self.ssh;
+        if !same && !set.iter().any(|(key, _)| key == "trust_server_certificate") {
+            new.trust_server_certificate = false;
+        }
+        new.validate()?;
+        Ok(new)
+    }
+
+    fn secret(&self) -> Secret {
+        Connection::secret(self)
+    }
+
+    fn reconnects(&self, after: &Self) -> bool {
+        // (These are only looked at by the plugin.)
+        *after != Connection { database: after.database.clone(), read_only: after.read_only, ..self.clone() }
+    }
+
+    fn prepare(&self) -> Result<()> {
+        match &self.ssh {
+            Some(ssh) => tunnel::adopt(&tunnel::Hop::parse(ssh)?),
+            None => Ok(()),
+        }
     }
 }
 

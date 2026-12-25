@@ -8,6 +8,7 @@ pub mod connections;
 pub mod credentials;
 #[cfg(feature = "server")]
 pub mod server;
+pub mod settings;
 #[cfg(feature = "sql")]
 pub mod sql;
 #[cfg(feature = "ssh")]

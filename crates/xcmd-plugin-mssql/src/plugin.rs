@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use base64::Engine;
 use sha2::{Digest, Sha256};
+use xcmd_plugin_kit::settings;
 use xcmd_plugin_kit::{send, Failure, Job, Plugin, Result};
 use xcmd_protocol::{code, op, root, root_icon, ColumnDef, Entry, Kind as ItemKind, NameRules, PluginInfo, Request, Response, Root, RootAction, SortKey, Value, PROTOCOL_VERSION};
 
@@ -34,11 +35,11 @@ pub fn info() -> PluginInfo {
         root_columns: catalog::root_columns(),
         layouts: catalog::layouts(),
         root_item_icon: Some(xcmd_protocol::item_icon::SERVER.into()),
-        ops: [op::ROOTS, op::REORDER, op::READ, op::RENAME, op::DELETE, op::ROWS, op::SHELL].map(String::from).to_vec(),
+        ops: [op::ROOTS, op::REORDER, op::READ, op::RENAME, op::DELETE, op::ROWS, op::SHELL, op::PROPS, op::SET_PROPS].map(String::from).to_vec(),
         names: NameRules::basic("/"),
         local: false,
         container: None,
-        props: Vec::new(),
+        props: connection::declared(),
         package: Some("mssql".into()),
         contribution: Some("servers".into()),
         roles: vec!["filesystem".into()],
@@ -146,6 +147,20 @@ impl<S: Server> Mssql<S> {
                 done(id, Some(String::new()), None);
                 Ok(())
             }
+            Request::Props { path, names, .. } => {
+                // (What is in a server has none.)
+                if top(&path) {
+                    settings::show::<Connection>(id, &names)?;
+                }
+                done(id, None, None);
+                Ok(())
+            }
+            Request::SetProps { path, names, set, .. } if top(&path) => {
+                settings::change::<Connection, _>(id, &names, &set, &job, |name| async move { self.server.forget(&name).await }).await?;
+                done(id, None, None);
+                Ok(())
+            }
+            Request::SetProps { .. } => Err(Failure::new(code::UNSUPPORTED, "Only saved connections have settings to change here")),
             Request::Reorder { .. } => Err(Failure::new(code::UNSUPPORTED, "Only the saved connections can be reordered")),
             Request::Rename { .. } => Err(Failure::new(code::UNSUPPORTED, "Only saved connections can be renamed here")),
             Request::Delete { .. } => Err(Failure::new(code::UNSUPPORTED, "Only saved connections can be deleted here; dropping objects comes later")),
