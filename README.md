@@ -440,16 +440,27 @@ xcmd then prints where they are.
 
 ## Your own commands
 
-Give a command line a name, and the command palette runs it on what the
-panels show. For now commands are written by hand in the settings file (its
-place is in Settings, *General*), also while xcmd runs: they are read each
-time the palette opens, and saving the settings leaves them as they are.
+Give a command line a name, and xcmd runs it on what the panels show: from
+the command palette (*Run: …*), with a key of its own, or from the context
+menu. *New command…* in the command palette makes one; Settings, *Commands*
+lists them. There `Enter` or a click changes a command, `Alt+↑` and `Alt+↓`
+move it, `Delete` deletes it, and **⋯** has all of these and *Duplicate…*.
+
+The form shows what the command would run now, one argument a line, or what
+is wrong with it. **%** beside the command line inserts a placeholder. A key
+that another command has is taken from it, after asking.
+
+Commands are kept in the settings file (its place is in Settings,
+*General*), and can be written there by hand, also while xcmd runs. xcmd
+leaves what it doesn't know there as it is:
 
 ```toml
 [[app.commands]]
 name = "Compare in WinMerge"
 run = '"C:\Program Files\WinMerge\WinMergeU.exe" %f %F'
 kinds = "files"
+menu = true
+keys = ["Shift+F11"]
 
 [[app.commands]]
 name = "Open folder in VS Code"
@@ -475,10 +486,14 @@ extension. Avoid putting placeholders into the script of a shell
 (`sh -c "… %f"`, `powershell -Command …`): the shell reads names in it as part
 of the script. For `cmd /c`, xcmd refuses names that would be risky.
 
-Optional: `kinds = "files"` or `"folders"` and `extensions = ["jpg", "png"]`
-offer the command only for such items, and `report = false` doesn't tell when
-the program ends with an error code (some do so when all is well). Commands
-need files of this computer: they aren't offered on servers and in archives.
+A command can be only for files or for folders (`kinds = "files"` or
+`"folders"`), and for some extensions (`extensions = ["jpg", "png"]`): it is
+offered only there. It can start in another folder than the panel's
+(`folder = "%D"`). *Say when it fails* turned off (`report = false`) is for
+programs that end with an error code when all is well. In the context menu,
+more than five commands are in a submenu, and commands without items (`%d`
+alone) are also in the menu of the list's empty area. Commands need files of
+this computer: they aren't offered on servers and in archives.
 
 ## Viewing files
 

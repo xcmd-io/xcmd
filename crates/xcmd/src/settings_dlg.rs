@@ -13,6 +13,7 @@ use eframe::egui::{
 
 use crate::dialog::{focus_ring, DialogWindow, WindowEnv};
 use crate::keymap::{Chord, Keymap};
+use crate::own_commands::OwnCommand;
 use crate::palette::{CommandId, COMMANDS};
 use std::borrow::Cow;
 use crate::theme::{Theme, ThemeChoice, ThemeId, ThemeMode, ThemeSource};
@@ -46,17 +47,19 @@ pub enum Section {
     Text,
     Panels,
     Keyboard,
+    Commands,
     Plugins,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 7] = [
+    pub const ALL: [Section; 8] = [
         Section::General,
         Section::Appearance,
         Section::Text,
         Section::Panels,
         Section::Keyboard,
+        Section::Commands,
         Section::Plugins,
         Section::About,
     ];
@@ -68,6 +71,7 @@ impl Section {
             Section::Text => "Text",
             Section::Panels => "Panels",
             Section::Keyboard => "Keyboard",
+            Section::Commands => "Commands",
             Section::Plugins => "Plugins",
             Section::About => "About",
         }
@@ -83,6 +87,7 @@ impl Section {
                     "The shortcut of every command. All commands are also in the command palette (Ctrl+Shift+P)."
                 }
             }
+            Section::Commands => "Your own commands: programs run on what the panels show, from the command palette, a key or the context menu.",
             Section::Plugins => "Plugins give the panels their files: each one is a program of its own.",
             Section::About => "",
         }
@@ -268,10 +273,23 @@ pub struct SettingsView<'a> {
     pub keymap: &'a Keymap,
     /// The user has keys of their own (Reset all keys is offered).
     pub custom_keys: bool,
+    pub own_commands: &'a [OwnCommand],
+}
+
+/// What Settings → Commands can do with the user's own commands (by number).
+pub enum OwnCommandsAction {
+    /// The form of a new one, starting from this.
+    Add(OwnCommand),
+    Edit(usize),
+    Duplicate(usize),
+    /// True: up.
+    Move(usize, bool),
+    Delete(usize),
 }
 
 pub enum SettingsAction {
     Run(CommandId),
+    OwnCommands(OwnCommandsAction),
     /// Give this command these keys (its default keys: none of the user's).
     SetKeys(CommandId, Vec<Chord>),
     /// Every command back to its default keys.
@@ -338,6 +356,7 @@ enum Item {
     Columns,
     /// Index into `COMMANDS`.
     Shortcut(usize),
+    OwnCommands,
     Plugin,
     About,
     Updates,
@@ -426,6 +445,12 @@ fn entries(keymap: &Keymap) -> Vec<Entry> {
         section: Section::About,
         title: "Cross Commander",
         words: Cow::Borrowed("about version copy bug report portable"),
+    });
+    v.push(Entry {
+        item: Item::OwnCommands,
+        section: Section::Commands,
+        title: "Your own commands",
+        words: Cow::Borrowed("custom user tool external program run launch command line placeholder script"),
     });
     v.push(Entry {
         item: Item::Updates,
@@ -531,7 +556,7 @@ impl KeyEdit {
 /// first key pressed, with its modifiers. Modifier keys pressed alone
 /// (egui reports them as keys too) aren't it: they wait for their key.
 /// (Typed text and egui's clipboard events go too.)
-fn take_key(ui: &Ui) -> Option<Chord> {
+pub(crate) fn take_key(ui: &Ui) -> Option<Chord> {
     ui.input_mut(|i| {
         let mut first = None;
         i.events.retain(|e| match e {
@@ -549,12 +574,13 @@ fn take_key(ui: &Ui) -> Option<Chord> {
 }
 
 /// A command's name as the Keyboard section shows it.
-fn command_title(cmd: CommandId) -> String {
+pub(crate) fn command_title(keymap: &Keymap, cmd: CommandId) -> String {
     match COMMANDS.iter().find(|c| c.id == cmd) {
         Some(c) => c.title.trim_end_matches('…').to_owned(),
         None => match cmd {
             CommandId::GoToTab(n) => format!("Go to tab {n}"),
             CommandId::ShowPalette => "Command palette".to_owned(),
+            CommandId::OwnCommand(i) => keymap.own_name(i).map_or_else(|| "a command of yours".to_owned(), |n| format!("“{n}”")),
             _ => cmd.name().map_or_else(|| format!("{cmd:?}"), |n| n.into_owned()),
         },
     }
@@ -1712,6 +1738,7 @@ fn item(
             });
             ui.add_space(16.0);
         }
+        Item::OwnCommands => own_commands_setting(ui, theme, v, actions),
         Item::ThemesFolder => {
             ui.add_space(4.0);
             ui.scope(|ui| {
@@ -3443,11 +3470,11 @@ fn key_editor(
             if link_button(ui, theme, "Cancel", "Keep the keys as they are").clicked() {
                 keys.conflict = None;
             }
-            if link_button(ui, theme, "Replace", &format!("Take {} from {}", chord.label(), command_title(other))).clicked() {
+            if link_button(ui, theme, "Replace", &format!("Take {} from {}", chord.label(), command_title(keymap, other))).clicked() {
                 actions.push(SettingsAction::SetKeys(cmd, current.iter().copied().chain([chord]).collect()));
                 keys.conflict = None;
             }
-            let text = format!("{} is used by {}.", chord.label(), command_title(other));
+            let text = format!("{} is used by {}.", chord.label(), command_title(keymap, other));
             ui.label(RichText::new(text).size(12.5).color(theme.text));
         } else if let Some(message) = &keys.message {
             ui.label(RichText::new(message).size(12.5).color(theme.error));
@@ -3462,7 +3489,7 @@ fn key_editor(
 
 /// New key: a plus and its name in the accent color, in a plain outline
 /// (no fill, which the key caps have), accent too under the pointer.
-fn new_key_button(ui: &mut Ui, theme: &Theme) -> Response {
+pub(crate) fn new_key_button(ui: &mut Ui, theme: &Theme) -> Response {
     const PLUS: f32 = 8.0;
     let text = ui.fonts_mut(|f| f.layout_no_wrap("New key".to_owned(), FontId::proportional(12.0), theme.accent));
     let size = vec2(7.0 + PLUS + 5.0 + text.size().x + 8.0, 20.0);
@@ -3496,7 +3523,7 @@ fn new_key_button(ui: &mut Ui, theme: &Theme) -> Response {
 /// pointer, × and the outline turn the error color, as other removing
 /// controls do (a theme's ×, Danger buttons); with the keyboard on it, the
 /// × does, inside the usual accent focus ring.
-fn key_chip(ui: &mut Ui, theme: &Theme, label: &str) -> Response {
+pub(crate) fn key_chip(ui: &mut Ui, theme: &Theme, label: &str) -> Response {
     const CROSS: f32 = 6.0;
     let key = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), FontId::proportional(11.5), theme.text));
     let size = vec2(6.0 + key.size().x + 6.0 + 1.0 + 6.0 + CROSS + 6.0, 20.0);
@@ -3529,7 +3556,7 @@ fn key_chip(ui: &mut Ui, theme: &Theme, label: &str) -> Response {
 
 /// Where the next key goes while recording: a cap in the accent color.
 /// With modifiers held, it shows them, waiting for their key ("Ctrl+…").
-fn recording_chip(ui: &mut Ui, theme: &Theme) {
+pub(crate) fn recording_chip(ui: &mut Ui, theme: &Theme) {
     let held = ui.input(|i| i.modifiers);
     let mut text: String = [
         (cfg!(target_os = "macos") && held.ctrl, "Ctrl+"),
@@ -3558,7 +3585,7 @@ fn recording_chip(ui: &mut Ui, theme: &Theme) {
 }
 
 /// A small action in text (Add key, Reset), in the accent color.
-fn link_button(ui: &mut Ui, theme: &Theme, text: &str, tip: &str) -> Response {
+pub(crate) fn link_button(ui: &mut Ui, theme: &Theme, text: &str, tip: &str) -> Response {
     let button = egui::Button::new(RichText::new(text).size(12.5).color(theme.accent)).frame(false).min_size(vec2(0.0, 20.0));
     let resp = ui.add(button).on_hover_text(tip);
     if resp.hovered() {
@@ -3590,6 +3617,143 @@ fn reset_all_keys(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, keys: &mut K
         }
     });
     ui.add_space(10.0);
+}
+
+const OWN_COMMAND_H: f32 = 46.0;
+
+/// The user's own commands: a row each, which opens its form, with a menu
+/// (⋯) of what else can be done with it.
+fn own_commands_setting(ui: &mut Ui, theme: &Theme, v: &SettingsView<'_>, actions: &mut Vec<SettingsAction>) {
+    use crate::dialog::plain_button;
+    let act = |actions: &mut Vec<SettingsAction>, a: OwnCommandsAction| actions.push(SettingsAction::OwnCommands(a));
+    let id = Id::unique("xcmd-own-commands");
+    let list = v.own_commands;
+    // Asking whether to delete this one (by its command: the list may change).
+    let mut deleting: Option<OwnCommand> = ui.data(|d| d.get_temp(id));
+    if plain_button(ui, theme, "New command…", true, 28.0).clicked() {
+        act(actions, OwnCommandsAction::Add(OwnCommand::new("", "")));
+    }
+    ui.add_space(8.0);
+    if list.is_empty() {
+        ui.label(RichText::new("No commands yet. Start from one of these, or from an empty one:").size(12.5).color(theme.muted));
+        ui.add_space(4.0);
+        for example in crate::own_commands::examples() {
+            if link_button(ui, theme, &example.name, &example.run).clicked() {
+                act(actions, OwnCommandsAction::Add(example));
+            }
+        }
+        return;
+    }
+    let row_id = |i: usize| id.with(("row", i));
+    for (i, c) in list.iter().enumerate() {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), OWN_COMMAND_H), Sense::hover());
+        let gap = ui.spacing().item_spacing.y;
+        if i > 0 {
+            ui.painter().hline(rect.x_range(), rect.top() - gap / 2.0, Stroke::new(1.0_f32, theme.border));
+        }
+        if deleting.as_ref() == Some(c) {
+            let mut row = ui.new_child(UiBuilder::new().id_salt(("xcmd-own-delete", i)).max_rect(rect).layout(Layout::left_to_right(Align::Center)));
+            row.spacing_mut().item_spacing.x = 8.0;
+            let yes = plain_button(&mut row, theme, "Delete", true, 24.0);
+            let no = plain_button(&mut row, theme, "Cancel", true, 24.0);
+            row.add(egui::Label::new(RichText::new(format!("Delete “{}”?", c.name)).size(13.0).color(theme.text)).truncate());
+            if yes.clicked() {
+                act(actions, OwnCommandsAction::Delete(i));
+            }
+            if yes.clicked() || no.clicked() {
+                deleting = None;
+            }
+            continue;
+        }
+        let row = ui.interact(rect, row_id(i), Sense::click());
+        if row.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            ui.painter().rect_filled(rect.expand2(vec2(6.0, gap / 2.0)), 4.0, theme.hover);
+        }
+        focus_ring(ui, &row, theme);
+        if row.clicked() {
+            act(actions, OwnCommandsAction::Edit(i));
+        }
+        if row.has_focus() {
+            let (up, down, delete) = ui.input_mut(|input| {
+                (input.consume_key(Modifiers::ALT, Key::ArrowUp), input.consume_key(Modifiers::ALT, Key::ArrowDown), input.consume_key(Modifiers::NONE, Key::Delete))
+            });
+            if up && i > 0 {
+                act(actions, OwnCommandsAction::Move(i, true));
+                ui.memory_mut(|m| m.request_focus(row_id(i - 1)));
+            } else if down && i + 1 < list.len() {
+                act(actions, OwnCommandsAction::Move(i, false));
+                ui.memory_mut(|m| m.request_focus(row_id(i + 1)));
+            } else if delete {
+                deleting = Some(c.clone());
+            }
+        }
+
+        // ⋯ at the right end, then the keys, then the name over its line.
+        let button_rect = Rect::from_center_size(pos2(rect.right() - 13.0, rect.center().y), vec2(26.0, 26.0));
+        let button = ui.interact(button_rect, id.with(("more", i)), Sense::click());
+        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&button));
+        let ink = if button.hovered() || open { theme.text } else { theme.muted };
+        if button.hovered() || open {
+            ui.painter().rect_filled(button_rect, 5.0, if row.hovered() { theme.raised } else { theme.hover });
+        }
+        for dx in [-5.0, 0.0, 5.0] {
+            ui.painter().circle_filled(button_rect.center() + vec2(dx, 0.0), 1.5, ink);
+        }
+        focus_ring(ui, &button, theme);
+        let more = format!("More for {}", c.name);
+        ctx_name(ui, &button, &more);
+        egui::Popup::menu(&button).align(egui::RectAlign::BOTTOM_END).show(|ui| crate::menu_keys::keyboard(ui, |ui| {
+            ui.set_min_width(150.0);
+            let entry = |ui: &mut Ui, label: &str, enabled: bool| {
+                let clicked = ui.add_enabled(enabled, egui::Button::new(label)).clicked();
+                if clicked {
+                    ui.close();
+                }
+                clicked
+            };
+            if entry(ui, "Edit…", true) {
+                act(actions, OwnCommandsAction::Edit(i));
+            }
+            if entry(ui, "Duplicate…", true) {
+                act(actions, OwnCommandsAction::Duplicate(i));
+            }
+            if entry(ui, "Move up", i > 0) {
+                act(actions, OwnCommandsAction::Move(i, true));
+            }
+            if entry(ui, "Move down", i + 1 < list.len()) {
+                act(actions, OwnCommandsAction::Move(i, false));
+            }
+            ui.separator();
+            if entry(ui, "Delete…", true) {
+                deleting = Some(c.clone());
+            }
+        }));
+
+        let keys = v.keymap.keys_of(CommandId::OwnCommand(i)).map(|k| k.label()).collect::<Vec<_>>().join(" or ");
+        let p = ui.painter();
+        let mut right = button_rect.left() - 10.0;
+        if !keys.is_empty() {
+            let shown = p.text(pos2(right, rect.center().y), Align2::RIGHT_CENTER, &keys, FontId::proportional(12.0), theme.muted);
+            right = shown.left() - 12.0;
+        }
+        let p = p.with_clip_rect(Rect::from_min_max(rect.min, pos2(right, rect.bottom())).intersect(ui.clip_rect()));
+        p.text(pos2(rect.left(), rect.top() + 14.0), Align2::LEFT_CENTER, &c.name, FontId::proportional(13.5), theme.text);
+        p.text(pos2(rect.left(), rect.top() + 32.0), Align2::LEFT_CENTER, &c.run, FontId::monospace(11.5), theme.muted);
+        let spoken = if keys.is_empty() { String::new() } else { format!(", {keys}") };
+        ui.ctx().accesskit_node_builder(row.id, |b| {
+            b.set_role(accesskit::Role::Button);
+            b.set_label(format!("{}{spoken}: {}. Alt+Up and Alt+Down move it, Delete deletes it", c.name, c.run));
+            b.set_position_in_set(i + 1);
+            b.set_size_of_set(list.len());
+        });
+    }
+    ui.data_mut(|d| match deleting.filter(|c| list.contains(c)) {
+        Some(c) => {
+            d.insert_temp(id, c);
+        }
+        None => d.remove::<OwnCommand>(id),
+    });
 }
 
 /// The parts of one shortcut: its keys (`Ctrl++` is Ctrl and +; the
@@ -3685,7 +3849,7 @@ mod tests {
         let mut keys = recording();
         assert!(keys.record(&keymap, CommandId::Edit, &current, chord("Ctrl+D")).is_none());
         assert_eq!(keys.conflict, Some((chord("Ctrl+D"), CommandId::Bookmarks)));
-        assert_eq!(command_title(CommandId::Bookmarks), "Bookmarks");
+        assert_eq!(command_title(&keymap, CommandId::Bookmarks), "Bookmarks");
 
         // Can't be used: said, and it goes on recording.
         let mut keys = recording();

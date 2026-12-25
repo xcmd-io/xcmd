@@ -298,6 +298,8 @@ pub struct Keymap {
     /// In order: a command's keys are listed so.
     bindings: Vec<(Chord, KeyAction)>,
     actions: HashMap<Chord, KeyAction>,
+    /// The names of the user's own commands ([`CommandId::OwnCommand`]).
+    own: Vec<String>,
 }
 
 impl Default for Keymap {
@@ -307,7 +309,7 @@ impl Default for Keymap {
             .map(|(key, action)| (Chord::parse(key).unwrap_or_else(|| panic!("default key {key}")), action))
             .collect();
         let actions = bindings.iter().copied().collect();
-        Keymap { bindings, actions }
+        Keymap { bindings, actions, own: Vec::new() }
     }
 }
 
@@ -344,7 +346,41 @@ impl Keymap {
             }
         }
         let actions = bindings.iter().copied().collect();
-        (Keymap { bindings, actions }, problems)
+        (Keymap { bindings, actions, own: Vec::new() }, problems)
+    }
+
+    /// The same with the keys of the user's own commands, which are taken
+    /// from any other command that has them.
+    pub fn with_own(mut self, commands: &[crate::own_commands::OwnCommand]) -> (Keymap, Vec<String>) {
+        let defaults = Keymap::default();
+        let mut problems = Vec::new();
+        for (i, command) in commands.iter().enumerate() {
+            for key in &command.keys {
+                let Some(chord) = Chord::parse(key) else {
+                    problems.push(format!("{}: \"{key}\" is not a key", command.name));
+                    continue;
+                };
+                if let Some(why) = unbindable(&defaults, chord) {
+                    problems.push(format!("{}: {} {why}", command.name, chord.label()));
+                    continue;
+                }
+                self.bindings.retain(|(c, _)| *c != chord);
+                self.bindings.push((chord, KeyAction::Run(CommandId::OwnCommand(i))));
+            }
+        }
+        self.actions = self.bindings.iter().copied().collect();
+        self.own = commands.iter().map(|c| c.name.clone()).collect();
+        (self, problems)
+    }
+
+    /// The name of the user's own command number `i`.
+    pub fn own_name(&self, i: usize) -> Option<&str> {
+        self.own.get(i).map(String::as_str)
+    }
+
+    /// Every key that runs a command.
+    pub fn command_keys(&self) -> Vec<Chord> {
+        self.bindings.iter().filter(|(_, a)| matches!(a, KeyAction::Run(_))).map(|(c, _)| *c).collect()
     }
 
     /// The command `chord` runs, if it runs one.

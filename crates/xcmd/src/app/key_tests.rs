@@ -6089,6 +6089,104 @@ fn panels_update_by_themselves() {
         put(two.path(), name);
     }
     let ctx = egui::Context::default();
+/// Settings → Commands: a command is added, changed, moved and deleted in
+/// the settings file, and its key and context menu follow.
+#[test]
+fn own_commands_are_changed_in_settings() {
+    use crate::keymap::Chord;
+    use crate::own_commands::{Kinds, OwnCommand};
+    use crate::settings_dlg::OwnCommandsAction as A;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+    std::fs::create_dir(dir.path().join("b")).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = comparing(&ctx, dir.path(), dir.path());
+    app.end_compare();
+    let file = tempfile::tempdir().unwrap();
+    app.own_commands.file = Some(file.path().join("settings.toml"));
+    let names = |app: &XcmdApp| app.own_commands.list.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+    let chord = |k: &str| Chord::parse(k).unwrap();
+    let add = |app: &mut XcmdApp, command: OwnCommand| {
+        app.ask_new_command(&ctx, command);
+        let form = &app.own_commands.forms.last().unwrap().form;
+        assert_eq!(form.editing, None);
+        let command = form.filled();
+        assert!(app.save_command(app.own_commands.forms.len() - 1, command));
+        app.own_commands.forms.pop();
+    };
+    // F4 is Edit's: it runs the new command now, and only it.
+    add(&mut app, OwnCommand { kinds: Kinds::Files, menu: true, keys: vec!["F4".into()], ..OwnCommand::new("Files", "p %f") });
+    add(&mut app, OwnCommand { menu: true, ..OwnCommand::new("Folder", "p %d") });
+    assert_eq!(names(&app), ["Files", "Folder"]);
+    assert_eq!(app.keymap.command_of(chord("F4")), Some(CommandId::OwnCommand(0)));
+    assert_eq!(app.keymap.keys_of(CommandId::Edit).count(), 0);
+
+    let menu = |app: &mut XcmdApp, item: &str| {
+        app.panel_mut(0).select_name(item);
+        let menu = app.own_menu(0);
+        let names = |list: Vec<(CommandId, String)>| list.into_iter().map(|(_, name)| name).collect::<Vec<_>>();
+        (names(menu.items), names(menu.empty))
+    };
+    assert_eq!(menu(&mut app, "a.txt"), (vec!["Files".into(), "Folder".into()], vec!["Folder".into()]));
+    assert_eq!(menu(&mut app, "b"), (vec!["Folder".into()], vec!["Folder".into()]));
+    // Its key on a folder says why nothing runs.
+    app.run(&ctx, CommandId::OwnCommand(0));
+    assert!(app.toast.as_ref().unwrap().0.contains("it isn't for what is under the cursor"));
+
+    // The key goes with its command.
+    app.own_commands_action(&ctx, A::Move(1, true));
+    assert_eq!(names(&app), ["Folder", "Files"]);
+    assert_eq!(app.keymap.command_of(chord("F4")), Some(CommandId::OwnCommand(1)));
+    app.own_commands_action(&ctx, A::Edit(1));
+    let mut form = app.own_commands.forms.pop().unwrap();
+    form.form.command.name = "Texts".into();
+    let command = form.form.filled();
+    app.own_commands.forms.push(form);
+    assert!(app.save_command(0, command));
+    app.own_commands.forms.clear();
+    assert_eq!(names(&app), ["Folder", "Texts"]);
+
+    // Given back to Edit: the command loses it, in the file too.
+    app.free_own_keys(vec![chord("F4")]);
+    assert!(app.own_commands.list[1].keys.is_empty());
+    assert_eq!(app.keymap.command_of(chord("F4")), Some(CommandId::Edit));
+    app.own_commands_action(&ctx, A::Delete(0));
+    app.own_commands.list.clear();
+    app.read_own_commands();
+    assert_eq!(names(&app), ["Texts"]);
+}
+
+/// The command form and Settings → Commands draw, with and without
+/// commands, and fit their windows.
+#[test]
+fn own_command_windows_draw() {
+    use crate::own_commands::{examples, OwnCommand};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+    let ctx = egui::Context::default();
+    let mut app = comparing(&ctx, dir.path(), dir.path());
+    app.end_compare();
+    app.panel_mut(0).select_name("a.txt");
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |app: &mut XcmdApp| {
+        for _ in 0..4 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0))), ..Default::default() };
+            ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame)).drop_without_applying_deltas();
+        }
+    };
+    app.open_settings(&ctx, Some(Section::Commands));
+    draw(&mut app);
+    app.own_commands.list = examples();
+    draw(&mut app);
+    app.settings_win = None;
+    app.ask_new_command(&ctx, OwnCommand::new("", ""));
+    draw(&mut app);
+    app.own_commands.forms.clear();
+    app.ask_new_command(&ctx, OwnCommand::new("Risky", "sh -c 'cat %f'"));
+    draw(&mut app);
+    assert_eq!(app.own_commands.forms.len(), 1);
+}
+
     let mut app = comparing(&ctx, one.path(), two.path());
     app.end_compare();
     let names = |app: &XcmdApp, side: usize| -> Vec<String> {

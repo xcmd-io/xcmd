@@ -1438,6 +1438,12 @@ pub(crate) fn dropdown<T: Copy + PartialEq>(ui: &mut Ui, theme: &Theme, id: Id, 
     dropdown_at(ui, theme, id, rect, value, &as_items(options), true, None).0
 }
 
+/// The same, `height` tall (as the fields beside it).
+pub(crate) fn dropdown_tall<T: Copy + PartialEq>(ui: &mut Ui, theme: &Theme, id: Id, value: &mut T, options: &[(T, &str)], (width, height): (f32, f32)) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    dropdown_at(ui, theme, id, rect, value, &as_items(options), true, None).0
+}
+
 /// An entry of a dropdown's list (see [`dropdown_items`]).
 #[derive(Clone, Copy)]
 pub(crate) enum DropItem<'a, T> {

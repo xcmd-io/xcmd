@@ -1470,6 +1470,7 @@ impl XcmdApp {
         if !key_problems.is_empty() {
             app.long_toast(format!("Keys in settings skipped: {}", key_problems.join("; ")));
         }
+        app.read_own_commands();
         app
     }
 
@@ -3127,6 +3128,7 @@ impl XcmdApp {
             CommandId::ToggleBookmark => self.ask_new_bookmark(ctx, a),
             CommandId::GoToBookmark(i) => self.open_bookmark(a, i),
             CommandId::OwnCommand(i) => self.run_own_command(i),
+            CommandId::NewOwnCommand => self.ask_new_command(ctx, crate::own_commands::OwnCommand::new("", "")),
             CommandId::SwapPanels => {
                 // Requests are routed by tab uid, so nothing else to fix up.
                 self.sides.swap(0, 1);
@@ -3332,6 +3334,7 @@ impl XcmdApp {
             // A dialog drawn inside the main window while its field has the keyboard.
             || self.prompts.iter().any(|o| o.win.embedded && o.prompt.has_focus)
             || self.bookmark_forms.iter().any(|o| o.win.embedded && o.form.has_focus)
+            || self.own_commands.forms.iter().any(|o| o.win.embedded && o.form.has_focus)
             || self.finds.iter().any(|o| o.win.embedded && o.form.has_focus())
             || self.multi_rename_has_keyboard()
             || self.properties_have_keyboard()
@@ -3581,6 +3584,7 @@ impl eframe::App for XcmdApp {
         let focused = ctx.input(|i| i.focused);
         if focused && !self.was_focused {
             self.refresh_on_focus();
+            self.read_own_commands();
             if let Some((plugin, dir)) = self.cut_from.clone() {
                 self.reread_folder(plugin, &dir);
             }
@@ -3621,6 +3625,13 @@ impl eframe::App for XcmdApp {
         self.follow_cursor();
         let theme = self.theme.clone();
         self.update_column_set_menus();
+        // (What a context menu opened in this frame, or open, has.)
+        if self.popup_open || ctx.input(|i| !i.events.is_empty()) {
+            for side in 0..2 {
+                let menu = self.own_menu(side);
+                self.panel_mut(side).own_menu = menu;
+            }
+        }
         // "Sort by …" for each sortable column of the active tab, "Show …
         // column" / "Hide … column" for each column but the name, and
         // "Column set: …" for each set of its plugin.
@@ -3665,6 +3676,7 @@ impl eframe::App for XcmdApp {
         self.show_prompts(ctx, &theme);
         self.show_theme_deletion(ctx, &theme);
         self.show_bookmark_forms(ctx, &theme);
+        self.show_command_forms(ctx, &theme);
         self.show_finds(ctx, &theme);
         self.show_multi_renames(ctx, &theme);
         self.show_properties(ctx, &theme);

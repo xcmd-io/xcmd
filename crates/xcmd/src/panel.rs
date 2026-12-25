@@ -403,6 +403,8 @@ pub struct Panel {
     pub column_set: Option<String>,
     /// The column sets the header's menu offers.
     pub column_sets: ColumnSetMenu,
+    /// The user's own commands the context menus offer.
+    pub own_menu: OwnMenu,
     /// Changes when a header starts or stops being moved: the other
     /// headers' slides start afresh.
     col_gen: u64,
@@ -488,6 +490,7 @@ impl Panel {
             col_gen: 0,
             column_set: None,
             column_sets: ColumnSetMenu::default(),
+            own_menu: OwnMenu::default(),
             results: None,
             search_ended: false,
             next_search: None,
@@ -1960,7 +1963,7 @@ impl Panel {
         if list_bg.secondary_clicked() {
             actions.push(PanelAction::Focus);
         }
-        list_bg.context_menu(|ui| crate::menu_keys::keyboard(ui, |ui| list_context_menu(ui, &mut actions)));
+        list_bg.context_menu(|ui| crate::menu_keys::keyboard(ui, |ui| list_context_menu(ui, &self.own_menu.empty, &mut actions)));
         let n = self.ui_len();
         // A search whose items are no longer kept: where the button that
         // runs it again goes (drawn over the list, after it).
@@ -2995,7 +2998,7 @@ impl Panel {
                 }
             }
             if !system_menu {
-                resp.context_menu(|ui| crate::menu_keys::keyboard(ui, |ui| item_context_menu(ui, is_dir, actions)));
+                resp.context_menu(|ui| crate::menu_keys::keyboard(ui, |ui| item_context_menu(ui, is_dir, &self.own_menu.items, actions)));
             }
         }
         if resp.clicked() || resp.double_clicked() {
@@ -3031,7 +3034,34 @@ fn context_command(ui: &mut Ui, actions: &mut Vec<PanelAction>, label: &str, com
     }
 }
 
-fn item_context_menu(ui: &mut Ui, is_dir: bool, actions: &mut Vec<PanelAction>) {
+/// The user's own commands in a context menu.
+#[derive(Clone, Default)]
+pub struct OwnMenu {
+    pub items: Vec<(CommandId, String)>,
+    /// In the list's empty area.
+    pub empty: Vec<(CommandId, String)>,
+}
+
+/// A group of the user's own commands; more than a few are in a submenu.
+fn own_commands_menu(ui: &mut Ui, own: &[(CommandId, String)], actions: &mut Vec<PanelAction>) {
+    const FEW: usize = 5;
+    if own.is_empty() {
+        return;
+    }
+    ui.separator();
+    let list = |ui: &mut Ui, actions: &mut Vec<PanelAction>| {
+        for (command, name) in own {
+            context_command(ui, actions, name, *command);
+        }
+    };
+    if own.len() > FEW {
+        ui.menu_button("Commands", |ui| list(ui, actions));
+    } else {
+        list(ui, actions);
+    }
+}
+
+fn item_context_menu(ui: &mut Ui, is_dir: bool, own: &[(CommandId, String)], actions: &mut Vec<PanelAction>) {
     ui.set_min_width(190.0);
     context_command(ui, actions, "Open", CommandId::Open);
     if is_dir {
@@ -3049,16 +3079,21 @@ fn item_context_menu(ui: &mut Ui, is_dir: bool, actions: &mut Vec<PanelAction>) 
     ui.separator();
     context_command(ui, actions, "Rename…", CommandId::Rename);
     context_command(ui, actions, "Delete…", CommandId::Delete);
+    own_commands_menu(ui, own, actions);
+    if !own.is_empty() {
+        ui.separator();
+    }
     context_command(ui, actions, "Properties…", CommandId::Properties);
 }
 
-fn list_context_menu(ui: &mut Ui, actions: &mut Vec<PanelAction>) {
+fn list_context_menu(ui: &mut Ui, own: &[(CommandId, String)], actions: &mut Vec<PanelAction>) {
     ui.set_min_width(190.0);
     context_command(ui, actions, "New folder…", CommandId::NewFolder);
     context_command(ui, actions, "Paste", CommandId::Paste);
     context_command(ui, actions, "Refresh", CommandId::Refresh);
     ui.separator();
     context_command(ui, actions, "Select all", CommandId::SelectAll);
+    own_commands_menu(ui, own, actions);
 }
 
 impl Panel {

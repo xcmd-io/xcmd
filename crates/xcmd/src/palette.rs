@@ -140,6 +140,8 @@ pub enum CommandId {
     GoToBookmark(usize),
     /// Runs the user's own command number n (see `own_commands`).
     OwnCommand(usize),
+    /// New command…: the form of a new one.
+    NewOwnCommand,
     /// New names for the selected items (or all) from a pattern (Ctrl+M).
     MultiRename,
     /// Undoes the last multi-rename, after showing what it renames back
@@ -273,6 +275,7 @@ const NAMED: &[CommandId] = {
         C::DrivesRight,
         C::Bookmarks,
         C::ToggleBookmark,
+        C::NewOwnCommand,
         C::MultiRename,
         C::UndoMultiRename,
         C::Properties,
@@ -382,6 +385,7 @@ impl CommandId {
             C::DrivesRight => "drives-right",
             C::Bookmarks => "bookmarks",
             C::ToggleBookmark => "toggle-bookmark",
+            C::NewOwnCommand => "new-command",
             C::MultiRename => "multi-rename",
             C::UndoMultiRename => "undo-multi-rename",
             C::Properties => "properties",
@@ -477,7 +481,7 @@ impl Command {
             | C::Bookmarks | C::ToggleBookmark | C::DrivesLeft | C::DrivesRight => 0,
             C::Copy | C::Move | C::CopyHere | C::MoveHere | C::Pack | C::PackMove | C::Extract | C::CalcSizes | C::CopyToClipboard
             | C::CutToClipboard | C::Paste | C::Edit | C::EditNew | C::NewFolder | C::SymbolicLink | C::HardLink | C::Rename
-            | C::MultiRename
+            | C::MultiRename | C::NewOwnCommand
             | C::UndoMultiRename | C::Delete | C::DeletePermanently | C::Properties | C::ChangeAttributes
             | C::OpenSystemProperties | C::UndoProperties => 1,
             C::SelectAll | C::DeselectAll | C::InvertSelection | C::SelectPattern | C::DeselectPattern => 2,
@@ -577,6 +581,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: CommandId::DrivesRight, title: "Drives and places: right panel…", hints: "" },
     Command { id: CommandId::Bookmarks, title: "Bookmarks…", hints: "" },
     Command { id: CommandId::ToggleBookmark, title: "Add bookmark…", hints: "" },
+    Command { id: CommandId::NewOwnCommand, title: "New command…", hints: "" },
     Command { id: CommandId::MirrorPanel, title: "Show this folder in other panel", hints: "" },
     Command { id: CommandId::FolderToLeft, title: "Open folder in the left panel", hints: "" },
     Command { id: CommandId::FolderToRight, title: "Open folder in the right panel", hints: "" },
@@ -669,11 +674,13 @@ impl Palette {
         // The keys as pressed on this system (Cmd on macOS), kept for the
         // entries to borrow.
         let shown: Vec<String> = COMMANDS.iter().map(|c| c.shown_keys(keymap)).collect();
+        let label = |id: CommandId| keymap.keys_of(id).map(|k| k.label()).collect::<Vec<_>>().join(", ");
+        let extra_keys: Vec<String> = extra.iter().map(|d| label(d.id)).collect();
         let all: Vec<Entry<'_>> = COMMANDS
             .iter()
             .zip(&shown)
             .map(|(c, keys)| Entry { id: c.id, title: c.title, keys: keys.as_ref() })
-            .chain(extra.iter().map(|d| Entry { id: d.id, title: &d.title, keys: "" }))
+            .chain(extra.iter().zip(&extra_keys).map(|(d, keys)| Entry { id: d.id, title: &d.title, keys }))
             .collect();
         let mut m: Vec<(usize, i32, Vec<usize>)> = all
             .iter()
