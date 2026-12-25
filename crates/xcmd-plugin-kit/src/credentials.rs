@@ -49,6 +49,12 @@ impl Secret {
     /// Saves `password`. In files: not when passwords aren't saved there,
     /// or the key isn't given (then it simply isn't saved).
     pub async fn set(&self, password: &str, job: &mut Job) -> Result<()> {
+        self.set_or(password, "Signed in, but the OS credential store could not save the password", job).await
+    }
+
+    /// [`Secret::set`]; `refused` says what the OS credential store failed
+    /// to do, for secrets other than an account's password.
+    pub async fn set_or(&self, password: &str, refused: &'static str, job: &mut Job) -> Result<()> {
         if let Some(dir) = xcmd_core::secrets::store_dir() {
             if xcmd_core::secrets::state(&dir) == xcmd_core::secrets::State::Off {
                 return Ok(());
@@ -61,9 +67,7 @@ impl Secret {
         let me = self.clone();
         let password = Zeroizing::new(password.to_owned());
         blocking(move || {
-            me.entry()?
-                .set_password(&password)
-                .map_err(|error| credential_error("Signed in, but the OS credential store could not save the password", error))
+            me.entry()?.set_password(&password).map_err(|error| credential_error(refused, error))
         })
         .await
     }

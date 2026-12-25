@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use xcmd_plugin_kit::credentials::Secret;
 use zeroize::Zeroizing;
 
 use crate::{code, Choice, Failure, FormField, Job, Result};
@@ -76,6 +77,11 @@ impl Connection {
             self.host.to_lowercase(),
             self.port
         )
+    }
+
+    /// Its saved password: one per account, shared by connections to it.
+    pub fn secret(&self) -> Secret {
+        Secret::new("xcmd.sftp", self.credential_id())
     }
 }
 
@@ -255,8 +261,7 @@ pub async fn edit(name: &str, before: &Connection, after: &Connection) -> Result
     .map_err(config_error)?;
     let old = before.credential_id();
     if after.credential_id() != old && !load()?.values().any(|c| c.credential_id() == old) {
-        let before = before.clone();
-        credential(move || forget_password(&before)).await?;
+        before.secret().forget().await?;
     }
     Ok(())
 }
@@ -298,8 +303,7 @@ pub async fn remove(name: &str) -> Result<()> {
         .values()
         .any(|c| c.credential_id() == connection.credential_id())
     {
-        let connection = connection.clone();
-        credential(move || forget_password(&connection)).await?;
+        connection.secret().forget().await?;
     }
     xcmd_core::config::update(|config| {
         let connections = table(table(table(config, "plugin")?, "sftp")?, "connections")?;
@@ -458,150 +462,11 @@ pub async fn ask_password(
     Ok(Zeroizing::new(password))
 }
 
-fn entry(connection: &Connection) -> Result<keyring::Entry> {
-    keyring::Entry::new("xcmd.sftp", &connection.credential_id())
-        .map_err(|error| credential_error("Cannot access the OS credential store", error))
-}
-
-fn credential_error(message: &str, error: keyring::Error) -> Failure {
-    let message = message.to_owned();
-    #[cfg(windows)]
-    let message = match &error {
-        keyring::Error::NoStorageAccess(source) | keyring::Error::PlatformFailure(source) => {
-            match source.downcast_ref::<keyring::windows::Error>() {
-                Some(error) => format!("{message} (Windows error {})", error.0),
-                None => message,
-            }
-        }
-        _ => message,
-    };
-    #[cfg(not(windows))]
-    let _ = error;
-    Failure::new("credentials", message)
-}
-
-async fn credential<T: Send + 'static>(
-    operation: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    // Secret Service's synchronous API must not run on a Tokio worker.
-    tokio::task::spawn_blocking(operation)
-        .await
-        .map_err(|_| Failure::new("credentials", "OS credential store task failed"))?
-}
-
-/// A password or passphrase saved in files (portable xcmd), asking xcmd
-/// for the key only if there is one.
-async fn file_secret(dir: &std::path::Path, service: &str, account: &str, job: &mut Job) -> Result<Option<Zeroizing<String>>> {
-    let (package, name) = xcmd_core::secrets::entry_name(service, account);
-    if !xcmd_core::secrets::has(dir, &package, &name) {
-        return Ok(None);
-    }
-    let Some(key) = job.unlock().await? else { return Ok(None) };
-    xcmd_core::secrets::get(dir, &key, &package, &name)
-        .map_err(|e| Failure::new("credentials", format!("Cannot read the saved password: {e}")))
-}
-
-/// Saves a password or passphrase in files (portable xcmd), unless they
-/// aren't saved there or the key isn't given.
-async fn save_file_secret(dir: &std::path::Path, service: &str, account: &str, secret: &str, job: &mut Job) -> Result<()> {
-    if xcmd_core::secrets::state(dir) == xcmd_core::secrets::State::Off {
-        return Ok(());
-    }
-    let Some(key) = job.unlock().await? else { return Ok(()) };
-    let (package, name) = xcmd_core::secrets::entry_name(service, account);
-    xcmd_core::secrets::set(dir, &key, &package, &name, secret)
-        .map_err(|e| Failure::new("credentials", format!("Signed in, but the password could not be saved: {e}")))
-}
-
-/// The saved password of `connection`: in files with portable xcmd, else in
-/// the OS credential store.
-pub async fn saved_password(connection: &Connection, job: &mut Job) -> Result<Option<Zeroizing<String>>> {
-    match xcmd_core::secrets::store_dir() {
-        Some(dir) => file_secret(&dir, "xcmd.sftp", &connection.credential_id(), job).await,
-        None => password(connection).await,
-    }
-}
-
-pub async fn password(connection: &Connection) -> Result<Option<Zeroizing<String>>> {
-    let connection = connection.clone();
-    credential(move || match entry(&connection)?.get_password() {
-        Ok(password) => Ok(Some(Zeroizing::new(password))),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(credential_error(
-            "Cannot read SFTP password from the OS credential store",
-            error,
-        )),
-    })
-    .await
-}
-
-pub async fn save_password(connection: &Connection, password: &str) -> Result<()> {
-    let connection = connection.clone();
-    let password = Zeroizing::new(password.to_owned());
-    credential(move || {
-        entry(&connection)?.set_password(&password).map_err(|error| {
-            credential_error("Authentication succeeded, but the OS credential store could not save the password", error)
-        })
-    })
-    .await
-}
-
-pub async fn save_password_or_confirm(
-    connection: &Connection,
-    password: &str,
-    job: &mut Job,
-) -> Result<()> {
-    if let Some(dir) = xcmd_core::secrets::store_dir() {
-        return save_file_secret(&dir, "xcmd.sftp", &connection.credential_id(), password, job).await;
-    }
-    if let Err(error) = save_password(connection, password).await {
-        let answer = job
-            .form(
-                "Password could not be saved",
-                format!(
-                    "{}\n{}\n\nContinue with the authenticated connection without saving the password? You may be asked for it again when reconnecting. No password will be written to a file.",
-                    connection.credential_id(),
-                    error.message,
-                ),
-                Vec::new(),
-                vec![Choice::new("continue", "Continue without saving")],
-            )
-            .await?;
-        if answer.choice != "continue" {
-            return Err(Failure::new(code::CANCELLED, "Cancelled"));
-        }
-    }
-    Ok(())
-}
-
 /// A key's passphrase is the key's, not an account's: one entry per key,
 /// named by its public key's SHA-256 fingerprint (or, for a key whose
 /// public half can't be read without the passphrase, by its path).
-fn key_entry(key_id: &str) -> Result<keyring::Entry> {
-    keyring::Entry::new("xcmd.sftp.key", key_id)
-        .map_err(|error| credential_error("Cannot access the OS credential store", error))
-}
-
-/// The saved passphrase of key `key_id`: in files with portable xcmd, else
-/// in the OS credential store.
-pub async fn saved_key_passphrase(key_id: &str, job: &mut Job) -> Result<Option<Zeroizing<String>>> {
-    match xcmd_core::secrets::store_dir() {
-        Some(dir) => file_secret(&dir, "xcmd.sftp.key", key_id, job).await,
-        None => key_passphrase(key_id).await,
-    }
-}
-
-pub async fn key_passphrase(key_id: &str) -> Result<Option<Zeroizing<String>>> {
-    let key_id = key_id.to_owned();
-    credential(move || match key_entry(&key_id)?.get_password() {
-        Ok(passphrase) => Ok(Some(Zeroizing::new(passphrase))),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(credential_error(
-            "Cannot read the SSH key's passphrase from the OS credential store",
-            error,
-        )),
-    })
-    .await
+pub fn key_secret(key_id: &str) -> Secret {
+    Secret::new("xcmd.sftp.key", key_id)
 }
 
 /// Saves a passphrase that just unlocked its key. If the credential store
@@ -611,21 +476,8 @@ pub async fn save_key_passphrase_or_confirm(
     passphrase: &str,
     job: &mut Job,
 ) -> Result<()> {
-    if let Some(dir) = xcmd_core::secrets::store_dir() {
-        return save_file_secret(&dir, "xcmd.sftp.key", key_id, passphrase, job).await;
-    }
-    let id = key_id.to_owned();
-    let secret = Zeroizing::new(passphrase.to_owned());
-    let saved = credential(move || {
-        key_entry(&id)?.set_password(&secret).map_err(|error| {
-            credential_error(
-                "The key is unlocked, but the OS credential store could not save its passphrase",
-                error,
-            )
-        })
-    })
-    .await;
-    if let Err(error) = saved {
+    let refused = "The key is unlocked, but the OS credential store could not save its passphrase";
+    if let Err(error) = key_secret(key_id).set_or(passphrase, refused, job).await {
         let answer = job
             .form(
                 "Passphrase could not be saved",
@@ -642,21 +494,6 @@ pub async fn save_key_passphrase_or_confirm(
         }
     }
     Ok(())
-}
-
-fn forget_password(connection: &Connection) -> Result<()> {
-    if let Some(dir) = xcmd_core::secrets::store_dir() {
-        let (package, name) = xcmd_core::secrets::entry_name("xcmd.sftp", &connection.credential_id());
-        return xcmd_core::secrets::delete(&dir, &package, &name)
-            .map_err(|e| Failure::new("credentials", format!("Cannot remove the saved password: {e}")));
-    }
-    match entry(connection)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(credential_error(
-            "Cannot remove SFTP password from the OS credential store",
-            error,
-        )),
-    }
 }
 
 #[cfg(test)]
@@ -734,48 +571,25 @@ mod tests {
         assert_eq!(connection.credential_id(), "user@localhost:22");
     }
 
-    #[cfg(windows)]
     #[test]
-    #[ignore = "Requires working Windows Credential Manager access; run explicitly with --ignored"]
-    fn native_password_roundtrip_uses_windows_credential_store() {
+    #[ignore = "Uses this computer's real credential store; run explicitly with --ignored"]
+    fn native_password_roundtrip_uses_the_os_credential_store() {
         let temporary = tempfile::tempdir().unwrap();
-        let connection = Connection {
+        let secret = Connection {
             host: "xcmd-credential-test.invalid".into(),
             port: 22,
-            username: temporary
-                .path()
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
-            host_key: None,
-            identity_file: None,
-            agent: None,
-        };
-        struct Cleanup(keyring::Entry);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                if let Err(error) = self.0.delete_credential() {
-                    if !matches!(error, keyring::Error::NoEntry) {
-                        eprintln!("xcmd-plugin-sftp: cannot remove temporary test credential");
-                    }
-                }
-            }
+            username: temporary.path().file_name().unwrap().to_string_lossy().into_owned(),
+            ..Default::default()
         }
-        let cleanup = Cleanup(entry(&connection).unwrap());
-        cleanup
-            .0
-            .set_password("temporary xcmd test password")
-            .expect("Windows Credential Manager is unavailable");
+        .secret();
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            save_password(&connection, "temporary xcmd test password")
-                .await
-                .unwrap();
-            let saved = password(&connection).await.unwrap().unwrap();
-            assert_eq!(saved.as_str(), "temporary xcmd test password");
-            forget_password(&connection).unwrap();
-            assert!(password(&connection).await.unwrap().is_none());
+            let (mut job, _handle) = xcmd_plugin_kit::Job::detached(1);
+            secret.set("temporary xcmd test password", &mut job).await.unwrap();
+            let saved = secret.get(&mut job).await;
+            // Before anything can fail, so that nothing is left behind.
+            secret.forget().await.unwrap();
+            assert_eq!(saved.unwrap().unwrap().as_str(), "temporary xcmd test password");
+            assert!(secret.get(&mut job).await.unwrap().is_none());
         });
-        drop(cleanup);
     }
 }

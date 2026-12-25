@@ -111,6 +111,17 @@ impl Job {
         }
     }
 
+    /// From now on, [`Job::uploaded`] tells xcmd how far the write is.
+    pub fn report_upload(&mut self, upload: Option<UploadProgress>) {
+        self.upload = upload;
+    }
+
+    /// How many questions it has asked (forms, `unlock`, items that are
+    /// there already).
+    pub fn asked(&self) -> u64 {
+        self.q
+    }
+
     pub fn is_cancelled(&self) -> bool {
         *self.cancelled.borrow()
     }
@@ -216,6 +227,13 @@ pub struct JobHandle {
 impl JobHandle {
     pub fn cancel(&self) {
         let _ = self.cancel.send(true);
+    }
+
+    /// Leaves the job with the answers it has: a question past them is
+    /// cancelled.
+    pub fn leave(self) {
+        // Dropping it would count as cancelling the job.
+        std::mem::forget(self.cancel);
     }
 
     /// Sends it a request, as [`run`] does to a session.

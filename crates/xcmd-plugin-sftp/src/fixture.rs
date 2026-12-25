@@ -713,13 +713,11 @@ async fn copies_and_moves_within(fixture: &Fixture, session: &Session, connectio
         for (moving, choice) in [(false, "skip"), (false, "overwrite"), (false, "overwrite_older"), (true, "skip"), (true, "overwrite")] {
             set(&before);
             fixture.times.lock().unwrap().extend([("/in/docs/a".to_owned(), 5), ("/out/docs/a".to_owned(), 9)]);
-            let (_cancel, cancelled) = tokio::sync::watch::channel(false);
-            let (answers, receiver) = mpsc::unbounded_channel();
-            answers.send(crate::Answer { q: 1, choice: choice.into(), values: BTreeMap::new(), all: true }).unwrap();
-            let mut job = Job { id: 72, cancelled, commands: None, upload: None, always: None, copying: None, answers: receiver, q: 0 };
+            let (mut job, handle_of) = detached(72);
+            handle_of.choose(1, choice, true);
             let request = Request::Copy { id: 72, path: "/server/in".into(), names: vec!["docs".into()], dst: "/server/out".into(), rename_to: None, move_items: moving };
             handle(request, clients, &Writes::default(), &mut job).await.unwrap();
-            assert_eq!(job.q, 1, "only a is there already");
+            assert_eq!(job.asked(), 1, "only a is there already");
             let replaced = choice == "overwrite";
             let copying = job.copying.unwrap();
             assert_eq!(copying.skipped, u64::from(!replaced));
@@ -736,10 +734,8 @@ async fn copies_and_moves_within(fixture: &Fixture, session: &Session, connectio
         }
         // A file in the way of a folder: only skipped, with all in it.
         set(&[("/in", None), ("/in/docs", None), ("/in/docs/a", Some("a")), ("/out", None), ("/out/docs", Some("a file"))]);
-        let (_cancel, cancelled) = tokio::sync::watch::channel(false);
-        let (answers, receiver) = mpsc::unbounded_channel();
-        answers.send(crate::Answer { q: 1, choice: "overwrite".into(), values: BTreeMap::new(), all: false }).unwrap();
-        let mut job = Job { id: 73, cancelled, commands: None, upload: None, always: None, copying: None, answers: receiver, q: 0 };
+        let (mut job, handle_of) = detached(73);
+        handle_of.choose(1, "overwrite", false);
         let request = Request::Copy { id: 73, path: "/server/in".into(), names: vec!["docs".into()], dst: "/server/out".into(), rename_to: None, move_items: true };
         handle(request, clients, &Writes::default(), &mut job).await.unwrap();
         assert_eq!(state(), ["/in/docs/", "/in/docs/a=a", "/out/docs=a file"]);
@@ -849,7 +845,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             else {
                 unreachable!()
             };
-            assert!(message.contains("Authentication succeeded"));
+            assert!(message.contains("Signed in, but"));
             assert!(!message.contains("fixture-password"));
             assert!(fields.is_empty());
             assert_eq!(
@@ -908,32 +904,11 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             identity_file: None,
             agent: None,
         };
-        let (_create_cancel, create_cancelled) = tokio::sync::watch::channel(false);
-        let (create_answers, create_receiver) = mpsc::unbounded_channel();
+        let (mut create_job, create) = detached(0);
         for (q, configured_port) in [(1, 0), (2, port)] {
-            create_answers
-                .send(crate::Answer {
-                    q,
-                    all: false,
-                    choice: "save".into(),
-                    values: BTreeMap::from([
-                        ("host".into(), "127.0.0.1".into()),
-                        ("port".into(), configured_port.to_string()),
-                        ("username".into(), "fixture".into()),
-                    ]),
-                })
-                .unwrap();
+            let port = configured_port.to_string();
+            create.answer(q, "save", &[("host", "127.0.0.1"), ("port", &port), ("username", "fixture")]);
         }
-        let mut create_job = Job {
-            id: 0,
-            cancelled: create_cancelled,
-            commands: None,
-            upload: None,
-            always: None,
-            copying: None,
-            answers: create_receiver,
-            q: 0,
-        };
         handle(
             Request::Roots { id: 0 },
             &Clients::default(),
@@ -963,7 +938,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
         .await
         .unwrap();
         assert_eq!(
-            create_job.q, 2,
+            create_job.asked(), 2,
             "Invalid port must be reported and the form offered again"
         );
         assert_eq!(connections::load().unwrap()["server"], connection);
@@ -975,36 +950,11 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
         )
         .await
         .unwrap();
-        let (_cancel, cancelled) = tokio::sync::watch::channel(false);
-        let (answers, receiver) = mpsc::unbounded_channel();
-        answers
-            .send(crate::Answer {
-                q: 1,
-                all: false,
-                choice: "trust".into(),
-                values: BTreeMap::new(),
-            })
-            .unwrap();
-        answers
-            .send(crate::Answer {
-                q: 2,
-                all: false,
-                choice: "connect".into(),
-                values: BTreeMap::from([("password".into(), "fixture-password".into())]),
-            })
-            .unwrap();
-        let mut job = Job {
-            id: 1,
-            cancelled,
-            commands: None,
-            upload: None,
-            always: None,
-            copying: None,
-            answers: receiver,
-            q: 0,
-        };
+        let (mut job, answers) = detached(1);
+        answers.answer(1, "trust", &[]);
+        answers.answer(2, "connect", &[("password", "fixture-password")]);
         let session = connect("server", &connection, &mut job).await.unwrap();
-        assert_eq!(job.q, 2);
+        assert_eq!(job.asked(), 2);
         assert_eq!(
             connections::load().unwrap()["server"].host_key,
             Some(fingerprint)
@@ -1015,9 +965,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
                 .contains("fixture-password")
         );
         assert_eq!(
-            connections::password(&session.connection)
-                .await
-                .unwrap()
+            saved_password(&session.connection).await
                 .unwrap()
                 .as_str(),
             "fixture-password"
@@ -1143,7 +1091,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             .await
             .unwrap();
         assert_eq!(
-            job.q, 2,
+            job.asked(), 2,
             "Reconnecting should use the saved password without a form"
         );
         session.sftp.close().await.unwrap();
@@ -1170,7 +1118,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             .await
             .unwrap();
         assert!(slot.lock().await.is_some());
-        assert_eq!(job.q, 2);
+        assert_eq!(job.asked(), 2);
         let auth_count = fixture.passwords.load(Ordering::Relaxed);
         assert_eq!(
             handle(
@@ -1196,13 +1144,9 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
                     ..cached.connection.clone()
                 };
                 connections::insert(name, &other).unwrap();
-                connections::save_password(&other, "fixture-password")
-                    .await
-                    .unwrap();
+                save_password(&other, "fixture-password").await;
             }
-            let (_cancel, cancelled) = tokio::sync::watch::channel(false);
-            let (_answers, answers) = mpsc::unbounded_channel();
-            let (controls, commands) = mpsc::channel(64);
+            let (mut shell_job, controls) = detached(id);
             for command in [
                 Request::ShellInput {
                     id,
@@ -1217,23 +1161,15 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
                     id,
                     path: format!("/{name}/a 'quote'"),
                 },
+                // Of a request that finished meanwhile: not the shell's.
+                Request::Cancel { id: 900, target: 899 },
                 Request::ShellInput {
                     id,
                     data: base64::engine::general_purpose::STANDARD.encode("exit\r"),
                 },
             ] {
-                controls.send(command).await.unwrap();
+                controls.command(command);
             }
-            let mut shell_job = Job {
-                id,
-                cancelled,
-                answers,
-                commands: Some(commands),
-                upload: None,
-                always: None,
-                copying: None,
-                q: 0,
-            };
             tokio::time::timeout(
                 Duration::from_secs(5),
                 handle(
@@ -1252,7 +1188,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             .unwrap()
             .unwrap();
             assert_eq!(
-                shell_job.q, 0,
+                shell_job.asked(), 0,
                 "Shell must reuse SFTP configuration, trust and credentials"
             );
             if name == "server" {
@@ -1280,19 +1216,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             .unwrap()
             .iter()
             .any(|data| data.as_slice() == b"cd -- '/a '\"'\"'quote'\"'\"''\r"));
-        let (cancel, cancelled) = tokio::sync::watch::channel(false);
-        let (_answers, answers) = mpsc::unbounded_channel();
-        let (_controls, commands) = mpsc::channel(64);
-        let mut shell_job = Job {
-            id: 82,
-            cancelled,
-            answers,
-            commands: Some(commands),
-            upload: None,
-            always: None,
-            copying: None,
-            q: 0,
-        };
+        let (mut shell_job, controls) = detached(82);
         // Consume earlier starts before waiting for the channel being cancelled.
         tokio::time::timeout(Duration::from_secs(5), fixture.shell_started.notified())
             .await
@@ -1312,7 +1236,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             result = &mut running => panic!("Shell exited before cancellation: {result:?}"),
             _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("Shell never started"),
         }
-        cancel.send(true).unwrap();
+        controls.cancel();
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(5), &mut running)
                 .await
@@ -1589,9 +1513,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
         )
         .await
         .unwrap();
-        assert!(connections::password(&cached.connection)
-            .await
-            .unwrap()
+        assert!(saved_password(&cached.connection).await
             .is_some());
         handle(
             Request::Delete {
@@ -1606,47 +1528,20 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
         )
         .await
         .unwrap();
-        assert!(connections::password(&cached.connection)
-            .await
-            .unwrap()
+        assert!(saved_password(&cached.connection).await
             .is_none());
         fail_writes.store(true, Ordering::Relaxed);
         for choice in ["continue", "cancel"] {
-            let (_cancel, cancelled) = tokio::sync::watch::channel(false);
-            let (answers, receiver) = mpsc::unbounded_channel();
-            answers
-                .send(crate::Answer {
-                    q: 1,
-                    all: false,
-                    choice: "connect".into(),
-                    values: BTreeMap::from([("password".into(), "fixture-password".into())]),
-                })
-                .unwrap();
-            answers
-                .send(crate::Answer {
-                    q: 2,
-                    all: false,
-                    choice: choice.into(),
-                    values: BTreeMap::new(),
-                })
-                .unwrap();
-            let mut job = Job {
-                id: 3,
-                cancelled,
-                commands: None,
-                upload: None,
-                always: None,
-                copying: None,
-                answers: receiver,
-                q: 0,
-            };
+            let (mut job, answers) = detached(3);
+            answers.answer(1, "connect", &[("password", "fixture-password")]);
+            answers.answer(2, choice, &[]);
             let result = tokio::time::timeout(
                 Duration::from_secs(5),
                 connect("unsaved", &cached.connection, &mut job),
             )
             .await
             .unwrap();
-            assert_eq!(job.q, 2, "Saving failure must require an explicit choice");
+            assert_eq!(job.asked(), 2, "Saving failure must require an explicit choice");
             if choice == "continue" {
                 let unsaved = result.unwrap();
                 let response = read_file(&unsaved, 3, "/upload", 0, 1, None).await.unwrap();
@@ -1654,9 +1549,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
             } else {
                 assert_eq!(result.err().unwrap().code, code::CANCELLED);
             }
-            assert!(connections::password(&cached.connection)
-                .await
-                .unwrap()
+            assert!(saved_password(&cached.connection).await
                 .is_none());
             assert!(
                 !std::fs::read_to_string(xcmd_core::config::config_file().unwrap())
@@ -1671,30 +1564,27 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
 
 /// A job whose forms get `answers` (choice, then field values) in order.
 fn answering(answers: &[(&str, &[(&str, &str)])]) -> Job {
-    let (cancel, cancelled) = tokio::sync::watch::channel(false);
-    std::mem::forget(cancel);
-    let (sender, receiver) = mpsc::unbounded_channel();
+    let (job, handle) = detached(7);
     for (i, (choice, values)) in answers.iter().enumerate() {
-        sender
-            .send(crate::Answer {
-                q: i as u64 + 1,
-                all: false,
-                choice: (*choice).into(),
-                values: values.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
-            })
-            .unwrap();
+        handle.answer(i as u64 + 1, choice, values);
     }
-    drop(sender); // An unexpected form then ends as cancelled.
-    Job {
-        id: 7,
-        cancelled,
-        commands: None,
-        upload: None,
-        always: None,
-        copying: None,
-        answers: receiver,
-        q: 0,
-    }
+    handle.leave(); // An unexpected form then ends as cancelled.
+    job
+}
+
+/// A job, and what cancels it and answers its forms.
+fn detached(id: u64) -> (Job, xcmd_plugin_kit::JobHandle) {
+    let (job, handle) = xcmd_plugin_kit::Job::detached(id);
+    (Job::new(job), handle)
+}
+
+/// The saved password of `connection`.
+async fn saved_password(connection: &Connection) -> Option<zeroize::Zeroizing<String>> {
+    connection.secret().get(&mut detached(0).0).await.unwrap()
+}
+
+async fn save_password(connection: &Connection, password: &str) {
+    connection.secret().set(password, &mut detached(0).0).await.unwrap();
 }
 
 /// Starts the fixture server taking `methods`; returns its port.
@@ -1800,7 +1690,7 @@ fn live_key_and_agent_authentication() {
         accept(&[&ed25519]);
         let mut job = answering(&[]);
         connect("c", &at(both), &mut job).await.unwrap();
-        assert_eq!(job.q, 0);
+        assert_eq!(job.asked(), 0);
         assert_eq!(signatures(), ["ssh-ed25519"]);
         assert_eq!(fixture.passwords.load(Ordering::Relaxed), 0);
 
@@ -1808,7 +1698,7 @@ fn live_key_and_agent_authentication() {
         fixture.key_then_password.store(true, Ordering::Relaxed);
         let mut job = answering(&[("connect", &[("password", "fixture-password")])]);
         connect("c", &at(both), &mut job).await.unwrap();
-        assert_eq!(job.q, 1, "the password form after the key");
+        assert_eq!(job.asked(), 1, "the password form after the key");
         assert_eq!(fixture.passwords.load(Ordering::Relaxed), 1);
         fixture.key_then_password.store(false, Ordering::Relaxed);
 
@@ -1844,17 +1734,17 @@ fn live_key_and_agent_authentication() {
             ("save", &[("passphrase", "correct horse")]),
         ]);
         connect("c", &work, &mut job).await.unwrap();
-        assert_eq!(job.q, 2);
+        assert_eq!(job.asked(), 2);
         assert_eq!(signatures(), ["ecdsa-sha2-nistp256"], "the default key isn't offered");
         // Unlocked for the plugin's life…
         let mut job = answering(&[]);
         connect("c", &work, &mut job).await.unwrap();
-        assert_eq!(job.q, 0);
+        assert_eq!(job.asked(), 0);
         // …and saved for the next one.
         crate::auth::forget_unlocked_keys();
         let mut job = answering(&[]);
         connect("c", &work, &mut job).await.unwrap();
-        assert_eq!(job.q, 0);
+        assert_eq!(job.asked(), 0);
         // Cancelling the passphrase form cancels connecting.
         crate::auth::forget_unlocked_keys();
         let other = PrivateKey::random(rng, Algorithm::Ed25519).unwrap().encrypt(rng, "x").unwrap();
@@ -1890,7 +1780,7 @@ fn live_key_and_agent_authentication() {
             let mut job = answering(&[("unlock", &[("passphrase", "123")])]);
             let putty = Connection { identity_file: Some(format!("~/keys/{name}")), ..at(keys_only) };
             connect("c", &putty, &mut job).await.unwrap();
-            assert_eq!(job.q, 1, "{name}");
+            assert_eq!(job.asked(), 1, "{name}");
         }
 
         // The agent (Unix): its keys first, then the files.
@@ -1920,7 +1810,7 @@ fn live_key_and_agent_authentication() {
             accept(&[last]);
             let mut job = answering(&[]);
             connect("c", &agent, &mut job).await.unwrap();
-            assert_eq!(job.q, 0);
+            assert_eq!(job.asked(), 0);
             assert_eq!(signatures().len(), 2, "both agent keys, in the agent's order");
 
             // Nothing accepted: the agent's keys, then the default file.
@@ -1940,7 +1830,7 @@ fn live_key_and_agent_authentication() {
             connect("c", &Connection { identity_file: Some("~/keys/held".into()), ..agent.clone() }, &mut job)
                 .await
                 .unwrap();
-            assert_eq!(job.q, 0);
+            assert_eq!(job.asked(), 0);
             assert_eq!(signatures().len(), 1, "the other agent key isn't offered");
 
             // agent = false: never asked.
@@ -2000,7 +1890,7 @@ fn connection_properties() {
         };
         connections::insert("a", &account).unwrap();
         connections::insert("b", &account).unwrap();
-        connections::save_password(&account, "pw").await.unwrap();
+        save_password(&account, "pw").await;
         let get = |name: &str| connections::load().unwrap().remove(name).unwrap();
         let set = |names: &[&str], set: &[(&str, PropValue)]| Request::SetProps {
             id: 2,
@@ -2051,17 +1941,17 @@ fn connection_properties() {
         run(set(&["a"], &[("port", PropValue::Int(2222))])).await.unwrap();
         let a = get("a");
         assert_eq!((a.port, a.host_key.as_deref()), (2222, None));
-        assert!(connections::password(&account).await.unwrap().is_some());
+        assert!(saved_password(&account).await.is_some());
 
         // A host differing only in case is the same server.
         run(set(&["b"], &[("host", PropValue::Text("H.EXAMPLE".into()))])).await.unwrap();
         assert_eq!(get("b").host_key.as_deref(), Some("SHA256:a"));
-        assert!(connections::password(&account).await.unwrap().is_some(), "the same account");
+        assert!(saved_password(&account).await.is_some(), "the same account");
 
         // Now nothing uses the account: its saved password is forgotten.
         run(set(&["b"], &[("username", PropValue::Text("v".into()))])).await.unwrap();
         assert_eq!(get("b").username, "v");
-        assert!(connections::password(&account).await.unwrap().is_none());
+        assert!(saved_password(&account).await.is_none());
 
         // Several at once.
         run(set(&["a", "b"], &[("agent", PropValue::Bool(false))])).await.unwrap();

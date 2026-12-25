@@ -24,7 +24,7 @@ const NEW_CONNECTION: &str = "new-connection";
 use crate::{send, Copying, Failure, Job, Result};
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
-type Writes = Mutex<HashMap<u64, StagedWrite>>;
+pub type Writes = Mutex<HashMap<u64, StagedWrite>>;
 
 pub fn info() -> PluginInfo {
     PluginInfo {
@@ -174,7 +174,7 @@ impl Clients {
         let slot = self.slot(name).await;
         let mut guard = tokio::select! {
             guard = slot.lock_owned() => guard,
-            _ = job.cancelled.changed() => return Err(Failure::new(code::CANCELLED, "Cancelled")),
+            _ = job.cancelled() => return Err(Failure::new(code::CANCELLED, "Cancelled")),
         };
         if guard
             .as_ref()
@@ -257,7 +257,7 @@ async fn connect(name: &str, connection: &Connection, job: &mut Job) -> Result<S
                 let _ = reply.send(true);
                 deadline = tokio::time::Instant::now() + TIMEOUT;
             }
-            _ = job.cancelled.changed() => return Err(Failure::new(code::CANCELLED, "Cancelled")),
+            _ = job.cancelled() => return Err(Failure::new(code::CANCELLED, "Cancelled")),
             _ = tokio::time::sleep_until(deadline) => return Err(Failure::new("connection", "SSH handshake timed out")),
         }
     };
@@ -882,7 +882,7 @@ async fn send_staged(mut target: russh_sftp::client::fs::File, stage: &mut Named
         job.sent(sent);
     }
     target.shutdown().await?;
-    job.check()
+    Ok(job.check()?)
 }
 
 /// `result` of an upload to `temporary`, which is removed if it failed.
@@ -1689,7 +1689,7 @@ pub async fn handle(
             }
             Request::WriteCommit { progress, .. } => {
                 let stage = staged.as_mut().unwrap();
-                job.upload = progress.then(|| UploadProgress::new(id, stage.size));
+                job.report_upload(progress.then(|| UploadProgress::new(id, stage.size)));
                 if stage.offset != stage.size {
                     return Err(Failure::new(
                         code::INVALID_PATH,
@@ -1915,7 +1915,7 @@ async fn shell_reply(
     loop {
         let message = tokio::select! {
             result = tokio::time::timeout(TIMEOUT, channel.wait()) => result.map_err(|_| Failure::new("shell", "SSH shell request timed out"))?,
-            _ = job.cancelled.changed() => return Err(Failure::new(code::CANCELLED, "Cancelled")),
+            _ = job.cancelled() => return Err(Failure::new(code::CANCELLED, "Cancelled")),
         };
         match message {
             Some(russh::ChannelMsg::Success) => return Ok(()),
@@ -1975,7 +1975,7 @@ async fn shell(path: &str, cols: u16, rows: u16, clients: &Clients, job: &mut Jo
         shell_reply(&mut channel, name, &mut prompt, job).await?;
         loop {
             tokio::select! {
-                _ = job.cancelled.changed() => return Err(Failure::new(code::CANCELLED, "Cancelled")),
+                _ = job.cancelled() => return Err(Failure::new(code::CANCELLED, "Cancelled")),
                 command = commands.recv() => match command {
                     Some(Request::ShellInput { data, .. }) => {
                         if data.len() > 16384 { return Err(Failure::new("shell", "Shell input chunk is too large")); }
@@ -2005,6 +2005,9 @@ async fn shell(path: &str, cols: u16, rows: u16, clients: &Clients, job: &mut Jo
                             network(channel.data_bytes(bytes)).await?;
                         }
                     }
+                    // Of another request, finished meanwhile: sessions are
+                    // told in case it is something they run.
+                    Some(Request::Cancel { .. }) => {}
                     None => return Err(Failure::new(code::CANCELLED, "Shell control channel closed")),
                     _ => return Err(Failure::new("shell", "Invalid shell control request")),
                 },
@@ -2034,7 +2037,7 @@ async fn shell(path: &str, cols: u16, rows: u16, clients: &Clients, job: &mut Jo
     result
 }
 
-fn done(id: u64, path: Option<String>, name: Option<String>) {
+pub fn done(id: u64, path: Option<String>, name: Option<String>) {
     let parent = path.as_deref().and_then(parent);
     send(Response::Done {
         id,
