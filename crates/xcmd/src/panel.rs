@@ -2032,6 +2032,7 @@ impl Panel {
         // Keyed by tab, so every tab keeps its own scroll position.
         let mut scroll = egui::ScrollArea::vertical().id_salt(("xcmd-panel-rows", self.uid)).auto_shrink([false, false]);
         let autoscroll_speed = self.autoscroll_input(ui, list_rect);
+        let jumps = autoscroll_speed != 0.0 || self.force_scroll.is_some() || self.scroll_to_cursor;
         if autoscroll_speed != 0.0 {
             let dt = ui.input(|i| i.stable_dt).min(0.1);
             let vh = if self.viewport_h > 0.0 { self.viewport_h } else { list_rect.height() };
@@ -2084,6 +2085,15 @@ impl Panel {
             // more): the last row shown stays as readable as the others, and
             // the scroll bar already tells there is more.
             ui.spacing_mut().scroll.fade.strength = 0.0;
+            // An offset set here is where the list goes, at once. egui still
+            // has the last frame's length: past the end of that (going up
+            // from a folder that scrolls a little to a longer one), it would
+            // take it for overscroll and spring back. Nor does the list
+            // coast on from there.
+            if jumps {
+                ui.spacing_mut().scroll.kinetic.rubber_band = false;
+                ui.spacing_mut().scroll.kinetic.decay_time = 0.0;
+            }
             self.drop_row = None;
             let out = scroll.show_rows(ui, self.row_height, n, |ui, range| {
                 self.visible = range.clone();
@@ -4503,6 +4513,45 @@ mod tests {
         (p.scroll_offset, p.visible) = (0.0, 0..20);
         assert!(p.replace_items(all(&[], &["a1"])));
         assert_eq!(state(&p), (UP_NAME.into(), 0.0, false));
+    }
+
+    /// Going up from a folder that scrolls only a little to a much longer
+    /// one: at once at the folder left, and staying there.
+    #[test]
+    fn going_up_from_a_folder_that_scrolls_goes_straight_to_its_row() {
+        let listing = |prefix: &str, n: usize| {
+            let names: Vec<String> = (0..n).map(|i| format!("{prefix}{i:03}")).collect();
+            panel_with(&names.iter().map(String::as_str).collect::<Vec<_>>()).listing
+        };
+        // Too few items to scroll, a few too many, and many.
+        for (n, scrolled) in [(5, false), (40, false), (40, true), (300, true)] {
+            let mut panel = panel_with(&[]);
+            panel.reset(listing("in", n), None);
+            let ctx = egui::Context::default();
+            let mut time = 0.0;
+            let mut frame = |panel: &mut Panel| {
+                time += 1.0 / 60.0;
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 500.0))),
+                    time: Some(time), ..Default::default()
+                };
+                ctx.run_ui(input, |ui| {
+                    panel.show(ui, 0, None, None, true, true, false, &Theme::light());
+                }).drop_without_applying_deltas();
+                panel.scroll_offset
+            };
+            frame(&mut panel);
+            if scrolled {
+                panel.move_cursor(Move::End);
+            }
+            frame(&mut panel);
+            panel.reset(listing("up", 200), Some("up150".into()));
+            let row = panel.cursor;
+            let offsets: Vec<f32> = (0..30).map(|_| frame(&mut panel)).collect();
+            // The cursor's row is the last one in view (whole pixels).
+            let expected = (row + 1) as f32 * panel.row_height - panel.viewport_h;
+            assert!(offsets.iter().all(|o| (o - expected).abs() < 1.0), "from {n} items: {offsets:?}, not {expected}");
+        }
     }
 
     #[test]
