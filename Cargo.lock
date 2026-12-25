@@ -9877,9 +9877,11 @@ dependencies = [
 name = "xcmd-plugin-adb"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "serde",
  "tempfile",
  "tokio",
+ "xcmd-core",
  "xcmd-plugin-kit",
  "xcmd-protocol",
 ]

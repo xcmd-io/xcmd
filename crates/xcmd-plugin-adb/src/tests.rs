@@ -252,6 +252,8 @@ async fn serve(mut s: TcpStream, files: Files, v2: bool) {
             s.write_all(b"OKAY").await.unwrap();
             if service == "sync:" {
                 sync(&mut s, &files).await;
+            } else if let Some(command) = service.strip_prefix("shell,v2,TERM=xterm-256color,pty:") {
+                terminal(&mut s, command).await;
             } else if let Some(command) = service.strip_prefix("shell:") {
                 let (command, _) = command.split_once(" 2>&1; echo").unwrap();
                 let (status, output) = shell(&files, command);
@@ -259,6 +261,52 @@ async fn serve(mut s: TcpStream, files: Files, v2: bool) {
             }
         }
         _ => s.write_all(b"FAIL0005nope!").await.unwrap(),
+    }
+}
+
+/// A device's terminal: a prompt that reports its folder, input echoed
+/// (`cd` moves it), the window's sizes noted, `exit` ends it.
+async fn terminal(s: &mut TcpStream, command: &str) {
+    use base64::Engine;
+    assert!(command.starts_with("cd '/sdcard/DCIM'"), "{command}");
+    let packet = |kind: u8, data: &[u8]| {
+        let mut out = vec![kind];
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+        out
+    };
+    let prompt = |cwd: &str| format!("\x1b]1337;SetUserVar=XCMD_SHELL={}\x07$ ", base64::engine::general_purpose::STANDARD.encode(cwd));
+    s.write_all(&packet(1, prompt("/storage/emulated/0/DCIM").as_bytes())).await.unwrap();
+    let mut buffer = Vec::new();
+    let mut chunk = [0; 1024];
+    loop {
+        let Ok(n) = s.read(&mut chunk).await else { return };
+        if n == 0 {
+            return;
+        }
+        buffer.extend_from_slice(&chunk[..n]);
+        while buffer.len() >= 5 {
+            let length = u32::from_le_bytes([buffer[1], buffer[2], buffer[3], buffer[4]]) as usize;
+            if buffer.len() < 5 + length {
+                break;
+            }
+            let (kind, data) = (buffer[0], buffer[5..5 + length].to_vec());
+            buffer.drain(..5 + length);
+            let text = String::from_utf8_lossy(&data).into_owned();
+            match kind {
+                5 => s.write_all(&packet(1, format!("[size {}]", text.trim_end_matches('\0')).as_bytes())).await.unwrap(),
+                0 if text == "exit\r" => {
+                    s.write_all(&packet(3, &[0])).await.unwrap();
+                    return;
+                }
+                0 if text.starts_with("cd -- ") => {
+                    let to = text.trim_start_matches("cd -- ").trim_end_matches('\r').trim_matches('\'');
+                    s.write_all(&packet(1, format!("{text}\n{}", prompt(to)).as_bytes())).await.unwrap();
+                }
+                0 => s.write_all(&packet(1, &data)).await.unwrap(),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -353,4 +401,52 @@ async fn devices_are_found_and_unauthorized_ones_explained() {
     assert!(Backend_.connect(&found[0].1, None).await.is_ok());
     let Err(xcmd_plugin_kit::server::ConnectError::Failed(why)) = Backend_.connect(&found[1].1, None).await else { panic!("connected to an unauthorized device") };
     assert!(why.message.contains("Allow USB debugging"));
+}
+
+#[test]
+fn a_devices_terminal_follows_its_folder_and_the_panel() {
+    use base64::Engine;
+    let _lock = xcmd_plugin_kit::capture_lock();
+    let sink = xcmd_plugin_kit::capture();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let (_, address) = runtime.block_on(start(true));
+    let (job, handle) = Job::detached(80);
+    let shell = runtime.spawn(async move { crate::terminal::run(&address, "PHONE1", "/sdcard/DCIM", 100, 30, job).await });
+    let wait = |what: &str, found: &dyn Fn(&[xcmd_protocol::Response]) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !found(&sink.lock().unwrap()) {
+            assert!(std::time::Instant::now() < deadline, "no {what} in {:?}", sink.lock().unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let text = |responses: &[xcmd_protocol::Response]| -> String {
+        responses
+            .iter()
+            .filter_map(|r| match r {
+                xcmd_protocol::Response::ShellData { data, .. } => base64::engine::general_purpose::STANDARD.decode(data).ok(),
+                _ => None,
+            })
+            .flatten()
+            .map(char::from)
+            .collect()
+    };
+    let cwd = |path: &'static str| move |rs: &[xcmd_protocol::Response]| rs.iter().any(|r| matches!(r, xcmd_protocol::Response::ShellCwd { path: p, .. } if p == path));
+    // Its first prompt reports the folder (as the device names it), and
+    // the window's size went first.
+    wait("the first folder", &cwd("/PHONE1/storage/emulated/0/DCIM"));
+    wait("the size", &|rs| text(rs).contains("[size 30x100,0x0]"));
+    let typing = |t: &str| xcmd_protocol::Request::ShellInput { id: 80, data: base64::engine::general_purpose::STANDARD.encode(t) };
+    handle.command(typing("ls"));
+    wait("the echo", &|rs| text(rs).contains("ls"));
+    handle.command(xcmd_protocol::Request::ShellResize { id: 80, cols: 120, rows: 40 });
+    wait("the new size", &|rs| text(rs).contains("[size 40x120,0x0]"));
+    // The panel moved: cd, typed; the next prompt reports it.
+    handle.command(xcmd_protocol::Request::ShellCd { id: 80, path: "/PHONE1/storage/emulated/0/Music".into() });
+    wait("the folder it moved to", &cwd("/PHONE1/storage/emulated/0/Music"));
+    // Another device's place: not this terminal's.
+    handle.command(xcmd_protocol::Request::ShellCd { id: 80, path: "/PHONE2/x".into() });
+    handle.command(typing("exit\r"));
+    runtime.block_on(shell).unwrap().unwrap();
+    assert!(!text(&sink.lock().unwrap()).contains("/PHONE2"));
+    assert!(sink.lock().unwrap().iter().any(|r| matches!(r, xcmd_protocol::Response::Done { id: 80, .. })));
 }

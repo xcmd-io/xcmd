@@ -86,7 +86,21 @@ impl Backend for Backend_ {
             ],
             true,
         );
-        PluginInfo { root_icon: Some(root_icon::PHONE.into()), root_item_icon: Some(item_icon::PHONE.into()), ..info }
+        let mut ops = info.ops.clone();
+        ops.push(xcmd_protocol::op::SHELL.into());
+        PluginInfo { root_icon: Some(root_icon::PHONE.into()), root_item_icon: Some(item_icon::PHONE.into()), ops, ..info }
+    }
+
+    /// One terminal per device.
+    fn shell_key(&self, name: &str) -> Option<String> {
+        Some(name.to_owned())
+    }
+
+    async fn shell(&self, _name: &str, c: &Config, remote: &str, cols: u16, rows: u16, job: Job) -> Result<()> {
+        if c.state != "device" {
+            return Err(Failure::new("offline", "The device isn't connected"));
+        }
+        crate::terminal::run(&adb::server_address(), &c.serial, remote, cols, rows, job).await
     }
 
     async fn ask_new(&self, _: Option<&str>, _: &mut Job) -> Result<(String, Config)> {

@@ -12,6 +12,8 @@ xcmd-protocol = { path = "../xcmd-protocol" }
 xcmd-plugin-kit = { path = "../xcmd-plugin-kit", features = ["server"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "process"] }
 serde = { version = "1", features = ["derive"] }
+base64 = "0.23"
+xcmd-core = { path = "../xcmd-core" }
 
 [dev-dependencies]
 tempfile = "3"

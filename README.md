@@ -2217,6 +2217,12 @@ moved, renamed and deleted with the phone's own shell, and times set with
 `touch`. What the phone doesn't let the shell user read (other apps'
 data, most of `/data`) shows as access denied.
 
+The terminal (**Ctrl+`**) at a device's places is the phone's own shell
+(`adb shell`), in the panel's folder, one per device. The panel follows
+its `cd`, and a `cd` is typed in it when the panel moves. On Android 7 and
+later the window's size follows the terminal's; following the folder
+needs `base64` on the phone (Android 8 and later).
+
 ### Cloud drives: OneDrive, Dropbox, Google Drive
 
 Install the **OneDrive**, **Dropbox** or **Google Drive** package

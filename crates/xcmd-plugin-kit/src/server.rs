@@ -183,6 +183,21 @@ pub trait Backend: Send + Sync + 'static {
     fn sign_in(&self, _config: &Self::Config, _job: &mut Job) -> impl Future<Output = Result<Option<String>>> + Send {
         async { Ok(None) }
     }
+    /// The key of the terminal at connection `name`'s places (see
+    /// plugin-owned shells in the protocol): None, no terminal there. A
+    /// backend with terminals has `shell` in its `ops`.
+    fn shell_key(&self, _name: &str) -> Option<String> {
+        None
+    }
+
+    /// Runs a terminal (`shell_open`) of connection `name`, in its folder
+    /// `remote`, `cols` × `rows`, until it closes: it sends its output and
+    /// `done`, and takes input, resizes and `shell_cd` from `job`'s
+    /// commands.
+    fn shell(&self, _name: &str, _config: &Self::Config, _remote: &str, _cols: u16, _rows: u16, _job: Job) -> impl Future<Output = Result<()>> + Send {
+        async { Err(Failure::new(code::UNSUPPORTED, "There's no terminal here")) }
+    }
+
     /// Connections found rather than saved (attached devices), in order;
     /// None: the saved connections. Found ones can't be made, renamed,
     /// reordered, removed or edited.
@@ -303,11 +318,14 @@ pub struct Remote<B: Backend> {
     pub backend: B,
     sessions: Mutex<HashMap<String, Slot<B::Session>>>,
     writes: Mutex<HashMap<u64, Stage>>,
+    /// The backend has terminals (`shell` in its `ops`).
+    shells: bool,
 }
 
 impl<B: Backend> Remote<B> {
     pub fn new(backend: B) -> Self {
-        Self { backend, sessions: Mutex::new(HashMap::new()), writes: Mutex::new(HashMap::new()) }
+        let shells = backend.info().supports(xcmd_protocol::op::SHELL);
+        Self { backend, sessions: Mutex::new(HashMap::new()), writes: Mutex::new(HashMap::new()), shells }
     }
 }
 
@@ -590,6 +608,9 @@ impl<B: Backend> Remote<B> {
             }
             Request::List { path, base, .. } if normalize(&path, base.as_deref())?.is_empty() => {
                 send(Response::Location { id, path: String::new(), parent: None, layout: None });
+                if self.shells {
+                    send(Response::ShellContext { id, path: String::new(), key: None });
+                }
                 let items = self
                     .connections()
                     .await?
@@ -938,6 +959,15 @@ impl<B: Backend> Plugin for Remote<B> {
             done(id, None, None);
             return Ok(());
         }
+        if let Request::ShellOpen { path, cols, rows, .. } = &request {
+            let path = normalize(path, None)?;
+            if path.is_empty() || !self.shells {
+                return Err(Failure::new(code::UNSUPPORTED, "There's no terminal here"));
+            }
+            let (name, remote) = split(&path)?;
+            let config = self.connection(&name).await?;
+            return self.backend.shell(&name, &config, &remote, *cols, *rows, job).await;
+        }
         let staged = match &request {
             Request::WriteCommit { .. } => Some(self.writes.lock().unwrap().remove(&id).ok_or_else(|| Failure::new(code::NOT_FOUND, "Write transaction not found"))?),
             _ => None,
@@ -974,6 +1004,9 @@ impl<B: Backend> Plugin for Remote<B> {
                 let remote = if remote == "/" && path == format!("/{name}") { session.home().await? } else { remote };
                 let shown = virtual_of(&remote)?;
                 send(Response::Location { id, path: shown.clone(), parent: parent(&shown), layout: None });
+                if self.shells {
+                    send(Response::ShellContext { id, path: shown.clone(), key: self.backend.shell_key(&name) });
+                }
                 let items = self.list(&name, &session, &remote, &mut job).await?;
                 for batch in items.chunks(256) {
                     send(Response::Items { id, items: batch.iter().map(entry).collect() });

@@ -4,6 +4,7 @@
 mod adb;
 mod backend;
 mod session;
+mod terminal;
 
 #[cfg(test)]
 mod tests;
