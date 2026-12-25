@@ -403,6 +403,48 @@ with your changes. The copies are kept for as long as xcmd runs, in
 they are deleted, except those with changes that were not written back:
 xcmd then prints where they are.
 
+## Your own commands
+
+Give a command line a name, and the command palette runs it on what the
+panels show. For now commands are written by hand in the settings file (its
+place is in Settings, *General*), also while xcmd runs: they are read each
+time the palette opens, and saving the settings leaves them as they are.
+
+```toml
+[[app.commands]]
+name = "Compare in WinMerge"
+run = '"C:\Program Files\WinMerge\WinMergeU.exe" %f %F'
+kinds = "files"
+
+[[app.commands]]
+name = "Open folder in VS Code"
+run = "code.cmd %d"
+```
+
+In the line, small letters stand for the active panel and capitals for the
+other one:
+
+* `%f` `%F`: the item under the cursor, with its full path
+* `%s` `%S`: the selected items, one argument each, with their full paths;
+  without a selection, the item under the cursor
+* `%n` `%N`: the name of the item under the cursor; `%b` `%B`: that name
+  without its extension
+* `%d` `%D`: the panel's folder
+* `%%`: a percent sign
+
+Placeholders need no quotes: a name with spaces or `&` stays one argument.
+Quotes keep spaces in your own words, as in the editor's command line. The
+program is started directly in the panel's folder, without a shell, so pipes
+and variables don't work; on Windows a batch file is named with its
+extension. Avoid putting placeholders into the script of a shell
+(`sh -c "… %f"`, `powershell -Command …`): the shell reads names in it as part
+of the script. For `cmd /c`, xcmd refuses names that would be risky.
+
+Optional: `kinds = "files"` or `"folders"` and `extensions = ["jpg", "png"]`
+offer the command only for such items, and `report = false` doesn't tell when
+the program ends with an error code (some do so when all is well). Commands
+need files of this computer: they aren't offered on servers and in archives.
+
 ## Viewing files
 
 **`F3`** shows the file under the cursor in a viewer window of its own,

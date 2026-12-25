@@ -138,6 +138,8 @@ pub enum CommandId {
     /// Shows bookmark number n in the active panel (commands generated from
     /// the bookmarks).
     GoToBookmark(usize),
+    /// Runs the user's own command number n (see `own_commands`).
+    OwnCommand(usize),
     /// New names for the selected items (or all) from a pattern (Ctrl+M).
     MultiRename,
     /// Undoes the last multi-rename, after showing what it renames back
@@ -420,7 +422,7 @@ impl CommandId {
             C::Quit => "quit",
             C::GoToTab(n) => return Some(format!("go-to-tab-{n}").into()),
             C::SetTheme(mode) => return Some(format!("set-theme-{}", mode.as_str()).into()),
-            C::GoToBookmark(_) | C::UndoMultiRenameBatch(_) | C::SortBy(_) | C::ToggleColumn(_) | C::UseColumnSet(_) => return None,
+            C::GoToBookmark(_) | C::OwnCommand(_) | C::UndoMultiRenameBatch(_) | C::SortBy(_) | C::ToggleColumn(_) | C::UseColumnSet(_) => return None,
         };
         Some(name.into())
     }

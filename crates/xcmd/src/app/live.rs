@@ -129,6 +129,17 @@ impl XcmdApp {
         }
     }
 
+    /// A program xcmd ran has ended, and may have changed local folder
+    /// `dir`: read again where it is shown.
+    pub(super) fn folder_changed(&mut self, dir: &str) {
+        if (0..2).any(|side| self.live_folder(side).as_deref() == Some(dir)) {
+            // With the others, once it isn't in the way.
+            self.live.changed.insert(dir.to_owned());
+        } else if !self.rereading(dir) {
+            self.reread_quietly(dir);
+        }
+    }
+
     fn read_openly(&mut self, dir: &str) {
         for (side, tab) in self.showing(dir) {
             let cursor = self.sides[side].tabs[tab].cursor_name();

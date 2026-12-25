@@ -35,6 +35,7 @@ mod keymap;
 mod palette;
 mod panel;
 mod picture;
+mod own_commands;
 mod owner;
 mod placement;
 mod prompt;

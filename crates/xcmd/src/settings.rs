@@ -435,7 +435,13 @@ impl Settings {
         xcmd_core::config::update_at(path, |table| {
             migrate(table)?;
             self.update_columns(table)?;
-            table.insert("app".into(), toml::Value::Table(self.to_table()));
+            let mut app = self.to_table();
+            // The user's own commands are written by hand (see
+            // `own_commands`): they stay as they are in the file.
+            if let Some(commands) = table.get("app").and_then(|app| app.get("commands")) {
+                app.insert("commands".into(), commands.clone());
+            }
+            table.insert("app".into(), toml::Value::Table(app));
             Ok(())
         })
     }
@@ -720,6 +726,17 @@ mod tests {
         let edited = "[[app.left_tabs]]\npath = '/a'\nback = [1, { plugin = 'x' }, { path = '/b', item = 3 }]\nforward = 'no'\n";
         let tab = &Settings::from_config(&toml::from_str(edited).unwrap()).unwrap().tabs[0][0];
         assert_eq!((&tab.back[..], tab.forward.len()), (&[visit(LOCAL_KEY, "/b", None)][..], 0));
+    }
+
+    #[test]
+    fn saving_keeps_own_commands_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.toml");
+        std::fs::write(&file, "[[app.commands]]\nname = 'A'\nrun = 'a %f'\nnew = 1\n[[app.commands]]\nname = 'broken'\n").unwrap();
+        let commands = || xcmd_core::config::load_from(&file).unwrap()["app"]["commands"].clone();
+        let before = commands();
+        super::Settings::default().save_at(&file).unwrap();
+        assert_eq!(commands(), before);
     }
 
     #[test]

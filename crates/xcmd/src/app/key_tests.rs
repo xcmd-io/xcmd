@@ -6017,6 +6017,68 @@ fn panels_follow_a_folder_renamed_or_moved() {
     assert!(!app.panel(1).listing.missing);
 }
 
+/// The user's own commands: in the palette where they fit, run with both
+/// panels' items, and their failures shown.
+#[test]
+fn own_commands_run_from_the_palette() {
+    use crate::own_commands::{tests::probe, OwnCommand};
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for name in ["a&b.txt", "c d.txt"] {
+        std::fs::write(one.path().join(name), "x").unwrap();
+    }
+    std::fs::create_dir(two.path().join("sub")).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = comparing(&ctx, one.path(), two.path());
+    app.end_compare();
+    let config = |commands: &[(&str, String, &str)]| {
+        let table = |(name, run, kinds): &(&str, String, &str)| {
+            toml::Value::Table([("name", *name), ("run", run), ("kinds", *kinds)].map(|(k, v)| (k.to_owned(), v.into())).into_iter().collect())
+        };
+        let list = commands.iter().map(table).collect();
+        let app: toml::Table = [("commands".to_owned(), toml::Value::Array(list))].into_iter().collect();
+        OwnCommand::read_all(&[("app".to_owned(), toml::Value::Table(app))].into_iter().collect())
+    };
+    app.own_commands.list = config(&[
+        ("Probe", probe("%D/probe.txt %s %F"), "files"),
+        ("Fail", probe("fail"), "any"),
+        ("Wrong", "p %x".into(), "any"),
+    ]);
+    let titles = |app: &XcmdApp| app.own_command_entries().into_iter().map(|e| e.title).collect::<Vec<_>>();
+    app.panel_mut(0).select_name("c d.txt");
+    app.panel_mut(0).selected.extend(["a&b.txt".to_owned(), "c d.txt".to_owned()]);
+    app.panel_mut(1).select_name("sub");
+    assert_eq!(titles(&app), ["Run: Probe", "Run: Fail", "Run: Wrong"]);
+    app.active = 1;
+    assert_eq!(titles(&app), ["Run: Fail", "Run: Wrong"], "a folder is under the cursor");
+    app.active = 0;
+
+    let run = |app: &mut XcmdApp, index: usize, done: &dyn Fn(&XcmdApp) -> bool| {
+        app.toast = None;
+        app.run(&ctx, CommandId::OwnCommand(index));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done(app) {
+            assert!(Instant::now() < deadline, "{:?}", app.toast);
+            std::thread::sleep(Duration::from_millis(5));
+            app.poll_own_commands();
+            app.follow(false, false);
+            app.process_events();
+        }
+        app.toast.as_ref().unwrap().0.clone()
+    };
+    // The other panel shows the file it made.
+    let toast = run(&mut app, 0, &|app| app.panel(1).listing.len() == 2);
+    assert_eq!(toast, "Started “Probe”");
+    let written = std::fs::read_to_string(two.path().join("probe.txt")).unwrap();
+    let path = |dir: &std::path::Path, name: &str| dir.join(name).to_str().unwrap().to_owned();
+    let expected = [path(one.path(), "a&b.txt"), path(one.path(), "c d.txt"), path(two.path(), "sub")];
+    assert_eq!(written.lines().skip(1).collect::<Vec<_>>(), expected);
+
+    let failed = |app: &XcmdApp| app.toast.as_ref().is_some_and(|t| t.0.starts_with("Error"));
+    assert_eq!(run(&mut app, 1, &failed), "Error: “Fail”: it ended with code 3: no such codec");
+    let refused = |app: &XcmdApp| app.toast.is_some();
+    assert!(run(&mut app, 2, &refused).starts_with("Could not run “Wrong”: “%x” in"));
+}
+
 /// What other programs do in the folders shown shows by itself.
 #[test]
 fn panels_update_by_themselves() {

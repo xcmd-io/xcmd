@@ -60,6 +60,7 @@ mod mounts;
 mod multi_rename;
 mod open_path;
 mod ops;
+mod own_commands;
 mod pack;
 mod path_bar;
 mod plugin_packages;
@@ -907,6 +908,7 @@ pub struct XcmdApp {
     mount_tx: Sender<MountResult>,
     mount_rx: Receiver<MountResult>,
     transfer_tx: Sender<Response>,
+    own_commands: own_commands::OwnCommands,
     transfer_rx: Receiver<Response>,
     archive_edit_tx: Sender<ArchiveEditResult>,
     archive_edit_rx: Receiver<ArchiveEditResult>,
@@ -1343,6 +1345,7 @@ impl XcmdApp {
             edit_saves: HashMap::new(),
             new_files: HashMap::new(),
             live: live::Live::new(waker.clone()),
+            own_commands: own_commands::OwnCommands::new(waker.clone()),
             waker,
             cache: DirCache::new(CACHE_DIRS, CACHE_BYTES),
             size_cache: SizeCache::default(),
@@ -3023,6 +3026,7 @@ impl XcmdApp {
         }
         match cmd {
             CommandId::ShowPalette => {
+                self.read_own_commands();
                 self.status.close();
                 self.palette.open_commands();
             }
@@ -3122,6 +3126,7 @@ impl XcmdApp {
             CommandId::Bookmarks => self.toggle_drives(a, false, true, true),
             CommandId::ToggleBookmark => self.ask_new_bookmark(ctx, a),
             CommandId::GoToBookmark(i) => self.open_bookmark(a, i),
+            CommandId::OwnCommand(i) => self.run_own_command(i),
             CommandId::SwapPanels => {
                 // Requests are routed by tab uid, so nothing else to fix up.
                 self.sides.swap(0, 1);
@@ -3584,6 +3589,7 @@ impl eframe::App for XcmdApp {
         for msg in self.opener.failures() {
             self.toast(msg);
         }
+        self.poll_own_commands();
         self.poll_edits();
         for p in self.sides.iter_mut().flat_map(|s| s.tabs.iter_mut()) {
             if let Some(wait) = p.tick() {
@@ -3643,9 +3649,10 @@ impl eframe::App for XcmdApp {
             id: CommandId::GoToBookmark(i),
             title: format!("Go to bookmark: {}", b.name),
         }));
-        // "Undo multi-rename of …" for each batch in the log (read once the
-        // palette is open).
+        // The user's own commands, and "Undo multi-rename of …" for each
+        // batch in the log (read once the palette is open).
         if self.palette.is_open() {
+            sort_commands.extend(self.own_command_entries());
             let undo = self.undo_commands();
             sort_commands.extend(undo.into_iter().map(|(n, title)| DynCommand { id: CommandId::UndoMultiRenameBatch(n), title }));
         }
