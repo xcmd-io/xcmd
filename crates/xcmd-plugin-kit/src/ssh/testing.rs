@@ -24,7 +24,7 @@ pub struct TestServer {
 
 impl TestServer {
     /// Starts it, forwarding each host and port of `places` to a port on
-    /// this computer.
+    /// this computer; port 0 stands for all others, each to the same here.
     pub async fn start(places: &[(&str, u16, u16)]) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let places = places.iter().map(|&(host, port, to)| ((host.to_owned(), port), to)).collect();
@@ -105,9 +105,12 @@ impl russh::server::Handler for TestServer {
         reply: ChannelOpenHandle,
         _: &mut Session,
     ) -> Result<(), Self::Error> {
-        let place = u16::try_from(port).ok().and_then(|port| self.places.get(&(host.to_owned(), port)));
+        let place = u16::try_from(port).ok().and_then(|port| {
+            let known = |port| self.places.get(&(host.to_owned(), port)).copied();
+            known(port).or_else(|| known(0).map(|_| port))
+        });
         let Some(mut target) = (match place {
-            Some(&port) => connect(port).await.ok(),
+            Some(port) => connect(port).await.ok(),
             None => None,
         }) else {
             reply.reject(ChannelOpenFailure::ConnectFailed).await;

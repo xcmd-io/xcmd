@@ -2,11 +2,12 @@
 //! download in progress, which a read at its next offset continues.
 
 use std::io::Read;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use xcmd_plugin_kit::server::{Expect, Meta, RemoteEntry, Session, CHANGED};
+use xcmd_plugin_kit::ssh::Client;
 use xcmd_plugin_kit::{Failure, Job, Result};
 use xcmd_protocol::code;
 use zeroize::Zeroizing;
@@ -29,6 +30,8 @@ struct Download {
 pub struct Ftp {
     config: Config,
     password: Option<Zeroizing<String>>,
+    /// The SSH server it goes through, if any.
+    through: Option<Arc<Client>>,
     home: String,
     idle: Mutex<Vec<Control>>,
     /// What one connection learned about the server, for the others.
@@ -55,13 +58,14 @@ fn revision(entry: &RemoteEntry) -> String {
 }
 
 impl Ftp {
-    pub async fn open(config: &Config, password: Option<&str>, mut control: Control) -> Result<Ftp> {
+    pub async fn open(config: &Config, password: Option<&str>, through: Option<Arc<Client>>, mut control: Control) -> Result<Ftp> {
         let reply = control.expect("PWD", "Finding the start folder").await?;
         // 257 "/home/me" is the current directory.
         let home = reply.text.split('"').nth(1).filter(|h| h.starts_with('/')).unwrap_or("/").replace("\"\"", "\"");
         Ok(Ftp {
             config: config.clone(),
             password: password.map(|p| Zeroizing::new(p.to_owned())),
+            through,
             home,
             idle: Mutex::new(vec![control]),
             latin1: Default::default(),
@@ -90,7 +94,7 @@ impl Ftp {
                 return Ok(control);
             }
         }
-        Control::connect(&self.config, self.password.as_deref().map(String::as_str)).await.map_err(|error| match error {
+        Control::connect(&self.config, self.password.as_deref().map(String::as_str), self.through.as_ref()).await.map_err(|error| match error {
             xcmd_plugin_kit::server::ConnectError::Failed(failure) => failure,
             _ => Failure::new(code::ACCESS_DENIED, "The server refused a new connection; reconnect to sign in again"),
         })

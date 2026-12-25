@@ -148,6 +148,16 @@ pub trait Backend: Send + Sync + 'static {
         async { Ok(()) }
     }
     fn connect(&self, config: &Self::Config, password: Option<&str>) -> impl Future<Output = std::result::Result<Self::Session, ConnectError>> + Send;
+    /// The SSH server a connection goes through, if any.
+    #[cfg(feature = "ssh")]
+    fn ssh<'a>(&self, _config: &'a Self::Config) -> Option<&'a str> {
+        None
+    }
+    /// [`Backend::connect`], through `client`.
+    #[cfg(feature = "ssh")]
+    fn connect_through(&self, _config: &Self::Config, _password: Option<&str>, _client: &Arc<crate::ssh::Client>) -> impl Future<Output = std::result::Result<Self::Session, ConnectError>> + Send {
+        async { Err(Failure::new(code::UNSUPPORTED, "This can't go through an SSH tunnel").into()) }
+    }
     /// The connection trusting a certificate (its fingerprint).
     fn trust(&self, config: &Self::Config, fingerprint: &str) -> Self::Config;
     /// The connection without encryption (the user agreed).
@@ -256,7 +266,24 @@ struct Stage {
     file: std::fs::File,
 }
 
-type Slot<S> = Arc<tokio::sync::Mutex<Option<Arc<S>>>>;
+/// An open session, and the SSH server it goes through.
+struct Open<S> {
+    session: Arc<S>,
+    #[cfg(feature = "ssh")]
+    through: Option<Arc<crate::ssh::Client>>,
+}
+
+impl<S> Open<S> {
+    /// Not when the SSH server is gone: a session can't bring that back.
+    fn usable(&self) -> bool {
+        #[cfg(feature = "ssh")]
+        return self.through.as_ref().is_none_or(|client| !client.handle.is_closed());
+        #[cfg(not(feature = "ssh"))]
+        true
+    }
+}
+
+type Slot<S> = Arc<tokio::sync::Mutex<Option<Open<S>>>>;
 
 /// The plugin: give it to [`crate::run`].
 pub struct Remote<B: Backend> {
@@ -391,9 +418,10 @@ impl<B: Backend> Remote<B> {
     async fn session(&self, name: &str, job: &mut Job) -> Result<Arc<B::Session>> {
         let slot = self.slot(name);
         let mut guard = slot.lock().await;
-        if let Some(session) = guard.as_ref() {
-            return Ok(session.clone());
+        if let Some(open) = guard.as_ref().filter(|open| open.usable()) {
+            return Ok(open.session.clone());
         }
+        *guard = None;
         let mut config = self.connection(name).await?;
         let before = config.clone();
         self.backend.prepare(&mut config, job).await?;
@@ -407,15 +435,32 @@ impl<B: Backend> Remote<B> {
         };
         let mut save = false;
         let label = B::STORE.label;
+        #[cfg(feature = "ssh")]
+        let through = match self.backend.ssh(&config) {
+            Some(name) => Some(crate::ssh::tunnel::tunnel(name, job).await?),
+            None => None,
+        };
         loop {
             job.check()?;
-            match self.backend.connect(&config, password.as_deref().map(String::as_str)).await {
+            let given = password.as_deref().map(String::as_str);
+            #[cfg(feature = "ssh")]
+            let connected = match &through {
+                Some(client) => self.backend.connect_through(&config, given, client).await,
+                None => self.backend.connect(&config, given).await,
+            };
+            #[cfg(not(feature = "ssh"))]
+            let connected = self.backend.connect(&config, given).await;
+            match connected {
                 Ok(session) => {
                     if let (true, Some(secret), Some(password)) = (save, &secret, &password) {
                         secret.set_or_confirm(password, job).await?;
                     }
                     let session = Arc::new(session);
-                    *guard = Some(session.clone());
+                    *guard = Some(Open {
+                        session: session.clone(),
+                        #[cfg(feature = "ssh")]
+                        through,
+                    });
                     return Ok(session);
                 }
                 Err(ConnectError::Password(why)) => {
@@ -589,6 +634,10 @@ impl<B: Backend> Remote<B> {
                             let _ = secret.forget().await;
                         }
                     }
+                    #[cfg(feature = "ssh")]
+                    if let Some(ssh) = self.backend.ssh(&config) {
+                        crate::ssh::tunnel::release(ssh).await?;
+                    }
                     send(Response::Item { id, name, to: None });
                 }
                 done(id, Some(String::new()), None);
@@ -613,6 +662,10 @@ impl<B: Backend> Remote<B> {
                 for (name, before, after) in edits {
                     job.check()?;
                     if after != before {
+                        #[cfg(feature = "ssh")]
+                        if let Some(ssh) = self.backend.ssh(&after) {
+                            crate::ssh::tunnel::adopt(&crate::ssh::tunnel::Hop::parse(ssh)?)?;
+                        }
                         store.replace(&name, &before, &after, "The connection changed meanwhile; read it again")?;
                         self.forget(&name).await;
                         // Another account: the old one's password, unless

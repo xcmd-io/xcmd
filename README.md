@@ -2010,6 +2010,11 @@ Names are UTF-8, or Latin-1 on a server that doesn't announce UTF-8 and
 sends names that aren't. A download that breaks off resumes where it
 stopped (`REST`); an upload whose connection drops is tried once more.
 
+A server that only an SSH server can reach is reached through **SSH tunnel**
+in the form, as for [SFTP](#ssh-tunnels). Data connections go through it too;
+they are then always passive, so the SSH server has to be allowed to reach the
+FTP server's passive ports.
+
 ### WebDAV plugin
 
 Install the **WebDAV** package (Settings → Plugins), or build it with
@@ -2038,6 +2043,10 @@ deleted in one request. Modification times are kept where the server takes
 them: Nextcloud and ownCloud do (`X-OC-Mtime`, `lastmodified`); elsewhere
 an upload has the time it was made.
 
+A server that only an SSH server can reach is reached through **SSH tunnel**
+in the form, as for [SFTP](#ssh-tunnels). The URL stays the server's own, and
+its certificate is checked for that name.
+
 ### SMB plugin
 
 Install the **SMB** package (Settings → Plugins), or build it with
@@ -2061,6 +2070,12 @@ keeps its modification time. Copies of files within a share happen on the
 server where it can (server-side copy), else through this computer.
 Folders' times are not set. DFS links are followed; a dropped connection
 reconnects by itself.
+
+A server that only an SSH server can reach is reached through **SSH tunnel**
+in the form, as for [SFTP](#ssh-tunnels), also on Windows. DFS links to other
+servers aren't followed then, as they would bypass the tunnel. The server sees
+itself addressed as `127.0.0.1`: one set to check the name clients use
+(`SmbServerNameHardeningLevel`) refuses that.
 
 ### Android plugin
 

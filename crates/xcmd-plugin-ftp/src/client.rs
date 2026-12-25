@@ -13,6 +13,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 use xcmd_plugin_kit::server::ConnectError;
+use xcmd_plugin_kit::ssh::{tunnel, Client};
 use xcmd_plugin_kit::tls::{self, Verifier};
 use xcmd_plugin_kit::Failure;
 use xcmd_protocol::code;
@@ -22,10 +23,13 @@ use crate::backend::{Config, Encryption};
 /// How long to wait for a connection or a reply.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A connection to the server: straight, or through an SSH server.
+type Net = Box<dyn tunnel::Stream>;
+
 /// A plain or TLS connection.
 pub enum Stream {
-    Tcp(TcpStream),
-    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Plain(Net),
+    Tls(Box<tokio_rustls::client::TlsStream<Net>>),
     /// While a connection is upgraded to TLS.
     Closed,
 }
@@ -37,7 +41,7 @@ fn closed<T>() -> Poll<io::Result<T>> {
 impl AsyncRead for Stream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Stream::Plain(s) => Pin::new(s).poll_read(cx, buf),
             Stream::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
             Stream::Closed => closed(),
         }
@@ -47,21 +51,21 @@ impl AsyncRead for Stream {
 impl AsyncWrite for Stream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         match self.get_mut() {
-            Stream::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Stream::Plain(s) => Pin::new(s).poll_write(cx, buf),
             Stream::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
             Stream::Closed => closed(),
         }
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Stream::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Stream::Plain(s) => Pin::new(s).poll_flush(cx),
             Stream::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
             Stream::Closed => closed(),
         }
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Stream::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            Stream::Plain(s) => Pin::new(s).poll_shutdown(cx),
             Stream::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
             Stream::Closed => closed(),
         }
@@ -113,22 +117,30 @@ pub struct Control {
     tls: Option<Tls>,
     /// Data connections are encrypted (`PROT P`).
     private: bool,
-    peer: IpAddr,
+    peer: Peer,
     pub features: Features,
     pub used: Instant,
     /// EPSV failed once: PASV from then on.
     no_epsv: bool,
-    /// This computer's address on the control connection (for active mode).
-    local: IpAddr,
     /// Passive data connections failed to connect: active (EPRT/PORT).
     pub active: bool,
     /// Names are Latin-1 (a server without UTF8 that sent such bytes).
     pub latin1: bool,
 }
 
+/// Where data connections go.
+enum Peer {
+    /// The server's address, and this computer's as it sees it (for active
+    /// mode).
+    Direct { server: IpAddr, local: IpAddr },
+    /// The server as the SSH server knows it. (Active mode isn't possible:
+    /// the server can't connect to this computer.)
+    Through { client: Arc<Client>, host: String },
+}
+
 /// A data connection: made (passive), or waited for (active).
 enum Data {
-    Connected(TcpStream),
+    Connected(Net),
     Listening(tokio::net::TcpListener),
 }
 
@@ -158,18 +170,23 @@ fn tls_for(config: &Config) -> Result<Tls, Failure> {
 
 impl Control {
     /// Connects and logs in.
-    pub async fn connect(config: &Config, password: Option<&str>) -> Result<Control, ConnectError> {
-        let address = format!("{}:{}", config.host, config.port);
-        let tcp = timed("Connecting", TcpStream::connect(&address)).await.map_err(|e| io_failure(&format!("Cannot connect to {address}"), e))?;
-        tcp.set_nodelay(true).ok();
-        let peer = tcp.peer_addr()?.ip();
-        let local = tcp.local_addr()?.ip();
+    pub async fn connect(config: &Config, password: Option<&str>, through: Option<&Arc<Client>>) -> Result<Control, ConnectError> {
+        let (net, peer): (Net, Peer) = match through {
+            Some(client) => (client.open(&config.host, config.port).await?, Peer::Through { client: client.clone(), host: config.host.clone() }),
+            None => {
+                let address = format!("{}:{}", config.host, config.port);
+                let tcp = timed("Connecting", TcpStream::connect(&address)).await.map_err(|e| io_failure(&format!("Cannot connect to {address}"), e))?;
+                tcp.set_nodelay(true).ok();
+                let peer = Peer::Direct { server: tcp.peer_addr()?.ip(), local: tcp.local_addr()?.ip() };
+                (Box::new(tcp), peer)
+            }
+        };
         let tls = if config.encryption == Encryption::None { None } else { Some(tls_for(config)?) };
         let stream = match (&tls, config.encryption) {
-            (Some(tls), Encryption::Implicit) => Stream::Tls(Box::new(handshake(tls, tcp).await?)),
-            _ => Stream::Tcp(tcp),
+            (Some(tls), Encryption::Implicit) => Stream::Tls(Box::new(handshake(tls, net).await?)),
+            _ => Stream::Plain(net),
         };
-        let mut control = Control { stream: BufReader::new(stream), tls, private: false, peer, features: Features::default(), used: Instant::now(), no_epsv: false, local, active: false, latin1: false };
+        let mut control = Control { stream: BufReader::new(stream), tls, private: false, peer, features: Features::default(), used: Instant::now(), no_epsv: false, active: false, latin1: false };
         let greeting = control.reply().await?;
         if greeting.code != 220 {
             return Err(greeting.failure("The server refused the connection").into());
@@ -179,9 +196,9 @@ impl Control {
             if reply.code != 234 {
                 return Err(ConnectError::Unencrypted);
             }
-            let Stream::Tcp(tcp) = std::mem::replace(&mut control.stream, BufReader::new(Stream::Closed)).into_inner() else { unreachable!() };
+            let Stream::Plain(net) = std::mem::replace(&mut control.stream, BufReader::new(Stream::Closed)).into_inner() else { unreachable!() };
             let tls = control.tls.as_ref().unwrap();
-            control.stream = BufReader::new(Stream::Tls(Box::new(handshake(tls, tcp).await?)));
+            control.stream = BufReader::new(Stream::Tls(Box::new(handshake(tls, net).await?)));
         }
         if control.tls.is_some() {
             control.command("PBSZ 0").await?;
@@ -292,20 +309,20 @@ impl Control {
         if reply.code != 125 && reply.code != 150 {
             return Err(reply.failure(what));
         }
-        let tcp = match data {
-            Data::Connected(tcp) => tcp,
+        let net: Net = match data {
+            Data::Connected(net) => net,
             Data::Listening(listener) => {
                 let (tcp, _) = timed("Waiting for the server's data connection", listener.accept()).await.map_err(|e| io_failure(what, e))?;
                 tcp.set_nodelay(true).ok();
-                tcp
+                Box::new(tcp)
             }
         };
         Ok(match (&self.tls, self.private) {
-            (Some(tls), true) => Stream::Tls(Box::new(handshake(tls, tcp).await.map_err(|e| match e {
+            (Some(tls), true) => Stream::Tls(Box::new(handshake(tls, net).await.map_err(|e| match e {
                 ConnectError::Failed(f) => f,
                 _ => Failure::new("tls", format!("{what}: the data connection's certificate didn't verify")),
             })?)),
-            _ => Stream::Tcp(tcp),
+            _ => Stream::Plain(net),
         })
     }
 
@@ -320,17 +337,18 @@ impl Control {
     async fn data(&mut self, what: &str) -> Result<Data, Failure> {
         if !self.active {
             match self.passive(what).await {
-                Ok(tcp) => return Ok(Data::Connected(tcp)),
-                Err(error) if error.code == "unreachable" => self.active = true,
+                Ok(net) => return Ok(Data::Connected(net)),
+                Err(error) if error.code == "unreachable" && matches!(self.peer, Peer::Direct { .. }) => self.active = true,
                 Err(error) => return Err(error),
             }
         }
-        let listener = tokio::net::TcpListener::bind((self.local, 0)).await.map_err(|e| io_failure(what, e))?;
+        let Peer::Direct { local, .. } = self.peer else { return Err(Failure::new(code::UNSUPPORTED, format!("{what}: active mode isn't possible through an SSH tunnel"))) };
+        let listener = tokio::net::TcpListener::bind((local, 0)).await.map_err(|e| io_failure(what, e))?;
         let port = listener.local_addr().map_err(|e| io_failure(what, e))?.port();
-        let family = if self.local.is_ipv6() { 2 } else { 1 };
-        let reply = self.command(&format!("EPRT |{family}|{}|{port}|", self.local)).await.map_err(|e| io_failure(what, e))?;
+        let family = if local.is_ipv6() { 2 } else { 1 };
+        let reply = self.command(&format!("EPRT |{family}|{}|{port}|", local)).await.map_err(|e| io_failure(what, e))?;
         if !reply.ok() {
-            let IpAddr::V4(v4) = self.local else { return Err(reply.failure(what)) };
+            let IpAddr::V4(v4) = local else { return Err(reply.failure(what)) };
             let [a, b, c, d] = v4.octets();
             let reply = self.command(&format!("PORT {a},{b},{c},{d},{},{}", port >> 8, port & 0xff)).await.map_err(|e| io_failure(what, e))?;
             if !reply.ok() {
@@ -340,7 +358,7 @@ impl Control {
         Ok(Data::Listening(listener))
     }
 
-    async fn passive(&mut self, what: &str) -> Result<TcpStream, Failure> {
+    async fn passive(&mut self, what: &str) -> Result<Net, Failure> {
         let mut port = None;
         if !self.no_epsv {
             let reply = self.command("EPSV").await.map_err(|e| io_failure(what, e))?;
@@ -350,8 +368,8 @@ impl Control {
                 self.no_epsv = true;
             }
         }
-        let address = match port {
-            Some(port) => (self.peer, port),
+        let port = match port {
+            Some(port) => port,
             None => {
                 let reply = self.command("PASV").await.map_err(|e| io_failure(what, e))?;
                 if reply.code != 227 {
@@ -366,14 +384,18 @@ impl Control {
                 let p = numbers.len().checked_sub(2).ok_or_else(|| Failure::new("ftp", format!("{what}: unreadable PASV reply")))?;
                 // The address it names is often a private one behind NAT:
                 // the control connection's is used.
-                (self.peer, numbers[p] * 256 + numbers[p + 1])
+                numbers[p].checked_mul(256).and_then(|high| high.checked_add(numbers[p + 1])).ok_or_else(|| Failure::new("ftp", format!("{what}: unreadable PASV reply")))?
             }
+        };
+        let server = match &self.peer {
+            Peer::Direct { server, .. } => *server,
+            Peer::Through { client, host } => return client.open(host, port).await,
         };
         // Not reachable: the server's reply stays unanswered (it times out
         // or is closed by the next command), and active mode is tried.
-        let tcp = timed("Opening a data connection", TcpStream::connect(address)).await.map_err(|e| Failure::new("unreachable", format!("{what}: {e}")))?;
+        let tcp = timed("Opening a data connection", TcpStream::connect((server, port))).await.map_err(|e| Failure::new("unreachable", format!("{what}: {e}")))?;
         tcp.set_nodelay(true).ok();
-        Ok(tcp)
+        Ok(Box::new(tcp))
     }
 
     /// Lists folder `path`: its lines, by MLSD or LIST.
@@ -400,8 +422,8 @@ impl Control {
     }
 }
 
-async fn handshake(tls: &Tls, tcp: TcpStream) -> Result<tokio_rustls::client::TlsStream<TcpStream>, ConnectError> {
-    match timed("TLS handshake", tls.connector.connect(tls.name.clone(), tcp)).await {
+async fn handshake(tls: &Tls, net: Net) -> Result<tokio_rustls::client::TlsStream<Net>, ConnectError> {
+    match timed("TLS handshake", tls.connector.connect(tls.name.clone(), net)).await {
         Ok(stream) => Ok(stream),
         Err(error) => Err(match tls.verifier.refused() {
             Some(refused) => ConnectError::Certificate(refused),

@@ -12,7 +12,8 @@ use russh::ChannelOpenFailure;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex as AsyncMutex;
-use xcmd_protocol::{code, Choice, FormField, FormSection, Suggestion};
+use xcmd_protocol::props::{PropChange, PropDecl, PropType};
+use xcmd_protocol::{code, Choice, FormField, FormSection, Kind, Suggestion};
 
 use super::{account, connect, Client, Server, TIMEOUT};
 use crate::{Failure, Job, Result};
@@ -303,6 +304,34 @@ pub fn entered(values: &BTreeMap<String, String>) -> Result<Option<(Hop, Option<
     Ok(Some((hop, Some(value(IDENTITY_FILE).to_owned()).filter(|f| !f.is_empty()))))
 }
 
+/// What a form's answer says of the tunnel, once the rest is right: its SSH
+/// server, saved (see [`save`]), if one is entered. Or, as `Err`, what to
+/// say when asking again, with the section open.
+pub async fn accept(values: &BTreeMap<String, String>, job: &mut Job) -> Result<std::result::Result<Option<String>, String>> {
+    match entered(values) {
+        Err(error) => Ok(Err(error.message)),
+        Ok(None) => Ok(Ok(None)),
+        Ok(Some((hop, key))) => match save(&hop, key.as_deref(), job).await? {
+            true => Ok(Ok(Some(hop.name()))),
+            false => Ok(Err("The SSH server's key wasn't changed.".into())),
+        },
+    }
+}
+
+/// The setting as Properties shows it.
+pub fn declared() -> PropDecl {
+    PropDecl::new(TABLE, "SSH tunnel", PropType::Text, crate::settings::CONNECTION)
+        .edit()
+        .only(Kind::Dir)
+        .hint("the SSH server to go through: user@host or user@host:port; empty: none")
+}
+
+/// The setting as Properties changes it: a [`Hop`]'s name, or none.
+pub fn edited(change: &PropChange) -> Result<Option<String>> {
+    let text = crate::settings::text(TABLE, change)?;
+    if text.is_empty() { Ok(None) } else { Ok(Some(Hop::parse(&text)?.name())) }
+}
+
 /// Saves the SSH server entered. If other connections go through it with
 /// another private key, asks first; false: not to be changed.
 pub async fn save(hop: &Hop, identity_file: Option<&str>, job: &mut Job) -> Result<bool> {
@@ -430,6 +459,49 @@ pub async fn local(client: &Arc<Client>, host: &str, port: u16) -> Result<u16> {
     Ok(local)
 }
 
+/// For a client that connects to an address, and again when it needs to: a
+/// port on this computer that goes on to a server (as the SSH server knows
+/// it) for as long as this is kept.
+pub struct Forward {
+    pub port: u16,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Forward {
+    pub async fn start(client: &Arc<Client>, host: &str, port: u16) -> Result<Self> {
+        // The first connection's, so that a failure is this one's error.
+        let mut first = Some(client.open(host, port).await?);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let local = listener.local_addr()?.port();
+        let (client, host) = (client.clone(), host.to_owned());
+        let task = tokio::spawn(async move {
+            // (They end with this.)
+            let mut going = tokio::task::JoinSet::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                while going.try_join_next().is_some() {}
+                let (first, client, host) = (first.take(), client.clone(), host.clone());
+                going.spawn(async move {
+                    socket.set_nodelay(true).ok();
+                    let stream = match first {
+                        Some(stream) => Ok(stream),
+                        None => client.open(&host, port).await,
+                    };
+                    if let Ok(mut stream) = stream {
+                        let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                    }
+                });
+            }
+        });
+        Ok(Self { port: local, task })
+    }
+}
+
+impl Drop for Forward {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,6 +580,22 @@ mod tests {
             assert!(back == much);
             let error = local(&client, "nowhere.example", 7).await.unwrap_err();
             assert!(error.message.contains("can't connect to nowhere.example:7"), "{}", error.message);
+
+            // A port that stays takes several, and goes when it is dropped.
+            let forward = Forward::start(&client, "echo.example", 7).await.unwrap();
+            for text in ["one", "two"] {
+                let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", forward.port)).await.unwrap();
+                socket.write_all(text.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+                let mut back = String::new();
+                socket.read_to_string(&mut back).await.unwrap();
+                assert_eq!(back, text);
+            }
+            let port = forward.port;
+            drop(forward);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err());
+            assert!(Forward::start(&client, "nowhere.example", 7).await.is_err());
 
             // Used while anything holds it, and made again after.
             assert!(Arc::ptr_eq(&client, &tunnel(&server.name(), &mut job).await.unwrap()));

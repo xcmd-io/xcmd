@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use md5::{Digest as _, Md5};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use xcmd_plugin_kit::server::{Backend, ConnectError, Expect, Session, CHANGED};
+use xcmd_plugin_kit::ssh::{testing::TestServer, tunnel::tunnel};
 use xcmd_plugin_kit::Job;
 use xcmd_protocol::code;
 
@@ -272,7 +273,7 @@ fn start(digest: bool) -> (Server, Config) {
             });
         }
     });
-    let config = Config { url: format!("http://127.0.0.1:{port}{BASE}/"), username: "me".into(), certificate: None, unencrypted: true };
+    let config = Config { url: format!("http://127.0.0.1:{port}{BASE}/"), username: "me".into(), certificate: None, unencrypted: true, ssh: None };
     (server, config)
 }
 
@@ -363,4 +364,54 @@ async fn a_dropped_connection_is_asked_again_where_that_is_safe() {
     let (meta, _) = dav.read("/R&D notes.txt", 0, 0, None).await.unwrap();
     server.drop_next.store(true, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(dav.write("/R&D notes.txt", staged(b"x"), 1, &Expect::Revision(meta.revision), None, &Job::detached(1).0).await.unwrap_err().code, "io");
+}
+
+/// In a process of its own, with its own settings and saved passwords.
+#[test]
+fn a_server_behind_an_ssh_server() {
+    const CHILD: &str = "XCMD_TEST_TUNNEL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let data = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::a_server_behind_an_ssh_server", "--nocapture"])
+            .env(CHILD, "1")
+            .env("XCMD_CONFIG_DIR", data.path())
+            .env("XCMD_SECRETS", "file")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let (server, direct) = start(true);
+        let to = url::Url::parse(&direct.url).unwrap().port().unwrap();
+        let bastion = TestServer::start(&[("cloud.internal", 8080, to)]).await;
+        let file = std::path::PathBuf::from(std::env::var_os("XCMD_CONFIG_DIR").unwrap()).join("settings.toml");
+        std::fs::write(&file, bastion.settings()).unwrap();
+        let port = bastion.port.to_string();
+        let (mut job, handle) = Job::detached(1);
+        let url = format!("http://cloud.internal:8080{BASE}");
+        handle.answer(1, "save", &[("name", "cloud"), ("url", &url), ("username", "me"), ("ssh_host", "127.0.0.1"), ("ssh_port", &port), ("ssh_username", "tester")]);
+        handle.leave();
+        let (_, config) = Backend_.ask_new(None, &mut job).await.unwrap();
+        assert_eq!(Backend_.ssh(&config), Some(bastion.name().as_str()));
+        assert_eq!(Backend_.secret(&config).unwrap().account, format!("me@cloud.internal:8080 via {}", bastion.name()));
+
+        let client = tunnel(&bastion.name(), &mut job).await.unwrap();
+        assert!(matches!(Backend_.connect_through(&config, Some("secret"), &client).await, Err(ConnectError::Unencrypted)));
+        let config = Config { unencrypted: true, ..config };
+        let dav = Backend_.connect_through(&config, Some("secret"), &client).await.unwrap();
+        let large: Vec<u8> = (0..3_000_000u32).map(|n| (n % 251) as u8).collect();
+        dav.write("/docs/large", staged(&large), large.len() as u64, &Expect::Absent, None, &job).await.unwrap();
+        assert!(server.state.lock().unwrap().files["/docs/large"].bytes == large);
+        let (meta, _) = dav.read("/docs/large", 0, 0, None).await.unwrap();
+        assert!(dav.read("/docs/large", 0, meta.size, Some(&meta.revision)).await.unwrap().1 == large);
+        dav.rename("/docs/large", "/moved").await.unwrap();
+        assert_eq!(dav.list("/", &job).await.unwrap().len(), 3);
+        assert!(bastion.forwarded.load(std::sync::atomic::Ordering::Relaxed) > 1);
+
+        let lost = Config { url: "https://lost.internal/".into(), ..config };
+        assert!(matches!(Backend_.connect_through(&lost, None, &client).await, Err(ConnectError::Failed(e)) if e.message.contains("can't connect to lost.internal:443")));
+    });
 }

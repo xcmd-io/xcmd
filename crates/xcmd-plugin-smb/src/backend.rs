@@ -1,5 +1,7 @@
 //! SMB connections: their settings, forms and Properties.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -7,6 +9,8 @@ use smb2::{ClientConfig, ErrorKind, SmbClient};
 use xcmd_plugin_kit::connections::Store;
 use xcmd_plugin_kit::credentials::Secret;
 use xcmd_plugin_kit::server::{self, new_name_problem, optional, Backend, ConnectError, CONNECTION};
+use xcmd_plugin_kit::ssh::tunnel::{self, Forward};
+use xcmd_plugin_kit::ssh::{self, Client};
 use xcmd_plugin_kit::{field, Failure, Job, Result};
 use xcmd_protocol::{code, root_icon, Choice, ColumnDef, ColumnType, Kind, PluginInfo, PropChange, PropDecl, PropType, PropValue, Value};
 
@@ -27,6 +31,9 @@ pub struct Config {
     /// The Windows domain (or workgroup) of the account; empty: the server's.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub domain: String,
+    /// The SSH server it goes through (`user@host`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<String>,
 }
 
 impl Config {
@@ -43,7 +50,7 @@ impl Config {
             Some((d, u)) => (d, u),
             None => ("", username),
         };
-        Ok(Config { host: host.to_owned(), port, username: username.to_owned(), domain: domain.to_owned() })
+        Ok(Config { host: host.to_owned(), port, username: username.to_owned(), domain: domain.to_owned(), ssh: None })
     }
 
     fn account(&self) -> String {
@@ -54,6 +61,32 @@ impl Config {
 pub struct Backend_;
 
 pub const STORE: Store = Store { id: "smb", label: "SMB" };
+
+async fn open(c: &Config, password: Option<&str>, forward: Option<Forward>) -> std::result::Result<Smb, ConnectError> {
+    if !c.username.is_empty() && password.is_none() {
+        return Err(ConnectError::Password(None));
+    }
+    let config = ClientConfig {
+        addr: forward.as_ref().map_or_else(|| format!("{}:{}", c.host, c.port), |f| format!("127.0.0.1:{}", f.port)),
+        timeout: Duration::from_secs(20),
+        username: c.username.clone(),
+        password: password.unwrap_or_default().to_owned(),
+        domain: c.domain.clone(),
+        auto_reconnect: true,
+        compression: true,
+        // (It would connect to other servers past the tunnel.)
+        dfs_enabled: forward.is_none(),
+        dfs_target_overrides: Default::default(),
+    };
+    match SmbClient::connect(config).await {
+        Ok(client) => Ok(Smb::new(client, forward)),
+        Err(e) if e.kind() == ErrorKind::AuthRequired && !c.username.is_empty() => Err(ConnectError::Password(Some(e.to_string()))),
+        Err(e) if e.kind() == ErrorKind::AuthRequired || e.kind() == ErrorKind::SigningRequired => {
+            Err(ConnectError::Failed(Failure::new(code::ACCESS_DENIED, "The server allows no guests: enter a username in the connection's settings")))
+        }
+        Err(e) => Err(ConnectError::Failed(crate::session::failure(e, &format!("Cannot connect to {}", c.host)))),
+    }
+}
 
 impl Backend for Backend_ {
     type Config = Config;
@@ -77,6 +110,7 @@ impl Backend for Backend_ {
                 PropDecl::new("port", "Port", PropType::Number, CONNECTION).edit().only(Kind::Dir),
                 PropDecl::new("username", "Username", PropType::Text, CONNECTION).edit().only(Kind::Dir).hint("empty: guest"),
                 PropDecl::new("domain", "Domain", PropType::Text, CONNECTION).edit().only(Kind::Dir).hint("empty: the server's own accounts"),
+                tunnel::declared(),
             ],
             true,
         );
@@ -87,6 +121,7 @@ impl Backend for Backend_ {
         let note = "The server's name or address (as in \\\\server). Type the username as DOMAIN\\name for a domain account; leave it empty to sign in as a guest. A password is asked for when the server wants one.";
         let mut values = [String::new(), String::new(), "445".to_owned(), String::new()];
         let mut message = note.to_owned();
+        let (mut entered, mut tunnel_open) = (BTreeMap::new(), false);
         loop {
             let mut fields = Vec::new();
             if name.is_none() {
@@ -95,10 +130,13 @@ impl Backend for Backend_ {
             fields.push(field("host", "Server", &values[1]));
             fields.push(optional("port", "Port", &values[2]));
             fields.push(optional("username", "Username", &values[3]));
-            let answer = job.form("New SMB connection", message.clone(), fields, vec![Choice::new("save", "Save")]).await?;
+            fields.extend(tunnel::fields(&entered)?);
+            let sections = vec![tunnel::section(std::mem::take(&mut tunnel_open))];
+            let answer = job.form_with("New SMB connection", message.clone(), sections, fields, vec![Choice::new("save", "Save")]).await?;
             if answer.choice != "save" {
                 return Err(Failure::cancelled());
             }
+            entered.clone_from(&answer.values);
             let get = |k: &str| answer.values.get(k).cloned().unwrap_or_default().trim().to_owned();
             values = [get("name"), get("host"), get("port"), get("username")];
             let chosen = name.map_or_else(|| values[0].clone(), str::to_owned);
@@ -109,7 +147,13 @@ impl Backend for Backend_ {
                 }
             }
             match Config::from_form(&values[1], &values[2], &values[3]) {
-                Ok(config) => return Ok((chosen, config)),
+                Ok(config) => match tunnel::accept(&entered, job).await? {
+                    Ok(ssh) => return Ok((chosen, Config { ssh, ..config })),
+                    Err(problem) => {
+                        message = format!("{problem}\n{note}");
+                        tunnel_open = true;
+                    }
+                },
                 Err(problem) => message = format!("{problem}\n{note}"),
             }
         }
@@ -117,7 +161,7 @@ impl Backend for Backend_ {
 
     fn root_values(&self, c: &Config) -> Vec<Value> {
         let address = if c.port == 445 { format!("\\\\{}", c.host) } else { format!("\\\\{}:{}", c.host, c.port) };
-        vec![Value::Text(address), Value::Text(if c.username.is_empty() { "Guest".into() } else { c.account() })]
+        vec![Value::Text(ssh::via(address, c.ssh.as_deref())), Value::Text(if c.username.is_empty() { "Guest".into() } else { c.account() })]
     }
 
     fn props(&self, c: &Config) -> Vec<(String, PropValue)> {
@@ -126,6 +170,7 @@ impl Backend for Backend_ {
             ("port".into(), PropValue::Int(i64::from(c.port))),
             ("username".into(), PropValue::Text(c.username.clone())),
             ("domain".into(), PropValue::Text(c.domain.clone())),
+            ("ssh".into(), PropValue::Text(c.ssh.clone().unwrap_or_default())),
         ]
     }
 
@@ -137,6 +182,7 @@ impl Backend for Backend_ {
                 "port" => new.port = server::port(change)?,
                 "username" => new.username = server::text(key, change)?,
                 "domain" => new.domain = server::text(key, change)?,
+                "ssh" => new.ssh = tunnel::edited(change)?,
                 other => return Err(Failure::new(code::INVALID_VALUE, format!("{other} isn't a setting of an SMB connection"))),
             }
         }
@@ -147,32 +193,20 @@ impl Backend for Backend_ {
     }
 
     fn secret(&self, c: &Config) -> Option<Secret> {
-        (!c.username.is_empty()).then(|| Secret::new("xcmd.smb", format!("{}@{}", c.account(), c.host.to_lowercase())))
+        (!c.username.is_empty()).then(|| Secret::new("xcmd.smb", ssh::via(format!("{}@{}", c.account(), c.host.to_lowercase()), c.ssh.as_deref())))
     }
 
     async fn connect(&self, c: &Config, password: Option<&str>) -> std::result::Result<Smb, ConnectError> {
-        if !c.username.is_empty() && password.is_none() {
-            return Err(ConnectError::Password(None));
-        }
-        let config = ClientConfig {
-            addr: format!("{}:{}", c.host, c.port),
-            timeout: Duration::from_secs(20),
-            username: c.username.clone(),
-            password: password.unwrap_or_default().to_owned(),
-            domain: c.domain.clone(),
-            auto_reconnect: true,
-            compression: true,
-            dfs_enabled: true,
-            dfs_target_overrides: Default::default(),
-        };
-        match SmbClient::connect(config).await {
-            Ok(client) => Ok(Smb::new(client)),
-            Err(e) if e.kind() == ErrorKind::AuthRequired && !c.username.is_empty() => Err(ConnectError::Password(Some(e.to_string()))),
-            Err(e) if e.kind() == ErrorKind::AuthRequired || e.kind() == ErrorKind::SigningRequired => {
-                Err(ConnectError::Failed(Failure::new(code::ACCESS_DENIED, "The server allows no guests: enter a username in the connection's settings")))
-            }
-            Err(e) => Err(ConnectError::Failed(crate::session::failure(e, &format!("Cannot connect to {}", c.host)))),
-        }
+        open(c, password, None).await
+    }
+
+    fn ssh<'a>(&self, c: &'a Config) -> Option<&'a str> {
+        c.ssh.as_deref()
+    }
+
+    async fn connect_through(&self, c: &Config, password: Option<&str>, client: &Arc<Client>) -> std::result::Result<Smb, ConnectError> {
+        let forward = Forward::start(client, &c.host, c.port).await?;
+        open(c, password, Some(forward)).await
     }
 
     fn trust(&self, c: &Config, _: &str) -> Config {
@@ -191,5 +225,77 @@ mod tests {
         assert_eq!(Config::from_form("smb://10.0.0.5/", "4450", "").unwrap().port, 4450);
         assert!(Config::from_form("", "", "").is_err());
         assert_eq!(c.account(), r"HOME\me");
+    }
+
+    /// In a process of its own, with its own settings and saved passwords.
+    #[test]
+    fn a_server_behind_an_ssh_server() {
+        const CHILD: &str = "XCMD_TEST_TUNNEL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let data = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "backend::tests::a_server_behind_an_ssh_server", "--nocapture"])
+                .env(CHILD, "1")
+                .env("XCMD_CONFIG_DIR", data.path())
+                .env("XCMD_SECRETS", "file")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        use tokio::io::AsyncReadExt;
+        use xcmd_plugin_kit::server::Session;
+        use xcmd_plugin_kit::ssh::testing::TestServer;
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            // It hears an SMB client, and hangs up.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let to = listener.local_addr().unwrap().port();
+            let heard = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut start = [0; 8];
+                socket.read_exact(&mut start).await.unwrap();
+                start
+            });
+            // A real one, where there is one: its port here, with a share
+            // `files` for user/secret.
+            let real: Option<u16> = std::env::var("XCMD_TEST_SMB_PORT").ok().and_then(|p| p.parse().ok());
+            let bastion = TestServer::start(&[("nas.internal", 445, to), ("real.internal", 445, real.unwrap_or(1))]).await;
+            let file = std::path::PathBuf::from(std::env::var_os("XCMD_CONFIG_DIR").unwrap()).join("settings.toml");
+            std::fs::write(&file, bastion.settings()).unwrap();
+            let port = bastion.port.to_string();
+            let (mut job, handle) = Job::detached(1);
+            handle.answer(1, "save", &[("name", "nas"), ("host", r"\\nas.internal"), ("username", "user"), ("ssh_host", "127.0.0.1"), ("ssh_port", &port), ("ssh_username", "tester")]);
+            handle.leave();
+            let (_, config) = Backend_.ask_new(None, &mut job).await.unwrap();
+            assert_eq!(Backend_.ssh(&config), Some(bastion.name().as_str()));
+            assert_eq!(Backend_.secret(&config).unwrap().account, format!("user@nas.internal via {}", bastion.name()));
+
+            let client = tunnel::tunnel(&bastion.name(), &mut job).await.unwrap();
+            assert!(Backend_.connect_through(&config, Some("secret"), &client).await.is_err());
+            assert_eq!(&heard.await.unwrap()[4..], b"\xfeSMB");
+            let lost = Config { host: "lost.internal".into(), ..config.clone() };
+            assert!(matches!(Backend_.connect_through(&lost, Some("secret"), &client).await, Err(ConnectError::Failed(e)) if e.message.contains("can't connect to lost.internal:445")));
+
+            if real.is_some() {
+                let config = Config { host: "real.internal".into(), ..config };
+                let smb = Backend_.connect_through(&config, Some("secret"), &client).await.ok().unwrap();
+                assert!(smb.list("/", &job).await.unwrap().iter().any(|s| s.name.eq_ignore_ascii_case("files")));
+                let large: Vec<u8> = (0..3_000_000u32).map(|n| (n % 251) as u8).collect();
+                let mut file = tempfile::tempfile().unwrap();
+                std::io::Write::write_all(&mut file, &large).unwrap();
+                std::io::Seek::rewind(&mut file).unwrap();
+                smb.write("/files/large", file, large.len() as u64, &xcmd_plugin_kit::server::Expect::Absent, None, &job).await.unwrap();
+                let (meta, _) = smb.read("/files/large", 0, 0, None).await.unwrap();
+                let mut back = Vec::new();
+                while back.len() < large.len() {
+                    let part = smb.read("/files/large", back.len() as u64, 1 << 20, Some(&meta.revision)).await.unwrap().1;
+                    assert!(!part.is_empty());
+                    back.extend(part);
+                }
+                assert!(back == large);
+                smb.remove_file("/files/large").await.unwrap();
+            }
+        });
     }
 }

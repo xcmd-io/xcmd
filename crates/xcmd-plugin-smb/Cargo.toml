@@ -9,11 +9,12 @@ rust-version.workspace = true
 
 [dependencies]
 xcmd-protocol = { path = "../xcmd-protocol" }
-xcmd-plugin-kit = { path = "../xcmd-plugin-kit", features = ["server"] }
+xcmd-plugin-kit = { path = "../xcmd-plugin-kit", features = ["server", "ssh"] }
 smb2 = "0.20"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
 serde = { version = "1", features = ["derive"] }
 zeroize = "1"
 
 [dev-dependencies]
+xcmd-plugin-kit = { path = "../xcmd-plugin-kit", features = ["ssh-testing"] }
 tempfile = "3"

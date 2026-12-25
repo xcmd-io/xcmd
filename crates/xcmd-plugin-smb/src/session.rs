@@ -11,6 +11,7 @@ use smb2::types::status::NtStatus;
 use smb2::types::Command;
 use smb2::{ErrorKind, SmbClient, Tree};
 use xcmd_plugin_kit::server::{Expect, Meta, RemoteEntry, Session, CHANGED};
+use xcmd_plugin_kit::ssh::tunnel::Forward;
 use xcmd_plugin_kit::{Failure, Job, Result};
 use xcmd_protocol::code;
 
@@ -56,6 +57,8 @@ struct State {
 
 pub struct Smb {
     state: tokio::sync::Mutex<State>,
+    /// The way to it through an SSH server, kept while this is used.
+    _forward: Option<Forward>,
 }
 
 /// A file's revision: its size and last write time.
@@ -113,8 +116,8 @@ impl State {
 }
 
 impl Smb {
-    pub fn new(client: SmbClient) -> Smb {
-        Smb { state: tokio::sync::Mutex::new(State { client, trees: HashMap::new() }) }
+    pub fn new(client: SmbClient, forward: Option<Forward>) -> Smb {
+        Smb { state: tokio::sync::Mutex::new(State { client, trees: HashMap::new() }), _forward: forward }
     }
 
     /// The shares to show: disk shares, not the administrative ones (`C$`).

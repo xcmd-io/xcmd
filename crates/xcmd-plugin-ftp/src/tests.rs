@@ -7,11 +7,13 @@ use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use xcmd_plugin_kit::server::{Backend, ConnectError, Expect, Session, CHANGED};
-use xcmd_plugin_kit::Job;
-use xcmd_protocol::code;
+use xcmd_plugin_kit::server::{Backend, ConnectError, Expect, Remote, Session, CHANGED};
+use xcmd_plugin_kit::ssh::{testing::TestServer, tunnel::tunnel};
+use xcmd_plugin_kit::{Job, Plugin};
+use xcmd_protocol::{code, PropChange, PropValue, Request};
 
 use crate::backend::{Backend_, Config, Encryption};
+use crate::session::Ftp;
 
 /// Path → (folder, bytes, Unix time).
 type Files = Arc<Mutex<BTreeMap<String, (bool, Vec<u8>, i64)>>>;
@@ -220,7 +222,7 @@ async fn start_with(mlst: bool, no_replace: bool, latin1: bool, passive_blocked:
             tokio::spawn(serve(accepting.clone(), socket));
         }
     });
-    let config = Config { host: "127.0.0.1".into(), port, username: "me".into(), encryption: Encryption::None, certificate: None };
+    let config = Config { host: "127.0.0.1".into(), port, username: "me".into(), encryption: Encryption::None, certificate: None, ssh: None };
     (server, config)
 }
 
@@ -251,6 +253,10 @@ async fn logins_need_the_password_and_tls_when_asked() {
 async fn files_and_folders(mlst: bool) {
     let (server, config) = start(mlst, !mlst).await;
     let ftp = Backend_.connect(&config, Some("secret")).await.unwrap();
+    all_work(&server, &ftp, mlst).await;
+}
+
+async fn all_work(server: &Server, ftp: &Ftp, mlst: bool) {
     let job = job();
     assert_eq!(ftp.home().await.unwrap(), "/home");
     let listed = ftp.list("/home", &job).await.unwrap();
@@ -336,4 +342,112 @@ async fn a_download_that_breaks_off_resumes_where_it_stopped() {
     server.drop_once.store(true, std::sync::atomic::Ordering::SeqCst);
     let (meta, bytes) = ftp.read("/home/a file.txt", 0, 10, None).await.unwrap();
     assert_eq!((meta.size, bytes.as_slice()), (10, &b"0123456789"[..]));
+}
+
+/// Runs `request`, with `answers` to its forms.
+async fn run(plugin: &Arc<Remote<Backend_>>, request: Request, answers: &[(&str, &[(&str, &str)])]) -> xcmd_plugin_kit::Result<u64> {
+    let (job, handle) = Job::detached(request.id());
+    for (n, (choice, values)) in answers.iter().enumerate() {
+        handle.answer(n as u64 + 1, choice, values);
+    }
+    handle.leave();
+    plugin.clone().handle(request, job).await.map(|_| answers.len() as u64)
+}
+
+fn list(path: &str) -> Request {
+    Request::List { id: 5, path: path.into(), base: None }
+}
+
+/// In a process of its own, with its own settings and saved passwords.
+#[test]
+fn a_server_behind_an_ssh_server() {
+    const CHILD: &str = "XCMD_TEST_TUNNEL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let data = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::a_server_behind_an_ssh_server", "--nocapture"])
+            .env(CHILD, "1")
+            .env("XCMD_CONFIG_DIR", data.path())
+            .env("XCMD_SECRETS", "file")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let (server, direct) = start(true, false).await;
+        let mut bastion = TestServer::start(&[("ftp.internal", 21, direct.port), ("ftp.internal", 0, 0)]).await;
+        // On the way to it, a line that can be cut.
+        let cut = Arc::new(tokio::sync::Notify::new());
+        let (relay, to, cutting) = (TcpListener::bind("127.0.0.1:0").await.unwrap(), bastion.port, cut.clone());
+        bastion.port = relay.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut near, _)) = relay.accept().await {
+                let cut = cutting.clone();
+                tokio::spawn(async move {
+                    let mut far = TcpStream::connect(("127.0.0.1", to)).await.unwrap();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                        () = cut.notified() => {}
+                    }
+                });
+            }
+        });
+        let file = std::path::PathBuf::from(std::env::var_os("XCMD_CONFIG_DIR").unwrap()).join("settings.toml");
+        std::fs::write(&file, bastion.settings()).unwrap();
+        let settings = || std::fs::read_to_string(&file).unwrap();
+        let port = bastion.port.to_string();
+
+        // Entered in the form, and saved.
+        let (mut job, handle) = Job::detached(1);
+        let entered = [("name", "files"), ("host", "ftp.internal"), ("username", "me"), ("ssh_host", "127.0.0.1"), ("ssh_port", &port), ("ssh_username", "tester")];
+        handle.answer(1, "save", &[&entered[..5], &[("ssh_username", "")]].concat());
+        handle.answer(2, "save", &entered);
+        handle.leave();
+        let (name, config) = Backend_.ask_new(None, &mut job).await.unwrap();
+        assert_eq!((name.as_str(), config.ssh.as_deref(), job.asked()), ("files", Some(bastion.name().as_str()), 2));
+        assert_eq!(Backend_.secret(&config).unwrap().account, format!("me@ftp.internal:21 via {}", bastion.name()));
+        crate::backend::STORE.insert(&name, &config).unwrap();
+
+        // Data connections go through it too, and large ones both ways.
+        let config = Config { encryption: Encryption::None, ..config };
+        let client = tunnel(&bastion.name(), &mut job).await.unwrap();
+        let ftp = Backend_.connect_through(&config, Some("secret"), &client).await.unwrap();
+        all_work(&server, &ftp, true).await;
+        let large: Vec<u8> = (0..3_000_000u32).map(|n| (n % 251) as u8).collect();
+        ftp.write("/home/large", staged(&large), large.len() as u64, &Expect::Absent, None, &job).await.unwrap();
+        assert!(server.files.lock().unwrap()["/home/large"].1 == large);
+        let (meta, _) = ftp.read("/home/large", 0, 0, None).await.unwrap();
+        assert!(ftp.read("/home/large", 0, meta.size, Some(&meta.revision)).await.unwrap().1 == large);
+        // Where its passive ports aren't reachable, there is no other way.
+        let blocked = Config { host: "lost.internal".into(), ..config.clone() };
+        assert!(matches!(Backend_.connect_through(&blocked, Some("secret"), &client).await, Err(ConnectError::Failed(e)) if e.message.contains("can't connect to lost.internal:21")));
+        drop((ftp, client));
+
+        // As the program opens it; again after the SSH server was lost.
+        let plugin = Arc::new(Remote::new(Backend_));
+        let password: &[(&str, &str)] = &[("password", "secret")];
+        run(&plugin, list("/files/home"), &[("plain", &[]), ("connect", password)]).await.unwrap();
+        let logins = bastion.logins.load(std::sync::atomic::Ordering::Relaxed);
+        run(&plugin, list("/files/home"), &[]).await.unwrap();
+        assert_eq!(bastion.logins.load(std::sync::atomic::Ordering::Relaxed), logins);
+        cut.notify_waiters();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        run(&plugin, list("/files/home"), &[("connect", password)]).await.unwrap();
+        assert_eq!(bastion.logins.load(std::sync::atomic::Ordering::Relaxed), logins + 1);
+
+        // Another tunnel: another server, so its certificate is checked anew.
+        let trusted = Config { certificate: Some("AA".into()), ..config };
+        let change = |text: &str| vec![("ssh".to_owned(), PropChange::Set(PropValue::Text(text.into())))];
+        let moved = Backend_.edit(&trusted, &change("bob@other.example.com")).unwrap();
+        assert_eq!((moved.ssh.as_deref(), moved.certificate), (Some("bob@other.example.com"), None));
+        assert_eq!(Backend_.edit(&trusted, &change("")).unwrap().ssh, None);
+        assert!(Backend_.edit(&trusted, &change("other.example.com")).is_err());
+
+        // The SSH server is forgotten with the last connection to it.
+        assert!(settings().contains("[ssh."));
+        run(&plugin, Request::Delete { id: 6, path: String::new(), names: vec!["files".into()], trash: false }, &[]).await.unwrap();
+        assert!(!settings().contains("[ssh."), "{}", settings());
+    });
 }

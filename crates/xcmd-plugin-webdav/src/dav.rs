@@ -11,6 +11,7 @@ use base64::Engine;
 use md5::{Digest as _, Md5};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
 use xcmd_plugin_kit::server::{ConnectError, Expect, Meta, RemoteEntry, Session, CHANGED};
+use xcmd_plugin_kit::ssh::tunnel::Forward;
 use xcmd_plugin_kit::tls::Verifier;
 use xcmd_plugin_kit::{Failure, Job, Result};
 use xcmd_protocol::code;
@@ -54,6 +55,8 @@ pub struct Inner {
     user: String,
     password: Option<Zeroizing<String>>,
     auth: Mutex<Auth>,
+    /// The way to it through an SSH server, kept while this is used.
+    _forward: Option<Forward>,
 }
 
 pub struct Dav {
@@ -143,9 +146,14 @@ fn strong(revision: &str) -> bool {
 }
 
 impl Inner {
-    pub fn new(config: &Config, password: Option<&str>) -> std::result::Result<Inner, ConnectError> {
+    pub fn new(config: &Config, password: Option<&str>, forward: Option<Forward>) -> std::result::Result<Inner, ConnectError> {
         let url = url::Url::parse(&config.url).map_err(|e| Failure::new(code::INVALID_PATH, format!("{}: {e}", config.url)))?;
         let mut builder = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(20)).timeout_read(Duration::from_secs(120)).timeout_write(Duration::from_secs(120)).redirects(0).user_agent("xcmd-plugin-webdav");
+        if let Some(forward) = &forward {
+            // The URL (and so the certificate's name) stays the server's.
+            let local = std::net::SocketAddr::from(([127, 0, 0, 1], forward.port));
+            builder = builder.resolver(move |_: &str| Ok(vec![local]));
+        }
         let mut verifier = None;
         if url.scheme() == "https" {
             let (tls, check) = xcmd_plugin_kit::tls::client(config.certificate.as_deref()).map_err(|e| Failure::new("tls", e.to_string()))?;
@@ -161,6 +169,7 @@ impl Inner {
             user: config.username.clone(),
             password: password.map(|p| Zeroizing::new(p.to_owned())),
             auth: Mutex::new(Auth::None),
+            _forward: forward,
         })
     }
 
@@ -575,8 +584,8 @@ mod tests {
         assert_eq!(p[1].1, "auth,auth-int");
         assert_eq!(p[4], ("algorithm".to_owned(), "MD5".to_owned()));
         assert_eq!(p[5].1, "FALSE");
-        let config = Config { url: "https://cloud.example.com/remote.php/dav/files/me/".into(), username: "me".into(), certificate: None, unencrypted: false };
-        let dav = Inner::new(&config, None).ok().unwrap();
+        let config = Config { url: "https://cloud.example.com/remote.php/dav/files/me/".into(), username: "me".into(), certificate: None, unencrypted: false, ssh: None };
+        let dav = Inner::new(&config, None, None).ok().unwrap();
         assert_eq!(dav.url("/R&D notes/a b#1.txt", false), "https://cloud.example.com/remote.php/dav/files/me/R%26D%20notes/a%20b%231.txt");
         assert_eq!(dav.url("/", false), "https://cloud.example.com/remote.php/dav/files/me/");
         assert_eq!(dav.url("/docs", true), "https://cloud.example.com/remote.php/dav/files/me/docs/");
