@@ -16,7 +16,7 @@ kerberos = ["tiberius/integrated-auth-gssapi"]
 [dependencies]
 xcmd-protocol = { path = "../xcmd-protocol" }
 xcmd-plugin-kit = { path = "../xcmd-plugin-kit", features = ["sql", "ssh"] }
-tiberius = { package = "tiberius-ng", version = "0.13.2", default-features = false, features = ["tds80", "rustls", "sql-browser-tokio"] }
+tiberius = { package = "tiberius-ng", version = "0.14", default-features = false, features = ["tds80", "rustls", "sql-browser-tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 serde = { version = "1", features = ["derive"] }
@@ -35,4 +35,4 @@ xcmd-plugin-kit = { path = "../xcmd-plugin-kit", features = ["ssh-testing"] }
 # and password. (Elsewhere tiberius would use sspi-rs for the latter, whose
 # pinned crypto-bigint can't share the workspace with russh's.)
 [target.'cfg(windows)'.dependencies]
-tiberius = { package = "tiberius-ng", version = "0.13.2", default-features = false, features = ["winauth"] }
+tiberius = { package = "tiberius-ng", version = "0.14", default-features = false, features = ["winauth"] }

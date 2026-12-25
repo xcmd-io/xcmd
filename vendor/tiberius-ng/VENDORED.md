@@ -1,6 +1,6 @@
-# tiberius-ng 0.13.2, patched
+# tiberius-ng 0.14.0, patched
 
-A copy of [tiberius-ng](https://github.com/MattJackson/tiberius-ng) 0.13.2
+A copy of [tiberius-ng](https://github.com/MattJackson/tiberius-ng) 0.14.0
 from crates.io, used in place of it through `[patch.crates-io]` in the
 workspace's `Cargo.toml`. Its examples, tests and dev-dependencies are left
 out.

@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.88"
 name = "tiberius-ng"
-version = "0.13.2"
+version = "0.14.0"
 authors = [
     "Matthew Jackson <matthew@pq.io>",
     "Steffen Butzer <steffen.butzer@outlook.com>",
@@ -71,7 +71,10 @@ default = [
     "native-tls",
 ]
 integrated-auth-gssapi = ["libgssapi"]
-native-tls = ["async-native-tls"]
+native-tls = [
+    "async-native-tls",
+    "rustls-pki-types",
+]
 rustls = [
     "rustls-no-provider",
     "tokio-rustls/default",
@@ -80,6 +83,12 @@ rustls-no-provider = [
     "tokio-rustls",
     "tokio-util",
     "rustls-native-certs",
+    "rustls-webpki",
+    "rustls-pki-types",
+]
+rustls-webpki-roots = [
+    "rustls",
+    "dep:webpki-roots",
 ]
 serde = [
     "dep:serde",
@@ -97,7 +106,10 @@ sql-browser-tokio = [
 sspi-rs = ["sspi"]
 tds73 = []
 tds80 = ["tds73"]
-vendored-openssl = ["opentls"]
+vendored-openssl = [
+    "opentls",
+    "rustls-pki-types",
+]
 
 [lib]
 name = "tiberius"
@@ -150,6 +162,9 @@ version = "0.7"
 version = "2"
 optional = true
 
+[dependencies.futures-timer]
+version = "3"
+
 [dependencies.futures-util]
 version = "0.3"
 features = [
@@ -186,6 +201,18 @@ optional = true
 version = "0.8"
 optional = true
 
+[dependencies.rustls-pki-types]
+version = "1"
+optional = true
+
+[dependencies.rustls-webpki]
+version = "0.103.13"
+optional = true
+default-features = false
+
+[dependencies.secrecy]
+version = "0.10"
+
 [dependencies.serde]
 version = "1.0"
 features = [
@@ -198,7 +225,7 @@ optional = true
 version = "2"
 
 [dependencies.tiberius-ng-macros]
-version = "0.1.0"
+version = "0.2.0"
 
 [dependencies.time]
 version = "0.3"
@@ -213,7 +240,7 @@ features = [
 optional = true
 
 [dependencies.tokio-rustls]
-version = "0.26"
+version = "0.26.4"
 optional = true
 default-features = false
 
@@ -228,6 +255,10 @@ features = ["log"]
 
 [dependencies.uuid]
 version = "1.0"
+
+[dependencies.webpki-roots]
+version = "1"
+optional = true
 
 [dependencies.zeroize]
 version = "1.8.2"

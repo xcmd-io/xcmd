@@ -503,6 +503,8 @@ fn config(connection: &Connection, auth: AuthMethod, routed: Option<&(String, u1
         }
     }
     config.application_name("Cross Commander");
+    // Queries take as long as they take: the user stops them.
+    config.command_timeout(None);
     config.encryption(match connection.encryption {
         Encryption::Mandatory => EncryptionLevel::Required,
         Encryption::Strict => EncryptionLevel::Strict,
