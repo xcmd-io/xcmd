@@ -806,6 +806,52 @@ impl XcmdApp {
         }
     }
 
+    /// Folder `old` of `plugin` is `new` now: tabs showing it, or a folder in
+    /// it, go on there, with their rows, cursor and selection, and so do
+    /// the places in tabs' histories.
+    pub(super) fn folder_moved(&mut self, plugin: usize, sep: &str, old: &str, new: &str) {
+        let below = path::join(old, "", sep);
+        let moved = |path: &str| match path.strip_prefix(&below) {
+            Some(rest) => Some(path::join(new, rest, sep)),
+            None => (path == old).then(|| new.to_owned()),
+        };
+        let mut read = Vec::new();
+        let mut compared = false;
+        for (si, side) in self.sides.iter_mut().enumerate() {
+            let current = side.current;
+            for (ti, p) in side.tabs.iter_mut().enumerate() {
+                for visit in p.back.iter_mut().chain(&mut p.forward).filter(|v| v.plugin == plugin && v.search.is_none()) {
+                    if let Some(path) = moved(&visit.path) {
+                        visit.path = path;
+                    }
+                }
+                if p.plugin != plugin || p.in_search() {
+                    continue;
+                }
+                let Some(path) = moved(&p.listing.path) else { continue };
+                p.listing.path = path;
+                if let Some(parent) = p.listing.parent.as_deref().and_then(moved) {
+                    p.listing.parent = Some(parent);
+                }
+                compared |= p.compare.is_some();
+                // Its rows are still what it holds, unless they were being
+                // read, or it was found gone already.
+                if ti == current && (p.list_req.is_some() || p.listing.state != LoadState::Complete) {
+                    read.push((si, ti));
+                }
+            }
+        }
+        if compared {
+            self.end_compare(); // the compared folders are others now
+        }
+        for (si, ti) in read {
+            let p = &self.sides[si].tabs[ti];
+            let (path, cursor) = (p.listing.path.clone(), p.cursor_name());
+            self.navigate_tab(si, ti, path, cursor);
+        }
+        self.mark_settings_dirty();
+    }
+
     /// Item `name` of folder `dir` was deleted, or partly: drops what is
     /// cached under it, and re-reads tabs showing a folder inside it.
     pub(super) fn forget_below(&mut self, plugin: usize, sep: &str, dir: &str, name: &str) {

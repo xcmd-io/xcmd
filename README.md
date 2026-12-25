@@ -927,6 +927,10 @@ Paste and Select all. A right-click in selected text keeps it selected.
   as the destination: `Shift+F5` makes a copy under another name, and
   `Shift+F6` renames (and, if you change the folder too, moves).
 
+  When a folder is renamed or moved in xcmd (with `F2`, `Shift+F6`, `F6` or
+  multi-rename), tabs showing it or a folder in it go on there, and so do
+  the places in their histories.
+
   Progress is shown in bytes, with the file being copied; Stop works at any
   time, also inside a large file. A file is written under a temporary name
   and renamed into place when complete, so an existing file is only ever

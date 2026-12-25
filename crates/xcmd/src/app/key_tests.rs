@@ -5953,6 +5953,70 @@ fn refreshing_a_deleted_folder_says_so() {
     assert!(app.panel(0).listing.missing && app.panel(0).listing.is_empty());
 }
 
+/// A folder renamed or moved in xcmd: panels showing it, or a folder in it,
+/// follow, and so do histories.
+#[test]
+fn panels_follow_a_folder_renamed_or_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |parts: &[&str]| parts.iter().fold(dir.path().to_owned(), |p, part| p.join(part));
+    std::fs::create_dir_all(at(&["photos", "sub"])).unwrap();
+    std::fs::create_dir_all(at(&["photos2"])).unwrap();
+    std::fs::create_dir_all(at(&["else"])).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        std::fs::write(at(&["photos", "sub", name]), "x").unwrap();
+    }
+    let text = |parts: &[&str]| at(parts).to_str().unwrap().to_owned();
+    let ctx = egui::Context::default();
+    let mut app = comparing(&ctx, dir.path(), &at(&["photos"]));
+    app.end_compare();
+    app.navigate(1, text(&["photos", "sub"]), None);
+    finish_requests(&mut app);
+    app.panel_mut(1).select_name("b.txt");
+    app.panel_mut(1).selected.insert("a.txt".into());
+    app.new_tab(1, text(&["photos2"]), false);
+    finish_requests(&mut app);
+    let same_rows = |app: &XcmdApp| {
+        let p = app.panel(1);
+        assert_eq!((p.cursor_name().as_deref(), p.selected.len(), p.listing.len()), (Some("b.txt"), 1, 2));
+        assert!(p.listing.state == LoadState::Complete && !p.listing.missing);
+    };
+
+    // F2.
+    let rename = |app: &mut XcmdApp, old: &str, new: &str| {
+        let host = app.hosts[LOCAL].clone().unwrap();
+        let id = host.next_id();
+        host.send(&Request::Rename { id, path: text(&[]), name: old.into(), to: new.into() }).unwrap();
+        app.pending.insert(id, Pending::Rename { uid: app.panel(0).uid, dir: text(&[]), old: old.into() });
+        app.request_plugins.insert(id, LOCAL);
+        finish_requests(app);
+    };
+    rename(&mut app, "photos", "pictures");
+    assert_eq!(app.panel(1).listing.path, text(&["pictures", "sub"]));
+    same_rows(&app);
+    assert_eq!(app.sides[1].tabs[1].listing.path, text(&["photos2"]), "a name that only starts the same");
+    app.refresh(1);
+    finish_requests(&mut app);
+    same_rows(&app);
+
+    // F6, into another folder.
+    app.panel_mut(0).select_name("pictures");
+    app.active = 0;
+    app.start_transfer(&ctx, Op::Move, false);
+    let dest = app.ops[0].dlg.dest.as_mut().unwrap();
+    (dest.dir, dest.name) = (text(&["else"]), Some("moved".into()));
+    app.op_action(0, OpAction::Start);
+    finish_requests(&mut app);
+    assert!(app.ops.is_empty());
+    assert_eq!(app.panel(1).listing.path, text(&["else", "moved", "sub"]));
+    same_rows(&app);
+
+    // Back: where it was before, under its name now.
+    app.go_history(1, true);
+    finish_requests(&mut app);
+    assert_eq!(app.panel(1).listing.path, text(&["else", "moved"]));
+    assert!(!app.panel(1).listing.missing);
+}
+
 /// What other programs do in the folders shown shows by itself.
 #[test]
 fn panels_update_by_themselves() {

@@ -404,6 +404,7 @@ impl XcmdApp {
         let old_path = path::join(dir, from, &sep);
         let below = path::join(&old_path, "", &sep);
         self.cache.retain(|(pl, k)| *pl != plugin || (k != &old_path && !k.starts_with(&below)));
+        self.folder_moved(plugin, &sep, &old_path, &path::join(dir, to, &sep));
     }
 
     /// Answers to Multi-rename's requests. Returns the response if it is

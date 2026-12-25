@@ -487,6 +487,7 @@ impl XcmdApp {
         if new.is_empty() {
             return self.toast("Renamed");
         }
+        self.folder_moved(plugin, &sep, &old_path, &path::join(dir, &new, &sep));
         self.select_after_op(uid, dir, &new);
         self.toast(format!("Renamed “{old}” to “{new}”"));
     }

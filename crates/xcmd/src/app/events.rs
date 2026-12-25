@@ -342,7 +342,7 @@ impl XcmdApp {
                 let Some(o) = self.ops.iter_mut().find(|o| o.req == Some(id)) else { return };
                 let op = o.dlg.op;
                 if op.is_transfer() {
-                    o.arrived.push(to.unwrap_or_else(|| name.clone()));
+                    o.arrived.push(to.clone().unwrap_or_else(|| name.clone()));
                 }
                 // The name in the tab: with its folder, for an item found.
                 let (root, tab_name) = (o.dir.clone(), path::join(o.sub(), &name, &o.sep));
@@ -357,7 +357,17 @@ impl XcmdApp {
                 } else {
                     // Deleted or moved away: its row goes at once.
                     let sep = o.sep.clone();
+                    // Where it is now, if that is plain to see: within the
+                    // plugin, and not into folders made for search results.
+                    let whole = op == Op::Move && o.destination_plugin == o.plugin && o.groups.len() <= 1 && !o.keeps_folders();
+                    let to_dir = o.dlg.dest.as_ref().map(|d| d.dir.trim().to_owned()).filter(|_| whole);
+                    let local = self.hosts[plugin].as_ref().is_some_and(|h| h.info.local);
+                    let to_dir = to_dir.filter(|d| if local { std::path::Path::new(d).is_absolute() } else { d.starts_with(&sep) });
                     self.update_folder(plugin, &dir, &[&name], Vec::new());
+                    if let Some(to_dir) = to_dir {
+                        let new = path::join(&to_dir, to.as_deref().unwrap_or(&name), &sep);
+                        self.folder_moved(plugin, &sep, &path::join(&dir, &name, &sep), &new);
+                    }
                     self.forget_below(plugin, &sep, &dir, &name);
                 }
             }
