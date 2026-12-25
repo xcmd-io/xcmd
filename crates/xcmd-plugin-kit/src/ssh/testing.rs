@@ -29,10 +29,24 @@ impl TestServer {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let places = places.iter().map(|&(host, port, to)| ((host.to_owned(), port), to)).collect();
         let server = Self { port: listener.local_addr().unwrap().port(), forwarded: Default::default(), logins: Default::default(), places: Arc::new(places) };
-        let config = Arc::new(russh::server::Config { keys: vec![PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]))], ..Default::default() });
         let mut running = server.clone();
-        tokio::spawn(async move { running.run_on_socket(config, &listener).await });
+        tokio::spawn(async move { running.run_on_socket(config(), &listener).await });
         server
+    }
+
+    /// Serves a client at the other end of `stream`.
+    pub async fn serve(&self, stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static) {
+        let handler = self.clone();
+        tokio::spawn(async move {
+            if let Ok(session) = russh::server::run_stream(config(), stream, handler).await {
+                let _ = session.await;
+            }
+        });
+    }
+
+    /// Its key's fingerprint.
+    pub fn fingerprint() -> String {
+        key().public_key().fingerprint(russh::keys::HashAlg::Sha256).to_string()
     }
 
     /// What connections through it have as `ssh`.
@@ -42,9 +56,16 @@ impl TestServer {
 
     /// The settings that trust it.
     pub fn settings(&self) -> String {
-        let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32])).public_key().fingerprint(russh::keys::HashAlg::Sha256);
-        format!("[ssh.\"{}\"]\nhost_key = \"{key}\"\n", self.name())
+        format!("[ssh.\"{}\"]\nhost_key = \"{}\"\n", self.name(), Self::fingerprint())
     }
+}
+
+fn key() -> PrivateKey {
+    PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]))
+}
+
+fn config() -> Arc<russh::server::Config> {
+    Arc::new(russh::server::Config { keys: vec![key()], ..Default::default() })
 }
 
 impl russh::server::Server for TestServer {

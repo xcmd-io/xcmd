@@ -158,10 +158,42 @@ pub async fn connect(server: &Server, job: &mut Job, mut trust: impl FnMut(&str)
             (Box::new(stream), None)
         }
     };
+    let (handle, host_key, openssh) = log_in(stream, server, job, &mut trust).await?;
+    Ok(Client { handle, host_key, openssh, _through: through })
+}
+
+/// How much may wait to be sent (see [`send_apart`]): more than servers let
+/// a channel send before they say they took it (usually 2 MB).
+const UNSENT: usize = 8 * 1024 * 1024;
+
+/// `stream`, where a task of its own sends what is written. russh reads
+/// nothing while it writes. With a server that does the same, or through a
+/// tunnel (whose connection waits for this one to read), both having much to
+/// send, each would wait for the other for ever.
+fn send_apart(stream: Box<dyn Stream>) -> impl Stream + 'static {
+    let (read, mut write) = tokio::io::split(stream);
+    let (ours, mut unsent) = tokio::io::duplex(UNSENT);
+    tokio::spawn(async move {
+        // Failing, or at the end, `unsent` goes, and writing fails too.
+        if tokio::io::copy(&mut unsent, &mut write).await.is_ok() {
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut write).await;
+        }
+    });
+    tokio::io::join(read, ours)
+}
+
+/// Checks the server at the other end of `stream`, and logs in to it: the
+/// connection, the fingerprint of its key, and whether it is OpenSSH.
+async fn log_in(
+    stream: Box<dyn Stream>,
+    server: &Server,
+    job: &mut Job,
+    trust: &mut (impl FnMut(&str) -> Result<()> + Send),
+) -> Result<(client::Handle<ServerKey>, String, Arc<AtomicBool>)> {
     let (keys, mut receiver) = mpsc::unbounded_channel();
     let config = client::Config { keepalive_interval: Some(Duration::from_secs(30)), keepalive_max: 3, ..Default::default() };
     let openssh = Arc::new(AtomicBool::new(false));
-    let handshake = client::connect_stream(Arc::new(config), stream, ServerKey { keys, accepted: None, openssh: openssh.clone() });
+    let handshake = client::connect_stream(Arc::new(config), send_apart(stream), ServerKey { keys, accepted: None, openssh: openssh.clone() });
     tokio::pin!(handshake);
     let mut host_key = String::new();
     let mut deadline = tokio::time::Instant::now() + TIMEOUT;
@@ -208,5 +240,54 @@ pub async fn connect(server: &Server, job: &mut Job, mut trust: impl FnMut(&str)
     };
     auth::authenticate(&mut handle, server, job).await?;
     job.check()?;
-    Ok(Client { handle, host_key, openssh, _through: through })
+    Ok((handle, host_key, openssh))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// russh reads nothing while it writes: with two of them, both with
+    /// much to send, each would wait for the other. Here they have little
+    /// room between them, as Windows' own connections have.
+    #[test]
+    fn much_both_ways_at_once_does_not_stall() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let echo = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = echo.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut socket, _) = echo.accept().await.unwrap();
+                let (mut read, mut write) = socket.split();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+            let bastion = testing::TestServer::start(&[("echo.example", 7, port)]).await;
+            let (ours, theirs) = tokio::io::duplex(16 * 1024);
+            bastion.serve(theirs).await;
+            let server = Server {
+                service: "SSH",
+                host: "bastion".into(),
+                port: 22,
+                username: "tester".into(),
+                host_key: Some(testing::TestServer::fingerprint()),
+                identity_file: None,
+                agent: false,
+                through: None,
+            };
+            let (mut job, _handle) = Job::detached(1);
+            let (handle, host_key, openssh) = log_in(Box::new(ours), &server, &mut job, &mut |_: &str| Ok(())).await.unwrap();
+            let client = Client { handle, host_key, openssh, _through: None };
+            let (mut read, mut write) = tokio::io::split(client.open("echo.example", 7).await.unwrap());
+            let much: Vec<u8> = (0..12_000_000u32).map(|n| (n % 251) as u8).collect();
+            let sent = much.clone();
+            tokio::spawn(async move {
+                write.write_all(&sent).await.unwrap();
+                write.shutdown().await.unwrap();
+            });
+            let mut back = Vec::new();
+            tokio::time::timeout(TIMEOUT, read.read_to_end(&mut back)).await.expect("it stalled").unwrap();
+            assert!(back == much);
+        });
+    }
 }
