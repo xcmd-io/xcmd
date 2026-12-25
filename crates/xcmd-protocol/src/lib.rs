@@ -1092,6 +1092,10 @@ pub struct Layout {
     /// How its folders' items are drawn (see [`item_icon`]); None: as
     /// files and folders are.
     pub icon: Option<String>,
+    /// How its folders themselves are drawn (a table's folder: `table`), for
+    /// a tab on one whose parent wasn't listed; None: as groups of objects,
+    /// if any layout has an `icon`, else as folders are.
+    pub folder_icon: Option<String>,
     /// Its folders' items come in an order of the plugin's (a database's
     /// kinds of objects): shown in it, with no column sorted, until the
     /// user sorts them.
@@ -1109,8 +1113,9 @@ impl Layout {
         let columns = v.get("columns").and_then(Json::as_array).unwrap_or_default().iter().filter_map(ColumnDef::from_json).collect();
         let rows = v.get("rows").and_then(Json::as_bool).unwrap_or(false);
         let icon = v.get("icon").and_then(Json::as_str).map(str::to_owned);
+        let folder_icon = v.get("folder_icon").and_then(Json::as_str).map(str::to_owned);
         let ordered = v.get("ordered").and_then(Json::as_bool).unwrap_or(false);
-        Some(Layout { key, label, columns, rows, icon, ordered })
+        Some(Layout { key, label, columns, rows, icon, folder_icon, ordered })
     }
 
     fn write_json(&self, out: &mut String) {
@@ -1131,6 +1136,9 @@ impl Layout {
         }
         if let Some(icon) = &self.icon {
             o.str("icon", icon);
+        }
+        if let Some(icon) = &self.folder_icon {
+            o.str("folder_icon", icon);
         }
         if self.ordered {
             o.raw("ordered", "true");
@@ -1206,6 +1214,12 @@ impl PluginInfo {
         }
         let key = named?;
         self.layouts.iter().find(|l| l.key == key)?.icon.as_deref()
+    }
+
+    /// How a folder of layout `named` is itself drawn, if the plugin says.
+    pub fn folder_icon(&self, named: Option<&str>) -> Option<&str> {
+        let key = named?;
+        self.layouts.iter().find(|l| l.key == key)?.folder_icon.as_deref()
     }
 
     /// What menus call layout `layout`.
@@ -3337,6 +3351,7 @@ mod tests {
                         columns: vec![ColumnDef::new("name", "Name", ColumnType::Name), ColumnDef::new("rows", "Rows", ColumnType::Number)],
                         rows: true,
                         icon: Some("table".into()),
+                        folder_icon: None,
                         ordered: false,
                     }, Layout {
                         key: "database".into(),
@@ -3344,6 +3359,7 @@ mod tests {
                         columns: vec![ColumnDef::new("name", "Name", ColumnType::Name)],
                         rows: false,
                         icon: None,
+                        folder_icon: Some("database".into()),
                         ordered: true,
                     }],
                     root_item_icon: Some("server".into()),

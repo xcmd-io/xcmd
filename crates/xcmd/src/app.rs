@@ -1246,7 +1246,7 @@ impl XcmdApp {
             }
             let tabs = saved
                 .into_iter()
-                .map(|SavedTab { path, sort, plugin, column_set }| {
+                .map(|SavedTab { path, sort, plugin, column_set, icon }| {
                     let plugin_index = plugin_keys.iter().position(|key| *key == plugin).unwrap_or(UNKNOWN);
                     let info = info_of(plugin_index);
                     let error = plugin_errors[plugin_index].clone().or_else(|| {
@@ -1279,6 +1279,7 @@ impl XcmdApp {
                     p.sort = sort;
                     p.column_set = column_set;
                     p.needs_load = error.is_none();
+                    p.saved_icon = icon.as_deref().and_then(crate::drives::PlaceIcon::from_saved);
                     p
                 })
                 .collect::<Vec<_>>();
@@ -1938,6 +1939,9 @@ impl XcmdApp {
         let entering = old_plugin != plugin || panel.listing.path != path;
         let ordered_here = !entering && info.ordered_in(panel.listing.layout.as_deref());
         panel.entering = entering;
+        if entering {
+            panel.saved_icon = None;
+        }
         if orderable && entering {
             panel.sort = bookmark_order();
         } else if !orderable && !ordered_here && panel.sort.column == xcmd_core::listing::AS_LISTED {
@@ -3433,7 +3437,8 @@ impl XcmdApp {
                     plugin = parent.plugin;
                     path = parent.dir.clone();
                 }
-                SavedTab::new(path, p.sort.clone()).with_plugin(&self.plugin_keys[plugin]).with_column_set(p.column_set.as_deref())
+                let icon = if plugin == p.plugin { self.tab_icon(p) } else { self.location_icon(plugin, &path) };
+                SavedTab::new(path, p.sort.clone()).with_plugin(&self.plugin_keys[plugin]).with_column_set(p.column_set.as_deref()).with_icon(icon.saved())
             }).collect::<Vec<_>>()
         });
         let current = [0, 1].map(|i| {
@@ -3773,14 +3778,14 @@ impl eframe::App for XcmdApp {
                 self.drives.place_icons(p.plugin)
             };
             let p = self.panel(side);
-            let (location, folders) = (self.location_icon(p.plugin, &p.listing.path), self.folder_icon(p.plugin, &p.listing.path));
+            let (location, folders) = (self.tab_icon(p), self.folder_icon(p.plugin, &p.listing.path));
             let p = self.panel_mut(side);
             p.place_icons = icons;
             p.location_icon = location;
             p.folders_icon = folders;
         }
         let tab_icons = [0, 1].map(|side: usize| -> Vec<crate::drives::PlaceIcon> {
-            self.sides[side].tabs.iter().map(|t| self.location_icon(t.plugin, &t.listing.path)).collect()
+            self.sides[side].tabs.iter().map(|t| self.tab_icon(t)).collect()
         });
         let mut drive_buttons = self.drive_buttons;
         let compared = self.compare.as_ref().map(|_| [self.panel(0).uid, self.panel(1).uid]);

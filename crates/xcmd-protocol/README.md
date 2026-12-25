@@ -253,7 +253,12 @@ top level's: `server`, `database`, `table`, `view`, `procedure`,
 `function`, `synonym`, `type`, `schema`, `user`, `column`, `key`, `index`,
 `constraint` or `trigger`, drawn the way SQL Server Management Studio draws
 them, or `phone` (a phone or tablet) in the same style. Unknown or omitted
-icons are drawn as usual.
+icons are drawn as usual. A layout's `folder_icon`, one of the same names,
+says how its folders themselves are drawn (`table`, for the folder of a
+table's columns and keys): xcmd needs it for a tab opened on such a folder
+when the folder above it wasn't listed. If any of a plugin's layouts has an
+`icon`, its folders hold objects, not files, and those with no icon of their
+own (a database's Tables, Views) are drawn as the outline of a folder.
 
 Unknown types are shown as text. A text column given no `width` is as wide as its
 longest value and its label need, within 40–320 points. The name column takes the room the others

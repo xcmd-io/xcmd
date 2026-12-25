@@ -276,7 +276,7 @@ impl<S: Server> Mssql<S> {
                 let (_, name) = self.object(job, conn, &db, kind, &name).await?;
                 let mut items: Vec<Entry> = kind.parts().iter().map(|p| folder(p.folder())).collect();
                 items.push(Entry { kind: ItemKind::File, ..folder(SCRIPT) });
-                (Place::Object { conn: conn.to_owned(), db, kind, name }, Some(catalog::OBJECT), items)
+                (Place::Object { conn: conn.to_owned(), db, kind, name }, Some(catalog::object_layout(kind)), items)
             }
             Place::Part { db, kind, name, part, .. } => {
                 let db = self.database(job, conn, &db).await?;

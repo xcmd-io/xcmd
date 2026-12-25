@@ -272,6 +272,9 @@ pub struct Panel {
     pub uid: u64,
     /// Restored at start-up but not shown yet: read the folder on first view.
     pub needs_load: bool,
+    /// What its folder was drawn as when the tab was saved, until it goes
+    /// elsewhere: known before the folder, or its plugin, is.
+    pub(crate) saved_icon: Option<crate::drives::PlaceIcon>,
     /// A folder entered (not read again) whose layout isn't known yet: if
     /// its `location` names an ordered one, it is shown as listed.
     pub entering: bool,
@@ -421,6 +424,7 @@ impl Panel {
         Panel {
             uid,
             needs_load: false,
+            saved_icon: None,
             entering: false,
             plugin: 0,
             plugin_key: crate::settings::LOCAL_KEY.into(),
@@ -3735,6 +3739,30 @@ impl ObjectIcon {
 }
 
 impl ObjectIcon {
+    /// Its name in the protocol.
+    pub(crate) fn name(self) -> &'static str {
+        use xcmd_protocol::item_icon as i;
+        use ObjectIcon::*;
+        match self {
+            Server => i::SERVER,
+            Database => i::DATABASE,
+            Table => i::TABLE,
+            View => i::VIEW,
+            Procedure => i::PROCEDURE,
+            Function => i::FUNCTION,
+            Synonym => i::SYNONYM,
+            Type => i::TYPE,
+            Schema => i::SCHEMA,
+            User => i::USER,
+            Column => i::COLUMN,
+            Key => i::KEY,
+            Index => i::INDEX,
+            Constraint => i::CONSTRAINT,
+            Trigger => i::TRIGGER,
+            Phone => i::PHONE,
+        }
+    }
+
     /// Its picture, drawn as SQL Server Management Studio draws it, in the
     /// colors of Visual Studio's image library.
     fn svg(self) -> &'static str {
@@ -4250,6 +4278,7 @@ mod tests {
     fn every_object_icon_draws_in_light_and_dark_themes() {
         use ObjectIcon::*;
         for icon in [Server, Database, Table, View, Procedure, Function, Synonym, Type, Schema, User, Column, Key, Index, Constraint, Trigger, Phone] {
+            assert_eq!(ObjectIcon::from_name(icon.name()), Some(icon));
             for dark in [false, true] {
                 let image = object_image(icon, 32, dark).unwrap_or_else(|| panic!("{icon:?} doesn't draw"));
                 let drawn = image.pixels.iter().filter(|p| p.a() > 0).count();

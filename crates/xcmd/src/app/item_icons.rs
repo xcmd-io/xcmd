@@ -28,6 +28,11 @@ impl XcmdApp {
         if let Some(icon) = self.object_icon_in(plugin, if at_top { "" } else { &parent }) {
             return PlaceIcon::Object(icon);
         }
+        // The folder says what it is itself (the one above wasn't listed).
+        let layout = self.folder_layouts.get(&(plugin, path.to_owned())).map(String::as_str);
+        if let Some(icon) = info.and_then(|i| i.folder_icon(layout)).and_then(ObjectIcon::from_name) {
+            return PlaceIcon::Object(icon);
+        }
         // (A connection that opens in one of its databases has that as its
         // place: only the top level's items are servers.)
         if info.is_none_or(|i| i.root_item_icon.is_none()) {
@@ -37,6 +42,15 @@ impl XcmdApp {
         }
         // A drive not told of yet is a drive.
         if local && at_top && !path.starts_with(r"\\") { PlaceIcon::Drive } else { self.folder_icon(plugin, path) }
+    }
+
+    /// What tab `p`'s folder is drawn as: until it is known, as when the tab
+    /// was saved.
+    pub(super) fn tab_icon(&self, p: &Panel) -> PlaceIcon {
+        match (self.location_icon(p.plugin, &p.listing.path), p.saved_icon) {
+            (PlaceIcon::Folder | PlaceIcon::RemoteFolder | PlaceIcon::Grouping, Some(saved)) => saved,
+            (icon, _) => icon,
+        }
     }
 
     /// What item `name` of folder `dir` of `plugin` is drawn as.

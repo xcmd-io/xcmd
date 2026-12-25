@@ -166,11 +166,14 @@ pub struct SavedTab {
     pub plugin: String,
     /// The named column set it shows (None: the plugin's default set).
     pub column_set: Option<String>,
+    /// What its folder is drawn as, where the path doesn't tell (a
+    /// database's table): see `PlaceIcon::saved`.
+    pub icon: Option<String>,
 }
 
 impl SavedTab {
     pub fn new(path: impl Into<String>, sort: Sort) -> Self {
-        SavedTab { path: path.into(), sort, plugin: LOCAL_KEY.into(), column_set: None }
+        SavedTab { path: path.into(), sort, plugin: LOCAL_KEY.into(), column_set: None, icon: None }
     }
 
     pub fn with_plugin(mut self, plugin: &str) -> Self {
@@ -180,6 +183,11 @@ impl SavedTab {
 
     pub fn with_column_set(mut self, set: Option<&str>) -> Self {
         self.column_set = set.map(str::to_owned);
+        self
+    }
+
+    pub fn with_icon(mut self, icon: Option<&str>) -> Self {
+        self.icon = icon.map(str::to_owned);
         self
     }
 }
@@ -555,7 +563,7 @@ impl Settings {
                     let sort = tab.get("sort").and_then(toml::Value::as_str).and_then(parse_sort).unwrap_or_default();
                     let plugin = tab.get("plugin").and_then(toml::Value::as_str).unwrap_or(LOCAL_KEY);
                     let set = tab.get("column_set").and_then(toml::Value::as_str).filter(|n| !n.is_empty());
-                    s.tabs[side].push(SavedTab::new(path, sort).with_plugin(plugin).with_column_set(set));
+                    s.tabs[side].push(SavedTab::new(path, sort).with_plugin(plugin).with_column_set(set).with_icon(tab.get("icon").and_then(toml::Value::as_str)));
                 }
             }
         }
@@ -626,6 +634,9 @@ impl Settings {
                 t.insert("sort".into(), sort_to_setting(&tab.sort).into());
                 if let Some(set) = &tab.column_set {
                     t.insert("column_set".into(), set.clone().into());
+                }
+                if let Some(icon) = &tab.icon {
+                    t.insert("icon".into(), icon.clone().into());
                 }
                 toml::Value::Table(t)
             }).collect();
@@ -1031,7 +1042,7 @@ mod tests {
 
         // Saved as loaded; other plugin configuration is kept.
         settings.columns.get_mut("local.files").unwrap().create("dlls", Some("compact")).unwrap();
-        settings.tabs[1].push(SavedTab::new("/c", Sort::default()).with_column_set(Some("dlls")));
+        settings.tabs[1].push(SavedTab::new("/c", Sort::default()).with_column_set(Some("dlls")).with_icon(Some("table")));
         settings.save_at(&path).unwrap();
         assert_eq!(Settings::load_at(&path).unwrap(), settings);
         let saved = xcmd_core::config::load_from(&path).unwrap();

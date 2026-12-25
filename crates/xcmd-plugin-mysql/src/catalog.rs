@@ -350,10 +350,12 @@ pub fn root_columns() -> Vec<ColumnDef> {
 pub const DATABASES: &str = "databases";
 /// A database's folder: its kinds of objects.
 pub const DATABASE: &str = "database";
-/// A table's or view's folder: its parts, and its script.
+/// A table's folder: its parts, and its script.
 pub const OBJECT: &str = "object";
-/// The column of how many objects a folder holds (in `DATABASE` and
-/// `OBJECT`).
+/// A view's.
+pub const VIEW: &str = "view";
+/// The column of how many objects a folder holds (in `DATABASE`, `OBJECT`
+/// and `VIEW`).
 pub const COUNT: &str = "count";
 /// A database's size (in `DATABASES`), looked up for those on screen.
 pub const SIZE: &str = "size";
@@ -369,18 +371,20 @@ pub fn layouts() -> Vec<Layout> {
         columns,
         rows: matches!(key, "tables" | "views"),
         icon: Some(item.into()),
+        folder_icon: (key == DATABASES).then(|| icon::SERVER.into()),
         ordered: false,
     };
     // A database's kinds of objects, and a table's parts: folders in the
     // order Workbench shows them, not by name; with how many objects each
     // holds (looked up for folders on screen, after they are listed).
     let count = || ColumnDef { lazy: true, folders: true, ..ColumnDef::new(COUNT, "Count", ColumnType::Number) };
-    let ordered = |key: &str, label: &str, columns: Vec<ColumnDef>| Layout {
+    let ordered = |key: &str, label: &str, itself: &str, columns: Vec<ColumnDef>| Layout {
         key: key.into(),
         label: label.into(),
         columns,
         rows: false,
         icon: None,
+        folder_icon: Some(itself.into()),
         ordered: true,
     };
     let ext = || ColumnDef::new("ext", "Ext", ColumnType::Ext);
@@ -475,9 +479,10 @@ pub fn layouts() -> Vec<Layout> {
             vec![name(), text("type", "Type"), text("unique", "Unique"), long("columns", "Columns", 160.0), off(long("comment", "Comment", 160.0))],
         ),
         layout("constraints", "Constraints", icon::CONSTRAINT, vec![name(), text("type", "Type"), long("definition", "Definition", 220.0)]),
-        ordered(DATABASE, "Database", vec![name(), count()]),
+        ordered(DATABASE, "Database", icon::DATABASE, vec![name(), count()]),
         // (Its script is a `.sql` file, shown as the others are.)
-        ordered(OBJECT, "Table or view", vec![name(), ext(), count()]),
+        ordered(OBJECT, "Table", icon::TABLE, vec![name(), ext(), count()]),
+        ordered(VIEW, "View", icon::VIEW, vec![name(), ext(), count()]),
     ]
 }
 
@@ -490,6 +495,11 @@ pub fn kind_layout(kind: Kind) -> &'static str {
         Kind::Functions => "functions",
         Kind::Events => "events",
     }
+}
+
+/// The layout of a table's or view's folder.
+pub fn object_layout(kind: Kind) -> &'static str {
+    if kind == Kind::Views { VIEW } else { OBJECT }
 }
 
 /// The layout of a part's folder.
@@ -548,6 +558,18 @@ mod tests {
         for part in [Part::Columns, Part::Keys, Part::Indexes, Part::Constraints, Part::Triggers] {
             assert!(layouts().iter().any(|l| l.key == part_layout(part)), "{part:?}");
         }
+    }
+
+    #[test]
+    fn folders_that_are_objects_say_which() {
+        let layouts = layouts();
+        let itself = |key: &str| layouts.iter().find(|l| l.key == key).unwrap().folder_icon.as_deref();
+        assert_eq!(itself(DATABASES), Some("server"));
+        assert_eq!(itself(DATABASE), Some("database"));
+        assert_eq!(itself(object_layout(Kind::Tables)), Some("table"));
+        assert_eq!(itself(object_layout(Kind::Views)), Some("view"));
+        // Tables, Columns…: groups of objects.
+        assert_eq!(itself(kind_layout(Kind::Tables)), None);
     }
 
     #[test]

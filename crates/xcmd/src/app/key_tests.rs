@@ -1437,6 +1437,7 @@ fn plugin_fixture() {
             label: "Tables".into(),
             rows: false,
             icon: None,
+            folder_icon: None,
             ordered: false,
             columns: vec![
                 xcmd_protocol::ColumnDef::new("name", "Name", xcmd_protocol::ColumnType::Name),
@@ -1452,6 +1453,7 @@ fn plugin_fixture() {
             columns: vec![xcmd_protocol::ColumnDef::new("name", "Name", xcmd_protocol::ColumnType::Name)],
             rows: true,
             icon: Some(xcmd_protocol::item_icon::TABLE.into()),
+            folder_icon: None,
             ordered: false,
         }, xcmd_protocol::Layout {
             key: "database".into(),
@@ -1459,6 +1461,7 @@ fn plugin_fixture() {
             columns: vec![xcmd_protocol::ColumnDef::new("name", "Name", xcmd_protocol::ColumnType::Name)],
             rows: false,
             icon: None,
+            folder_icon: Some(xcmd_protocol::item_icon::DATABASE.into()),
             ordered: true,
         }];
     }
@@ -4954,6 +4957,29 @@ fn locations_and_items_are_drawn_as_what_they_are() {
     // Its other folders only group objects: no files elsewhere.
     assert_eq!(app.location_icon(S3, "/other/Tables"), P::Grouping);
     assert_eq!(app.folder_icon(S3, "/other"), P::Grouping);
+}
+
+#[test]
+fn a_restored_tab_on_a_database_keeps_its_icon() {
+    use crate::drives::PlaceIcon as P;
+    use crate::panel::ObjectIcon;
+    let ctx = egui::Context::default();
+    let tab = |path: &str, icon: Option<&str>| SavedTab::new(path, Sort::default()).with_plugin("s3.files").with_icon(icon);
+    let mut settings = Settings::default();
+    // The first is shown, saved before icons were; the others wait.
+    settings.tabs[1] = vec![tab("/db", None), tab("/db/Tables/dbo.T", Some("table")), tab("/db/Tables", Some("group"))];
+    let hosts = [Some(fixture_host("local-files")), Some(fixture_host("rows")), None];
+    let mut app = XcmdApp::with_hosts(&ctx, settings, Restorer::new(None, false), hosts, [None, None, None]);
+    finish_requests(&mut app);
+    let icon = |app: &XcmdApp, t: usize| app.tab_icon(&app.sides[1].tabs[t]);
+    assert_eq!(icon(&app, 0), P::Object(ObjectIcon::Database), "its own layout says so");
+    assert!(app.sides[1].tabs[1].needs_load);
+    assert_eq!(icon(&app, 1), P::Object(ObjectIcon::Table), "as saved");
+    assert_eq!(icon(&app, 2), P::Grouping);
+    // Gone elsewhere, what was saved no longer counts.
+    app.navigate_tab(1, 1, "/elsewhere".into(), None);
+    finish_requests(&mut app);
+    assert_eq!(icon(&app, 1), P::Grouping);
 }
 
 #[test]

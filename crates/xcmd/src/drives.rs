@@ -89,6 +89,26 @@ impl From<bool> for PlaceIcon {
     }
 }
 
+/// The name [`PlaceIcon::Grouping`] is saved by (the others' are those of
+/// the protocol's `item_icon`).
+const GROUPING: &str = "group";
+
+impl PlaceIcon {
+    /// What a tab showing it is saved with: only a database's icons, which
+    /// its path alone doesn't tell.
+    pub(crate) fn saved(self) -> Option<&'static str> {
+        match self {
+            Self::Object(icon) => Some(icon.name()),
+            Self::Grouping => Some(GROUPING),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn from_saved(name: &str) -> Option<Self> {
+        if name == GROUPING { Some(Self::Grouping) } else { ObjectIcon::from_name(name).map(Self::Object) }
+    }
+}
+
 /// The plugin's folders hold objects, not files (a database's Tables, a
 /// table's Columns): it says what the items of some of them are drawn as.
 pub(crate) fn groups_objects(info: &xcmd_protocol::PluginInfo) -> bool {
