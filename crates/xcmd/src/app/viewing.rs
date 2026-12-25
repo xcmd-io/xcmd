@@ -363,13 +363,22 @@ impl XcmdApp {
         }
     }
 
+    /// Where a grid's Export to CSV offers to write: the folder of the list
+    /// on `side`, if it is a local one.
+    pub(super) fn export_dir(&self, side: usize) -> Option<std::path::PathBuf> {
+        let p = self.panel(side);
+        (p.plugin == LOCAL && !p.in_search() && !p.listing.path.is_empty()).then(|| std::path::PathBuf::from(&p.listing.path))
+    }
+
     /// A table's rows in a window of their own.
     pub(super) fn open_grid(&mut self, ctx: &egui::Context, host: Arc<PluginHost>, path: String, name: &str) {
         self.next_prompt += 1;
         self.palette.close();
         self.status.close();
         self.announce(format!("Viewing the rows of {name}"));
-        self.grids.push(crate::grid::GridWindow::new(ctx, self.next_prompt, host, path, name));
+        let mut window = crate::grid::GridWindow::new(ctx, self.next_prompt, host, path, name);
+        window.grid.export_dir = self.export_dir(1 - self.active);
+        self.grids.push(window);
     }
 
     /// Draws the grid windows; closes those that were closed.
@@ -460,7 +469,11 @@ impl XcmdApp {
         self.status.close();
         let mut viewer = Viewer::new(ctx);
         viewer.follow(self.cursor_target(self.active));
-        let grid = self.cursor_table(self.active).map(|(host, path, name)| crate::grid::Grid::new(host, path, name));
+        let dir = self.export_dir(1 - self.active);
+        let grid = self.cursor_table(self.active).map(|(host, path, name)| crate::grid::Grid::new(host, path, name)).map(|mut g| {
+            g.export_dir = dir;
+            g
+        });
         self.pane = Some(Pane { side: 1 - self.active, viewer, grid });
         self.viewer_focus = false;
         self.announce("Quick view");
@@ -496,9 +509,13 @@ impl XcmdApp {
         if *pane.viewer.target() == target && !grid_changed {
             return false;
         }
+        let dir = self.pane.as_ref().and_then(|p| self.export_dir(p.side));
         if let Some(pane) = &mut self.pane {
             if grid_changed {
-                pane.grid = table.map(|(host, path, name)| crate::grid::Grid::new(host, path, name));
+                pane.grid = table.map(|(host, path, name)| crate::grid::Grid::new(host, path, name)).map(|mut g| {
+                    g.export_dir = dir;
+                    g
+                });
             }
             pane.viewer.follow(target);
         }

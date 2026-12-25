@@ -957,7 +957,7 @@ impl Viewer {
             return self.menu_input(e);
         }
         if self.mode == Mode::Table {
-            if let Some(table) = self.csv.as_mut().filter(|table| table.grid.pane_focused()) {
+            if let Some(table) = self.csv.as_mut().filter(|table| table.grid.pane_focused() || table.grid.takes(e)) {
                 if let Some(action) = table.grid.input(&self.ctx, e, in_window) {
                     return Some(action);
                 }
@@ -4206,7 +4206,7 @@ pub(crate) fn header_button(ui: &mut Ui, theme: &Theme, id: egui::Id, x: &mut f3
 /// The editing keys of a one-line field: Backspace, Delete (with Ctrl, a
 /// word), ← → Home End (with Shift, selecting; with Ctrl, by words), Ctrl+A.
 /// `Some(changed)` if it was one of them.
-fn edit_key(e: &mut LineEdit, key: Key, m: Modifiers) -> Option<bool> {
+pub(crate) fn edit_key(e: &mut LineEdit, key: Key, m: Modifiers) -> Option<bool> {
     let word = m.command;
     let before = e.text().to_owned();
     match key {
@@ -4792,7 +4792,7 @@ fn match_stroke(theme: &Theme) -> Stroke {
 }
 
 /// ⌃ or ⌄.
-fn chevron(p: &egui::Painter, c: egui::Pos2, up: bool, color: Color32) {
+pub(crate) fn chevron(p: &egui::Painter, c: egui::Pos2, up: bool, color: Color32) {
     let stroke = Stroke::new(1.4_f32, color);
     let d = if up { -2.5 } else { 2.5 };
     p.line_segment([c + vec2(-4.5, -d), c + vec2(0.0, d)], stroke);

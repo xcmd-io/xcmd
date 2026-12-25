@@ -24,6 +24,8 @@ use eframe::egui::{self, pos2, vec2, Align2, CornerRadius, Event, FontId, Key, R
 use xcmd_core::host::{PluginHost, Replies};
 use xcmd_protocol::{GridColumn, Request, Response, RowValue, SortKey};
 
+mod tools;
+
 use crate::dialog::{DialogWindow, WindowEnv};
 use crate::theme::Theme;
 use crate::viewer::{cross, header_button, pop_out_icon, Action, Ak, Look, Target, Viewer};
@@ -318,6 +320,12 @@ pub struct Grid {
     resizing: Option<(usize, f32, f32)>,
     /// What to tell the user once (a copy that missed rows…).
     pub message: Option<String>,
+    /// The find bar (Ctrl+F), and Export to CSV (Ctrl+S): its dialog, the
+    /// export going on, and the folder it offers (the other panel's).
+    find: Option<tools::GridFind>,
+    export_dialog: Option<tools::ExportDialog>,
+    export: Option<tools::Export>,
+    pub export_dir: Option<PathBuf>,
 }
 
 impl Grid {
@@ -358,6 +366,10 @@ impl Grid {
             reveal: false,
             resizing: None,
             message: None,
+            find: None,
+            export_dialog: None,
+            export: None,
+            export_dir: None,
         };
         grid.open();
         grid
@@ -379,6 +391,11 @@ impl Grid {
         }
         self.window_fetch = None;
         self.copy_fetch = None;
+        // A search or an export reads rows by position: not of another sort.
+        self.export = None;
+        if let Some(f) = &mut self.find {
+            f.stop();
+        }
         self.open_id = self.source.next_id();
         let request = Request::RowsOpen { id: self.open_id, path: self.path.clone(), sort: self.sort.clone() };
         match self.source.request(&request) {
@@ -513,6 +530,8 @@ impl Grid {
                 _ => self.message = Some("Couldn't copy the cell".into()),
             }
         }
+        changed |= self.step_find();
+        changed |= self.step_export();
         changed
     }
 
@@ -523,6 +542,8 @@ impl Grid {
             || self.pane.as_ref().is_some_and(|p| p.fetch.is_some())
             || self.window_fetch.is_some()
             || self.copy_fetch.is_some()
+            || self.find_busy()
+            || self.export_busy()
             || self.schema.is_none() && self.error.is_none()
     }
 
@@ -989,6 +1010,14 @@ impl Grid {
     /// rows and the cell's viewer, then (in the quick view) to the list.
     /// The cell's viewer, while it has the keyboard, takes the keys first.
     pub fn input(&mut self, ctx: &egui::Context, e: &Event, in_window: bool) -> Option<Option<Action>> {
+        if self.export_dialog.is_some() {
+            return self.export_input(ctx, e);
+        }
+        if self.find_typing() {
+            if let Some(action) = self.find_input(ctx, e) {
+                return Some(action);
+            }
+        }
         if let Some(pane) = self.pane.as_mut().filter(|p| p.focused) {
             if let Some(action) = pane.viewer.input(e, false) {
                 if let Some(action) = action {
@@ -1016,8 +1045,14 @@ impl Grid {
             self.stop();
         }
         match key {
+            Key::F if m.command => self.open_find(),
+            Key::F7 => self.open_find(),
+            Key::S if m.command => self.open_export(),
+            Key::Escape if self.stop_export() => {}
+            Key::Escape if self.stop_find() => {}
             Key::Escape if self.pane.is_some() => self.close_cell_pane(),
             Key::Escape if self.stop() => self.message = Some("Stopped reading".into()),
+            Key::Escape if self.find.is_some() => self.close_find(),
             Key::Escape => return Some(Some(Action::Close)),
             Key::F3 if m.shift => self.toggle_cell_pane(ctx, true),
             Key::F3 => self.view_cell_in_window(),
@@ -1128,6 +1163,22 @@ impl Grid {
                 actions.push(Action::PopOut);
             }
         }
+        {
+            let id = ui.scope_id().with("grid-tools");
+            let open = self.schema.is_some();
+            let (r, export) = header_button(ui, theme, id.with("export"), &mut x, y, 26.0, false, open, "Export to CSV (Ctrl+S)", Ak::Button);
+            tools::export_icon(&painter, r.center(), theme.muted);
+            let (r, find) = header_button(ui, theme, id.with("find"), &mut x, y, 26.0, self.find.is_some(), open, "Find in the rows (Ctrl+F)", Ak::Button);
+            tools::find_icon(&painter, r.center(), theme.muted);
+            if export {
+                self.open_export();
+                actions.push(Action::Focus);
+            }
+            if find {
+                self.open_find();
+                actions.push(Action::Focus);
+            }
+        }
         self.title(ui, title, &look, x);
         // (No line under the title: the column headers line up with the
         // file list's beside it.)
@@ -1181,14 +1232,17 @@ impl Grid {
         // The viewer's background (white in the light theme).
         painter.rect_filled(full, CornerRadius::ZERO, theme.panel);
         let footer = Rect::from_min_max(pos2(full.left(), full.bottom() - FOOTER_H), full.max);
+        // The find bar, above the footer.
+        let find_rect = self.find.as_ref().map(|_| Rect::from_min_max(pos2(full.left(), footer.top() - tools::FIND_H), pos2(full.right(), footer.top())));
+        let low = find_rect.map_or(footer.top(), |r| r.top());
         // The cell's viewer, below the rows, as tall as its share (both
         // keep some room).
         let pane_rect = self.pane.as_ref().map(|p| {
-            let room = footer.top() - full.top();
+            let room = low - full.top();
             let h = (room * p.share).clamp(PANE_MIN.min(room / 2.0), (room - PANE_MIN).max(room / 2.0));
-            Rect::from_min_max(pos2(full.left(), footer.top() - h), pos2(full.right(), footer.top()))
+            Rect::from_min_max(pos2(full.left(), low - h), pos2(full.right(), low))
         });
-        let area = Rect::from_min_max(full.min, pos2(full.right(), pane_rect.map_or(footer.top(), |r| r.top())));
+        let area = Rect::from_min_max(full.min, pos2(full.right(), pane_rect.map_or(low, |r| r.top())));
         let Some(schema) = self.schema.clone() else {
             let text = self.error.clone().unwrap_or_else(|| "Opening…".into());
             let color = if self.error.is_some() { theme.error } else { theme.muted };
@@ -1526,8 +1580,12 @@ impl Grid {
         }
         self.scrollbars(ui, &painter, area, body, rows, content_w, theme);
         if let Some(rect) = pane_rect {
-            self.cell_pane(ui, rect, theme, focused, footer.top() - full.top());
+            self.cell_pane(ui, rect, theme, focused, low - full.top());
         }
+        if let Some(rect) = find_rect {
+            self.find_bar(ui, rect, theme, focused);
+        }
+        self.export_ui(ui, area, theme);
         self.footer(ui, &painter, footer, theme);
         if self.error.is_none() && (self.busy() || !self.status.complete && self.status.read < self.top + self.fit) {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -1627,11 +1685,14 @@ impl Grid {
         if !self.status.complete {
             parts.push(if self.status.sorting {
                 format!("{} · {} rows read", self.source.sorting_label(), fmt_count(self.status.read))
-            } else if self.to_end.is_some() {
+            } else if self.to_end.is_some() && self.export.is_none() {
                 format!("reading: {} so far (Esc stops)", fmt_count(self.status.read))
             } else {
                 format!("{} read", fmt_count(self.status.read))
             });
+        }
+        if let Some(progress) = self.export_progress() {
+            parts.push(progress);
         }
         if !self.sort.is_empty() {
             let by: Vec<String> = self.sort.iter().map(|k| {

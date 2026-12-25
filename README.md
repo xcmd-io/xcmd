@@ -2348,6 +2348,15 @@ hide or show columns, or put them back as the table has them (**Reset
 columns**). That layout is kept for the table while xcmd runs, not saved. **Ctrl+End** reads every row and goes to the last (**Esc**
 stops). **Shift** with the arrow keys selects; **Ctrl+C** copies the
 selection as tab-separated text, **Ctrl+Shift+C** with the column names.
+**Ctrl+F** (or **F7**, or the magnifier) finds text in the rows, from the
+cursor on (**Enter** the next, **Shift+Enter** the one before), reading on
+as far as it has to (**Esc** stops). **Ctrl+S** (or ⤓) exports the rows to
+CSV, all of them in the grid's order and the columns as shown, into the
+other panel's folder when it is a local one: values cut short in the grid
+are read whole. The defaults are what Excel here expects: UTF-8 with a BOM,
+and where numbers are written with a decimal comma (Slovak, German…) `;`
+between fields and decimal commas in numbers; the choices are remembered
+while xcmd runs. The same works in the viewer's Table mode for CSV files.
 Long values (`nvarchar(max)`, `xml`, binary) are cut short in the grid.
 **Shift+F3** (or **Enter**, or a double-click) shows the cursor's cell
 whole in the standard viewer below the rows, following the cursor: text
