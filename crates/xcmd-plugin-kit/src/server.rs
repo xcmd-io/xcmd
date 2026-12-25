@@ -115,6 +115,14 @@ pub trait Session: Send + Sync + 'static {
     }
     /// Sets the modification time; false if the server can't.
     fn set_mtime(&self, path: &str, mtime: i64) -> impl Future<Output = Result<bool>> + Send;
+    /// Another server that what was asked for is on, where it would sign in
+    /// if that were allowed (see [`Backend::allow_server`]): why the last
+    /// request failed, once.
+    fn refused_server(&self) -> Option<String> {
+        None
+    }
+    /// The user allowed it to sign in to `server` too.
+    fn allow_server(&self, _server: &str) {}
 }
 
 /// Connections a [`Backend`] found: their names and settings, in order.
@@ -162,6 +170,11 @@ pub trait Backend: Send + Sync + 'static {
     fn trust(&self, config: &Self::Config, fingerprint: &str) -> Self::Config;
     /// The connection without encryption (the user agreed).
     fn allow_unencrypted(&self, config: &Self::Config) -> Self::Config {
+        config.clone()
+    }
+    /// The connection allowed to sign in to `server` too, where a link on
+    /// its server leads (the user agreed).
+    fn allow_server(&self, config: &Self::Config, _server: &str) -> Self::Config {
         config.clone()
     }
     /// Signs in where the service's sign-in is in a browser (OAuth): the
@@ -528,6 +541,33 @@ impl<B: Backend> Remote<B> {
                 }
                 Err(ConnectError::Failed(failure)) => return Err(failure),
             }
+        }
+    }
+
+    /// Folder `path`'s items. If it is on another server (a DFS link), the
+    /// user is asked whether to sign in there, once for the connection.
+    async fn list(&self, name: &str, session: &B::Session, path: &str, job: &mut Job) -> Result<Vec<RemoteEntry>> {
+        loop {
+            let _ = session.refused_server();
+            let error = match session.list(path, job).await {
+                Ok(items) => return Ok(items),
+                Err(error) => error,
+            };
+            let Some(server) = session.refused_server() else { return Err(error) };
+            let answer = job
+                .form(
+                    "Another server",
+                    format!("This folder is on another server:\n{server}\n\nTo open it, this connection signs in there with the same username and password. Allow it only if you know the server: a link can lead anywhere."),
+                    Vec::new(),
+                    vec![Choice::new("allow", "Sign in there")],
+                )
+                .await?;
+            if answer.choice != "allow" {
+                return Err(Failure::cancelled());
+            }
+            let config = self.connection(name).await?;
+            B::STORE.replace(name, &config, &self.backend.allow_server(&config, &server), "The connection changed meanwhile; try again")?;
+            session.allow_server(&server);
         }
     }
 
@@ -934,7 +974,7 @@ impl<B: Backend> Plugin for Remote<B> {
                 let remote = if remote == "/" && path == format!("/{name}") { session.home().await? } else { remote };
                 let shown = virtual_of(&remote)?;
                 send(Response::Location { id, path: shown.clone(), parent: parent(&shown), layout: None });
-                let items = session.list(&remote, &job).await?;
+                let items = self.list(&name, &session, &remote, &mut job).await?;
                 for batch in items.chunks(256) {
                     send(Response::Items { id, items: batch.iter().map(entry).collect() });
                 }

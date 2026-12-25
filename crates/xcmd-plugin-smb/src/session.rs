@@ -1,15 +1,13 @@
 //! A connected SMB server: paths are `/share/folder/file`; `/` lists the
 //! shares.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
+use std::sync::{Arc, Mutex};
 
-use smb2::msg::query_info::InfoType;
-use smb2::msg::set_info::SetInfoRequest;
 use smb2::rpc::srvsvc::{STYPE_DISKTREE, STYPE_SPECIAL};
-use smb2::types::status::NtStatus;
-use smb2::types::Command;
-use smb2::{ErrorKind, SmbClient, Tree};
+use smb2::pack::FileTime;
+use smb2::{DfsTargetPolicy, ErrorKind, FileTimes, RenameOptions, SmbClient, Tree};
 use xcmd_plugin_kit::server::{Expect, Meta, RemoteEntry, Session, CHANGED};
 use xcmd_plugin_kit::ssh::tunnel::Forward;
 use xcmd_plugin_kit::{Failure, Job, Result};
@@ -17,8 +15,6 @@ use xcmd_protocol::code;
 
 /// Ticks of 100 ns from 1601 to 1970.
 const EPOCH_TICKS: u64 = 116_444_736_000_000_000;
-/// The FileBasicInformation class of SET_INFO (MS-FSCC 2.4.7).
-const FILE_BASIC_INFORMATION: u8 = 4;
 
 pub fn unix(ticks: u64) -> Option<i64> {
     (ticks > EPOCH_TICKS).then(|| ((ticks - EPOCH_TICKS) / 10_000_000) as i64)
@@ -31,6 +27,9 @@ pub fn ticks(unix: i64) -> u64 {
 pub fn failure(error: smb2::Error, what: &str) -> Failure {
     let code = match error.kind() {
         ErrorKind::NotFound => code::NOT_FOUND,
+        ErrorKind::DfsTargetNotAllowed => {
+            return Failure::new("dfs", format!("{what}: it is on another server (a DFS link). Open the folder it is in to sign in there."));
+        }
         ErrorKind::AccessDenied | ErrorKind::AuthRequired | ErrorKind::SigningRequired => code::ACCESS_DENIED,
         ErrorKind::AlreadyExists => code::EXISTS,
         ErrorKind::Cancelled => code::CANCELLED,
@@ -50,6 +49,32 @@ pub fn split(path: &str) -> Option<(&str, &str)> {
     Some(path.split_once('/').unwrap_or((path, "")))
 }
 
+/// The servers DFS links may lead to: signing in there gives them the
+/// password (hashed), so the user allows each.
+#[derive(Clone, Default)]
+pub struct Onward(Arc<Mutex<(BTreeSet<String>, Option<String>)>>);
+
+impl Onward {
+    pub fn new(allowed: &[String]) -> Self {
+        Self(Arc::new(Mutex::new((allowed.iter().map(|s| s.to_lowercase()).collect(), None))))
+    }
+
+    pub fn policy(&self) -> DfsTargetPolicy {
+        let onward = self.clone();
+        DfsTargetPolicy::Ask(Arc::new(move |to| onward.may(&to.target)))
+    }
+
+    /// Whether it may go to `server`; if not, that is kept for the question.
+    fn may(&self, server: &str) -> bool {
+        let mut state = self.0.lock().unwrap();
+        let may = state.0.contains(server);
+        if !may {
+            state.1 = Some(server.to_owned());
+        }
+        may
+    }
+}
+
 struct State {
     client: SmbClient,
     trees: HashMap<String, Tree>,
@@ -59,6 +84,7 @@ pub struct Smb {
     state: tokio::sync::Mutex<State>,
     /// The way to it through an SSH server, kept while this is used.
     _forward: Option<Forward>,
+    onward: Onward,
 }
 
 /// A file's revision: its size and last write time.
@@ -80,7 +106,10 @@ impl State {
         Ok(tree)
     }
 
-    async fn stat(&mut self, path: &str) -> Result<Option<smb2::FileInfo>> {
+    /// The item at `path`, and whether it is a link (a junction or symbolic
+    /// link): then its size, time and kind are those of what it leads to, if
+    /// that is there.
+    async fn stat(&mut self, path: &str) -> Result<Option<(smb2::FileInfo, bool)>> {
         let Some((share, rest)) = split(path) else { return Ok(None) };
         let mut tree = match self.tree(share).await {
             Ok(tree) => tree,
@@ -90,34 +119,54 @@ impl State {
         if rest.is_empty() {
             return Ok(None);
         }
-        match self.client.stat(&mut tree, rest).await {
-            Ok(info) => Ok(Some(info)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(failure(e, "Reading")),
+        let mut info = match self.client.stat(&mut tree, rest).await {
+            Ok(info) => info,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(failure(e, "Reading")),
+        };
+        let link = info.is_link();
+        if link {
+            match self.client.open_file_reader(&tree, rest).await {
+                Ok(reader) => {
+                    info = reader.info().clone();
+                    let _ = reader.close().await;
+                }
+                Err(e) if e.kind() == ErrorKind::IsADirectory => info.is_directory = true,
+                Err(_) => {}
+            }
         }
+        Ok(Some((info, link)))
     }
 
-    /// Sets a file's last write time (SET_INFO FileBasicInformation),
-    /// and its change time with it (some servers apply neither without the
-    /// other); zero leaves the creation and access times as they are.
+    /// Sets a file's last write time, and its change time with it (some
+    /// servers apply neither without the other).
     async fn set_mtime(&mut self, path: &str, mtime: i64) -> Result<bool> {
         let Some((share, rest)) = split(path) else { return Ok(false) };
         let tree = self.tree(share).await?;
-        let conn = self.client.connection_mut();
-        let (file_id, _) = tree.open_file_readwrite(conn, rest).await.map_err(|e| failure(e, "Setting the time"))?;
-        let mut buffer = vec![0u8; 40];
-        buffer[16..24].copy_from_slice(&ticks(mtime).to_le_bytes());
-        buffer[24..32].copy_from_slice(&ticks(mtime).to_le_bytes());
-        let request = SetInfoRequest { info_type: InfoType::File, file_info_class: FILE_BASIC_INFORMATION, additional_information: 0, file_id, buffer };
-        let result = conn.execute(Command::SetInfo, &request, Some(tree.tree_id)).await;
-        let _ = tree.close_handle(conn, file_id).await;
-        Ok(result.is_ok_and(|frame| frame.header.status == NtStatus::SUCCESS))
+        let time = FileTime(ticks(mtime));
+        Ok(self.client.set_times(&tree, rest, FileTimes::new().set_modified(time).set_changed(time)).await.is_ok())
+    }
+
+    /// Removes the link at `path`, never what it leads to; false if it isn't
+    /// a link. (A listing doesn't always tell: Samba shows a symbolic link
+    /// as what it leads to.)
+    async fn remove_link(&mut self, path: &str) -> Result<bool> {
+        let (share, rest) = split(path).unwrap_or_default();
+        if rest.is_empty() {
+            return Ok(false);
+        }
+        let mut tree = self.tree(share).await?;
+        if !self.client.stat(&mut tree, rest).await.map_err(|e| failure(e, "Deleting"))?.is_link() {
+            return Ok(false);
+        }
+        self.client.delete_link(&tree, rest).await.map_err(|e| failure(e, "Deleting the link"))?;
+        Ok(true)
     }
 }
 
 impl Smb {
-    pub fn new(client: SmbClient, forward: Option<Forward>) -> Smb {
-        Smb { state: tokio::sync::Mutex::new(State { client, trees: HashMap::new() }), _forward: forward }
+    pub fn new(client: SmbClient, forward: Option<Forward>, onward: Onward) -> Smb {
+        Smb { state: tokio::sync::Mutex::new(State { client, trees: HashMap::new() }), _forward: forward, onward }
     }
 
     /// The shares to show: disk shares, not the administrative ones (`C$`).
@@ -143,7 +192,7 @@ impl Session for Smb {
         Ok(entries
             .into_iter()
             .filter(|e| e.name != "." && e.name != "..")
-            .map(|e| RemoteEntry { name: e.name, directory: e.is_directory, size: (!e.is_directory).then_some(e.size), mtime: unix(e.modified.0), link: false })
+            .map(|e| RemoteEntry { link: e.is_link(), name: e.name, directory: e.is_directory, size: (!e.is_directory).then_some(e.size), mtime: unix(e.modified.0) })
             .collect())
     }
 
@@ -158,12 +207,12 @@ impl Session for Smb {
             });
         }
         let name = rest.rsplit('/').next().unwrap_or(rest).to_owned();
-        Ok(state.stat(path).await?.map(|i| RemoteEntry { name, directory: i.is_directory, size: (!i.is_directory).then_some(i.size), mtime: unix(i.modified.0), link: false }))
+        Ok(state.stat(path).await?.map(|(i, link)| RemoteEntry { name, directory: i.is_directory, size: (!i.is_directory).then_some(i.size), mtime: unix(i.modified.0), link }))
     }
 
     async fn read(&self, path: &str, offset: u64, length: u64, expected: Option<&str>) -> Result<(Meta, Vec<u8>)> {
         let mut state = self.state.lock().await;
-        let info = state.stat(path).await?.ok_or_else(|| Failure::new(code::NOT_FOUND, "The file doesn't exist"))?;
+        let (info, _) = state.stat(path).await?.ok_or_else(|| Failure::new(code::NOT_FOUND, "The file doesn't exist"))?;
         if info.is_directory {
             return Err(Failure::new(code::UNSUPPORTED, "A folder can't be read as a file"));
         }
@@ -191,10 +240,10 @@ impl Session for Smb {
         match (expect, &existing) {
             (Expect::Absent, Some(_)) => return Err(Failure::new(code::EXISTS, format!("“{name}” already exists"))),
             (Expect::Revision(_), None) => return Err(Failure::new(CHANGED, "The file was removed on the server")),
-            (Expect::Revision(r), Some(i)) if *r != revision(i.size, i.modified.0) => return Err(Failure::new(CHANGED, "The file changed on the server")),
+            (Expect::Revision(r), Some((i, _))) if *r != revision(i.size, i.modified.0) => return Err(Failure::new(CHANGED, "The file changed on the server")),
             _ => {}
         }
-        let mut tree = state.tree(share).await?;
+        let tree = state.tree(share).await?;
         let mut writer = state.client.create_file_writer_exclusive(&tree, &temporary).await.map_err(|e| failure(e, "Uploading"))?;
         let mut buffer = vec![0; 1024 * 1024];
         let mut sent = 0;
@@ -221,15 +270,14 @@ impl Session for Smb {
         };
         let placed = match finished {
             Ok(()) => {
-                if existing.is_some() {
-                    state.client.delete_file(&mut tree, rest).await.map_err(|e| failure(e, "Replacing the file"))?;
-                }
-                state.client.rename(&mut tree, &temporary, rest).await.map_err(|e| failure(e, "Renaming the upload into place"))
+                // Replaced in one step: there is always the old one or the new.
+                let options = RenameOptions::new().replace_if_exists(existing.is_some());
+                state.client.rename_with(&tree, &temporary, rest, options).await.map_err(|e| failure(e, "Renaming the upload into place"))
             }
             Err(error) => Err(error),
         };
         if let Err(error) = placed {
-            let _ = state.client.delete_file(&mut tree, &temporary).await;
+            let _ = state.client.delete_file(&tree, &temporary).await;
             return Err(error);
         }
         if let Some(mtime) = mtime {
@@ -241,8 +289,8 @@ impl Session for Smb {
     async fn mkdir(&self, path: &str) -> Result<()> {
         let (share, rest) = split(path).filter(|(_, r)| !r.is_empty()).ok_or_else(|| Failure::new(code::UNSUPPORTED, "Shares are made on the server"))?;
         let mut state = self.state.lock().await;
-        let mut tree = state.tree(share).await?;
-        state.client.create_directory(&mut tree, rest).await.map_err(|e| failure(e, "Making the folder"))
+        let tree = state.tree(share).await?;
+        state.client.create_directory(&tree, rest).await.map_err(|e| failure(e, "Making the folder"))
     }
 
     async fn rename(&self, from: &str, to: &str) -> Result<()> {
@@ -251,29 +299,44 @@ impl Session for Smb {
             return Err(Failure::new(code::UNSUPPORTED, "Items move within a share; between shares they are copied"));
         }
         let mut state = self.state.lock().await;
-        let mut tree = state.tree(share).await?;
-        state.client.rename(&mut tree, a, b).await.map_err(|e| failure(e, "Renaming"))
+        let tree = state.tree(share).await?;
+        state.client.rename(&tree, a, b).await.map_err(|e| failure(e, "Renaming"))
     }
 
     async fn remove_file(&self, path: &str) -> Result<()> {
         let (share, rest) = split(path).unwrap_or_default();
         let mut state = self.state.lock().await;
-        let mut tree = state.tree(share).await?;
-        state.client.delete_file(&mut tree, rest).await.map_err(|e| failure(e, "Deleting"))
+        if state.remove_link(path).await? {
+            return Ok(());
+        }
+        let tree = state.tree(share).await?;
+        state.client.delete_file(&tree, rest).await.map_err(|e| failure(e, "Deleting"))
     }
 
     async fn remove_dir(&self, path: &str) -> Result<()> {
         let (share, rest) = split(path).filter(|(_, r)| !r.is_empty()).ok_or_else(|| Failure::new(code::UNSUPPORTED, "Shares are removed on the server"))?;
         let mut state = self.state.lock().await;
-        let mut tree = state.tree(share).await?;
-        state.client.delete_directory(&mut tree, rest).await.map_err(|e| failure(e, "Deleting the folder"))
+        let tree = state.tree(share).await?;
+        state.client.delete_directory(&tree, rest).await.map_err(|e| failure(e, "Deleting the folder"))
+    }
+
+    async fn remove_tree(&self, path: &str) -> Result<bool> {
+        self.state.lock().await.remove_link(path).await
+    }
+
+    fn refused_server(&self) -> Option<String> {
+        self.onward.0.lock().unwrap().1.take()
+    }
+
+    fn allow_server(&self, server: &str) {
+        self.onward.0.lock().unwrap().0.insert(server.to_lowercase());
     }
 
     async fn copy(&self, from: &str, to: &str) -> Result<bool> {
         let ((share, a), (other, b)) = (split(from).unwrap_or_default(), split(to).unwrap_or_default());
         let mut state = self.state.lock().await;
         // Files within a share, on the server (FSCTL_SRV_COPYCHUNK).
-        if share != other || a.is_empty() || state.stat(from).await?.is_none_or(|i| i.is_directory) {
+        if share != other || a.is_empty() || state.stat(from).await?.is_none_or(|(i, _)| i.is_directory) {
             return Ok(false);
         }
         let tree = state.tree(share).await?;
@@ -282,8 +345,7 @@ impl Session for Smb {
             // Not here, or the server answered what the client can't read:
             // through this computer, without what was begun.
             Err(_) => {
-                let mut tree = tree;
-                let _ = state.client.delete_file(&mut tree, b).await;
+                let _ = state.client.delete_file(&tree, b).await;
                 Ok(false)
             }
         }
@@ -292,7 +354,7 @@ impl Session for Smb {
     async fn set_mtime(&self, path: &str, mtime: i64) -> Result<bool> {
         let mut state = self.state.lock().await;
         // Files only: a folder can't be opened for writing its data.
-        if state.stat(path).await?.is_none_or(|i| i.is_directory) {
+        if state.stat(path).await?.is_none_or(|(i, _)| i.is_directory) {
             return Ok(false);
         }
         state.set_mtime(path, mtime).await
@@ -310,5 +372,14 @@ mod tests {
         assert_eq!(split("/docs/a/b.txt"), Some(("docs", "a/b.txt")));
         assert_eq!(split("/docs"), Some(("docs", "")));
         assert_eq!(split("/"), None);
+    }
+
+    #[test]
+    fn links_lead_only_to_servers_that_were_allowed() {
+        let onward = Onward::new(&["FS01".into()]);
+        assert!(onward.may("fs01"));
+        assert_eq!(onward.0.lock().unwrap().1, None);
+        assert!(!onward.may("evil.example.com"));
+        assert_eq!(onward.0.lock().unwrap().1.take().as_deref(), Some("evil.example.com"));
     }
 }

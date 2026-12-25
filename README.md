@@ -2085,8 +2085,15 @@ written back only while their size and time are as they were read. An
 upload goes to a hidden `.name.xcmd-part` and is renamed into place, and
 keeps its modification time. Copies of files within a share happen on the
 server where it can (server-side copy), else through this computer.
-Folders' times are not set. DFS links are followed; a dropped connection
-reconnects by itself.
+Folders' times are not set. A dropped connection reconnects by itself.
+
+A DFS link to another server is followed only once you allow it: opening it
+asks whether to sign in there with the same password, and the connection
+remembers it (**Other servers** on its Connection tab). Junctions and symbolic
+links are shown as links; deleting one, or a folder it is in, leaves what it
+leads to alone. Samba before 4.23 doesn't tell what is a link: there, deleting
+a folder with a symbolic link to another folder in it deletes that one's files
+too.
 
 A server that only an SSH server can reach is reached through **SSH tunnel**
 in the form, as for [SFTP](#ssh-tunnels), also on Windows. DFS links to other

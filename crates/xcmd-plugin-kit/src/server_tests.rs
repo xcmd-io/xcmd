@@ -32,8 +32,12 @@ struct Config {
 
 struct Memory;
 
+#[derive(Default)]
 struct Mem {
     copies: bool,
+    /// `/home/linked` is on another server: whether it may go there, and
+    /// whether it was asked to.
+    onward: Mutex<(bool, bool)>,
 }
 
 fn missing() -> Failure {
@@ -45,6 +49,14 @@ impl Session for Mem {
         Ok("/home".into())
     }
     async fn list(&self, path: &str, _: &Job) -> Result<Vec<RemoteEntry>> {
+        if path == "/home/linked" {
+            let mut onward = self.onward.lock().unwrap();
+            if !onward.0 {
+                onward.1 = true;
+                return Err(Failure::new("dfs", "On another server"));
+            }
+            return Ok(Vec::new());
+        }
         disk(|d| {
             if path != "/" && !d.items.get(path).is_some_and(|i| i.0) {
                 return Err(missing());
@@ -136,6 +148,20 @@ impl Session for Mem {
         disk(|d| d.items.get_mut(path).map(|i| i.2 = mtime));
         Ok(true)
     }
+    fn refused_server(&self) -> Option<String> {
+        std::mem::take(&mut self.onward.lock().unwrap().1).then(|| "files2".into())
+    }
+    fn allow_server(&self, server: &str) {
+        assert_eq!(server, "files2");
+        self.onward.lock().unwrap().0 = true;
+    }
+}
+
+impl Mem {
+    fn allowed(self, config: &Config) -> Mem {
+        self.onward.lock().unwrap().0 = config.pin.as_deref() == Some("files2");
+        self
+    }
 }
 
 impl Backend for Memory {
@@ -185,16 +211,20 @@ impl Backend for Memory {
     }
     async fn connect(&self, config: &Config, password: Option<&str>) -> std::result::Result<Mem, ConnectError> {
         match (config.host.as_str(), password, config.pin.as_deref()) {
-            ("locked", Some("open sesame"), _) | ("oauth", Some("refresh-token"), _) | ("plain", ..) | ("selfsigned", _, Some("AA:BB")) => Ok(Mem { copies: false }),
+            ("locked", Some("open sesame"), _) | ("oauth", Some("refresh-token"), _) | ("plain", ..) | ("selfsigned", _, Some("AA:BB")) => Ok(Mem::default().allowed(config)),
             ("oauth", ..) => Err(ConnectError::Password(None)),
             ("locked", ..) => Err(ConnectError::Password(None)),
             ("selfsigned", ..) => Err(ConnectError::Certificate(crate::Refused { fingerprint: "AA:BB".into(), reason: "self-signed".into() })),
-            ("copies", ..) => Ok(Mem { copies: true }),
+            ("copies", ..) => Ok(Mem { copies: true, ..Default::default() }),
             _ => Err(ConnectError::Failed(Failure::new("io", "No route to host"))),
         }
     }
     async fn sign_in(&self, config: &Config, _: &mut Job) -> Result<Option<String>> {
         Ok((config.host == "oauth").then(|| "refresh-token".to_owned()))
+    }
+
+    fn allow_server(&self, config: &Config, server: &str) -> Config {
+        self.trust(config, server)
     }
 
     fn trust(&self, config: &Config, fingerprint: &str) -> Config {
@@ -487,4 +517,21 @@ fn a_backend_that_signs_in_is_not_asked_for_a_password() {
     let listed = ask(&plugin, Request::List { id: 2, path: "/cloud".into(), base: None }, &[]);
     assert_eq!(error(&listed), None, "{listed:?}");
     assert!(!listed.iter().any(|r| matches!(r, Response::Form { .. })), "{listed:?}");
+}
+
+#[test]
+fn a_folder_on_another_server_is_opened_once_the_user_allows_it() {
+    let _lock = capture_lock();
+    let _dir = setup();
+    let plugin = Arc::new(Remote::new(Memory));
+    let list = |id| Request::List { id, path: "/files/home/linked".into(), base: None };
+    let refused = ask(&plugin, list(1), &[]);
+    assert!(refused.iter().any(|r| matches!(r, Response::Form { message, .. } if message.contains("files2"))), "{refused:?}");
+    assert_eq!(error(&refused).as_deref(), Some(code::CANCELLED));
+    assert_eq!(Memory::STORE.load::<Config>().unwrap()["files"].pin, None);
+    assert_eq!(error(&ask(&plugin, list(2), &[("allow", &[])])), None);
+    // Remembered: by the session, and by the connection.
+    let asked = |responses: Vec<Response>| (error(&responses), responses.iter().any(|r| matches!(r, Response::Form { .. })));
+    assert_eq!(asked(ask(&plugin, list(3), &[])), (None, false));
+    assert_eq!(asked(ask(&Arc::new(Remote::new(Memory)), list(4), &[])), (None, false));
 }

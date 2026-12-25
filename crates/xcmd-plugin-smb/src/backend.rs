@@ -14,7 +14,7 @@ use xcmd_plugin_kit::ssh::{self, Client};
 use xcmd_plugin_kit::{field, Failure, Job, Result};
 use xcmd_protocol::{code, root_icon, Choice, ColumnDef, ColumnType, Kind, PluginInfo, PropChange, PropDecl, PropType, PropValue, Value};
 
-use crate::session::Smb;
+use crate::session::{Onward, Smb};
 
 fn default_port() -> u16 {
     445
@@ -34,6 +34,9 @@ pub struct Config {
     /// The SSH server it goes through (`user@host`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<String>,
+    /// Other servers it may sign in to, where DFS links lead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dfs_servers: Vec<String>,
 }
 
 impl Config {
@@ -50,7 +53,7 @@ impl Config {
             Some((d, u)) => (d, u),
             None => ("", username),
         };
-        Ok(Config { host: host.to_owned(), port, username: username.to_owned(), domain: domain.to_owned(), ssh: None })
+        Ok(Config { host: host.to_owned(), port, username: username.to_owned(), domain: domain.to_owned(), ssh: None, dfs_servers: Vec::new() })
     }
 
     fn account(&self) -> String {
@@ -66,22 +69,29 @@ async fn open(c: &Config, password: Option<&str>, forward: Option<Forward>) -> s
     if !c.username.is_empty() && password.is_none() {
         return Err(ConnectError::Password(None));
     }
-    let config = ClientConfig {
+    let onward = Onward::new(&c.dfs_servers);
+    let config = |username: &str| ClientConfig {
         addr: forward.as_ref().map_or_else(|| format!("{}:{}", c.host, c.port), |f| format!("127.0.0.1:{}", f.port)),
         timeout: Duration::from_secs(20),
-        username: c.username.clone(),
+        username: username.to_owned(),
         password: password.unwrap_or_default().to_owned(),
         domain: c.domain.clone(),
         auto_reconnect: true,
-        compression: true,
         // (It would connect to other servers past the tunnel.)
         dfs_enabled: forward.is_none(),
-        dfs_target_overrides: Default::default(),
+        dfs_target_policy: onward.policy(),
+        ..Default::default()
     };
-    match SmbClient::connect(config).await {
-        Ok(client) => Ok(Smb::new(client, forward)),
-        Err(e) if e.kind() == ErrorKind::AuthRequired && !c.username.is_empty() => Err(ConnectError::Password(Some(e.to_string()))),
-        Err(e) if e.kind() == ErrorKind::AuthRequired || e.kind() == ErrorKind::SigningRequired => {
+    let mut connected = SmbClient::connect(config(&c.username)).await;
+    // Some servers take guests by that name, but nobody without a name.
+    if c.username.is_empty() && connected.as_ref().is_err_and(|e| matches!(e.kind(), ErrorKind::AuthRequired | ErrorKind::AccessDenied)) {
+        connected = SmbClient::connect(config("Guest")).await;
+    }
+    match connected {
+        Ok(client) => Ok(Smb::new(client, forward, onward)),
+        // (Taken for a guest: as servers do with a wrong password.)
+        Err(e) if matches!(e.kind(), ErrorKind::AuthRequired | ErrorKind::GuestSessionRefused) && !c.username.is_empty() => Err(ConnectError::Password(Some(e.to_string()))),
+        Err(e) if matches!(e.kind(), ErrorKind::AuthRequired | ErrorKind::SigningRequired) => {
             Err(ConnectError::Failed(Failure::new(code::ACCESS_DENIED, "The server allows no guests: enter a username in the connection's settings")))
         }
         Err(e) => Err(ConnectError::Failed(crate::session::failure(e, &format!("Cannot connect to {}", c.host)))),
@@ -110,6 +120,10 @@ impl Backend for Backend_ {
                 PropDecl::new("port", "Port", PropType::Number, CONNECTION).edit().only(Kind::Dir),
                 PropDecl::new("username", "Username", PropType::Text, CONNECTION).edit().only(Kind::Dir).hint("empty: guest"),
                 PropDecl::new("domain", "Domain", PropType::Text, CONNECTION).edit().only(Kind::Dir).hint("empty: the server's own accounts"),
+                PropDecl::new("dfs_servers", "Other servers", PropType::Text, CONNECTION)
+                    .edit()
+                    .only(Kind::Dir)
+                    .hint("those DFS links may lead to: it signs in there with the same password; separated by commas"),
                 tunnel::declared(),
             ],
             true,
@@ -170,6 +184,7 @@ impl Backend for Backend_ {
             ("port".into(), PropValue::Int(i64::from(c.port))),
             ("username".into(), PropValue::Text(c.username.clone())),
             ("domain".into(), PropValue::Text(c.domain.clone())),
+            ("dfs_servers".into(), PropValue::Text(c.dfs_servers.join(", "))),
             ("ssh".into(), PropValue::Text(c.ssh.clone().unwrap_or_default())),
         ]
     }
@@ -182,6 +197,9 @@ impl Backend for Backend_ {
                 "port" => new.port = server::port(change)?,
                 "username" => new.username = server::text(key, change)?,
                 "domain" => new.domain = server::text(key, change)?,
+                "dfs_servers" => {
+                    new.dfs_servers = server::text(key, change)?.split([',', ' ']).filter(|s| !s.is_empty()).map(str::to_lowercase).collect();
+                }
                 "ssh" => new.ssh = tunnel::edited(change)?,
                 other => return Err(Failure::new(code::INVALID_VALUE, format!("{other} isn't a setting of an SMB connection"))),
             }
@@ -207,6 +225,12 @@ impl Backend for Backend_ {
     async fn connect_through(&self, c: &Config, password: Option<&str>, client: &Arc<Client>) -> std::result::Result<Smb, ConnectError> {
         let forward = Forward::start(client, &c.host, c.port).await?;
         open(c, password, Some(forward)).await
+    }
+
+    fn allow_server(&self, c: &Config, server: &str) -> Config {
+        let mut new = c.clone();
+        new.dfs_servers.push(server.to_owned());
+        new
     }
 
     fn trust(&self, c: &Config, _: &str) -> Config {
@@ -294,7 +318,39 @@ mod tests {
                     back.extend(part);
                 }
                 assert!(back == large);
-                smb.remove_file("/files/large").await.unwrap();
+                // Replaced in one step, with its time.
+            let mut file = tempfile::tempfile().unwrap();
+            std::io::Write::write_all(&mut file, b"new").unwrap();
+            std::io::Seek::rewind(&mut file).unwrap();
+            smb.write("/files/large", file, 3, &xcmd_plugin_kit::server::Expect::Revision(meta.revision), Some(1_600_000_000), &job).await.unwrap();
+            assert_eq!(smb.read("/files/large", 0, 9, None).await.unwrap().1, b"new");
+            assert_eq!(smb.stat("/files/large").await.unwrap().unwrap().mtime, Some(1_600_000_000));
+            smb.remove_file("/files/large").await.unwrap();
+            smb.mkdir("/files/sub").await.unwrap();
+            assert!(!smb.remove_tree("/files/sub").await.unwrap(), "not a link");
+            smb.remove_dir("/files/sub").await.unwrap();
+            assert!(smb.stat("/files/sub").await.unwrap().is_none());
+            // With symbolic links in it (Samba 4.23 or later; earlier ones
+            // don't say what is a link): `outer/folder` to `real`, and
+            // `outer/file` to `real/inside`, which stay when `outer` goes.
+            if smb.stat("/files/outer").await.unwrap().is_some() {
+                let folder = smb.stat("/files/outer/folder").await.unwrap().unwrap();
+                assert!(folder.link && folder.directory, "{folder:?}");
+                assert_eq!(smb.list("/files/outer/folder", &job).await.unwrap().len(), 1);
+                let file = smb.stat("/files/outer/file").await.unwrap().unwrap();
+                assert!(file.link && !file.directory && file.size == Some(4), "{file:?}");
+                assert_eq!(smb.read("/files/outer/file", 0, 9, None).await.unwrap().1, b"kept");
+                crate::backend::STORE.insert("nas", &config).unwrap();
+                let plugin = Arc::new(xcmd_plugin_kit::server::Remote::new(Backend_));
+                let (delete, handle) = Job::detached(9);
+                handle.answer(1, "connect", &[("password", "secret")]);
+                let request = xcmd_protocol::Request::Delete { id: 9, path: "/nas/files".into(), names: vec!["outer".into()], trash: false };
+                let direct = Config { host: "127.0.0.1".into(), port: real.unwrap(), ssh: None, ..config.clone() };
+                STORE.replace("nas", &config, &direct, "changed").unwrap();
+                xcmd_plugin_kit::Plugin::handle(plugin, request, delete).await.unwrap();
+                assert!(smb.stat("/files/outer").await.unwrap().is_none());
+                assert_eq!(smb.read("/files/real/inside", 0, 9, None).await.unwrap().1, b"kept");
+            }
             }
         });
     }
