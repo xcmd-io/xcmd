@@ -63,6 +63,9 @@ The same icons are used for local and remote files, including Find files results
 A folder that isn't on this computer (on a server, a phone, a cloud or a
 network drive) has a cable under it, as a network drive has. A folder that
 only groups a database's objects (Tables, Views) is an outline.
+A symbolic link (or junction) has a small arrow on the icon of what it leads
+to. A hard link is marked only inside a TAR archive; on a disk it is an
+ordinary file.
 
 A tab, the path above the panel and the dialogs show the icon of what they
 name, as the lists do: a drive, a server, an archive, a database table, a

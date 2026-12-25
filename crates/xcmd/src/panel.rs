@@ -2724,14 +2724,15 @@ impl Panel {
         let pair = self.pair_at(i).cloned();
         let side = self.compare.as_ref().map_or(Side::Left, |c| c.side);
         // Collect what to draw (owned) so we can mutate `self` afterwards.
-        let (name, is_dir, hidden, stale, cells, label, cached) = match self.item(i) {
-            Some(Item::Up) => (UP_NAME.to_owned(), true, false, false, Vec::new(), "Parent folder".to_owned(), None),
+        let (name, is_dir, link, hidden, stale, cells, label, cached) = match self.item(i) {
+            Some(Item::Up) => (UP_NAME.to_owned(), true, false, false, false, Vec::new(), "Parent folder".to_owned(), None),
             Some(Item::Row(r)) => {
                 let cells: Vec<String> = layout.cells.iter().map(|cell| cell_text(cell, r, columns, layout.show_ext)).collect();
                 let label = accessible_label(r, columns);
                 (
                     r.entry.name.clone(),
                     r.entry.is_dir(),
+                    r.entry.link,
                     r.entry.hidden,
                     stale_dim && !r.fresh,
                     cells,
@@ -2897,6 +2898,9 @@ impl Panel {
                     (Some(icon), _) => object_icon(painter, pos2(x0 + 7.0, cy), theme, icon),
                     (None, Some(icon)) => crate::drives::place_icon(painter, pos2(x0 + 7.0, cy), theme, icon),
                     (None, None) => item_icon(painter, pos2(x0 + 7.0, cy), theme, &name, is_dir),
+                }
+                if link {
+                    link_badge(painter, pos2(x0 + 7.0, cy), theme);
                 }
                 let text = cells.get(c).map_or(name.as_str(), String::as_str);
                 let name_x = x0 + 22.0;
@@ -3468,6 +3472,9 @@ fn accessible_label(row: &Row, columns: &Columns) -> String {
     let adding_up = row.entry.is_dir() && row.folder_size.as_ref().is_some_and(|f| !f.complete);
     if row.entry.is_dir() {
         parts.push("folder".to_owned());
+    }
+    if row.entry.link {
+        parts.push("link".to_owned());
     }
     if row.entry.hidden {
         parts.push("hidden".to_owned());
@@ -4153,6 +4160,28 @@ fn type_icon(p: &Painter, c: Pos2, theme: &Theme, icon: FileTypeIcon, color: Col
             line(&[(-5.5, 4.0), (-4.0, 5.5), (0.0, 6.0), (4.0, 5.5), (5.5, 4.0)], ink);
         }
     }
+}
+
+/// The side of a link's badge, in points.
+const LINK_BADGE: f32 = 8.0;
+
+/// Marks the icon centered on `c` as a link's (symbolic, or a junction): an
+/// arrow on a tile over its bottom left corner, as file managers show them.
+/// The tile has the panel's color, so the arrow is as clear on any icon and
+/// on a selected row.
+fn link_badge(p: &Painter, c: Pos2, theme: &Theme) {
+    let c = c + vec2(-3.5, 3.5);
+    p.rect(
+        Rect::from_center_size(c, vec2(LINK_BADGE, LINK_BADGE)),
+        1.5,
+        theme.panel,
+        Stroke::new(1.0_f32, theme.muted),
+        egui::StrokeKind::Inside,
+    );
+    let arrow = Stroke::new(1.2_f32, theme.text);
+    let tip = c + vec2(1.7, -1.7);
+    p.line_segment([c + vec2(-1.7, 1.7), tip], arrow);
+    p.add(Shape::line(vec![tip + vec2(-2.6, 0.0), tip, tip + vec2(0.0, 2.6)], arrow));
 }
 
 fn file_icon(p: &Painter, c: Pos2, color: Color32) {
@@ -4982,6 +5011,40 @@ mod tests {
             assert_eq!(has_zip_icon, name == "archive.ZIP", "{name}");
         }
         output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn links_have_a_badge_on_their_icon_and_are_read_out() {
+        let columns = Arc::new(Columns::new(vec![ColumnDef::new("name", "Name", ColumnType::Name)]));
+        let items = [("docs", Kind::Dir, false), ("docs link", Kind::Dir, true), ("a.zip", Kind::File, false), ("b.zip", Kind::File, true), ("notes", Kind::File, true)];
+        let mut listing = Listing::new("/x".to_owned(), None, Sort::default(), true, columns.clone());
+        listing.apply_items(
+            items.iter().map(|&(name, kind, link)| Entry { name: name.into(), kind, hidden: false, link, values: Vec::new() }).collect(),
+        );
+        listing.finish(None);
+        listing.refresh_view();
+        for (name, _, link) in items {
+            let label = accessible_label(listing.row_by_name(name).unwrap(), &columns);
+            assert_eq!(label.split(", ").any(|part| part == "link"), link, "{label}");
+        }
+        let mut panel = Panel::new(1, listing, "/".to_owned());
+        let ctx = egui::Context::default();
+        for theme in [Theme::light(), Theme::dark()] {
+            let mut rows = Vec::new();
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0)));
+            let output = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| {
+                panel.show(ui, 0, None, None, true, true, false, &theme);
+                rows = items.map(|(name, _, link)| (name, link, ctx.read_response(Id::unique(("xcmd-row", 0_usize, 1_u64, name))).unwrap().rect)).to_vec();
+            });
+            for (name, link, row) in rows {
+                let badges = output.shapes.iter().filter(|clipped| match &clipped.shape {
+                    Shape::Rect(r) => r.rect.size() == vec2(LINK_BADGE, LINK_BADGE) && r.fill == theme.panel && row.contains_rect(r.rect),
+                    _ => false,
+                });
+                assert_eq!(badges.count(), usize::from(link), "{name}");
+            }
+            output.drop_without_applying_deltas();
+        }
     }
 
     #[test]
