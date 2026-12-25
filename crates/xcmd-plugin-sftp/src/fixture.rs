@@ -1,6 +1,6 @@
 //! Loopback SSH/SFTP fixture; credentials and configuration are isolated.
 use super::*;
-use keyring::credential::{CredentialApi, CredentialBuilderApi};
+use keyring_core::api::{CredentialApi, CredentialStoreApi};
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -12,54 +12,60 @@ use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session as SshSes
 use russh::{Channel, ChannelId};
 use russh_sftp::protocol::{Attrs, Data, File, Handle, Name, SftpHandle, Status, Version};
 
-#[derive(Default)]
+type Secrets = Arc<Mutex<HashMap<(String, String), Vec<u8>>>>;
+
+#[derive(Debug, Default)]
 struct TestCredentials {
-    credentials: Mutex<HashMap<String, Arc<keyring::mock::MockCredential>>>,
+    secrets: Secrets,
     fail_writes: Arc<AtomicBool>,
 }
+#[derive(Debug)]
 struct TestCredential {
-    credential: Arc<keyring::mock::MockCredential>,
+    key: (String, String),
+    secrets: Secrets,
     fail_writes: Arc<AtomicBool>,
 }
 
 impl CredentialApi for TestCredential {
-    fn set_secret(&self, secret: &[u8]) -> keyring::Result<()> {
+    fn set_secret(&self, secret: &[u8]) -> keyring_core::Result<()> {
         if self.fail_writes.load(Ordering::Relaxed) {
-            return Err(keyring::Error::NoStorageAccess(Box::new(
+            return Err(keyring_core::Error::NoStorageAccess(Box::new(
                 std::io::Error::other("Synthetic credential store write failure"),
             )));
         }
-        self.credential.set_secret(secret)
+        self.secrets.lock().unwrap().insert(self.key.clone(), secret.to_vec());
+        Ok(())
     }
-    fn get_secret(&self) -> keyring::Result<Vec<u8>> {
-        self.credential.get_secret()
+    fn get_secret(&self) -> keyring_core::Result<Vec<u8>> {
+        self.secrets.lock().unwrap().get(&self.key).cloned().ok_or(keyring_core::Error::NoEntry)
     }
-    fn delete_credential(&self) -> keyring::Result<()> {
-        self.credential.delete_credential()
+    fn delete_credential(&self) -> keyring_core::Result<()> {
+        self.secrets.lock().unwrap().remove(&self.key).map(drop).ok_or(keyring_core::Error::NoEntry)
+    }
+    fn get_credential(&self) -> keyring_core::Result<Option<Arc<keyring_core::Credential>>> {
+        self.get_secret().map(|_| None)
+    }
+    fn get_specifiers(&self) -> Option<(String, String)> {
+        Some(self.key.clone())
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
 }
 
-impl CredentialBuilderApi for TestCredentials {
-    fn build(
-        &self,
-        _: Option<&str>,
-        service: &str,
-        user: &str,
-    ) -> keyring::Result<Box<keyring::credential::Credential>> {
-        let credential = self
-            .credentials
-            .lock()
-            .unwrap()
-            .entry(format!("{service}/{user}"))
-            .or_default()
-            .clone();
-        Ok(Box::new(TestCredential {
-            credential,
+impl CredentialStoreApi for TestCredentials {
+    fn vendor(&self) -> String {
+        "test".into()
+    }
+    fn id(&self) -> String {
+        "test".into()
+    }
+    fn build(&self, service: &str, user: &str, _: Option<&HashMap<&str, &str>>) -> keyring_core::Result<keyring_core::Entry> {
+        Ok(keyring_core::Entry::new_with_credential(Arc::new(TestCredential {
+            key: (service.into(), user.into()),
+            secrets: self.secrets.clone(),
             fail_writes: self.fail_writes.clone(),
-        }))
+        })))
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -894,7 +900,7 @@ fn live_sftp_authentication_ranges_upload_and_mutations() {
         return;
     }
     let fail_writes = Arc::new(AtomicBool::new(false));
-    keyring::set_default_credential_builder(Box::new(TestCredentials {
+    keyring_core::set_default_store(Arc::new(TestCredentials {
         fail_writes: fail_writes.clone(),
         ..Default::default()
     }));
@@ -1678,7 +1684,7 @@ fn live_key_and_agent_authentication() {
     }
     use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PrivateKey};
     use russh::MethodKind::{Password, PublicKey as Key};
-    keyring::set_default_credential_builder(Box::new(TestCredentials::default()));
+    keyring_core::set_default_store(Arc::new(TestCredentials::default()));
     let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
     let rng = &mut rand::rng();
     let openssh = |key: &PrivateKey| key.to_openssh(russh::keys::ssh_key::LineEnding::LF).unwrap().to_string();
@@ -1917,7 +1923,7 @@ fn connection_properties() {
         assert!(item.get("mode").is_none(), "no file properties on a connection");
         return;
     }
-    keyring::set_default_credential_builder(Box::new(TestCredentials::default()));
+    keyring_core::set_default_store(Arc::new(TestCredentials::default()));
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let account = Connection {
             host: "h.example".into(),
@@ -2036,7 +2042,7 @@ fn live_connections_through_an_ssh_server() {
     use russh::keys::{Algorithm, PrivateKey};
     use russh::MethodKind::Password;
     use xcmd_plugin_kit::ssh;
-    keyring::set_default_credential_builder(Box::new(TestCredentials::default()));
+    keyring_core::set_default_store(Arc::new(TestCredentials::default()));
     let rng = &mut rand::rng();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         // The user's own agent is never asked.

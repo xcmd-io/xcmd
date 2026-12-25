@@ -25,4 +25,4 @@ rand = "0.10"
 futures = "0.3"
 zeroize = "1"
 # Its mock store; the real ones come with the kit.
-keyring = { version = "3", default-features = false }
+keyring-core = "1"

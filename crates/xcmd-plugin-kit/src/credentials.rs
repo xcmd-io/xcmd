@@ -16,13 +16,26 @@ pub struct Secret {
     pub account: String,
 }
 
+/// Opens the OS credential store, unless one is (or a test set its own).
+fn open() -> keyring_core::Result<()> {
+    if keyring_core::get_default_store().is_none() {
+        #[cfg(windows)]
+        keyring_core::set_default_store(windows_native_keyring_store::Store::new()?);
+        #[cfg(target_vendor = "apple")]
+        keyring_core::set_default_store(apple_native_keyring_store::keychain::Store::new()?);
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+        keyring_core::set_default_store(zbus_secret_service_keyring_store::Store::new()?);
+    }
+    Ok(())
+}
+
 impl Secret {
     pub fn new(service: impl Into<String>, account: impl Into<String>) -> Self {
         Self { service: service.into(), account: account.into() }
     }
 
-    fn entry(&self) -> Result<keyring::Entry> {
-        keyring::Entry::new(&self.service, &self.account).map_err(|error| credential_error("Cannot access the OS credential store", error))
+    fn entry(&self) -> Result<keyring_core::Entry> {
+        open().and_then(|()| keyring_core::Entry::new(&self.service, &self.account)).map_err(|error| credential_error("Cannot access the OS credential store", error))
     }
 
     /// The saved password, if any. In files, the key is asked for only if
@@ -40,7 +53,7 @@ impl Secret {
         let me = self.clone();
         blocking(move || match me.entry()?.get_password() {
             Ok(password) => Ok(Some(Zeroizing::new(password))),
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
             Err(error) => Err(credential_error("Cannot read the password from the OS credential store", error)),
         })
         .await
@@ -114,23 +127,19 @@ impl Secret {
         }
         let me = self.clone();
         blocking(move || match me.entry()?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
             Err(error) => Err(credential_error("Cannot remove the password from the OS credential store", error)),
         })
         .await
     }
 }
 
-fn credential_error(message: &str, error: keyring::Error) -> Failure {
+fn credential_error(message: &str, error: keyring_core::Error) -> Failure {
     let message = message.to_owned();
     #[cfg(windows)]
     let message = match &error {
-        keyring::Error::NoStorageAccess(source) | keyring::Error::PlatformFailure(source) => {
-            match source.downcast_ref::<keyring::windows::Error>() {
-                Some(error) => format!("{message} (Windows error {})", error.0),
-                None => message,
-            }
-        }
+        // (It says which Windows error.)
+        keyring_core::Error::NoStorageAccess(source) | keyring_core::Error::PlatformFailure(source) => format!("{message} ({source})"),
         _ => message,
     };
     #[cfg(not(windows))]
