@@ -4,6 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use fs2::FileExt;
 
@@ -146,7 +147,7 @@ pub fn load() -> io::Result<toml::Table> {
 
 /// Read configuration from a specific path.
 pub fn load_from(path: &Path) -> io::Result<toml::Table> {
-    let text = match fs::read_to_string(path) {
+    let text = match patiently(|| fs::read_to_string(path)) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(toml::Table::new()),
         Err(e) => return Err(e),
@@ -181,8 +182,37 @@ where
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     temp.write_all(text.as_bytes())?;
     temp.flush()?;
-    temp.persist(path).map_err(|e| e.error)?;
+    replace_with(temp, path)?;
     Ok(result)
+}
+
+/// Puts `temp` in place of the file at `path`. Windows refuses that while
+/// anything has the file open, if only for a moment (a virus scanner, the
+/// search indexer, another xcmd reading it): then it is tried again.
+pub fn replace_with(temp: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+    let mut temp = Some(temp);
+    patiently(|| match temp.take().expect("given back by a failure").persist(path) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            temp = Some(e.file);
+            Err(e.error)
+        }
+    })
+}
+
+/// Tries `attempt` again for up to a second while Windows says the file is
+/// in use.
+fn patiently<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const SHARING_VIOLATION: i32 = 32;
+    let start = Instant::now();
+    loop {
+        match attempt() {
+            Err(e) if cfg!(windows)
+                && (e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(SHARING_VIOLATION))
+                && start.elapsed() < Duration::from_secs(1) => std::thread::sleep(Duration::from_millis(10)),
+            result => return result,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -261,6 +291,32 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(!err.to_string().contains("secret"));
         assert_eq!(fs::read_to_string(path).unwrap(), malformed);
+    }
+
+    /// As a virus scanner does: the file is open for a moment, and can't be
+    /// replaced (nor read) meanwhile.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_in_use_for_a_moment_is_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        fs::write(&path, "count = 1\n").unwrap();
+        // 1: others may read it, but not replace it. 0: nothing.
+        for share in [1, 0] {
+            let open = OpenOptions::new().read(true).share_mode(share).open(&path).unwrap();
+            let other = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                drop(open);
+            });
+            update_at(&path, |table| {
+                table.insert("share".into(), i64::from(share).into());
+                Ok(())
+            }).unwrap();
+            other.join().unwrap();
+            let table = load_from(&path).unwrap();
+            assert_eq!((table["count"].as_integer(), table["share"].as_integer()), (Some(1), Some(i64::from(share))));
+        }
     }
 
     #[test]

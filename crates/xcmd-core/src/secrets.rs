@@ -142,7 +142,7 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     io::Write::write_all(&mut temp, bytes)?;
     temp.as_file().sync_all()?;
-    temp.persist(path).map(|_| ()).map_err(|e| e.error)
+    crate::config::replace_with(temp, path)
 }
 
 fn key_json(salt: &[u8], m: u32, t: u32, p: u32, check: &[u8]) -> String {

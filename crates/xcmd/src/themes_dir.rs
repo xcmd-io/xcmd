@@ -89,7 +89,7 @@ pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(text.as_bytes())?;
     file.as_file().sync_all()?;
-    file.persist(path).map_err(|e| e.error)?;
+    xcmd_core::config::replace_with(file, path)?;
     Ok(())
 }
 
