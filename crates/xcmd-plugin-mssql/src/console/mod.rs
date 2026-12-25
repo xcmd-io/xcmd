@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use base64::Engine;
-use xcmd_plugin_kit::sql::{home, History, Term};
+use xcmd_plugin_kit::sql::{typed_path, CsvOut, History, Term};
 use tokio::sync::{mpsc, watch};
 use xcmd_plugin_kit::{send, Failure, Job, Result};
 use xcmd_protocol::{code, Request, Response};
@@ -36,6 +36,7 @@ and always on F5 or Ctrl+E, as in SSMS. Shift+Enter starts a new line; â†‘ and â
 the lines, then the history. Ctrl+C stops a running batch, or clears what was typed.
   :r file.sql             runs a script (a path from your home folder, or a full one)
   :on error exit|ignore   whether a script stops at its first error
+  :out file.csv           writes the next result to a CSV file (:out alone: shown after all)
   \\x                      shows rows one by one, a line per column (again: as tables)
   exit                    closes the console (an open transaction is rolled back)";
 
@@ -54,11 +55,19 @@ struct View {
     errors: bool,
     /// The first line of the batch in what was typed (for errors' lines).
     line: usize,
+    /// `:out`: the next result set to a file.
+    csv: CsvOut,
 }
 
 impl View {
     /// Shows the result set read so far.
     fn end_set(&mut self) {
+        // Its rows went to a file (`:out`): what became of it.
+        match self.csv.end() {
+            Some(Ok(text)) => self.out.line(&format!("{DIM}{text}")),
+            Some(Err(text)) => self.out.line(&format!("{RED}{text}")),
+            None => {}
+        }
         if let Some(set) = self.set.take() {
             table::render(&set, self.width, self.vertical, &mut self.out.buf);
         }
@@ -66,6 +75,12 @@ impl View {
 
     fn event(&mut self, event: Event) {
         match event {
+            Event::Row(row) if self.csv.writing() => {
+                if let Err(text) = self.csv.row(&row) {
+                    self.out.line(&format!("{RED}{text}"));
+                    self.csv.end();
+                }
+            }
             Event::Row(row) => {
                 if let Some(set) = &mut self.set {
                     set.add(row, self.limit);
@@ -73,7 +88,14 @@ impl View {
             }
             Event::Columns(columns) => {
                 self.end_set();
-                self.set = Some(ResultSet::new(columns));
+                match self.csv.begin(&columns) {
+                    Ok(true) => {}
+                    Ok(false) => self.set = Some(ResultSet::new(columns)),
+                    Err(text) => {
+                        self.out.line(&format!("{RED}{text}"));
+                        self.set = Some(ResultSet::new(columns));
+                    }
+                }
             }
             Event::Count(n) => {
                 self.end_set();
@@ -167,6 +189,7 @@ pub async fn run<S: Server>(server: &S, mut job: Job, path: &str, cols: u16) -> 
             moved: false,
             errors: false,
             line: 0,
+            csv: CsvOut::default(),
         },
         editor: Editor::new(history.load(), width),
         keys: Keys::default(),
@@ -422,11 +445,19 @@ impl<S: Server> Console<'_, S> {
                 ["error", "ignore"] => self.exit_on_error = false,
                 _ => self.view.out.line(&format!("{RED}Use :on error exit, or :on error ignore")),
             },
+            ":out" => {
+                let arg = arg.trim_end_matches(';').trim();
+                if arg.is_empty() {
+                    let was = self.view.csv.cancel();
+                    self.view.out.line(&format!("{DIM}{}", if was { "The next result is shown, not written to a file." } else { "Use :out file.csv: the next result goes to that file" }));
+                } else {
+                    let path = typed_path(arg);
+                    self.view.out.line(&format!("{DIM}The next result goes to {} (CSV).", path.display()));
+                    self.view.csv.next_to(path);
+                }
+            }
             ":r" => {
-                let path = match arg.strip_prefix('~') {
-                    Some(rest) => home().join(rest.trim_start_matches(['/', '\\'])),
-                    None => home().join(arg),
-                };
+                let path = typed_path(arg);
                 match std::fs::read(&path) {
                     Ok(bytes) if !arg.is_empty() => {
                         let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).into_owned();

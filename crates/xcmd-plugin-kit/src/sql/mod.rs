@@ -7,7 +7,11 @@ pub mod editor;
 pub mod grid;
 pub mod table;
 
+use std::fs::File;
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+
+use xcmd_core::csv_export;
 
 use base64::Engine;
 use xcmd_protocol::Response;
@@ -124,6 +128,87 @@ fn entry(line: &str) -> Option<String> {
     table.get("e")?.as_str().map(str::to_owned)
 }
 
+/// The console's `:out file.csv`: the next result set goes to a CSV file
+/// instead of the screen, as Excel here reads it (see
+/// `xcmd_core::csv_export`).
+#[derive(Default)]
+pub struct CsvOut {
+    next: Option<PathBuf>,
+    open: Option<(PathBuf, csv_export::Writer<BufWriter<File>>, Vec<bool>)>,
+}
+
+impl CsvOut {
+    /// The next result set goes to `path`.
+    pub fn next_to(&mut self, path: PathBuf) {
+        self.next = Some(path);
+    }
+
+    /// Where the next result set goes, if to a file.
+    pub fn pending(&self) -> Option<&Path> {
+        self.next.as_deref()
+    }
+
+    /// `:out` alone: the next result set is shown after all. True if one
+    /// was to go to a file.
+    pub fn cancel(&mut self) -> bool {
+        self.next.take().is_some()
+    }
+
+    /// Whether the rows go to a file now.
+    pub fn writing(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// A result set begins: true if its rows go to the file (which is
+    /// then written, its names first); an error if it can't be.
+    pub fn begin(&mut self, columns: &[table::ConsoleColumn]) -> std::result::Result<bool, String> {
+        let Some(path) = self.next.take() else { return Ok(false) };
+        let options = csv_export::Options::default();
+        let opened = File::create(&path).and_then(|file| {
+            let mut writer = csv_export::Writer::new(BufWriter::new(file), options)?;
+            writer.header(&columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>())?;
+            Ok(writer)
+        });
+        match opened {
+            Ok(writer) => {
+                self.open = Some((path, writer, columns.iter().map(|c| c.number).collect()));
+                Ok(true)
+            }
+            Err(e) => Err(format!("Can't write {}: {e}", path.display())),
+        }
+    }
+
+    /// A row of the result set going to the file.
+    pub fn row(&mut self, row: &[Option<String>]) -> std::result::Result<(), String> {
+        let Some((path, writer, numbers)) = &mut self.open else { return Ok(()) };
+        let fields = row.iter().enumerate().map(|(i, v)| match v {
+            None => csv_export::Field::Null,
+            Some(v) if numbers.get(i).copied().unwrap_or(false) => csv_export::Field::Number(v),
+            Some(v) => csv_export::Field::Text(v),
+        });
+        writer.row(fields).map_err(|e| format!("Can't write {}: {e}", path.display()))
+    }
+
+    /// The result set ended: what to say about the file, if it went to one.
+    pub fn end(&mut self) -> Option<std::result::Result<String, String>> {
+        let (path, writer, _) = self.open.take()?;
+        let rows = writer.rows;
+        Some(match writer.finish().and_then(|mut out| std::io::Write::flush(&mut out)) {
+            Ok(()) => Ok(format!("{} {} written to {}", table::group(rows), if rows == 1 { "row" } else { "rows" }, path.display())),
+            Err(e) => Err(format!("Can't write {}: {e}", path.display())),
+        })
+    }
+}
+
+/// A path typed in the console (`:r`, `:out`): from the home folder, or
+/// a full one (`~` the home folder too).
+pub fn typed_path(arg: &str) -> PathBuf {
+    match arg.strip_prefix('~') {
+        Some(rest) => home().join(rest.trim_start_matches(['/', '\\'])),
+        None => home().join(arg),
+    }
+}
+
 /// The user's home folder (where `:r` finds scripts).
 pub fn home() -> PathBuf {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_default()
@@ -132,6 +217,32 @@ pub fn home() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn out_writes_the_next_result_set_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        let mut out = CsvOut::default();
+        let columns = [table::ConsoleColumn { name: "name".into(), number: false }, table::ConsoleColumn { name: "n".into(), number: true }];
+        assert_eq!(out.begin(&columns), Ok(false), "nothing asked");
+        out.next_to(path.clone());
+        assert_eq!(out.pending(), Some(path.as_path()));
+        assert_eq!(out.begin(&columns), Ok(true));
+        assert!(out.writing());
+        out.row(&[Some("a,b".into()), Some("1.5".into())]).unwrap();
+        out.row(&[None, Some("2".into())]).unwrap();
+        assert!(out.end().unwrap().unwrap().starts_with("2 rows written to "));
+        assert!(!out.writing() && out.end().is_none());
+        assert_eq!(out.begin(&columns), Ok(false), "only the next one");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let d = csv_export::list_separator();
+        assert!(text.starts_with(&format!("\u{feff}name{d}n\r\n")), "{text:?}");
+        assert_eq!(text.lines().count(), 3);
+        out.next_to(dir.path().join("no-such-folder").join("x.csv"));
+        assert!(out.begin(&columns).is_err());
+        out.next_to(path);
+        assert!(out.cancel());
+    }
 
     #[test]
     fn history_keeps_entries_with_line_breaks_and_trims_itself() {

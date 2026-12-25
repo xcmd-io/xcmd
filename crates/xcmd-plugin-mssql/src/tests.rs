@@ -124,7 +124,7 @@ fn with_settings<T>(f: impl FnOnce() -> T) -> (T, tempfile_dir::Dir) {
 
 fn with_settings_file<T>(settings: &str, f: impl FnOnce() -> T) -> (T, tempfile_dir::Dir) {
     let dir = tempfile_dir::Dir::new();
-    for var in ["APPDATA", "XDG_CONFIG_HOME", "HOME"] {
+    for var in ["APPDATA", "XDG_CONFIG_HOME", "HOME", "USERPROFILE"] {
         std::env::set_var(var, dir.path());
     }
     // Where the plugin reads it on this system (on macOS, under
@@ -772,6 +772,15 @@ fn the_console_runs_batches_follows_the_panel_and_is_followed() {
         let text = console_text(&sink);
         assert!(text.contains(" name │ id\n") && text.contains(" Ann  │  7\n") && text.contains(" NULL │ 12\n"), "{text}");
         shown("Completed in ");
+
+        // :out: the next result to a file, not the screen.
+        handle.command(typing(80, ":out names.csv\r"));
+        shown("The next result goes to ");
+        handle.command(typing(80, "select name, id from t;\r"));
+        shown("2 rows written to ");
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap();
+        let csv = std::fs::read_to_string(std::path::Path::new(&home).join("names.csv")).unwrap();
+        assert_eq!(csv.lines().count(), 3, "{csv}");
 
         // Without one, Enter waits for more; errors give their line.
         handle.command(typing(80, "select 1\rselect x;\r"));

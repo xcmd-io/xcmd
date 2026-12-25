@@ -147,7 +147,7 @@ mod settings_dir {
 /// database shop), used as the settings while `f` runs.
 fn with_settings<T>(f: impl FnOnce() -> T) -> (T, settings_dir::Dir) {
     let dir = settings_dir::Dir::new();
-    for var in ["APPDATA", "XDG_CONFIG_HOME", "HOME"] {
+    for var in ["APPDATA", "XDG_CONFIG_HOME", "HOME", "USERPROFILE"] {
         std::env::set_var(var, dir.path());
     }
     let file = xcmd_core::config::config_file().expect("a settings folder");
@@ -643,6 +643,16 @@ fn the_console_runs_statements_follows_the_panel_and_is_followed() {
         shown("2 rows in set (");
         let text = console_text(&sink);
         assert!(text.contains(" name │ id\n") && text.contains(" Ann  │  7\n") && text.contains(" NULL │ 12\n"), "{text}");
+
+        // :out: the next result to a file, not the screen.
+        handle.command(typing(80, ":out ~/names.csv\r"));
+        shown("The next result goes to ");
+        handle.command(typing(80, "select name, id from t;\r"));
+        shown("2 rows written to ");
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap();
+        let csv = std::fs::read_to_string(std::path::Path::new(&home).join("names.csv")).unwrap();
+        assert_eq!(csv.lines().count(), 3, "{csv}");
+        assert!(csv.contains("Ann"), "{csv}");
 
         // Without one, Enter waits for more; errors as mysql shows them.
         handle.command(typing(80, "select\r x;\r"));

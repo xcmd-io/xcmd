@@ -2390,7 +2390,8 @@ the time taken. **Ctrl+C** cancels a running batch on the server. The
 console follows the panel's database (`USE`), and the panel follows the
 console's when you type `USE`. A few commands: `:r file.sql` runs a script
 (from your home folder, or a full path), stopping at its first error
-unless `:on error ignore`; `\x` shows rows one by one; `:help`; `exit`
+unless `:on error ignore`; `:out file.csv` writes the next result to a
+CSV file (as Export to CSV writes them); `\x` shows rows one by one; `:help`; `exit`
 closes it (warning first if a transaction is open).
 
 Connections are saved in the settings file:
@@ -2483,7 +2484,8 @@ is open; `->`, `'>` or `` `> `` while a statement isn't finished). Results
 show as `mysql` shows them (`3 rows in set`, `Query OK, 1 row affected`,
 warnings, `ERROR 1054 (42S22): …`), binary values in hex. **Ctrl+C** stops
 a running statement (`KILL QUERY`). `source file.sql` (or `\. file.sql`,
-`:r`) runs a script, `\x` shows every result a row at a time, `exit`,
+`:r`) runs a script, `:out file.csv` writes the next result to a CSV
+file, `\x` shows every result a row at a time, `exit`,
 `quit` or `\q` closes it. The history is kept in `mysql-history.txt`.
 
 ```toml
