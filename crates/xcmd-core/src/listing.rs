@@ -576,8 +576,8 @@ impl Listing {
     /// The folder does not exist: forget every row, cached or fresh.
     pub fn clear_rows(&mut self) {
         self.rows.clear();
-        self.index.clear();
-        self.dirty = true;
+        // (With the view, which would point past them.)
+        self.refresh_view();
     }
 
     /// The user cancelled the read; rows already shown stay visible, and the

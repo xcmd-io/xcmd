@@ -5935,6 +5935,24 @@ fn compare_mode_lists_both_folders_as_one_and_moves_them_together() {
     assert!(app.sides[0].tabs.iter().all(|t| t.compare.is_none()));
 }
 
+/// Ctrl+R in a folder that was deleted, with the cursor on an item.
+#[test]
+fn refreshing_a_deleted_folder_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.txt", "b.txt"] {
+        std::fs::write(dir.path().join(name), "x").unwrap();
+    }
+    let ctx = egui::Context::default();
+    let other = tempfile::tempdir().unwrap();
+    let mut app = comparing(&ctx, dir.path(), other.path());
+    app.end_compare();
+    app.panel_mut(0).select_name("b.txt");
+    std::fs::remove_dir_all(dir.path()).unwrap();
+    app.refresh(0);
+    finish_requests(&mut app);
+    assert!(app.panel(0).listing.missing && app.panel(0).listing.is_empty());
+}
+
 /// A tab's history goes on after a restart, and lists where it was.
 #[test]
 fn a_tabs_history_is_saved_and_listed() {
