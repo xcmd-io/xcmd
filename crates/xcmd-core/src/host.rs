@@ -307,9 +307,10 @@ impl PluginHost {
     }
 
     /// Starts a provider that reads the local file `path` in place, with the
-    /// path appended to its arguments. Fails if the file is no longer
-    /// `version` once the provider has indexed it; the provider rejects reads
-    /// after the file changes.
+    /// path appended to its arguments. The provider rejects reads after the
+    /// file changes, or follows the changes (a disk image in use). One that
+    /// can rewrite the file fails here if it is no longer `version` once the
+    /// provider has indexed it.
     pub fn spawn_with_local(
         mut cmd: Command,
         path: &std::path::Path,
@@ -319,7 +320,7 @@ impl PluginHost {
     ) -> io::Result<Self> {
         cmd.arg(path);
         let mut host = Self::spawn_inner(&mut cmd, waker, None, Some(cancelled))?;
-        if crate::mount::LocalVersion::of(path)? != version {
+        if host.info.supports(xcmd_protocol::op::CONTAINER_REWRITE) && crate::mount::LocalVersion::of(path)? != version {
             return Err(io::Error::other("Source file changed while the archive was being opened"));
         }
         host.local = Some((path.to_owned(), version));

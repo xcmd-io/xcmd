@@ -2707,8 +2707,11 @@ an unsupported or encrypted partition reports an error.
 Directories and file ranges are read on demand, including over remote
 sources. A disk that is in use, or wasn't closed cleanly, opens as it was
 last written to the image: its VHDX log is applied in memory and the file is
-never changed. Recent changes may be missing, and once the image changes on
-disk xcmd asks to open it again. Differencing disks are not supported.
+never changed. Recent changes may be missing. When a local image changes it
+is read again by itself, and only a change of the very file being read or
+copied stops that file with an error; refresh a folder to see its changes.
+An image inside another archive or on a server must be opened again after it
+changes. Differencing disks are not supported.
 NTFS compressed or encrypted files, filesystem links and special files
 cannot be opened; names that cannot be represented by the container
 protocol are reported as errors. A directory is limited to one million

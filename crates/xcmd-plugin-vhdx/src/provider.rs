@@ -13,6 +13,7 @@ use xcmd_protocol::{
 
 use crate::disk::Volume;
 use crate::filesystem::Format;
+use crate::live::LiveArchive;
 use crate::{disk, filesystem};
 
 const ARCHIVES: &str = include_str!("../../../packages/archives/plugin.json");
@@ -65,7 +66,7 @@ struct Directory {
     index: HashMap<String, usize>,
 }
 
-fn open(source: Box<dyn Source>) -> io::Result<Archive> {
+pub(crate) fn open(source: Box<dyn Source>) -> io::Result<Archive> {
     let partitions = disk::open(source)?
         .into_iter()
         .map(|volume| {
@@ -152,7 +153,7 @@ impl Archive {
 }
 
 pub struct ReadOnly;
-impl ContainerStaging<Archive> for ReadOnly {
+impl<A: ContainerArchive> ContainerStaging<A> for ReadOnly {
     fn new(_: Vec<ContainerChange>, _: Vec<u64>, _: ContainerOptions) -> io::Result<Self> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -165,7 +166,7 @@ impl ContainerStaging<Archive> for ReadOnly {
             "VHDX images are read-only",
         ))
     }
-    fn rewrite(&self, _: &Archive, _: &AtomicBool) -> io::Result<File> {
+    fn rewrite(&self, _: &A, _: &AtomicBool) -> io::Result<File> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "VHDX images are read-only",
@@ -234,15 +235,18 @@ impl ContainerArchive for Archive {
 }
 
 pub fn run(snapshot: Option<&Path>) -> io::Result<()> {
-    xcmd_container::run(snapshot, info(), open)
+    match snapshot {
+        Some(path) => xcmd_container::run_in_place(info(), || LiveArchive::open(path)),
+        None => xcmd_container::run(None, info(), open),
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{Cursor, Read};
 
-    fn image(name: &str) -> Vec<u8> {
+    pub(crate) fn image(name: &str) -> Vec<u8> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests")
             .join("fixtures")

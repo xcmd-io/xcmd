@@ -432,6 +432,10 @@ fn with_progress<T>(
     })
 }
 
+fn changed_while_read() -> io::Error {
+    io::Error::other("The file changed while it was being read")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read<A: ContainerArchive>(
     archive: &A,
@@ -465,8 +469,14 @@ fn read<A: ContainerArchive>(
             "Archive entry is too large to read",
         ));
     }
-    let expected_revision = format!("{snapshot_revision}:{path}");
+    // The size and time matter only for an archive that follows its file (see
+    // `run_in_place`): in others they never change.
+    let file_revision = format!("{snapshot_revision}:{path}:");
+    let expected_revision = format!("{file_revision}{}:{:?}", entry.size, entry.mtime);
     if length != 0 && revision != Some(expected_revision.as_str()) {
+        if revision.is_some_and(|revision| revision.starts_with(&file_revision)) {
+            return Err(changed_while_read());
+        }
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Archive file revision does not match",
@@ -534,6 +544,11 @@ fn read<A: ContainerArchive>(
             let file = &mut cache.as_mut().expect("cache populated").file;
             file.seek(SeekFrom::Start(offset))?;
             file.read_exact(&mut bytes)?;
+        } else if !archive
+            .lookup(&entry.path)?
+            .is_some_and(|now| now.size == entry.size && now.mtime == entry.mtime)
+        {
+            return Err(changed_while_read());
         }
     }
     cancelled(cancel)?;
@@ -579,6 +594,13 @@ where
             };
         }
     }
+}
+
+/// Serves an archive that opens its file itself and follows its changes,
+/// unlike `run`, which refuses reads once the file changed.
+pub fn run_in_place<A: ContainerArchive>(info: PluginInfo, open: impl FnOnce() -> io::Result<A>) -> io::Result<()> {
+    let no_source = || Ok(Box::new(io::empty()) as Box<dyn Source>);
+    serve(io::stdin().lock().lines(), Some(no_source), info, |_| open())
 }
 
 fn serve<A, F, O>(

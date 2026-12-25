@@ -139,3 +139,51 @@ fn reads_a_vhdx_through_the_nested_range_bridge() {
     assert_eq!(file.read_at(0, &mut data).unwrap(), 15);
     assert_eq!(&data, b"hello from vhdx");
 }
+
+/// The disk is written to while it is browsed: only a change of the file
+/// being read stops reading it.
+#[test]
+fn a_local_image_in_use_stays_open() {
+    let snapshot = tempfile::NamedTempFile::new().unwrap();
+    let path = snapshot.path();
+    let mut bytes = image("fat");
+    std::fs::write(path, &bytes).unwrap();
+    let start = std::fs::metadata(path).unwrap().modified().unwrap();
+    let write = |bytes: &[u8], seconds| {
+        std::fs::write(path, bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(start + Duration::from_secs(seconds)).unwrap();
+    };
+    let live = Arc::new(AtomicBool::new(false));
+    let version = xcmd_core::mount::LocalVersion::of(path).unwrap();
+    write(&bytes, 10);
+    let host = Arc::new(
+        PluginHost::spawn_with_local(provider(), path, version, &live, Arc::new(|| {})).unwrap(),
+    );
+    let mut file = PluginFile::open(host.clone(), "/hello.txt".into(), live.clone()).unwrap();
+    let mut data = [0; 15];
+    file.read_at(0, &mut data).unwrap();
+    assert_eq!(&data, b"hello from vhdx");
+
+    let find = |bytes: &[u8], text: &[u8]| {
+        bytes.windows(text.len()).position(|window| window == text).unwrap()
+    };
+    // Something else changed on the disk.
+    write(&bytes, 20);
+    let mut data = [0; 9];
+    assert_eq!(file.read_at(6, &mut data).unwrap(), 9);
+    assert_eq!(&data, b"from vhdx");
+
+    // The file itself changed.
+    let size = find(&bytes, b"HELLO   TXT") + 28;
+    let content = find(&bytes, b"hello from vhdx");
+    bytes[size] = 11;
+    bytes[content..content + 11].copy_from_slice(b"new content");
+    write(&bytes, 30);
+    let error = file.read_at(0, &mut data).unwrap_err();
+    assert!(error.to_string().contains("changed while it was being read"), "{error}");
+    let mut file = PluginFile::open(host, "/hello.txt".into(), live).unwrap();
+    let mut data = [0; 11];
+    assert_eq!(file.read_at(0, &mut data).unwrap(), 11);
+    assert_eq!(&data, b"new content");
+}
