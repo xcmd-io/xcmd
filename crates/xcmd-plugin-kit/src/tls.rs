@@ -19,7 +19,10 @@ pub use rustls;
 
 pub use crate::Refused;
 
-fn provider() -> Arc<CryptoProvider> {
+/// The cryptography TLS uses: ring, which builds everywhere without more
+/// tools. (rustls deprecates it for having no post-quantum key exchange.)
+#[allow(deprecated)]
+pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 

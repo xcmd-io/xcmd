@@ -4,6 +4,7 @@
 
 mod backend;
 mod dav;
+mod http;
 mod xml;
 
 #[cfg(test)]

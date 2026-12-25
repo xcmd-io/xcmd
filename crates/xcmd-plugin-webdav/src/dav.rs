@@ -18,7 +18,7 @@ use xcmd_protocol::code;
 use zeroize::Zeroizing;
 
 use crate::backend::Config;
-use crate::xml;
+use crate::{http, xml};
 
 /// What a path segment keeps as it is (RFC 3986 unreserved, and a few
 /// sub-delimiters servers accept).
@@ -131,7 +131,14 @@ fn status_failure(status: u16, what: &str) -> Failure {
     Failure::new(code, format!("{what}: {why} (HTTP {status})"))
 }
 
-fn transport(error: ureq::Transport, what: &str) -> Failure {
+type Response = ureq::http::Response<ureq::Body>;
+
+/// A header of an answer.
+fn header<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
+    response.headers().get(name).and_then(|v| v.to_str().ok())
+}
+
+fn transport(error: ureq::Error, what: &str) -> Failure {
     Failure::new("io", format!("{what}: {error}"))
 }
 
@@ -148,22 +155,28 @@ fn strong(revision: &str) -> bool {
 impl Inner {
     pub fn new(config: &Config, password: Option<&str>, forward: Option<Forward>) -> std::result::Result<Inner, ConnectError> {
         let url = url::Url::parse(&config.url).map_err(|e| Failure::new(code::INVALID_PATH, format!("{}: {e}", config.url)))?;
-        let mut builder = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(20)).timeout_read(Duration::from_secs(120)).timeout_write(Duration::from_secs(120)).redirects(0).user_agent("xcmd-plugin-webdav");
-        if let Some(forward) = &forward {
-            // The URL (and so the certificate's name) stays the server's.
-            let local = std::net::SocketAddr::from(([127, 0, 0, 1], forward.port));
-            // (No proxy on the way, whatever the environment names.)
-            builder = builder.resolver(move |_: &str| Ok(vec![local])).try_proxy_from_env(false);
+        let mut agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(20)))
+            .timeout_per_read(Some(Duration::from_secs(120)))
+            .timeout_per_write(Some(Duration::from_secs(120)))
+            .max_redirects(0)
+            .user_agent("xcmd-plugin-webdav")
+            .http_status_as_error(false)
+            .allow_non_standard_methods(true);
+        if forward.is_some() {
+            // (Whatever proxy the environment names.)
+            agent = agent.proxy(None);
         }
-        let mut verifier = None;
+        let local = forward.as_ref().map(|f| f.port);
+        let (mut tls, mut verifier) = (None, None);
         if url.scheme() == "https" {
-            let (tls, check) = xcmd_plugin_kit::tls::client(config.certificate.as_deref()).map_err(|e| Failure::new("tls", e.to_string()))?;
-            builder = builder.tls_config(tls);
+            let (client, check) = xcmd_plugin_kit::tls::client(config.certificate.as_deref()).map_err(|e| Failure::new("tls", e.to_string()))?;
+            tls = Some(client);
             verifier = Some(check);
         }
         let origin = url.origin().ascii_serialization();
         Ok(Inner {
-            agent: builder.build(),
+            agent: http::agent(agent.build(), tls, local),
             verifier,
             origin,
             base: url.path().trim_end_matches('/').to_owned(),
@@ -226,11 +239,11 @@ impl Inner {
     }
 
     /// Takes a 401's challenge; true if signing in again could help.
-    fn challenged(&self, response: &ureq::Response) -> bool {
+    fn challenged(&self, response: &Response) -> bool {
         if self.user.is_empty() || self.password.is_none() {
             return false;
         }
-        let headers = response.all("www-authenticate");
+        let headers: Vec<&str> = response.headers().get_all("www-authenticate").iter().filter_map(|v| v.to_str().ok()).collect();
         let mut auth = self.auth.lock().unwrap();
         let before = matches!(&*auth, Auth::None) || matches!(&*auth, Auth::Digest(_));
         if let Some(digest) = headers.iter().find_map(|h| h.strip_prefix("Digest ").or_else(|| h.strip_prefix("digest "))) {
@@ -260,35 +273,37 @@ impl Inner {
 
     /// Sends a request (signing in once more on a challenge); the status
     /// and the answer, also for statuses of 400 and above.
-    fn send(&self, method: &str, url: &str, headers: &[(&str, String)], mut body: Body<'_>, what: &str) -> Result<(u16, ureq::Response)> {
+    fn send(&self, method: &str, url: &str, headers: &[(&str, String)], mut body: Body<'_>, what: &str) -> Result<(u16, Response)> {
         for attempt in 0..3 {
-            let mut request = self.agent.request(method, url);
+            let mut request = ureq::http::Request::builder().method(method).uri(url);
             for (name, value) in headers {
-                request = request.set(name, value);
+                request = request.header(*name, value);
             }
             if let Some(authorization) = self.authorization(method, url) {
-                request = request.set("Authorization", &authorization);
+                request = request.header("Authorization", authorization);
             }
+            let invalid = |e: ureq::http::Error| Failure::new("http", format!("{what}: {e}"));
             let result = match &mut body {
-                Body::None => request.call(),
-                Body::Text(text) => request.set("Content-Type", "application/xml; charset=utf-8").send_string(text),
+                Body::None => self.agent.run(request.body(()).map_err(invalid)?),
+                Body::Text(text) => self.agent.run(request.header("Content-Type", "application/xml; charset=utf-8").body(*text).map_err(invalid)?),
                 Body::File(file, size, cancel, sent) => {
                     sent.store(0, Ordering::Relaxed);
                     file.seek(SeekFrom::Start(0))?;
-                    request.set("Content-Length", &size.to_string()).send(Cancellable { file, cancel, sent })
+                    let mut file = Cancellable { file, cancel, sent };
+                    let body = ureq::SendBody::from_reader(&mut file);
+                    self.agent.run(request.header("Content-Length", size.to_string()).body(body).map_err(invalid)?)
                 }
             };
             let (status, response) = match result {
-                Ok(response) => (response.status(), response),
-                Err(ureq::Error::Status(status, response)) => (status, response),
-                Err(ureq::Error::Transport(error)) => {
+                Ok(response) => (response.status().as_u16(), response),
+                Err(error) => {
                     if matches!(&body, Body::File(_, _, cancel, _) if cancel.load(Ordering::Relaxed)) {
                         return Err(Failure::cancelled());
                     }
                     // A dropped connection (a server's idle timeout, a
                     // network change): asked again once, where asking again
                     // can't do anything twice.
-                    let again = matches!(method, "PROPFIND" | "GET" | "HEAD") && attempt == 0 && error.kind() != ureq::ErrorKind::Dns && error.kind() != ureq::ErrorKind::InvalidUrl;
+                    let again = matches!(method, "PROPFIND" | "GET" | "HEAD") && attempt == 0 && !matches!(error, ureq::Error::HostNotFound | ureq::Error::BadUri(_) | ureq::Error::Timeout(_));
                     if again {
                         continue;
                     }
@@ -309,7 +324,7 @@ impl Inner {
             return Ok((status, Vec::new()));
         }
         let mut text = String::new();
-        response.into_reader().take(MAX_ANSWER).read_to_string(&mut text)?;
+        response.into_body().into_reader().take(MAX_ANSWER).read_to_string(&mut text)?;
         Ok((status, xml::multistatus(&text).map_err(|e| Failure::new("http", e))?))
     }
 
@@ -426,12 +441,12 @@ impl Session for Dav {
                 200 => offset,
                 status => return Err(status_failure(status, "Downloading")),
             };
-            if let Some(etag) = response.header("etag").filter(|_| strong(&meta.revision)) {
+            if let Some(etag) = header(&response, "etag").filter(|_| strong(&meta.revision)) {
                 if etag != meta.revision {
                     return Err(Failure::new(CHANGED, "The file changed on the server"));
                 }
             }
-            let mut reader = response.into_reader();
+            let mut reader = response.into_body().into_reader();
             io::copy(&mut (&mut reader).take(skip), &mut io::sink())?;
             let mut bytes = Vec::with_capacity((end + 1 - offset) as usize);
             reader.take(end + 1 - offset).read_to_end(&mut bytes)?;
@@ -465,7 +480,7 @@ impl Session for Dav {
             match status {
                 200..=299 => {
                     // Elsewhere the time is set after (best effort).
-                    if let Some(mtime) = mtime.filter(|_| !response.header("x-oc-mtime").is_some_and(|a| a.eq_ignore_ascii_case("accepted"))) {
+                    if let Some(mtime) = mtime.filter(|_| !header(&response, "x-oc-mtime").is_some_and(|a| a.eq_ignore_ascii_case("accepted"))) {
                         let _ = proppatch_mtime(dav, &path, false, mtime);
                     }
                     Ok(())
@@ -543,7 +558,7 @@ fn proppatch_mtime(dav: &Inner, path: &str, folder: bool, mtime: i64) -> Result<
         return Ok(false);
     }
     let mut text = String::new();
-    response.into_reader().take(MAX_ANSWER).read_to_string(&mut text)?;
+    response.into_body().into_reader().take(MAX_ANSWER).read_to_string(&mut text)?;
     if !xml::multistatus(&text).is_ok_and(|items| items.iter().any(|i| i.ok.iter().any(|p| p == "lastmodified"))) {
         return Ok(false);
     }

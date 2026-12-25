@@ -211,22 +211,29 @@ pub(crate) fn release_json(release: &Release) -> String {
     object
 }
 
-pub(crate) fn request(url: &str) -> Result<ureq::Response, String> {
-    ureq::AgentBuilder::new()
+// (rustls deprecates ring for having no post-quantum key exchange; it builds
+// everywhere without more tools.)
+#[allow(deprecated)]
+pub(crate) fn request(url: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(ureq::tls::TlsConfig::builder().unversioned_rustls_crypto_provider(provider).build())
         .https_only(true)
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(60))
-        .timeout_write(Duration::from_secs(60))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_per_read(Some(Duration::from_secs(60)))
+        .timeout_per_write(Some(Duration::from_secs(60)))
+        .user_agent("xcmd-updater")
         .build()
+        .into();
+    agent
         .get(url)
-        .set("User-Agent", "xcmd-updater")
-        .set("Accept", "application/vnd.github+json")
+        .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| match e {
             // Said without the address: what went wrong, not where.
-            ureq::Error::Status(NOT_FOUND, _) => NO_RELEASES.to_owned(),
-            ureq::Error::Status(code, _) => format!("GitHub answered with error {code}"),
-            ureq::Error::Transport(t) => format!("couldn't reach GitHub ({})", t.kind()),
+            ureq::Error::StatusCode(NOT_FOUND) => NO_RELEASES.to_owned(),
+            ureq::Error::StatusCode(code) => format!("GitHub answered with error {code}"),
+            other => format!("couldn't reach GitHub ({other})"),
         })
 }
 
@@ -244,6 +251,7 @@ pub(crate) const GONE: &str = "The update's file is no longer on GitHub";
 pub(crate) fn fetch_text(asset: &Asset) -> Result<String, String> {
     let mut bytes = Vec::new();
     request(&asset.url)?
+        .into_body()
         .into_reader()
         .take(MAX_METADATA + 1)
         .read_to_end(&mut bytes)
@@ -353,6 +361,7 @@ pub(crate) fn check(channel: Channel) -> Result<Release, String> {
     };
     let mut text = String::new();
     request(endpoint)?
+        .into_body()
         .into_reader()
         .take(MAX_METADATA + 1)
         .read_to_string(&mut text)
@@ -404,11 +413,11 @@ pub(crate) fn fetch(url: &str, digest: &str, size: Option<u64>, to: &Path, progr
     let response = request(url)
         .map_err(|e| if e == NO_RELEASES { GONE.to_owned() } else { e })?;
     if size.is_none() {
-        if let Some(len) = response.header("Content-Length").and_then(|v| v.trim().parse::<u64>().ok()) {
+        if let Some(len) = response.headers().get("Content-Length").and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok()) {
             progress.total.fetch_add(len, Ordering::Relaxed);
         }
     }
-    let mut response = response.into_reader();
+    let mut response = response.into_body().into_reader();
     let mut file = File::create(to).map_err(|e| e.to_string())?;
     let mut hash = Sha256::new();
     let mut total = 0u64;

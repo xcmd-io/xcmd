@@ -44,6 +44,20 @@ pub struct Api {
     agent: ureq::Agent,
 }
 
+/// What sends requests; an answer of 400 or above is an answer like others.
+pub fn agent() -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder().unversioned_rustls_crypto_provider(xcmd_plugin_kit::tls::provider()).build();
+    ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_per_read(Some(Duration::from_secs(120)))
+        .timeout_per_write(Some(Duration::from_secs(120)))
+        .user_agent("xcmd")
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
 impl Api {
     /// Connects with a saved refresh token; one that no longer works asks
     /// for a sign-in.
@@ -59,7 +73,7 @@ impl Api {
             secret,
             refresh: Mutex::new(refresh.to_owned()),
             access: tokio::sync::Mutex::new((tokens.access.clone(), Instant::now() + Duration::from_secs(tokens.expires_in.saturating_sub(60)))),
-            agent: ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(20)).timeout_read(Duration::from_secs(120)).timeout_write(Duration::from_secs(120)).user_agent("xcmd").build(),
+            agent: agent(),
         };
         api.rotated(tokens.refresh).await;
         Ok(api)
@@ -100,30 +114,33 @@ impl Api {
         for attempt in 0..5 {
             let token = if auth { Some(self.token(force).await?) } else { None };
             let agent = self.agent.clone();
-            let (method_, url_) = (method.to_owned(), url.to_owned());
+            // (With what a query may hold but a URL can't encoded.)
+            let url_ = url::Url::parse(url).map_err(|e| Failure::new("http", format!("{url}: {e}")))?.to_string();
+            let method_ = method.to_owned();
             let headers_: Vec<(String, String)> = headers.iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect();
             let body_ = body.clone();
             let reply = tokio::task::spawn_blocking(move || -> Result<Reply> {
-                let mut request = agent.request(&method_, &url_);
+                let mut request = ureq::http::Request::builder().method(method_.as_str()).uri(&url_);
                 if let Some(token) = token {
-                    request = request.set("Authorization", &format!("Bearer {token}"));
+                    request = request.header("Authorization", format!("Bearer {token}"));
                 }
                 for (k, v) in &headers_ {
-                    request = request.set(k, v);
+                    request = request.header(k, v);
                 }
-                let result = match body_ {
-                    Some(bytes) => request.send_bytes(&bytes),
-                    None => request.call(),
+                let failed = |e: &dyn std::fmt::Display| Failure::new("io", e.to_string());
+                let request = request.body(body_.unwrap_or_default()).map_err(|e| failed(&e))?;
+                let result = if matches!(method_.as_str(), "GET" | "DELETE") {
+                    agent.run(request.map(|_| ()))
+                } else {
+                    // Google answers 308 for a part of an upload: that's no
+                    // redirect to follow.
+                    agent.run(agent.configure_request(request).max_redirects(0).build())
                 };
-                let response = match result {
-                    Ok(r) => r,
-                    Err(ureq::Error::Status(_, r)) => r,
-                    Err(ureq::Error::Transport(t)) => return Err(Failure::new("io", t.to_string())),
-                };
-                let status = response.status();
-                let headers = response.headers_names().into_iter().filter_map(|n| response.header(&n).map(|v| (n.clone(), v.to_owned()))).collect();
+                let response = result.map_err(|e| failed(&e))?;
+                let status = response.status().as_u16();
+                let headers = response.headers().iter().filter_map(|(n, v)| Some((n.to_string(), v.to_str().ok()?.to_owned()))).collect();
                 let mut body = Vec::new();
-                response.into_reader().take(MAX_ANSWER).read_to_end(&mut body)?;
+                response.into_body().into_reader().take(MAX_ANSWER).read_to_end(&mut body)?;
                 Ok(Reply { status, headers, body })
             })
             .await

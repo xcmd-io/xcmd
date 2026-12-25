@@ -213,11 +213,12 @@ async fn exchange(e: &Endpoints, client: &Client, pairs: &[(&str, &str)]) -> Res
     let body = form(&pairs);
     let url = e.token.clone();
     let result = tokio::task::spawn_blocking(move || {
-        match ureq::post(&url).set("Content-Type", "application/x-www-form-urlencoded").timeout(Duration::from_secs(30)).send_string(&body) {
-            Ok(r) => Ok((200, r.into_string().unwrap_or_default())),
-            Err(ureq::Error::Status(status, r)) => Ok((status, r.into_string().unwrap_or_default())),
-            Err(ureq::Error::Transport(t)) => Err(t.to_string()),
-        }
+        let request = crate::api::agent().post(&url).config().timeout_global(Some(Duration::from_secs(30))).build();
+        request
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .send(&body)
+            .map(|mut r| (r.status().as_u16(), r.body_mut().read_to_string().unwrap_or_default()))
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|_| Failure::new("io", "Signing in failed"))?

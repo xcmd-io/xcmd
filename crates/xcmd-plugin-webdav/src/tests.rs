@@ -420,3 +420,45 @@ fn a_server_behind_an_ssh_server() {
         assert!(matches!(Backend_.connect_through(&lost, None, &client).await, Err(ConnectError::Failed(e)) if e.message.contains("can't connect to lost.internal:443")));
     });
 }
+
+/// A certificate for `dav.test` signed by itself, and its key: for this
+/// test only.
+const CERTIFICATE: &str = "MIIBkzCCATigAwIBAgIUT5a6fzBMHmyg61wE3tDnpffXl3AwCgYIKoZIzj0EAwIwEzERMA8GA1UEAwwIZGF2LnRlc3QwIBcNMjYxMjI1MTMxMDQ0WhgPMjEyNjEyMDExMzEwNDRaMBMxETAPBgNVBAMMCGRhdi50ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5KvQEVvlQQKw2UdvIA2hORqy7EGt2L91HM4lJ6Hb4NX/1TRfn7s01r+/HXJeXIbcK8griOdl/Bi9B7iDeBHbH6NoMGYwHQYDVR0OBBYEFPVqmk8viYpWLqYC+ex6fNdGTPR7MB8GA1UdIwQYMBaAFPVqmk8viYpWLqYC+ex6fNdGTPR7MA8GA1UdEwEB/wQFMAMBAf8wEwYDVR0RBAwwCoIIZGF2LnRlc3QwCgYIKoZIzj0EAwIDSQAwRgIhAKCrApFH6uROFEIcLIng0+0fr5RWx9wjOtXz1n1HE7N6AiEA/9LGcrhVUdDvSFSvO7tg2WehKG4DlLDcVKT/5y+SAe4=";
+const KEY: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgOZ8gS3LR6+gYFaZkTcIEBWKP4/aZWGy1RcQPzT9MCWehRANCAATkq9ARW+VBArDZR28gDaE5GrLsQa3Yv3UcziUnodvg1f/VNF+fuzTWv78dcl5chtwryCuI52X8GL0HuIN4Edsf";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn https_with_a_certificate_the_user_trusts() {
+    use base64::Engine;
+    use xcmd_plugin_kit::tls::{self, rustls};
+    let der = |text: &str| base64::engine::general_purpose::STANDARD.decode(text).unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(der(KEY).into());
+    let served = rustls::ServerConfig::builder_with_provider(tls::provider()).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(vec![der(CERTIFICATE).into()], key).unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(served));
+    // TLS in front of the plain server.
+    let (_, plain) = start(true);
+    let to = url::Url::parse(&plain.url).unwrap().port().unwrap();
+    let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = front.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((near, _)) = front.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut near) = acceptor.accept(near).await else { return };
+                let mut far = tokio::net::TcpStream::connect(("127.0.0.1", to)).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+            });
+        }
+    });
+    let config = Config { url: format!("https://127.0.0.1:{port}{BASE}/"), unencrypted: false, ..plain };
+    let Err(ConnectError::Certificate(refused)) = Backend_.connect(&config, Some("secret")).await else { panic!("trusted a certificate nobody vouches for") };
+    assert_eq!(refused.fingerprint, tls::fingerprint(&der(CERTIFICATE)));
+    // Another one trusted: not this.
+    let other = Backend_.trust(&config, "AB:CD");
+    assert!(matches!(Backend_.connect(&other, Some("secret")).await, Err(ConnectError::Certificate(_))));
+    let dav = Backend_.connect(&Backend_.trust(&config, &refused.fingerprint), Some("secret")).await.unwrap();
+    let job = Job::detached(1).0;
+    let large: Vec<u8> = (0..3_000_000u32).map(|n| (n % 251) as u8).collect();
+    dav.write("/docs/large", staged(&large), large.len() as u64, &Expect::Absent, None, &job).await.unwrap();
+    let (meta, _) = dav.read("/docs/large", 0, 0, None).await.unwrap();
+    assert!(dav.read("/docs/large", 0, meta.size, Some(&meta.revision)).await.unwrap().1 == large);
+}
