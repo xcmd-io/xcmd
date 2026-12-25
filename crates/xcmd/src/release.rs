@@ -259,7 +259,7 @@ pub(crate) fn fetch_text(asset: &Asset) -> Result<String, String> {
     if bytes.len() as u64 > MAX_METADATA {
         return Err(format!("{} is too large", asset.name));
     }
-    if format!("{:x}", Sha256::digest(&bytes)) != asset.digest {
+    if xcmd_core::hex(&Sha256::digest(&bytes)) != asset.digest {
         return Err(format!("{} checksum does not match", asset.name));
     }
     String::from_utf8(bytes).map_err(|_| format!("{} isn't UTF-8", asset.name))
@@ -375,8 +375,16 @@ pub(crate) fn check(channel: Channel) -> Result<Release, String> {
 pub(crate) fn hash_file(path: &Path) -> io::Result<String> {
     let mut hash = Sha256::new();
     let mut file = File::open(path)?;
-    io::copy(&mut file, &mut hash)?;
-    Ok(format!("{:x}", hash.finalize()))
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => hash.update(&buffer[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(xcmd_core::hex(&hash.finalize()))
 }
 
 /// The version of app asset `name`: `xcmd-<target>-<version>`, or as
@@ -441,7 +449,7 @@ pub(crate) fn fetch(url: &str, digest: &str, size: Option<u64>, to: &Path, progr
         file.write_all(&buffer[..n])
             .map_err(|e| format!("Cannot stage package: {e}"))?;
     }
-    if format!("{:x}", hash.finalize()) != digest {
+    if xcmd_core::hex(&hash.finalize()) != digest {
         return Err("Update package checksum does not match".into());
     }
     Ok(())

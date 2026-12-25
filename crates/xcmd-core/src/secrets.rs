@@ -208,7 +208,7 @@ fn entry_file(dir: &Path, package: &str, name: &str) -> io::Result<PathBuf> {
     if !xcmd_protocol::manifest::valid_id(package) {
         return Err(invalid("Invalid package id"));
     }
-    let hash = format!("{:x}", Sha256::digest(name.as_bytes()));
+    let hash = crate::hex(&Sha256::digest(name.as_bytes()));
     Ok(dir.join(package).join(format!("{hash}.bin")))
 }
 

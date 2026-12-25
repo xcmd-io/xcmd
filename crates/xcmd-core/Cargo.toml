@@ -15,20 +15,20 @@ base64 = "0.23"
 regex = "1"
 # Finding newlines in the viewer (also used by regex).
 memchr = "2"
-quick-xml = "0.41"
+quick-xml = "0.43"
 tempfile = "3"
-getrandom = "0.3"
+getrandom = "0.4"
 fs2 = "0.4"
-toml = "0.9"
+toml = "1"
 # Compare mode pairs names in composed form (macOS may keep them decomposed).
 unicode-normalization = "0.1.26"
-similar = { version = "2", default-features = false }
+similar = { version = "3", default-features = false, features = ["std"] }
 # Saved passwords of portable xcmd (secrets.rs): the master password's key,
 # and each password encrypted with it.
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
 zeroize = "1.9.2"
-sha2 = "0.10"
+sha2 = "0.11"
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", target_os = "redox"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }

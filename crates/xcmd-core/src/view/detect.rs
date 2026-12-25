@@ -64,18 +64,21 @@ fn svg_image(head: &[u8]) -> bool {
     use quick_xml::name::ResolveResult;
 
     let head = head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head);
-    let mut reader = quick_xml::NsReader::from_reader(head);
+    // (Perhaps not UTF-8, or cut off within a character: neither is in the
+    // names looked at.)
+    let head = String::from_utf8_lossy(head);
+    let mut reader = quick_xml::NsReader::from_str(&head);
     loop {
         match reader.read_resolved_event() {
             Ok((ns, Event::Start(element) | Event::Empty(element))) => {
-                return element.local_name().as_ref() == b"svg"
+                return element.local_name().as_ref() == "svg"
                     && match ns {
-                        ResolveResult::Bound(ns) => ns.as_ref() == b"http://www.w3.org/2000/svg",
-                        ResolveResult::Unbound => element.name().as_ref() == b"svg",
+                        ResolveResult::Bound(ns) => ns.as_ref() == "http://www.w3.org/2000/svg",
+                        ResolveResult::Unbound => element.name().as_ref() == "svg",
                         ResolveResult::Unknown(_) => false,
                     };
             }
-            Ok((_, Event::Text(text))) if text.iter().all(u8::is_ascii_whitespace) => {}
+            Ok((_, Event::Text(text))) if text.trim_ascii().is_empty() => {}
             Ok((_, Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::DocType(_))) => {}
             _ => return false,
         }
@@ -168,6 +171,7 @@ mod tests {
         let d = detect(b"\xef\xbb\xbf<?xml version=\"1.0\"?>\n<!-- comment --><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\">");
         assert_eq!((d.kind, d.encoding, d.bom, d.image), (Kind::Text, Encoding::Utf8, 3, Some("SVG")));
         assert_eq!(detect(b"<s:svg xmlns:s=\"http://www.w3.org/2000/svg\"/>").image, Some("SVG"));
+        assert_eq!(detect(b"<!-- caf\xe9 --><svg xmlns=\"http://www.w3.org/2000/svg\">").image, Some("SVG"), "not UTF-8");
         assert_eq!(detect(b"<html><svg/></html>").image, None);
         assert_eq!(detect(b"<svg xmlns=\"https://example.com\"/>").image, None);
         assert_eq!(detect(b"some text <svg/>").image, None);

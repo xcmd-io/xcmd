@@ -79,7 +79,7 @@ fn independently_generated_rar4_rar5_and_solid_archives() {
     let archive = xcmd_plugin_rar::open(fixture("solid").reopen().unwrap()).unwrap();
     let bytes = read(&archive, "test4.bin", 4096);
     assert_eq!(
-        format!("{:x}", Sha256::digest(bytes)),
+        xcmd_core::hex(&Sha256::digest(bytes)),
         "2627f40180217252956edb9a426e8d3e344adaf89019d3bccbe04f6c3416dcdd"
     );
     let archive = xcmd_plugin_rar::open(fixture("compressed").reopen().unwrap()).unwrap();

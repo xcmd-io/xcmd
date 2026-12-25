@@ -58,7 +58,7 @@ pub struct Tokens {
 
 fn random(bytes: usize) -> String {
     let mut buffer = vec![0; bytes];
-    getrandom::getrandom(&mut buffer).expect("the system's random numbers");
+    getrandom::fill(&mut buffer).expect("the system's random numbers");
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buffer)
 }
 

@@ -590,7 +590,7 @@ fn revision(connection: &Connection, path: &str, attrs: &FileAttributes) -> Resu
         attrs.uid,
         attrs.permissions
     );
-    Ok(format!("sftp-v1:{:x}", Sha256::digest(data.as_bytes())))
+    Ok(format!("sftp-v1:{}", xcmd_core::hex(&Sha256::digest(data.as_bytes()))))
 }
 
 pub struct StagedWrite {
@@ -1668,7 +1668,7 @@ fn shell_key(name: &str, connection: &Connection) -> String {
         digest.update([0]);
         digest.update(ssh.as_bytes());
     }
-    format!("{name}:{:x}", digest.finalize())
+    format!("{name}:{}", xcmd_core::hex(&digest.finalize()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

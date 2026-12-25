@@ -76,7 +76,7 @@ pub struct Cloud<S>(PhantomData<S>);
 
 fn new_key() -> String {
     let mut bytes = [0u8; 12];
-    getrandom::getrandom(&mut bytes).expect("the system's random numbers");
+    getrandom::fill(&mut bytes).expect("the system's random numbers");
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

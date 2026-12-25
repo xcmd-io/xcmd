@@ -29,12 +29,12 @@ resvg = "0.50"
 raw-window-handle = "0.6"
 tempfile = "3"
 # CSV sorting uses a temporary, disk-backed index.
-rusqlite = { version = "0.40", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
 portable-pty = "0.9"
 wezterm-term = { git = "https://github.com/wezterm/wezterm", rev = "89e01990a5ad0b30e67d84d68b2fc4ad4eb71276" }
-base64 = "0.22"
-toml = "0.9"
-sha2 = "0.10"
+base64 = "0.23"
+toml = "1"
+sha2 = "0.11"
 # Wiping the master password's fields.
 zeroize = "1"
 semver = "1"
@@ -87,12 +87,12 @@ xcmd-plugin-zst = { path = "../xcmd-plugin-zst" }
 xcmd-plugin-iso = { path = "../xcmd-plugin-iso" }
 xcmd-plugin-7z = { path = "../xcmd-plugin-7z" }
 xcmd-plugin-rar = { path = "../xcmd-plugin-rar" }
-sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress"] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress"] }
 flate2 = "1"
 tar = "0.4"
-lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "encoder"] }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"] }
 bzip2 = "0.6"
-zstd = "0.13"
+zstd = "0.14"
 
 # Embeds assets/icon.ico into xcmd.exe, so Explorer and shortcuts show it.
 [target.'cfg(windows)'.build-dependencies]

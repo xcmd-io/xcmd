@@ -12,12 +12,12 @@ xcmd-protocol = { path = "../xcmd-protocol" }
 xcmd-plugin-kit = { path = "../xcmd-plugin-kit", features = ["server", "ssh", "tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 ureq = { version = "3.6", default-features = false }
-quick-xml = "0.41"
+quick-xml = "0.43"
 httpdate = "1"
 percent-encoding = "2"
 url = "2"
 md-5 = "0.11"
-base64 = "0.22"
+base64 = "0.23"
 serde = { version = "1", features = ["derive"] }
 zeroize = "1"
 

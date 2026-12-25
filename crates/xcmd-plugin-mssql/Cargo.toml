@@ -20,9 +20,9 @@ tiberius = { package = "tiberius-ng", version = "0.13.2", default-features = fal
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 serde = { version = "1", features = ["derive"] }
-toml = "0.9"
-base64 = "0.22"
-sha2 = "0.10"
+toml = "1"
+base64 = "0.23"
+sha2 = "0.11"
 zeroize = "1"
 futures-util = "0.3"
 xcmd-core = { path = "../xcmd-core" }

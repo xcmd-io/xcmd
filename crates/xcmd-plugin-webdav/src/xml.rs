@@ -27,15 +27,15 @@ struct PropStat {
     names: Vec<String>,
 }
 
-fn entity(name: &[u8]) -> Option<String> {
+fn entity(name: &str) -> Option<String> {
     Some(match name {
-        b"amp" => "&".into(),
-        b"lt" => "<".into(),
-        b"gt" => ">".into(),
-        b"quot" => "\"".into(),
-        b"apos" => "'".into(),
+        "amp" => "&".into(),
+        "lt" => "<".into(),
+        "gt" => ">".into(),
+        "quot" => "\"".into(),
+        "apos" => "'".into(),
         _ => {
-            let text = std::str::from_utf8(name).ok()?.strip_prefix('#')?;
+            let text = name.strip_prefix('#')?;
             let code = match text.strip_prefix(['x', 'X']) {
                 Some(hex) => u32::from_str_radix(hex, 16).ok()?,
                 None => text.parse().ok()?,
@@ -47,7 +47,7 @@ fn entity(name: &[u8]) -> Option<String> {
 
 pub fn multistatus(xml: &str) -> Result<Vec<Item>, String> {
     let mut reader = Reader::from_str(xml);
-    let mut path: Vec<Vec<u8>> = Vec::new();
+    let mut path: Vec<String> = Vec::new();
     let mut text = String::new();
     let mut items = Vec::new();
     let mut item: Option<Item> = None;
@@ -57,10 +57,10 @@ pub fn multistatus(xml: &str) -> Result<Vec<Item>, String> {
         match event {
             Event::Start(e) => {
                 let name = e.local_name().as_ref().to_ascii_lowercase();
-                match name.as_slice() {
-                    b"response" => item = Some(Item::default()),
-                    b"propstat" => stat = Some(PropStat::default()),
-                    b"collection" if path.last().is_some_and(|p| p == b"resourcetype") => {
+                match name.as_str() {
+                    "response" => item = Some(Item::default()),
+                    "propstat" => stat = Some(PropStat::default()),
+                    "collection" if path.last().is_some_and(|p| p == "resourcetype") => {
                         if let Some(s) = stat.as_mut() {
                             s.collection = true;
                         }
@@ -73,32 +73,32 @@ pub fn multistatus(xml: &str) -> Result<Vec<Item>, String> {
             Event::Empty(e) => {
                 let name = e.local_name().as_ref().to_ascii_lowercase();
                 if let Some(s) = stat.as_mut() {
-                    if name == b"collection" && path.last().is_some_and(|p| p == b"resourcetype") {
+                    if name == "collection" && path.last().is_some_and(|p| p == "resourcetype") {
                         s.collection = true;
-                    } else if path.last().is_some_and(|p| p == b"prop") {
-                        s.names.push(String::from_utf8_lossy(&name).into_owned());
+                    } else if path.last().is_some_and(|p| p == "prop") {
+                        s.names.push(name);
                     }
                 }
             }
-            Event::Text(t) => text.push_str(&t.decode().map_err(|e| e.to_string())?),
-            Event::CData(t) => text.push_str(&String::from_utf8_lossy(&t)),
+            Event::Text(t) => text.push_str(&t),
+            Event::CData(t) => text.push_str(&t),
             Event::GeneralRef(r) => text.push_str(&entity(&r).unwrap_or_default()),
             Event::End(_) => {
                 let Some(name) = path.pop() else { break };
                 let value = std::mem::take(&mut text).trim().to_owned();
-                let parent_is_prop = path.last().is_some_and(|p| p == b"prop");
-                match name.as_slice() {
-                    b"href" if path.last().is_some_and(|p| p == b"response") => {
+                let parent_is_prop = path.last().is_some_and(|p| p == "prop");
+                match name.as_str() {
+                    "href" if path.last().is_some_and(|p| p == "response") => {
                         if let Some(i) = item.as_mut() {
                             i.href = value;
                         }
                     }
-                    b"status" if path.last().is_some_and(|p| p == b"propstat") => {
+                    "status" if path.last().is_some_and(|p| p == "propstat") => {
                         if let Some(s) = stat.as_mut() {
                             s.status = value;
                         }
                     }
-                    b"propstat" => {
+                    "propstat" => {
                         if let (Some(s), Some(i)) = (stat.take(), item.as_mut()) {
                             if s.status.split_whitespace().nth(1).is_some_and(|code| code.starts_with('2')) {
                                 i.collection |= s.collection;
@@ -109,16 +109,16 @@ pub fn multistatus(xml: &str) -> Result<Vec<Item>, String> {
                             }
                         }
                     }
-                    b"response" => items.extend(item.take()),
+                    "response" => items.extend(item.take()),
                     prop if parent_is_prop => {
                         if let Some(s) = stat.as_mut() {
                             match prop {
-                                b"getcontentlength" => s.size = value.parse().ok(),
-                                b"getlastmodified" => s.mtime = httpdate::parse_http_date(&value).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64),
-                                b"getetag" => s.etag = Some(value).filter(|e| !e.is_empty()),
+                                "getcontentlength" => s.size = value.parse().ok(),
+                                "getlastmodified" => s.mtime = httpdate::parse_http_date(&value).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64),
+                                "getetag" => s.etag = Some(value).filter(|e| !e.is_empty()),
                                 _ => {}
                             }
-                            s.names.push(String::from_utf8_lossy(prop).into_owned());
+                            s.names.push(prop.to_owned());
                         }
                     }
                     _ => {}

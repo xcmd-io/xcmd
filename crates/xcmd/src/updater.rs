@@ -101,7 +101,7 @@ fn marker_channel(exe: &Path) -> Option<Channel> {
 fn config_key(exe: &Path) -> String {
     match xcmd_core::config::portable() {
         Some(_) => "portable".to_owned(),
-        None => format!("{:x}", Sha256::digest(exe.as_os_str().as_encoded_bytes())),
+        None => xcmd_core::hex(&Sha256::digest(exe.as_os_str().as_encoded_bytes())),
     }
 }
 

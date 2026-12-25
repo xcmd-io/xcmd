@@ -51,3 +51,8 @@ pub mod transfer;
 pub mod view;
 
 pub use xcmd_protocol as protocol;
+
+/// Bytes as lower-case hex (a checksum).
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
