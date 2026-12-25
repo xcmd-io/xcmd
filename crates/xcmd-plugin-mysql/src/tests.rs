@@ -281,7 +281,7 @@ fn a_database_holds_its_kinds_and_a_kind_its_objects() {
     let _lock = xcmd_plugin_kit::capture_lock();
     let ((responses, _), _dir) = with_settings(|| ask(shop(), list("/prod/SHOP")));
     assert_eq!(location(&responses).0, "/prod/shop", "as the server names it");
-    assert_eq!(names(&responses), ["Tables", "Views", "Procedures", "Functions", "Events"]);
+    assert_eq!(names(&responses), ["Tables", "Views", "Procedures", "Functions", "Events", "Users"]);
 
     let tables = shop().answer(
         Query::Objects { db: "shop".into(), kind: Kind::Tables },
@@ -394,6 +394,44 @@ fn scripts_are_what_show_create_says() {
             .answer(create(Kind::Tables, "stamp", true), vec![vec![t("stamp"), t(""), t("CREATE TRIGGER `stamp` BEFORE INSERT ON `customers` FOR EACH ROW SET NEW.at = NOW()")]]);
         let text = read_script(fake, "/prod/shop/Tables/customers/Triggers/stamp.sql");
         assert!(text.starts_with("-- trigger `shop`.`stamp`\nDELIMITER ;;\nCREATE TRIGGER"), "{text}");
+    });
+}
+
+#[test]
+fn a_databases_users_are_listed_and_scripted_with_their_grants() {
+    let _lock = xcmd_plugin_kit::capture_lock();
+    let users = vec![
+        vec![t("ann@%"), NO, t("this database"), t("SELECT, UPDATE")],
+        vec![t("mysql.sys@localhost"), n(1), t("all databases"), t("TRIGGER")],
+        vec![t("ops@10.0.0.0/255.0.0.0"), NO, t("all databases"), t("ALL PRIVILEGES")],
+    ];
+    let fake = shop().answer(Query::Objects { db: "shop".into(), kind: Kind::Users }, users);
+    let ((responses, _), _dir) = with_settings(|| ask(fake, list("/prod/shop/Users")));
+    assert_eq!(location(&responses).2.as_deref(), Some("users"));
+    let found = items(&responses);
+    assert_eq!(found[0], ("ann@%.sql".into(), false, vec![Value::Text("this database".into()), Value::Text("SELECT, UPDATE".into())]));
+    assert_eq!(found[2].0, "ops@10.0.0.0\u{2215}255.0.0.0.sql");
+    assert!(responses.iter().any(|r| matches!(r, Response::Items { items, .. } if items[1].hidden)), "the server's own accounts are hidden");
+
+    let ((), _dir) = with_settings(|| {
+        let fake = shop()
+            .answer(object(Kind::Users, "ann@%"), vec![vec![t("ann@%")]])
+            .answer(Query::CreateUser { user: "ann".into(), host: "%".into() }, vec![vec![t("CREATE USER `ann`@`%` IDENTIFIED WITH 'caching_sha2_password'")]])
+            .answer(
+                Query::Grants { user: "ann".into(), host: "%".into() },
+                vec![vec![t("GRANT USAGE ON *.* TO `ann`@`%`")], vec![t("GRANT SELECT, UPDATE ON `shop`.* TO `ann`@`%`")]],
+            );
+        assert_eq!(
+            read_script(fake, "/prod/shop/Users/ann@%.sql"),
+            "-- user `ann`@`%`\nCREATE USER `ann`@`%` IDENTIFIED WITH 'caching_sha2_password';\nGRANT USAGE ON *.* TO `ann`@`%`;\nGRANT SELECT, UPDATE ON `shop`.* TO `ann`@`%`;\n"
+        );
+        // Without the privilege to see how it signs in: its grants still.
+        let fake = shop()
+            .answer(object(Kind::Users, "ann@%"), vec![vec![t("ann@%")]])
+            .fail(Query::CreateUser { user: "ann".into(), host: "%".into() }, Failure::new("sql", "Access denied (error 1227)"))
+            .answer(Query::Grants { user: "ann".into(), host: "%".into() }, vec![vec![t("GRANT USAGE ON *.* TO `ann`@`%`")]]);
+        let text = read_script(fake, "/prod/shop/Users/ann@%.sql");
+        assert!(text.contains("-- CREATE USER can't be shown: Access denied") && text.ends_with("GRANT USAGE ON *.* TO `ann`@`%`;\n"), "{text}");
     });
 }
 
@@ -722,7 +760,7 @@ fn real_server_can_be_walked() {
         let names = names(&databases);
         assert!(names.iter().any(|n| n == "information_schema"), "{names:?}");
         for db in names.iter().filter(|n| *n != "performance_schema") {
-            for kind in ["Tables", "Views", "Procedures", "Functions", "Events"] {
+            for kind in ["Tables", "Views", "Procedures", "Functions", "Events", "Users"] {
                 let found = ask_plugin(&plugin, list(&format!("/prod/{db}/{kind}")));
                 assert!(error(&found).is_none(), "{db}/{kind}: {found:?}");
                 for item in self::names(&found).into_iter().take(3) {

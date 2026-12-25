@@ -37,11 +37,13 @@ pub enum Kind {
     Procedures,
     Functions,
     Events,
+    /// The accounts with privileges in the database (or in all of them).
+    Users,
 }
 
 impl Kind {
-    /// In the order MySQL Workbench shows them.
-    pub const ALL: [Kind; 5] = [Kind::Tables, Kind::Views, Kind::Procedures, Kind::Functions, Kind::Events];
+    /// In the order MySQL Workbench shows them, then the users.
+    pub const ALL: [Kind; 6] = [Kind::Tables, Kind::Views, Kind::Procedures, Kind::Functions, Kind::Events, Kind::Users];
 
     pub fn folder(self) -> &'static str {
         match self {
@@ -50,6 +52,7 @@ impl Kind {
             Kind::Procedures => "Procedures",
             Kind::Functions => "Functions",
             Kind::Events => "Events",
+            Kind::Users => "Users",
         }
     }
 
@@ -71,6 +74,7 @@ impl Kind {
             Kind::Procedures => "PROCEDURE",
             Kind::Functions => "FUNCTION",
             Kind::Events => "EVENT",
+            Kind::Users => "USER",
         }
     }
 
@@ -117,6 +121,16 @@ pub const SCRIPT: &str = "Create.sql";
 /// the SQL mode.
 pub fn quote(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
+}
+
+/// An account (`ann@%`) as `user` and `host`: split at its last `@`.
+pub fn account(name: &str) -> Option<(&str, &str)> {
+    name.rsplit_once('@')
+}
+
+/// `` `ann`@`%` ``: an account in SHOW and GRANT.
+pub fn quoted_account(user: &str, host: &str) -> String {
+    format!("{}@{}", quote(user), quote(host))
 }
 
 /// `` `db`.`name` ``.
@@ -293,6 +307,8 @@ mod tests {
         assert_eq!(unquote_list("`id`,`a``b`, `c d`"), ["id", "a`b", "c d"]);
         assert_eq!(strip_sql("refresh.SQL"), Some("refresh"));
         assert_eq!(strip_sql(".sql"), None);
+        assert_eq!(account("odd@name@%"), Some(("odd@name", "%")));
+        assert_eq!(quoted_account("ann", "%"), "`ann`@`%`");
         assert_eq!(strip_sql("refresh"), None);
     }
 
@@ -315,6 +331,7 @@ mod tests {
             ),
             ("/prod/shop/Procedures/refresh.sql", Place::Object { conn: conn(), db: db(), kind: Kind::Procedures, name: "refresh".into() }),
             ("/prod/shop/Events/nightly.sql", Place::Object { conn: conn(), db: db(), kind: Kind::Events, name: "nightly".into() }),
+            ("/prod/shop/Users/ann@192.168.0.0∕255.255.0.0.sql", Place::Object { conn: conn(), db: db(), kind: Kind::Users, name: "ann@192.168.0.0/255.255.0.0".into() }),
             ("/prod/a∕b", Place::Database { conn: conn(), db: "a/b".into() }),
         ] {
             assert_eq!(Place::parse(path, None).unwrap(), place, "{path}");

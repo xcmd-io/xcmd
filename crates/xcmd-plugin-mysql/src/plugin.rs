@@ -393,8 +393,40 @@ impl<S: Server> MySqlPlugin<S> {
             }
             _ => return Err(unsupported()),
         };
+        if kind == Kind::Users {
+            return self.user_script(job, &conn, &name).await;
+        }
         let rows = self.query(job, &conn, Query::Create { db: db.clone(), kind, name: name.clone(), trigger }).await?;
         Ok(script(&db, kind, &name, trigger, &rows))
+    }
+
+    /// An account's script: `CREATE USER` and its `GRANT`s, as the server
+    /// says; what it won't say (without the privilege, for a role) as a
+    /// comment instead.
+    async fn user_script(&self, job: &mut Job, conn: &str, name: &str) -> Result<String> {
+        let (user, host) = paths::account(name).ok_or_else(|| not_found(format!("“{name}” is no account (user@host)")))?;
+        let (user, host) = (user.to_owned(), host.to_owned());
+        let mut out = format!("-- user {}\n", paths::quoted_account(&user, &host));
+        let statement = |rows: &Rows| rows.first().and_then(|r| r.first()).and_then(Cell::text).map(|s| s.trim_end().to_owned());
+        match self.query(job, conn, Query::CreateUser { user: user.clone(), host: host.clone() }).await {
+            Ok(rows) => {
+                if let Some(create) = statement(&rows) {
+                    out.push_str(&format!("{create};\n"));
+                }
+            }
+            Err(e) if e.code == code::CANCELLED => return Err(e),
+            Err(e) => out.push_str(&format!("-- CREATE USER can't be shown: {}\n", e.message)),
+        }
+        match self.query(job, conn, Query::Grants { user, host }).await {
+            Ok(rows) => {
+                for grant in rows.iter().filter_map(|r| r.first()).filter_map(Cell::text) {
+                    out.push_str(&format!("{};\n", grant.trim_end()));
+                }
+            }
+            Err(e) if e.code == code::CANCELLED => return Err(e),
+            Err(e) => out.push_str(&format!("-- Its grants can't be shown: {}\n", e.message)),
+        }
+        Ok(out)
     }
 
     async fn read(&self, job: &mut Job, path: &str, offset: u64, length: u64, revision: Option<String>) -> Result<()> {
@@ -430,6 +462,7 @@ pub fn script(db: &str, kind: Kind, name: &str, trigger: bool, rows: &Rows) -> S
         (_, Kind::Tables | Kind::Views) => 1,
         (_, Kind::Procedures | Kind::Functions) => 2,
         (_, Kind::Events) => 3,
+        (_, Kind::Users) => 0,
     };
     let what = if trigger { "trigger" } else { kind.keyword() };
     let header = format!("-- {} {}\n", what.to_lowercase(), paths::qualified(db, name));

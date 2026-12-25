@@ -14,7 +14,7 @@ use std::future::Future;
 use xcmd_plugin_kit::{Job, Result};
 use xcmd_protocol::{ColumnDef, ColumnType, Entry, Kind as ItemKind, Layout, Value};
 
-use crate::paths::{item_name, qualified, Kind, Part};
+use crate::paths::{item_name, qualified, quoted_account, Kind, Part};
 
 pub use xcmd_plugin_kit::sql::table::ConsoleColumn;
 
@@ -149,6 +149,9 @@ pub enum Query {
     GridColumns { db: String, table: String },
     /// About how many rows a table has, and its engine.
     TableInfo { db: String, table: String },
+    /// An account's `CREATE USER`, and its `GRANT`s.
+    CreateUser { user: String, host: String },
+    Grants { user: String, host: String },
     /// Generated SQL (a row's full value).
     Raw { sql: String, params: Vec<String> },
 }
@@ -181,6 +184,7 @@ FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME"
                 "SELECT CAST(SUM(DATA_LENGTH + INDEX_LENGTH) AS SIGNED) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?".into(),
                 p(&[db]),
             ),
+            Query::Objects { db, kind: Kind::Users } => (objects(Kind::Users), p(&[db, db, db])),
             Query::Objects { db, kind } => (objects(*kind), p(&[db])),
             Query::Object { db, kind, name } => {
                 let sql = match kind {
@@ -195,8 +199,13 @@ FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME"
                         if *kind == Kind::Procedures { "PROCEDURE" } else { "FUNCTION" }
                     ),
                     Kind::Events => "SELECT EVENT_NAME FROM information_schema.EVENTS WHERE EVENT_SCHEMA = ? AND EVENT_NAME = ?".into(),
+                    // (Found among the database's users, see `objects`.)
+                    Kind::Users => format!("SELECT u.name FROM ({}) u WHERE u.name = ?", objects(Kind::Users)),
                 };
-                (sql, p(&[db, name]))
+                match kind {
+                    Kind::Users => (sql, p(&[db, db, db, name])),
+                    _ => (sql, p(&[db, name])),
+                }
             }
             Query::Part { db, table, part } => (part_sql(*part), p(&[db, table])),
             Query::ChecksMysql { db, table } => (
@@ -226,6 +235,8 @@ WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION"
                 "SELECT CAST(TABLE_ROWS AS SIGNED), ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?".into(),
                 p(&[db, table]),
             ),
+            Query::CreateUser { user, host } => (format!("SHOW CREATE USER {}", quoted_account(user, host)), Vec::new()),
+            Query::Grants { user, host } => (format!("SHOW GRANTS FOR {}", quoted_account(user, host)), Vec::new()),
             Query::Raw { sql, params } => (sql.clone(), params.clone()),
         }
     }
@@ -265,6 +276,18 @@ ELSE CONCAT('at ', EXECUTE_AT) END, STATUS, {}, {}, {} FROM information_schema.E
             unix("CREATED"),
             unix("LAST_ALTERED"),
         ),
+        // Who has privileges here: on the database, on some of its tables
+        // or columns, or on every database (but USAGE, which is none), as
+        // far as this account may see. Accounts the server keeps for
+        // itself (mysql.sys, mariadb.sys…) are hidden.
+        Kind::Users => "SELECT g.name, MAX(g.name LIKE 'mysql.%' OR g.name LIKE 'mariadb.sys@%'), SUBSTRING(MIN(g.scope), 3), \
+GROUP_CONCAT(DISTINCT g.privilege ORDER BY g.privilege SEPARATOR ', ') FROM (\
+SELECT REPLACE(GRANTEE, '''', '') AS name, '2 this database' AS scope, PRIVILEGE_TYPE AS privilege FROM information_schema.SCHEMA_PRIVILEGES WHERE TABLE_SCHEMA = ? \
+UNION ALL SELECT REPLACE(GRANTEE, '''', ''), '3 some tables', PRIVILEGE_TYPE FROM information_schema.TABLE_PRIVILEGES WHERE TABLE_SCHEMA = ? \
+UNION ALL SELECT REPLACE(GRANTEE, '''', ''), '3 some tables', PRIVILEGE_TYPE FROM information_schema.COLUMN_PRIVILEGES WHERE TABLE_SCHEMA = ? \
+UNION ALL SELECT REPLACE(GRANTEE, '''', ''), '1 all databases', PRIVILEGE_TYPE FROM information_schema.USER_PRIVILEGES WHERE PRIVILEGE_TYPE <> 'USAGE'\
+) g GROUP BY g.name ORDER BY g.name"
+            .into(),
     }
 }
 
@@ -443,6 +466,7 @@ pub fn layouts() -> Vec<Layout> {
                 off(time("modified", "Modified")),
             ],
         ),
+        layout("users", "Users", icon::USER, vec![name(), ext(), text("access", "Privileges in"), long("privileges", "Privileges", 260.0)]),
         layout("triggers", "Triggers", icon::TRIGGER, vec![name(), ext(), text("fires", "Fires"), off(time("created", "Created"))]),
         layout(
             "columns",
@@ -494,6 +518,7 @@ pub fn kind_layout(kind: Kind) -> &'static str {
         Kind::Procedures => "procedures",
         Kind::Functions => "functions",
         Kind::Events => "events",
+        Kind::Users => "users",
     }
 }
 
@@ -555,6 +580,11 @@ mod tests {
         for kind in Kind::ALL {
             assert!(layouts().iter().any(|l| l.key == kind_layout(kind)), "{kind:?}");
         }
+        // The users' query: three parameters for the database, then the name.
+        let (sql, params) = Query::Object { db: "shop".into(), kind: Kind::Users, name: "ann@%".into() }.sql();
+        assert_eq!(sql.matches('?').count(), 4);
+        assert_eq!(params, ["shop", "shop", "shop", "ann@%"]);
+        assert_eq!(Query::Grants { user: "a`b".into(), host: "%".into() }.sql().0, "SHOW GRANTS FOR `a``b`@`%`");
         for part in [Part::Columns, Part::Keys, Part::Indexes, Part::Constraints, Part::Triggers] {
             assert!(layouts().iter().any(|l| l.key == part_layout(part)), "{part:?}");
         }

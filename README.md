@@ -2450,11 +2450,12 @@ tunnel included, as for SQL Server.
 
 ```
 /prod                                databases: Size, Character set, Collation
-/prod/shop                           Tables, Views, Procedures, Functions, Events
+/prod/shop                           Tables, Views, Procedures, Functions, Events, Users
 /prod/shop/Tables                    customers …: Rows, Size, Engine, Created, Modified, Comment
 /prod/shop/Tables/customers          Columns, Keys, Constraints, Triggers, Indexes, Create.sql
 /prod/shop/Tables/customers/Columns  id, name …: #, Type, Null, Default, Extra
 /prod/shop/Procedures                refresh_totals.sql …: Definer, Created, Modified
+/prod/shop/Users                     ann@%.sql …: Privileges in, Privileges
 ```
 
 A database is MySQL's schema, so objects are named by their names alone.
@@ -2464,7 +2465,9 @@ for the databases on screen, since that can take a while on big servers.
 Row counts and sizes are the server's estimates. **F3** on a `.sql` file
 shows what `SHOW CREATE` says, ready to run again (procedures, functions,
 triggers and events between `DELIMITER` lines, as `mysqldump` writes
-them).
+them). **Users** lists the accounts with privileges in the database, on
+some of its tables, or on every database (as far as you may see them);
+an account's `.sql` is its `CREATE USER` and its `GRANT`s.
 
 **F3 on a table or view** opens its rows in the grid, as for SQL Server:
 one query, read only as far as the grid needs, sorted on the server by any
