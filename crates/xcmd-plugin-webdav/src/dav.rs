@@ -152,7 +152,8 @@ impl Inner {
         if let Some(forward) = &forward {
             // The URL (and so the certificate's name) stays the server's.
             let local = std::net::SocketAddr::from(([127, 0, 0, 1], forward.port));
-            builder = builder.resolver(move |_: &str| Ok(vec![local]));
+            // (No proxy on the way, whatever the environment names.)
+            builder = builder.resolver(move |_: &str| Ok(vec![local])).try_proxy_from_env(false);
         }
         let mut verifier = None;
         if url.scheme() == "https" {

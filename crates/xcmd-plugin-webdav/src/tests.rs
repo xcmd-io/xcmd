@@ -377,6 +377,11 @@ fn a_server_behind_an_ssh_server() {
             .env(CHILD, "1")
             .env("XCMD_CONFIG_DIR", data.path())
             .env("XCMD_SECRETS", "file")
+            // A proxy that isn't there: the tunnel is the way.
+            .env("ALL_PROXY", "http://127.0.0.1:9")
+            .env("HTTP_PROXY", "http://127.0.0.1:9")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
             .output()
             .unwrap();
         assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
